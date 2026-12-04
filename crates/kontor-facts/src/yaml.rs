@@ -38,12 +38,31 @@ enum Frame {
     },
 }
 
+/// Nesting deeper than this is an error, so hostile input cannot overflow the stack
+/// (neither while building the tree nor while dropping it).
+pub(crate) const MAX_DEPTH: usize = 64;
+
+/// A parsed document and whether anything followed it.
+pub(crate) struct Document {
+    pub root: Node,
+    /// True when content followed the first document (`...`, a second `---`); it is ignored.
+    pub trailing: bool,
+}
+
 /// Parse the first YAML document of `src`.
-pub(crate) fn parse_yaml(src: &str) -> Result<Node, String> {
+pub(crate) fn parse_yaml(src: &str) -> Result<Document, String> {
     let mut stack: Vec<Frame> = Vec::new();
     let mut root: Option<Node> = None;
+    let mut ended = false;
+    let mut trailing = false;
     for item in Parser::new_from_str(src) {
         let (event, _) = item.map_err(|e| e.to_string())?;
+        if ended {
+            if !matches!(event, Event::StreamEnd) {
+                trailing = true;
+            }
+            break;
+        }
         let done = match event {
             Event::Scalar(text, style, _, tag) => Some(Node::Scalar {
                 text: text.into_owned(),
@@ -51,10 +70,16 @@ pub(crate) fn parse_yaml(src: &str) -> Result<Node, String> {
                 tagged: tag.is_some(),
             }),
             Event::SequenceStart(..) => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(format!("nesting deeper than {MAX_DEPTH} levels"));
+                }
                 stack.push(Frame::Seq(Vec::new()));
                 None
             }
             Event::MappingStart(..) => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(format!("nesting deeper than {MAX_DEPTH} levels"));
+                }
                 stack.push(Frame::Map {
                     entries: Vec::new(),
                     key: None,
@@ -70,7 +95,10 @@ pub(crate) fn parse_yaml(src: &str) -> Result<Node, String> {
                 _ => return Err("unbalanced mapping".into()),
             },
             Event::Alias(_) => return Err("YAML aliases are not supported".into()),
-            Event::DocumentEnd => break,
+            Event::DocumentEnd => {
+                ended = true;
+                None
+            }
             _ => None,
         };
         if let Some(node) = done {
@@ -89,7 +117,24 @@ pub(crate) fn parse_yaml(src: &str) -> Result<Node, String> {
             }
         }
     }
-    root.ok_or_else(|| "empty document".to_string())
+    let root = root.ok_or_else(|| "empty document".to_string())?;
+    Ok(Document { root, trailing })
+}
+
+/// Keys that occur more than once in a map, in order of first repetition.
+pub(crate) fn duplicate_keys(map: &[(String, Node)]) -> Vec<String> {
+    let mut seen: Vec<&str> = Vec::new();
+    let mut dups: Vec<String> = Vec::new();
+    for (k, _) in map {
+        if seen.contains(&k.as_str()) {
+            if !dups.contains(k) {
+                dups.push(k.clone());
+            }
+        } else {
+            seen.push(k);
+        }
+    }
+    dups
 }
 
 impl Node {
@@ -188,8 +233,10 @@ mod tests {
     use super::*;
 
     fn res(src: &str) -> Resolved {
-        let n = parse_yaml(&format!("v: {src}\n")).unwrap();
-        let Node::Map(m) = n else { panic!("map") };
+        let doc = parse_yaml(&format!("v: {src}\n")).unwrap();
+        let Node::Map(m) = doc.root else {
+            panic!("map")
+        };
         m[0].1.resolve().unwrap()
     }
 
@@ -222,7 +269,7 @@ mod tests {
 
     #[test]
     fn empty_value_is_null() {
-        let Node::Map(m) = parse_yaml("a:\nb: x\n").unwrap() else {
+        let Node::Map(m) = parse_yaml("a:\nb: x\n").unwrap().root else {
             panic!()
         };
         assert_eq!(m[0].1.resolve(), Some(Resolved::Null));
@@ -230,7 +277,7 @@ mod tests {
 
     #[test]
     fn tree_shapes_and_errors() {
-        let n = parse_yaml("a: [1, 2]\nb: {c: d}\n").unwrap();
+        let n = parse_yaml("a: [1, 2]\nb: {c: d}\n").unwrap().root;
         let Node::Map(m) = n else { panic!() };
         assert_eq!(m.len(), 2);
         assert_eq!(m[0].1.kind(), "list");
@@ -238,5 +285,32 @@ mod tests {
         assert!(parse_yaml("a: [unclosed\n").is_err());
         assert!(parse_yaml("a: &x 1\nb: *x\n").is_err());
         assert!(parse_yaml("").is_err());
+    }
+
+    #[test]
+    fn trailing_content_after_first_document_is_flagged() {
+        assert!(!parse_yaml("a: 1\n").unwrap().trailing);
+        assert!(!parse_yaml("a: 1\n...\n").unwrap().trailing);
+        assert!(parse_yaml("a: 1\n...\nb: 2\n").unwrap().trailing);
+        assert!(parse_yaml("a: 1\n--- # comment\nb: 2\n").unwrap().trailing);
+    }
+
+    #[test]
+    fn deep_nesting_is_an_error_not_a_crash() {
+        let deep = format!("a: {}{}\n", "[".repeat(100_000), "]".repeat(100_000));
+        assert!(parse_yaml(&deep).is_err());
+        let deep_map = format!("a: {}1{}\n", "{b: ".repeat(1000), "}".repeat(1000));
+        assert!(parse_yaml(&deep_map).is_err());
+        let ok = format!("a: {}1{}\n", "[".repeat(10), "]".repeat(10));
+        assert!(parse_yaml(&ok).is_ok());
+    }
+
+    #[test]
+    fn duplicate_keys_are_found() {
+        let Node::Map(m) = parse_yaml("a: 1\nb: 2\na: 3\na: 4\n").unwrap().root else {
+            panic!()
+        };
+        assert_eq!(m.len(), 4);
+        assert_eq!(duplicate_keys(&m), ["a"]);
     }
 }

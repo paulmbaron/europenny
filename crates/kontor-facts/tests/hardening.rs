@@ -58,7 +58,22 @@ fn misspelled_field_names_warn_with_hint() {
 fn bad_header_keeps_sheet_deadline_and_shows_everywhere() {
     let fb = load();
     let report = fb.deadline_report(d("2026-12-04"), 14);
-    assert!(report.unreadable_sheets >= 2);
+    let risky = |id: &str| {
+        report
+            .sheets_with_deadline_risk
+            .iter()
+            .any(|r| r.sheet == id)
+    };
+    assert!(
+        risky("2026-02-12-beispiel-unknown-field"),
+        "misspelled Deadlines"
+    );
+    assert!(risky("2026-02-09-beispiel-no-frontmatter"), "did not load");
+    assert!(
+        !risky("2026-02-13-beispiel-bad-header"),
+        "a bad status is unrelated to deadlines"
+    );
+    assert!(!risky("2026-02-06-beispiel-estimate-no-note"));
     let item = report
         .items
         .iter()
@@ -90,7 +105,13 @@ fn deadline_json_object() {
     let json = serde_json::to_value(load().deadline_report(d("2026-12-04"), 14)).expect("json");
     assert_eq!(json["as_of"], "2026-12-04");
     assert_eq!(json["within_days"], 14);
-    assert!(json["unreadable_sheets"].as_u64().expect("count") >= 2);
+    assert!(
+        json["sheets_with_deadline_risk"]
+            .as_array()
+            .expect("risks")
+            .len()
+            >= 2
+    );
     assert!(json["items"].as_array().expect("items").len() >= 4);
 }
 

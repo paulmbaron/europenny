@@ -28,6 +28,13 @@ pub enum FindingKind {
     LevelResolved,
     /// A newer sheet says `unknown` where an older one had a value.
     UnknownReplaces,
+    /// Equal values where one side has a unit and the other has none.
+    UnitMissing,
+}
+
+/// Render a value on one line: line breaks are shown as ` / `.
+pub(crate) fn one_line(s: &str) -> String {
+    s.replace("\r\n", " / ").replace(['\n', '\r'], " / ")
 }
 
 /// One side of a conflict.
@@ -47,7 +54,13 @@ impl Side {
             .as_deref()
             .map(|u| format!(" {u}"))
             .unwrap_or_default();
-        format!("{} ({} {}{})", self.sheet, self.level, self.value, unit)
+        format!(
+            "{} ({} {}{})",
+            self.sheet,
+            self.level,
+            one_line(&self.value.to_string()),
+            unit
+        )
     }
 }
 

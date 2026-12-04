@@ -10,7 +10,7 @@ use serde::Serialize;
 use crate::check::{Supersession, group_by_key, resolve_key, side, subject_findings};
 use crate::model::{Config, Level, Sheet, SheetType, Status, Value};
 use crate::parse::{Location, parse_sheet};
-use crate::report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet};
+use crate::report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -84,35 +84,77 @@ pub struct DueDeadline {
     pub days_until: i64,
 }
 
-/// Output of `deadlines`: the list plus how much of the data could not be read.
+/// A sheet whose deadlines may be missing or wrong: it did not load, a deadline entry
+/// was dropped, the `deadlines` field is malformed, an unknown field sits in the header
+/// or in a deadline entry (maybe a misspelled `deadlines`, `date` or `done`), or a
+/// duplicate key was found.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeadlineRisk {
+    pub sheet: String,
+    pub path: String,
+    pub subject: Option<String>,
+    pub reasons: Vec<String>,
+}
+
+/// Whether the data folder yielded sheets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum LoadState {
+    Ok,
+    /// No sheet files were found at all.
+    NoneFound,
+    /// Sheet files exist but none could be loaded.
+    NoneReadable,
+}
+
+/// Output of `deadlines`: the list plus the sheets that make it unreliable.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct DeadlineReport {
     pub as_of: NaiveDate,
     pub within_days: i64,
-    /// Number of sheet files with load errors. Their deadlines may be missing or wrong.
-    pub unreadable_sheets: usize,
+    pub load_state: LoadState,
+    pub sheets_loaded: usize,
+    /// Sheets where deadlines may be missing or wrong. Non-empty means: do not trust the list.
+    pub sheets_with_deadline_risk: Vec<DeadlineRisk>,
     pub items: Vec<DueDeadline>,
 }
 
 impl DeadlineReport {
     pub fn render_text(&self) -> String {
         let mut s = String::new();
-        if self.items.is_empty() {
-            let _ = writeln!(
-                s,
-                "nothing overdue or due within {} days of {}",
-                self.within_days, self.as_of
-            );
+        match self.load_state {
+            LoadState::NoneFound => {
+                let _ = writeln!(s, "no sheets found; nothing to report");
+            }
+            LoadState::NoneReadable => {
+                let _ = writeln!(
+                    s,
+                    "sheets were found but none could be read; nothing to report"
+                );
+            }
+            _ => {
+                if self.items.is_empty() {
+                    let _ = writeln!(
+                        s,
+                        "nothing overdue or due within {} days of {}",
+                        self.within_days, self.as_of
+                    );
+                }
+            }
         }
         for d in &self.items {
             let _ = writeln!(s, "{}", d.render_line());
         }
-        if self.unreadable_sheets > 0 {
+        if !self.sheets_with_deadline_risk.is_empty() {
             let _ = writeln!(
                 s,
-                "warning: {} sheet(s) had load errors, deadlines may be missing; run `kontor facts check`",
-                self.unreadable_sheets
+                "warning: deadlines may be missing from {} sheet(s); run `kontor facts check`:",
+                self.sheets_with_deadline_risk.len()
             );
+            for r in &self.sheets_with_deadline_risk {
+                let _ = writeln!(s, "  {} ({})", r.sheet, r.reasons.join("; "));
+            }
         }
         s
     }
@@ -186,13 +228,27 @@ impl SubjectCard {
             let _ = writeln!(
                 s,
                 "  {} = {}{} [{}; {}; {}{flags}]",
-                f.key, f.value, unit, f.level, f.sheet, date
+                f.key,
+                one_line(&f.value.to_string()),
+                unit,
+                f.level,
+                f.sheet,
+                date
             );
             for c in &f.competing {
+                let cunit = c
+                    .unit
+                    .as_deref()
+                    .map(|u| format!(" {u}"))
+                    .unwrap_or_default();
                 let _ = writeln!(
                     s,
-                    "      competing: {} = {} [{}; {}]",
-                    f.key, c.value, c.level, c.sheet
+                    "      competing: {} = {}{} [{}; {}]",
+                    f.key,
+                    one_line(&c.value.to_string()),
+                    cunit,
+                    c.level,
+                    c.sheet
                 );
             }
             if let Some(u) = &f.newer_unknown {
@@ -205,7 +261,7 @@ impl SubjectCard {
         if !self.refs.is_empty() {
             let _ = writeln!(s, "refs:");
             for r in &self.refs {
-                let _ = writeln!(s, "  {} = {} [{}]", r.key, r.value, r.sheet);
+                let _ = writeln!(s, "  {} = {} [{}]", r.key, one_line(&r.value), r.sheet);
             }
         }
         if !self.open_deadlines.is_empty() {
@@ -283,6 +339,7 @@ impl DueDeadline {
 pub struct FactBase {
     sheets: Vec<Sheet>,
     load_issues: Vec<Finding>,
+    deadline_risks: Vec<DeadlineRisk>,
     sheets_dir: String,
     data_dir: Option<PathBuf>,
 }
@@ -297,6 +354,7 @@ impl FactBase {
         }
         let mut sheets = Vec::new();
         let mut issues = Vec::new();
+        let mut risks: Vec<DeadlineRisk> = Vec::new();
         for vault_dir in sorted_entries(data_dir)? {
             let vault = file_name(&vault_dir);
             if !vault_dir.is_dir() || is_hidden(&vault) {
@@ -307,36 +365,75 @@ impl FactBase {
                 continue;
             }
             let mut files = Vec::new();
-            collect_md(&sheets_path, &mut files)?;
+            collect_md(&sheets_path, &mut files, 0)?;
             for file in files {
-                let name = file_name(&file);
-                let stem = name[..name.len() - 3].to_string();
+                let stem = file
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
                 let rel = rel_path(data_dir, &file);
                 let loc = Location {
                     vault: &vault,
                     file_stem: &stem,
                     rel_path: &rel,
                 };
-                match std::fs::read_to_string(&file) {
-                    Ok(text) => {
-                        let parsed = parse_sheet(&text, &loc, cfg);
-                        issues.extend(parsed.issues);
-                        sheets.extend(parsed.sheet);
+                let text = match std::fs::read(&file) {
+                    Ok(bytes) => match String::from_utf8(bytes) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            issues.push(Finding::structure(
+                                Severity::Error,
+                                &stem,
+                                &rel,
+                                None,
+                                None,
+                                "file is not valid UTF-8; invalid bytes were replaced".into(),
+                            ));
+                            String::from_utf8_lossy(e.as_bytes()).into_owned()
+                        }
+                    },
+                    Err(e) => {
+                        issues.push(Finding::structure(
+                            Severity::Error,
+                            &stem,
+                            &rel,
+                            None,
+                            None,
+                            format!("cannot read file: {e}"),
+                        ));
+                        risks.push(DeadlineRisk {
+                            sheet: stem.clone(),
+                            path: rel.clone(),
+                            subject: None,
+                            reasons: vec!["sheet did not load".to_string()],
+                        });
+                        continue;
                     }
-                    Err(e) => issues.push(Finding::structure(
-                        Severity::Error,
-                        &stem,
-                        &rel,
-                        None,
-                        None,
-                        format!("cannot read file: {e}"),
-                    )),
+                };
+                let parsed = parse_sheet(&text, &loc, cfg);
+                if !parsed.deadline_risks.is_empty() {
+                    let (id, subject) = match &parsed.sheet {
+                        Some(s) => (s.id.clone(), Some(s.subject.clone())),
+                        None => (
+                            stem.clone(),
+                            parsed.issues.iter().find_map(|f| f.subject.clone()),
+                        ),
+                    };
+                    risks.push(DeadlineRisk {
+                        sheet: id,
+                        path: rel.clone(),
+                        subject,
+                        reasons: parsed.deadline_risks,
+                    });
                 }
+                issues.extend(parsed.issues);
+                sheets.extend(parsed.sheet);
             }
         }
         Ok(FactBase {
             sheets,
             load_issues: issues,
+            deadline_risks: risks,
             sheets_dir: cfg.sheets_dir().to_string(),
             data_dir: Some(data_dir.to_path_buf()),
         })
@@ -347,9 +444,56 @@ impl FactBase {
         FactBase {
             sheets,
             load_issues,
+            deadline_risks: Vec::new(),
             sheets_dir: Config::default().sheets_dir().to_string(),
             data_dir: None,
         }
+    }
+
+    /// Attach deadline risks to a base built with `from_sheets`.
+    pub fn with_deadline_risks(mut self, risks: Vec<DeadlineRisk>) -> Self {
+        self.deadline_risks = risks;
+        self
+    }
+
+    /// Sheets where deadlines may be missing or wrong (see `DeadlineRisk`).
+    pub fn deadline_risks(&self) -> &[DeadlineRisk] {
+        &self.deadline_risks
+    }
+
+    /// Whether sheets were found and loaded.
+    pub fn load_state(&self) -> LoadState {
+        if !self.sheets.is_empty() {
+            LoadState::Ok
+        } else if self.load_issues.is_empty() {
+            LoadState::NoneFound
+        } else {
+            LoadState::NoneReadable
+        }
+    }
+
+    /// A sentence for the empty states, `None` when sheets loaded.
+    pub fn load_state_message(&self) -> Option<String> {
+        match self.load_state() {
+            LoadState::Ok => None,
+            LoadState::NoneFound => Some(format!("no sheets found; {}", self.searched())),
+            LoadState::NoneReadable => Some(format!(
+                "sheets were found but none could be read; {}",
+                self.searched()
+            )),
+        }
+    }
+
+    fn searched(&self) -> String {
+        let place = self
+            .data_dir
+            .as_ref()
+            .map(|d| d.display().to_string().replace('\\', "/"))
+            .unwrap_or_else(|| "<data>".to_string());
+        format!(
+            "searched {place}/<vault>/{}/**/*.md (any case of .md; folders starting with _ or . are skipped)",
+            self.sheets_dir
+        )
     }
 
     pub fn sheets(&self) -> &[Sheet] {
@@ -359,16 +503,6 @@ impl FactBase {
     /// Problems found while loading files (unreadable YAML, bad fields, unknown fields).
     pub fn load_issues(&self) -> &[Finding] {
         &self.load_issues
-    }
-
-    /// Number of sheet files with at least one load error.
-    pub fn unreadable_sheets(&self) -> usize {
-        self.load_issues
-            .iter()
-            .filter(|f| f.severity == Severity::Error)
-            .filter_map(|f| f.path.as_deref())
-            .collect::<HashSet<_>>()
-            .len()
     }
 
     fn subject_sheets(&self, subject: &str) -> Vec<&Sheet> {
@@ -443,12 +577,7 @@ impl FactBase {
     /// Run all integrity rules. Findings are sorted for stable output.
     pub fn check(&self) -> Report {
         let mut findings = self.structure_findings();
-        if self.sheets.is_empty() {
-            let place = self
-                .data_dir
-                .as_ref()
-                .map(|d| d.display().to_string().replace('\\', "/"))
-                .unwrap_or_else(|| "<data>".to_string());
+        if let Some(message) = self.load_state_message() {
             findings.push(Finding {
                 severity: Severity::Warning,
                 kind: FindingKind::Structure,
@@ -458,10 +587,7 @@ impl FactBase {
                 key: None,
                 a: None,
                 b: None,
-                message: format!(
-                    "no sheets found; searched {place}/<vault>/{}/**/*.md (any case of .md; folders starting with _ or . are skipped)",
-                    self.sheets_dir
-                ),
+                message,
             });
         }
         let sup = Supersession::new(&self.sheets);
@@ -633,12 +759,15 @@ impl FactBase {
         out
     }
 
-    /// `deadlines` wrapped with the window and the count of unreadable sheets.
+    /// `deadlines` wrapped with the window, the load state and the sheets whose
+    /// deadlines may be missing.
     pub fn deadline_report(&self, as_of: NaiveDate, within_days: i64) -> DeadlineReport {
         DeadlineReport {
             as_of,
             within_days,
-            unreadable_sheets: self.unreadable_sheets(),
+            load_state: self.load_state(),
+            sheets_loaded: self.sheets.len(),
+            sheets_with_deadline_risk: self.deadline_risks.clone(),
             items: self.deadlines(as_of, within_days),
         }
     }
@@ -711,23 +840,26 @@ fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, FactsError> {
 }
 
 /// All `.md` files (any case) below `dir`, skipping names that start with `_` or `.`.
-fn collect_md(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), FactsError> {
+/// Recursion is capped so a directory loop (symlinks) cannot overflow the stack.
+fn collect_md(dir: &Path, out: &mut Vec<PathBuf>, depth: usize) -> Result<(), FactsError> {
+    if depth > MAX_FOLDER_DEPTH {
+        return Ok(());
+    }
     for p in sorted_entries(dir)? {
         let name = file_name(&p);
         if is_hidden(&name) {
             continue;
         }
         if p.is_dir() {
-            collect_md(&p, out)?;
-        } else if p.is_file()
-            && name.len() > 3
-            && name[name.len() - 3..].eq_ignore_ascii_case(".md")
-        {
+            collect_md(&p, out, depth + 1)?;
+        } else if p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("md")) {
             out.push(p);
         }
     }
     Ok(())
 }
+
+const MAX_FOLDER_DEPTH: usize = 16;
 
 #[cfg(test)]
 mod tests {
@@ -789,16 +921,28 @@ mod tests {
             None,
             "bad".into(),
         );
-        let fb = FactBase::from_sheets(vec![a], vec![bad]);
+        let risk = DeadlineRisk {
+            sheet: "2026-01-01-a-x".into(),
+            path: "v/akten/x.md".into(),
+            subject: Some("s".into()),
+            reasons: vec!["sheet did not load".into()],
+        };
+        let fb = FactBase::from_sheets(vec![a], vec![bad]).with_deadline_risks(vec![risk]);
         let r = fb.deadline_report(d("2026-12-04"), 30);
-        assert_eq!(r.unreadable_sheets, 1);
+        assert_eq!(r.sheets_with_deadline_risk.len(), 1);
         let json = serde_json::to_value(&r).unwrap();
         assert_eq!(json["as_of"], "2026-12-04");
         assert_eq!(json["within_days"], 30);
-        assert_eq!(json["unreadable_sheets"], 1);
+        assert_eq!(
+            json["sheets_with_deadline_risk"][0]["sheet"],
+            "2026-01-01-a-x"
+        );
         assert_eq!(json["items"][0]["sheet_status"], "superseded");
         assert!(r.items[0].render_line().contains("[sheet superseded]"));
-        assert!(r.render_text().contains("1 sheet(s) had load errors"));
+        assert!(
+            r.render_text()
+                .contains("deadlines may be missing from 1 sheet(s)")
+        );
     }
 
     #[test]
@@ -1106,7 +1250,7 @@ mod tests {
         let fb = FactBase::load(tmp.path(), &Config::default()).unwrap();
         let r = fb.deadline_report(d("2026-12-04"), 30);
         assert_eq!(r.items.len(), 1);
-        assert_eq!(r.unreadable_sheets, 1);
+        assert!(r.sheets_with_deadline_risk.is_empty());
         let card = fb.card("s1").unwrap();
         assert_eq!(card.issues.len(), 1);
         assert_eq!(fb.subjects()[0].issues, 1);

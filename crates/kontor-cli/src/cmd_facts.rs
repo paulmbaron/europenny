@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
-use kontor_facts::{Config, FactBase, FactsError};
+use kontor_facts::{Config, FactBase, FactsError, LoadState};
 
 #[derive(Parser)]
 #[command(
@@ -83,7 +83,21 @@ fn exec(cli: Cli) -> Result<i32> {
             Ok(report.exit_code())
         }
         Cmd::Subjects(c) => {
-            let subjects = load(&c)?.subjects();
+            let base = load(&c)?;
+            let subjects = base.subjects();
+            if let Some(msg) = base.load_state_message() {
+                // Nothing loaded is not "all clear": say so (stderr keeps `--json` output clean).
+                eprintln!("kontor facts: {msg}");
+                if c.json {
+                    print_json(&subjects)?;
+                }
+                // Like `check`: nothing found is a warning, nothing readable is an error.
+                return Ok(if base.load_state() == LoadState::NoneFound {
+                    1
+                } else {
+                    2
+                });
+            }
             if c.json {
                 print_json(&subjects)?;
             } else {
@@ -122,8 +136,15 @@ fn exec(cli: Cli) -> Result<i32> {
             } else {
                 print!("{}", report.render_text());
             }
-            // Unreadable sheets mean the list may be incomplete: never exit 0 on that.
-            Ok(if report.unreadable_sheets > 0 { 2 } else { 0 })
+            // The list may be incomplete: 2 when sheets put deadlines at risk, 1 when
+            // there was nothing to read (like `check`), never a silent 0.
+            Ok(if !report.sheets_with_deadline_risk.is_empty() {
+                2
+            } else if report.sheets_loaded == 0 {
+                1
+            } else {
+                0
+            })
         }
     }
 }
@@ -206,22 +227,72 @@ mod tests {
     }
 
     #[test]
-    fn deadlines_exit_nonzero_when_sheets_are_unreadable() {
+    fn deadlines_exit_2_only_when_deadlines_are_at_risk() {
+        let dl = |p: &str| run(&args(&["deadlines", p, "--as-of", "2026-12-04"]));
+        // A misspelled `deadlines` field hides the deadline: risk, exit 2.
+        for typo in ["Deadlines:", "deadline:"] {
+            let tmp = folder(&SHEET.replace("deadlines:", typo));
+            let p = tmp.path().to_string_lossy().into_owned();
+            assert_eq!(dl(&p), 2, "{typo}");
+            assert_eq!(
+                run(&args(&["deadlines", &p, "--as-of", "2026-12-04", "--json"])),
+                2
+            );
+        }
+        // Unrelated problems do not: a bad status fails `check` but not `deadlines`.
         let tmp = folder(&SHEET.replace("status: open", "status: Gone"));
         let p = tmp.path().to_string_lossy().into_owned();
-        assert_eq!(run(&args(&["deadlines", &p, "--as-of", "2026-12-04"])), 2);
-        assert_eq!(
-            run(&args(&["deadlines", &p, "--as-of", "2026-12-04", "--json"])),
-            2
-        );
+        assert_eq!(dl(&p), 0);
+        assert_eq!(run(&args(&["check", &p])), 2);
+        let tmp = folder(&SHEET.replace(
+            "facts: []",
+            "facts:\n  - {key: g, value: 1, level: estimate}",
+        ));
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(dl(&p), 0);
+        // A sheet that did not load is a risk.
+        let tmp = folder("no frontmatter");
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(dl(&p), 2);
+    }
+
+    #[test]
+    fn empty_folder_exits_1_everywhere_that_reports() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(run(&args(&["check", &p])), 1);
+        assert_eq!(run(&args(&["subjects", &p])), 1);
+        assert_eq!(run(&args(&["subjects", &p, "--json"])), 1);
+        assert_eq!(run(&args(&["deadlines", &p, "--as-of", "2026-12-04"])), 1);
+    }
+
+    #[test]
+    fn nothing_readable_is_not_all_clear() {
+        let tmp = folder("no frontmatter");
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(run(&args(&["subjects", &p])), 2);
         assert_eq!(run(&args(&["check", &p])), 2);
     }
 
     #[test]
-    fn empty_folder_check_exits_1() {
-        let tmp = tempfile::tempdir().expect("tempdir");
+    fn odd_file_names_never_panic() {
+        let tmp = folder(SHEET);
+        let dir = tmp.path().join("a/akten");
+        for name in [
+            "Notiz Gr\u{fc}\u{df}",
+            "\u{fc}\u{fc}.md",
+            "x.MD",
+            "a",
+            "\u{1F600}",
+            "m\u{fc}",
+        ] {
+            std::fs::write(dir.join(name), "no frontmatter").expect("write");
+        }
         let p = tmp.path().to_string_lossy().into_owned();
-        assert_eq!(run(&args(&["check", &p])), 1);
+        // Exit 2 because the odd .md files are sheets without frontmatter; the point is: no panic.
+        assert_eq!(run(&args(&["check", &p])), 2);
+        assert_eq!(run(&args(&["subjects", &p])), 0);
+        assert_eq!(run(&args(&["deadlines", &p, "--as-of", "2026-12-04"])), 2);
     }
 
     #[test]

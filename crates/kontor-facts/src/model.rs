@@ -15,15 +15,19 @@ pub enum Level {
     Document,
     User,
     Estimate,
+    /// The sheet gave no level or one that is not recognised. Ranks below `estimate`;
+    /// the sheet carries a structure error. The fact is kept so disagreements still surface.
+    Unknown,
 }
 
 impl Level {
-    /// Higher is stronger: document 3, user 2, estimate 1.
+    /// Higher is stronger: document 3, user 2, estimate 1, unknown 0.
     pub fn rank(self) -> u8 {
         match self {
             Level::Document => 3,
             Level::User => 2,
             Level::Estimate => 1,
+            Level::Unknown => 0,
         }
     }
 
@@ -32,6 +36,7 @@ impl Level {
             Level::Document => "document",
             Level::User => "user",
             Level::Estimate => "estimate",
+            Level::Unknown => "unknown",
         }
     }
 }

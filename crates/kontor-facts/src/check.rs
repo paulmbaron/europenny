@@ -187,27 +187,40 @@ pub(crate) fn resolve_key<'a>(
             newer_unknown: None,
         };
     }
-    let newest_unknown = alive.iter().max_by_key(|c| rank_of(c)).copied();
-    let last_known = cands
-        .iter()
-        .filter(|c| !c.1.value.is_unknown())
-        .max_by_key(|c| rank_of(c))
-        .copied();
-    match (last_known, newest_unknown) {
-        (Some(k), Some(u)) => KeyResolution {
+    // Only unknown values are current. For each, walk back along the supersession chain
+    // to the nearest known predecessor; never take a value that a later sheet in that
+    // chain replaced.
+    let mut best: Option<(Candidate<'a>, Candidate<'a>)> = None; // (known, unknown)
+    for u in &alive {
+        let known_before: Vec<Candidate<'a>> = cands
+            .iter()
+            .filter(|k| !k.1.value.is_unknown() && sup.supersedes(&u.0.id, &k.0.id))
+            .copied()
+            .collect();
+        for k in &known_before {
+            let replaced_in_chain = cands.iter().any(|m| {
+                !std::ptr::eq(m.0, k.0)
+                    && !std::ptr::eq(m.0, u.0)
+                    && sup.supersedes(&m.0.id, &k.0.id)
+                    && sup.supersedes(&u.0.id, &m.0.id)
+            });
+            if replaced_in_chain {
+                continue;
+            }
+            if best.is_none_or(|(b, _)| rank_of(k) > rank_of(&b)) {
+                best = Some((*k, *u));
+            }
+        }
+    }
+    match best {
+        Some((k, u)) => KeyResolution {
             winner: Some(k),
             alive_known,
             competing: Vec::new(),
             newer_unknown: Some(u),
         },
-        (None, u) => KeyResolution {
-            winner: u,
-            alive_known,
-            competing: Vec::new(),
-            newer_unknown: None,
-        },
-        (Some(k), None) => KeyResolution {
-            winner: Some(k),
+        None => KeyResolution {
+            winner: alive.iter().max_by_key(|c| rank_of(c)).copied(),
             alive_known,
             competing: Vec::new(),
             newer_unknown: None,
@@ -228,7 +241,25 @@ pub(crate) fn subject_findings(
         for i in 0..alive.len() {
             for j in (i + 1)..alive.len() {
                 let (x, y) = (&alive[i], &alive[j]);
-                if std::ptr::eq(x.0, y.0) || agree(x.1, y.1) {
+                if std::ptr::eq(x.0, y.0) {
+                    continue;
+                }
+                if x.1.value == y.1.value && x.1.unit.is_some() != y.1.unit.is_some() {
+                    let (a, b) = if x.0.id <= y.0.id { (x, y) } else { (y, x) };
+                    out.push(Finding {
+                        severity: Severity::Warning,
+                        kind: FindingKind::UnitMissing,
+                        sheet: a.0.id.clone(),
+                        path: Some(a.0.path.clone()),
+                        subject: Some(subject.to_string()),
+                        key: Some(key.to_string()),
+                        a: Some(side(a)),
+                        b: Some(side(b)),
+                        message: "same value, but only one sheet gives a unit".to_string(),
+                    });
+                    continue;
+                }
+                if agree(x.1, y.1) {
                     continue;
                 }
                 let unit_only = x.1.value == y.1.value;
@@ -434,7 +465,7 @@ pub(crate) mod tests {
             sheet(B, &[], &["{key: k, value: 12, unit: years, level: user}"]),
         ];
         assert_eq!(run(&s)[0].kind, FindingKind::LevelResolved);
-        // A missing unit does not contradict a unit.
+        // A missing unit against a unit, same value: a warning, not an error.
         let s = [
             sheet(A, &[], &["{key: k, value: 12, level: document}"]),
             sheet(
@@ -443,7 +474,52 @@ pub(crate) mod tests {
                 &["{key: k, value: 12, unit: months, level: document}"],
             ),
         ];
-        assert!(run(&s).is_empty());
+        let f = run(&s);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FindingKind::UnitMissing);
+        assert_eq!(f[0].severity, Severity::Warning);
+    }
+
+    #[test]
+    fn walk_back_takes_nearest_known_predecessor() {
+        // A 100 document; B supersedes A with 200 user; C supersedes B with unknown.
+        let s = [
+            sheet(A, &[], &["{key: rate, value: 100, level: document}"]),
+            sheet(B, &[A], &["{key: rate, value: 200, level: user}"]),
+            sheet(C, &[B], &["{key: rate, value: unknown, level: document}"]),
+        ];
+        let sup = Supersession::new(&s);
+        let refs: Vec<&Sheet> = s.iter().collect();
+        let g = group_by_key(&refs);
+        let r = resolve_key(&g["rate"], &sup);
+        let w = r.winner.unwrap();
+        assert_eq!(w.0.id, B);
+        assert_eq!(w.1.value.to_string(), "200");
+        assert_eq!(r.newer_unknown.unwrap().0.id, C);
+        let f = run(&s);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FindingKind::UnknownReplaces);
+        assert_eq!(f[0].b.as_ref().unwrap().sheet, B);
+    }
+
+    #[test]
+    fn unknown_level_is_kept_and_still_conflicts() {
+        use crate::model::Level;
+        let mut a = sheet(A, &[], &["{key: k, value: 1, level: document}"]);
+        a.facts[0].level = Level::Unknown;
+        let b = sheet(B, &[], &["{key: k, value: 2, level: estimate, note: n}"]);
+        let f = run(&[a.clone(), b]);
+        // Unknown ranks below estimate: a warning that the estimate wins.
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FindingKind::LevelResolved);
+        assert_eq!(f[0].a.as_ref().unwrap().sheet, B);
+        // Two unknown-level facts that disagree are an error.
+        let mut c = sheet(C, &[], &["{key: k, value: 3, level: document}"]);
+        c.facts[0].level = Level::Unknown;
+        let f = run(&[a, c]);
+        assert_eq!(f[0].kind, FindingKind::Conflict);
+        assert_eq!(Level::Unknown.rank(), 0);
+        assert_eq!(serde_json::to_value(Level::Unknown).unwrap(), "unknown");
     }
 
     #[test]

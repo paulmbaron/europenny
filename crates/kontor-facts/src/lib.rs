@@ -32,8 +32,8 @@ mod report;
 mod yaml;
 
 pub use base::{
-    CardFact, CardRef, DeadlineEntry, DeadlineReport, DueDeadline, FactBase, FactsError, SheetRef,
-    SubjectCard, SubjectSummary,
+    CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
+    FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
 pub use model::{Config, Deadline, Fact, Level, Reviewed, Sheet, SheetType, Status, Value};
 pub use parse::{Location, Parsed, parse_iso_date, parse_sheet, split_frontmatter, valid_key};

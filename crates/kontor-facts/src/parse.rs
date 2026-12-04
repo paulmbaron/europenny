@@ -9,7 +9,7 @@ use chrono::NaiveDate;
 
 use crate::model::{Config, Deadline, Fact, Level, Reviewed, Sheet, SheetType, Status, Value};
 use crate::report::{Finding, Severity};
-use crate::yaml::{Node, Resolved, parse_yaml};
+use crate::yaml::{Node, Resolved, duplicate_keys, parse_yaml};
 
 const HEADER_FIELDS: &[&str] = &[
     "id",
@@ -53,6 +53,9 @@ pub struct Location<'a> {
 pub struct Parsed {
     pub sheet: Option<Sheet>,
     pub issues: Vec<Finding>,
+    /// Reasons why deadlines of this sheet may be missing or wrong. Empty when none.
+    /// A sheet that did not load always has at least one.
+    pub deadline_risks: Vec<String>,
 }
 
 struct Ctx<'a> {
@@ -60,9 +63,95 @@ struct Ctx<'a> {
     path: &'a str,
     subject: Option<String>,
     issues: Vec<Finding>,
+    risks: Vec<String>,
 }
 
 impl Ctx<'_> {
+    /// Note that deadlines of this sheet may be missing or wrong.
+    fn risk(&mut self, reason: impl Into<String>) {
+        let r = reason.into();
+        if !self.risks.contains(&r) {
+            self.risks.push(r);
+        }
+    }
+
+    fn done(self, sheet: Option<Sheet>) -> Parsed {
+        let mut risks = self.risks;
+        if sheet.is_none() && risks.is_empty() {
+            risks.push("sheet did not load".to_string());
+        }
+        Parsed {
+            sheet,
+            issues: self.issues,
+            deadline_risks: risks,
+        }
+    }
+
+    /// Report duplicate keys of a map. For single-valued fields only the first is used;
+    /// the list fields `facts` and `deadlines` are read from every occurrence.
+    fn duplicates(&mut self, map: &[(String, Node)], what: &str) {
+        for k in duplicate_keys(map) {
+            let effect = if matches!(k.as_str(), "facts" | "deadlines") {
+                "all occurrences are read"
+            } else {
+                "only the first is used"
+            };
+            self.err(Some(&k), format!("duplicate key `{k}` in {what}; {effect}"));
+            self.risk(format!("duplicate key `{k}` in {what}"));
+        }
+    }
+
+    /// Warn where YAML cut a plain scalar at ` #` (a likely drafting slip).
+    fn comment_warnings(&mut self, front: &str) {
+        let mut block_indent: Option<usize> = None;
+        let mut fact_key: Option<String> = None;
+        for (n, raw) in front.lines().enumerate() {
+            let line = raw.trim_end();
+            let t = line.trim_start();
+            let indent = line.len() - t.len();
+            if let Some(bi) = block_indent {
+                if t.is_empty() || indent > bi {
+                    continue;
+                }
+                block_indent = None;
+            }
+            if t.is_empty() || t.starts_with('#') {
+                continue;
+            }
+            if indent == 0 && !t.starts_with('-') {
+                fact_key = None;
+            }
+            if let Some(k) = field_value(t, "key") {
+                fact_key = Some(k);
+            }
+            if matches!(
+                t.rsplit(' ').next(),
+                Some("|" | "|-" | "|+" | ">" | ">-" | ">+")
+            ) {
+                block_indent = Some(indent);
+            }
+            let Some(cut) = comment_start(line) else {
+                continue;
+            };
+            let before = line[..cut].trim_end();
+            let closed = before.ends_with(['}', ']', '"', '\'']);
+            let Some((field, value)) = split_field(before) else {
+                continue;
+            };
+            if value.is_empty() || closed || value.starts_with(['|', '>', '&', '*', '!']) {
+                continue;
+            }
+            let key = fact_key.clone();
+            self.warn(
+                key.as_deref(),
+                format!(
+                    "frontmatter line {}: the text after `#` in `{field}` was treated as a comment; quote the value if the `#` belongs to it",
+                    n + 1
+                ),
+            );
+        }
+    }
+
     fn push(&mut self, sev: Severity, key: Option<&str>, msg: impl Into<String>) {
         self.issues.push(Finding::structure(
             sev,
@@ -81,13 +170,7 @@ impl Ctx<'_> {
     }
 
     /// Warn about field names that are not in the schema, with a hint when close.
-    fn unknown_fields(
-        &mut self,
-        map: &[(String, Node)],
-        known: &[&str],
-        what: &str,
-        key: Option<&str>,
-    ) {
+    fn unknown_fields(&mut self, map: &[(String, Node)], known: &[&str], what: &str, risky: bool) {
         for (name, _) in map {
             if known.contains(&name.as_str()) {
                 continue;
@@ -96,11 +179,75 @@ impl Ctx<'_> {
                 .map(|k| format!(" (did you mean `{k}`?)"))
                 .unwrap_or_default();
             self.warn(
-                key,
+                None,
                 format!("unknown field `{name}` in {what}; it is ignored{hint}"),
             );
+            if risky {
+                self.risk(format!("unknown field `{name}` in {what}"));
+            }
         }
     }
+}
+
+/// Byte offset of a ` #` comment start outside quotes, if any. A quote only opens a
+/// quoted scalar at the start of a value, so an apostrophe inside a word is ignored.
+fn comment_start(line: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut prev: Option<char> = None; // previous character
+    let mut last_sig: Option<char> = None; // previous non-blank character
+    for (i, c) in line.char_indices() {
+        match quote {
+            Some(q) => {
+                if q == '"' && c == '\\' && !escaped {
+                    escaped = true;
+                } else {
+                    if c == q && !escaped {
+                        quote = None;
+                    }
+                    escaped = false;
+                }
+            }
+            None => {
+                let opens = matches!(last_sig, None | Some(':' | ',' | '[' | '{' | '-'));
+                if (c == '"' || c == '\'') && opens {
+                    quote = Some(c);
+                } else if c == '#' && prev.is_some_and(char::is_whitespace) {
+                    return Some(i);
+                }
+            }
+        }
+        prev = Some(c);
+        if !c.is_whitespace() {
+            last_sig = Some(c);
+        }
+    }
+    None
+}
+
+/// Split `- field: value` or `field: value` at the first `: `. The value may be empty.
+fn split_field(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start().trim_start_matches("- ").trim_start();
+    let s = s.trim_start_matches('{').trim_start();
+    let p = s.find(": ").or_else(|| s.strip_suffix(':').map(str::len))?;
+    let field = s[..p].trim();
+    let value = s[p + 1..].trim();
+    (!field.is_empty()).then_some((field, value))
+}
+
+/// The value of `name:` on a block or flow line, up to `,`, `}` or the end.
+fn field_value(t: &str, name: &str) -> Option<String> {
+    let t = t
+        .trim_start_matches("- ")
+        .trim_start()
+        .trim_start_matches('{');
+    let rest = t.trim_start().strip_prefix(name)?.strip_prefix(':')?;
+    let v = rest
+        .split([',', '}'])
+        .next()?
+        .trim()
+        .trim_matches(['"', '\'']);
+    (!v.is_empty()).then(|| v.to_string())
 }
 
 fn levenshtein(a: &str, b: &str) -> usize {
@@ -157,12 +304,13 @@ pub fn parse_iso_date(s: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(s, "%Y-%m-%d").ok()
 }
 
-/// Fact keys and subjects: lowercase letters, digits, `_`, `-`, `.`.
+/// Fact keys and subjects: lowercase letters (Unicode allowed, so `miete-müller` is
+/// fine), ASCII digits, `_`, `-`, `.`. Upper case and spaces are not allowed.
 pub fn valid_key(key: &str) -> bool {
     !key.is_empty()
         && key
             .chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'))
+            .all(|c| c.is_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '-' | '.'))
 }
 
 fn parse_level(s: &str, cfg: &Config) -> Option<Level> {
@@ -248,31 +396,30 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         path: loc.rel_path,
         subject: None,
         issues: Vec::new(),
+        risks: Vec::new(),
     };
     let Some((front, body)) = split_frontmatter(text) else {
         cx.err(None, "no YAML frontmatter between `---` lines");
-        return Parsed {
-            sheet: None,
-            issues: cx.issues,
-        };
+        return cx.done(None);
     };
-    let node = match parse_yaml(front) {
-        Ok(n) => n,
+    let doc = match parse_yaml(front) {
+        Ok(d) => d,
         Err(e) => {
             cx.subject = guess_subject(front);
             cx.err(None, format!("frontmatter is not valid YAML: {e}"));
-            return Parsed {
-                sheet: None,
-                issues: cx.issues,
-            };
+            return cx.done(None);
         }
     };
-    let Node::Map(map) = node else {
+    if doc.trailing {
+        cx.err(
+            None,
+            "content after the end of the first YAML document in the frontmatter (`...` or a second `---`) is ignored",
+        );
+        cx.risk("content after the first YAML document is ignored");
+    }
+    let Node::Map(map) = doc.root else {
         cx.err(None, "frontmatter is not a map");
-        return Parsed {
-            sheet: None,
-            issues: cx.issues,
-        };
+        return cx.done(None);
     };
 
     // Subject first: without it the sheet cannot be placed anywhere.
@@ -283,10 +430,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
                 None,
                 "missing required field `subject`; the sheet cannot be placed and is not loaded",
             );
-            return Parsed {
-                sheet: None,
-                issues: cx.issues,
-            };
+            return cx.done(None);
         }
     };
     cx.subject = Some(subject.clone());
@@ -312,7 +456,9 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         );
     }
 
-    cx.unknown_fields(&map, HEADER_FIELDS, "the header", None);
+    cx.duplicates(&map, "the header");
+    cx.unknown_fields(&map, HEADER_FIELDS, "the header", true);
+    cx.comment_warnings(front);
 
     let title = req_text(&mut cx, &map, "title");
     let vault = match get(&map, "vault").and_then(text_of) {
@@ -418,6 +564,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
     match get(&map, "refs") {
         None => {}
         Some(Node::Map(m)) => {
+            cx.duplicates(m, "refs");
             for (k, v) in m {
                 match v.raw() {
                     Some(t) if !t.is_empty() => {
@@ -432,33 +579,21 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         Some(_) => cx.err(None, "field `refs` must be a map"),
     }
 
-    let facts = match get(&map, "facts") {
-        None => {
-            cx.err(
-                None,
-                "missing required field `facts` (use `facts: []` for none)",
-            );
-            Vec::new()
-        }
-        Some(Node::Seq(items)) => parse_facts(items, &mut cx, cfg),
-        Some(_) => {
-            cx.err(None, "field `facts` must be a list");
-            Vec::new()
-        }
-    };
-    let deadlines = match get(&map, "deadlines") {
-        None => Vec::new(),
-        Some(Node::Seq(items)) => items
-            .iter()
-            .enumerate()
-            .filter_map(|(i, n)| parse_deadline(n, i, &mut cx))
-            .collect(),
-        Some(n) if matches!(n.resolve(), Some(Resolved::Null)) => Vec::new(),
-        Some(_) => {
-            cx.err(None, "field `deadlines` must be a list");
-            Vec::new()
-        }
-    };
+    // List fields: every occurrence of a repeated field is read, so nothing is lost.
+    let fact_items = list_items(&mut cx, &map, "facts", false);
+    if fact_items.is_none() {
+        cx.err(
+            None,
+            "missing required field `facts` (use `facts: []` for none)",
+        );
+    }
+    let facts = parse_facts(&fact_items.unwrap_or_default(), &mut cx, cfg);
+    let deadlines: Vec<Deadline> = list_items(&mut cx, &map, "deadlines", true)
+        .unwrap_or_default()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, n)| parse_deadline(n, i, &mut cx))
+        .collect();
 
     let sheet = Sheet {
         id,
@@ -482,10 +617,33 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         body: body.trim().to_string(),
         path: loc.rel_path.to_string(),
     };
-    Parsed {
-        sheet: Some(sheet),
-        issues: cx.issues,
+    cx.done(Some(sheet))
+}
+
+/// The entries of every occurrence of a list field. `None` when the field is absent.
+/// A malformed field is an error (and a deadline risk when `risky`).
+fn list_items(
+    cx: &mut Ctx<'_>,
+    map: &[(String, Node)],
+    name: &str,
+    risky: bool,
+) -> Option<Vec<Node>> {
+    let mut found = false;
+    let mut items: Vec<Node> = Vec::new();
+    for (k, v) in map.iter().filter(|(k, _)| k == name) {
+        found = true;
+        match v {
+            Node::Seq(list) => items.extend(list.iter().cloned()),
+            n if matches!(n.resolve(), Some(Resolved::Null)) => {}
+            _ => {
+                cx.err(Some(k), format!("field `{name}` must be a list"));
+                if risky {
+                    cx.risk(format!("field `{name}` is malformed"));
+                }
+            }
+        }
     }
+    found.then_some(items)
 }
 
 fn parse_facts(items: &[Node], cx: &mut Ctx<'_>, cfg: &Config) -> Vec<Fact> {
@@ -516,7 +674,8 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
         );
         return None;
     };
-    cx.unknown_fields(m, FACT_FIELDS, &format!("facts[{idx}]"), None);
+    cx.unknown_fields(m, FACT_FIELDS, &format!("facts[{idx}]"), false);
+    cx.duplicates(m, &format!("facts[{idx}]"));
     let Some(key) = get(m, "key").and_then(text_of) else {
         cx.err(
             None,
@@ -545,6 +704,10 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
             cx.err(k, "fact has an empty `value`; the entry is ignored");
             return None;
         }
+        Some(Resolved::Text(s)) if s.is_empty() => {
+            cx.err(k, "fact has an empty `value`; the entry is ignored");
+            return None;
+        }
         Some(Resolved::Num(mut d)) => {
             if unit.as_deref().is_some_and(is_currency) && d.scale() < 2 {
                 d.rescale(2);
@@ -566,14 +729,17 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
     };
     let level = match get(m, "level").and_then(text_of) {
         None => {
-            cx.err(k, "fact has no `level`; the entry is ignored");
-            return None;
+            cx.err(k, "fact has no `level`; it is kept with the lowest rank");
+            Level::Unknown
         }
         Some(s) => match parse_level(&s, cfg) {
             Some(l) => l,
             None => {
-                cx.err(k, format!("unknown level `{s}`; the entry is ignored"));
-                return None;
+                cx.err(
+                    k,
+                    format!("unknown level `{s}`; the fact is kept with the lowest rank"),
+                );
+                Level::Unknown
             }
         },
     };
@@ -593,14 +759,17 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
 fn parse_deadline(item: &Node, idx: usize, cx: &mut Ctx<'_>) -> Option<Deadline> {
     let Node::Map(m) = item else {
         cx.err(None, format!("deadlines[{idx}] is not a map"));
+        cx.risk(format!("deadlines[{idx}] was dropped"));
         return None;
     };
-    cx.unknown_fields(m, DEADLINE_FIELDS, &format!("deadlines[{idx}]"), None);
+    cx.unknown_fields(m, DEADLINE_FIELDS, &format!("deadlines[{idx}]"), true);
+    cx.duplicates(m, &format!("deadlines[{idx}]"));
     let Some(date) = get(m, "date").and_then(date_of) else {
         cx.err(
             None,
             format!("deadlines[{idx}] needs an ISO `date`; the entry is ignored"),
         );
+        cx.risk(format!("deadlines[{idx}] was dropped"));
         return None;
     };
     let what = match get(m, "what").and_then(text_of) {
