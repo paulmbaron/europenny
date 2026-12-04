@@ -616,6 +616,20 @@ dependencies = [
  "saphyr-parser",
  "serde",
  "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "kontor-intake"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "kontor-bank",
+ "kontor-facts",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
 ]

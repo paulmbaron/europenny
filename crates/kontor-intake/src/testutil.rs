@@ -1,0 +1,86 @@
+//! Test helpers: the synthetic fixtures, temp copies of them and a digest of
+//! a whole folder tree.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use kontor_bank::{Profile, Store, Transaction, parse_csv};
+
+pub fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+}
+
+/// Copy a folder tree.
+pub fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).unwrap();
+        }
+    }
+}
+
+/// A temp copy of `fixtures/data` with `fixtures/intake/eingang` as its inbox.
+pub fn data_copy() -> tempfile::TempDir {
+    let tmp = tempfile::tempdir().unwrap();
+    copy_tree(&fixtures().join("data"), tmp.path());
+    copy_tree(
+        &fixtures().join("intake").join("eingang"),
+        &tmp.path().join("eingang"),
+    );
+    tmp
+}
+
+/// A synthetic draft from `fixtures/intake/drafts`.
+pub fn draft(name: &str) -> String {
+    std::fs::read_to_string(fixtures().join("intake").join("drafts").join(name)).unwrap()
+}
+
+/// Every path under `root` (folders too) with the SHA-256 of each file's
+/// content: equal digests mean a byte-identical tree.
+pub fn tree_digest(root: &Path) -> BTreeMap<String, String> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        entries.sort();
+        for p in entries {
+            let rel = p
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            if p.is_dir() {
+                out.insert(format!("{rel}/"), String::new());
+                walk(root, &p, out);
+            } else {
+                out.insert(rel, kontor_facts::sha256_file(&p).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out);
+    out
+}
+
+/// The bookings of both synthetic bank exports.
+pub fn fixture_bookings() -> Vec<Transaction> {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("kontor.db");
+    let profile = Profile::builtin("c24").unwrap();
+    let mut store = Store::open(&db).unwrap();
+    for (name, at) in [
+        ("c24-2025-10-to-2026-08.csv", "2026-09-01T07:00:00Z"),
+        ("c24-2026-07-to-2026-11.csv", "2026-12-01T07:00:00Z"),
+    ] {
+        let bytes = std::fs::read(fixtures().join("bank").join(name)).unwrap();
+        let rows = parse_csv(&bytes, &profile).unwrap();
+        store.import(&rows, name, at).unwrap();
+    }
+    store.transactions(None, None).unwrap()
+}

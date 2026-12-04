@@ -1,0 +1,78 @@
+//! Where the data folder and its inbox are, and how sheets are read.
+
+use std::path::{Path, PathBuf};
+
+use kontor_facts::{Config, FactBase};
+
+use crate::error::IntakeError;
+
+/// Settings of the intake: the data folder, the inbox folder name inside it and
+/// the facts crate's parse settings (sheets folder, user aliases).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntakeConfig {
+    pub data_dir: PathBuf,
+    /// Name of the inbox folder inside the data folder; default `eingang`.
+    pub inbox_dir: String,
+    pub facts: Config,
+}
+
+impl IntakeConfig {
+    /// Defaults: inbox `eingang`, sheets in `akten`, no user alias.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        IntakeConfig {
+            data_dir: data_dir.into(),
+            inbox_dir: "eingang".to_string(),
+            facts: Config::default(),
+        }
+    }
+
+    pub fn with_inbox_dir(mut self, name: &str) -> Self {
+        self.inbox_dir = name.to_string();
+        self
+    }
+
+    pub fn with_facts(mut self, facts: Config) -> Self {
+        self.facts = facts;
+        self
+    }
+
+    /// `<data>/<inbox>`.
+    pub fn inbox_path(&self) -> PathBuf {
+        self.data_dir.join(&self.inbox_dir)
+    }
+
+    /// Load all sheets with the real loader.
+    pub fn load_base(&self) -> Result<FactBase, IntakeError> {
+        self.require_data()?;
+        Ok(FactBase::load(&self.data_dir, &self.facts)?)
+    }
+
+    /// An error when the data folder does not exist.
+    pub fn require_data(&self) -> Result<&Path, IntakeError> {
+        if self.data_dir.is_dir() {
+            Ok(&self.data_dir)
+        } else {
+            Err(IntakeError::DataNotFound(self.data_dir.clone()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_and_paths() {
+        let c = IntakeConfig::new("d")
+            .with_inbox_dir("inbox")
+            .with_facts(Config::default().with_sheets_dir("papiere"));
+        assert_eq!(c.inbox_path(), Path::new("d").join("inbox"));
+        assert_eq!(c.facts.sheets_dir(), "papiere");
+        assert!(matches!(c.load_base(), Err(IntakeError::DataNotFound(_))));
+        let tmp = tempfile::tempdir().unwrap();
+        let c = IntakeConfig::new(tmp.path());
+        assert_eq!(c.inbox_dir, "eingang");
+        assert!(c.require_data().is_ok());
+        assert_eq!(c.load_base().unwrap().sheets().len(), 0);
+    }
+}

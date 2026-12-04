@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kontor-facts", "crates/kontor-bank", "crates/kontor-mcp", "crates/kontor-cli"]
+members = ["crates/kontor-facts", "crates/kontor-bank", "crates/kontor-intake", "crates/kontor-mcp", "crates/kontor-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -12,4 +12,8 @@ repository = "https://github.com/pmb0ss/kontor"
 # MCP server. Optimise that one crate in debug builds too (tests included);
 # everything else stays at opt-level 0, so build time and memory barely move.
 [profile.dev.package.kontor-bank]
+opt-level = 3
+
+# Hashing inbox files and originals: a few MB of photos per document.
+[profile.dev.package.sha2]
 opt-level = 3
