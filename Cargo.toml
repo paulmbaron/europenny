@@ -7,3 +7,9 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/pmb0ss/kontor"
+
+# Series detection is the hot path of every bank-backed command and of the
+# MCP server. Optimise that one crate in debug builds too (tests included);
+# everything else stays at opt-level 0, so build time and memory barely move.
+[profile.dev.package.kontor-bank]
+opt-level = 3

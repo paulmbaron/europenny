@@ -167,7 +167,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
-use crate::date::Date;
+use crate::date::{Date, days_in_month};
 use crate::model::{Direction, Transaction, TxKind};
 use crate::normalize::{
     has_digit_token, normalize_iban, normalize_payee, payee_parts, purpose_shape, tokens_match,
@@ -372,6 +372,106 @@ impl Schedule {
     }
 }
 
+/// Day numbers of a set of booking dates and of the first day of every
+/// month a schedule can put a slot in, so that scoring a schedule needs no
+/// calendar arithmetic. Gives the same deviations as [`Schedule::nearest`].
+struct DayTable {
+    /// Per date: days since the epoch and month index.
+    days: Vec<(i64, i64)>,
+    /// Month index of the first entry of `months`.
+    first_month: i64,
+    /// Per month from `first_month`: epoch day of the 1st and month length.
+    months: Vec<(i64, i64)>,
+}
+
+/// Months a slot can lie before or after the month of a booking: a slot of a
+/// period of `p` months is at most `2p - 1` months before and `p` after.
+const TABLE_MARGIN: i64 = 24;
+
+impl DayTable {
+    fn new(dates: &[Date]) -> DayTable {
+        let days: Vec<(i64, i64)> = dates
+            .iter()
+            .map(|d| (d.epoch_days(), d.month_index()))
+            .collect();
+        let lo = days.iter().map(|d| d.1).min().unwrap_or(0) - TABLE_MARGIN;
+        let hi = days.iter().map(|d| d.1).max().unwrap_or(0) + TABLE_MARGIN;
+        let months = (lo..=hi)
+            .map(|m| {
+                let first = Date::from_month_index(m, 1);
+                let len = i64::from(days_in_month(first.year(), first.month()));
+                (first.epoch_days(), len)
+            })
+            .collect();
+        DayTable {
+            days,
+            first_month: lo,
+            months,
+        }
+    }
+
+    /// Epoch day of the slot in month `m` on day `day` (clamped to the month).
+    fn month_day(&self, m: i64, day: u8) -> i64 {
+        let cached = usize::try_from(m - self.first_month)
+            .ok()
+            .and_then(|i| self.months.get(i));
+        match cached {
+            Some((first, len)) => first + i64::from(day).clamp(1, (*len).max(1)) - 1,
+            None => Date::from_month_index(m, day).epoch_days(),
+        }
+    }
+
+    /// Epoch day of slot `k` of `s`, as [`Schedule::slot_date`].
+    fn slot_day(&self, s: &Schedule, k: i64) -> i64 {
+        match s.cadence.months() {
+            None => k * 7 + s.phase,
+            Some(p) => self.month_day(k * p + s.phase, s.day),
+        }
+    }
+
+    /// Deviation of a booking from its nearest slot, as [`Schedule::nearest`].
+    fn deviation(&self, s: &Schedule, epoch: i64, month: i64) -> i64 {
+        if s.within_month {
+            return epoch - self.slot_day(s, month);
+        }
+        let base = match s.cadence.months() {
+            None => (epoch - s.phase).div_euclid(7),
+            Some(p) => (month - s.phase).div_euclid(p),
+        };
+        let mut best = i64::MAX;
+        for k in [base - 1, base, base + 1] {
+            let dev = epoch - self.slot_day(s, k);
+            if dev.abs() < best.abs() {
+                best = dev;
+            }
+        }
+        best
+    }
+
+    /// `(cost, inliers)` of `s`, as `Fit::with` computes them; `None` as
+    /// soon as the cost passes `bound`.
+    fn score(&self, s: &Schedule, bound: Option<i64>) -> Option<(i64, usize)> {
+        let tol = if s.within_month {
+            i64::MAX - 1
+        } else {
+            s.cadence.tolerance_days()
+        };
+        let mut cost = 0i64;
+        let mut inliers = 0usize;
+        for (epoch, month) in &self.days {
+            let dev = self.deviation(s, *epoch, *month).abs();
+            cost += dev.min(tol + 1);
+            if dev <= tol {
+                inliers += 1;
+            }
+            if bound.is_some_and(|b| cost > b) {
+                return None;
+            }
+        }
+        Some((cost, inliers))
+    }
+}
+
 /// Assignment of bookings to slots under one schedule.
 #[derive(Clone, Debug)]
 struct Fit {
@@ -381,6 +481,9 @@ struct Fit {
     inliers: usize,
     /// Sum over bookings of `min(|deviation|, tolerance + 1)`: an outlier
     /// costs a fixed amount, so one odd booking cannot drag the schedule.
+    /// Kept as the reference definition: [`Fit::pick`] ranks schedules with
+    /// [`DayTable::score`], which a test holds to this value.
+    #[cfg_attr(not(test), allow(dead_code))]
     cost: i64,
 }
 
@@ -425,19 +528,27 @@ impl Fit {
         }
     }
 
+    /// The schedule with the lowest cost (more inliers on a tie, the first
+    /// one on a full tie), as a fit. Schedules are scored on precomputed day
+    /// numbers and a schedule stops being scored once its cost passes the
+    /// best so far; only the winner is built as a [`Fit`]. The result is the
+    /// one `Fit::with` per schedule would give.
     fn pick(dates: &[Date], schedules: impl Iterator<Item = Schedule>) -> Option<Fit> {
-        let mut best: Option<Fit> = None;
+        let table = DayTable::new(dates);
+        let mut best: Option<(Schedule, i64, usize)> = None;
         for schedule in schedules {
-            let fit = Fit::with(dates, schedule);
-            let better = match &best {
+            let Some((cost, inliers)) = table.score(&schedule, best.map(|b| b.1)) else {
+                continue;
+            };
+            let better = match best {
                 None => true,
-                Some(b) => fit.cost < b.cost || (fit.cost == b.cost && fit.inliers > b.inliers),
+                Some((_, c, i)) => cost < c || (cost == c && inliers > i),
             };
             if better {
-                best = Some(fit);
+                best = Some((schedule, cost, inliers));
             }
         }
-        best
+        best.map(|(schedule, _, _)| Fit::with(dates, schedule))
     }
 
     fn best(dates: &[Date], cadence: Cadence) -> Option<Fit> {
@@ -500,7 +611,12 @@ fn accepted_with(fit: &Fit, min_occupied: usize) -> bool {
 /// The best accepted fit over all cadences, then the within-month schedule
 /// when it has fewer flaws than a monthly one.
 fn choose(dates: &[Date]) -> Option<Fit> {
-    let mut best = choose_regular(dates);
+    choose_with(dates, choose_regular(dates))
+}
+
+/// [`choose`] given the result of [`choose_regular`] for the same dates.
+fn choose_with(dates: &[Date], regular: Option<(Fit, FitStats)>) -> Option<Fit> {
+    let mut best = regular;
     if let Some(w) = Fit::best_within_month(dates).filter(accepted) {
         let ws = w.stats();
         let take = match &best {
@@ -1176,8 +1292,8 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
         return;
     }
     let dates = dates_of(members);
-    if choose_regular(&dates).is_some() {
-        if let Some(fit) = choose(&dates) {
+    if let Some(regular) = choose_regular(&dates) {
+        if let Some(fit) = choose_with(&dates, Some(regular)) {
             out.series
                 .push(build_series(key, members, &fit, None, None));
         }
@@ -1245,13 +1361,25 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
 ///
 /// With `fixed_only` (card groups) a run counts only when its amounts are
 /// fixed.
+///
+/// Called only for a group whose whole history fits no day-based schedule,
+/// so for the whole group the core can only be a suffix after a move of the
+/// payment day, and that suffix search is done once for both uses.
 fn recent_run(key: &GroupKey, members: &[&Transaction], fixed_only: bool) -> Option<Series> {
     let n = members.len();
+    let mut whole_suffix: Option<Option<(usize, Fit)>> = None;
     for k in 0..MIN_OCCURRENCES {
         let Some(head) = members.get(..n - k).filter(|h| h.len() >= MIN_OCCURRENCES) else {
             break;
         };
-        let Some((start, fit, change)) = core_fit(head, fixed_only) else {
+        let core = if k == 0 {
+            let suffix = recent_suffix(head, fixed_only);
+            whole_suffix = Some(suffix.clone());
+            suffix.and_then(|(start, fit)| suffix_core(head, start, fit))
+        } else {
+            core_fit(head, fixed_only)
+        };
+        let Some((start, fit, change)) = core else {
             continue;
         };
         let all = members.get(start..).unwrap_or_default();
@@ -1275,7 +1403,10 @@ fn recent_run(key: &GroupKey, members: &[&Transaction], fixed_only: bool) -> Opt
     {
         return None;
     }
-    let (start, fit) = recent_suffix(members, fixed_only)?;
+    let (start, fit) = match whole_suffix {
+        Some(found) => found,
+        None => recent_suffix(members, fixed_only),
+    }?;
     let suffix = members.get(start..).unwrap_or_default();
     Some(build_series(key, suffix, &fit, None, None))
 }
@@ -1300,6 +1431,9 @@ fn recent_suffix(members: &[&Transaction], fixed_only: bool) -> Option<(usize, F
     let lo = n.saturating_sub(SUFFIX_MAX).max(1);
     for start in lo..=n.saturating_sub(MIN_OCCURRENCES) {
         let suffix = members.get(start..).unwrap_or_default();
+        if fixed_only && !fixed_possible(suffix) {
+            continue;
+        }
         let Some((fit, _)) = choose_regular(&dates_of(suffix)) else {
             continue;
         };
@@ -1319,13 +1453,24 @@ fn core_fit(
     members: &[&Transaction],
     fixed_only: bool,
 ) -> Option<(usize, Fit, Option<ScheduleChange>)> {
-    if let Some((fit, _)) = choose_regular(&dates_of(members))
+    if (!fixed_only || fixed_possible(members))
+        && let Some((fit, _)) = choose_regular(&dates_of(members))
         && (!fixed_only || fixed_amounts(members, &fit))
     {
         return Some((0, fit, None));
     }
     let (start, fit) = recent_suffix(members, fixed_only)?;
-    let (prefix, suffix) = members.split_at(start);
+    suffix_core(members, start, fit)
+}
+
+/// The core made of the suffix of `members` from `start`, when it follows a
+/// confirmed move of the payment day.
+fn suffix_core(
+    members: &[&Transaction],
+    start: usize,
+    fit: Fit,
+) -> Option<(usize, Fit, Option<ScheduleChange>)> {
+    let (prefix, suffix) = members.split_at_checked(start)?;
     let change = schedule_change(prefix, suffix, &fit)?;
     Some((start, fit, Some(change)))
 }
@@ -1457,15 +1602,36 @@ pub(crate) fn mode_latest(values: &[i64]) -> Option<i64> {
     best.map(|b| b.2)
 }
 
-fn classify(amounts: &[i64]) -> AmountKind {
+/// Amount changes in a run of bookings. A return to the level of two
+/// bookings back closes a one-off and is not counted as a second change.
+fn amount_changes(amounts: &[i64]) -> usize {
     let same = |a: i64, b: i64| !AmountKind::Fixed.differs(a, b, b);
-    // A return to the level of two bookings back closes a one-off and is not
-    // counted as a second change.
-    let changes = (1..amounts.len())
+    (1..amounts.len())
         .filter(|&i| !same(amounts[i], amounts[i - 1]))
         .filter(|&i| !(i >= 2 && same(amounts[i], amounts[i - 2])))
-        .count();
-    let allowed = (amounts.len().saturating_sub(1) / 4).max(1);
+        .count()
+}
+
+/// Changes [`classify`] still calls fixed for `len` amounts.
+fn allowed_changes(len: usize) -> usize {
+    (len.saturating_sub(1) / 4).max(1)
+}
+
+/// False when no accepted day-based fit of `members` can assign bookings
+/// whose amounts [`classify`] calls fixed, so [`fixed_amounts`] would fail
+/// for any fit [`choose_regular`] returns. An accepted fit leaves at most 15
+/// percent of the bookings out, and leaving out one booking lowers
+/// [`amount_changes`] by at most 3 (only the counts at its own position and
+/// the two after it depend on it).
+fn fixed_possible(members: &[&Transaction]) -> bool {
+    let amounts: Vec<i64> = members.iter().map(|t| t.amount_minor).collect();
+    let removable = amounts.len() * 15 / 100;
+    amount_changes(&amounts) <= allowed_changes(amounts.len()) + 3 * removable
+}
+
+fn classify(amounts: &[i64]) -> AmountKind {
+    let changes = amount_changes(amounts);
+    let allowed = allowed_changes(amounts.len());
     if changes <= allowed {
         AmountKind::Fixed
     } else {
@@ -1727,6 +1893,91 @@ mod tests {
     use crate::testutil::{date, monthly, refs, series, tx, with_kind};
 
     const IBAN: &str = "DE00123400000000000001";
+
+    #[test]
+    fn fixed_possible_never_rules_out_a_fixed_subsequence() {
+        // Every subsequence an accepted fit could keep (at most 15 percent
+        // left out) is tried; whenever one classifies as fixed, the cheap
+        // test must say possible.
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut ruled_out = 0;
+        for round in 0..400 {
+            let len = 3 + (round % 12);
+            let levels = 1 + next() % 4;
+            let amounts: Vec<i64> = (0..len)
+                .map(|_| -100 * i64::try_from(1 + next() % levels).unwrap())
+                .collect();
+            let txns: Vec<Transaction> = amounts
+                .iter()
+                .map(|a| tx("2026-01-01", *a, "Shop", None, ""))
+                .collect();
+            let members: Vec<&Transaction> = txns.iter().collect();
+            let removable = len * 15 / 100;
+            let any_fixed = (0u32..1 << len).any(|mask| {
+                let kept: Vec<i64> = (0..len)
+                    .filter(|i| mask & (1 << i) != 0)
+                    .map(|i| amounts[i])
+                    .collect();
+                len - kept.len() <= removable && classify(&kept) == AmountKind::Fixed
+            });
+            let possible = fixed_possible(&members);
+            assert!(possible || !any_fixed, "{amounts:?}");
+            if !possible {
+                ruled_out += 1;
+            }
+        }
+        assert!(ruled_out > 20, "the test should rule out some: {ruled_out}");
+    }
+
+    #[test]
+    fn day_table_scores_like_fit_with() {
+        // Month ends, leap days, weekends and a spread over years.
+        let sets: Vec<Vec<Date>> = vec![
+            Vec::new(),
+            ["2024-01-31", "2024-02-29", "2024-03-31", "2024-04-30"]
+                .iter()
+                .map(|d| date(d))
+                .collect(),
+            (0..40).map(|i| date("2023-11-03").add_days(i * 37 % 900)).collect(),
+            (0..25).map(|i| date("2025-01-06").add_days(i * 7 + i % 3)).collect(),
+            ["2020-12-31", "2021-03-01", "2026-02-28", "2026-03-02"]
+                .iter()
+                .map(|d| date(d))
+                .collect(),
+        ];
+        for dates in &sets {
+            let table = DayTable::new(dates);
+            let mut schedules: Vec<Schedule> = Cadence::ALL
+                .into_iter()
+                .flat_map(Schedule::candidates)
+                .collect();
+            schedules.extend((1..=31u8).map(|day| Schedule {
+                cadence: Cadence::Monthly,
+                phase: 0,
+                day,
+                within_month: true,
+            }));
+            for s in schedules {
+                let fit = Fit::with(dates, s);
+                assert_eq!(
+                    table.score(&s, None),
+                    Some((fit.cost, fit.inliers)),
+                    "{s:?} on {dates:?}"
+                );
+                // A bound below the cost stops the scoring.
+                if fit.cost > 0 {
+                    assert_eq!(table.score(&s, Some(fit.cost - 1)), None);
+                }
+                assert!(table.score(&s, Some(fit.cost)).is_some());
+            }
+        }
+    }
 
     fn only_series(txns: &[Transaction]) -> Series {
         let d = detect_series(txns);
