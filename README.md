@@ -10,6 +10,7 @@ kontor facts check <data-dir> [--user-alias NAME]
 kontor facts subjects <data-dir>
 kontor facts card <data-dir> <subject>
 kontor facts deadlines <data-dir> --within 30
+kontor facts vocab [subject-type] [--data <data-dir>]
 
 kontor bank import <export.csv> --profile c24 --db <store.db>
 kontor bank recurring --db <store.db>
@@ -26,7 +27,7 @@ kontor intake done <id> --data <data-dir> --date YYYY-MM-DD --what "<text>"
 
 kontor mcp serve --data <data-dir> [--db <store.db>] [--read-only]
 ```
-Every reporting command takes `--json`. The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`.
+Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_kontor/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`.
 
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 

@@ -27,9 +27,10 @@ The name matching is `kontor_facts::matching`, shared with the MCP server's bank
 - Conflicts: equal level, different value, no supersession. They do not block the write; the person decides.
 - Facts the draft beats (a higher level) and facts that beat it; other effects (`unknown` after a known value, a unit on one side only).
 - Existing conflicts the draft settles by superseding a sheet.
+- The vocabulary (`docs/SCHEMA.md`): keys read under their standard name (`read_as`; the sheet keeps them as written), warnings for an alias, a kind mismatch or a subject type that disagrees with the subject's other sheets, and notes for keys outside the vocabulary, a freeform `type` or `subject_type` and possible duplicates under two names. Notes are information only: they never refuse a write or change the exit code.
 - Problems: no or bad id, an id or file that exists, no or bad vault, a new vault (a warning; writing needs `new_vault`), `originals` in the draft (kontor fills it), a claimed review date, a new subject key while a similar subject exists (with the suggestions), another sender than the subject's other sheets, superseding a sheet of another subject, deadlines in the past.
 
-Exit codes of `kontor intake check`: 0 clean, 1 something to put to the person, 2 the write would refuse.
+Exit codes of `kontor intake check`: 0 clean, 1 something to put to the person, 2 the write would refuse. The code comes from the same plan the printed text shows; the data folder is read once.
 
 ## The write
 

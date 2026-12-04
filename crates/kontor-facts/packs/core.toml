@@ -121,7 +121,6 @@ insurance_line = { kind = "text", types = ["insurance"], meaning = "Kind of cove
 insured_object = { kind = "text", types = ["insurance"], meaning = "What or who is insured", aliases = ["insured_item", "risk"] }
 claim_amount = { kind = "money", cadence = "one_off", types = ["insurance"], meaning = "Amount of a claim", aliases = ["claim", "damage_amount", "loss_amount"] }
 payout = { kind = "money", cadence = "one_off", types = ["insurance"], meaning = "Amount the insurer pays", aliases = ["benefit", "indemnity", "settlement_amount"] }
-reimbursed_amount = { kind = "money", cadence = "one_off", types = ["health"], meaning = "Amount the insurer refunds for a bill", aliases = ["reimbursed", "amount_reimbursed"] }
 
 # Telecom, subscription, membership.
 monthly_fee = { kind = "money", cadence = "monthly", types = ["telecom", "subscription", "membership"], meaning = "Regular fee per month", aliases = ["fee_monthly", "monthly_charge", "monthly_price", "base_fee"] }
@@ -202,6 +201,7 @@ assessment_date = { kind = "date", types = ["tax"], meaning = "Date of the tax a
 objection_deadline = { kind = "date", types = ["tax"], meaning = "Last day to file an objection (Einspruch)", aliases = ["appeal_deadline", "objection_until"] }
 
 # Health.
+reimbursed_amount = { kind = "money", cadence = "one_off", types = ["health"], meaning = "Amount the insurer refunds for a bill", aliases = ["reimbursed", "amount_reimbursed"] }
 co_payment = { kind = "money", cadence = "one_off", types = ["health"], meaning = "Your share of the cost", aliases = ["copay", "patient_share"] }
 treatment_date = { kind = "date", types = ["health"], meaning = "Day of treatment", aliases = ["date_of_treatment", "treated_on"] }
 next_appointment = { kind = "date", types = ["health"], meaning = "Next appointment", aliases = ["appointment", "follow_up"] }

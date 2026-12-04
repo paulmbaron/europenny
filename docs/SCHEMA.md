@@ -8,8 +8,9 @@ A fact sheet is one markdown file per incoming document. It lives at `<vault>/<s
 | `id` | yes | string | `YYYY-MM-DD-<counterparty>-<what>`, lowercase, hyphens; date is the document date. Must equal the file name without `.md` |
 | `title` | yes | string | Human title |
 | `vault` | yes | string | Folder the sheet belongs to; must match its location |
-| `type` | yes | enum | `contract`, `confirmation`, `invoice`, `settlement`, `notice`, `policy`, `tariff`, `payslip`, `statement`, `tax`, `letter` |
+| `type` | yes | string | Kind of document. Standard: `contract`, `confirmation`, `invoice`, `settlement`, `notice`, `policy`, `tariff`, `payslip`, `statement`, `tax`, `letter`. Any other value is allowed, see Vocabulary |
 | `subject` | yes | string | Stable key of the relationship or affair, for example `lease-12345`. Facts are compared within a subject |
+| `subject_type` | no | string | Kind of matter, for example `lease` or `insurance`; selects the subject's keys and aliases. Any value is allowed, see Vocabulary |
 | `counterparty` | yes | string | Who issued the document |
 | `doc_date` | yes | date | Date on the document |
 | `received` | no | date | When it reached the person |
@@ -30,7 +31,7 @@ Dates are ISO `YYYY-MM-DD`. Amounts use a decimal point and a `unit` such as `EU
 ### Fact
 | Field | Required | Meaning |
 |---|---|---|
-| `key` | yes | Name of the fact, unique within the sheet. Lowercase letters, digits, `_`, `-` and `.` |
+| `key` | yes | Name of the fact, unique within the sheet. Lowercase letters, digits, `_`, `-` and `.`. Prefer the vocabulary's key; any other key is allowed |
 | `value` | yes | Scalar: number, string, date or boolean |
 | `unit` | no | `EUR`, `km`, `days`, `ct/km` and so on |
 | `level` | yes | `document`, `user` or `estimate` |
@@ -57,7 +58,7 @@ The parser accepts a configurable alias list for the `user` level, for example t
 ## Integrity rules
 The check compares facts across all sheets that share a `subject`.
 
-1. **Conflict:** two sheets hold the same `key` with different values and neither sheet supersedes the other (directly or through a chain).
+1. **Conflict:** two sheets hold the same `key` (after reading aliases, see Vocabulary) with different values and neither sheet supersedes the other (directly or through a chain).
 2. **Level ranking:** `document` beats `user` beats `estimate`. A conflict between different levels is reported as resolved in favour of the higher level, as a warning. A conflict between equal levels is an error that needs a decision.
 3. **Supersession:** if sheet B lists sheet A in `supersedes`, B's value wins silently for every shared key.
 4. **Comparison:** numbers are compared exactly as decimals, built from the text in the file and never through floats; `635.1` equals `635.10`, and a quoted `"635.10"` equals the unquoted number. Strings are compared after trimming. Text with a leading zero, hex or exponent form, and everything under `refs`, stays text. Equal values with different units conflict; a unit on one side only is a warning.
@@ -70,15 +71,55 @@ The check compares facts across all sheets that share a `subject`.
 11. **Loops:** no sheet in a supersession loop counts as replaced, so its values stay in the comparison.
 12. **Only current values are compared.** A value that another sheet has replaced for that key is not reported against anything.
 
-Matching is forgiving where it is safe: `type`, `status` and `level` are case-insensitive, `.md` in any case is accepted, and sub-folders of the sheets folder are read. `subject` and fact keys allow lowercase Unicode letters.
+Matching is forgiving where it is safe: `type`, `subject_type`, `status` and `level` are case-insensitive, `.md` in any case is accepted, and sub-folders of the sheets folder are read. `subject` and fact keys allow lowercase Unicode letters.
+
+## Vocabulary
+The vocabulary is a default, never a fence. It names the usual subject types, document types and fact keys so that two sheets of one subject use the same key for the same thing; anything outside it is allowed and never blocks a check or a write.
+
+It comes from two packs built into kontor, `packs/core.toml` (types and generic English keys) and `packs/de.toml` (German instruments such as `kaltmiete`, `selbstbeteiligung`, `sf_klasse`, `kfz_steuer`, and German aliases), plus an optional `_kontor/vocab.toml` in the data folder. `kontor facts vocab [subject-type] [--data DIR] [--json]` shows it; the MCP tool `intake_guide` with `subject_type` gives a type's keys in short form.
+
+Naming: English `lowercase_snake` keys, cadence first (`monthly_rate`, `yearly_cost`), `_net` and `_gross` suffixes where VAT matters, German names for German instruments.
+
+Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, `flag`, `identifier`), an optional `cadence` (`monthly`, `quarterly`, `yearly`, `one_off`), a one-line `meaning`, the subject `types` it belongs to (none: every type, a generic key) and `aliases`. An alias belongs to the types of its key, so one word may mean different keys in different types: `beitrag` is `monthly_premium` for `insurance` and `monthly_fee` for `membership`.
+
+**The subject type** of a subject is the `subject_type` of its latest sheet that gives one (by `doc_date`, then id). With a standard type the subject uses the generic keys and that type's keys; with a freeform type, the generic keys only; with none, all keys.
+
+**Reading keys.** A vocabulary key is always read as itself. An alias is read as its key everywhere: in the conflict check, the level ranking, supersession, the card, the bank cross-check and search. The sheet keeps the key as written; the card shows the standard key and, in the fact's flags, `written as <alias>`.
+
+**Findings.** Severity `info` is new: it is listed, counted separately and never changes an exit code.
+
+| Finding | Severity | When |
+|---|---|---|
+| `alias` | warning | A fact uses an alias: "`leasingrate` is read as `monthly_rate`; write `monthly_rate`". Also when one sheet gives a key under two names |
+| `kind_mismatch` | warning | A `money` key with a number but no currency unit (`EUR`, `ct`, `EUR/kWh`), or with a date or true/false; a `date` key whose value is neither a date nor `unknown`. Text such as `none` passes |
+| `subject_type` | warning | Sheets of one subject give different subject types |
+| `unknown_key` | info | Once per sheet: the keys outside the vocabulary, each with the nearest standard keys |
+| `type_name` | info | A `type` or `subject_type` outside the standard list (with the nearest standard names), or written as an alias |
+| `possible_duplicate` | info | Two different keys of one subject hold the same number (within 1 %, same unit) or the same date. Quiet when both are vocabulary keys of different kind or cadence, a `_net`/`_gross` pair, or dates |
+
+**`_kontor/vocab.toml`** extends or overrides the packs with the same format:
+
+```toml
+[subject_types]
+pension = { meaning = "Private or company pension plan", aliases = ["rente"] }
+
+[document_types]
+offer = { meaning = "Offer or quote before a contract" }
+
+[keys]
+expected_pension = { kind = "money", cadence = "monthly", meaning = "Expected monthly pension at retirement age", types = ["pension"] }
+monthly_rate = { aliases = ["leasing_rate_eur"] }
+```
+
+An entry for an existing name replaces only the fields it gives; its aliases are added to the existing ones. A new key needs `kind` and `meaning`, a new type needs `meaning`. Names and aliases are `lowercase_snake`; an alias may not equal a key or type name or stand for two keys of one subject type, and a key's `types` must exist. A file that does not parse or breaks these rules is an error finding of `kontor facts check` naming the file and line, and the standard vocabulary stays in use until it is fixed.
 
 ## Exit codes
-- `check`: 0 clean, 1 warnings only (including "no sheets found"), 2 errors.
+- `check`: 0 clean, 1 warnings only (including "no sheets found"), 2 errors. Information findings never count.
 - `deadlines`: 2 when deadlines may be missing from a sheet, which means the sheet did not load, a deadline entry was dropped, the `deadlines` field is malformed, an unknown field sits in the header or in a deadline entry, a YAML key is duplicated, or content follows the first YAML document. The affected sheets are listed by id.
 - `subjects` and `deadlines`: 1 when no sheets were found, 2 when sheets were found but none could be read.
 
 ## Subject card
-For each key the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
+The card names the subject type when one is given. For each key (the vocabulary key when the fact uses an alias, with `written_as` naming the alias) the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
 
 ## Example
 See `fixtures/data/auto/akten/` for synthetic sheets.
