@@ -71,3 +71,13 @@ The yardstick while building: would this have helped the first user? Each case b
 4. Notes said a contract ends on the 16th and the provider's letter says the 17th. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
 5. A lease settlement claimed 15 rents were paid. The bank store must be able to answer how many bookings went to that counterparty and their sum.
 6. A cancellation deadline was missed. `kontor facts deadlines` must list what is due within a window and what is overdue.
+
+Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real two-year history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (1.00 several times, then 34.99), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
+
+## Lessons from M1
+- **Who initiates a payment decides how loud a gap is.** A transfer the person makes themselves (rent) that is missing is an alert. A debit the creditor stopped collecting is a prompt to confirm a cancellation. A missing salary is an alert.
+- **Obligations and habits are different things.** Variable card spending never alerts.
+- **A finding must be dismissable.** Findings have stable ids and can be acknowledged; old ones move to a history view.
+- **Bank type labels matter.** A profile must map every label a bank uses; unknown labels are reported at import.
+- **Silent loss is the failure to design against.** Both crates keep data and report a problem whenever something does not parse.
+- **Subject cards are still too large** for the "few hundred tokens" goal. M2 needs a compact card format.

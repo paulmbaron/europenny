@@ -2,7 +2,24 @@
 
 A local-first personal advisor backend, written in Rust. It turns your paperwork (mail, photographed letters, PDFs, bank exports) into checked facts with a known source and serves them to an AI session over MCP, so the session can act as your secretary and advisor without re-reading documents.
 
-**Status:** early. Milestone 1 (fact sheets, integrity check, bank import, recurring payments, findings) is in progress.
+**Status:** early. Milestone 1 is done: fact sheets with an integrity check, subject cards and deadlines; bank CSV import with recurring-payment detection, findings and acknowledgements. Next: the MCP server and search (M2), then photo and mail intake.
+
+## Use
+```
+kontor facts check <data-dir> [--user-alias NAME]
+kontor facts subjects <data-dir>
+kontor facts card <data-dir> <subject>
+kontor facts deadlines <data-dir> --within 30
+
+kontor bank import <export.csv> --profile c24 --db <store.db>
+kontor bank recurring --db <store.db>
+kontor bank findings --db <store.db>
+kontor bank counterparty <text> --db <store.db>
+kontor bank ack <finding-id> --db <store.db> --note "dealt with"
+```
+Every reporting command takes `--json`.
+
+Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 
 ## Why
 - Paperwork is read once and becomes a fact with a source and a confidence level.
