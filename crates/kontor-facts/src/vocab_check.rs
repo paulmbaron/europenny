@@ -2,7 +2,7 @@
 //! aliases, unknown keys, kind mismatches and possible duplicates under two
 //! names. See "Vocabulary" in docs/SCHEMA.md.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
 
@@ -152,11 +152,27 @@ fn kind_problem(key: &str, kind: KeyKind, value: &Value, unit: Option<&str>) -> 
     }
 }
 
+/// Nearest standard keys for a key outside the vocabulary, remembered per
+/// key and subject type for one check: the scan over the vocabulary is the
+/// costly part, and a grown folder writes the same key on many sheets.
+#[derive(Debug, Default)]
+pub(crate) struct Suggestions(HashMap<(String, Option<String>), String>);
+
+impl Suggestions {
+    fn keys(&mut self, vocab: &Vocabulary, key: &str, stype: Option<&str>) -> String {
+        self.0
+            .entry((key.to_string(), stype.map(str::to_string)))
+            .or_insert_with(|| nearest(&vocab.suggest_keys(key, stype, SUGGESTIONS)))
+            .clone()
+    }
+}
+
 /// The vocabulary findings for the sheets of one subject.
 pub(crate) fn vocab_findings(
     sheets: &[&Sheet],
     vocab: &Vocabulary,
     sup: &Supersession<'_>,
+    suggestions: &mut Suggestions,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
     let (st, names) = key_names(sheets, vocab);
@@ -273,7 +289,7 @@ pub(crate) fn vocab_findings(
                 KeyReading::Unknown => unknown.push(format!(
                     "{}{}",
                     f.key,
-                    nearest(&vocab.suggest_keys(&f.key, stype, SUGGESTIONS))
+                    suggestions.keys(vocab, &f.key, stype)
                 )),
                 _ => {}
             }
@@ -659,7 +675,7 @@ mod tests {
         let refs: Vec<&Sheet> = sheets.iter().collect();
         let (_, names) = key_names(&refs, &v);
         let mut f = subject_findings("s", &refs, &sup, &names);
-        f.extend(vocab_findings(&refs, &v, &sup));
+        f.extend(vocab_findings(&refs, &v, &sup, &mut Suggestions::default()));
         f
     }
 

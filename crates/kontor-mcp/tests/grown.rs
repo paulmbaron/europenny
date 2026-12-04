@@ -1,0 +1,150 @@
+//! A grown data folder (400 sheets, 1,200 inbox files): the outputs stay
+//! byte-identical (a digest over `facts check --json` and every card, also
+//! for the fixtures) and every tool answers in time. The timing bound is
+//! generous so a slow machine does not fail the suite; the measured times
+//! are printed for `--nocapture`.
+
+#[path = "support/grown.rs"]
+mod grown;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use kontor_facts::{Config, FactBase, sha256_hex};
+use kontor_mcp::{KontorServer, Settings};
+use serde_json::{Map, Value, json};
+
+/// Every call, debug build. The target is 2 s (3 s for a repeated `inbox`).
+const BOUND: Duration = Duration::from_secs(10);
+
+fn args(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn fixtures() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data")
+}
+
+/// `facts check --json`, then each card as JSON and as text, and the MCP
+/// `subject` answer, in subject order.
+fn outputs(data: &Path) -> String {
+    let fb = FactBase::load(data, &Config::default()).unwrap();
+    let mut out = serde_json::to_string_pretty(&fb.check()).unwrap();
+    out.push_str(&fb.check().render_text());
+    let server = KontorServer::new(Settings::new(data));
+    for s in fb.subjects() {
+        out.push_str(&serde_json::to_string(&s).unwrap());
+        if let Ok(card) = fb.card(&s.subject) {
+            out.push_str(&serde_json::to_string_pretty(&card).unwrap());
+            out.push_str(&card.render_text());
+        }
+        let a = args(json!({"subject": s.subject, "as_of": "2026-12-04"}));
+        out.push_str(&server.call_now("subject", Some(&a)).text);
+    }
+    out
+}
+
+fn digest(data: &Path) -> String {
+    sha256_hex(outputs(data).as_bytes())
+}
+
+#[test]
+fn outputs_stay_identical() {
+    let tmp = tempfile::tempdir().unwrap();
+    grown::build(tmp.path());
+    let fx = digest(&fixtures());
+    let gr = digest(tmp.path());
+    eprintln!("fixtures {fx}\ngrown    {gr}");
+    // Set when the outputs were last changed on purpose (round 5, before
+    // the speed work); a change here means an output changed.
+    assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
+    assert_eq!(gr, GROWN_DIGEST, "grown folder");
+}
+
+const FIXTURES_DIGEST: &str = "c48930cb13e88aa357ef804010bbbf1b204cb5d2362c9567c56ef74f65043783";
+const GROWN_DIGEST: &str = "019b55b8b882c070fc70a3cd0a2cbd6e37caf8ca44c58598c6e0edbd20a1ae77";
+
+fn timed(server: &KontorServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {
+    let start = Instant::now();
+    let out = server.call_now(tool, Some(a));
+    (start.elapsed(), out.text)
+}
+
+#[test]
+fn every_tool_answers_in_time_on_a_grown_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path();
+    grown::build(data);
+    let subj = grown::subject(1);
+    let draft = format!(
+        "---\nid: 2026-11-15-{subj}-rechnung\ntitle: Synthetic invoice\nvault: wohnen\ntype: invoice\nsubject: {subj}\nsubject_type: insurance\ncounterparty: Beispiel s01 GmbH\ndoc_date: 2026-11-15\nstatus: open\nreviewed: false\nfacts:\n  - {{key: invoice_total, value: 31.00, unit: EUR, level: document}}\n  - {{key: monthly_premium, value: 29.81, unit: EUR, level: document}}\ndeadlines:\n  - {{date: 2026-12-28, what: Pay invoice}}\n---\nSynthetic.\n"
+    );
+    let original = "eingang/2026-01-01-scan-0000.jpg";
+    // The library parts, for the report.
+    let start = Instant::now();
+    let fb = FactBase::load(data, &Config::default()).unwrap();
+    let load = start.elapsed();
+    let start = Instant::now();
+    let report = fb.check();
+    let check = start.elapsed();
+    let start = Instant::now();
+    let card = fb.card(&grown::subject(grown::BIG)).unwrap();
+    let big = start.elapsed();
+    eprintln!(
+        "library: load {:.3} s, check {:.3} s ({} findings), card of the {}-sheet subject {:.3} s",
+        load.as_secs_f64(),
+        check.as_secs_f64(),
+        report.findings.len(),
+        card.sheets.len(),
+        big.as_secs_f64()
+    );
+    let big = grown::subject(grown::BIG);
+    let calls: Vec<(&str, Value)> = vec![
+        ("overview", json!({"as_of": "2026-12-04"})),
+        ("subjects", json!({})),
+        ("subject", json!({"subject": subj})),
+        ("subject", json!({"subject": big})),
+        ("subject", json!({"subject": big, "format": "json"})),
+        ("deadlines", json!({"as_of": "2026-12-04"})),
+        ("findings", json!({})),
+        ("search", json!({"query": "beispiel"})),
+        ("search", json!({"query": "grundgebuehr_x"})),
+        (
+            "subject_suggest",
+            json!({"counterparty": "Beispiel s01 GmbH"}),
+        ),
+        ("inbox", json!({})),
+        (
+            "sheet_check",
+            json!({"draft": draft, "originals": [original]}),
+        ),
+        ("intake_recover", json!({})),
+    ];
+    let server = KontorServer::new(Settings::new(data));
+    let mut slow = Vec::new();
+    for (tool, a) in &calls {
+        let a = args(a.clone());
+        let (first, text) = timed(&server, tool, &a);
+        let (repeat, _) = timed(&server, tool, &a);
+        eprintln!(
+            "{tool:<16} first {:>7.3} s, repeat {:>7.3} s",
+            first.as_secs_f64(),
+            repeat.as_secs_f64()
+        );
+        assert!(!text.is_empty(), "{tool}");
+        if first > BOUND || repeat > BOUND {
+            slow.push(format!("{tool}: {first:?} {repeat:?}"));
+        }
+    }
+    let a = args(json!({"draft": draft, "originals": [original]}));
+    let (took, text) = timed(&server, "sheet_write", &a);
+    eprintln!("sheet_write      {:>7.3} s", took.as_secs_f64());
+    assert!(text.contains("written"), "{text}");
+    if took > BOUND {
+        slow.push(format!("sheet_write: {took:?}"));
+    }
+    assert!(slow.is_empty(), "{slow:?}");
+}

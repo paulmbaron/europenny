@@ -15,7 +15,7 @@ use crate::report::{
     Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line, sort_findings,
 };
 use crate::vocab::{USER_VOCAB_FILE, Vocabulary};
-use crate::vocab_check::{key_names, vocab_findings};
+use crate::vocab_check::{Suggestions, key_names, vocab_findings};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -791,11 +791,14 @@ impl FactBase {
             });
         }
         let sup = Supersession::new(&self.sheets);
+        // Nearest-name suggestions are the same for every sheet that writes
+        // a key: worked out once per key and subject type.
+        let mut nearest = Suggestions::default();
         for subject in self.subject_keys() {
             let sheets = self.subject_sheets(subject);
             let (_, names) = key_names(&sheets, &self.vocab);
             findings.extend(subject_findings(subject, &sheets, &sup, &names));
-            findings.extend(vocab_findings(&sheets, &self.vocab, &sup));
+            findings.extend(vocab_findings(&sheets, &self.vocab, &sup, &mut nearest));
         }
         sort_findings(&mut findings);
         let mut unreviewed: Vec<UnreviewedSheet> = self

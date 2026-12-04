@@ -17,3 +17,8 @@ opt-level = 3
 # Hashing inbox files and originals: a few MB of photos per document.
 [profile.dev.package.sha2]
 opt-level = 3
+
+# Checking and the cards: the vocabulary scans and the per-subject rules
+# run for every call of the MCP server on a grown folder.
+[profile.dev.package.kontor-facts]
+opt-level = 3
