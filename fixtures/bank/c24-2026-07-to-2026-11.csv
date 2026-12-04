@@ -1,0 +1,91 @@
+﻿Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung
+SEPA-Überweisung,30.11.2026,,"3193,67 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 11/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
+Kartenzahlung,26.11.2026,25.11.2026 15:16,"-95,00 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,23.11.2026,21.11.2026 12:57,"-14,61 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Lastschrift,20.11.2026,,"-2,99 €",Wolkenspeicher Beispiel UG,DE00999900000000000099,TESTDEFFXXX,Speicherplan 100 GB 11/2026,,9876543210,Girokonto,Kommunikation,Internet,
+SEPA-Lastschrift,20.11.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE00888800000000000088,TESTDEFFXXX,Rechnung 11/2026 Kundennr. 55443322,,9876543210,Girokonto,Kommunikation,Mobilfunk,
+Kartenzahlung,19.11.2026,17.11.2026 20:36,"-9,06 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+Kartenzahlung,17.11.2026,16.11.2026 16:28,"-25,80 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Überweisung,16.11.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
+SEPA-Lastschrift,16.11.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300000000000033,TESTDEFFXXX,Leasingrate Vertrag LV-4711/0815 11/2026,,9876543210,Girokonto,Mobilitaet,Leasing,
+Kartenzahlung,13.11.2026,11.11.2026 18:37,"-51,53 €",Tankstelle Muster,,,,,9876543210,Girokonto,Mobilitaet,Tanken
+SEPA-Lastschrift,12.11.2026,,"-34,99 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 11.2026,,9876543210,Girokonto,Freizeit,Streaming,
+Kartenzahlung,09.11.2026,07.11.2026 17:42,"-91,47 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Lastschrift,05.11.2026,,"-86,00 €",Stadtwerke Musterstadt,DE00666600000000000066,TESTDEFFXXX,Abschlag Strom Vertragskonto 3344556677 11/2026,,9876543210,Girokonto,Wohnen,Energie,
+Kartenzahlung,04.11.2026,02.11.2026 20:14,"-58,94 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,02.11.2026,29.10.2026 19:04,"-7,83 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+SEPA-Lastschrift,02.11.2026,,"-49,90 €",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Ref. 113/213 BEITRAG 11.2026,,9876543210,Girokonto,Gesundheit,Sport,
+SEPA-Lastschrift,02.11.2026,,"-389,20 €",Beispiel Versicherung AG,DE00555500000000000055,TESTDEFFXXX,Privathaftpflicht Police PH-123456 Jahresbeitrag,,9876543210,Girokonto,Versicherungen,Haftpflicht,
+SEPA-Überweisung,02.11.2026,,"-1150,00 €",Vermietung Lindenhof GbR,DE00222200000000000022,TESTDEFFXXX,"Miete 11/2026, Whg. 3: Lindenweg 7",,9876543210,Girokonto,Wohnen,Miete,
+SEPA-Überweisung,30.10.2026,,"3339,02 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 10/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
+Kartenzahlung,28.10.2026,27.10.2026 13:58,"-53,75 €",Tankstelle Muster,,,,,9876543210,Girokonto,Mobilitaet,Tanken
+Kartenzahlung,26.10.2026,24.10.2026 17:31,"-32,07 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,20.10.2026,19.10.2026 19:56,"-6,99 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+SEPA-Lastschrift,20.10.2026,,"-2,99 €",Wolkenspeicher Beispiel UG,DE00999900000000000099,TESTDEFFXXX,Speicherplan 100 GB 10/2026,,9876543210,Girokonto,Kommunikation,Internet,
+SEPA-Lastschrift,20.10.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE00888800000000000088,TESTDEFFXXX,Rechnung 10/2026 Kundennr. 55443322,,9876543210,Girokonto,Kommunikation,Mobilfunk,
+Kartenzahlung,19.10.2026,16.10.2026 15:01,"-69,41 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+Kartenzahlung,15.10.2026,13.10.2026 16:22,"-69,60 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Überweisung,15.10.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
+SEPA-Lastschrift,15.10.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300000000000033,TESTDEFFXXX,Leasingrate Vertrag LV-4711/0815 10/2026,,9876543210,Girokonto,Mobilitaet,Leasing,
+Kartenzahlung,12.10.2026,10.10.2026 10:12,"-86,81 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Lastschrift,12.10.2026,,"-34,99 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 10.2026,,9876543210,Girokonto,Freizeit,Streaming,
+Kartenzahlung,05.10.2026,02.10.2026 12:11,"-3,46 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
+Kartenzahlung,05.10.2026,02.10.2026 18:43,"-72,27 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Lastschrift,05.10.2026,,"-86,00 €",Stadtwerke Musterstadt,DE00666600000000000066,TESTDEFFXXX,Abschlag Strom Vertragskonto 3344556677 10/2026,,9876543210,Girokonto,Wohnen,Energie,
+SEPA-Überweisung,02.10.2026,,"-1150,00 €",Vermietung Lindenhof GbR,DE00222200000000000022,TESTDEFFXXX,"Miete 10/2026, Whg. 3: Lindenweg 7",,9876543210,Girokonto,Wohnen,Miete,
+SEPA-Lastschrift,01.10.2026,,"-49,90 €",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Ref. 112/212 BEITRAG 10.2026,,9876543210,Girokonto,Gesundheit,Sport,
+SEPA-Überweisung,29.09.2026,,"3087,55 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 09/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
+Kartenzahlung,28.09.2026,24.09.2026 13:49,"-2,80 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
+Kartenzahlung,28.09.2026,25.09.2026 14:18,"-20,23 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,24.09.2026,22.09.2026 18:45,"-18,29 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Lastschrift,21.09.2026,,"-2,99 €",Wolkenspeicher Beispiel UG,DE00999900000000000099,TESTDEFFXXX,Speicherplan 100 GB 09/2026,,9876543210,Girokonto,Kommunikation,Internet,
+SEPA-Lastschrift,21.09.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE00888800000000000088,TESTDEFFXXX,Rechnung 09/2026 Kundennr. 55443322,,9876543210,Girokonto,Kommunikation,Mobilfunk,
+Kartenzahlung,17.09.2026,15.09.2026 11:17,"-8,37 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+Kartenzahlung,16.09.2026,14.09.2026 20:24,"-47,15 €",Tankstelle Muster,,,,,9876543210,Girokonto,Mobilitaet,Tanken,
+SEPA-Überweisung,16.09.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
+SEPA-Lastschrift,15.09.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300000000000033,TESTDEFFXXX,Leasingrate Vertrag LV-4711/0815 09/2026,,9876543210,Girokonto,Mobilitaet,Leasing,
+Kartenzahlung,14.09.2026,11.09.2026 18:56,"-94,41 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Lastschrift,14.09.2026,,"-1,00 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 09.2026,,9876543210,Girokonto,Freizeit,Streaming,
+Kartenzahlung,07.09.2026,05.09.2026 15:48,"-3,64 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
+Kartenzahlung,07.09.2026,06.09.2026 18:38,"-29,38 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Lastschrift,07.09.2026,,"-86,00 €",Stadtwerke Musterstadt,DE00666600000000000066,TESTDEFFXXX,Abschlag Strom Vertragskonto 3344556677 09/2026,,9876543210,Girokonto,Wohnen,Energie,
+Kartenzahlung,02.09.2026,01.09.2026 11:13,"-3,56 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+SEPA-Lastschrift,01.09.2026,,"-49,90 €",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Ref. 111/211 BEITRAG 09.2026,,9876543210,Girokonto,Gesundheit,Sport,
+Kartenzahlung,31.08.2026,28.08.2026 18:48,"-60,21 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Überweisung,31.08.2026,,"3220,41 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 08/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
+Kartenzahlung,24.08.2026,21.08.2026 08:32,"-2,99 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
+Kartenzahlung,24.08.2026,22.08.2026 11:31,"-38,09 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,21.08.2026,20.08.2026 11:01,"-94,20 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+Kartenzahlung,20.08.2026,18.08.2026 08:19,"-45,32 €",Tankstelle Muster,,,,,9876543210,Girokonto,Mobilitaet,Tanken,
+SEPA-Lastschrift,20.08.2026,,"-2,99 €",Wolkenspeicher Beispiel UG,DE00999900000000000099,TESTDEFFXXX,Speicherplan 100 GB 08/2026,,9876543210,Girokonto,Kommunikation,Internet,
+SEPA-Lastschrift,20.08.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE00888800000000000088,TESTDEFFXXX,Rechnung 08/2026 Kundennr. 55443322,,9876543210,Girokonto,Kommunikation,Mobilfunk,
+Kartenzahlung,17.08.2026,15.08.2026 15:57,"-30,80 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Überweisung,17.08.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
+SEPA-Lastschrift,17.08.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300000000000033,TESTDEFFXXX,Leasingrate Vertrag LV-4711/0815 08/2026,,9876543210,Girokonto,Mobilitaet,Leasing,
+SEPA-Lastschrift,12.08.2026,,"-1,00 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 08.2026,,9876543210,Girokonto,Freizeit,Streaming,
+Kartenzahlung,10.08.2026,08.08.2026 19:32,"-27,70 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+Kartenzahlung,07.08.2026,05.08.2026 12:33,"-2,45 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+Kartenzahlung,05.08.2026,04.08.2026 11:16,"-8,23 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Lastschrift,05.08.2026,,"-86,00 €",Stadtwerke Musterstadt,DE00666600000000000066,TESTDEFFXXX,Abschlag Strom Vertragskonto 3344556677 08/2026,,9876543210,Girokonto,Wohnen,Energie,
+SEPA-Lastschrift,03.08.2026,,"-49,90 €",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Ref. 110/210 BEITRAG 08.2026,,9876543210,Girokonto,Gesundheit,Sport,
+SEPA-Überweisung,03.08.2026,,"-1150,00 €",Vermietung Lindenhof GbR,DE00222200000000000022,TESTDEFFXXX,"Miete 08/2026, Whg. 3: Lindenweg 7",,9876543210,Girokonto,Wohnen,Miete,
+SEPA-Überweisung,31.07.2026,,"3166,88 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 07/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
+Kartenzahlung,29.07.2026,27.07.2026 11:01,"-40,40 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+Kartenzahlung,24.07.2026,22.07.2026 10:39,"-4,74 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
+Kartenzahlung,23.07.2026,21.07.2026 08:39,"-34,58 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,20.07.2026,19.07.2026 11:49,"-22,08 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Lastschrift,20.07.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE00888800000000000088,TESTDEFFXXX,Rechnung 07/2026 Kundennr. 55443322,,9876543210,Girokonto,Kommunikation,Mobilfunk,
+Kartenzahlung,17.07.2026,15.07.2026 13:55,"-29,83 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Überweisung,15.07.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
+SEPA-Überweisung,15.07.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
+SEPA-Lastschrift,15.07.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300000000000033,TESTDEFFXXX,Leasingrate Vertrag LV-4711/0815 07/2026,,9876543210,Girokonto,Mobilitaet,Leasing,
+Kartenzahlung,14.07.2026,12.07.2026 10:03,"-13,49 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+Kartenzahlung,13.07.2026,12.07.2026 19:10,"-47,37 €",Tankstelle Muster,,,,,9876543210,Girokonto,Mobilitaet,Tanken,
+Kartenzahlung,13.07.2026,11.07.2026 07:10,"-4,74 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
+SEPA-Lastschrift,13.07.2026,,"-1,00 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 07.2026,,9876543210,Girokonto,Freizeit,Streaming,
+Kartenzahlung,09.07.2026,08.07.2026 20:49,"-4,17 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+Kartenzahlung,09.07.2026,07.07.2026 19:32,"-23,40 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
+SEPA-Überweisung,09.07.2026,,"-1150,00 €",Vermietung Lindenhof GbR,DE00222200000000000022,TESTDEFFXXX,"Miete 07/2026, Whg. 3: Lindenweg 7",,9876543210,Girokonto,Wohnen,Miete,
+Kartenzahlung,06.07.2026,03.07.2026 09:36,"-80,52 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Lastschrift,06.07.2026,,"-86,00 €",Stadtwerke Musterstadt,DE00666600000000000066,TESTDEFFXXX,Abschlag Strom Vertragskonto 3344556677 07/2026,,9876543210,Girokonto,Wohnen,Energie,
+SEPA-Lastschrift,01.07.2026,,"-49,90 €",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Ref. 109/209 BEITRAG 07.2026,,9876543210,Girokonto,Gesundheit,Sport,
