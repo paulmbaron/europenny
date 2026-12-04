@@ -15,6 +15,7 @@
 //!   <counterparty>: <cadence> <latest amount> <currency>[ (changed from <a> to <b> <currency> on <date>)], <who pays>, last <date>, next <date>[ (linked by <how>)]
 //!   <counterparty>: ..., <who pays>, no booking since <date> (was due <date>)
 //!     <check result>
+//!     [note: the subject is marked closed, but this payee last collected on <date>]
 //!   facts not compared: <key> (<reason>), ...
 //! ```
 //! A fact is shown once, under the sheet it comes from; the level appears only
@@ -59,17 +60,15 @@
 //! payee names) is linked by refs in its purpose, strongly when a ref of
 //! the subject is in the purpose of each of its last three bookings (all,
 //! if fewer) and at least one of these holds:
-//! * two different refs of the subject are there consistently;
+//! * two different refs of the subject are there consistently, or
 //! * payee and counterparty share a distinctive name word
 //!   ([`shared_name_token`]: five letters or more, not a legal form, not a
-//!   generic word such as `leasing` or `bank`);
-//! * the ref has at least eight letters and digits and no other subject
-//!   carries it;
+//!   generic word such as `leasing` or `bank`).
 //!
-//! and the ref is not also quoted by a series of the subject's own payee
-//! (linked by name or IBAN): then the other payee is a third party quoting
-//! it, such as a debt collector. Otherwise it is a possible match: listed,
-//! never compared. The series line says how it was linked
+//! Otherwise it is a possible match: listed with its booked amount, never
+//! compared. One long ref at an unrelated payee name is no more than that:
+//! a debt collector quotes the customer number too. The series line says
+//! how a strong ref link was made
 //! (`linked by refs contract_no, plate in purpose`).
 //!
 //! ## Payment facts
@@ -112,6 +111,11 @@
 //! overdue past the grace the findings use is shown as `no booking since`,
 //! and an agreement as `agreed with the last booking on <date>; nothing
 //! booked since`.
+//!
+//! When every sheet of the subject that is not superseded is `closed` and a
+//! strongly linked series has not lapsed, one line notes that the payee
+//! still books (`note: the subject is marked closed, but this payee last
+//! collected on <date>`); nothing more is claimed.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -298,6 +302,37 @@ pub(crate) struct LinkedSeries {
     pub matched_by: String,
     pub link: LinkStrength,
     pub check: Check,
+    /// A remark beside the check, for example that the subject is closed
+    /// but the payee still books.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// True when every sheet of the subject that is not superseded is closed
+/// (the schema's only ended status), and there is at least one.
+fn subject_closed(card: &SubjectCard) -> bool {
+    let mut live = card
+        .sheets
+        .iter()
+        .filter(|s| s.status != Some(Status::Superseded))
+        .peekable();
+    live.peek().is_some() && live.all(|s| s.status == Some(Status::Closed))
+}
+
+/// The note for a strongly linked series that still books on a closed
+/// subject, if that is the case.
+fn closed_note(closed: bool, link: LinkStrength, view: &SeriesView) -> Option<String> {
+    (closed && link == LinkStrength::Strong && !view.lapsed).then(|| {
+        let who = if view.initiator == initiator_text(Initiator::Creditor) {
+            "this payee last collected"
+        } else {
+            "this series was last booked"
+        };
+        format!(
+            "note: the subject is marked closed, but {who} on {}",
+            view.last_date
+        )
+    })
 }
 
 /// A fact amount in a check result.
@@ -610,16 +645,11 @@ pub(crate) struct Link<'a> {
 /// Bookings whose purposes must all carry a ref for a consistent ref link:
 /// the last three, or all when there are fewer.
 const RECENT_PURPOSES: usize = 3;
-/// A ref at least this long (letters and digits) that no other subject
-/// carries is specific enough to link on its own.
-const LONG_REF_CHARS: usize = 8;
 
 /// A ref of the subject that may appear in purpose texts.
 struct PurposeRef<'a> {
     key: &'a str,
     tokens: Vec<String>,
-    /// At least [`LONG_REF_CHARS`] letters and digits.
-    long: bool,
 }
 
 /// Purpose tokens of a series' bookings, latest last.
@@ -654,16 +684,11 @@ pub(crate) fn link_series<'a>(
         }
         in_purpose.push(PurposeRef {
             key: r.key.as_str(),
-            long: t.iter().map(|x| x.chars().count()).sum::<usize>() >= LONG_REF_CHARS,
             tokens: t,
         });
     }
     let by_id: HashMap<&str, &Transaction> = txns.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut out = Vec::new();
-    // Refs seen in the latest purpose of a series linked by identity: a
-    // differently named payee quoting one of them is a third party (a debt
-    // collector), not the subject's own payee under a shortened name.
-    let mut quoted_by_own_payee: BTreeSet<&str> = BTreeSet::new();
     let mut ref_only: Vec<(&'a Series, Vec<Vec<String>>)> = Vec::new();
     for s in series {
         let identity = if card
@@ -690,12 +715,6 @@ pub(crate) fn link_series<'a>(
             }
             continue;
         };
-        quoted_by_own_payee.extend(
-            in_purpose
-                .iter()
-                .filter(|p| contains_tokens(&latest, &p.tokens))
-                .map(|p| p.key),
-        );
         let foreign = other_refs.iter().any(|o| {
             contains_tokens(&latest, &o.tokens) && !in_purpose.iter().any(|p| p.tokens == o.tokens)
         });
@@ -726,15 +745,7 @@ pub(crate) fn link_series<'a>(
             .counterparties
             .iter()
             .any(|c| shared_name_token(c, &s.counterparty).is_some());
-        let unique_long = consistent
-            .iter()
-            .any(|p| p.long && !other_refs.iter().any(|o| o.tokens == p.tokens));
-        let third_party = consistent
-            .iter()
-            .any(|p| quoted_by_own_payee.contains(p.key));
-        let strong = !consistent.is_empty()
-            && !third_party
-            && (consistent.len() >= 2 || shared_name || unique_long);
+        let strong = !consistent.is_empty() && (consistent.len() >= 2 || shared_name);
         let link = if strong {
             let keys: Vec<&str> = consistent.iter().map(|p| p.key).collect();
             let word = if keys.len() > 1 { "refs" } else { "ref" };
@@ -1015,6 +1026,7 @@ fn cross_check(
     let links = link_series(card, other_refs, &detection.series, &data.txns);
     let facts = payment_facts(&card.facts);
     let as_of_date = Date::parse_iso(&as_of.to_string()).ok();
+    let closed = subject_closed(card);
     let latest_booking = data.latest_booking().map(|d| d.to_string());
     if links.is_empty() {
         let similar: BTreeSet<String> = detection
@@ -1112,11 +1124,13 @@ fn cross_check(
                 &mut compared,
             ),
         };
+        let note = closed_note(closed, l.strength, &view);
         series.push(LinkedSeries {
             view,
             matched_by: l.how.clone(),
             link: l.strength,
             check,
+            note,
         });
     }
     let unchecked_facts = facts
@@ -1547,6 +1561,9 @@ impl CardView {
                         l.view.render(false)
                     );
                     let _ = writeln!(s, "    {}", check_text(&l.check, &l.view));
+                    if let Some(n) = &l.note {
+                        let _ = writeln!(s, "    {n}");
+                    }
                 }
                 if series.len() > MAX_SERIES {
                     let _ = writeln!(s, "  ... {} more series", series.len() - MAX_SERIES);
@@ -2103,28 +2120,73 @@ mod tests {
     }
 
     #[test]
-    fn r1_a_long_unique_ref_alone_links_unless_the_own_payee_quotes_it() {
-        // The debt collector quotes an 8-digit ref nobody else has, but the
-        // subject's own payee quotes it too: a third party, possible only.
-        let c = card_cases::debt_collector();
-        let BankSection::Checked { series, .. } = case_view(c).bank else {
-            panic!("checked expected");
-        };
-        assert_eq!(series[1].link, LinkStrength::Possible);
-        // Without the own payee's bookings the same ref links strongly.
+    fn r1_one_long_ref_at_another_name_stays_possible() {
+        // The debt collector quotes the 8-digit customer number in every
+        // booking. With or without the own payee's bookings it is a
+        // possible match, never compared.
+        for own_payee in [true, false] {
+            let mut c = card_cases::debt_collector();
+            if !own_payee {
+                c.txns.retain(|t| t.payee.starts_with("Inkasso"));
+            }
+            let v = case_view(c);
+            let text = v.render_text();
+            assert!(
+                text.contains("  Inkasso Beispiel GmbH: monthly -50.00 EUR, collected by the payee, last 2026-11-12, next 2026-12-14\n    possible match by ref customer_no in purpose, not compared\n"),
+                "{own_payee}: {text}"
+            );
+            assert!(!text.contains("MISMATCH"), "{own_payee}: {text}");
+            let BankSection::Checked { series, .. } = &v.bank else {
+                panic!("checked expected");
+            };
+            assert!(
+                series
+                    .iter()
+                    .filter(|s| s.view.counterparty.starts_with("Inkasso"))
+                    .all(|s| s.link == LinkStrength::Possible)
+            );
+        }
+    }
+
+    #[test]
+    fn closed_subject_with_a_payee_still_collecting_gets_a_note() {
+        // The A4 card with its sheet closed: the payee still collects.
         let mut c = card_cases::debt_collector();
-        c.txns.retain(|t| t.payee.starts_with("Inkasso"));
+        c.card.sheets[0].status = Some(Status::Closed);
         let text = case_text(c);
-        assert!(text.contains("(linked by ref customer_no in purpose)\n    MISMATCH: monthly_fee 29.99 on the card, booked 50.00 EUR\n"), "{text}");
-        // ... but not when another subject carries the ref as well.
+        eprintln!("closed:\n{text}");
+        assert!(text.contains(
+            "    agrees: monthly_fee = booked 29.99 EUR\n    note: the subject is marked closed, but this payee last collected on 2026-11-03\n"
+        ), "{text}");
+        // Only the strong link gets it, not the possible match.
+        assert_eq!(text.matches("note: ").count(), 1, "{text}");
+        // An open sheet beside the closed one: no note.
         let mut c = card_cases::debt_collector();
-        c.txns.retain(|t| t.payee.starts_with("Inkasso"));
-        c.others = vec![("old-mobile".into(), "customer_no".into(), "12345678".into())];
+        c.card.sheets[0].status = Some(Status::Closed);
+        let mut open = c.card.sheets[0].clone();
+        open.id = "2026-02-01-case-open".into();
+        open.status = Some(Status::Open);
+        c.card.sheets.push(open);
+        assert!(!case_text(c).contains("note: "));
+    }
+
+    #[test]
+    fn closed_subject_with_a_lapsed_series_gets_no_note() {
+        // The newspaper was cancelled and stopped booking: nothing to note.
+        let mut c = card_cases::lapsed();
+        c.card.sheets[0].status = Some(Status::Closed);
         let text = case_text(c);
-        assert!(
-            text.contains("possible match by ref customer_no in purpose, not compared"),
-            "{text}"
-        );
+        assert!(text.contains("no booking since 2026-05-05"), "{text}");
+        assert!(!text.contains("note: "), "{text}");
+        // Superseded sheets do not count; with no other sheet it is not closed.
+        let mut card = card_cases::lapsed().card;
+        card.sheets[0].status = Some(Status::Superseded);
+        assert!(!subject_closed(&card));
+        card.sheets[0].status = Some(Status::Closed);
+        let mut old = card.sheets[0].clone();
+        old.status = Some(Status::Superseded);
+        card.sheets.push(old);
+        assert!(subject_closed(&card));
     }
 
     #[test]
@@ -2496,21 +2558,13 @@ mod tests {
         // A short name that is part of many payees matches none of them.
         let card = card_with(&[], &["Beispiel GmbH"], vec![]);
         assert!(links(&card, &data).is_empty());
-        // A long customer number in every purpose of another payee, carried
-        // by no other subject: strong.
+        // Customer number in the purpose of another payee: possible only.
         let card = card_with(&[("customer_no", "55443322")], &["Mobilfunk AG"], vec![]);
         let l = links(&card, &data);
         assert_eq!(l.len(), 1);
         assert_eq!(l[0].0, "Funknetz Beispiel GmbH");
         assert_eq!(l[0].1, "ref customer_no in purpose");
-        assert_eq!(l[0].2, LinkStrength::Strong);
-        // The same when another subject carries the number too: possible.
-        let others = [OtherRef {
-            subject: "old".into(),
-            tokens: tokens("55443322"),
-        }];
-        let l = link_series(&card, &others, &data.detection().series, &data.txns);
-        assert_eq!(l[0].strength, LinkStrength::Possible);
+        assert_eq!(l[0].2, LinkStrength::Possible);
         // IBAN ref: strong.
         let card = card_with(
             &[("iban", "DE00 3333 0000 0000 0000 33")],

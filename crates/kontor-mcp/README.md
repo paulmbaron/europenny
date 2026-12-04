@@ -95,10 +95,9 @@ Refs in the purpose decide between several series at one payee. A ref is at leas
 
 Refs at a payee with another name. Banks abbreviate and truncate payee names ("BW Mitarbeiter Fahrzeuge" for "Beispiel-Werke Mitarbeiter-Fahrzeuge Leasing GmbH"), so refs in the purpose can link a series on their own. The link is strong when a ref of the subject is in the purpose of each of the series' last three bookings (every booking, if fewer) and at least one of these holds:
 - two different refs of the subject are there consistently;
-- payee and counterparty share a distinctive name word: five letters or more, not a legal form, not one of a short list of generic words (`leasing`, `bank`, `sparkasse`, `versicherung`, `service`, `deutschland`, `holding`, `gruppe`, `finance`, `inkasso`, ...);
-- the ref has at least eight letters and digits and no other subject carries it.
+- payee and counterparty share a distinctive name word: five letters or more, not a legal form, not one of a short list of generic words (`leasing`, `bank`, `sparkasse`, `versicherung`, `service`, `deutschland`, `holding`, `gruppe`, `finance`, `inkasso`, ...).
 
-The series line then says how: `(linked by refs lastschrift_vertrag, kennzeichen in purpose)`. A ref that the subject's own payee (linked by name or IBAN) also quotes does not link another payee strongly: that payee is a third party quoting it, such as a debt collector. Every other ref match is shown as `possible match by ref customer_no in purpose, not compared`. With no linked series, payees with a similar name are named (`similar payee, not linked: ...`), never compared.
+The series line then says how: `(linked by refs lastschrift_vertrag, kennzeichen in purpose)`. Every other ref match, including one long ref at an unrelated payee name (a debt collector quotes the customer number too), is shown as `possible match by ref customer_no in purpose, not compared`; the series line still shows the booked amount. With no linked series, payees with a similar name are named (`similar payee, not linked: ...`), never compared.
 
 Payment facts. A fact counts as a regular payment when its value is a number with a currency unit and its key holds a recurring-payment word (`rate`, `premium`, `rent`, `instalment`, `advance`, `subscription`), a German recurring stem, also at the end of a compound key (`miete`, `kaltmiete`, `warmmiete`, `rate`, `beitrag`, `monatsbeitrag`, `jahresbeitrag`, `praemie`/`prämie`, `abschlag`), or a cadence word (`monthly`, `yearly`, `jahres...`, ...). `fee`, `charge`, `gebuehr` or `entgelt` count only with a cadence word (`monthly_fee`, `jahresgebuehr`). A key with a one-off word (`deposit`, `down`, `balance`, `residual`, `total`, `sum`, `claims`, `credit`, `refund`, `interest`, ...) or a date or date range (`extension_charge_2026-09-12_to_2026-11-30`) never counts. Facts that are not payment facts are not mentioned in the bank section. A value of zero or with more than two decimals is listed as not compared. A card with a linked series but no payment fact says `no payment fact recognised for comparison`.
 
@@ -114,6 +113,8 @@ Comparison. Against the series' latest booked amount, exactly, in minor units, b
 - `variable amount; not compared`.
 
 A check on a shaky fact carries its tag: `agrees: ... (fact is [est])`, `(UNREVIEWED)`, `(DISPUTED vs 60.00)`. A series past its next due date plus the grace the findings use is shown as `no booking since <date> (was due <date>)`, and an agreement as `agreed with the last booking on <date>: ...; nothing booked since`. Payment facts that were not compared are listed on `facts not compared:` with the reason.
+
+When every sheet of the subject that is not superseded is `closed` and a strongly linked series has not lapsed, one line under the series says `note: the subject is marked closed, but this payee last collected on <date>` (`this series was last booked on <date>` when the person sends the payments). Nothing more is claimed.
 
 ## Server instructions
 
