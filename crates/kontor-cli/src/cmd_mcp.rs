@@ -7,7 +7,7 @@
 use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
-use kontor_mcp::{Settings, serve_stdio};
+use kontor_mcp::{DEFAULT_RUN_LIMIT, Settings, ToolProfile, serve_stdio};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -38,14 +38,29 @@ enum Command {
         /// Name of the inbox folder inside the data folder.
         #[arg(long, default_value = "eingang")]
         inbox: String,
-        /// Hide and refuse the tools that change files or the store
-        /// (sheet_write, sheet_review, ack_finding, intake_recover).
-        #[arg(long)]
+        /// Which tools the server offers: full (default, every tool),
+        /// read-only (only the reading tools; the digest without mark_read)
+        /// or unattended (reading, sheet_check, sheet_write up to the run
+        /// limit, inbox_pull, inbox_note and the digest without mark_read;
+        /// never sheet_review, ack_finding or intake_recover).
+        #[arg(long, value_name = "PROFILE", value_parser = parse_profile)]
+        profile: Option<ToolProfile>,
+        /// The same as --profile read-only.
+        #[arg(long, conflicts_with = "profile")]
         read_only: bool,
+        /// Most sheets sheet_write files in one server run under the
+        /// unattended profile; then it refuses with "run limit reached".
+        #[arg(long, value_name = "N", default_value_t = DEFAULT_RUN_LIMIT)]
+        run_limit: usize,
         /// Largest original sheet_write files, in MB.
         #[arg(long, value_name = "MB", default_value_t = kontor_intake::DEFAULT_MAX_ORIGINAL_MB)]
         max_original_mb: u64,
     },
+}
+
+fn parse_profile(s: &str) -> Result<ToolProfile, String> {
+    ToolProfile::parse(s)
+        .ok_or_else(|| format!("unknown profile `{s}`; profiles: full, read-only, unattended"))
 }
 
 fn settings(cmd: Command) -> Settings {
@@ -55,7 +70,9 @@ fn settings(cmd: Command) -> Settings {
         sheets_dir,
         user_alias,
         inbox,
+        profile,
         read_only,
+        run_limit,
         max_original_mb,
     } = cmd;
     let mut s = Settings::new(data);
@@ -65,7 +82,12 @@ fn settings(cmd: Command) -> Settings {
     s.sheets_dir = sheets_dir;
     s.user_aliases = user_alias;
     s.inbox_dir = inbox;
-    s.read_only = read_only;
+    s.profile = match (profile, read_only) {
+        (Some(p), _) => p,
+        (None, true) => ToolProfile::ReadOnly,
+        (None, false) => ToolProfile::Full,
+    };
+    s.run_limit = run_limit;
     s.max_original_mb = max_original_mb;
     s
 }
@@ -130,7 +152,7 @@ mod tests {
         assert_eq!(s.sheets_dir, "papiere");
         assert_eq!(s.user_aliases, ["Anna", "Ben"]);
         assert_eq!(s.inbox_dir, "eingang");
-        assert!(!s.read_only);
+        assert_eq!(s.profile, ToolProfile::Full);
         assert_eq!(s.max_original_mb, kontor_intake::DEFAULT_MAX_ORIGINAL_MB);
         let parsed =
             McpArgs::try_parse_from(["kontor mcp", "serve", "--data", "d", "--db", "x.db"])
@@ -149,9 +171,32 @@ mod tests {
         ])
         .unwrap();
         let s = settings(parsed.command);
-        assert!(s.read_only);
+        assert_eq!(s.profile, ToolProfile::ReadOnly);
         assert_eq!(s.inbox_dir, "inbox");
         assert_eq!(s.max_original_mb, 600);
+    }
+
+    #[test]
+    fn profiles_and_the_run_limit() {
+        let serve = |extra: &[&str]| {
+            let mut v = vec!["kontor mcp", "serve", "--data", "d"];
+            v.extend_from_slice(extra);
+            McpArgs::try_parse_from(v).map(|p| settings(p.command))
+        };
+        for (flag, want) in [
+            ("full", ToolProfile::Full),
+            ("read-only", ToolProfile::ReadOnly),
+            ("unattended", ToolProfile::Unattended),
+        ] {
+            assert_eq!(serve(&["--profile", flag]).unwrap().profile, want);
+        }
+        let s = serve(&["--profile", "unattended", "--run-limit", "5"]).unwrap();
+        assert_eq!(s.run_limit, 5);
+        assert_eq!(serve(&[]).unwrap().run_limit, DEFAULT_RUN_LIMIT);
+        let e = serve(&["--profile", "everything"]).unwrap_err().to_string();
+        assert!(e.contains("profiles: full, read-only, unattended"), "{e}");
+        // The old flag and a profile together are a usage error.
+        assert!(serve(&["--read-only", "--profile", "full"]).is_err());
     }
 
     #[test]

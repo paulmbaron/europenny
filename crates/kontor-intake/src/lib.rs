@@ -10,10 +10,14 @@
 //! folder, and every refusal says what to do instead.
 
 mod config;
+mod digest;
 mod draft;
+mod drop;
 mod error;
 mod inbox;
+mod journal;
 mod lock;
+mod pull;
 mod recover;
 mod review;
 mod safety;
@@ -24,13 +28,32 @@ mod write;
 mod testutil;
 
 pub use config::{DEFAULT_MAX_ORIGINAL_MB, IntakeConfig};
+pub use digest::{
+    DIGEST_TARGET_CHARS, Digest, DigestOptions, FiledLine, MARKER_FILE, MarkRead, Section, Since,
+    digest, mark_read,
+};
 pub use draft::{DraftCheck, Problem, check_draft};
+pub use drop::{
+    CONFIG_FILE, DEFAULT_MAX_FILES, DEFAULT_MAX_PLACEHOLDERS, DROP_MARKER, DropConfig, DropEntry,
+    DropInit, DropInitOptions, SystemDirs, drop_init, drop_path_refusal, load_drop_config,
+};
 pub use error::IntakeError;
 pub use inbox::{
     FileKind, FileState, InboxFile, InboxListing, MAX_LISTED, PageGroup, human_size, list_inbox,
 };
+pub use journal::{
+    JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,
+    note_inbox_file, read_journal, read_journal_since,
+};
+pub use pull::{
+    DUPLICATES_DIR, PullOptions, PullReport, PullRun, PullSkip, PulledDuplicate, PulledFile,
+    SETTLE, SkipReason, pull, pull_configured,
+};
 pub use recover::{Leftover, LeftoverState, RecoveryReport, recover};
-pub use review::{EditOutcome, find_sheet, mark_deadline_done, review_sheet};
+pub use review::{
+    BulkReview, EditOutcome, SkippedSheet, find_sheet, mark_deadline_done, review_all_clean,
+    review_sheet,
+};
 pub use safety::{
     MAX_ID_CHARS, MAX_VAULT_CHARS, canonical_inside, check_folder_setting, check_id, check_vault,
     is_link, plain_segments, shown, spelling_on_disk,

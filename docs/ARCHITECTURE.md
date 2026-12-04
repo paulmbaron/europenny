@@ -96,3 +96,8 @@ Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 
 - **Standing terms and per-document figures are different facts.** A rate conflicts across documents; an invoice total never does. Without this every second monthly bill is a false conflict.
 - **Recovery must not guess.** A write records a manifest before it moves anything, and recovery touches only what the manifest lists. The lock is held by the operating system, so a crash never blocks the next run.
 - **Three review passes found what tests did not:** bytes appended during a write, a note filed as a sheet, a freeform type hiding a conflict, a stale lock after a kill.
+
+## Lessons from the drop folder
+- **A path comparison is not a safety boundary.** The first pull compared canonical paths to keep the drop folder apart from everything else; a network alias of a local folder passed, and a test run moved real files. The pull now only works in a folder that was opted in on disk with a marker and a token, that started empty, and that is not a network path, a root, a profile folder, a system folder, a sync root or a repository. It never enters subfolders, has a dry run, and holds back when a run would move more than 50 files.
+- **Instructions are not a boundary either.** What an unattended session may do is decided by the server profile, which simply does not offer the tools for approving, dismissing or repairing.
+- **Approval is tied to what was shown.** Bulk review and mark-read take the cut-off printed in the digest the person read, so nothing filed later is approved unseen.

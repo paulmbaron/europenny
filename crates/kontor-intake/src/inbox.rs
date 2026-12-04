@@ -382,13 +382,20 @@ pub fn list_inbox(cfg: &IntakeConfig, base: &FactBase) -> Result<InboxListing, I
         notes: Vec::new(),
     };
     // Leftovers of an interrupted write, in the terms recovery uses.
-    if let Ok(r) = crate::recover::run(cfg, base, false) {
+    // While a write runs, its staging folder is named as such, not a leftover.
+    if let Ok(r) = crate::recover::run_for_listing(cfg, base) {
+        let running = r
+            .leftovers
+            .iter()
+            .any(|l| l.state == crate::recover::LeftoverState::WriteRunning);
         for l in r.summary_lines() {
-            listing
-                .notes
-                .push(format!("left from a write that did not finish: {l}"));
+            listing.notes.push(if running {
+                l
+            } else {
+                format!("left from a write that did not finish: {l}")
+            });
         }
-        if !r.is_clean() {
+        if !r.is_clean() && !running {
             listing
                 .notes
                 .push("intake_recover (kontor intake recover) repairs these leftovers; every write runs it first".into());

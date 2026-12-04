@@ -10,6 +10,7 @@
 - Check a crate's current version and maintenance status on crates.io before adding it. Prefer few, well-maintained dependencies. `serde_yaml` is deprecated: do not use it.
 - Human-readable output is plain text; every command that reports also takes `--json`.
 - No en or em dashes in docs, comments or output. Use " - " or rephrase.
+- **Code that moves, deletes or overwrites files** gets a dry-run mode before anyone tests it. Tests and manual runs name only paths inside a temporary directory the test created. Which paths the code accepts or refuses is tested as a pure decision on strings, never by pointing the real command at a drive root, a system folder, a user profile or a network path. This rule exists because a review run once destroyed real files.
 
 ## Working method
 - Work runs as coder, then reviewer, then the supervising session. A coder works only in the crates named in its brief, on its own branch, and commits there. A reviewer reads and reports; it does not edit.

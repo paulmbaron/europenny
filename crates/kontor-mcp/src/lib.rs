@@ -29,10 +29,10 @@ mod server;
 mod text;
 mod tools;
 
-pub use context::{BankCache, Ctx, Settings};
+pub use context::{BankCache, Ctx, DEFAULT_RUN_LIMIT, ServerRun, Settings, ToolProfile};
 pub use error::McpError;
 pub use server::{KontorServer, serve_stdio};
 pub use tools::{
-    INSTRUCTIONS, ToolDef, ToolOutput, call_sheet_check, call_tool, listed_tool_definitions,
-    tool_definitions,
+    INSTRUCTIONS, Offer, PROFILE_TABLE, ToolDef, ToolOutput, call_sheet_check, call_tool,
+    listed_tool_definitions, offer, tool_definitions,
 };

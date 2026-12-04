@@ -40,7 +40,7 @@ use crate::config::IntakeConfig;
 use crate::error::IntakeError;
 use crate::inbox::STAGING_PREFIX;
 use crate::lock::WriteLock;
-use crate::safety::{check_id, check_vault, is_link, plain_segments, shown};
+use crate::safety::{check_id, check_vault, ensure_inbox_parent, is_link, plain_segments, shown};
 
 /// Suffix of the temporary file a write copies through.
 pub(crate) const TMP_SUFFIX: &str = ".kontor-tmp";
@@ -48,6 +48,9 @@ pub(crate) const TMP_SUFFIX: &str = ".kontor-tmp";
 pub(crate) const MANIFEST: &str = "kontor-manifest.json";
 /// The manifest format version.
 const MANIFEST_VERSION: u32 = 1;
+/// A manifest is read only up to this size; a larger one is "needs a look"
+/// (20 originals make a few KB).
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// What a write is about to create, written into its staging folder before
 /// it moves or creates anything. Paths are relative to the data folder with
@@ -112,6 +115,12 @@ pub enum LeftoverState {
     NotFiled,
     /// Left untouched; `detail` says exactly what is there.
     NeedsLook,
+    /// The staging folder of a write that is running now (the lock is
+    /// held): not a leftover; only listings show it.
+    WriteRunning,
+    /// The staging folder of an interrupted pull: each file finished (in
+    /// the inbox) or rolled back (in the drop folder).
+    Pull,
 }
 
 impl LeftoverState {
@@ -121,6 +130,8 @@ impl LeftoverState {
             LeftoverState::AlreadyFiled => "already filed, safe to clear",
             LeftoverState::NotFiled => "not filed, will be moved back",
             LeftoverState::NeedsLook => "needs a look",
+            LeftoverState::WriteRunning => "a write is running",
+            LeftoverState::Pull => "an interrupted pull, settled file by file",
         }
     }
 }
@@ -146,6 +157,9 @@ pub struct RecoveryReport {
     /// Every file recovery removes (or would remove), absolute.
     #[serde(skip)]
     pub(crate) cleared: Vec<PathBuf>,
+    /// A run log line that was not written; the recovery stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl RecoveryReport {
@@ -158,7 +172,10 @@ impl RecoveryReport {
     pub fn needs_look(&self) -> Vec<&Leftover> {
         self.leftovers
             .iter()
-            .filter(|l| l.state == LeftoverState::NeedsLook || !l.done)
+            .filter(|l| {
+                l.state != LeftoverState::WriteRunning
+                    && (l.state == LeftoverState::NeedsLook || !l.done)
+            })
             .collect()
     }
 
@@ -188,6 +205,9 @@ impl RecoveryReport {
                 ))
             );
         }
+        for w in &self.warnings {
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&format!("warning: {w}")));
+        }
         s
     }
 
@@ -198,6 +218,11 @@ impl RecoveryReport {
             .map(|l| {
                 kontor_facts::one_line(&format!("{}: {}; {}", l.path, l.state.as_str(), l.action))
             })
+            .chain(
+                self.warnings
+                    .iter()
+                    .map(|w| kontor_facts::one_line(&format!("warning: {w}"))),
+            )
             .collect()
     }
 }
@@ -207,10 +232,45 @@ impl RecoveryReport {
 /// a write in progress.
 pub fn recover(cfg: &IntakeConfig) -> Result<RecoveryReport, IntakeError> {
     cfg.require_data()?;
-    let _lock =
-        WriteLock::acquire(&cfg.data_dir, None).map_err(|e| IntakeError::Refused(vec![e]))?;
+    let lock = WriteLock::acquire(&cfg.data_dir, None).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
-    run(cfg, &base, true)
+    lock.verify("recover")
+        .map_err(|e| IntakeError::Refused(vec![e]))?;
+    let mut report = run(cfg, &base, true)?;
+    let w = journal_report(&lock, cfg, &report);
+    report.warnings.extend(w);
+    Ok(report)
+}
+
+/// One journal line for a recovery that found something (the caller holds
+/// the lock): the leftovers' paths, what was done. A warning when the line
+/// was not written.
+pub(crate) fn journal_report(
+    lock: &WriteLock,
+    cfg: &IntakeConfig,
+    report: &RecoveryReport,
+) -> Option<String> {
+    if report.is_clean() {
+        return None;
+    }
+    let mut e = crate::journal::JournalEntry::new(
+        "recover",
+        if report.needs_look().is_empty() {
+            "ok"
+        } else {
+            "needs_look"
+        },
+    );
+    for l in &report.leftovers {
+        e = e.path(l.path.clone(), String::new());
+    }
+    let actions: Vec<String> = report
+        .leftovers
+        .iter()
+        .map(|l| format!("{}: {}", l.state.as_str(), l.action))
+        .collect();
+    e.hashes.clear();
+    crate::journal::note(lock, &cfg.data_dir, &e.detail(actions.join("; ")))
 }
 
 /// The sheets folders of all vaults: real folders directly in the data
@@ -240,7 +300,7 @@ fn sheets_dirs(cfg: &IntakeConfig) -> Vec<PathBuf> {
 }
 
 /// Names of the entries directly in `dir`, sorted.
-fn names_in(dir: &Path) -> Vec<String> {
+pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(Result::ok)
@@ -252,26 +312,26 @@ fn names_in(dir: &Path) -> Vec<String> {
     v
 }
 
-fn rel(cfg: &IntakeConfig, p: &Path) -> String {
+pub(crate) fn rel(cfg: &IntakeConfig, p: &Path) -> String {
     shown(p.strip_prefix(&cfg.data_dir).unwrap_or(p))
 }
 
-fn short(h: &str) -> &str {
+pub(crate) fn short(h: &str) -> &str {
     h.get(..12).unwrap_or(h)
 }
 
 /// A regular file (not a link), with its size.
-fn file_len(p: &Path) -> Option<u64> {
+pub(crate) fn file_len(p: &Path) -> Option<u64> {
     let m = std::fs::symlink_metadata(p).ok()?;
     (m.is_file() && !is_link(p)).then_some(m.len())
 }
 
-fn hash_of(p: &Path) -> Option<String> {
+pub(crate) fn hash_of(p: &Path) -> Option<String> {
     file_len(p)?;
     sha256_file(p).ok()
 }
 
-fn is_sha(h: &str) -> bool {
+pub(crate) fn is_sha(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -412,8 +472,44 @@ pub(crate) fn run(
     base: &FactBase,
     act: bool,
 ) -> Result<RecoveryReport, IntakeError> {
+    run_with(cfg, base, act, false)
+}
+
+/// What a listing (`inbox`) shows: while another process holds the write
+/// lock, the staging folders belong to that running write and are named
+/// so, not called leftovers; temporary files are its own too.
+pub(crate) fn run_for_listing(
+    cfg: &IntakeConfig,
+    base: &FactBase,
+) -> Result<RecoveryReport, IntakeError> {
+    let running = crate::lock::write_running(&cfg.data_dir);
+    run_with(cfg, base, false, running)
+}
+
+fn run_with(
+    cfg: &IntakeConfig,
+    base: &FactBase,
+    act: bool,
+    running: bool,
+) -> Result<RecoveryReport, IntakeError> {
     cfg.require_data()?;
     let mut report = RecoveryReport::default();
+    if running {
+        let inbox = cfg.inbox_path();
+        for name in names_in(&inbox) {
+            if crate::pull::is_staging_name(&name) {
+                report.leftovers.push(Leftover {
+                    path: rel(cfg, &inbox.join(&name)),
+                    state: LeftoverState::WriteRunning,
+                    detail: "the staging folder of a write that is running now".into(),
+                    action: "left alone: the running write or pull settles it itself; list the inbox again when it has ended"
+                        .into(),
+                    done: false,
+                });
+            }
+        }
+        return Ok(report);
+    }
     // Every path some manifest names, so loose files are not reported twice.
     let mut named: HashSet<PathBuf> = HashSet::new();
     // Originals of loaded sheets, never removed by a rollback of another id.
@@ -429,6 +525,8 @@ pub(crate) fn run(
             let lower = name.to_ascii_lowercase();
             if let Some(id) = name.strip_prefix(STAGING_PREFIX) {
                 staging(cfg, &path, id, act, &sheet_files, &mut report, &mut named);
+            } else if name.starts_with(crate::pull::PULL_PREFIX) {
+                crate::pull::recover_pull(cfg, &path, act, &mut report);
             } else if lower.starts_with(STAGING_PREFIX) {
                 odd_staging(
                     cfg,
@@ -450,13 +548,13 @@ pub(crate) fn run(
             }
         }
     }
-    loose(cfg, &named, &mut report);
+    loose(cfg, &named, &sheet_files, &mut report);
     Ok(report)
 }
 
 /// The entries of a folder for a report: name, size and short hash; at
 /// most 20 named.
-fn listing(path: &Path) -> String {
+pub(crate) fn listing(path: &Path) -> String {
     let names = names_in(path);
     if names.is_empty() {
         return "empty".to_string();
@@ -544,7 +642,19 @@ fn staging(
     let entries = names_in(path);
     let manifest_tmp = format!(".{MANIFEST}{TMP_SUFFIX}");
     let manifest_path = path.join(MANIFEST);
-    let text = match file_len(&manifest_path) {
+    let manifest_len = file_len(&manifest_path);
+    if manifest_len.is_some_and(|n| n > MAX_MANIFEST_BYTES) {
+        needs_look(
+            format!(
+                "the manifest is larger than {} KB, more than any write makes; contents: {}",
+                MAX_MANIFEST_BYTES / 1024,
+                listing(path)
+            ),
+            report,
+        );
+        return;
+    }
+    let text = match manifest_len {
         Some(n) if n > 0 => std::fs::read_to_string(&manifest_path).ok(),
         _ => None,
     };
@@ -682,11 +792,12 @@ fn staging(
                     ));
                 } else {
                     let staged_hash = hash_of(&p.staged);
+                    // Never into or through a link: the folder must be a
+                    // real one inside the inbox.
                     let res = if act {
-                        p.source
-                            .parent()
-                            .map_or(Ok(()), std::fs::create_dir_all)
-                            .and_then(|()| std::fs::rename(&p.staged, &p.source))
+                        ensure_inbox_parent(&cfg.inbox_path(), &p.source).and_then(|()| {
+                            std::fs::rename(&p.staged, &p.source).map_err(|e| e.to_string())
+                        })
                     } else {
                         Ok(())
                     };
@@ -824,7 +935,12 @@ fn sheet_tmp(
 
 /// Hidden temporary files and empty files in the sheets folders that no
 /// manifest names: reported, never touched.
-fn loose(cfg: &IntakeConfig, named: &HashSet<PathBuf>, report: &mut RecoveryReport) {
+fn loose(
+    cfg: &IntakeConfig,
+    named: &HashSet<PathBuf>,
+    sheet_files: &HashSet<String>,
+    report: &mut RecoveryReport,
+) {
     for d in sheets_dirs(cfg) {
         for n in names_in(&d) {
             let p = d.join(&n);
@@ -836,6 +952,10 @@ fn loose(cfg: &IntakeConfig, named: &HashSet<PathBuf>, report: &mut RecoveryRepo
             };
             let tmp = n.starts_with('.') && n.ends_with(TMP_SUFFIX);
             if !tmp && len != 0 {
+                continue;
+            }
+            // An empty original that a loaded sheet lists is filed, not left over.
+            if !tmp && sheet_files.contains(&rel(cfg, &p).to_lowercase()) {
                 continue;
             }
             report.leftovers.push(Leftover {
@@ -1238,6 +1358,88 @@ mod tests {
             page
         );
         assert_eq!(tree_digest(root), before);
+    }
+
+    /// N3: a junction put where the source's inbox subfolder was never
+    /// receives the file; it stays in staging and needs a look.
+    #[cfg(windows)]
+    #[test]
+    fn a_move_back_never_goes_through_a_junction() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.join("eingang/scan")).unwrap();
+        std::fs::rename(root.join(P1), root.join("eingang/scan/seite.jpg")).unwrap();
+        crashed_write(root, &gym(), &["eingang/scan/seite.jpg"], "copied:0");
+        std::fs::remove_dir(root.join("eingang/scan")).unwrap();
+        crate::testutil::junction(&root.join("eingang/scan"), outside.path());
+        let r = rec(root);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook, "{r:?}");
+        assert!(
+            r.leftovers[0]
+                .detail
+                .contains("is a link or a file; nothing is moved there"),
+            "{r:?}"
+        );
+        assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+        let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+        assert!(st.join("1-seite.jpg").exists());
+        // Deeper sources are not in any manifest kontor accepts (one
+        // subfolder level, as the inbox listing). Once the junction is gone,
+        // recovery finishes.
+        std::fs::remove_dir(root.join("eingang/scan")).unwrap();
+        let r = rec(root);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
+        assert!(root.join("eingang/scan/seite.jpg").exists());
+        assert!(!st.exists());
+    }
+
+    /// N6, N7, N8.
+    #[test]
+    fn filed_empty_originals_running_writes_and_huge_manifests() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        // An empty original that a sheet lists is no leftover.
+        std::fs::write(root.join("eingang/leer.jpg"), "").unwrap();
+        write(root, &gym(), &["eingang/leer.jpg"]).unwrap();
+        assert!(root.join(format!("vertraege/akten/{ID}.jpg")).exists());
+        assert!(rec(root).is_clean(), "{:?}", rec(root));
+        // A running write: its staging folder is named so in the inbox listing.
+        let st = root.join("eingang").join(format!("{STAGING_PREFIX}x-run"));
+        std::fs::create_dir(&st).unwrap();
+        let cfg = IntakeConfig::new(root);
+        let base = cfg.load_base().unwrap();
+        {
+            let _held = WriteLock::acquire(root, Some("x-run")).unwrap();
+            let r = run_for_listing(&cfg, &base).unwrap();
+            assert_eq!(r.leftovers.len(), 1);
+            assert_eq!(r.leftovers[0].state, LeftoverState::WriteRunning);
+            assert_eq!(r.exit_code(), 0);
+            let l = crate::inbox::list_inbox(&cfg, &base).unwrap();
+            assert!(
+                l.notes.iter().any(|n| n.contains("a write is running")),
+                "{:?}",
+                l.notes
+            );
+            assert!(
+                !l.notes.iter().any(|n| n.contains("did not finish")),
+                "{:?}",
+                l.notes
+            );
+        }
+        // Without the lock it is a leftover again (an empty one: removed).
+        let r = run_for_listing(&cfg, &base).unwrap();
+        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled);
+        // A manifest over 1 MB is not read.
+        std::fs::write(st.join(MANIFEST), vec![b' '; 1024 * 1024 + 1]).unwrap();
+        let before = tree_digest(root);
+        let r = rec(root);
+        assert_eq!(tree_digest(root), before);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook);
+        assert!(
+            r.leftovers[0].detail.contains("larger than 1024 KB"),
+            "{r:?}"
+        );
     }
 
     #[test]

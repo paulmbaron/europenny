@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use kontor_facts::{Config, FactBase};
 
+use crate::drop::SystemDirs;
 use crate::error::IntakeError;
 
 /// Settings of the intake: the data folder, the inbox folder name inside it and
@@ -17,6 +18,9 @@ pub struct IntakeConfig {
     /// Largest original a write files, in bytes; default
     /// [`DEFAULT_MAX_ORIGINAL_MB`] MB.
     pub max_original_bytes: u64,
+    /// System folders a drop folder may not be or lie in; from the
+    /// environment by default.
+    pub system_dirs: SystemDirs,
 }
 
 /// The default size limit per original, in megabytes (1024 * 1024 bytes).
@@ -31,6 +35,7 @@ impl IntakeConfig {
             inbox_dir: "eingang".to_string(),
             facts: Config::default(),
             max_original_bytes: DEFAULT_MAX_ORIGINAL_MB * 1024 * 1024,
+            system_dirs: SystemDirs::from_env(),
         }
     }
 
@@ -42,6 +47,13 @@ impl IntakeConfig {
     /// The size limit per original in megabytes.
     pub fn with_max_original_mb(mut self, mb: u64) -> Self {
         self.max_original_bytes = mb.saturating_mul(1024 * 1024);
+        self
+    }
+
+    /// Other system folders for the drop folder rules (tests use
+    /// [`SystemDirs::none`], their temporary folders lie in AppData).
+    pub fn with_system_dirs(mut self, dirs: SystemDirs) -> Self {
+        self.system_dirs = dirs;
         self
     }
 
@@ -89,6 +101,14 @@ mod tests {
         assert!(c.require_data().is_ok());
         assert_eq!(c.load_base().unwrap().sheets().len(), 0);
         assert_eq!(c.max_original_bytes, 250 * 1024 * 1024);
-        assert_eq!(c.with_max_original_mb(1).max_original_bytes, 1024 * 1024);
+        assert_eq!(
+            c.clone().with_max_original_mb(1).max_original_bytes,
+            1024 * 1024
+        );
+        assert_eq!(c.system_dirs, SystemDirs::from_env());
+        assert_eq!(
+            c.with_system_dirs(SystemDirs::none()).system_dirs,
+            SystemDirs::none()
+        );
     }
 }

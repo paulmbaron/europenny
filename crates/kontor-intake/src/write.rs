@@ -48,6 +48,7 @@ use crate::config::IntakeConfig;
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, human_size};
+use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
 use crate::recover::{
     LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
@@ -261,9 +262,8 @@ impl WriteError {
                         reasons.len() - MAX_SECTION
                     ));
                 }
-                s.push_str(
-                    "fix the draft or the arguments; the check shows the draft's problems\n",
-                );
+                s.push_str(refusal_hint(reasons));
+                s.push('\n');
                 for r in recovered.summary_lines() {
                     s.push_str("before this, kontor recovered an interrupted write: ");
                     s.push_str(&r);
@@ -273,6 +273,40 @@ impl WriteError {
             }
             other => format!("{other}\n"),
         }
+    }
+}
+
+/// A refusal about the file system rather than the draft: a link, a file
+/// where a folder belongs, an unreadable file, the lock, a leftover.
+pub(crate) fn is_path_problem(reason: &str) -> bool {
+    [
+        "is a link",
+        "a link or a file",
+        "is not a folder",
+        "does not resolve",
+        "no inbox folder",
+        "cannot read `",
+        "left from an earlier write",
+        "write lock",
+        "check that the data folder is writable",
+    ]
+    .iter()
+    .any(|p| reason.contains(p))
+}
+
+/// What to do about a refusal: wait for a running write, check a path, or
+/// fix the draft.
+pub(crate) fn refusal_hint(reasons: &[String]) -> &'static str {
+    if reasons.iter().any(|r| r.starts_with(crate::lock::BUSY)) {
+        return "another kontor write is running: wait until it has finished, then call again; the draft itself may be fine";
+    }
+    let paths = reasons.iter().filter(|r| is_path_problem(r)).count();
+    if paths > 0 && paths == reasons.len() {
+        "check the named path in the data folder (a link, a file where a folder belongs, a leftover, or missing permissions); the draft itself may be fine"
+    } else if paths > 0 {
+        "fix the draft or the arguments, and check the named paths; the check shows the draft's problems"
+    } else {
+        "fix the draft or the arguments; the check shows the draft's problems"
     }
 }
 
@@ -302,9 +336,35 @@ pub(crate) mod faults {
     pub fn hit(point: &str) -> bool {
         AT.with(|a| a.borrow().as_deref() == Some(point))
     }
+
+    type Hook = (String, Box<dyn FnMut()>);
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f` when the checkpoint `point` is reached (another program
+    /// acting in the middle of an operation).
+    pub fn hook(point: &str, f: impl FnMut() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some((point.to_string(), Box::new(f))));
+    }
+
+    pub fn clear_hook() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(crate) fn run_hook(point: &str) {
+        HOOK.with(|h| {
+            if let Some((p, f)) = h.borrow_mut().as_mut()
+                && p == point
+            {
+                f();
+            }
+        });
+    }
 }
 
-fn fault(point: &str) -> std::io::Result<()> {
+pub(crate) fn fault(point: &str) -> std::io::Result<()> {
     #[cfg(test)]
     if faults::hit(point) {
         return Err(std::io::Error::other(format!(
@@ -755,7 +815,22 @@ fn run_undo(journal: Vec<Undo>) -> Vec<String> {
             Undo::RemoveFile(p) => std::fs::remove_file(p).map_err(|e| (p.clone(), e)),
             Undo::RemoveDir(p) => std::fs::remove_dir(p).map_err(|e| (p.clone(), e)),
             Undo::Unstage { staged, back } => {
-                std::fs::rename(staged, back).map_err(|e| (staged.clone(), e))
+                // `back` is canonical from the plan: its folder must still
+                // be that real folder, not a link put in its place.
+                let same = back
+                    .parent()
+                    .and_then(|p| std::fs::canonicalize(p).ok().map(|c| c == p))
+                    .unwrap_or(false);
+                if same {
+                    std::fs::rename(staged, back).map_err(|e| (staged.clone(), e))
+                } else {
+                    Err((
+                        staged.clone(),
+                        std::io::Error::other(
+                            "its inbox folder is gone or was replaced by a link; it stays in the staging folder, intake_recover reports it",
+                        ),
+                    ))
+                }
             }
         };
         if let Err((p, e)) = r {
@@ -776,10 +851,13 @@ fn run_undo(journal: Vec<Undo>) -> Vec<String> {
 /// environment the write reports on stderr and waits there for five
 /// minutes. In unit tests, `crash:<point>` makes it panic there without
 /// undoing anything, as a killed process would.
-fn checkpoint(point: &str) {
+pub(crate) fn checkpoint(point: &str) {
     #[cfg(test)]
-    if faults::hit(&format!("crash:{point}")) {
-        panic!("injected crash at {point}");
+    {
+        faults::run_hook(point);
+        if faults::hit(&format!("crash:{point}")) {
+            panic!("injected crash at {point}");
+        }
     }
     if std::env::var("KONTOR_TEST_PAUSE_AT").is_ok_and(|p| p == point) {
         eprintln!("kontor: paused at {point} (KONTOR_TEST_PAUSE_AT)");
@@ -874,6 +952,7 @@ fn execute(
     plan: WritePlan,
     cfg: &IntakeConfig,
     recovered: RecoveryReport,
+    lock: Option<&WriteLock>,
 ) -> Result<WriteOutcome, WriteError> {
     let (Some(vault_dir), Some(sheets_dir), Some(sheet_abs), Some(staging), Some(manifest)) = (
         &plan.vault_dir,
@@ -998,6 +1077,11 @@ fn execute(
     }
     journal.push(Undo::RemoveFile(sheet_abs.clone()));
     checkpoint("written");
+    // The lock must still be ours: else another writer may run beside this
+    // one, and the write is undone instead of committed.
+    if let Some(Err(e)) = lock.map(|l| l.verify("commit")) {
+        return Err(fail(journal, "checking the write lock", e));
+    }
     // Done: nothing below undoes the write. A staged file is deleted only
     // when it still has the hash of its filed copy.
     let mut warnings = Vec::new();
@@ -1055,13 +1139,18 @@ pub fn write_sheet(
 ) -> Result<WriteOutcome, WriteError> {
     let root = cfg.require_data()?;
     let (id, _) = draft_id_vault(cfg, req.draft, req.vault);
-    let _lock = WriteLock::acquire(root, id.as_deref()).map_err(|e| WriteError::Refused {
+    let refused = |e: String| WriteError::Refused {
         reasons: vec![e],
         plan: None,
         recovered: RecoveryReport::default(),
-    })?;
+    };
+    let lock = WriteLock::acquire(root, id.as_deref()).map_err(refused)?;
     checkpoint("locked");
-    let recovered = crate::recover::run(cfg, &cfg.load_base()?, true)?;
+    let base = cfg.load_base()?;
+    lock.verify("recover").map_err(refused)?;
+    let mut recovered = crate::recover::run(cfg, &base, true)?;
+    let w = crate::recover::journal_report(&lock, cfg, &recovered);
+    recovered.warnings.extend(w);
     let base = cfg.load_base()?;
     let plan = plan_write(cfg, &base, req, today)?;
     if !plan.can_write() {
@@ -1071,7 +1160,50 @@ pub fn write_sheet(
             recovered,
         });
     }
-    execute(plan, cfg, recovered)
+    let plan_id = plan.check.id.clone().unwrap_or_default();
+    let result = execute(plan, cfg, recovered, Some(&lock));
+    let entry = match &result {
+        Ok(out) => {
+            let sheet_abs = out
+                .sheet
+                .split('/')
+                .fold(root.to_path_buf(), |p, s| p.join(s));
+            let sha = kontor_facts::sha256_file(&sheet_abs).unwrap_or_default();
+            let mut e = JournalEntry::new(
+                "sheet_write",
+                if out.exit_code() > 0 {
+                    "ok_with_warnings"
+                } else {
+                    "ok"
+                },
+            )
+            .id(out.id.clone())
+            .path(out.sheet.clone(), sha);
+            for o in &out.originals {
+                e = e.path(format!("{} -> {}", o.from, o.to), o.sha256.clone());
+            }
+            e.detail(format!(
+                "subject {}; {} conflicts, {} warnings",
+                out.subject,
+                out.check.conflicts.len(),
+                out.warnings.len()
+                    + out
+                        .check
+                        .structure
+                        .iter()
+                        .filter(|f| f.severity == kontor_facts::Severity::Warning)
+                        .count()
+            ))
+        }
+        Err(e) => JournalEntry::new("sheet_write", "failed")
+            .id(plan_id)
+            .detail(e.to_string().chars().take(400).collect::<String>()),
+    };
+    let warning = crate::journal::note(&lock, root, &entry);
+    result.map(|mut out| {
+        out.warnings.extend(warning);
+        out
+    })
 }
 
 #[cfg(test)]
@@ -1516,7 +1648,7 @@ mod tests {
         // Someone changes page 2 between the plan and the write.
         std::fs::write(root.join(P2), "changed meanwhile").unwrap();
         let before = tree_digest(root);
-        let e = execute(plan, &cfg, RecoveryReport::default()).unwrap_err();
+        let e = execute(plan, &cfg, RecoveryReport::default(), None).unwrap_err();
         assert!(e.to_string().contains("changed after it was read"), "{e}");
         assert!(e.to_string().contains("everything was undone"), "{e}");
         assert_eq!(tree_digest(root), before);
@@ -1538,6 +1670,57 @@ mod tests {
         let r = crate::recover::recover(&cfg).unwrap();
         assert_eq!(r.leftovers.len(), 1, "{r:?}");
         assert_eq!(r.leftovers[0].state, LeftoverState::AlreadyFiled);
+    }
+
+    #[test]
+    fn a_lost_lock_undoes_the_write_and_refusals_hint_what_fits() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let good = draft("gym-price-letter.md");
+        let o = originals(&[P1, P2]);
+        let before = tree_digest(root);
+        // The lock file replaced under a running write: it is undone, not committed.
+        faults::set(Some("lockgone:commit"));
+        let e = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap_err();
+        faults::set(None);
+        let t = e.to_string();
+        assert!(t.contains("failed at checking the write lock"), "{t}");
+        assert!(t.contains("everything was undone"), "{t}");
+        assert_eq!(tree_digest(root), before);
+        // ... or before recovery acts: refused, nothing touched.
+        faults::set(Some("lockgone:recover"));
+        let e = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap_err();
+        faults::set(None);
+        assert!(
+            e.render_text().contains("check the named path"),
+            "{}",
+            e.render_text()
+        );
+        assert_eq!(tree_digest(root), before);
+        // A running write: wait, not "fix the draft".
+        let lock = WriteLock::acquire(root, None).unwrap();
+        let e = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap_err();
+        drop(lock);
+        let t = e.render_text();
+        assert!(t.contains("wait until it has finished"), "{t}");
+        assert!(!t.contains("fix the draft"), "{t}");
+        // Path problems only, mixed, and draft problems only.
+        let path = "the vault `v` is a link; kontor writes only into real folders".to_string();
+        let draft_r = "missing required field `title`".to_string();
+        assert!(refusal_hint(std::slice::from_ref(&path)).starts_with("check the named path"));
+        assert!(
+            refusal_hint(&[path.clone(), draft_r.clone()]).contains("and check the named paths")
+        );
+        assert!(refusal_hint(&[draft_r]).starts_with("fix the draft or the arguments;"));
+        for p in [
+            "the inbox eingang/ is a link or a file; it must be a folder",
+            "eingang/.kontor-staging-x is left from an earlier write that did not finish and needs a look; run intake_recover and follow what it says",
+            "cannot lock the write lock .kontor-write.lock in the data folder: x; check that the data folder is writable",
+            "`v` is not a folder",
+        ] {
+            assert!(is_path_problem(p), "{p}");
+        }
     }
 
     #[test]
@@ -1563,7 +1746,7 @@ mod tests {
             "eingang/{STAGING_PREFIX}2026-11-28-beispiel-fitness-beitrag"
         )))
         .unwrap();
-        let e = execute(plan, &cfg, RecoveryReport::default()).unwrap_err();
+        let e = execute(plan, &cfg, RecoveryReport::default(), None).unwrap_err();
         assert!(
             e.to_string()
                 .contains("another write of this id is in progress or completed"),

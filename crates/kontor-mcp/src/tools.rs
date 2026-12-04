@@ -16,7 +16,8 @@ use serde_json::{Map, Value, json};
 
 use crate::card::{self, SeriesView};
 use crate::context::{
-    Bank, BankState, Ctx, bank_date, display, no_bank_message, no_data_message, parse_date,
+    Bank, BankState, Ctx, ToolProfile, bank_date, display, no_bank_message, no_data_message,
+    parse_date,
 };
 use crate::search::{query_words, search};
 use crate::text::{money, one_line, short, timing};
@@ -271,13 +272,108 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     .collect()
 }
 
-/// The tools a server offers: all, or without the writing tools when it
-/// runs read-only.
-pub fn listed_tool_definitions(read_only: bool) -> Vec<ToolDef> {
+/// What a profile offers of a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Offer {
+    /// Listed and callable.
+    Yes,
+    /// Neither listed nor callable.
+    No,
+    /// Listed and callable without its one writing action (the digest's
+    /// `mark_read`).
+    Reading,
+    /// Listed and callable up to the run limit (`sheet_write`).
+    Limited,
+}
+
+/// The one table that decides which tool each profile offers: tool, then
+/// `read-only`, then `unattended`. The `full` profile offers every tool.
+/// A test checks that every tool is in it exactly once.
+pub const PROFILE_TABLE: [(&str, Offer, Offer); 19] = {
+    use Offer::{Limited, No, Reading, Yes};
+    [
+        ("overview", Yes, Yes),
+        ("subjects", Yes, Yes),
+        ("subject", Yes, Yes),
+        ("deadlines", Yes, Yes),
+        ("findings", Yes, Yes),
+        ("recurring", Yes, Yes),
+        ("counterparty", Yes, Yes),
+        ("search", Yes, Yes),
+        ("ack_finding", No, No),
+        ("inbox", Yes, Yes),
+        ("intake_guide", Yes, Yes),
+        ("subject_suggest", Yes, Yes),
+        ("sheet_check", Yes, Yes),
+        ("sheet_write", No, Limited),
+        ("sheet_review", No, No),
+        ("intake_recover", No, No),
+        ("inbox_pull", No, Yes),
+        ("inbox_note", No, Yes),
+        ("digest", Reading, Reading),
+    ]
+};
+
+/// What `profile` offers of the tool `name`; `None` for an unknown tool.
+pub fn offer(profile: ToolProfile, name: &str) -> Option<Offer> {
+    let (_, read_only, unattended) = PROFILE_TABLE.iter().find(|(n, _, _)| *n == name)?;
+    Some(match profile {
+        ToolProfile::Full => Offer::Yes,
+        ToolProfile::ReadOnly => *read_only,
+        ToolProfile::Unattended => *unattended,
+    })
+}
+
+/// The tools a server with `profile` lists: those of the profile, the
+/// digest without `mark_read` where the profile offers it only for reading.
+pub fn listed_tool_definitions(profile: ToolProfile) -> Vec<ToolDef> {
     tool_definitions()
         .into_iter()
-        .filter(|d| !read_only || d.read_only)
+        .filter_map(|mut d| match offer(profile, d.name) {
+            Some(Offer::Yes | Offer::Limited) => Some(d),
+            Some(Offer::Reading) => {
+                if let Some(p) = d
+                    .input_schema
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+                {
+                    p.remove("mark_read");
+                    p.remove("until");
+                }
+                Some(d)
+            }
+            Some(Offer::No) | None => None,
+        })
         .collect()
+}
+
+/// Why `profile` refuses this call, before it runs: a tool it does not
+/// offer, the digest's `mark_read` where it offers only reading.
+fn profile_refusal(
+    profile: ToolProfile,
+    name: &str,
+    args: Option<&Map<String, Value>>,
+) -> Option<String> {
+    let how = match profile {
+        ToolProfile::Full => return None,
+        ToolProfile::ReadOnly => "read-only (--profile read-only)",
+        ToolProfile::Unattended => "the unattended profile (--profile unattended)",
+    };
+    match offer(profile, name)? {
+        Offer::No => Some(format!(
+            "{name} is not available: this server runs {how}; nothing was changed"
+        )),
+        Offer::Reading
+            if args
+                .and_then(|a| a.get("mark_read"))
+                .is_some_and(|v| v.as_bool() != Some(false)) =>
+        {
+            Some(format!(
+                "mark_read is not available: this server runs {how}; nothing was changed"
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -433,11 +529,27 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
     if known && !ctx.settings.data_dir.is_dir() {
         return ToolOutput::error(no_data_message(&ctx.settings.data_dir));
     }
-    if ctx.settings.read_only && crate::intake::WRITING_TOOLS.contains(&name) {
+    if let Some(why) = profile_refusal(ctx.settings.profile, name, args) {
+        return ToolOutput::error(why);
+    }
+    // The run limit: a sheet write is reserved before it runs and given
+    // back when it fails, so concurrent calls never pass the limit.
+    let limited = offer(ctx.settings.profile, name) == Some(Offer::Limited);
+    if limited && !ctx.run.reserve(ctx.settings.run_limit) {
         return ToolOutput::error(format!(
-            "{name} is not available: this server runs read-only (--read-only); nothing was changed"
+            "run limit reached: this server run has filed {} sheets, the most the unattended profile allows per run (--run-limit {}); nothing was changed; the rest waits for the next run",
+            ctx.run.written(),
+            ctx.settings.run_limit
         ));
     }
+    let out = dispatch(ctx, name, args);
+    if limited && out.is_error {
+        ctx.run.release();
+    }
+    out
+}
+
+fn dispatch(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> ToolOutput {
     let result = match name {
         "overview" => parse(name, args).and_then(|a| overview(ctx, a)),
         "subjects" => parse(name, args).and_then(|a| subjects(ctx, a)),
@@ -457,6 +569,9 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
         "sheet_write" => parse(name, args).and_then(|a| crate::intake::sheet_write(ctx, a)),
         "sheet_review" => parse(name, args).and_then(|a| crate::intake::sheet_review(ctx, a)),
         "intake_recover" => parse(name, args).and_then(|a| crate::intake::intake_recover(ctx, a)),
+        "inbox_pull" => parse(name, args).and_then(|a| crate::intake::inbox_pull(ctx, a)),
+        "inbox_note" => parse(name, args).and_then(|a| crate::intake::inbox_note(ctx, a)),
+        "digest" => parse(name, args).and_then(|a| crate::intake::digest_tool(ctx, a)),
         other => {
             let names: Vec<&str> = tool_definitions().iter().map(|t| t.name).collect();
             Err(format!(
@@ -871,7 +986,7 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
 
 // ---------------------------------------------------------------- findings
 
-fn open_bank(ctx: &Ctx<'_>) -> Result<Option<Bank>, String> {
+pub(crate) fn open_bank(ctx: &Ctx<'_>) -> Result<Option<Bank>, String> {
     match ctx.bank()? {
         BankState::Missing(_) => Ok(None),
         BankState::Open(b) => Ok(Some(b)),
@@ -1258,6 +1373,9 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         return Err(format!("no finding {full}"));
     };
     let again = f.acknowledged.is_some();
+    // Under the data folder's write lock, with a line in the run log.
+    let journal =
+        kontor_intake::JournalLock::acquire(&ctx.settings.data_dir).map_err(|e| e.to_string())?;
     let stored = bank.store.acknowledge_finding(f, Some(note), &ctx.now);
     // The store changed: whatever was cached for it is stale.
     ctx.cache.invalidate();
@@ -1267,6 +1385,15 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             display(&ctx.settings.db_path)
         )
     })?;
+    // A run log line that was not written is a warning; the ack stands.
+    let warning = journal
+        .append(
+            &kontor_intake::JournalEntry::new("bank_ack", "ok")
+                .id(full.clone())
+                .detail(format!("{} - note: {note}", f.message)),
+        )
+        .err()
+        .map(|e| kontor_intake::journal_warning("bank_ack", &e));
     if format == Format::Json {
         return to_json(&json!({
             "acknowledged": full,
@@ -1274,6 +1401,7 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             "note": note,
             "replaced_earlier": again,
             "message": f.message,
+            "warnings": warning.iter().collect::<Vec<_>>(),
         }));
     }
     let mut s = format!("acknowledged {full}: {}", one_line(&f.message));
@@ -1281,6 +1409,9 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         s.push_str(" (it was acknowledged before; the note is replaced)");
     }
     s.push('\n');
+    if let Some(w) = warning {
+        let _ = writeln!(s, "{}", one_line(&format!("warning: {w}")));
+    }
     Ok(s)
 }
 
@@ -1333,6 +1464,7 @@ mod tests {
             today: d("2026-12-04"),
             now: "2026-12-04T08:00:00Z".to_string(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         let mut seen = 0;
         for (name, args) in [
@@ -1398,6 +1530,7 @@ mod tests {
             today: d("2026-12-04"),
             now: "2026-12-04T08:00:00Z".to_string(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         let text = ok(&ctx, "subjects", json!({}));
         assert!(
@@ -1439,6 +1572,9 @@ mod tests {
                 "sheet_check",
                 "sheet_write",
                 "sheet_review",
+                "inbox_pull",
+                "inbox_note",
+                "digest",
                 "intake_recover"
             ]
         );
@@ -1447,7 +1583,7 @@ mod tests {
             assert_eq!(d.input_schema["properties"]["format"]["enum"][1], "json");
             assert_eq!(
                 d.read_only,
-                !crate::intake::WRITING_TOOLS.contains(&d.name),
+                offer(ToolProfile::ReadOnly, d.name) != Some(Offer::No),
                 "{}",
                 d.name
             );
@@ -1462,14 +1598,14 @@ mod tests {
         let words = INSTRUCTIONS.split_whitespace().count();
         assert!((120..=230).contains(&words), "{words} words");
         assert!(INSTRUCTIONS.contains("intake_guide"));
-        let listed: Vec<&str> = listed_tool_definitions(true)
+        let listed: Vec<&str> = listed_tool_definitions(ToolProfile::ReadOnly)
             .iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed.len(), defs.len() - 4);
+        assert_eq!(listed.len(), defs.len() - 6);
         assert!(!listed.contains(&"intake_recover"));
         assert!(!listed.contains(&"sheet_write") && !listed.contains(&"ack_finding"));
-        assert_eq!(listed_tool_definitions(false).len(), defs.len());
+        assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), defs.len());
         for name in ["sheet_write", "sheet_review", "intake_recover"] {
             let d = defs.iter().find(|d| d.name == name).unwrap();
             assert!(
@@ -1557,6 +1693,7 @@ mod tests {
             today: d("2026-12-04"),
             now: String::new(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         assert_eq!(
             err(&ctx, "overview", json!({})),
@@ -1569,6 +1706,7 @@ mod tests {
             today: d("2026-12-04"),
             now: String::new(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         let text = ok(&ctx, "overview", json!({}));
         assert!(text.contains("facts: no sheets found"), "{text}");
@@ -1601,6 +1739,7 @@ mod tests {
             today: d("2026-12-04"),
             now: String::new(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         assert!(err(&bad, "subjects", json!({})).contains("data folder not found"));
     }
@@ -2039,6 +2178,7 @@ mod tests {
             today: d("2026-12-04"),
             now: String::new(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         for tool in ["findings", "recurring"] {
             assert!(err(&ctx, tool, json!({})).contains("bank store"), "{tool}");
@@ -2049,5 +2189,50 @@ mod tests {
         assert!(text.contains("bank: cannot open the bank store"), "{text}");
         let text = ok(&ctx, "subject", json!({"subject": "lease-4711"}));
         assert!(text.contains("bank: unavailable"), "{text}");
+    }
+
+    /// Round 8, item 2: every tool is in the profile table exactly once,
+    /// and the table names no tool that does not exist.
+    #[test]
+    fn every_tool_is_classified_in_the_profile_table() {
+        let defs = tool_definitions();
+        for d in &defs {
+            let n = PROFILE_TABLE
+                .iter()
+                .filter(|(t, _, _)| *t == d.name)
+                .count();
+            assert_eq!(n, 1, "{} is in the profile table {n} times", d.name);
+        }
+        for (t, _, _) in PROFILE_TABLE {
+            assert!(defs.iter().any(|d| d.name == t), "{t} is not a tool");
+        }
+        assert_eq!(PROFILE_TABLE.len(), defs.len());
+        for p in [
+            ToolProfile::Full,
+            ToolProfile::ReadOnly,
+            ToolProfile::Unattended,
+        ] {
+            assert_eq!(ToolProfile::parse(p.as_str()), Some(p));
+            assert_eq!(offer(p, "bogus"), None);
+        }
+        assert_eq!(ToolProfile::parse("everything"), None);
+        // Only the digest is offered for reading, only sheet_write limited.
+        let reading: Vec<&str> = PROFILE_TABLE
+            .iter()
+            .filter(|(_, r, u)| *r == Offer::Reading || *u == Offer::Reading)
+            .map(|(t, _, _)| *t)
+            .collect();
+        assert_eq!(reading, ["digest"]);
+        let limited: Vec<&str> = PROFILE_TABLE
+            .iter()
+            .filter(|(_, r, u)| *r == Offer::Limited || *u == Offer::Limited)
+            .map(|(t, _, _)| *t)
+            .collect();
+        assert_eq!(limited, ["sheet_write"]);
+        // An unknown tool is never refused by profile: it stays unknown.
+        assert_eq!(
+            profile_refusal(ToolProfile::Unattended, "bogus", None),
+            None
+        );
     }
 }

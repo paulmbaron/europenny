@@ -15,7 +15,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
-use crate::context::{BankCache, Ctx, Settings};
+use crate::context::{BankCache, Ctx, ServerRun, Settings};
 use crate::error::McpError;
 use crate::tools::{
     INSTRUCTIONS, ToolDef, ToolOutput, call_tool, listed_tool_definitions, tool_definitions,
@@ -27,6 +27,7 @@ use crate::tools::{
 pub struct KontorServer {
     settings: Arc<Settings>,
     cache: Arc<BankCache>,
+    run: Arc<ServerRun>,
 }
 
 impl KontorServer {
@@ -35,21 +36,23 @@ impl KontorServer {
         KontorServer {
             settings: Arc::new(settings),
             cache: Arc::new(BankCache::new()),
+            run: Arc::new(ServerRun::new()),
         }
     }
 
     /// All tools in rmcp's model, with read-only, destructive and
-    /// idempotence hints. `sheet_write` moves files out of the inbox and is
-    /// not idempotent; `sheet_write` and `sheet_review` change existing files
-    /// and are marked destructive so a client may ask the person first.
+    /// idempotence hints. `sheet_write` moves files out of the inbox,
+    /// `inbox_pull` out of the drop folders, `inbox_note` appends a line:
+    /// none is idempotent. `sheet_write`, `sheet_review`, `intake_recover`
+    /// and `inbox_pull` change or remove existing files and are marked
+    /// destructive so a client may ask the person first.
     pub fn tools() -> Vec<Tool> {
         to_tools(tool_definitions())
     }
 
-    /// The tools this server lists: without the writing tools when it runs
-    /// read-only.
+    /// The tools this server lists: those of its profile.
     pub fn listed_tools(&self) -> Vec<Tool> {
-        to_tools(listed_tool_definitions(self.settings.read_only))
+        to_tools(listed_tool_definitions(self.settings.profile))
     }
 
     /// Run one call with the local date as `as_of` (the person's day) and
@@ -64,6 +67,7 @@ impl KontorServer {
             today: chrono::Local::now().date_naive(),
             now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             cache: &self.cache,
+            run: &self.run,
         };
         call_tool(&ctx, name, args)
     }
@@ -80,9 +84,12 @@ fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
                 .read_only(d.read_only)
                 .destructive(matches!(
                     d.name,
-                    "sheet_write" | "sheet_review" | "intake_recover"
+                    "sheet_write" | "sheet_review" | "intake_recover" | "inbox_pull"
                 ))
-                .idempotent(d.name != "sheet_write")
+                .idempotent(!matches!(
+                    d.name,
+                    "sheet_write" | "inbox_pull" | "inbox_note"
+                ))
                 .open_world(false);
             Tool::new(d.name, d.description, schema).annotate(annotations)
         })
@@ -172,7 +179,7 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = KontorServer::tools();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 19);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -183,17 +190,31 @@ mod tests {
         assert_eq!(a.read_only_hint, Some(false));
         assert_eq!(a.destructive_hint, Some(true));
         assert_eq!(a.idempotent_hint, Some(false));
-        // Read-only servers list 12: the four writing tools are hidden.
+        let pull = tools.iter().find(|t| t.name == "inbox_pull").unwrap();
+        let a = pull.annotations.as_ref().unwrap();
+        assert_eq!(
+            (a.read_only_hint, a.destructive_hint, a.idempotent_hint),
+            (Some(false), Some(true), Some(false))
+        );
+        let digest = tools.iter().find(|t| t.name == "digest").unwrap();
+        assert_eq!(
+            digest.annotations.as_ref().unwrap().destructive_hint,
+            Some(false)
+        );
+        // Read-only servers list 13: the six writing tools are hidden.
         let mut settings = Settings::new(fixtures().join("data"));
-        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 16);
-        settings.read_only = true;
-        let listed = KontorServer::new(settings).listed_tools();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 19);
+        settings.profile = crate::context::ToolProfile::ReadOnly;
+        let listed = KontorServer::new(settings.clone()).listed_tools();
+        assert_eq!(listed.len(), 13);
         assert!(
             listed
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
+        // Unattended servers list the 16 of the unattended run.
+        settings.profile = crate::context::ToolProfile::Unattended;
+        assert_eq!(KontorServer::new(settings).listed_tools().len(), 16);
         let ov = tools.iter().find(|t| t.name == "overview").unwrap();
         assert_eq!(ov.annotations.as_ref().unwrap().read_only_hint, Some(true));
         assert_eq!(ov.input_schema["type"], "object");

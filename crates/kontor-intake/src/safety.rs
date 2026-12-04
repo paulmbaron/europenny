@@ -149,6 +149,50 @@ pub fn is_link(path: &Path) -> bool {
     std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
 }
 
+/// Make `dest`'s folder ready to receive a file moved back into the inbox:
+/// every folder from the inbox down must be a real folder (missing ones are
+/// created, one by one, never through a link or junction), and the
+/// canonical folder must lie inside the canonical inbox. Nothing is moved
+/// through a link that a person or a program put in place meanwhile.
+pub(crate) fn ensure_inbox_parent(inbox: &Path, dest: &Path) -> Result<(), String> {
+    if is_link(inbox) || !inbox.is_dir() {
+        return Err(format!(
+            "the inbox {} is a link or not a folder",
+            shown(inbox)
+        ));
+    }
+    let inbox_canon = std::fs::canonicalize(inbox).map_err(|e| format!("{}: {e}", shown(inbox)))?;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| format!("{} has no folder", shown(dest)))?;
+    let below = parent
+        .strip_prefix(inbox)
+        .map_err(|_| format!("{} lies outside the inbox", shown(dest)))?;
+    let mut cur = inbox.to_path_buf();
+    for c in below.components() {
+        let std::path::Component::Normal(name) = c else {
+            return Err(format!("{} is not a plain path in the inbox", shown(dest)));
+        };
+        cur.push(name);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() && !is_link(&cur) => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} is a link or a file; nothing is moved there",
+                    shown(&cur)
+                ));
+            }
+            Err(_) => std::fs::create_dir(&cur).map_err(|e| format!("{}: {e}", shown(&cur)))?,
+        }
+    }
+    let c = std::fs::canonicalize(parent).map_err(|e| format!("{}: {e}", shown(parent)))?;
+    if c.starts_with(&inbox_canon) {
+        Ok(())
+    } else {
+        Err(format!("{} lies outside the inbox", shown(parent)))
+    }
+}
+
 /// The canonical form of `path`, which must exist and lie inside `root`
 /// (itself canonical).
 pub fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
@@ -162,7 +206,17 @@ pub fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
 
 /// A path for messages: forward slashes.
 pub fn shown(p: &Path) -> String {
-    p.display().to_string().replace('\\', "/")
+    let s = p.display().to_string();
+    // A canonical Windows path is shown as typed: `\\?\C:\x` as `C:/x`,
+    // `\\?\UNC\server\x` as `//server/x`.
+    let s = match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() > 4 && rest[..4].eq_ignore_ascii_case("UNC\\") => {
+            format!(r"\\{}", &rest[4..])
+        }
+        Some(rest) => rest.to_string(),
+        None => s,
+    };
+    s.replace('\\', "/")
 }
 
 /// Split a path the session gave into plain segments, refusing anything
@@ -195,6 +249,17 @@ pub fn plain_segments(given: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Path strings only, no file system access.
+    #[test]
+    fn shown_drops_the_verbatim_prefix() {
+        assert_eq!(shown(Path::new(r"\\?\C:\Daten\x.pdf")), "C:/Daten/x.pdf");
+        assert_eq!(
+            shown(Path::new(r"\\?\UNC\server\share\x")),
+            "//server/share/x"
+        );
+        assert_eq!(shown(Path::new(r"eingang\a.pdf")), "eingang/a.pdf");
+    }
 
     #[test]
     fn ids() {
