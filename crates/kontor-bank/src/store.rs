@@ -1,0 +1,456 @@
+//! The transaction store: SQLite at a path the caller chooses.
+//!
+//! # Identity and dedupe
+//! A transaction's id is `<content hash>-<ordinal>`. The content hash covers
+//! the fields that identify a booking (see [`ParsedRow::content_hash`]); it
+//! includes the booking date. The ordinal counts identical rows within one
+//! import, in file order: two identical transfers on the same day become
+//! `...-0` and `...-1`. A later export that overlaps the first produces the
+//! same ids for the same bookings, so they are skipped, and a booking that
+//! appears only in the later export (a second identical row the first export
+//! did not yet have) gets the next free ordinal and is imported.
+//!
+//! # Schema versions
+//! `schema_migrations` lists applied migrations. Opening a store applies the
+//! missing ones in one transaction and refuses a store from a newer build.
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use serde::Serialize;
+
+use crate::date::Date;
+use crate::error::{BankError, Result};
+use crate::model::{ParsedRow, Transaction, TxKind};
+use crate::normalize::normalize_payee;
+
+/// Migrations in order. Never edit a released entry; append a new one.
+const MIGRATIONS: &[(i64, &str, &str)] = &[(
+    1,
+    "initial",
+    "CREATE TABLE transactions (
+        id            TEXT PRIMARY KEY,
+        content_hash  TEXT NOT NULL,
+        ordinal       INTEGER NOT NULL,
+        account       TEXT NOT NULL,
+        account_name  TEXT,
+        booking_date  TEXT NOT NULL,
+        amount_minor  INTEGER NOT NULL,
+        currency      TEXT NOT NULL,
+        payee         TEXT NOT NULL,
+        payee_norm    TEXT NOT NULL,
+        iban          TEXT,
+        purpose       TEXT,
+        kind          TEXT NOT NULL,
+        kind_raw      TEXT,
+        category      TEXT,
+        subcategory   TEXT,
+        card_time     TEXT,
+        source_file   TEXT NOT NULL,
+        imported_at   TEXT NOT NULL,
+        raw_row       TEXT NOT NULL,
+        UNIQUE (content_hash, ordinal)
+    );
+    CREATE INDEX transactions_date ON transactions (booking_date);
+    CREATE INDEX transactions_payee ON transactions (payee_norm);
+    CREATE INDEX transactions_iban ON transactions (iban);
+    CREATE TABLE imports (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        source_file   TEXT NOT NULL,
+        imported_at   TEXT NOT NULL,
+        rows_read     INTEGER NOT NULL,
+        imported      INTEGER NOT NULL,
+        skipped       INTEGER NOT NULL,
+        first_date    TEXT,
+        last_date     TEXT
+    );",
+)];
+
+/// The schema version this build writes.
+pub const SCHEMA_VERSION: i64 = 1;
+
+/// What one import did.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportReport {
+    /// File name recorded as the source.
+    pub source_file: String,
+    /// Rows parsed from the file.
+    pub rows_read: usize,
+    /// Rows newly stored.
+    pub imported: usize,
+    /// Rows already in the store.
+    pub skipped_duplicates: usize,
+    /// Earliest booking date in the file.
+    pub first_date: Option<Date>,
+    /// Latest booking date in the file.
+    pub last_date: Option<Date>,
+}
+
+/// Handle to the SQLite store.
+pub struct Store {
+    conn: Connection,
+}
+
+impl Store {
+    /// Open or create the store at `path` and bring the schema up to date.
+    pub fn open(path: &Path) -> Result<Store> {
+        Store::init(Connection::open(path)?)
+    }
+
+    /// A store in memory, for tests and one-off analysis.
+    pub fn open_in_memory() -> Result<Store> {
+        Store::init(Connection::open_in_memory()?)
+    }
+
+    fn init(mut conn: Connection) -> Result<Store> {
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS schema_migrations (
+                version INTEGER PRIMARY KEY,
+                name    TEXT NOT NULL
+            );",
+        )?;
+        let current: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        if current > SCHEMA_VERSION {
+            return Err(BankError::SchemaTooNew {
+                found: current,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        let tx = conn.transaction()?;
+        for (version, name, sql) in MIGRATIONS.iter().filter(|m| m.0 > current) {
+            tx.execute_batch(sql)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+                params![version, name],
+            )?;
+        }
+        tx.commit()?;
+        Ok(Store { conn })
+    }
+
+    /// The highest applied migration.
+    pub fn schema_version(&self) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Store parsed rows from one export. `source_file` is recorded per row
+    /// and `imported_at` is a timestamp chosen by the caller.
+    pub fn import(
+        &mut self,
+        rows: &[ParsedRow],
+        source_file: &str,
+        imported_at: &str,
+    ) -> Result<ImportReport> {
+        let mut ordinals: HashMap<String, i64> = HashMap::new();
+        let mut imported = 0usize;
+        let tx = self.conn.transaction()?;
+        {
+            let mut insert = tx.prepare(
+                "INSERT INTO transactions (
+                    id, content_hash, ordinal, account, account_name, booking_date,
+                    amount_minor, currency, payee, payee_norm, iban, purpose, kind,
+                    kind_raw, category, subcategory, card_time, source_file,
+                    imported_at, raw_row)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13,
+                         ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+                 ON CONFLICT (id) DO NOTHING",
+            )?;
+            for row in rows {
+                let hash = row.content_hash();
+                let slot = ordinals.entry(hash.clone()).or_insert(0);
+                let ordinal = *slot;
+                *slot += 1;
+                let id = format!("{hash}-{ordinal}");
+                imported += insert.execute(params![
+                    id,
+                    hash,
+                    ordinal,
+                    row.account,
+                    row.account_name,
+                    row.booking_date.to_string(),
+                    row.amount_minor,
+                    row.currency,
+                    row.payee,
+                    normalize_payee(&row.payee),
+                    row.iban,
+                    row.purpose,
+                    row.kind.as_str(),
+                    row.kind_raw,
+                    row.category,
+                    row.subcategory,
+                    row.card_time,
+                    source_file,
+                    imported_at,
+                    row.raw,
+                ])?;
+            }
+        }
+        let first_date = rows.iter().map(|r| r.booking_date).min();
+        let last_date = rows.iter().map(|r| r.booking_date).max();
+        let report = ImportReport {
+            source_file: source_file.to_string(),
+            rows_read: rows.len(),
+            imported,
+            skipped_duplicates: rows.len() - imported,
+            first_date,
+            last_date,
+        };
+        tx.execute(
+            "INSERT INTO imports (source_file, imported_at, rows_read, imported, skipped,
+                                  first_date, last_date)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                source_file,
+                imported_at,
+                i64::try_from(report.rows_read).unwrap_or(i64::MAX),
+                i64::try_from(report.imported).unwrap_or(i64::MAX),
+                i64::try_from(report.skipped_duplicates).unwrap_or(i64::MAX),
+                first_date.map(|d| d.to_string()),
+                last_date.map(|d| d.to_string()),
+            ],
+        )?;
+        tx.commit()?;
+        Ok(report)
+    }
+
+    /// Transactions with a booking date in `[from, to]` (either bound
+    /// optional), oldest first.
+    pub fn transactions(&self, from: Option<Date>, to: Option<Date>) -> Result<Vec<Transaction>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, account, account_name, booking_date, amount_minor, currency, payee,
+                    payee_norm, iban, purpose, kind, category, subcategory, card_time,
+                    source_file, imported_at, raw_row
+             FROM transactions
+             WHERE (?1 IS NULL OR booking_date >= ?1) AND (?2 IS NULL OR booking_date <= ?2)
+             ORDER BY booking_date, id",
+        )?;
+        let rows = stmt.query_map(
+            params![from.map(|d| d.to_string()), to.map(|d| d.to_string())],
+            raw_transaction,
+        )?;
+        let mut out = Vec::new();
+        for raw in rows {
+            out.push(raw?.into_transaction()?);
+        }
+        Ok(out)
+    }
+
+    /// Number of stored transactions.
+    pub fn count(&self) -> Result<usize> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM transactions", [], |r| r.get(0))?;
+        usize::try_from(n).map_err(|_| BankError::Corrupt("negative count".to_string()))
+    }
+
+    /// One transaction by id.
+    pub fn get(&self, id: &str) -> Result<Option<Transaction>> {
+        let raw = self
+            .conn
+            .query_row(
+                "SELECT id, account, account_name, booking_date, amount_minor, currency, payee,
+                        payee_norm, iban, purpose, kind, category, subcategory, card_time,
+                        source_file, imported_at, raw_row
+                 FROM transactions WHERE id = ?1",
+                params![id],
+                raw_transaction,
+            )
+            .optional()?;
+        raw.map(RawTransaction::into_transaction).transpose()
+    }
+}
+
+/// A row as read from SQLite, before date and kind are checked.
+struct RawTransaction {
+    t: Transaction,
+    date: String,
+    kind: String,
+}
+
+fn raw_transaction(r: &Row<'_>) -> rusqlite::Result<RawTransaction> {
+    Ok(RawTransaction {
+        date: r.get(3)?,
+        kind: r.get(10)?,
+        t: Transaction {
+            id: r.get(0)?,
+            account: r.get(1)?,
+            account_name: r.get(2)?,
+            booking_date: Date::from_epoch_days(0),
+            amount_minor: r.get(4)?,
+            currency: r.get(5)?,
+            payee: r.get(6)?,
+            payee_norm: r.get(7)?,
+            iban: r.get(8)?,
+            purpose: r.get(9)?,
+            kind: TxKind::Other,
+            category: r.get(11)?,
+            subcategory: r.get(12)?,
+            card_time: r.get(13)?,
+            source_file: r.get(14)?,
+            imported_at: r.get(15)?,
+            raw_row: r.get(16)?,
+        },
+    })
+}
+
+impl RawTransaction {
+    fn into_transaction(self) -> Result<Transaction> {
+        let mut t = self.t;
+        t.booking_date = Date::parse_iso(&self.date)
+            .map_err(|_| BankError::Corrupt(format!("booking date {:?}", self.date)))?;
+        t.kind = TxKind::parse(&self.kind)
+            .ok_or_else(|| BankError::Corrupt(format!("kind {:?}", self.kind)))?;
+        Ok(t)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::csv_import::parse_csv;
+    use crate::profile::Profile;
+
+    const HEADER: &str = "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung";
+
+    fn rows(lines: &[&str]) -> Vec<ParsedRow> {
+        let mut s = format!("\u{feff}{HEADER}\n");
+        for l in lines {
+            s.push_str(l);
+            s.push('\n');
+        }
+        parse_csv(s.as_bytes(), &Profile::builtin("c24").unwrap()).unwrap()
+    }
+
+    const GYM_OCT: &str = "SEPA-Lastschrift,01.10.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag 10/2026,,1234567890,Girokonto,Freizeit,Sport,";
+    const GYM_SEP: &str = "SEPA-Lastschrift,01.09.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag 09/2026,,1234567890,Girokonto,Freizeit,Sport,";
+    const GYM_AUG: &str = "SEPA-Lastschrift,03.08.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag 08/2026,,1234567890,Girokonto,Freizeit,Sport,";
+    const LOAN: &str = "SEPA-Überweisung,15.09.2026,,\"-150,00 €\",Tilda Beispiel,DE00999900000000000009,,Darlehen,,1234567890,Girokonto,,,";
+
+    #[test]
+    fn fresh_store_has_current_schema() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
+        assert_eq!(store.count().unwrap(), 0);
+    }
+
+    #[test]
+    fn import_and_read_back() {
+        let mut store = Store::open_in_memory().unwrap();
+        let report = store
+            .import(&rows(&[GYM_OCT, GYM_SEP]), "a.csv", "2026-10-02T08:00:00Z")
+            .unwrap();
+        assert_eq!(report.rows_read, 2);
+        assert_eq!(report.imported, 2);
+        assert_eq!(report.skipped_duplicates, 0);
+        assert_eq!(report.first_date, Date::new(2026, 9, 1));
+        assert_eq!(report.last_date, Date::new(2026, 10, 1));
+
+        let all = store.transactions(None, None).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].booking_date, Date::new(2026, 9, 1).unwrap());
+        assert_eq!(all[0].payee_norm, "beispiel fitness");
+        assert_eq!(all[0].kind, TxKind::DirectDebit);
+        assert_eq!(all[0].source_file, "a.csv");
+        assert!(all[0].id.ends_with("-0"));
+        assert_eq!(store.get(&all[1].id).unwrap().unwrap(), all[1]);
+        assert_eq!(store.get("nope").unwrap(), None);
+
+        let oct = store
+            .transactions(Date::new(2026, 9, 2), Date::new(2026, 12, 31))
+            .unwrap();
+        assert_eq!(oct.len(), 1);
+    }
+
+    #[test]
+    fn identical_rows_on_one_day_are_both_kept() {
+        let mut store = Store::open_in_memory().unwrap();
+        let report = store.import(&rows(&[LOAN, LOAN]), "a.csv", "t1").unwrap();
+        assert_eq!(report.imported, 2);
+        let ids: Vec<String> = store
+            .transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert_eq!(ids[0][..64], ids[1][..64]);
+    }
+
+    #[test]
+    fn overlapping_reimport_does_not_duplicate() {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .import(&rows(&[GYM_SEP, LOAN, LOAN, GYM_AUG]), "a.csv", "t1")
+            .unwrap();
+        // The later export overlaps September, including both identical transfers.
+        let report = store
+            .import(&rows(&[GYM_OCT, GYM_SEP, LOAN, LOAN]), "b.csv", "t2")
+            .unwrap();
+        assert_eq!(report.rows_read, 4);
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped_duplicates, 3);
+        assert_eq!(store.count().unwrap(), 5);
+        // Importing the same file again changes nothing.
+        let again = store
+            .import(&rows(&[GYM_OCT, GYM_SEP, LOAN, LOAN]), "b.csv", "t3")
+            .unwrap();
+        assert_eq!(again.imported, 0);
+        assert_eq!(store.count().unwrap(), 5);
+    }
+
+    #[test]
+    fn later_export_with_an_extra_identical_row_adds_it() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.import(&rows(&[LOAN]), "a.csv", "t1").unwrap();
+        let report = store.import(&rows(&[LOAN, LOAN]), "b.csv", "t2").unwrap();
+        assert_eq!(report.imported, 1);
+        assert_eq!(report.skipped_duplicates, 1);
+        assert_eq!(store.count().unwrap(), 2);
+    }
+
+    #[test]
+    fn category_change_between_exports_is_not_a_new_booking() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.import(&rows(&[GYM_OCT]), "a.csv", "t1").unwrap();
+        let recat = GYM_OCT.replace("Freizeit,Sport", "Gesundheit,Fitness");
+        let report = store.import(&rows(&[&recat]), "b.csv", "t2").unwrap();
+        assert_eq!(report.imported, 0);
+    }
+
+    #[test]
+    fn file_store_reopens_and_rejects_newer_schema() {
+        let dir = std::env::temp_dir().join(format!("kontor-bank-store-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bank.db");
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.import(&rows(&[GYM_OCT]), "a.csv", "t1").unwrap();
+        }
+        {
+            let store = Store::open(&path).unwrap();
+            assert_eq!(store.count().unwrap(), 1);
+            store
+                .conn
+                .execute(
+                    "INSERT INTO schema_migrations (version, name) VALUES (99, 'future')",
+                    [],
+                )
+                .unwrap();
+        }
+        assert!(matches!(
+            Store::open(&path),
+            Err(BankError::SchemaTooNew { found: 99, .. })
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+}

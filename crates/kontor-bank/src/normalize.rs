@@ -1,0 +1,183 @@
+//! Text normalization for grouping bookings by counterparty and purpose.
+
+/// Legal-form and filler tokens dropped from payee names.
+const LEGAL_FORMS: &[&str] = &[
+    "ag",
+    "co",
+    "eg",
+    "ek",
+    "gbr",
+    "gmbh",
+    "haftungsbeschraenkt",
+    "inc",
+    "kg",
+    "kgaa",
+    "llc",
+    "ltd",
+    "limited",
+    "mbh",
+    "nv",
+    "ohg",
+    "plc",
+    "sa",
+    "sarl",
+    "se",
+    "ug",
+    "bv",
+];
+
+/// Month names (German and English, full and short) dropped from purposes,
+/// so that "Miete Oktober" and "Miete November" share one shape.
+const MONTHS: &[&str] = &[
+    "januar",
+    "january",
+    "jan",
+    "februar",
+    "february",
+    "feb",
+    "maerz",
+    "march",
+    "mar",
+    "mrz",
+    "april",
+    "apr",
+    "mai",
+    "may",
+    "juni",
+    "june",
+    "jun",
+    "juli",
+    "july",
+    "jul",
+    "august",
+    "aug",
+    "september",
+    "sept",
+    "sep",
+    "oktober",
+    "october",
+    "okt",
+    "oct",
+    "november",
+    "nov",
+    "dezember",
+    "december",
+    "dez",
+    "dec",
+];
+
+/// Lowercase, fold German umlauts and sharp s, and turn everything that is
+/// not a letter or digit into a space.
+fn fold(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().flat_map(char::to_lowercase) {
+        match c {
+            'ä' => out.push_str("ae"),
+            'ö' => out.push_str("oe"),
+            'ü' => out.push_str("ue"),
+            'ß' => out.push_str("ss"),
+            c if c.is_alphanumeric() => out.push(c),
+            _ => out.push(' '),
+        }
+    }
+    out
+}
+
+/// Normalize a payee name for grouping.
+///
+/// Drops everything after `//` (card exports often append a city), folds case
+/// and umlauts, removes punctuation, legal forms (GmbH, AG, Ltd and so on),
+/// single letters and purely numeric tokens such as branch numbers.
+pub fn normalize_payee(payee: &str) -> String {
+    let head = payee.split("//").next().unwrap_or(payee);
+    let folded = fold(head);
+    let tokens: Vec<&str> = folded
+        .split_whitespace()
+        .filter(|t| t.chars().count() > 1)
+        .filter(|t| !t.chars().all(|c| c.is_ascii_digit()))
+        .filter(|t| !LEGAL_FORMS.contains(t))
+        .collect();
+    if tokens.is_empty() {
+        folded.split_whitespace().collect::<Vec<_>>().join(" ")
+    } else {
+        tokens.join(" ")
+    }
+}
+
+/// The shape of a purpose text: words without digits, month names or single
+/// letters. Reference numbers and dates vary per booking; the shape does not.
+pub(crate) fn purpose_shape(purpose: &str) -> String {
+    let folded = fold(purpose);
+    folded
+        .split_whitespace()
+        .filter(|t| t.chars().count() > 1)
+        .filter(|t| !t.chars().any(|c| c.is_ascii_digit()))
+        .filter(|t| !MONTHS.contains(t))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Remove spaces and uppercase an IBAN. Returns `None` for an empty value.
+pub fn normalize_iban(iban: &str) -> Option<String> {
+    let s: String = iban
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_uppercase)
+        .collect();
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Collapse runs of whitespace into one space and trim.
+pub(crate) fn collapse_ws(s: &str) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payee_drops_legal_forms_and_noise() {
+        assert_eq!(normalize_payee("Beispiel Fitness GmbH"), "beispiel fitness");
+        assert_eq!(
+            normalize_payee("BEISPIEL FITNESS GMBH "),
+            "beispiel fitness"
+        );
+        assert_eq!(
+            normalize_payee("Streamflix Digital S.a.r.l."),
+            "streamflix digital"
+        );
+        assert_eq!(
+            normalize_payee("Bäckerei Größe 0815//Musterstadt/DE"),
+            "baeckerei groesse"
+        );
+        assert_eq!(normalize_payee("Verein e.V."), "verein");
+    }
+
+    #[test]
+    fn payee_falls_back_when_everything_is_dropped() {
+        assert_eq!(normalize_payee("GmbH"), "gmbh");
+        assert_eq!(normalize_payee("  "), "");
+    }
+
+    #[test]
+    fn purpose_shape_ignores_numbers_and_months() {
+        assert_eq!(purpose_shape("Miete Oktober 2026, Whg. 3"), "miete whg");
+        assert_eq!(purpose_shape("MIETE 11/2026 Whg 3"), "miete whg");
+        assert_eq!(purpose_shape("Ref. 111/222 BEITRAG 10.2026"), "ref beitrag");
+    }
+
+    #[test]
+    fn iban_normalization() {
+        assert_eq!(
+            normalize_iban("de00 1234 5678 0000 0000 01").as_deref(),
+            Some("DE00123456780000000001")
+        );
+        assert_eq!(normalize_iban(" "), None);
+    }
+
+    #[test]
+    fn whitespace_collapses() {
+        assert_eq!(collapse_ws("  a \t b  c "), "a b c");
+    }
+}
