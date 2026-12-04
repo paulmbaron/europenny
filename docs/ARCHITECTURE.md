@@ -57,7 +57,7 @@ The model provider sits behind a trait. The person brings their own key.
 | `kontor-bank` | M1 | Import bank CSV through profiles, store transactions, detect recurring series, produce findings |
 | `kontor-cli` | M1 | The `kontor` binary |
 | `kontor-mcp` | M2 | MCP server over facts, subjects and books |
-| `kontor-index` | M2 | Keyword and embedding search over fact sheets and evidence |
+| `kontor-index` | M4 | Embedding index over document bodies and mail, next to the keyword search in `kontor-mcp` |
 | `kontor-intake` | M3 | Inbox watcher, photo and PDF reading through T2, fact sheet drafting |
 | `kontor-mail` | M4 | Mail connectors and the T0/T1 triage |
 | `kontor-pack-de` | M4 | German pack |
@@ -80,4 +80,11 @@ Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 
 - **A finding must be dismissable.** Findings have stable ids and can be acknowledged; old ones move to a history view.
 - **Bank type labels matter.** A profile must map every label a bank uses; unknown labels are reported at import.
 - **Silent loss is the failure to design against.** Both crates keep data and report a problem whenever something does not parse.
-- **Subject cards are still too large** for the "few hundred tokens" goal. M2 needs a compact card format.
+- **Subject cards were too large** as JSON (about 8,000 characters for 18 facts). The M2 card is plain text and stays near 1,200.
+
+## Lessons from M2
+- **A tool result is repeated as fact.** The session trusts what the server prints, so the cross-check between a contract and the bank follows one rule: an equal amount is evidence for a link; an unequal amount is a claim only when the link is unambiguous. `MISMATCH` needs an equal payee name or IBAN and a single candidate subject. Everything else is worded as "differs" or "possible match".
+- **Bank payee names rarely equal the letterhead.** Banks shorten and abbreviate. Reference numbers in the purpose text are what links a contract to its bookings in practice.
+- **Synthetic tests pass where real data fails.** Each milestone so far needed a run on a real history outside the repository to find what the fixtures did not contain.
+- **Speed is a correctness matter for a server.** Series detection was rewritten under a digest test over its full output and checked against the old code on random histories before it replaced it.
+- **Search stays keyword-only until there is unstructured text to search.** Embeddings arrive with document bodies and mail.

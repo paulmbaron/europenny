@@ -50,7 +50,7 @@ pub use date::{Date, days_in_month};
 pub use error::{BankError, Result};
 pub use findings::{
     Acknowledgement, Finding, FindingKind, FindingsConfig, Severity, apply_acknowledgements,
-    finding_id, findings, series_findings,
+    finding_id, findings, findings_with, series_findings,
 };
 pub use model::{Direction, ParsedRow, Transaction, TxKind};
 pub use normalize::{normalize_iban, normalize_payee};
@@ -60,4 +60,4 @@ pub use recurring::{
     AmountKind, Cadence, Candidate, Detection, Initiator, MIN_OCCURRENCES, MatchQuality,
     Occurrence, ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
 };
-pub use store::{ImportReport, SCHEMA_VERSION, Store};
+pub use store::{ImportRecord, ImportReport, SCHEMA_VERSION, Store};

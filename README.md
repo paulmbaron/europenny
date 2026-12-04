@@ -2,7 +2,7 @@
 
 A local-first personal advisor backend, written in Rust. It turns your paperwork (mail, photographed letters, PDFs, bank exports) into checked facts with a known source and serves them to an AI session over MCP, so the session can act as your secretary and advisor without re-reading documents.
 
-**Status:** early. Milestone 1 is done: fact sheets with an integrity check, subject cards and deadlines; bank CSV import with recurring-payment detection, findings and acknowledgements. Next: the MCP server and search (M2), then photo and mail intake.
+**Status:** early. Done: fact sheets with an integrity check and deadlines; bank CSV import with recurring-payment detection, findings and acknowledgements; an MCP server that serves compact subject cards, cross-checks payment facts against the bank and searches by keyword (`crates/kontor-mcp/README.md`). Next: photo and PDF intake, then mail, then an embedding index next to the keyword search.
 
 ## Use
 ```
@@ -16,8 +16,10 @@ kontor bank recurring --db <store.db>
 kontor bank findings --db <store.db>
 kontor bank counterparty <text> --db <store.db>
 kontor bank ack <finding-id> --db <store.db> --note "dealt with"
+
+kontor mcp serve --data <data-dir> [--db <store.db>]
 ```
-Every reporting command takes `--json`.
+Every reporting command takes `--json`. The MCP server and its tools are described in `crates/kontor-mcp/README.md`.
 
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 
