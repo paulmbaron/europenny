@@ -15,14 +15,16 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
-use crate::context::{Ctx, Settings};
+use crate::context::{BankCache, Ctx, Settings};
 use crate::error::McpError;
 use crate::tools::{INSTRUCTIONS, ToolOutput, call_tool, tool_definitions};
 
-/// The kontor MCP server. Cheap to clone; holds only the settings.
+/// The kontor MCP server. Cheap to clone; holds the settings and the bank
+/// cache shared by all calls.
 #[derive(Debug, Clone)]
 pub struct KontorServer {
     settings: Arc<Settings>,
+    cache: Arc<BankCache>,
 }
 
 impl KontorServer {
@@ -30,6 +32,7 @@ impl KontorServer {
     pub fn new(settings: Settings) -> Self {
         KontorServer {
             settings: Arc::new(settings),
+            cache: Arc::new(BankCache::new()),
         }
     }
 
@@ -52,8 +55,8 @@ impl KontorServer {
             .collect()
     }
 
-    /// Run one call with the system date as `as_of` and the current UTC time
-    /// as the acknowledgement timestamp.
+    /// Run one call with the local date as `as_of` (the person's day) and
+    /// the current UTC time as the acknowledgement timestamp.
     pub fn call_now(
         &self,
         name: &str,
@@ -63,6 +66,7 @@ impl KontorServer {
             settings: &self.settings,
             today: chrono::Local::now().date_naive(),
             now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+            cache: &self.cache,
         };
         call_tool(&ctx, name, args)
     }
@@ -114,11 +118,9 @@ impl ServerHandler for KontorServer {
 }
 
 /// Serve MCP over stdin and stdout until the client closes the connection.
-/// Only protocol messages go to stdout.
+/// Only protocol messages go to stdout. A missing data folder does not stop
+/// the server: every tool reports it, so the session can tell the person.
 pub fn serve_stdio(settings: Settings) -> Result<(), McpError> {
-    if !settings.data_dir.is_dir() {
-        return Err(McpError::DataFolder(settings.data_dir));
-    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
@@ -179,8 +181,32 @@ mod tests {
     }
 
     #[test]
-    fn serve_refuses_a_missing_data_folder() {
-        let e = serve_stdio(Settings::new("no/such/folder")).unwrap_err();
-        assert!(matches!(e, McpError::DataFolder(_)));
+    fn a_missing_data_folder_is_a_tool_error_for_every_tool() {
+        let server = KontorServer::new(Settings::new("no/such/folder"));
+        for t in tool_definitions() {
+            let out = server.call_now(t.name, None);
+            assert!(out.is_error, "{}", t.name);
+            assert_eq!(
+                out.text, "data folder not found: no/such/folder",
+                "{}",
+                t.name
+            );
+        }
+        // An unknown tool is still named as such.
+        assert!(server.call_now("bogus", None).text.contains("unknown tool"));
+    }
+
+    #[test]
+    fn repeat_calls_reuse_the_bank_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::new(fixtures().join("data"));
+        settings.db_path = tmp.path().join("kontor.db");
+        crate::context::testutil::import_fixtures(&settings.db_path);
+        let server = KontorServer::new(settings);
+        assert!(!server.cache.is_warm());
+        assert!(!server.call_now("recurring", None).is_error);
+        assert!(server.cache.is_warm());
+        // Clones share the cache.
+        assert!(server.clone().cache.is_warm());
     }
 }

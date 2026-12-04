@@ -1,0 +1,96 @@
+//! Tool timings over a realistic store: about 2,200 synthetic bookings over
+//! 34 months with 40 recurring streams. Each bank-backed tool is called
+//! once on a fresh server (cold cache) and once more (warm). The bound is
+//! generous (15 s) so a slow machine does not fail the suite; the measured
+//! times are printed for `--nocapture`.
+
+#[path = "../../kontor-bank/tests/support/synth.rs"]
+mod synth;
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use kontor_bank::Store;
+use kontor_mcp::{KontorServer, Settings};
+use serde_json::{Map, Value, json};
+
+const BOUND: Duration = Duration::from_secs(15);
+
+fn args(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn timed(server: &KontorServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {
+    let start = Instant::now();
+    let out = server.call_now(tool, Some(a));
+    let took = start.elapsed();
+    assert!(!out.is_error, "{tool}: {}", out.text);
+    (took, out.text)
+}
+
+#[test]
+fn tools_answer_quickly_on_a_large_store() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("kontor.db");
+    let rows = synth::history();
+    assert!(rows.len() > 2000, "{}", rows.len());
+    {
+        let mut store = Store::open(&db).unwrap();
+        store
+            .import(&rows, "synthetic.csv", "2026-12-01T07:00:00Z")
+            .unwrap();
+    }
+    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data");
+    let settings = || {
+        let mut s = Settings::new(&data);
+        s.db_path = db.clone();
+        s
+    };
+    let calls: Vec<(&str, Value)> = vec![
+        ("overview", json!({})),
+        ("subject", json!({"subject": "gym-beispiel-fitness"})),
+        ("findings", json!({})),
+        ("recurring", json!({})),
+        ("counterparty", json!({"text": "Beispiel"})),
+        ("search", json!({"query": "beispiel"})),
+    ];
+    eprintln!("{} bookings", rows.len());
+    for (tool, a) in &calls {
+        let a = args(a.clone());
+        let server = KontorServer::new(settings());
+        let (first, _) = timed(&server, tool, &a);
+        let (repeat, _) = timed(&server, tool, &a);
+        eprintln!(
+            "{tool:<13} first {:>7.3} s, repeat {:>7.3} s",
+            first.as_secs_f64(),
+            repeat.as_secs_f64()
+        );
+        assert!(
+            first < BOUND && repeat < BOUND,
+            "{tool}: {first:?} {repeat:?}"
+        );
+    }
+    // An acknowledgement clears the cache: the next call loads again.
+    let server = KontorServer::new(settings());
+    let (_, list) = timed(&server, "findings", &args(json!({"format": "json"})));
+    let list: Value = serde_json::from_str(&list).unwrap();
+    if let Some(id) = list["findings"][0]["id"].as_str() {
+        let (ack, _) = timed(
+            &server,
+            "ack_finding",
+            &args(json!({"id": id, "note": "synthetic"})),
+        );
+        let (after, _) = timed(&server, "findings", &args(json!({})));
+        let (again, _) = timed(&server, "findings", &args(json!({})));
+        eprintln!(
+            "ack_finding   {:>7.3} s; findings after it {:>7.3} s, then {:>7.3} s",
+            ack.as_secs_f64(),
+            after.as_secs_f64(),
+            again.as_secs_f64()
+        );
+        assert!(ack < BOUND && after < BOUND && again < BOUND);
+    }
+}

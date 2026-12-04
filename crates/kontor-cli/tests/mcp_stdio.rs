@@ -223,13 +223,29 @@ fn missing_store_is_reported_inside_the_session() {
 }
 
 #[test]
-fn missing_data_folder_fails_on_stderr_only() {
-    let out = Command::new(kontor())
-        .args(["mcp", "serve", "--data", "no/such/folder"])
-        .stdin(Stdio::null())
-        .output()
-        .expect("run");
-    assert_eq!(out.status.code(), Some(2));
-    assert!(out.stdout.is_empty());
+fn missing_data_folder_is_reported_by_every_tool() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("none.db");
+    let mut s = Session::start(Path::new("no/such/folder"), &db);
+    s.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    for (id, tool) in [(2, "overview"), (3, "findings"), (4, "search")] {
+        let (text, err) = s.call(id, tool, json!({"query": "x"}));
+        assert!(err, "{tool}: {text}");
+        assert_eq!(text, "data folder not found: no/such/folder", "{tool}");
+    }
+    drop(s.stdin.take());
+    let out = s.child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "{:?}", out.status);
+    // The warning went to stderr; stdout carried only protocol lines.
     assert!(String::from_utf8_lossy(&out.stderr).contains("data folder not found"));
+    for line in &s.seen {
+        let v: Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+        assert_eq!(v["jsonrpc"], "2.0", "{line}");
+    }
 }

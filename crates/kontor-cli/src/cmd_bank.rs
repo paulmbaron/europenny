@@ -58,7 +58,7 @@ enum Command {
         /// The SQLite store.
         #[arg(long)]
         db: PathBuf,
-        /// Evaluate as of this date (YYYY-MM-DD); defaults to today (UTC).
+        /// Evaluate as of this date (YYYY-MM-DD); defaults to today (the local date).
         #[arg(long, value_name = "YYYY-MM-DD")]
         as_of: Option<String>,
         /// Also show findings past their reporting window.
@@ -84,7 +84,7 @@ enum Command {
         /// A note kept with the acknowledgement.
         #[arg(long)]
         note: Option<String>,
-        /// Look the finding up as of this date (YYYY-MM-DD); defaults to today (UTC).
+        /// Look the finding up as of this date (YYYY-MM-DD); defaults to today (the local date).
         #[arg(long, value_name = "YYYY-MM-DD")]
         as_of: Option<String>,
     },
@@ -137,7 +137,12 @@ pub fn run(args: &[String]) -> i32 {
         }
     };
     let mut out = std::io::stdout().lock();
-    match execute(parsed.command, today_utc(), &now_utc_timestamp(), &mut out) {
+    match execute(
+        parsed.command,
+        today_local(),
+        &now_utc_timestamp(),
+        &mut out,
+    ) {
         Ok(code) => code,
         Err(e) => {
             eprintln!("kontor bank: {e:#}");
@@ -154,6 +159,16 @@ fn unix_seconds() -> u64 {
 
 fn today_utc() -> Date {
     Date::from_epoch_days(i64::try_from(unix_seconds() / 86_400).unwrap_or(0))
+}
+
+/// The person's date, as `kontor facts` and the MCP server use it. Falls
+/// back to the UTC date if the local one cannot be read.
+fn today_local() -> Date {
+    let local = chrono::Local::now()
+        .date_naive()
+        .format("%Y-%m-%d")
+        .to_string();
+    Date::parse_iso(&local).unwrap_or_else(|_| today_utc())
 }
 
 fn timestamp(secs: u64) -> String {
@@ -865,6 +880,8 @@ mod tests {
         assert_eq!(timestamp(0), "1970-01-01T00:00:00Z");
         assert_eq!(timestamp(1_796_382_245), "2026-12-04T11:04:05Z");
         assert!(today_utc() > Date::parse_iso("2026-01-01").unwrap());
+        let local = today_local();
+        assert!(local.add_days(-1) <= today_utc() && today_utc() <= local.add_days(1));
         assert!(now_utc_timestamp().ends_with('Z'));
         let ids = ["abcd1234ffff0000", "abce0000ffff0000"];
         assert_eq!(resolve_prefix("ABCD", ids.iter().copied()).unwrap(), ids[0]);

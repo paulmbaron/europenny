@@ -65,7 +65,15 @@ pub fn run(args: &[String]) -> i32 {
             return code;
         }
     };
-    match serve_stdio(settings(parsed.command)) {
+    let settings = settings(parsed.command);
+    if !settings.data_dir.is_dir() {
+        // The session still starts; every tool reports the folder.
+        eprintln!(
+            "kontor mcp: data folder not found: {}; serving anyway, every tool will report it",
+            settings.data_dir.display()
+        );
+    }
+    match serve_stdio(settings) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("kontor mcp: {e}");
@@ -112,10 +120,11 @@ mod tests {
     }
 
     #[test]
-    fn bad_usage_and_missing_folder_exit_2() {
+    fn bad_usage_exits_2() {
+        // A missing data folder no longer stops the server; the stdio
+        // integration test covers that case in a real session.
         assert_eq!(run(&args(&["serve"])), 2);
         assert_eq!(run(&args(&["nonsense"])), 2);
-        assert_eq!(run(&args(&["serve", "--data", "no/such/folder"])), 2);
         assert_eq!(run(&args(&["--help"])), 0);
     }
 }
