@@ -299,6 +299,75 @@ fn duplicates_are_moved_aside_or_left() {
     );
 }
 
+/// Round 8, item 3: a duplicate overwritten with a new document after the
+/// pull planned it is not set aside; the next pull takes it. A write while
+/// it is being set aside is kept out (Windows) or noticed (elsewhere).
+#[test]
+fn a_duplicate_overwritten_after_planning_stays_and_is_pulled_next() {
+    let (data, drop, cfg) = setup();
+    let root = data.path();
+    let d = drop.path().to_path_buf();
+    let inbox_file = std::fs::read(root.join("eingang/2026-11-30-newsletter.eml")).unwrap();
+    put(&d.join("kopie.eml"), &inbox_file);
+    let p = d.join("kopie.eml");
+    faults::hook("pull-dups", move || {
+        std::fs::write(&p, b"a new letter under the old name").unwrap();
+    });
+    let r = pull(&cfg, &fast(&d)).unwrap();
+    faults::clear_hook();
+    assert!(r.duplicates.is_empty(), "{r:?}");
+    let s = r
+        .skipped
+        .iter()
+        .find(|s| s.path.ends_with("kopie.eml"))
+        .unwrap();
+    assert_eq!(s.reason, SkipReason::Changing);
+    assert!(
+        s.detail
+            .as_deref()
+            .unwrap()
+            .contains("changed after the pull planned it"),
+        "{s:?}"
+    );
+    assert_eq!(
+        std::fs::read(d.join("kopie.eml")).unwrap(),
+        b"a new letter under the old name"
+    );
+    assert!(!d.join(DUPLICATES_DIR).join("kopie.eml").exists());
+    // The next pull takes it as the new document it is.
+    let r = pull(&cfg, &fast(&d)).unwrap();
+    assert_eq!(r.moved.len(), 1, "{r:?}");
+    assert_eq!(
+        copies(root, &d, &sha(b"a new letter under the old name")),
+        (0, 1, 0)
+    );
+
+    // A write after the guarded hash, while the duplicate is set aside.
+    put(&d.join("noch eine kopie.eml"), &inbox_file);
+    let p = d.join("noch eine kopie.eml");
+    let wrote = std::rc::Rc::new(std::cell::Cell::new(false));
+    let w = wrote.clone();
+    faults::hook("pull-dup-checked", move || {
+        if let Ok(mut f) = std::fs::OpenOptions::new().append(true).open(&p) {
+            w.set(f.write_all(b" changed").is_ok());
+        }
+    });
+    let r = pull(&cfg, &fast(&d)).unwrap();
+    faults::clear_hook();
+    if wrote.get() {
+        // Not Windows: the write is noticed and the file stays.
+        assert!(r.duplicates.is_empty(), "{r:?}");
+        assert!(d.join("noch eine kopie.eml").exists());
+    } else {
+        // Windows: nobody can write to it while kontor holds it.
+        assert!(cfg!(windows) && r.duplicates.len() == 1, "{r:?}");
+        assert_eq!(
+            std::fs::read(d.join(DUPLICATES_DIR).join("noch eine kopie.eml")).unwrap(),
+            inbox_file
+        );
+    }
+}
+
 #[test]
 fn a_growing_file_is_left_for_the_next_run() {
     let (_data, drop, cfg) = setup();
@@ -648,6 +717,108 @@ fn recovery_deletes_only_what_a_pull_would_take() {
     crate::recover::recover(&cfg).unwrap();
     assert!(!d.join("echt.pdf").exists());
     assert_eq!(copies(data.path(), d, &sha(b"a real source")), (0, 1, 0));
+}
+
+/// The short 8.3 name Windows gave `long` in `dir` (inside a test's own
+/// temp folder), when the volume makes them.
+#[cfg(windows)]
+fn short_name(dir: &Path, long: &str) -> Option<String> {
+    let out = std::process::Command::new("cmd")
+        .args(["/c", "dir", "/x", "/a"])
+        .arg(dir)
+        .output()
+        .ok()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find(|l| l.trim_end().ends_with(long))
+        .and_then(|l| l.split_whitespace().rev().nth(1).map(str::to_string))
+        .filter(|s| s.contains('~'))
+}
+
+/// Round 8, item 4: recovery applies the name rules to the real name. A
+/// manifest naming a file by another spelling (a case variant, a trailing
+/// dot, a short 8.3 alias) never gets it deleted, even with an identical
+/// copy in the inbox.
+#[test]
+fn recovery_names_a_source_only_by_its_real_name() {
+    let (_data, drop, cfg) = setup();
+    let d = drop.path();
+    put(&d.join("brief.pdf"), b"case variant");
+    put(&d.join("zweit.pdf"), b"trailing dot");
+    let mut sources: Vec<(PathBuf, &[u8])> = vec![
+        (d.join("BRIEF.PDF"), b"case variant"),
+        (d.join("zweit.pdf."), b"trailing dot"),
+    ];
+    // A dot file a pull never takes, named by its 8.3 alias where the
+    // volume makes one.
+    put(&d.join(".versteckt-lang.pdf"), b"dot file");
+    #[cfg(windows)]
+    let alias = short_name(d, ".versteckt-lang.pdf");
+    #[cfg(not(windows))]
+    let alias: Option<String> = None;
+    if let Some(a) = &alias {
+        sources.push((d.join(a), b"dot file"));
+    }
+    let before = tree_digest_all(d);
+    forge(&cfg, &sources);
+    let r = crate::recover::recover(&cfg).unwrap();
+    assert_eq!(tree_digest_all(d), before, "{r:?}");
+    let detail = &r.leftovers[0].detail;
+    if cfg!(windows) {
+        assert!(
+            detail
+                .contains("named by another spelling (`BRIEF.PDF`; its real name is `brief.pdf`)"),
+            "{detail}"
+        );
+        assert!(detail.contains("its real name is `zweit.pdf`"), "{detail}");
+        if alias.is_some() {
+            assert!(
+                detail.contains("its real name is `.versteckt-lang.pdf`"),
+                "{detail}"
+            );
+        } else {
+            println!("no 8.3 alias on this volume: covered by the decision test");
+        }
+    }
+    // Named by its real name, the same file is deleted.
+    forge(&cfg, &[(d.join("brief.pdf"), b"case variant")]);
+    crate::recover::recover(&cfg).unwrap();
+    assert!(!d.join("brief.pdf").exists());
+}
+
+/// The 8.3 case as a decision on names only, without the file system.
+#[test]
+fn another_spelling_is_refused_as_a_decision() {
+    let real = Path::new(r"\\?\C:\drop\.versteckt-lang.pdf");
+    let why = spelling_refusal(Path::new(r"C:\drop\VERSTE~1.PDF"), real).unwrap();
+    assert!(
+        why.contains("`VERSTE~1.PDF`; its real name is `.versteckt-lang.pdf`"),
+        "{why}"
+    );
+    // The real name is what the name rules see: a dot file stays.
+    assert_eq!(
+        name_skip(".versteckt-lang.pdf"),
+        Some(SkipReason::Temporary)
+    );
+    assert_eq!(name_skip("VERSTE~1.PDF"), None);
+    for given in [
+        r"C:\drop\BRIEF.PDF",
+        r"C:\drop\brief.pdf.",
+        r"C:\drop\brief.pdf ",
+    ] {
+        assert!(
+            spelling_refusal(Path::new(given), Path::new(r"\\?\C:\drop\brief.pdf")).is_some(),
+            "{given}"
+        );
+    }
+    // The parent may be spelled differently: identity decides there.
+    assert_eq!(
+        spelling_refusal(
+            Path::new(r"C:\Daten\BEISPI~1\brief.pdf"),
+            Path::new(r"\\?\C:\Daten\beispiel-ablage\brief.pdf")
+        ),
+        None
+    );
 }
 
 #[test]

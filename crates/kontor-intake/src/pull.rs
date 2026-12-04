@@ -818,27 +818,60 @@ fn place(staged: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Move a duplicate into `<drop>/_kontor-duplicates/`, never over a file;
-/// the new name inside that folder.
-fn move_duplicate(drop: &Path, p: &Path) -> Result<String, String> {
+/// Why a duplicate stayed where it was.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DupLeft {
+    /// It is not (or no longer provably) the file that was planned: changed
+    /// since, open in another program, or its name names another file. The
+    /// next pull looks at it again, as a new document if it is one.
+    Changed(String),
+    /// Moving it failed; it is unchanged where it was.
+    Failed(String),
+}
+
+/// Move a duplicate into `<drop>/_kontor-duplicates/`, never over a file,
+/// under the same guard as a normal move: the file is opened so nobody can
+/// write to it, hashed through that handle, and moved only when it still
+/// has `sha`, the hash it was planned with, and its name still names the
+/// opened file. The new name inside that folder.
+fn move_duplicate(drop: &Path, c: &Candidate, sha: &str) -> Result<String, DupLeft> {
+    let p = &c.path;
+    let changed = |why: &str| DupLeft::Changed(format!("{why}; left for the next pull"));
+    let guard = open_guarded(p).map_err(|e| {
+        if in_use(&e) {
+            changed("another program has it open")
+        } else {
+            DupLeft::Failed(format!("cannot open: {e}"))
+        }
+    })?;
+    let (h, _) = kontor_facts::sha256_copy(&mut &guard, &mut std::io::sink())
+        .map_err(|e| DupLeft::Failed(format!("cannot read: {e}")))?;
+    if !h.eq_ignore_ascii_case(sha) {
+        return Err(changed(
+            "it changed after the pull planned it, so it is no longer the duplicate it was",
+        ));
+    }
+    let held = identity_of_file(&guard)
+        .ok_or_else(|| DupLeft::Failed("its identity cannot be read".into()))?;
+    if identity(p) != Some(held) {
+        return Err(changed("its name now names another file"));
+    }
+    checkpoint("pull-dup-checked");
     let dir = drop.join(DUPLICATES_DIR);
     if is_link(&dir) {
-        return Err(format!("{DUPLICATES_DIR} is a link"));
+        return Err(DupLeft::Failed(format!("{DUPLICATES_DIR} is a link")));
     }
     if !dir.exists() {
-        std::fs::create_dir(&dir).map_err(|e| format!("{DUPLICATES_DIR}: {e}"))?;
+        std::fs::create_dir(&dir).map_err(|e| DupLeft::Failed(format!("{DUPLICATES_DIR}: {e}")))?;
     }
-    let name = p
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let (stem, ext) = match name.rfind('.') {
-        Some(i) if i > 0 => (name[..i].to_string(), name[i..].to_string()),
-        _ => (name.clone(), String::new()),
+    let (stem, ext) = match c.name.rfind('.') {
+        Some(i) if i > 0 => (c.name[..i].to_string(), c.name[i..].to_string()),
+        _ => (c.name.clone(), String::new()),
     };
+    let failed = |e: std::io::Error| DupLeft::Failed(format!("{}: {e}", c.name));
     for n in 1..1000 {
         let new = if n == 1 {
-            name.clone()
+            c.name.clone()
         } else {
             format!("{stem}-{n}{ext}")
         };
@@ -846,24 +879,63 @@ fn move_duplicate(drop: &Path, p: &Path) -> Result<String, String> {
         if std::fs::symlink_metadata(&cand).is_ok() {
             continue;
         }
-        return match std::fs::hard_link(p, &cand) {
-            Ok(()) => std::fs::remove_file(p)
-                .map(|()| new.clone())
-                .map_err(|e| format!("{name}: {e}")),
+        match std::fs::hard_link(p, &cand) {
+            Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(_) => std::fs::rename(p, &cand)
-                .map(|()| new.clone())
-                .map_err(|e| format!("{name}: {e}")),
-        };
+            Err(_) => {
+                // No hard links here: reserve the name, then replace only
+                // that reserved empty file.
+                match OpenOptions::new().write(true).create_new(true).open(&cand) {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(failed(e)),
+                }
+                if identity(p) != Some(held) {
+                    let _ = std::fs::remove_file(&cand);
+                    return Err(changed("its name now names another file"));
+                }
+                return match std::fs::rename(p, &cand) {
+                    Ok(()) => Ok(new),
+                    Err(e) => {
+                        let _ = std::fs::remove_file(&cand);
+                        Err(failed(e))
+                    }
+                };
+            }
+        }
+        // Linked: the new name must name the file that was checked, and
+        // (off Windows, where writers are not kept out) still hold it.
+        let same = identity(&cand) == Some(held);
+        #[cfg(not(windows))]
+        let same = same && kontor_facts::sha256_file(&cand).ok().as_deref() == Some(sha);
+        if !same || identity(p) != Some(held) {
+            let _ = std::fs::remove_file(&cand);
+            return Err(changed("it changed while it was set aside"));
+        }
+        std::fs::remove_file(p).map_err(|e| {
+            let _ = std::fs::remove_file(&cand);
+            failed(e)
+        })?;
+        std::mem::drop(guard);
+        return Ok(new);
     }
-    Err(format!("no free name in {DUPLICATES_DIR}"))
+    Err(DupLeft::Failed(format!("no free name in {DUPLICATES_DIR}")))
+}
+
+/// A file the plan found to duplicate known content.
+struct PlannedDup {
+    c: Candidate,
+    /// What it duplicates.
+    of: String,
+    /// Its hash when planned; it is moved aside only while it still has it.
+    sha: String,
 }
 
 /// What a pull will do: the files to move with their manifest entries, and
 /// the duplicates with what they duplicate.
 struct Plan {
     moves: Vec<(Candidate, PullEntry)>,
-    dups: Vec<(Candidate, String)>,
+    dups: Vec<PlannedDup>,
 }
 
 impl Plan {
@@ -915,7 +987,11 @@ fn plan_pull(
             }
         };
         if let Some(of) = known.get(&sha).or_else(|| planned_hashes.get(&sha)) {
-            plan.dups.push((c, of.clone()));
+            plan.dups.push(PlannedDup {
+                c,
+                of: of.clone(),
+                sha,
+            });
             continue;
         }
         let Some(name) = target_name(&inbox, &c.name, prefix_date(c.mtime, now), &taken) else {
@@ -960,9 +1036,9 @@ fn fill_would(report: &mut PullReport, drop: &DropDir<'_>, plan: &Plan) {
     report.duplicates = plan
         .dups
         .iter()
-        .map(|(c, of)| PulledDuplicate {
-            from: drop.show(&c.name),
-            duplicate_of: of.clone(),
+        .map(|d| PulledDuplicate {
+            from: drop.show(&d.c.name),
+            duplicate_of: d.of.clone(),
             moved_to: None,
         })
         .collect();
@@ -1120,11 +1196,19 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         }
     }
     // Duplicates last: what they duplicate is now in place.
-    for (c, of) in &plan.dups {
+    checkpoint("pull-dups");
+    for PlannedDup { c, of, sha } in &plan.dups {
         let moved_to = if opts.move_duplicates {
-            match move_duplicate(&drop.canon, &c.path) {
+            match move_duplicate(&drop.canon, c, sha) {
                 Ok(t) => Some(format!("{DUPLICATES_DIR}/{t}")),
-                Err(e) => {
+                Err(DupLeft::Changed(why)) => {
+                    // Not the duplicate it was planned as: not listed as one.
+                    report
+                        .skipped
+                        .push(skip(drop.show(&c.name), SkipReason::Changing, Some(why)));
+                    continue;
+                }
+                Err(DupLeft::Failed(e)) => {
                     report.warnings.push(format!(
                         "the duplicate {} was not moved: {e}",
                         drop.show(&c.name)
@@ -1320,12 +1404,44 @@ fn checked_drops(cfg: &IntakeConfig) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// Why recovery may not delete `source`: it must be a regular file
-/// directly in a drop folder whose marker matches the configuration (by
-/// file identity, so no spelling can pass for another folder), and one that
-/// a pull would take: no hidden, temporary or unsupported file, no link,
-/// not the marker, nothing in a subfolder.
-fn source_refusal(source: &Path, drops: &[PathBuf]) -> Option<String> {
+/// Why a manifest's name for a file is not the name a pull writes: the
+/// file's real name on disk (from its canonical path) differs from it, as
+/// for a case variant, a trailing dot or space, or a short 8.3 alias. A
+/// pull names the source by the real name it read from the folder, so any
+/// other spelling is refused. A decision on the two names only.
+pub(crate) fn spelling_refusal(given: &Path, real: &Path) -> Option<String> {
+    let (g, r) = (given.file_name(), real.file_name());
+    (g != r).then(|| {
+        format!(
+            "named by another spelling (`{}`; its real name is `{}`), which a pull never writes",
+            one(&g.map(|n| n.to_string_lossy()).unwrap_or_default()),
+            one(&r.map(|n| n.to_string_lossy()).unwrap_or_default())
+        )
+    })
+}
+
+/// The rules a pull applies to a file of a drop folder, on its real name
+/// and metadata: why a pull would not take it.
+fn take_refusal(name: &str, meta: &std::fs::Metadata) -> Option<String> {
+    if let Some(r) = name_skip(name) {
+        return Some(format!("a pull would not take it ({})", r.as_str()));
+    }
+    if !meta.is_file() {
+        return Some("not a regular file".into());
+    }
+    hidden_or_system(meta)
+        .then(|| format!("a pull would not take it ({})", SkipReason::Hidden.as_str()))
+}
+
+/// The real path of a manifest's `source`, when recovery may delete it, or
+/// why not. The source is first resolved to its real on-disk name (the
+/// canonical path), and every rule is applied to that: it must be named
+/// by its real name, be a regular file directly in a drop folder whose
+/// marker matches the configuration (by file identity, so no spelling can
+/// pass for another folder), and one that a pull would take: no hidden,
+/// temporary or unsupported file, no link, not the marker, nothing in a
+/// subfolder.
+fn checked_source(source: &Path, drops: &[PathBuf]) -> Result<PathBuf, String> {
     let plain = source.is_absolute()
         && !source.components().any(|c| {
             matches!(
@@ -1333,33 +1449,35 @@ fn source_refusal(source: &Path, drops: &[PathBuf]) -> Option<String> {
                 std::path::Component::ParentDir | std::path::Component::CurDir
             )
         });
-    let (Some(name), Some(parent), true) = (source.file_name(), source.parent(), plain) else {
-        return Some("not a plain absolute path".into());
+    let (Some(_), Some(parent), true) = (source.file_name(), source.parent(), plain) else {
+        return Err("not a plain absolute path".into());
     };
-    let name = name.to_string_lossy();
     // Never opened: a network or device path (the manifest names the
     // canonical local path, `\\?\C:\...` on Windows).
     if crate::drop::is_remote_text(&source.to_string_lossy()) {
-        return Some("a network or device path".into());
+        return Err("a network or device path".into());
     }
     if is_link(parent) || is_link(source) {
-        return Some("a link".into());
+        return Err("a link".into());
     }
-    let pid = identity(parent);
+    let real = std::fs::canonicalize(source).map_err(|e| e.to_string())?;
+    if let Some(why) = spelling_refusal(source, &real) {
+        return Err(why);
+    }
+    let (Some(name), Some(real_parent)) = (real.file_name(), real.parent()) else {
+        return Err("not a plain absolute path".into());
+    };
+    if is_link(&real) || is_link(real_parent) {
+        return Err("a link".into());
+    }
+    let pid = identity(real_parent);
     if pid.is_none() || !drops.iter().any(|d| identity(d) == pid) {
-        return Some("not directly in a drop folder whose marker matches the configuration".into());
+        return Err("not directly in a drop folder whose marker matches the configuration".into());
     }
-    if let Some(r) = name_skip(&name) {
-        return Some(format!("a pull would not take it ({})", r.as_str()));
-    }
-    match std::fs::symlink_metadata(source) {
-        Ok(m) if !m.is_file() => Some("not a regular file".into()),
-        Ok(m) if hidden_or_system(&m) => Some(format!(
-            "a pull would not take it ({})",
-            SkipReason::Hidden.as_str()
-        )),
-        Ok(_) => None,
-        Err(e) => Some(e.to_string()),
+    let meta = std::fs::symlink_metadata(&real).map_err(|e| e.to_string())?;
+    match take_refusal(&name.to_string_lossy(), &meta) {
+        Some(why) => Err(why),
+        None => Ok(real),
     }
 }
 
@@ -1494,9 +1612,15 @@ pub(crate) fn recover_pull(
         let part = path.join(format!("{n}.part"));
         let staged = path.join(n.to_string());
         let want = Some(e.sha256.to_lowercase());
-        // A source is only looked at where recovery may delete it.
-        let refusal = source_refusal(&source, &drops);
-        let src_ok = refusal.is_none() && hash_of(&source).map(|h| h.to_lowercase()) == want;
+        // A source is only looked at where recovery may delete it, and
+        // only by its real name.
+        let (real, refusal) = match checked_source(&source, &drops) {
+            Ok(real) => (Some(real), None),
+            Err(why) => (None, Some(why)),
+        };
+        let src_ok = real
+            .as_deref()
+            .is_some_and(|r| hash_of(r).map(|h| h.to_lowercase()) == want);
         let tgt_hash = hash_of(&target).map(|h| h.to_lowercase());
         let tgt_ok = tgt_hash == want;
         let stg_ok = hash_of(&staged).map(|h| h.to_lowercase()) == want;
@@ -1521,7 +1645,8 @@ pub(crate) fn recover_pull(
                 ));
             } else if src_ok
                 && act
-                && let Err(why) = remove_source_verified(&source, &e.sha256)
+                && let Some(real) = &real
+                && let Err(why) = remove_source_verified(real, &e.sha256)
             {
                 notes.push(format!("{} stays ({why})", one(&name)));
             }
