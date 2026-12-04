@@ -4,7 +4,7 @@
 //! ```text
 //! <subject> | <counterparties> | refs: <key>=<value>, ...
 //! <sheet id> [<date if it differs from the id>] [UNREVIEWED] [<status if not open>]:
-//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)]
+//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)]
 //! ... <n> more facts (format json for all)
 //! other sheets: <ids of sheets that hold no current fact>
 //! deadlines:
@@ -1746,6 +1746,20 @@ fn fact_line(f: &CardFact, overridden: &[Overridden]) -> String {
     if let Some(u) = &f.newer_unknown {
         let _ = write!(s, " (later: unknown in {u})");
     }
+    if !f.same_date.is_empty() {
+        let other: Vec<String> = f
+            .same_date
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} in {}",
+                    value_with_unit(&c.value, c.unit.as_deref()),
+                    c.sheet
+                )
+            })
+            .collect();
+        let _ = write!(s, " (in {}; same date: {})", f.sheet, other.join(", "));
+    }
     // Key and unit are free text in a sheet with errors: one line, indented.
     format!("  {}", one_line(&s))
 }
@@ -1762,9 +1776,10 @@ fn amount_text(minor: i64, currency: &str) -> String {
     format!("{} {currency}", money(minor))
 }
 
-/// A fact that is an open question: disputed, or `unknown`.
+/// A fact that is an open question: disputed, `unknown`, or another document
+/// of the same date gives another value.
 fn open_question(f: &CardFact) -> bool {
-    f.disputed || f.value.is_unknown() || f.newer_unknown.is_some()
+    f.disputed || f.value.is_unknown() || f.newer_unknown.is_some() || !f.same_date.is_empty()
 }
 
 impl CardView {
@@ -3343,5 +3358,16 @@ mod tests {
             fact_line(&f, &[beaten, other]),
             "  k = 1 (beats estimate 2) (later: unknown in s2)"
         );
+        // Two documents of one date with different values: both shown, an open question.
+        let mut f = fact("k", "1", None);
+        f.sheet = "s1".into();
+        f.same_date = vec![Side {
+            sheet: "s2".into(),
+            value: Value::Number(2.into()),
+            unit: None,
+            level: Level::Document,
+        }];
+        assert_eq!(fact_line(&f, &[]), "  k = 1 (in s1; same date: 2 in s2)");
+        assert!(open_question(&f));
     }
 }

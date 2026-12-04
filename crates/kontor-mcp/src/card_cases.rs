@@ -100,6 +100,7 @@ pub fn fact(key: &str, value: &str, unit: &str) -> CardFact {
         newer_unknown: None,
         scope: kontor_facts::Scope::Subject,
         earlier: vec![],
+        same_date: vec![],
     }
 }
 

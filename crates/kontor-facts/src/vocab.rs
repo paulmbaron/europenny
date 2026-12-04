@@ -691,18 +691,24 @@ impl Vocabulary {
         if let Some(k) = self.key(canonical) {
             return k.scope;
         }
-        let per_document = doc_type.is_some_and(|t| {
-            let name = self.read_document_type(t).name(&t.trim().to_lowercase());
-            matches!(
-                name.as_str(),
-                "invoice" | "payslip" | "statement" | "settlement"
-            )
-        });
-        if per_document {
+        if self.per_document_type(doc_type).is_some() {
             Scope::Document
         } else {
             Scope::Subject
         }
+    }
+
+    /// The canonical document type when it makes keys outside the
+    /// vocabulary per-document by default: invoice, payslip, statement or
+    /// settlement (also written as an alias of one).
+    pub fn per_document_type(&self, doc_type: Option<&str>) -> Option<String> {
+        let t = doc_type?;
+        let name = self.read_document_type(t).name(&t.trim().to_lowercase());
+        matches!(
+            name.as_str(),
+            "invoice" | "payslip" | "statement" | "settlement"
+        )
+        .then_some(name)
     }
 
     /// Read a written subject type (case-insensitive).

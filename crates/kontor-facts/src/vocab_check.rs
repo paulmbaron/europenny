@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 
-use crate::check::{Candidate, KeyNames, Supersession, group_by_key, resolve_scoped, side};
-use crate::model::{Fact, Sheet, Value};
+use crate::check::{Candidate, KeyNames, Supersession, agree, group_by_key, resolve_scoped, side};
+use crate::model::{Fact, Scope, Sheet, Value};
 use crate::report::{Finding, FindingKind, Severity};
 use crate::vocab::{KeyKind, KeyReading, TypeReading, Vocabulary};
 
@@ -175,13 +175,20 @@ pub(crate) fn vocab_findings(
             .filter(|g| g.2 == standard)
             .map(|(id, n, _)| format!("{n} ({id})"))
             .collect();
+        let how = if standard {
+            format!("keys are read as `{name}`, from the latest sheet")
+        } else {
+            format!(
+                "none is a standard type, so no type-specific aliases are applied, only the generic keys; the subject is shown as `{name}`, from the latest sheet"
+            )
+        };
         out.push(finding(
             Severity::Warning,
             FindingKind::SubjectType,
             s,
             None,
             format!(
-                "the sheets of this subject give different subject types: {}; keys are read as `{name}`, from the latest sheet",
+                "the sheets of this subject give different subject types: {}; {how}",
                 list.join(", ")
             ),
         ));
@@ -347,7 +354,140 @@ pub(crate) fn vocab_findings(
         }
     }
 
-    out.extend(possible_duplicates(sheets, vocab, &names, sup));
+    let groups = group_by_key(sheets, &names);
+    out.extend(scope_notes(sheets, vocab, &names, &groups, sup));
+    out.extend(possible_duplicates(&groups, vocab, &names, sup, sheets));
+    out
+}
+
+/// At most this many scope notes are listed per sheet, then a count.
+const MAX_SCOPE_NOTES: usize = 5;
+
+fn scope_words(s: Scope) -> &'static str {
+    match s {
+        Scope::Document => "per-document",
+        Scope::Subject => "as a standing term",
+    }
+}
+
+fn value_text(f: &Fact) -> String {
+    let unit = f
+        .unit
+        .as_deref()
+        .map(|u| format!(" {u}"))
+        .unwrap_or_default();
+    format!("{}{unit}", f.value)
+}
+
+/// Where a scope could hide something, as info notes: a per-fact `scope`
+/// against the vocabulary; a key outside the vocabulary taken as
+/// per-document from the document type while another sheet of the subject
+/// gives it as a standing term with another value; documents of the same
+/// date giving different values for a per-document key.
+fn scope_notes(
+    sheets: &[&Sheet],
+    vocab: &Vocabulary,
+    names: &KeyNames,
+    groups: &BTreeMap<String, Vec<Candidate<'_>>>,
+    sup: &Supersession<'_>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for s in sheets {
+        let mut notes: Vec<Finding> = Vec::new();
+        for f in &s.facts {
+            let canonical = names.canonical(&f.key);
+            let def = vocab.key(canonical);
+            if let Some(given) = f.scope {
+                if let Some(d) = def
+                    && d.scope != given
+                {
+                    notes.push(finding(
+                        Severity::Info,
+                        FindingKind::Scope,
+                        s,
+                        Some(canonical),
+                        format!(
+                            "`{canonical}` is marked {} here; the vocabulary treats it {}",
+                            scope_words(given),
+                            scope_words(d.scope)
+                        ),
+                    ));
+                }
+                continue;
+            }
+            if def.is_some() {
+                continue;
+            }
+            let Some(dt) = vocab.per_document_type(s.doc_type.as_deref()) else {
+                continue;
+            };
+            // The newest other sheet that gives the key as a standing term
+            // with another value: the card shows that one, not this.
+            let other = groups.get(canonical).and_then(|cands| {
+                cands
+                    .iter()
+                    .filter(|c| !std::ptr::eq(c.0, *s) && !names.is_document(c) && !agree(c.1, f))
+                    .max_by(|a, b| (a.0.doc_date, &a.0.id).cmp(&(b.0.doc_date, &b.0.id)))
+            });
+            if let Some(o) = other {
+                let article = if dt.starts_with(['a', 'e', 'i', 'o', 'u']) {
+                    "an"
+                } else {
+                    "a"
+                };
+                let mut n = finding(
+                    Severity::Info,
+                    FindingKind::Scope,
+                    s,
+                    Some(canonical),
+                    format!(
+                        "`{canonical}` differs from {} in {}; treated as per-document because this is {article} {dt}; if it is a standing term, set scope: subject",
+                        value_text(o.1),
+                        o.0.id
+                    ),
+                );
+                n.a = Some(side(&(*s, f)));
+                n.b = Some(side(o));
+                notes.push(n);
+            }
+        }
+        let more = notes.len().saturating_sub(MAX_SCOPE_NOTES);
+        out.extend(notes.into_iter().take(MAX_SCOPE_NOTES));
+        if more > 0 {
+            out.push(finding(
+                Severity::Info,
+                FindingKind::Scope,
+                s,
+                None,
+                format!("{more} more scope notes on this sheet are not listed"),
+            ));
+        }
+    }
+    for (key, cands) in groups {
+        let res = resolve_scoped(cands, sup, names);
+        let Some(w) = res.winner else {
+            continue;
+        };
+        for c in &res.same_date {
+            let date = w.0.doc_date.map(|d| d.to_string()).unwrap_or_default();
+            let mut n = finding(
+                Severity::Info,
+                FindingKind::Scope,
+                w.0,
+                Some(key),
+                format!(
+                    "`{key}` is {} in {} and {} in {}, both dated {date}; both are shown - if one replaces the other, set supersedes",
+                    value_text(w.1),
+                    w.0.id,
+                    value_text(c.1),
+                    c.0.id
+                ),
+            );
+            n.a = Some(side(&w));
+            n.b = Some(side(c));
+            out.push(n);
+        }
+    }
     out
 }
 
@@ -365,28 +505,29 @@ fn known_different(vocab: &Vocabulary, a: &str, b: &str, value: &Value) -> bool 
         || matches!(value, Value::Date(_))
 }
 
-/// Within 1 percent of the larger, and not zero.
+/// Not zero, and equal, or apart by at most 0.02 in the unit (rounding of
+/// cents), or by at most 0.01 percent of the larger.
 fn close(a: &Decimal, b: &Decimal) -> bool {
     if a.is_zero() || b.is_zero() {
         return false;
     }
-    let (x, y) = (a.abs(), b.abs());
-    let diff = (a - b).abs() * Decimal::from(100);
-    diff <= x.max(y)
+    let diff = (a - b).abs();
+    diff <= Decimal::new(2, 2) || diff * Decimal::from(10_000) <= a.abs().max(b.abs())
 }
 
 /// Current facts of one subject under different names that may be one fact.
-fn possible_duplicates(
-    sheets: &[&Sheet],
+fn possible_duplicates<'a>(
+    groups: &BTreeMap<String, Vec<Candidate<'a>>>,
     vocab: &Vocabulary,
     names: &KeyNames,
     sup: &Supersession<'_>,
+    sheets: &[&Sheet],
 ) -> Vec<Finding> {
-    let current: Vec<(String, Candidate<'_>)> = group_by_key(sheets, names)
-        .into_iter()
+    let current: Vec<(String, Candidate<'a>)> = groups
+        .iter()
         .filter_map(|(key, cands)| {
-            let w = resolve_scoped(&cands, sup, names).winner?;
-            (!w.1.value.is_unknown()).then_some((key, w))
+            let w = resolve_scoped(cands, sup, names).winner?;
+            (!w.1.value.is_unknown()).then_some((key.clone(), w))
         })
         .collect();
     // Union-find over the pairs that may be one fact: one line per group.
@@ -685,7 +826,7 @@ mod tests {
             d[0].message,
             "possibly the same fact under 2 names: `contract_rate_eur` and `monthly_rate` (about 635.10); if so, keep one key"
         );
-        // Within 1 percent, across sheets.
+        // A rounding cent apart, across sheets.
         let s = [
             sheet(
                 A,
@@ -695,13 +836,15 @@ mod tests {
             sheet(
                 B,
                 "",
-                &["{key: payment_x, value: 100.90, unit: EUR, level: document}"],
+                &["{key: payment_x, value: 100.02, unit: EUR, level: document}"],
             ),
         ];
         assert_eq!(of_kind(&all(&s), FindingKind::PossibleDuplicate).len(), 1);
-        // More than 1 percent apart, another unit, or zero: quiet.
+        // Further apart (1,487.33 against 1,500.00 was flagged before),
+        // another unit, or zero: quiet.
         for (x, y) in [
-            ("100.00, unit: EUR", "101.10, unit: EUR"),
+            ("1487.33, unit: EUR", "1500.00, unit: EUR"),
+            ("100.00, unit: EUR", "100.90, unit: EUR"),
             ("100, unit: EUR", "100, unit: CHF"),
             ("0, unit: EUR", "0, unit: EUR"),
         ] {
@@ -1061,6 +1204,12 @@ mod tests {
             v.scope_of("invoice_total", Some(Scope::Subject), None),
             Scope::Subject
         );
+        assert_eq!(
+            v.per_document_type(Some(" Rechnung ")).as_deref(),
+            Some("invoice")
+        );
+        assert_eq!(v.per_document_type(Some("letter")), None);
+        assert_eq!(v.per_document_type(None), None);
     }
 
     #[test]
@@ -1134,9 +1283,121 @@ mod tests {
     }
 
     #[test]
+    fn scope_defaults_and_overrides_are_said() {
+        // A key outside the vocabulary: per-document on the invoice by its
+        // type, a standing term on the contract with another value.
+        let mut inv = sheet(
+            B,
+            "",
+            &[
+                "{key: grundgebuehr_x, value: 12.00, unit: EUR, level: document}",
+                "{key: tarif_x, value: basis, level: document}",
+            ],
+        );
+        inv.doc_type = Some("Rechnung".into());
+        let contract = sheet(
+            A,
+            "",
+            &[
+                "{key: grundgebuehr_x, value: 9.90, unit: EUR, level: document}",
+                "{key: tarif_x, value: basis, level: document}",
+            ],
+        );
+        let s = [contract, inv];
+        let f = all(&s);
+        let n: Vec<&str> = of_kind(&f, FindingKind::Scope)
+            .iter()
+            .map(|x| x.message.as_str())
+            .collect();
+        assert_eq!(
+            n,
+            [format!(
+                "`grundgebuehr_x` differs from 9.90 EUR in {A}; treated as per-document because this is an invoice; if it is a standing term, set scope: subject"
+            )],
+            "{f:?}"
+        );
+        let note = of_kind(&f, FindingKind::Scope)[0];
+        assert_eq!((note.sheet.as_str(), note.severity), (B, Severity::Info));
+        // Two invoices of recurring paperwork: no note.
+        let mut a = s[1].clone();
+        a.id = A.into();
+        a.doc_date = s[0].doc_date;
+        a.facts[0].value = Value::Number(Decimal::new(1300, 2));
+        let s2 = [a, s[1].clone()];
+        assert!(of_kind(&all(&s2), FindingKind::Scope).is_empty());
+        // A per-fact scope against the vocabulary, both ways.
+        let s = [sheet(
+            A,
+            "subject_type: lease\n",
+            &[
+                "{key: monthly_rate, value: 1, unit: EUR, level: document, scope: document}",
+                "{key: invoice_total, value: 2, unit: EUR, level: document, scope: subject}",
+                "{key: monthly_rate_2, value: 3, unit: EUR, level: document, scope: document}",
+            ],
+        )];
+        let n: Vec<String> = of_kind(&all(&s), FindingKind::Scope)
+            .iter()
+            .map(|x| x.message.clone())
+            .collect();
+        assert_eq!(
+            n,
+            [
+                "`monthly_rate` is marked per-document here; the vocabulary treats it as a standing term",
+                "`invoice_total` is marked as a standing term here; the vocabulary treats it per-document",
+            ]
+        );
+        // More than five on one sheet: five and a count.
+        let facts: Vec<String> = (0..7)
+            .map(|k| format!("{{key: monthly_rate_{k}x, value: {k}, unit: EUR, level: document}}"))
+            .collect();
+        let mut inv = sheet(B, "", &facts.iter().map(String::as_str).collect::<Vec<_>>());
+        inv.doc_type = Some("invoice".into());
+        let standing: Vec<String> = (0..7)
+            .map(|k| format!("{{key: monthly_rate_{k}x, value: 9{k}, unit: EUR, level: document}}"))
+            .collect();
+        let contract = sheet(
+            A,
+            "",
+            &standing.iter().map(String::as_str).collect::<Vec<_>>(),
+        );
+        let f = all(&[contract, inv]);
+        let n = of_kind(&f, FindingKind::Scope);
+        assert_eq!(n.len(), 6, "{n:?}");
+        assert_eq!(
+            n[5].message,
+            "2 more scope notes on this sheet are not listed"
+        );
+    }
+
+    #[test]
+    fn freeform_types_that_differ_say_aliases_are_not_applied() {
+        let s = [
+            sheet(A, "subject_type: Rentenkram\n", &[]),
+            sheet(B, "subject_type: Altersvorsorge-Sonstiges\n", &[]),
+        ];
+        let f = all(&s);
+        let w = of_kind(&f, FindingKind::SubjectType);
+        assert_eq!(w.len(), 1, "{f:?}");
+        assert!(
+            w[0].message.contains(
+                "none is a standard type, so no type-specific aliases are applied, only the generic keys"
+            ),
+            "{}",
+            w[0].message
+        );
+    }
+
+    #[test]
     fn helpers() {
-        assert!(close(&Decimal::from(100), &Decimal::from(101)));
-        assert!(!close(&Decimal::from(100), &Decimal::new(10102, 2)));
+        // Equal, 0.02 apart in the unit, or 0.01 percent of the larger.
+        assert!(close(&Decimal::from(100), &Decimal::from(100)));
+        assert!(close(&Decimal::from(100), &Decimal::new(10002, 2)));
+        assert!(!close(&Decimal::from(100), &Decimal::new(10003, 2)));
+        assert!(close(&Decimal::from(100_000), &Decimal::from(100_010)));
+        assert!(!close(&Decimal::from(100_000), &Decimal::from(100_011)));
+        assert!(!close(&Decimal::from(100), &Decimal::from(101)));
+        // The reviewer's case.
+        assert!(!close(&Decimal::new(148_733, 2), &Decimal::new(150_000, 2)));
         assert!(!close(&Decimal::ZERO, &Decimal::ZERO));
         assert_eq!(nearest(&[]), "");
         assert_eq!(nearest(&["a".into(), "b".into()]), " (nearest: a, b)");

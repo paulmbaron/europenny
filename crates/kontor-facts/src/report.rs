@@ -60,7 +60,7 @@ pub enum FindingKind {
     /// Keys outside the vocabulary, one line per sheet (info).
     UnknownKey,
     /// Two current facts under different keys with the same kind and unit and
-    /// values equal or within 1 percent (info).
+    /// values equal, a rounding 0.02 apart, or within 0.01 percent (info).
     PossibleDuplicate,
     /// A known key whose value does not fit its kind (warning).
     KindMismatch,
@@ -69,6 +69,12 @@ pub enum FindingKind {
     /// A subject type or document type outside the standard list, or written
     /// as an alias of one (info).
     TypeName,
+    /// How a key's scope came about where it could hide something (info): a
+    /// key outside the vocabulary taken as per-document from the document
+    /// type while another sheet gives another value, a per-fact `scope`
+    /// against the vocabulary, or two documents of the same date with
+    /// different values.
+    Scope,
 }
 
 /// The order of findings in a report: errors first, then warnings, then

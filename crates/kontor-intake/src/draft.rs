@@ -105,6 +105,7 @@ fn is_vocabulary(k: FindingKind) -> bool {
             | FindingKind::KindMismatch
             | FindingKind::SubjectType
             | FindingKind::TypeName
+            | FindingKind::Scope
     )
 }
 
@@ -765,6 +766,42 @@ mod tests {
         assert!(c.base.sheets().len() == base.sheets().len() + 1);
         let json = serde_json::to_value(&c).unwrap();
         assert_eq!(json["conflicts"][0]["key"], "monthly_fee");
+    }
+
+    #[test]
+    fn scope_defaults_and_overrides_are_noted() {
+        let tmp = data_copy();
+        let contract = tmp
+            .path()
+            .join("vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md");
+        let t = std::fs::read_to_string(&contract).unwrap().replace(
+            "  - {key: notice_period",
+            "  - {key: kursgebuehr_x, value: 5.00, unit: EUR, level: document}\n  - {key: notice_period",
+        );
+        std::fs::write(&contract, t).unwrap();
+        let cfg = IntakeConfig::new(tmp.path());
+        let base = cfg.load_base().unwrap();
+        let text = good().replace("type: letter", "type: invoice").replace(
+            "  - {key: fee_change_from",
+            "  - {key: kursgebuehr_x, value: 7.00, unit: EUR, level: document}\n  - {key: notice_period, value: 1, unit: months, level: document, scope: document}\n  - {key: fee_change_from",
+        );
+        let c = check_draft(&cfg, &base, &text, None, d("2026-12-04"));
+        let notes: Vec<&str> = c
+            .vocabulary
+            .iter()
+            .filter(|f| f.kind == FindingKind::Scope)
+            .map(|f| f.message.as_str())
+            .collect();
+        assert_eq!(
+            notes,
+            [
+                "`kursgebuehr_x` differs from 5.00 EUR in 2025-09-20-beispiel-fitness-mitgliedschaft; treated as per-document because this is an invoice; if it is a standing term, set scope: subject",
+                "`notice_period` is marked per-document here; the vocabulary treats it as a standing term",
+            ],
+            "{}",
+            c.render_text()
+        );
+        assert!(c.render_text().contains("set scope: subject"));
     }
 
     #[test]

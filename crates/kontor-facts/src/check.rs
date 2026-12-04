@@ -188,7 +188,7 @@ pub(crate) fn side(c: &Candidate<'_>) -> Side {
 
 /// Two facts agree when the values are equal and the units do not contradict. A fact
 /// without unit does not contradict one with a unit.
-fn agree(x: &Fact, y: &Fact) -> bool {
+pub(crate) fn agree(x: &Fact, y: &Fact) -> bool {
     x.value == y.value
         && match (&x.unit, &y.unit) {
             (Some(a), Some(b)) => a == b,
@@ -212,14 +212,21 @@ pub(crate) struct KeyResolution<'a> {
     pub competing: Vec<Candidate<'a>>,
     /// Set when only an `unknown` is current and the winner is the last known value.
     pub newer_unknown: Option<Candidate<'a>>,
-    /// For a document-scoped key: the values of older documents, newest first.
+    /// For a document-scoped key: the values of the other documents
+    /// (superseded ones included), newest first.
     pub earlier: Vec<Candidate<'a>>,
+    /// For a document-scoped key: documents of the winner's date that give
+    /// another value, with no supersession between them. Shown next to the
+    /// winner; no tie is broken silently.
+    pub same_date: Vec<Candidate<'a>>,
 }
 
 /// [`resolve_key`] with scopes: the standing (subject-scoped) facts of a key
-/// resolve as always; when the key has only document-scoped facts, the
-/// newest document (by `doc_date`, then id) wins and the older ones are
-/// `earlier`, never compared.
+/// resolve as always. When the key has only document-scoped facts, a sheet
+/// replaced (through `supersedes`) by another sheet carrying the key never
+/// supplies the value; among the rest the newest `doc_date` wins and the
+/// others are `earlier`, never compared. Documents of that same date with
+/// other values are `same_date`.
 pub(crate) fn resolve_scoped<'a>(
     cands: &[Candidate<'a>],
     sup: &Supersession<'_>,
@@ -233,9 +240,29 @@ pub(crate) fn resolve_scoped<'a>(
     if !standing.is_empty() {
         return resolve_key(&standing, sup);
     }
-    let mut docs: Vec<Candidate<'a>> = cands.to_vec();
-    docs.sort_by(|a, b| (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id)));
-    let winner = docs.first().copied();
+    let replaced = |c: &Candidate<'_>| {
+        cands
+            .iter()
+            .any(|o| !std::ptr::eq(o.0, c.0) && sup.supersedes(&o.0.id, &c.0.id))
+    };
+    let newest_first = |a: &Candidate<'_>, b: &Candidate<'_>| {
+        (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id))
+    };
+    let (mut live, mut gone): (Vec<Candidate<'a>>, Vec<Candidate<'a>>) =
+        cands.iter().copied().partition(|c| !replaced(c));
+    live.sort_by(newest_first);
+    gone.sort_by(newest_first);
+    let winner = live.first().copied();
+    let mut same_date = Vec::new();
+    let mut earlier = Vec::new();
+    for c in live.into_iter().skip(1) {
+        match winner {
+            Some(w) if c.0.doc_date == w.0.doc_date && !agree(c.1, w.1) => same_date.push(c),
+            _ => earlier.push(c),
+        }
+    }
+    earlier.extend(gone);
+    earlier.sort_by(newest_first);
     KeyResolution {
         winner,
         alive_known: winner
@@ -244,7 +271,8 @@ pub(crate) fn resolve_scoped<'a>(
             .collect(),
         competing: Vec::new(),
         newer_unknown: None,
-        earlier: docs.into_iter().skip(1).collect(),
+        earlier,
+        same_date,
     }
 }
 
@@ -280,6 +308,7 @@ pub(crate) fn resolve_key<'a>(
             competing,
             newer_unknown: None,
             earlier: Vec::new(),
+            same_date: Vec::new(),
         };
     }
     // Only unknown values are current. For each, walk back along the supersession chain
@@ -314,6 +343,7 @@ pub(crate) fn resolve_key<'a>(
             competing: Vec::new(),
             newer_unknown: Some(u),
             earlier: Vec::new(),
+            same_date: Vec::new(),
         },
         None => KeyResolution {
             winner: alive.iter().max_by_key(|c| rank_of(c)).copied(),
@@ -321,6 +351,7 @@ pub(crate) fn resolve_key<'a>(
             competing: Vec::new(),
             newer_unknown: None,
             earlier: Vec::new(),
+            same_date: Vec::new(),
         },
     }
 }

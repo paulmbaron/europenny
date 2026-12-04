@@ -75,6 +75,11 @@ pub struct CardFact {
     /// first. Left out of the text card.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub earlier: Vec<Side>,
+    /// For a document-scoped key: documents of the same date as the shown
+    /// one that give another value, with no supersession between them. Both
+    /// are shown; nothing picks one silently.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_date: Vec<Side>,
 }
 
 /// An open deadline with its origin.
@@ -291,6 +296,18 @@ impl SubjectCard {
                     "      note: newer sheet {} says unknown; last known value shown",
                     one_line(u)
                 );
+            }
+            for c in &f.same_date {
+                let cunit = c
+                    .unit
+                    .as_deref()
+                    .map(|u| format!(" {u}"))
+                    .unwrap_or_default();
+                let line = format!(
+                    "      same date: {} = {}{} [{}; {}]",
+                    f.key, c.value, cunit, c.level, c.sheet
+                );
+                let _ = writeln!(s, "{}", one_line(&line));
             }
         }
         if !self.refs.is_empty() {
@@ -866,6 +883,7 @@ impl FactBase {
                 Some(CardFact {
                     scope,
                     earlier: res.earlier.iter().map(side).collect(),
+                    same_date: res.same_date.iter().map(side).collect(),
                     written_as: (fact.key != key).then(|| fact.key.clone()),
                     key,
                     value: fact.value.clone(),
@@ -1257,6 +1275,80 @@ mod tests {
                 subs[0].issues
             ),
             (2, 1, 0, 0)
+        );
+    }
+
+    #[test]
+    fn supersession_beats_date_and_same_dates_show_both() {
+        let invoice = |id: &str, sup: &[&str], total: &str| {
+            let mut s = sheet(
+                id,
+                sup,
+                &[&format!(
+                    "{{key: invoice_total, value: {total}, unit: EUR, level: document}}"
+                )],
+            );
+            s.doc_type = Some("invoice".into());
+            s
+        };
+        // The correction is dated earlier than the invoice it replaces.
+        let fb = FactBase::from_sheets(
+            vec![
+                invoice("2026-03-10-invoice-x", &[], "80.00"),
+                invoice(
+                    "2026-03-01-correction-x",
+                    &["2026-03-10-invoice-x"],
+                    "75.00",
+                ),
+                invoice("2026-02-01-invoice-x", &[], "70.00"),
+            ],
+            vec![],
+        );
+        let card = fb.card("s").unwrap();
+        let t = &card.facts[0];
+        assert_eq!(
+            (t.sheet.as_str(), t.value.to_string().as_str()),
+            ("2026-03-01-correction-x", "75.00")
+        );
+        assert!(t.same_date.is_empty());
+        let earlier: Vec<&str> = t.earlier.iter().map(|e| e.sheet.as_str()).collect();
+        assert_eq!(earlier, ["2026-03-10-invoice-x", "2026-02-01-invoice-x"]);
+        // Two documents of one date, different values, no supersession: both shown.
+        let fb = FactBase::from_sheets(
+            vec![
+                invoice("2026-03-10-invoice-a", &[], "80.00"),
+                invoice("2026-03-10-invoice-b", &[], "81.00"),
+                invoice("2026-03-10-invoice-c", &[], "80.00"),
+            ],
+            vec![],
+        );
+        let card = fb.card("s").unwrap();
+        let t = &card.facts[0];
+        assert_eq!(t.same_date.len(), 1, "{t:?}");
+        let other = if t.sheet == "2026-03-10-invoice-b" {
+            "80.00"
+        } else {
+            "81.00"
+        };
+        assert_eq!(t.same_date[0].value.to_string(), other);
+        let text = card.render_text();
+        assert!(text.contains("      same date: invoice_total = "), "{text}");
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["facts"][0]["same_date"].as_array().unwrap().len(), 1);
+        let r = fb.check();
+        let notes: Vec<&Finding> = r
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::Scope)
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].severity, Severity::Info);
+        assert!(
+            notes[0]
+                .message
+                .contains("both dated 2026-03-10; both are shown"),
+            "{}",
+            notes[0].message
         );
     }
 
