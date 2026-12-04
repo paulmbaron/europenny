@@ -51,12 +51,25 @@ The check compares facts across all sheets that share a `subject`.
 1. **Conflict:** two sheets hold the same `key` with different values and neither sheet supersedes the other (directly or through a chain).
 2. **Level ranking:** `document` beats `user` beats `estimate`. A conflict between different levels is reported as resolved in favour of the higher level, as a warning. A conflict between equal levels is an error that needs a decision.
 3. **Supersession:** if sheet B lists sheet A in `supersedes`, B's value wins silently for every shared key.
-4. **Numeric comparison:** numbers are compared exactly after parsing; `635.1` equals `635.10`. Strings are compared after trimming.
+4. **Comparison:** numbers are compared exactly as decimals, built from the text in the file and never through floats; `635.1` equals `635.10`, and a quoted `"635.10"` equals the unquoted number. Strings are compared after trimming. Text with a leading zero, hex or exponent form, and everything under `refs`, stays text. Equal values with different units conflict; a unit on one side only is a warning.
 5. **Unknown values:** a fact whose value is the string `unknown` never conflicts.
-6. **Structure errors:** missing required field, `id` not matching the file name, `vault` not matching the folder, a `supersedes` entry that does not exist, duplicate `key` within a sheet, an `estimate` without a `note`.
+6. **Structure errors:** missing required field, `id` not matching the file name, `vault` not matching the folder, a `supersedes` entry that does not exist, a supersession loop, a duplicate `key` within a sheet, a duplicate YAML key at any level, content after the first YAML document, an empty value, an unquoted value that looks like a date but is not one, a missing or unknown `level`, an `estimate` without a `note`.
 7. **Unreviewed sheets** count in the check and are listed separately.
+8. **Nothing is dropped silently.** A sheet stays in the model whenever its YAML parses and its `subject` is readable; a bad field becomes an error and is left empty. A fact with a missing or unknown level is kept at the lowest rank and still takes part in conflict detection. Only a missing key, an empty value or a deadline without a valid date drops an entry, always with an error.
+9. **Unknown fields** in the header, a fact or a deadline are a warning with a hint when the name is close to a known one.
+10. **Unknown after known:** when a superseding sheet says `unknown`, the subject card keeps the nearest known value along the supersession chain and marks it.
+11. **Loops:** no sheet in a supersession loop counts as replaced, so its values stay in the comparison.
+12. **Only current values are compared.** A value that another sheet has replaced for that key is not reported against anything.
 
-Exit code of the check: 0 clean, 1 warnings only, 2 errors.
+Matching is forgiving where it is safe: `type`, `status` and `level` are case-insensitive, `.md` in any case is accepted, and sub-folders of the sheets folder are read. `subject` and fact keys allow lowercase Unicode letters.
+
+## Exit codes
+- `check`: 0 clean, 1 warnings only (including "no sheets found"), 2 errors.
+- `deadlines`: 2 when deadlines may be missing from a sheet, which means the sheet did not load, a deadline entry was dropped, the `deadlines` field is malformed, an unknown field sits in the header or in a deadline entry, a YAML key is duplicated, or content follows the first YAML document. The affected sheets are listed by id.
+- `subjects` and `deadlines`: 1 when no sheets were found, 2 when sheets were found but none could be read.
+
+## Subject card
+For each key the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
 
 ## Example
 See `fixtures/data/auto/akten/` for synthetic sheets.

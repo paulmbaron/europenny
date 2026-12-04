@@ -6,3 +6,4 @@
 kontor.toml
 !fixtures/**/kontor.toml
 .env
+/.claude/
