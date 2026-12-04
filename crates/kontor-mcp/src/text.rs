@@ -17,13 +17,19 @@ pub(crate) fn money(minor: i64) -> String {
     format_minor(minor, 2)
 }
 
-/// One line: line breaks become ` / `, runs of whitespace one space.
+/// One line: line breaks (CR, LF, U+0085, U+2028, U+2029) become ` / `,
+/// tabs and other control characters a space, runs of whitespace one space.
+/// Every text answer passes sheet and bank values through this, so a value
+/// can never forge a line of output.
 pub(crate) fn one_line(s: &str) -> String {
-    s.split(['\n', '\r'])
+    s.split(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .collect::<Vec<_>>()
         .join(" / ")
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -57,6 +63,10 @@ mod tests {
         assert_eq!(money(-4990), "-49.90");
         assert_eq!(money(5), "0.05");
         assert_eq!(one_line("a\r\n b\n\nc  d"), "a / b / c d");
+        assert_eq!(
+            one_line("a\u{2028}b\u{2029}c\u{85}d\te\u{1b}[2Jf\u{7}g"),
+            "a / b / c / d e [2Jf g"
+        );
         assert_eq!(short("abcdef", 10), "abcdef");
         assert_eq!(short("abcdefghijkl", 8), "abcde...");
         assert_eq!(short("\u{fc}\u{fc}\u{fc}\u{fc}\u{fc}", 4), "\u{fc}...");

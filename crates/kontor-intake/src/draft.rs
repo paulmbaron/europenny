@@ -484,6 +484,29 @@ fn count(n: usize, word: &str) -> String {
     }
 }
 
+/// Most entries one section of a check or write answer lists.
+pub(crate) const MAX_SECTION: usize = 15;
+
+/// A section: `head:` and its entries, each on one line, at most
+/// [`MAX_SECTION`], then `... N more <what>; format json for all`. Nothing
+/// when `items` is empty.
+pub(crate) fn section(s: &mut String, head: &str, items: &[String], what: &str) {
+    if items.is_empty() {
+        return;
+    }
+    let _ = writeln!(s, "{head}:");
+    for i in items.iter().take(MAX_SECTION) {
+        let _ = writeln!(s, "  - {}", kontor_facts::one_line(i));
+    }
+    if items.len() > MAX_SECTION {
+        let _ = writeln!(
+            s,
+            "  ... {} more {what}; format json for all",
+            items.len() - MAX_SECTION
+        );
+    }
+}
+
 fn side_text(s: &Side) -> String {
     let unit = s
         .unit
@@ -582,12 +605,12 @@ impl DraftCheck {
     pub(crate) fn render_with(&self, blocking: &[String]) -> String {
         let mut s = String::new();
         let id = self.id.as_deref().unwrap_or("(no id)");
-        let _ = writeln!(
-            s,
+        let head = format!(
             "draft {id}: subject {}, vault {}",
             self.subject.as_deref().unwrap_or("?"),
             self.vault.as_deref().unwrap_or("?")
         );
+        let _ = writeln!(s, "{}", kontor_facts::one_line(&head));
         let warnings = self.warnings();
         if blocking.is_empty() {
             let _ = writeln!(
@@ -603,10 +626,7 @@ impl DraftCheck {
                 count(blocking.len(), "error"),
                 count(warnings.len(), "warning")
             );
-            let _ = writeln!(s, "errors:");
-            for b in blocking {
-                let _ = writeln!(s, "  - {b}");
-            }
+            section(&mut s, "errors", blocking, "errors");
         }
         if !self.read_as.is_empty() {
             let list: Vec<String> = self
@@ -614,25 +634,18 @@ impl DraftCheck {
                 .iter()
                 .map(|r| format!("{} as {}", r.written, r.canonical))
                 .collect();
-            let _ = writeln!(
-                s,
+            let more = list.len().saturating_sub(MAX_SECTION);
+            let mut line = format!(
                 "keys read under their standard name (the sheet keeps them as written): {}",
-                list.join(", ")
+                list[..list.len().min(MAX_SECTION)].join(", ")
             );
-        }
-        if !warnings.is_empty() {
-            let _ = writeln!(s, "warnings:");
-            for w in &warnings {
-                let _ = writeln!(s, "  - {w}");
+            if more > 0 {
+                let _ = write!(line, " ... {more} more");
             }
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&line));
         }
-        let notes = self.notes();
-        if !notes.is_empty() {
-            let _ = writeln!(s, "notes (information only):");
-            for n in &notes {
-                let _ = writeln!(s, "  - {n}");
-            }
-        }
+        section(&mut s, "warnings", &warnings, "warnings");
+        section(&mut s, "notes (information only)", &self.notes(), "notes");
         let me = self.id.as_deref().unwrap_or_default();
         let pair = |f: &Finding| -> (String, String, String) {
             let key = f.key.clone().unwrap_or_default();
@@ -660,43 +673,44 @@ impl DraftCheck {
                 ),
             )
         };
-        if !self.conflicts.is_empty() {
-            let _ = writeln!(
-                s,
-                "conflicts (same level, no supersession; the person decides):"
-            );
-            for f in &self.conflicts {
-                let (k, mine, other) = pair(f);
-                let _ = writeln!(s, "  - {k}: here {mine} vs {other}");
-            }
-        }
-        if !self.beats.is_empty() {
-            let _ = writeln!(s, "overrides (higher level wins):");
-            for f in &self.beats {
-                let (k, mine, other) = pair(f);
-                let _ = writeln!(s, "  - {k}: here {mine} beats {other}");
-            }
-        }
-        if !self.beaten_by.is_empty() {
-            let _ = writeln!(s, "overridden (an existing higher-level fact wins):");
-            for f in &self.beaten_by {
-                let (k, mine, other) = pair(f);
-                let _ = writeln!(s, "  - {k}: here {mine} loses to {other}");
-            }
-        }
-        if !self.other_effects.is_empty() {
-            let _ = writeln!(s, "other effects:");
-            for f in &self.other_effects {
-                let (k, _, _) = pair(f);
-                let _ = writeln!(s, "  - {k}: {}", f.message);
-            }
-        }
-        if !self.resolves.is_empty() {
-            let _ = writeln!(s, "settles existing conflicts:");
-            for f in &self.resolves {
-                let _ = writeln!(s, "  - {}", f.key.as_deref().unwrap_or("?"));
-            }
-        }
+        let lines = |list: &[Finding], verb: &str| -> Vec<String> {
+            list.iter()
+                .map(|f| {
+                    let (k, mine, other) = pair(f);
+                    format!("{k}: here {mine} {verb} {other}")
+                })
+                .collect()
+        };
+        section(
+            &mut s,
+            "conflicts (same level, no supersession; the person decides)",
+            &lines(&self.conflicts, "vs"),
+            "conflicts",
+        );
+        section(
+            &mut s,
+            "overrides (higher level wins)",
+            &lines(&self.beats, "beats"),
+            "overrides",
+        );
+        section(
+            &mut s,
+            "overridden (an existing higher-level fact wins)",
+            &lines(&self.beaten_by, "loses to"),
+            "overridden facts",
+        );
+        let other: Vec<String> = self
+            .other_effects
+            .iter()
+            .map(|f| format!("{}: {}", pair(f).0, f.message))
+            .collect();
+        section(&mut s, "other effects", &other, "effects");
+        let settles: Vec<String> = self
+            .resolves
+            .iter()
+            .map(|f| f.key.clone().unwrap_or_else(|| "?".into()))
+            .collect();
+        section(&mut s, "settles existing conflicts", &settles, "conflicts");
         if self.subject_is_new && self.similar_subjects.is_empty() {
             let _ = writeln!(s, "new subject; no existing subject looks similar");
         }
@@ -907,6 +921,38 @@ mod tests {
             c.render_text()
         );
         assert!(c.render_text().contains("settles existing conflicts"));
+    }
+
+    #[test]
+    fn each_section_is_capped() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let base = cfg.load_base().unwrap();
+        // 30 facts at an unknown level: 30 structure errors.
+        let facts: String = (0..30)
+            .map(|i| format!("  - {{key: k_{i:02}, value: {i}, level: wrong}}\n"))
+            .collect();
+        let t = format!(
+            "---\nid: 2026-05-01-beispiel-viele\ntitle: Many\nvault: vertraege\ntype: letter\nsubject: viele\ncounterparty: Beispiel GmbH\ndoc_date: 2026-05-01\nsource: mail:x\nstatus: open\nreviewed: false\nfacts:\n{facts}---\n"
+        );
+        let c = check_draft(&cfg, &base, &t, None, d("2026-12-04"));
+        assert!(c.blocking().len() >= 30, "{:?}", c.blocking());
+        let text = c.render_text();
+        let listed = text
+            .lines()
+            .filter(|l| l.starts_with("  - k_") && l.contains("unknown level"))
+            .count();
+        assert_eq!(listed, MAX_SECTION, "{text}");
+        assert!(
+            text.contains(&format!(
+                "  ... {} more errors; format json for all",
+                c.blocking().len() - MAX_SECTION
+            )),
+            "{text}"
+        );
+        // The JSON keeps every finding.
+        let v = serde_json::to_value(&c).unwrap();
+        assert!(v["structure"].as_array().unwrap().len() >= 30);
     }
 
     #[test]

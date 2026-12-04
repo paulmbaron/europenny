@@ -36,7 +36,7 @@ use kontor_facts::{FactBase, Location, Reviewed, parse_sheet, sha256_copy, sha25
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
-use crate::draft::{DraftCheck, check_text, draft_id_vault};
+use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, human_size};
 use crate::lock::WriteLock;
@@ -121,14 +121,15 @@ impl WritePlan {
         use std::fmt::Write as _;
         let mut s = self.check.render_with(&self.refusals);
         if self.can_write() {
-            if !self.corrections.is_empty() {
-                let _ = writeln!(s, "on writing, kontor sets:");
-                for c in &self.corrections {
-                    let _ = writeln!(s, "  - {c}");
-                }
-            }
+            section(
+                &mut s,
+                "on writing, kontor sets",
+                &self.corrections,
+                "settings",
+            );
             for o in &self.originals {
-                let _ = writeln!(s, "original: {} -> {}", o.from, o.to);
+                let line = format!("original: {} -> {}", o.from, o.to);
+                let _ = writeln!(s, "{}", kontor_facts::one_line(&line));
             }
         }
         s
@@ -162,24 +163,26 @@ impl WriteOutcome {
 
     pub fn render_text(&self) -> String {
         use std::fmt::Write as _;
-        let mut s = format!(
-            "written: {} (subject {}, reviewed: false)\n",
+        let one = kontor_facts::one_line;
+        let mut s = one(&format!(
+            "written: {} (subject {}, reviewed: false)",
             self.sheet, self.subject
-        );
+        ));
+        s.push('\n');
         for o in &self.originals {
-            let _ = writeln!(
-                s,
+            let line = format!(
                 "original filed: {} -> {} (sha256 {})",
                 o.from,
                 o.to,
-                &o.sha256[..12]
+                o.sha256.get(..12).unwrap_or(&o.sha256)
             );
+            let _ = writeln!(s, "{}", one(&line));
         }
         for c in &self.corrections {
-            let _ = writeln!(s, "set: {c}");
+            let _ = writeln!(s, "set: {}", one(c));
         }
         for w in &self.warnings {
-            let _ = writeln!(s, "warning: {w}");
+            let _ = writeln!(s, "warning: {}", one(w));
         }
         for r in self.recovered.summary_lines() {
             let _ = writeln!(s, "recovered first: {r}");
@@ -234,10 +237,16 @@ impl WriteError {
                 reasons, recovered, ..
             } => {
                 let mut s = String::from("refused, nothing was changed:\n");
-                for r in reasons {
+                for r in reasons.iter().take(MAX_SECTION) {
                     s.push_str("  - ");
                     s.push_str(&kontor_facts::one_line(r));
                     s.push('\n');
+                }
+                if reasons.len() > MAX_SECTION {
+                    s.push_str(&format!(
+                        "  ... {} more reasons; sheet_check with format json lists all\n",
+                        reasons.len() - MAX_SECTION
+                    ));
                 }
                 s.push_str(
                     "fix the draft or the arguments; the check shows the draft's problems\n",

@@ -1746,7 +1746,8 @@ fn fact_line(f: &CardFact, overridden: &[Overridden]) -> String {
     if let Some(u) = &f.newer_unknown {
         let _ = write!(s, " (later: unknown in {u})");
     }
-    s
+    // Key and unit are free text in a sheet with errors: one line, indented.
+    format!("  {}", one_line(&s))
 }
 
 fn status_flag(status: Option<Status>) -> String {
@@ -1837,6 +1838,7 @@ impl CardView {
                 .collect();
             let _ = write!(s, " | refs: {}", refs.join(", "));
         }
+        let mut s = one_line(&s);
         s.push('\n');
         let mut idle: Vec<String> = Vec::new();
         let hidden = keep.iter().filter(|k| !**k).count();
@@ -1916,7 +1918,7 @@ impl CardView {
     }
 
     pub(crate) fn render_bank(&self, s: &mut String) {
-        let cps = self.card.counterparties.join(", ");
+        let cps = one_line(&self.card.counterparties.join(", "));
         match &self.bank {
             BankSection::NoStore { .. } => {
                 let _ = writeln!(s, "bank: no bank data imported");
@@ -1945,7 +1947,7 @@ impl CardView {
                         let _ = write!(
                             s,
                             "; similar payee, not linked: {}",
-                            similar_payees.join(", ")
+                            one_line(&similar_payees.join(", "))
                         );
                     }
                     if !unchecked_facts.is_empty() {
@@ -1971,9 +1973,9 @@ impl CardView {
                         one_line(&l.view.counterparty),
                         l.view.render(false)
                     );
-                    let _ = writeln!(s, "    {}", check_text(&l.check, &l.view));
+                    let _ = writeln!(s, "    {}", one_line(&check_text(&l.check, &l.view)));
                     if let Some(n) = &l.note {
-                        let _ = writeln!(s, "    {n}");
+                        let _ = writeln!(s, "    {}", one_line(n));
                     }
                 }
                 if series.len() > MAX_SERIES {

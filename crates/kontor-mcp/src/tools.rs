@@ -42,6 +42,63 @@ const ID_CHARS: usize = 16;
 const MAX_ARG_CHARS: usize = 256;
 /// Longest `note`.
 const MAX_NOTE_CHARS: usize = 500;
+/// Longest text answer, in characters; longer lists are cut at a line.
+pub(crate) const MAX_ANSWER_CHARS: usize = 8_000;
+
+/// The argument that narrows a tool's answer, for the cut line.
+fn narrowing(tool: &str) -> &'static str {
+    match tool {
+        "subjects" => "filter",
+        "deadlines" => "within_days",
+        "findings" => "min_severity",
+        "recurring" => "class or direction",
+        "counterparty" => "from, to or limit",
+        "search" => "a longer query or limit",
+        "subject" => "format json",
+        "inbox" => "filing the oldest first",
+        "sheet_check" | "sheet_write" => "format json for all",
+        _ => "format json",
+    }
+}
+
+/// Cut a text answer above [`MAX_ANSWER_CHARS`] at a line, ending with
+/// `... N more; narrow with <argument>` (N lines left out). The first line
+/// (the head that names the totals) is always kept.
+pub(crate) fn cap_answer(tool: &str, text: String) -> String {
+    if text.chars().count() <= MAX_ANSWER_CHARS {
+        return text;
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    // Room for the closing line.
+    let budget = MAX_ANSWER_CHARS - 120;
+    let mut out = String::new();
+    let mut used = 0;
+    let mut kept = 0;
+    for (i, l) in lines.iter().enumerate() {
+        let n = l.chars().count() + 1;
+        if i > 0 && used + n > budget {
+            break;
+        }
+        if i == 0 && n > budget {
+            // One very long line: cut it.
+            out.extend(l.chars().take(budget.saturating_sub(4)));
+            out.push_str("...\n");
+            used = budget;
+        } else {
+            out.push_str(l);
+            out.push('\n');
+            used += n;
+        }
+        kept += 1;
+    }
+    let _ = writeln!(
+        out,
+        "... {} more; narrow with {}",
+        lines.len() - kept,
+        narrowing(tool)
+    );
+    out
+}
 
 /// A tool as offered in `tools/list`.
 #[derive(Debug, Clone, PartialEq)]
@@ -406,9 +463,14 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
             ))
         }
     };
+    let json = args
+        .and_then(|a| a.get("format"))
+        .and_then(Value::as_str)
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"));
     match result {
-        Ok(text) => ToolOutput::ok(text),
-        Err(e) => ToolOutput::error(e),
+        Ok(text) if json => ToolOutput::ok(text),
+        Ok(text) => ToolOutput::ok(cap_answer(name, text)),
+        Err(e) => ToolOutput::error(cap_answer(name, e)),
     }
 }
 
@@ -422,9 +484,14 @@ pub fn call_sheet_check(ctx: &Ctx<'_>, args: Option<&Map<String, Value>>) -> (To
             2,
         );
     }
+    let json = args
+        .and_then(|a| a.get("format"))
+        .and_then(Value::as_str)
+        .is_some_and(|f| f.trim().eq_ignore_ascii_case("json"));
     match parse("sheet_check", args).and_then(|a| crate::intake::sheet_check_coded(ctx, a)) {
-        Ok((text, code)) => (ToolOutput::ok(text), code),
-        Err(e) => (ToolOutput::error(e), 2),
+        Ok((text, code)) if json => (ToolOutput::ok(text), code),
+        Ok((text, code)) => (ToolOutput::ok(cap_answer("sheet_check", text)), code),
+        Err(e) => (ToolOutput::error(cap_answer("sheet_check", e)), 2),
     }
 }
 
@@ -455,7 +522,7 @@ fn deadline_line(d: &DueDeadline, full: bool) -> String {
             let _ = write!(s, " [sheet {st}]");
         }
     }
-    s
+    one_line(&s)
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -676,11 +743,11 @@ fn subjects(ctx: &Ctx<'_>, a: SubjectsArgs) -> Result<String, String> {
         } else {
             x.counterparties.join(", ")
         };
-        let _ = writeln!(
-            s,
+        let line = format!(
             "{} ({cps}): sheets {}, open deadlines {}, conflicts {}, issues {}",
             x.subject, x.sheets, x.open_deadlines, x.unresolved_conflicts, x.issues
         );
+        let _ = writeln!(s, "{}", one_line(&line));
     }
     Ok(s)
 }
@@ -1171,6 +1238,7 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
 mod tests {
     use super::*;
     use crate::context::testutil::*;
+    use crate::context::{BankCache, Settings};
 
     fn call(ctx: &Ctx<'_>, name: &str, args: Value) -> ToolOutput {
         let map = match args {
@@ -1190,6 +1258,113 @@ mod tests {
         let out = call(ctx, name, args);
         assert!(out.is_error, "{name} should fail: {}", out.text);
         out.text
+    }
+
+    /// A data folder in a temp dir with `sheets` (file stem, text) in vault `v`.
+    fn data_with(sheets: &[(String, String)]) -> (tempfile::TempDir, Settings) {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data/v/akten");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (stem, text) in sheets {
+            std::fs::write(dir.join(format!("{stem}.md")), text).unwrap();
+        }
+        let mut settings = Settings::new(tmp.path().join("data"));
+        settings.db_path = tmp.path().join("missing.db");
+        (tmp, settings)
+    }
+
+    #[test]
+    fn values_never_forge_a_line_of_output() {
+        let sheet = "---\nid: 2026-01-10-evil-x\ntitle: \"Evil\u{2028}FORGED title\"\nvault: v\ntype: letter\nsubject: evil-x\ncounterparty: \"Evil GmbH\u{2029}FORGED cp\\tx\"\ndoc_date: 2026-01-10\nsource: mail:x\nstatus: open\nreviewed: false\nfacts:\n  - key: plan_name\n    value: |\n      line one\n      FORGED value\n    level: document\n  - {key: yearly_cost, value: 100.00, unit: EUR, level: estimate, note: \"a\\nFORGED note\\u0085FORGED nel\"}\ndeadlines:\n  - date: 2026-12-20\n    what: |\n      Pay\n      FORGED what\n    action: \"x\\r\\nFORGED action\"\n---\nBody\nFORGED body\n";
+        let (_tmp, settings) = data_with(&[("2026-01-10-evil-x".into(), sheet.into())]);
+        let cache = BankCache::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: d("2026-12-04"),
+            now: "2026-12-04T08:00:00Z".to_string(),
+            cache: &cache,
+        };
+        let mut seen = 0;
+        for (name, args) in [
+            ("subject", json!({"subject": "evil-x"})),
+            ("subjects", json!({})),
+            ("deadlines", json!({})),
+            ("overview", json!({})),
+            ("search", json!({"query": "forged"})),
+        ] {
+            let out = call(&ctx, name, args);
+            for l in out.text.lines() {
+                assert!(
+                    !l.trim_start().starts_with("FORGED"),
+                    "{name}: forged line {l:?} in\n{}",
+                    out.text
+                );
+            }
+            seen += out.text.matches("FORGED").count();
+        }
+        // The values are shown, only on one line.
+        assert!(seen > 3, "{seen}");
+    }
+
+    #[test]
+    fn long_answers_are_cut_with_how_to_narrow() {
+        // The function: 1,000 lines, cut at a line, the rest counted.
+        let text: String = (0..1000)
+            .map(|i| format!("line {i:04} of a list\n"))
+            .collect();
+        let cut = cap_answer("subjects", text.clone());
+        assert!(
+            cut.chars().count() <= MAX_ANSWER_CHARS,
+            "{}",
+            cut.chars().count()
+        );
+        let last = cut.lines().last().unwrap();
+        let kept = cut.lines().count() - 1;
+        assert_eq!(
+            last,
+            format!("... {} more; narrow with filter", 1000 - kept)
+        );
+        assert!(cut.starts_with("line 0000 of a list\n"));
+        assert_eq!(cap_answer("subjects", "short\n".into()), "short\n");
+        // One endless line is cut too.
+        let cut = cap_answer("x", "y".repeat(20_000));
+        assert!(cut.chars().count() <= MAX_ANSWER_CHARS);
+        assert!(
+            cut.ends_with("... 0 more; narrow with format json\n"),
+            "{cut}"
+        );
+        // Through a tool: 400 subjects.
+        let sheets: Vec<(String, String)> = (0..400)
+            .map(|i| {
+                let id = format!("2026-01-01-beispiel-{i:03}");
+                let text = format!("---\nid: {id}\ntitle: T\nvault: v\ntype: letter\nsubject: subject-number-{i:03}\ncounterparty: Beispiel Firma {i:03} GmbH\ndoc_date: 2026-01-01\nsource: mail:{i}\nstatus: open\nreviewed: false\nfacts: []\n---\n");
+                (id, text)
+            })
+            .collect();
+        let (_tmp, settings) = data_with(&sheets);
+        let cache = BankCache::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: d("2026-12-04"),
+            now: "2026-12-04T08:00:00Z".to_string(),
+            cache: &cache,
+        };
+        let text = ok(&ctx, "subjects", json!({}));
+        assert!(
+            text.chars().count() <= MAX_ANSWER_CHARS,
+            "{}",
+            text.chars().count()
+        );
+        assert!(text.starts_with("400 subjects\n"), "{text}");
+        assert!(
+            text.trim_end().ends_with("more; narrow with filter"),
+            "{}",
+            text.lines().last().unwrap_or_default()
+        );
+        // JSON is never cut.
+        let json = ok(&ctx, "subjects", json!({"format": "json"}));
+        let v: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["subjects"].as_array().unwrap().len(), 400);
     }
 
     #[test]
