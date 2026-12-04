@@ -1944,8 +1944,12 @@ mod tests {
                 .iter()
                 .map(|d| date(d))
                 .collect(),
-            (0..40).map(|i| date("2023-11-03").add_days(i * 37 % 900)).collect(),
-            (0..25).map(|i| date("2025-01-06").add_days(i * 7 + i % 3)).collect(),
+            (0..40)
+                .map(|i| date("2023-11-03").add_days(i * 37 % 900))
+                .collect(),
+            (0..25)
+                .map(|i| date("2025-01-06").add_days(i * 7 + i % 3))
+                .collect(),
             ["2020-12-31", "2021-03-01", "2026-02-28", "2026-03-02"]
                 .iter()
                 .map(|d| date(d))

@@ -295,13 +295,42 @@ pub fn findings(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> Vec<
     let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
     let groups = group_refs(&upto);
     let detection = detect_groups(&groups);
+    findings_from(&upto, &groups, &detection, as_of, cfg)
+}
+
+/// [`findings`] reusing series already detected: `detection` must be
+/// [`detect_series`](crate::detect_series) of `txns`. When no booking lies
+/// after `as_of` those are the series [`findings`] would detect, and the
+/// result is the same without detecting again; otherwise this falls back to
+/// [`findings`].
+pub fn findings_with(
+    txns: &[Transaction],
+    detection: &Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+) -> Vec<Finding> {
+    if txns.iter().any(|t| t.booking_date > as_of) {
+        return findings(txns, as_of, cfg);
+    }
+    let all: Vec<&Transaction> = txns.iter().collect();
+    let groups = group_refs(&all);
+    findings_from(&all, &groups, detection, as_of, cfg)
+}
+
+fn findings_from(
+    upto: &[&Transaction],
+    groups: &Groups<'_>,
+    detection: &Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+) -> Vec<Finding> {
     let mut out: Vec<Finding> = detection
         .series
         .iter()
         .flat_map(|s| series_findings(s, as_of, cfg))
         .collect();
-    unusual_charges(&groups, &detection, as_of, cfg, &mut out);
-    returned_debits(&upto, &detection, as_of, cfg, &mut out);
+    unusual_charges(groups, detection, as_of, cfg, &mut out);
+    returned_debits(upto, detection, as_of, cfg, &mut out);
     out.sort_by(|a, b| {
         a.historic
             .cmp(&b.historic)
@@ -1096,6 +1125,38 @@ mod tests {
 
     fn run(txns: &[Transaction], as_of: &str) -> Vec<Finding> {
         findings(txns, date(as_of), &FindingsConfig::default())
+    }
+
+    #[test]
+    fn findings_with_a_detection_equal_findings() {
+        // A series that stops, a returned debit and an unusual charge.
+        let mut txns = series(
+            &refs(&monthly(2025, 10, 1, 8)),
+            -4_990,
+            "Beispiel Fitness GmbH",
+            IBAN,
+        );
+        let mut back = tx("2026-03-03", 4_990, "Beispiel Fitness GmbH", Some(IBAN), "");
+        back.kind = TxKind::ReturnedDebit;
+        txns.push(back);
+        for (d, a) in [
+            ("2025-11-10", -1_200),
+            ("2026-01-12", -1_500),
+            ("2026-02-11", -1_300),
+            ("2026-05-20", -9_900),
+        ] {
+            txns.push(tx(d, a, "Musterladen", None, ""));
+        }
+        let detection = crate::detect_series(&txns);
+        let cfg = FindingsConfig::default();
+        for as_of in ["2026-01-15", "2026-05-25", "2026-09-01", "2027-06-01"] {
+            assert_eq!(
+                findings_with(&txns, &detection, date(as_of), &cfg),
+                run(&txns, as_of),
+                "{as_of}"
+            );
+        }
+        assert!(!run(&txns, "2026-09-01").is_empty());
     }
 
     /// Kind and severity of the findings the default output shows.

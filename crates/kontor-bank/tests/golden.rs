@@ -17,7 +17,7 @@ use std::path::PathBuf;
 
 use kontor_bank::{
     Date, FindingsConfig, ParsedRow, Profile, Store, Transaction, detect_series, findings,
-    parse_csv,
+    findings_with, parse_csv,
 };
 use sha2::{Digest, Sha256};
 
@@ -63,7 +63,13 @@ fn golden_text(txns: &[Transaction], dates: &[&str]) -> String {
     for d in dates {
         out.push_str(&format!("as of {d}\n"));
         let as_of = Date::parse_iso(d).unwrap();
-        for f in findings(txns, as_of, &FindingsConfig::default()) {
+        let list = findings(txns, as_of, &FindingsConfig::default());
+        // Reusing the detection of all bookings gives the same findings.
+        assert!(
+            findings_with(txns, &detection, as_of, &FindingsConfig::default()) == list,
+            "findings_with differs as of {d}"
+        );
+        for f in list {
             out.push_str(&serde_json::to_string(&f).unwrap());
             out.push('\n');
         }
@@ -78,14 +84,16 @@ fn check(name: &str, text: &str) {
         .collect();
     let actual = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{name}.txt"));
     std::fs::write(&actual, text).unwrap();
-    let stored = manifest().join("tests/golden").join(format!("{name}.sha256"));
+    let stored = manifest()
+        .join("tests/golden")
+        .join(format!("{name}.sha256"));
     if std::env::var_os("KONTOR_GOLDEN_WRITE").is_some() {
         std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
         std::fs::write(&stored, format!("{digest}\n")).unwrap();
         return;
     }
-    let expected = std::fs::read_to_string(&stored)
-        .unwrap_or_else(|e| panic!("{}: {e}", stored.display()));
+    let expected =
+        std::fs::read_to_string(&stored).unwrap_or_else(|e| panic!("{}: {e}", stored.display()));
     assert_eq!(
         expected.trim(),
         digest,
