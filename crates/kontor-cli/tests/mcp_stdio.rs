@@ -48,11 +48,16 @@ struct Session {
 
 impl Session {
     fn start(data: &Path, db: &Path) -> Session {
+        Session::start_with(data, db, &[])
+    }
+
+    fn start_with(data: &Path, db: &Path, extra: &[&str]) -> Session {
         let mut child = Command::new(kontor())
             .args(["mcp", "serve", "--data"])
             .arg(data)
             .arg("--db")
             .arg(db)
+            .args(extra)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -142,7 +147,7 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names.len(), 9, "{names:?}");
+    assert_eq!(names.len(), 15, "{names:?}");
     for want in ["overview", "subject", "findings", "search", "ack_finding"] {
         assert!(names.contains(&want), "{names:?}");
     }
@@ -199,6 +204,217 @@ fn stdio_session_round_trips() {
             serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
         assert_eq!(v["jsonrpc"], "2.0", "{line}");
     }
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).expect("mkdir");
+    for e in std::fs::read_dir(from).expect("read_dir") {
+        let e = e.expect("entry");
+        let target = to.join(e.file_name());
+        if e.file_type().expect("type").is_dir() {
+            copy_tree(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).expect("copy");
+        }
+    }
+}
+
+/// A temp copy of the fixture data folder with the synthetic inbox.
+fn intake_data(tmp: &Path) -> PathBuf {
+    let data = tmp.join("data");
+    copy_tree(&fixtures().join("data"), &data);
+    copy_tree(&fixtures().join("intake/eingang"), &data.join("eingang"));
+    data
+}
+
+fn initialize(s: &mut Session) {
+    s.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+}
+
+fn draft(name: &str) -> String {
+    std::fs::read_to_string(fixtures().join("intake/drafts").join(name)).expect("draft")
+}
+
+/// Print a tool's output to stderr (visible with --nocapture), trimmed.
+fn show(tool: &str, text: &str) {
+    let lines: Vec<&str> = text.lines().take(24).collect();
+    eprintln!("=== {tool}\n{}", lines.join("\n"));
+}
+
+/// The whole intake through the real server: inbox, subject_suggest,
+/// sheet_check with a broken and with a conflicting draft, sheet_write,
+/// then subject shows the new fact and the dispute, inbox no longer lists
+/// the pages, and sheet_review marks the sheet.
+#[test]
+fn intake_end_to_end_over_stdio() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("kontor.db");
+    import(&db);
+    let data = intake_data(tmp.path());
+    let mut s = Session::start(&data, &db);
+    initialize(&mut s);
+
+    let (text, err) = s.call(2, "inbox", json!({}));
+    show("inbox", &text);
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("eingang/2026-11-28-fitness-brief.jpg"),
+        "{text}"
+    );
+    assert!(
+        text.contains("eingang/2026-11-28-fitness-brief-2.jpg"),
+        "{text}"
+    );
+
+    let (text, err) = s.call(3, "intake_guide", json!({}));
+    assert!(!err && text.chars().count() < 2500, "{text}");
+
+    let (text, err) = s.call(
+        4,
+        "subject_suggest",
+        json!({"counterparty": "Beispiel Fitness GmbH"}),
+    );
+    show("subject_suggest", &text);
+    assert!(!err, "{text}");
+    assert!(text.contains("gym-beispiel-fitness"), "{text}");
+    assert!(text.contains("equal name"), "{text}");
+
+    let (text, err) = s.call(5, "sheet_check", json!({"draft": draft("broken.md")}));
+    show("sheet_check (broken)", &text);
+    assert!(!err, "{text}");
+    assert!(text.contains("NOT writable"), "{text}");
+    assert!(text.contains("unknown level"), "{text}");
+
+    let (text, err) = s.call(
+        6,
+        "sheet_check",
+        json!({
+            "draft": draft("gym-price-letter.md"),
+            "originals": ["eingang/2026-11-28-fitness-brief.jpg", "eingang/2026-11-28-fitness-brief-2.jpg"],
+            "as_of": "2026-12-04",
+        }),
+    );
+    show("sheet_check (good)", &text);
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("result: can be written; 1 conflict to put"),
+        "{text}"
+    );
+    assert!(
+        text.contains("monthly_fee: here 49.90 EUR [document] vs 44.90 EUR [document]"),
+        "{text}"
+    );
+
+    let (text, err) = s.call(
+        7,
+        "sheet_write",
+        json!({
+            "draft": draft("gym-price-letter.md"),
+            "originals": ["eingang/2026-11-28-fitness-brief.jpg", "eingang/2026-11-28-fitness-brief-2.jpg"],
+        }),
+    );
+    show("sheet_write", &text);
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("written: vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md"),
+        "{text}"
+    );
+    assert!(
+        data.join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag-1.jpg")
+            .is_file()
+    );
+
+    let (text, err) = s.call(
+        8,
+        "subject",
+        json!({"subject": "gym-beispiel-fitness", "as_of": "2026-12-04"}),
+    );
+    show("subject", &text);
+    assert!(!err, "{text}");
+    assert!(
+        text.contains("2026-11-28-beispiel-fitness-beitrag"),
+        "{text}"
+    );
+    assert!(text.contains("DISPUTED"), "{text}");
+
+    let (text, err) = s.call(9, "inbox", json!({}));
+    show("inbox after", &text);
+    assert!(!err, "{text}");
+    assert!(!text.contains("fitness-brief"), "{text}");
+
+    let (text, err) = s.call(
+        10,
+        "sheet_review",
+        json!({"id": "2026-11-28-beispiel-fitness-beitrag", "date": "2026-12-04"}),
+    );
+    show("sheet_review", &text);
+    assert!(!err, "{text}");
+    assert!(text.contains("set reviewed: 2026-12-04"), "{text}");
+    let sheet = std::fs::read_to_string(
+        data.join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md"),
+    )
+    .expect("sheet");
+    assert!(sheet.contains("\nreviewed: 2026-12-04\n"), "{sheet}");
+
+    drop(s.stdin.take());
+    let _ = s.child.wait();
+    for line in &s.seen {
+        let v: Value =
+            serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
+        assert_eq!(v["jsonrpc"], "2.0", "{line}");
+    }
+}
+
+#[test]
+fn read_only_server_hides_and_refuses_writing_tools() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let db = tmp.path().join("none.db");
+    let data = intake_data(tmp.path());
+    let mut s = Session::start_with(&data, &db, &["--read-only"]);
+    initialize(&mut s);
+    let list = s.request(2, "tools/list", json!({}));
+    let names: Vec<&str> = list["result"]["tools"]
+        .as_array()
+        .expect("tools")
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(names.len(), 12, "{names:?}");
+    for hidden in ["sheet_write", "sheet_review", "ack_finding"] {
+        assert!(!names.contains(&hidden), "{names:?}");
+    }
+    assert!(names.contains(&"sheet_check") && names.contains(&"inbox"));
+    let (text, err) = s.call(
+        3,
+        "sheet_write",
+        json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief.jpg"]}),
+    );
+    assert!(err && text.contains("read-only"), "{text}");
+    let (text, err) = s.call(
+        4,
+        "sheet_review",
+        json!({"id": "2025-09-20-beispiel-fitness-mitgliedschaft"}),
+    );
+    assert!(err && text.contains("read-only"), "{text}");
+    assert!(data.join("eingang/2026-11-28-fitness-brief.jpg").is_file());
+    assert!(
+        !data
+            .join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md")
+            .exists()
+    );
+    let (_, err) = s.call(
+        5,
+        "sheet_check",
+        json!({"draft": draft("gym-price-letter.md")}),
+    );
+    assert!(!err);
+    drop(s.stdin.take());
+    let _ = s.child.wait();
 }
 
 #[test]

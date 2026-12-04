@@ -1,0 +1,498 @@
+//! `kontor intake ...`: list the inbox, suggest a subject, check a draft,
+//! file it, mark it reviewed, mark a deadline done.
+//!
+//! `suggest` and `check` run the MCP tools' handlers, so the CLI and the MCP
+//! server give the same text and JSON (including the bank cross-check).
+//! The others call `kontor_intake` directly and render with the same
+//! functions the tools use.
+
+use std::io::Read as _;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use chrono::NaiveDate;
+use clap::{Args, Parser, Subcommand};
+use kontor_intake::{WriteRequest, list_inbox, mark_deadline_done, plan_write, review_sheet};
+use kontor_mcp::{BankCache, Ctx, Settings, call_tool};
+use serde_json::{Map, Value, json};
+
+#[derive(Parser)]
+#[command(
+    name = "kontor intake",
+    about = "Document intake: inbox, subject suggestion, draft check, filing, review"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct Common {
+    /// The data folder
+    #[arg(long)]
+    data: PathBuf,
+    /// The bank store; default <data>/_kontor/kontor.db. A missing store is fine.
+    #[arg(long)]
+    db: Option<PathBuf>,
+    /// Name of the inbox folder inside the data folder
+    #[arg(long, default_value = "eingang")]
+    inbox: String,
+    /// Name of the folder inside each vault that holds the sheets
+    #[arg(long, default_value = "akten")]
+    sheets_dir: String,
+    /// Name accepted as the `user` level (repeatable)
+    #[arg(long = "user-alias", value_name = "NAME")]
+    user_alias: Vec<String>,
+    /// Machine-readable output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// List the inbox: files with kind, size, date, SHA-256 and state.
+    List(#[command(flatten)] Common),
+    /// Existing subjects a document probably belongs to, and bank series at the sender.
+    Suggest {
+        #[command(flatten)]
+        common: Common,
+        /// The sender as printed
+        #[arg(long, default_value = "")]
+        counterparty: String,
+        /// A reference number on the document (repeatable)
+        #[arg(long = "ref", value_name = "REF")]
+        refs: Vec<String>,
+        /// A subject key you have in mind
+        #[arg(long)]
+        subject: Option<String>,
+    },
+    /// Check a drafted sheet with the arguments `write` will get; writes nothing
+    /// (exit 0 clean, 1 warnings or conflicts, 2 not writable).
+    Check {
+        #[command(flatten)]
+        common: Common,
+        /// The draft file, or - for stdin
+        draft: String,
+        /// An inbox file of this document, in page order (repeatable)
+        #[arg(long = "original", value_name = "FILE")]
+        originals: Vec<String>,
+        /// Vault; default the draft's `vault`
+        #[arg(long)]
+        vault: Option<String>,
+        /// Allow a vault folder that does not exist yet
+        #[arg(long)]
+        new_vault: bool,
+        /// Date for past deadlines, YYYY-MM-DD (default: today)
+        #[arg(long)]
+        as_of: Option<NaiveDate>,
+    },
+    /// File a draft with its inbox originals, all or nothing (exit 0 written, 1 written with
+    /// conflicts or warnings to put to the person, 2 refused or failed).
+    Write {
+        #[command(flatten)]
+        common: Common,
+        /// The draft file, or - for stdin
+        draft: String,
+        /// An inbox file of this document, in page order (repeatable)
+        #[arg(long = "original", value_name = "FILE")]
+        originals: Vec<String>,
+        /// Vault; default the draft's `vault`
+        #[arg(long)]
+        vault: Option<String>,
+        /// Create the vault folder if it does not exist
+        #[arg(long)]
+        new_vault: bool,
+    },
+    /// Mark a sheet reviewed (after the person confirmed its facts), or back with --undo.
+    Review {
+        #[command(flatten)]
+        common: Common,
+        /// Sheet id
+        id: String,
+        /// Review date, YYYY-MM-DD (default: today)
+        #[arg(long, conflicts_with = "undo")]
+        date: Option<NaiveDate>,
+        /// Set reviewed: false instead
+        #[arg(long)]
+        undo: bool,
+    },
+    /// Mark one deadline of a sheet done, addressed by its date and a unique part of its text.
+    Done {
+        #[command(flatten)]
+        common: Common,
+        /// Sheet id
+        id: String,
+        /// The deadline's date, YYYY-MM-DD
+        #[arg(long)]
+        date: NaiveDate,
+        /// A part of the deadline's `what` that only it has
+        #[arg(long)]
+        what: String,
+        /// Set done: false instead
+        #[arg(long)]
+        undo: bool,
+    },
+}
+
+fn settings(c: &Common) -> Settings {
+    let mut s = Settings::new(&c.data);
+    if let Some(db) = &c.db {
+        s.db_path = db.clone();
+    }
+    s.sheets_dir = c.sheets_dir.clone();
+    s.user_aliases = c.user_alias.clone();
+    s.inbox_dir = c.inbox.clone();
+    s
+}
+
+fn read_draft(arg: &str) -> Result<String> {
+    if arg == "-" {
+        let mut s = String::new();
+        std::io::stdin()
+            .read_to_string(&mut s)
+            .context("reading the draft from stdin")?;
+        Ok(s)
+    } else {
+        std::fs::read_to_string(arg).with_context(|| format!("reading the draft {arg}"))
+    }
+}
+
+fn today() -> NaiveDate {
+    chrono::Local::now().date_naive()
+}
+
+fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
+    println!("{}", serde_json::to_string_pretty(v)?);
+    Ok(())
+}
+
+/// Run an MCP tool handler and print its result: text as is, JSON pretty.
+fn via_tool(c: &Common, today: NaiveDate, name: &str, mut args: Map<String, Value>) -> Result<()> {
+    let settings = settings(c);
+    let cache = BankCache::new();
+    let ctx = Ctx {
+        settings: &settings,
+        today,
+        now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        cache: &cache,
+    };
+    if c.json {
+        args.insert("format".into(), json!("json"));
+    }
+    let out = call_tool(&ctx, name, Some(&args));
+    if out.is_error {
+        bail!("{}", out.text.trim_end());
+    }
+    if c.json {
+        let v: Value = serde_json::from_str(&out.text)?;
+        print_json(&v)?;
+    } else {
+        print!("{}", out.text);
+    }
+    Ok(())
+}
+
+fn exec(cli: Cli) -> Result<i32> {
+    match cli.cmd {
+        Cmd::List(c) => {
+            let cfg = settings(&c).intake();
+            let base = cfg.load_base()?;
+            let listing = list_inbox(&cfg, &base)?;
+            if c.json {
+                print_json(&listing)?;
+            } else {
+                print!("{}", listing.render_text());
+            }
+            Ok(0)
+        }
+        Cmd::Suggest {
+            common,
+            counterparty,
+            refs,
+            subject,
+        } => {
+            let mut args = Map::new();
+            args.insert("counterparty".into(), json!(counterparty));
+            if !refs.is_empty() {
+                args.insert("refs".into(), json!(refs));
+            }
+            if let Some(s) = subject {
+                args.insert("subject".into(), json!(s));
+            }
+            via_tool(&common, today(), "subject_suggest", args)?;
+            Ok(0)
+        }
+        Cmd::Check {
+            common,
+            draft,
+            originals,
+            vault,
+            new_vault,
+            as_of,
+        } => {
+            let text = read_draft(&draft)?;
+            let as_of = as_of.unwrap_or_else(today);
+            let mut args = Map::new();
+            args.insert("draft".into(), json!(text));
+            args.insert("originals".into(), json!(originals));
+            args.insert("as_of".into(), json!(as_of.to_string()));
+            args.insert("new_vault".into(), json!(new_vault));
+            if let Some(v) = &vault {
+                args.insert("vault".into(), json!(v));
+            }
+            via_tool(&common, as_of, "sheet_check", args)?;
+            // The exit code from the same plan the tool rendered.
+            let cfg = settings(&common).intake();
+            let base = cfg.load_base()?;
+            let req = WriteRequest {
+                draft: &text,
+                vault: vault.as_deref(),
+                originals: &originals,
+                create_vault: new_vault,
+            };
+            Ok(plan_write(&cfg, &base, &req, as_of)?.exit_code())
+        }
+        Cmd::Write {
+            common,
+            draft,
+            originals,
+            vault,
+            new_vault,
+        } => {
+            let text = read_draft(&draft)?;
+            let cfg = settings(&common).intake();
+            let req = WriteRequest {
+                draft: &text,
+                vault: vault.as_deref(),
+                originals: &originals,
+                create_vault: new_vault,
+            };
+            match kontor_intake::write_sheet(&cfg, &req, today()) {
+                Ok(out) => {
+                    if common.json {
+                        print_json(&out)?;
+                    } else {
+                        print!("{}", out.render_text());
+                    }
+                    Ok(out.exit_code())
+                }
+                Err(e) => {
+                    eprint!("kontor intake: {}", e.render_text());
+                    Ok(2)
+                }
+            }
+        }
+        Cmd::Review {
+            common,
+            id,
+            date,
+            undo,
+        } => {
+            let cfg = settings(&common).intake();
+            let on = if undo {
+                None
+            } else {
+                Some(date.unwrap_or_else(today))
+            };
+            let out = review_sheet(&cfg, &id, on)?;
+            if common.json {
+                print_json(&out)?;
+            } else {
+                print!("{}", out.render_text());
+            }
+            Ok(out.exit_code())
+        }
+        Cmd::Done {
+            common,
+            id,
+            date,
+            what,
+            undo,
+        } => {
+            let cfg = settings(&common).intake();
+            let out = mark_deadline_done(&cfg, &id, date, &what, !undo)?;
+            if common.json {
+                print_json(&out)?;
+            } else {
+                print!("{}", out.render_text());
+            }
+            Ok(0)
+        }
+    }
+}
+
+/// Entry point for `kontor intake`; `args` are the arguments after `intake`.
+pub fn run(args: &[String]) -> i32 {
+    let argv = std::iter::once("kontor intake".to_string()).chain(args.iter().cloned());
+    let cli = match Cli::try_parse_from(argv) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.use_stderr() { 2 } else { 0 };
+            let _ = e.print();
+            return code;
+        }
+    };
+    match exec(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("kontor intake: {e:#}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    fn fixtures() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    }
+
+    fn copy_tree(from: &Path, to: &Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_tree(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+
+    fn data() -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().unwrap();
+        copy_tree(&fixtures().join("data"), tmp.path());
+        copy_tree(
+            &fixtures().join("intake/eingang"),
+            &tmp.path().join("eingang"),
+        );
+        tmp
+    }
+
+    fn run_args(v: &[&str]) -> i32 {
+        let a: Vec<String> = v.iter().map(|s| s.to_string()).collect();
+        run(&a)
+    }
+
+    #[test]
+    fn commands_and_exit_codes() {
+        let tmp = data();
+        let d = tmp.path().to_string_lossy().into_owned();
+        let db = tmp.path().join("none.db").to_string_lossy().into_owned();
+        let drafts = fixtures().join("intake/drafts");
+        let good = drafts
+            .join("gym-price-letter.md")
+            .to_string_lossy()
+            .into_owned();
+        let broken = drafts.join("broken.md").to_string_lossy().into_owned();
+        assert_eq!(run_args(&["list", "--data", &d]), 0);
+        assert_eq!(run_args(&["list", "--data", &d, "--json"]), 0);
+        assert_eq!(
+            run_args(&[
+                "suggest",
+                "--data",
+                &d,
+                "--db",
+                &db,
+                "--counterparty",
+                "Beispiel Fitness"
+            ]),
+            0
+        );
+        assert_eq!(run_args(&["suggest", "--data", &d, "--db", &db]), 2);
+        assert_eq!(run_args(&["check", &broken, "--data", &d, "--db", &db]), 2);
+        // Without originals the missing source blocks; with them the conflict remains.
+        assert_eq!(run_args(&["check", &good, "--data", &d, "--db", &db]), 2);
+        assert_eq!(
+            run_args(&[
+                "check",
+                &good,
+                "--data",
+                &d,
+                "--db",
+                &db,
+                "--json",
+                "--original",
+                "eingang/2026-11-28-fitness-brief.jpg"
+            ]),
+            1
+        );
+        assert_eq!(run_args(&["check", "missing.md", "--data", &d]), 2);
+        // Refused: an original outside the inbox.
+        assert_eq!(
+            run_args(&["write", &good, "--data", &d, "--original", "../x.jpg"]),
+            2
+        );
+        assert_eq!(
+            run_args(&[
+                "write",
+                &good,
+                "--data",
+                &d,
+                "--original",
+                "eingang/2026-11-28-fitness-brief.jpg",
+                "--original",
+                "eingang/2026-11-28-fitness-brief-2.jpg"
+            ]),
+            1
+        );
+        assert!(
+            tmp.path()
+                .join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag-2.jpg")
+                .exists()
+        );
+        let id = "2026-11-28-beispiel-fitness-beitrag";
+        // Open conflict: 1.
+        assert_eq!(
+            run_args(&["review", id, "--data", &d, "--date", "2026-12-04"]),
+            1
+        );
+        assert_eq!(
+            run_args(&["review", id, "--data", &d, "--undo", "--json"]),
+            1
+        );
+        assert_eq!(
+            run_args(&["review", id, "--data", &d, "--undo", "--date", "2026-12-04"]),
+            2
+        );
+        assert_eq!(run_args(&["review", "nope", "--data", &d]), 2);
+        assert_eq!(
+            run_args(&[
+                "done",
+                id,
+                "--data",
+                &d,
+                "--date",
+                "2026-12-31",
+                "--what",
+                "termination"
+            ]),
+            0
+        );
+        let sheet =
+            std::fs::read_to_string(tmp.path().join(format!("vertraege/akten/{id}.md"))).unwrap();
+        assert!(
+            sheet.contains("action: \"Decide whether to cancel\", done: true}"),
+            "{sheet}"
+        );
+        assert_eq!(
+            run_args(&[
+                "done",
+                id,
+                "--data",
+                &d,
+                "--date",
+                "2026-12-30",
+                "--what",
+                "termination"
+            ]),
+            2
+        );
+        assert_eq!(run_args(&["nonsense"]), 2);
+        assert_eq!(run_args(&["--help"]), 0);
+    }
+}

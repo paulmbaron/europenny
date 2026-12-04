@@ -17,7 +17,9 @@ use serde_json::Value;
 
 use crate::context::{BankCache, Ctx, Settings};
 use crate::error::McpError;
-use crate::tools::{INSTRUCTIONS, ToolOutput, call_tool, tool_definitions};
+use crate::tools::{
+    INSTRUCTIONS, ToolDef, ToolOutput, call_tool, listed_tool_definitions, tool_definitions,
+};
 
 /// The kontor MCP server. Cheap to clone; holds the settings and the bank
 /// cache shared by all calls.
@@ -36,23 +38,18 @@ impl KontorServer {
         }
     }
 
-    /// The tools in rmcp's model, with read-only and idempotence hints.
+    /// All tools in rmcp's model, with read-only, destructive and
+    /// idempotence hints. `sheet_write` moves files out of the inbox and is
+    /// not idempotent; `sheet_write` and `sheet_review` change existing files
+    /// and are marked destructive so a client may ask the person first.
     pub fn tools() -> Vec<Tool> {
-        tool_definitions()
-            .into_iter()
-            .map(|d| {
-                let schema = match d.input_schema {
-                    Value::Object(m) => m,
-                    _ => serde_json::Map::new(),
-                };
-                let annotations = ToolAnnotations::new()
-                    .read_only(d.read_only)
-                    .destructive(false)
-                    .idempotent(true)
-                    .open_world(false);
-                Tool::new(d.name, d.description, schema).annotate(annotations)
-            })
-            .collect()
+        to_tools(tool_definitions())
+    }
+
+    /// The tools this server lists: without the writing tools when it runs
+    /// read-only.
+    pub fn listed_tools(&self) -> Vec<Tool> {
+        to_tools(listed_tool_definitions(self.settings.read_only))
     }
 
     /// Run one call with the local date as `as_of` (the person's day) and
@@ -70,6 +67,23 @@ impl KontorServer {
         };
         call_tool(&ctx, name, args)
     }
+}
+
+fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
+    defs.into_iter()
+        .map(|d| {
+            let schema = match d.input_schema {
+                Value::Object(m) => m,
+                _ => serde_json::Map::new(),
+            };
+            let annotations = ToolAnnotations::new()
+                .read_only(d.read_only)
+                .destructive(matches!(d.name, "sheet_write" | "sheet_review"))
+                .idempotent(d.name != "sheet_write")
+                .open_world(false);
+            Tool::new(d.name, d.description, schema).annotate(annotations)
+        })
+        .collect()
 }
 
 fn to_result(out: ToolOutput) -> CallToolResult {
@@ -93,7 +107,7 @@ impl ServerHandler for KontorServer {
         _request: Option<PaginatedRequestParams>,
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, ErrorData> {
-        Ok(ListToolsResult::with_all_items(Self::tools()))
+        Ok(ListToolsResult::with_all_items(self.listed_tools()))
     }
 
     async fn call_tool(
@@ -155,11 +169,27 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = KontorServer::tools();
-        assert_eq!(tools.len(), 9);
+        assert_eq!(tools.len(), 15);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
             Some(false)
+        );
+        let write = tools.iter().find(|t| t.name == "sheet_write").unwrap();
+        let a = write.annotations.as_ref().unwrap();
+        assert_eq!(a.read_only_hint, Some(false));
+        assert_eq!(a.destructive_hint, Some(true));
+        assert_eq!(a.idempotent_hint, Some(false));
+        // Read-only servers list 12.
+        let mut settings = Settings::new(fixtures().join("data"));
+        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 15);
+        settings.read_only = true;
+        let listed = KontorServer::new(settings).listed_tools();
+        assert_eq!(listed.len(), 12);
+        assert!(
+            listed
+                .iter()
+                .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
         let ov = tools.iter().find(|t| t.name == "overview").unwrap();
         assert_eq!(ov.annotations.as_ref().unwrap().read_only_hint, Some(true));

@@ -3,6 +3,7 @@
 
 mod cmd_bank;
 mod cmd_facts;
+mod cmd_intake;
 mod cmd_mcp;
 
 fn main() {
@@ -10,9 +11,10 @@ fn main() {
     let code = match args.first().map(String::as_str) {
         Some("facts") => cmd_facts::run(&args[1..]),
         Some("bank") => cmd_bank::run(&args[1..]),
+        Some("intake") => cmd_intake::run(&args[1..]),
         Some("mcp") => cmd_mcp::run(&args[1..]),
         _ => {
-            eprintln!("usage: kontor <facts|bank|mcp> ...");
+            eprintln!("usage: kontor <facts|bank|intake|mcp> ...");
             2
         }
     };

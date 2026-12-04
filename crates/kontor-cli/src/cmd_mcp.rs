@@ -35,6 +35,13 @@ enum Command {
         /// Name accepted as the `user` level (repeatable).
         #[arg(long = "user-alias", value_name = "NAME")]
         user_alias: Vec<String>,
+        /// Name of the inbox folder inside the data folder.
+        #[arg(long, default_value = "eingang")]
+        inbox: String,
+        /// Hide and refuse the tools that change files or the store
+        /// (sheet_write, sheet_review, ack_finding).
+        #[arg(long)]
+        read_only: bool,
     },
 }
 
@@ -44,6 +51,8 @@ fn settings(cmd: Command) -> Settings {
         db,
         sheets_dir,
         user_alias,
+        inbox,
+        read_only,
     } = cmd;
     let mut s = Settings::new(data);
     if let Some(db) = db {
@@ -51,6 +60,8 @@ fn settings(cmd: Command) -> Settings {
     }
     s.sheets_dir = sheets_dir;
     s.user_aliases = user_alias;
+    s.inbox_dir = inbox;
+    s.read_only = read_only;
     s
 }
 
@@ -113,10 +124,25 @@ mod tests {
         );
         assert_eq!(s.sheets_dir, "papiere");
         assert_eq!(s.user_aliases, ["Anna", "Ben"]);
+        assert_eq!(s.inbox_dir, "eingang");
+        assert!(!s.read_only);
         let parsed =
             McpArgs::try_parse_from(["kontor mcp", "serve", "--data", "d", "--db", "x.db"])
                 .unwrap();
         assert_eq!(settings(parsed.command).db_path, PathBuf::from("x.db"));
+        let parsed = McpArgs::try_parse_from([
+            "kontor mcp",
+            "serve",
+            "--data",
+            "d",
+            "--read-only",
+            "--inbox",
+            "inbox",
+        ])
+        .unwrap();
+        let s = settings(parsed.command);
+        assert!(s.read_only);
+        assert_eq!(s.inbox_dir, "inbox");
     }
 
     #[test]

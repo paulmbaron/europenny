@@ -1882,7 +1882,7 @@ impl CardView {
         s
     }
 
-    fn render_bank(&self, s: &mut String) {
+    pub(crate) fn render_bank(&self, s: &mut String) {
         let cps = self.card.counterparties.join(", ");
         match &self.bank {
             BankSection::NoStore { .. } => {
