@@ -19,6 +19,7 @@ use serde::Serialize;
 
 use crate::config::IntakeConfig;
 use crate::error::{IntakeError, io_err};
+use crate::lock::WriteLock;
 use crate::safety::{canonical_inside, is_link};
 
 /// The result of an edit to a filed sheet.
@@ -148,6 +149,9 @@ fn edit_sheet(
     change: impl FnOnce(&mut Sheet),
 ) -> Result<EditOutcome, IntakeError> {
     let root = cfg.require_data()?;
+    // One writer at a time: two edits of one sheet queue or are refused
+    // cleanly instead of reading a half-replaced file.
+    let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
     let sheet = find_sheet(&base, id)?;
     let report = base.check();
@@ -218,6 +222,8 @@ fn edit_sheet(
         rel_path: &sheet.path,
     };
     verify_model_change(&old, &new, &loc, &cfg.facts, change)?;
+    lock.verify("commit")
+        .map_err(|e| IntakeError::Refused(vec![e]))?;
     replace_file(&abs, &new)?;
     Ok(outcome)
 }
@@ -352,6 +358,42 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert!(names.iter().all(|n| !n.contains("kontor-tmp")), "{names:?}");
+    }
+
+    #[test]
+    fn edits_take_the_write_lock() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let held = WriteLock::acquire(root, Some("x")).unwrap();
+        let before = tree_digest(root);
+        let e = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap_err();
+        assert!(matches!(e, IntakeError::Busy(_)), "{e}");
+        assert!(
+            e.to_string().starts_with("another kontor write is running"),
+            "{e}"
+        );
+        let e = mark_deadline_done(&cfg, LEASE, d("2026-12-18"), "x", true).unwrap_err();
+        assert!(matches!(e, IntakeError::Busy(_)), "{e}");
+        assert_eq!(tree_digest(root), before);
+        // Two edits at once: the second waits for the first.
+        drop(held);
+        let c2 = cfg.clone();
+        let t = std::thread::spawn(move || {
+            review_sheet(&c2, GYM, Some(d("2026-12-04")), d("2026-12-04")).map(|o| o.changed)
+        });
+        let a = review_sheet(&cfg, LEASE, Some(d("2026-12-04")), d("2026-12-04")).unwrap();
+        assert!(a.changed);
+        assert!(t.join().unwrap().unwrap());
+        // A lock lost before the file is replaced: nothing changes.
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let before = tree_digest(tmp.path());
+        crate::write::faults::set(Some("lockgone:commit"));
+        let e = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap_err();
+        crate::write::faults::set(None);
+        assert!(e.to_string().contains("was removed or replaced"), "{e}");
+        assert_eq!(tree_digest(tmp.path()), before);
     }
 
     #[test]

@@ -26,8 +26,24 @@ pub enum IntakeError {
     /// The request was refused before anything was changed.
     #[error("refused, nothing was changed: {}", joined(.0))]
     Refused(Vec<String>),
+    /// Another kontor write holds the data folder's lock; nothing was
+    /// changed. The message says to wait.
+    #[error("{}", one_line(.0))]
+    Busy(String),
     #[error("{0}")]
     Edit(#[from] EditError),
+}
+
+impl IntakeError {
+    /// A lock refusal: [`IntakeError::Busy`] when another write runs, a
+    /// refusal naming the lock file otherwise.
+    pub(crate) fn from_lock(e: String) -> IntakeError {
+        if e.starts_with(crate::lock::BUSY) {
+            IntakeError::Busy(e)
+        } else {
+            IntakeError::Refused(vec![e])
+        }
+    }
 }
 
 fn closest_text(c: &[String]) -> String {

@@ -72,6 +72,9 @@ pub fn tree_digest_all(root: &Path) -> BTreeMap<String, String> {
             } else if meta.is_dir() {
                 out.insert(format!("{rel}/"), String::new());
                 walk(root, &p, out);
+            } else if rel == crate::lock::LOCK_FILE {
+                // Held files cannot be read on Windows; it holds no data.
+                out.insert(rel, String::new());
             } else {
                 out.insert(rel, kontor_facts::sha256_file(&p).unwrap());
             }
@@ -80,6 +83,22 @@ pub fn tree_digest_all(root: &Path) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     walk(root, root, &mut out);
     out
+}
+
+/// A directory junction `link` pointing at `target` (Windows).
+#[cfg(windows)]
+pub fn junction(link: &Path, target: &Path) {
+    let out = std::process::Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .arg(link.to_string_lossy().replace('/', "\\"))
+        .arg(target.to_string_lossy().replace('/', "\\"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }
 
 /// The bookings of both synthetic bank exports.
