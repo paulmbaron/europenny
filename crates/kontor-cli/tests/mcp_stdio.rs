@@ -272,7 +272,11 @@ fn intake_end_to_end_over_stdio() {
     );
 
     let (text, err) = s.call(3, "intake_guide", json!({}));
-    assert!(!err && text.chars().count() < 2500, "{text}");
+    assert!(!err && text.chars().count() < 3000, "{text}");
+    let (text, err) = s.call(3, "intake_guide", json!({"subject_type": "membership"}));
+    show("intake_guide membership", &text);
+    assert!(!err && text.chars().count() < 3000, "{text}");
+    assert!(text.contains("\n  monthly_fee money/monthly: "), "{text}");
 
     let (text, err) = s.call(
         4,

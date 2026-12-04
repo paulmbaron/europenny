@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
-use kontor_intake::{WriteRequest, list_inbox, mark_deadline_done, plan_write, review_sheet};
-use kontor_mcp::{BankCache, Ctx, Settings, call_tool};
+use kontor_intake::{WriteRequest, list_inbox, mark_deadline_done, review_sheet};
+use kontor_mcp::{BankCache, Ctx, Settings, ToolOutput, call_sheet_check, call_tool};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -167,7 +167,16 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 }
 
 /// Run an MCP tool handler and print its result: text as is, JSON pretty.
-fn via_tool(c: &Common, today: NaiveDate, name: &str, mut args: Map<String, Value>) -> Result<()> {
+fn via_tool(c: &Common, today: NaiveDate, name: &str, args: Map<String, Value>) -> Result<()> {
+    run_tool(c, today, args, |ctx, a| (call_tool(ctx, name, Some(a)), 0)).map(|_| ())
+}
+
+/// Run `call` (a tool handler that also gives an exit code) with the format
+/// argument set from `--json`, print its result and return the code.
+fn run_tool<F>(c: &Common, today: NaiveDate, mut args: Map<String, Value>, call: F) -> Result<i32>
+where
+    F: FnOnce(&Ctx<'_>, &Map<String, Value>) -> (ToolOutput, i32),
+{
     let settings = settings(c);
     let cache = BankCache::new();
     let ctx = Ctx {
@@ -179,7 +188,7 @@ fn via_tool(c: &Common, today: NaiveDate, name: &str, mut args: Map<String, Valu
     if c.json {
         args.insert("format".into(), json!("json"));
     }
-    let out = call_tool(&ctx, name, Some(&args));
+    let (out, code) = call(&ctx, &args);
     if out.is_error {
         bail!("{}", out.text.trim_end());
     }
@@ -189,7 +198,7 @@ fn via_tool(c: &Common, today: NaiveDate, name: &str, mut args: Map<String, Valu
     } else {
         print!("{}", out.text);
     }
-    Ok(())
+    Ok(code)
 }
 
 fn exec(cli: Cli) -> Result<i32> {
@@ -240,17 +249,10 @@ fn exec(cli: Cli) -> Result<i32> {
             if let Some(v) = &vault {
                 args.insert("vault".into(), json!(v));
             }
-            via_tool(&common, as_of, "sheet_check", args)?;
-            // The exit code from the same plan the tool rendered.
-            let cfg = settings(&common).intake();
-            let base = cfg.load_base()?;
-            let req = WriteRequest {
-                draft: &text,
-                vault: vault.as_deref(),
-                originals: &originals,
-                create_vault: new_vault,
-            };
-            Ok(plan_write(&cfg, &base, &req, as_of)?.exit_code())
+            // The exit code comes from the same plan the tool rendered: one read of the base.
+            run_tool(&common, as_of, args, |ctx, a| {
+                call_sheet_check(ctx, Some(a))
+            })
         }
         Cmd::Write {
             common,

@@ -33,5 +33,6 @@ pub use context::{BankCache, Ctx, Settings};
 pub use error::McpError;
 pub use server::{KontorServer, serve_stdio};
 pub use tools::{
-    INSTRUCTIONS, ToolDef, ToolOutput, call_tool, listed_tool_definitions, tool_definitions,
+    INSTRUCTIONS, ToolDef, ToolOutput, call_sheet_check, call_tool, listed_tool_definitions,
+    tool_definitions,
 };

@@ -1118,6 +1118,122 @@ mod tests {
     /// a folder outside the data folder are all refused.
     #[cfg(windows)]
     #[test]
+    fn freeform_types_and_keys_pass_and_show_unchanged() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let text = "---\nid: 2026-11-28-nordlicht-renteninformation\ntitle: Pension statement\nvault: vertraege\ntype: Renteninformation\nsubject: pension-nordlicht\nsubject_type: private pension\ncounterparty: Altersvorsorgekasse Nordlicht AG\ndoc_date: 2026-11-28\nstatus: open\nreviewed: false\nfacts:\n  - {key: expected_pension_at_67, value: 812.40, unit: EUR, level: document}\n  - {key: contribution_years, value: 23, level: document}\n  - {key: statement_reference_day, value: 2026-07-01, level: document}\n---\nSynthetic pension statement.\n";
+        let o = originals(&[P1]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(text, &o), d(TODAY)).unwrap();
+        let shown = plan.render_text();
+        assert!(plan.can_write(), "{shown}");
+        assert_eq!(plan.exit_code(), 0, "{shown}");
+        assert!(plan.check.warnings().is_empty(), "{shown}");
+        assert!(plan.check.read_as.is_empty());
+        let notes = plan.check.notes();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(
+            notes.iter().any(
+                |n| n.starts_with("subject type `private pension` is not in the standard list")
+            )
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("type `renteninformation` is not in the standard list"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("keys outside the vocabulary: expected_pension_at_67"))
+        );
+        assert!(shown.contains("notes (information only):"), "{shown}");
+        let out = write_sheet(&cfg, &req(text, &o), d(TODAY)).unwrap();
+        assert_eq!(out.exit_code(), 0, "{}", out.render_text());
+        let fb = cfg.load_base().unwrap();
+        let card = fb.card("pension-nordlicht").unwrap();
+        assert_eq!(card.subject_type.as_deref(), Some("private pension"));
+        let facts: Vec<(&str, String)> = card
+            .facts
+            .iter()
+            .map(|f| (f.key.as_str(), f.value.to_string()))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                ("contribution_years", "23".to_string()),
+                ("expected_pension_at_67", "812.40".to_string()),
+                ("statement_reference_day", "2026-07-01".to_string())
+            ]
+        );
+        assert!(card.facts.iter().all(|f| f.written_as.is_none()));
+        assert_eq!(
+            card.sheets[0].doc_type.as_deref(),
+            Some("renteninformation")
+        );
+        // The whole check: only information for this subject.
+        assert!(
+            fb.check()
+                .findings
+                .iter()
+                .filter(|f| f.subject.as_deref() == Some("pension-nordlicht"))
+                .all(|f| f.severity == kontor_facts::Severity::Info)
+        );
+    }
+
+    #[test]
+    fn aliases_are_reported_and_kept_as_written() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let text = draft("gym-price-letter.md")
+            .replace("key: monthly_fee", "key: monatsbeitrag")
+            .replace(
+                "subject: gym-beispiel-fitness\n",
+                "subject: gym-beispiel-fitness\nsubject_type: Mitgliedschaft\n",
+            );
+        let o = originals(&[P1, P2]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&text, &o), d(TODAY)).unwrap();
+        let read: Vec<(&str, &str)> = plan
+            .check
+            .read_as
+            .iter()
+            .map(|r| (r.written.as_str(), r.canonical.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("monatsbeitrag", "monthly_fee"),
+                ("fee_change_from", "price_change_date")
+            ]
+        );
+        // `beitrag` words mean monthly_fee for a membership: the old 44.90 conflicts.
+        assert_eq!(plan.check.conflicts.len(), 1, "{}", plan.render_text());
+        assert_eq!(plan.check.conflicts[0].key.as_deref(), Some("monthly_fee"));
+        let shown = plan.render_text();
+        assert!(shown.contains("keys read under their standard name (the sheet keeps them as written): monatsbeitrag as monthly_fee, fee_change_from as price_change_date\n"), "{shown}");
+        assert!(
+            shown.contains("  - `monatsbeitrag` is read as `monthly_fee`; write `monthly_fee`\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("subject type `mitgliedschaft` is read as `membership`"),
+            "{shown}"
+        );
+        let out = write_sheet(&cfg, &req(&text, &o), d(TODAY)).unwrap();
+        assert!(
+            out.render_text()
+                .contains("keys read under their standard name")
+        );
+        let written = std::fs::read_to_string(tmp.path().join(&out.sheet)).unwrap();
+        assert!(
+            written.contains("{key: monatsbeitrag, value: 49.90"),
+            "{written}"
+        );
+        assert!(!written.contains("key: monthly_fee"));
+    }
+
+    #[test]
     fn junctions_are_refused() {
         fn junction(link: &Path, target: &Path) {
             let out = std::process::Command::new("cmd")

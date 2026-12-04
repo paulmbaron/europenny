@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use chrono::NaiveDate;
 use kontor_facts::matching::{same_party, similar_party};
 use kontor_facts::{
-    FactBase, Finding, FindingKind, Location, Reviewed, Severity, Sheet, Side, parse_sheet,
+    FactBase, Finding, FindingKind, KeyReading, Location, Reviewed, Severity, Sheet, Side,
+    parse_sheet,
 };
 use serde::Serialize;
 
@@ -69,6 +70,12 @@ pub struct DraftCheck {
     /// Existing conflicts that this draft settles (by superseding a sheet).
     pub resolves: Vec<Finding>,
     pub problems: Vec<Problem>,
+    /// Vocabulary findings on this draft: aliases and kind mismatches
+    /// (warnings), unknown keys, type names and possible duplicates (information).
+    pub vocabulary: Vec<Finding>,
+    /// Keys of the draft written as an alias, with the key they are read as.
+    /// The sheet keeps the key as written.
+    pub read_as: Vec<KeyRead>,
     pub subject_is_new: bool,
     /// Existing subjects that may be meant (for a new subject key).
     pub similar_subjects: Vec<SubjectMatch>,
@@ -78,6 +85,25 @@ pub struct DraftCheck {
     /// The base with the draft added, for further checks (the bank cross-check).
     #[serde(skip)]
     pub base: FactBase,
+}
+
+/// A key written as an alias and the canonical key it is read as.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct KeyRead {
+    pub written: String,
+    pub canonical: String,
+}
+
+fn is_vocabulary(k: FindingKind) -> bool {
+    matches!(
+        k,
+        FindingKind::Alias
+            | FindingKind::UnknownKey
+            | FindingKind::PossibleDuplicate
+            | FindingKind::KindMismatch
+            | FindingKind::SubjectType
+            | FindingKind::TypeName
+    )
 }
 
 fn is_effect(k: FindingKind) -> bool {
@@ -174,6 +200,8 @@ pub(crate) fn check_text(
         other_effects: Vec::new(),
         resolves: Vec::new(),
         problems: Vec::new(),
+        vocabulary: Vec::new(),
+        read_as: Vec::new(),
         subject_is_new: false,
         similar_subjects: Vec::new(),
         sheet: sheet.clone(),
@@ -273,6 +301,17 @@ pub(crate) fn check_text(
             if mine {
                 check.structure.push(f.clone());
             }
+        } else if is_vocabulary(f.kind) {
+            // The subject type warning sits on the latest sheet; it concerns
+            // the draft whenever the draft gives a subject type.
+            let concerns = f.sheet == me
+                || involves(f, me)
+                || (f.kind == FindingKind::SubjectType
+                    && sheet.subject_type.is_some()
+                    && f.subject.as_deref() == Some(sheet.subject.as_str()));
+            if concerns {
+                check.vocabulary.push(f.clone());
+            }
         } else if is_effect(f.kind) && involves(f, me) {
             match f.kind {
                 FindingKind::Conflict => check.conflicts.push(f.clone()),
@@ -285,6 +324,18 @@ pub(crate) fn check_text(
                 }
                 _ => check.other_effects.push(f.clone()),
             }
+        }
+    }
+    let stype = augmented.subject_type(&sheet.subject);
+    for f in &sheet.facts {
+        if let KeyReading::Alias { canonical } =
+            augmented.vocabulary().read_key(&f.key, stype.as_deref())
+            && !check.read_as.iter().any(|r| r.written == f.key)
+        {
+            check.read_as.push(KeyRead {
+                written: f.key.clone(),
+                canonical,
+            });
         }
     }
     check.resolves = before
@@ -438,7 +489,23 @@ impl DraftCheck {
                 .filter(|p| p.severity == Severity::Warning)
                 .map(|p| p.message.clone()),
         );
+        out.extend(
+            self.vocabulary
+                .iter()
+                .filter(|f| f.severity == Severity::Warning)
+                .map(|f| f.message.clone()),
+        );
         out
+    }
+
+    /// Information from the vocabulary: unknown keys, type names outside the
+    /// standard list, possible duplicates. Never a reason to refuse or warn.
+    pub fn notes(&self) -> Vec<String> {
+        self.vocabulary
+            .iter()
+            .filter(|f| f.severity == Severity::Info)
+            .map(|f| f.message.clone())
+            .collect()
     }
 
     /// 2 when a write would be refused, 1 when something must be put to the
@@ -494,10 +561,29 @@ impl DraftCheck {
                 let _ = writeln!(s, "  - {b}");
             }
         }
+        if !self.read_as.is_empty() {
+            let list: Vec<String> = self
+                .read_as
+                .iter()
+                .map(|r| format!("{} as {}", r.written, r.canonical))
+                .collect();
+            let _ = writeln!(
+                s,
+                "keys read under their standard name (the sheet keeps them as written): {}",
+                list.join(", ")
+            );
+        }
         if !warnings.is_empty() {
             let _ = writeln!(s, "warnings:");
             for w in &warnings {
                 let _ = writeln!(s, "  - {w}");
+            }
+        }
+        let notes = self.notes();
+        if !notes.is_empty() {
+            let _ = writeln!(s, "notes (information only):");
+            for n in &notes {
+                let _ = writeln!(s, "  - {n}");
             }
         }
         let me = self.id.as_deref().unwrap_or_default();

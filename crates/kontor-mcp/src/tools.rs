@@ -392,7 +392,9 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
         "inbox" => parse(name, args).and_then(|a| crate::intake::inbox(ctx, a)),
         "intake_guide" => parse(name, args).and_then(|a| crate::intake::intake_guide(ctx, a)),
         "subject_suggest" => parse(name, args).and_then(|a| crate::intake::subject_suggest(ctx, a)),
-        "sheet_check" => parse(name, args).and_then(|a| crate::intake::sheet_check(ctx, a)),
+        "sheet_check" => parse(name, args)
+            .and_then(|a| crate::intake::sheet_check_coded(ctx, a))
+            .map(|(text, _)| text),
         "sheet_write" => parse(name, args).and_then(|a| crate::intake::sheet_write(ctx, a)),
         "sheet_review" => parse(name, args).and_then(|a| crate::intake::sheet_review(ctx, a)),
         other => {
@@ -406,6 +408,22 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
     match result {
         Ok(text) => ToolOutput::ok(text),
         Err(e) => ToolOutput::error(e),
+    }
+}
+
+/// `sheet_check` as [`call_tool`] runs it, plus the exit code of its verdict
+/// (0 clean, 1 something to put to the person, 2 not writable), taken from
+/// the same plan: the data folder is read once. An error output has code 2.
+pub fn call_sheet_check(ctx: &Ctx<'_>, args: Option<&Map<String, Value>>) -> (ToolOutput, i32) {
+    if !ctx.settings.data_dir.is_dir() {
+        return (
+            ToolOutput::error(no_data_message(&ctx.settings.data_dir)),
+            2,
+        );
+    }
+    match parse("sheet_check", args).and_then(|a| crate::intake::sheet_check_coded(ctx, a)) {
+        Ok((text, code)) => (ToolOutput::ok(text), code),
+        Err(e) => (ToolOutput::error(e), 2),
     }
 }
 

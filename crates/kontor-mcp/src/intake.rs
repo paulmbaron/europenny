@@ -7,6 +7,7 @@
 
 use std::fmt::Write as _;
 
+use kontor_facts::{KeyDef, TypeReading, Vocabulary};
 use kontor_intake::{
     WriteError, WriteRequest, list_inbox, payee_series, plan_write, review_sheet, suggest_subjects,
     write_sheet,
@@ -44,8 +45,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "intake_guide",
-            description: "How to file a new document: the procedure, the sheet fields, the three levels and an example. Read it once before the first filing in a session.",
-            input_schema: schema(json!({}), &[]),
+            description: "How to file a new document: the procedure, the sheet fields, the three levels, the subject types and an example. Read it once before the first filing in a session. With subject_type: the standard fact keys for that kind of matter, with kind and meaning.",
+            input_schema: schema(
+                json!({
+                    "subject_type": {"type": "string", "maxLength": MAX_ARG, "description": "A subject type such as lease or insurance; any other value gives the generic keys."},
+                }),
+                &[],
+            ),
             read_only: true,
         },
         ToolDef {
@@ -106,8 +112,12 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
     ]
 }
 
-/// The guide, with the configured name of the `user` level.
-pub(crate) fn guide_text(user_level: &str) -> String {
+/// The line every guide answer carries: the lists are a default, not a fence.
+const FREEFORM_LINE: &str = "Keys and types outside these lists are fine when nothing fits, but first reuse a key the subject already has.";
+
+/// The guide, with the configured name of the `user` level and the subject
+/// types of the vocabulary (comma-separated).
+pub(crate) fn guide_text(user_level: &str, subject_types: &str) -> String {
     format!(
         "kontor intake: you read the document; kontor checks and files it.
 
@@ -126,6 +136,7 @@ title: short human title
 vault: existing top folder, e.g. vertraege
 type: contract, confirmation, invoice, settlement, notice, policy, tariff, payslip, statement, tax or letter
 subject: stable key of the matter, lowercase with hyphens, e.g. gym-beispiel-fitness
+subject_type: kind of matter (optional), see Vocabulary
 counterparty: issuer as printed
 doc_date: date on the document
 received: date it arrived (optional)
@@ -143,6 +154,11 @@ document: only what the document itself states.
 {user_level}: what the person told you.
 estimate: anything calculated or inferred; name the inputs in note.
 
+Vocabulary
+subject_type: {subject_types}.
+Call intake_guide with subject_type for its standard keys and use those names.
+{FREEFORM_LINE}
+
 Example
 ---
 id: 2026-11-28-beispiel-fitness-beitrag
@@ -150,6 +166,7 @@ title: Gym fee adjustment
 vault: vertraege
 type: letter
 subject: gym-beispiel-fitness
+subject_type: membership
 counterparty: Beispiel Fitness GmbH
 doc_date: 2026-11-28
 pages_seen: both pages
@@ -172,6 +189,13 @@ One or two sentences for a human reader.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct FormatOnly {
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct GuideArgs {
+    subject_type: Option<String>,
     format: Option<String>,
 }
 
@@ -234,13 +258,131 @@ fn user_level(ctx: &Ctx<'_>) -> String {
         .unwrap_or_else(|| "user".to_string())
 }
 
-pub(crate) fn intake_guide(ctx: &Ctx<'_>, a: FormatOnly) -> Result<String, String> {
-    let format = format_of(a.format.as_deref())?;
-    let text = guide_text(&user_level(ctx));
-    match format {
-        Format::Json => to_json(&json!({"guide": text})),
-        Format::Text => Ok(text),
+/// The data folder's vocabulary; the standard one and the reason when its
+/// `_kontor/vocab.toml` cannot be used.
+fn vocabulary(ctx: &Ctx<'_>) -> (Vocabulary, Option<String>) {
+    match Vocabulary::load(&ctx.settings.data_dir) {
+        Ok(v) => (v, None),
+        Err(e) => (
+            Vocabulary::standard().unwrap_or_else(|_| Vocabulary::empty()),
+            Some(format!("{e}; the standard vocabulary is shown")),
+        ),
     }
+}
+
+/// `kind` or `kind/cadence`.
+fn kind_text(k: &KeyDef) -> String {
+    match k.cadence {
+        Some(c) => format!("{}/{c}", k.kind),
+        None => k.kind.to_string(),
+    }
+}
+
+fn key_json(k: &KeyDef) -> Value {
+    json!({"key": k.key, "kind": k.kind, "cadence": k.cadence, "meaning": k.meaning})
+}
+
+/// The keys for one subject type: its own keys with meanings, the generic
+/// keys by name and kind. For a type outside the standard list: the generic
+/// keys with meanings. Aliases are left out; they are read, but warned about.
+fn guide_keys(vocab: &Vocabulary, written: &str, format: Format) -> Result<String, String> {
+    let reading = vocab.read_subject_type(written);
+    let name = reading.name(&written.trim().to_lowercase());
+    let known = vocab.is_subject_type(&name);
+    let own: Vec<&KeyDef> = vocab
+        .keys()
+        .iter()
+        .filter(|k| k.types.contains(&name))
+        .collect();
+    let generic: Vec<&KeyDef> = vocab.keys().iter().filter(|k| k.is_generic()).collect();
+    let mut head = String::new();
+    match &reading {
+        TypeReading::Alias { canonical } => {
+            let _ = writeln!(
+                head,
+                "subject_type `{written}` is read as `{canonical}`; write `{canonical}`."
+            );
+        }
+        TypeReading::Freeform => {
+            let near = vocab.suggest_subject_types(written, 3);
+            let near = if near.is_empty() {
+                String::new()
+            } else {
+                format!(" (nearest: {})", near.join(", "))
+            };
+            let _ = writeln!(
+                head,
+                "subject_type `{name}` is not in the standard list{near}; it is fine as written, and only the generic keys apply."
+            );
+        }
+        _ => {}
+    }
+    if format == Format::Json {
+        let meaning = vocab
+            .subject_types()
+            .iter()
+            .find(|t| t.name == name)
+            .map(|t| t.meaning.clone());
+        return to_json(&json!({
+            "subject_type": name,
+            "standard": known,
+            "meaning": meaning,
+            "note": head.trim(),
+            "rule": FREEFORM_LINE,
+            "keys": own.iter().map(|k| key_json(k)).collect::<Vec<_>>(),
+            "generic_keys": generic.iter().map(|k| key_json(k)).collect::<Vec<_>>(),
+        }));
+    }
+    let mut s = head;
+    if let Some(t) = vocab.subject_types().iter().find(|t| t.name == name) {
+        let _ = writeln!(s, "Standard keys for {name}: {}.", t.meaning);
+    }
+    let _ = writeln!(
+        s,
+        "Use these names; an alias is read as its key but warned about. Identifiers go in refs under the same name."
+    );
+    let _ = writeln!(s, "{FREEFORM_LINE}");
+    if known {
+        let _ = writeln!(s, "{name} keys (key kind[/cadence]: meaning):");
+        for k in &own {
+            let _ = writeln!(s, "  {} {}: {}", k.key, kind_text(k), k.meaning);
+        }
+        let list: Vec<String> = generic
+            .iter()
+            .map(|k| format!("{} {}", k.key, kind_text(k)))
+            .collect();
+        let _ = writeln!(s, "generic keys (every type): {}", list.join(", "));
+    } else {
+        let _ = writeln!(s, "generic keys (key kind[/cadence]: meaning):");
+        for k in &generic {
+            let _ = writeln!(s, "  {} {}: {}", k.key, kind_text(k), k.meaning);
+        }
+    }
+    Ok(s)
+}
+
+pub(crate) fn intake_guide(ctx: &Ctx<'_>, a: GuideArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let (vocab, problem) = vocabulary(ctx);
+    let mut out = match a.subject_type.as_deref().map(str::trim) {
+        Some(t) if !t.is_empty() => guide_keys(&vocab, t, format)?,
+        _ => {
+            let types: Vec<&str> = vocab
+                .subject_types()
+                .iter()
+                .map(|t| t.name.as_str())
+                .collect();
+            let text = guide_text(&user_level(ctx), &types.join(", "));
+            match format {
+                Format::Json => to_json(&json!({"guide": text}))?,
+                Format::Text => text,
+            }
+        }
+    };
+    if let (Some(p), Format::Text) = (problem, format) {
+        let _ = writeln!(out, "note: {p}");
+    }
+    Ok(out)
 }
 
 pub(crate) fn subject_suggest(ctx: &Ctx<'_>, a: SuggestArgs) -> Result<String, String> {
@@ -353,7 +495,8 @@ fn draft_payments(
     Some((text, json))
 }
 
-pub(crate) fn sheet_check(ctx: &Ctx<'_>, a: CheckArgs) -> Result<String, String> {
+/// The sheet_check answer and the exit code of its verdict, from one plan.
+pub(crate) fn sheet_check_coded(ctx: &Ctx<'_>, a: CheckArgs) -> Result<(String, i32), String> {
     let format = format_of(a.format.as_deref())?;
     let as_of = match a.as_of.as_deref() {
         None => ctx.today,
@@ -370,16 +513,20 @@ pub(crate) fn sheet_check(ctx: &Ctx<'_>, a: CheckArgs) -> Result<String, String>
     };
     let plan = plan_write(&cfg, &base, &req, as_of).map_err(|e| e.to_string())?;
     let payments = draft_payments(ctx, &plan.check, as_of);
+    let code = plan.exit_code();
     if format == Format::Json {
-        return to_json(&json!({
+        let text = to_json(&json!({
             "can_write": plan.can_write(),
             "errors": plan.refusals,
             "warnings": plan.check.warnings(),
+            "notes": plan.check.notes(),
+            "read_as": plan.check.read_as,
             "check": plan.check,
             "corrections": plan.corrections,
             "originals": plan.originals,
             "payments": payments.map(|(_, j)| j),
-        }));
+        }))?;
+        return Ok((text, code));
     }
     let mut s = plan.render_text();
     if let Some((text, _)) = payments {
@@ -394,7 +541,7 @@ pub(crate) fn sheet_check(ctx: &Ctx<'_>, a: CheckArgs) -> Result<String, String>
     } else {
         let _ = writeln!(s, "next: fix the errors and call sheet_check again");
     }
-    Ok(s)
+    Ok((s, code))
 }
 
 pub(crate) fn sheet_write(ctx: &Ctx<'_>, a: WriteArgs) -> Result<String, String> {
@@ -504,10 +651,20 @@ mod tests {
 
     #[test]
     fn guide_is_short_and_complete() {
-        let g = guide_text("user");
+        let vocab = Vocabulary::standard().unwrap();
+        let types: Vec<&str> = vocab
+            .subject_types()
+            .iter()
+            .map(|t| t.name.as_str())
+            .collect();
+        let types = types.join(", ");
+        let g = guide_text("user", &types);
         let n = g.chars().count();
-        assert!(n < 2500, "{n} characters");
+        assert!(n < 3000, "{n} characters");
+        assert!(g.contains(&format!("\nsubject_type: {types}.\n")), "{g}");
+        assert!(types.contains("lease") && types.contains("insurance"));
         for needle in [
+            FREEFORM_LINE,
             "inbox",
             "subject_suggest",
             "sheet_check",
@@ -539,7 +696,7 @@ mod tests {
             "{msgs:?}"
         );
         // With an alias the example uses it.
-        let g = guide_text("anna");
+        let g = guide_text("anna", &types);
         assert!(g.contains("anna: what the person told you"));
         assert!(g.contains("level: anna}"));
         let p = kontor_facts::parse_sheet(
@@ -685,6 +842,116 @@ mod tests {
         let out = call(&ctx, "intake_guide", json!({"format": "json"}));
         let v: Value = serde_json::from_str(&out.text).unwrap();
         assert!(v["guide"].as_str().unwrap().starts_with("kontor intake"));
+        drop(env.tmp);
+    }
+
+    #[test]
+    fn sheet_check_gives_the_exit_code_of_its_verdict() {
+        let env = IntakeEnv::new();
+        let ctx = env.ctx();
+        let args = |v: Value| v.as_object().cloned().unwrap();
+        let good = draft("gym-price-letter.md");
+        // Without originals the missing source blocks: 2.
+        let (out, code) = crate::tools::call_sheet_check(&ctx, Some(&args(json!({"draft": good}))));
+        assert_eq!(code, 2, "{}", out.text);
+        assert!(!out.is_error);
+        // With them the conflict with the existing fee remains: 1, same text as the tool.
+        let a = args(json!({"draft": good, "originals": ["eingang/2026-11-28-fitness-brief.jpg"]}));
+        let (out, code) = crate::tools::call_sheet_check(&ctx, Some(&a));
+        assert_eq!(code, 1, "{}", out.text);
+        assert_eq!(call(&ctx, "sheet_check", Value::Object(a)).text, out.text);
+        let (out, code) = crate::tools::call_sheet_check(&ctx, Some(&args(json!({"nope": 1}))));
+        assert!(out.is_error);
+        assert_eq!(code, 2);
+        drop(env.tmp);
+    }
+
+    #[test]
+    fn guide_with_a_subject_type_lists_its_keys() {
+        let env = IntakeEnv::new();
+        let ctx = env.ctx();
+        // A standard type: its own keys with meanings, the generic keys compact.
+        let out = call(&ctx, "intake_guide", json!({"subject_type": "lease"}));
+        assert!(!out.is_error, "{}", out.text);
+        let n = out.text.chars().count();
+        assert!(n < 3000, "{n} characters:\n{}", out.text);
+        assert!(out.text.contains(FREEFORM_LINE));
+        assert!(
+            out.text.contains("\n  monthly_rate money/monthly: "),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("generic keys (every type): amount_due money/one_off, "),
+            "{}",
+            out.text
+        );
+        assert!(!out.text.contains("leasingrate"), "aliases are left out");
+        assert!(!out.text.contains('\u{2014}') && !out.text.contains('\u{2013}'));
+        // An alias of a type is read and named.
+        let out = call(&ctx, "intake_guide", json!({"subject_type": "Leasing"}));
+        assert!(
+            out.text
+                .starts_with("subject_type `Leasing` is read as `lease`; write `lease`.\n"),
+            "{}",
+            out.text
+        );
+        // A freeform type is no error: the generic keys with meanings.
+        let out = call(
+            &ctx,
+            "intake_guide",
+            json!({"subject_type": "private pension"}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text
+                .starts_with("subject_type `private pension` is not in the standard list"),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text.contains(
+                "generic keys (key kind[/cadence]: meaning):\n  amount_due money/one_off: "
+            ),
+            "{}",
+            out.text
+        );
+        assert!(
+            out.text
+                .contains("\n  start_date date: First day the contract or service runs"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains(FREEFORM_LINE));
+        assert!(
+            out.text.chars().count() < 3000,
+            "{}",
+            out.text.chars().count()
+        );
+        // Every standard type stays under the limit.
+        let vocab = Vocabulary::standard().unwrap();
+        for t in vocab.subject_types() {
+            let out = call(&ctx, "intake_guide", json!({"subject_type": t.name}));
+            let n = out.text.chars().count();
+            assert!(n < 3000, "{}: {n} characters", t.name);
+        }
+        let out = call(
+            &ctx,
+            "intake_guide",
+            json!({"subject_type": "lease", "format": "json"}),
+        );
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v["subject_type"], "lease");
+        assert_eq!(v["standard"], true);
+        assert!(
+            v["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["key"] == "monthly_rate")
+        );
+        assert!(v["generic_keys"].as_array().unwrap().len() > 10);
         drop(env.tmp);
     }
 
