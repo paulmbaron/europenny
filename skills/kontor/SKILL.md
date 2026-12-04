@@ -15,7 +15,7 @@ kontor never reads a document and makes no model call: you read, kontor checks a
 2. **Read the whole document yourself.** Photo: view it. PDF: read every page. Note what you could not read (`pages_seen`). A value you cannot read is `unknown`, never a guess.
 3. `subject_suggest` with the sender and the reference numbers; reuse an existing subject key for the same matter.
 4. **Draft the sheet** (fields and levels in `intake_guide` and the schema). Set `subject_type` and use its standard keys (`intake_guide` with `subject_type`); reuse the subject's existing keys; a new key is fine when nothing fits. `sheet_check` it with its inbox files in page order as `originals`. Fix every error and check again. Replace an alias the check names with the standard key.
-5. `sheet_write` with the same draft and originals. kontor moves the originals to `<vault>\akten\<id>.<ext>`, writes the sheet with `reviewed: false` and fills `originals` and `source`. Conflicts do not block; they are listed.
+5. `sheet_write` with the same draft and originals. kontor moves the originals to `<vault>\akten\<id>.<ext>`, writes the sheet with `reviewed: false` and fills `originals` and `source`. Conflicts do not block; they are listed. If `inbox` or a refusal names leftovers of an interrupted write, `intake_recover` repairs them (every write runs it first); report anything it leaves as "needs a look".
 6. **Update the rest:** open items in `_kontor\OPEN-ITEMS.md`; one pointer line in the vault's narrative ledger; a line in the tax ledger if tax-relevant. **Commit** in the data folder: one commit per intake.
 7. **Report in five lines or fewer:** what it is, the numbers that matter, what it changes, each conflict and warning from the write, the bank cross-check, deadlines. Ask for the user's ok.
 8. Only on the user's explicit ok: `sheet_review` with the id, then commit.
@@ -29,6 +29,7 @@ kontor intake check <draft.md|-> --data DATA_FOLDER --original eingang/<page-1> 
 kontor intake write <draft.md|-> --data DATA_FOLDER --original eingang/<page-1> --original eingang/<page-2>
 kontor intake review <id> --data DATA_FOLDER            (only after the user's ok)
 kontor intake done <id> --date YYYY-MM-DD --what "<part of the deadline text>" --data DATA_FOLDER
+kontor intake recover --data DATA_FOLDER              (repairs an interrupted write; every write runs it first)
 ```
 `check` exits 0 clean, 1 with conflicts or warnings to put to the user, 2 when `write` would refuse. Notes (unknown keys, freeform types) are information only.
 

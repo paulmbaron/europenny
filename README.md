@@ -21,11 +21,12 @@ kontor bank ack <finding-id> --db <store.db> --note "dealt with"
 kontor intake list --data <data-dir>
 kontor intake suggest --data <data-dir> --counterparty "<sender>" [--ref <number>] [--db <store.db>]
 kontor intake check <draft.md|-> --data <data-dir> [--original eingang/<file> ...] [--db <store.db>]
-kontor intake write <draft.md|-> --data <data-dir> --original eingang/<file> ...
+kontor intake write <draft.md|-> --data <data-dir> --original eingang/<file> ... [--max-original-mb 250]
+kontor intake recover --data <data-dir>
 kontor intake review <id> --data <data-dir> [--date YYYY-MM-DD | --undo]
 kontor intake done <id> --data <data-dir> --date YYYY-MM-DD --what "<text>"
 
-kontor mcp serve --data <data-dir> [--db <store.db>] [--read-only]
+kontor mcp serve --data <data-dir> [--db <store.db>] [--read-only] [--max-original-mb 250]
 ```
 Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_kontor/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`.
 

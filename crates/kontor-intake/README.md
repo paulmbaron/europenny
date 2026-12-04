@@ -6,7 +6,7 @@ The yardstick is a careless caller. Whatever it sends, the data folder stays con
 
 ## Use
 
-From the CLI (`kontor intake ...`, see the root README) or the MCP tools `inbox`, `intake_guide`, `subject_suggest`, `sheet_check`, `sheet_write`, `sheet_review` (see `crates/kontor-mcp/README.md`). `suggest` and `check` run the MCP handlers, so CLI and server print the same text.
+From the CLI (`kontor intake ...`, see the root README) or the MCP tools `inbox`, `intake_guide`, `subject_suggest`, `sheet_check`, `sheet_write`, `sheet_review`, `intake_recover` (see `crates/kontor-mcp/README.md`). `suggest` and `check` run the MCP handlers, so CLI and server print the same text.
 
 | Function | Does |
 |---|---|
@@ -16,6 +16,7 @@ From the CLI (`kontor intake ...`, see the root README) or the MCP tools `inbox`
 | `check_draft` | The draft parsed by the facts crate's parser and added in memory to the loaded base; the integrity check runs on that base |
 | `plan_write` | Everything a write would do and every reason it would refuse, without changing anything; `sheet_check` shows this plan |
 | `write_sheet` | The write |
+| `recover` | Repair or report what an interrupted write left behind |
 | `review_sheet` | `reviewed` to a date or back to `false` |
 | `mark_deadline_done` | `done: true` (or `false`) on one deadline |
 
@@ -34,24 +35,44 @@ Exit codes of `kontor intake check`: 0 clean, 1 something to put to the person, 
 
 ## The write
 
-1. **Plan, reading only.** Every original must be a regular file inside the inbox; it is read and hashed. Targets are `<vault>/akten/<id>.<ext>`, or `<id>-1.<ext>`, `<id>-2.<ext>` in the given order for several. The text is prepared: `reviewed: false` (a draft that said otherwise is corrected and the correction reported), `source` set to the first original when empty, `originals` appended with file and SHA-256. Every other byte of the draft stays as written, line endings and BOM included. The prepared text is checked on the real base. Any structure error, an existing id or target, an unsafe path or a leftover staging folder refuses the write; all reasons are listed at once.
+0. **Lock and recovery.** A write takes `<data>/.kontor-write.lock` (create-new; one write at a time per data folder, a lock older than 30 minutes is a crash and taken over) and first runs the recovery below. A second write of the same id is refused with "another write of this id is in progress or completed".
+1. **Plan, reading only.** At most 20 originals (`MAX_ORIGINALS`, shared by CLI and MCP). Every original must be a regular file inside the inbox and at most 250 MB (`--max-original-mb` raises it; the refusal names size and limit); it is hashed in chunks. Targets are `<vault>/akten/<id>.<ext>`, or `<id>-1.<ext>`, `<id>-2.<ext>` in the given order for several. The extension is the original's in lowercase when it is 1 to 10 ASCII letters or digits, `.md.txt` for a `.md` original (the loader reads every `.md` in a sheets folder as a sheet), `.bin` otherwise; a name never ends in a dot. The text is prepared: `reviewed: false` (a draft that said otherwise is corrected and the correction reported), `source` set to the first original when empty, `originals` appended with file and SHA-256. Every other byte of the draft stays as written, line endings and BOM included. The prepared text is checked on the real base. Any structure error, an existing id or target, an unsafe path, a vault spelled in another case than on disk, or a leftover that recovery leaves for a person refuses the write; all reasons are listed at once, and only the real ones (an invalid id gives the id reason alone).
 2. **Folders.** The vault folder only with `new_vault`, then the sheets folder.
-3. **Originals.** Each is written to a hidden temporary file next to its target, flushed, read back and hashed; the hash must equal the source's. The target name is then reserved with create-new, which never replaces a file, and the temporary file renamed onto the reservation.
-4. **Sheet.** The same way.
-5. **Inbox.** The sources are renamed into `eingang/.kontor-staging-<id>/`. A file another program holds open fails here, while everything is still undoable.
-6. **Commit.** The staging folder is deleted.
+3. **Inbox.** The sources are renamed into `eingang/.kontor-staging-<id>/` (created with create-new; an existing one means another write of this id). From here on nobody can change what is filed, and a file another program holds open fails while everything is still undoable.
+4. **Originals.** Each staged file is copied in chunks to a hidden temporary file next to its target while it is hashed; the hash must equal the one read in the plan, else "`<file>` changed after it was read; nothing was filed" and everything is undone. The copy is flushed, read back and hashed again, the target name reserved with create-new (never replacing a file) and the temporary file renamed onto the reservation.
+5. **Sheet.** The same way.
+6. **Commit.** Each staged file is hashed once more and deleted only when it still equals its filed copy; one that changed or cannot be read is kept and named in a warning. The staging folder is then removed.
 
-A failure in steps 2 to 5 undoes the steps done so far in reverse: inbox files are renamed back, written files and created folders removed. Tests inject a failure at every step and compare a SHA-256 digest of the whole tree before and after; refused writes are checked the same way.
+A failure in steps 2 to 5 undoes the steps done so far in reverse: written files and created folders are removed, staged files renamed back. Tests inject a failure at every step and compare a SHA-256 digest of the whole tree before and after; refused writes and a file changed between plan and write are checked the same way.
 
-What is not atomic on Windows:
-- Between reserving a target and renaming the copy onto it, the target exists as an empty file for a moment. A crash there leaves an empty target and a hidden `.<name>.kontor-tmp` next to it; the inbox file is still in place, so nothing is lost, and the next write refuses because the target exists.
-- A crash after step 5 leaves the filed originals and the sheet in place and the inbox copies in `eingang/.kontor-staging-<id>/`. `inbox` names the leftover folder, and a write with that id refuses until it is cleared. A failure to delete in step 6 is reported as a warning, not undone.
-- The undo itself can fail (a file locked by a virus scanner); the error then lists exactly what could not be undone.
+What is not atomic on Windows, and how the next run repairs it:
+- Between reserving a target and renaming the copy onto it, the target exists as an empty file for a moment. A crash there leaves an empty target and a hidden `.<name>.kontor-tmp`; the source is in the staging folder. Recovery moves it back and removes both.
+- A crash after step 5 leaves sheet, filed originals and the staged copies. Recovery clears the staging folder, because every staged file has the hash of a filed original.
+- The undo itself can fail (a file locked by a virus scanner); the error then lists exactly what could not be undone, and recovery deals with what remains.
+
+## Recovery
+
+`recover` (CLI `kontor intake recover`, MCP `intake_recover`, a writing tool hidden by `--read-only`) takes the write lock and decides per leftover; every write runs it first.
+
+| Leftover | Outcome |
+|---|---|
+| Staging folder, sheet written, every staged file equals a filed original on disk | cleared ("already filed, safe to clear") |
+| Staging folder, no sheet | staged files moved back into the inbox under their names; partial targets of that id (empty reservations, temporary files, copies with a staged file's hash) removed ("not filed, will be moved back") |
+| Staging folder otherwise (a staged file not among the sheet's originals, a name taken in the inbox again, a target with other content) | left untouched, reported exactly ("needs a look"); a write of that id is refused until a person has looked |
+| `.<name>.kontor-tmp` in a sheets folder | removed when it is not the only copy: empty, equal to its target, or with the hash of a file in the inbox or a staging folder; otherwise reported |
+| Zero-byte file named like an original of an id no sheet has | removed |
+
+With nothing to recover nothing changes (tested with a digest of the whole tree). `inbox` reports leftovers in the same terms and names `intake_recover`. Exit codes: 0 repaired or nothing there, 1 something needs a look.
+
+## Inbox limits
+
+`inbox` lists at most 50 files, oldest first, with the total and the number not listed; only the listed files are hashed, through a cache keyed by path, size and modification time that lives as long as the process (a long-running server hashes each file once).
 
 ## Path safety
 
 - Ids: a plain file name of lowercase letters, digits, `-`, `_` and `.` (`valid_key`), at most 120 characters, not starting with `.`, `_` or `-`, no `..`, no trailing dot or space, not a Windows device name.
-- Vaults: one plain folder name, at most 64 characters, not starting with `.` or `_` (kontor's own `_kontor` and hidden folders), not the inbox, not a Windows device name, no trailing dot or space, no `:`; it must exist unless `new_vault` is given. An existing vault and its sheets folder must be real folders, not links or junctions, and must resolve (canonically) to a folder directly in the data folder.
+- Vaults: one plain folder name, at most 64 characters, not starting with `.`, `_` (kontor's own `_kontor` and hidden folders) or `$`, not the inbox, not a Windows device name or a name Windows uses itself (`System Volume Information`, `desktop.ini`, `thumbs.db`), no trailing dot or space, no `:`; it must exist unless `new_vault` is given, and a name that differs from a folder on disk only in case is refused with the spelling on disk.
+- Source: a `source` entry that is a path (it has a `/`, `\` or `:` and no scheme) must stay inside the data folder, also through links; `mail:<id>` and other schemes pass, a `file:` URL does not (`bad_source`). An existing vault and its sheets folder must be real folders, not links or junctions, and must resolve (canonically) to a folder directly in the data folder.
 - Originals: split into plain segments; an absolute path, a drive letter, a UNC or `\\?\` path, `..`, `.`, empty segments and `:` (alternate data streams) are refused. The file must not be a link, and its canonical path must lie inside the canonical inbox, so a junction or symlinked subfolder pointing elsewhere is refused.
 - Tested spellings include `..`, `../outside`, `..\outside`, `/abs`, `C:\Windows`, `C:`, `\\server\share`, `\\?\C:\x`, `_kontor`, `.git`, `eingang`, `nul`, `vertraege/akten`, a file outside the data folder by absolute path, `eingang/../...`, a path into another vault, `file.jpg:stream`, and junctions for a vault, a sheets folder and an inbox subfolder. File symlinks need a Windows privilege; their test runs only where they can be created.
 
@@ -59,4 +80,8 @@ What is not atomic on Windows:
 
 `review_sheet` changes only the value of `reviewed`; a quoted value stays quoted the same way, a comment after it stays. `mark_deadline_done` addresses one deadline by its date and a part of its `what` that only it has; it replaces an existing `done`, adds `, done: true` before the closing brace of a flow entry, or adds an indented line after a block entry whose last value is on one line. Anything else (a multi-line last value, an ambiguous text) is refused with the reason.
 
-Each edit checks that every other line is byte-identical and that the parsed sheet differs only in that field, then replaces the file through a temporary file in the same folder. Marking reviewed is refused while the sheet has structure errors; the reverse is not. Both report the conflicts that remain open on the sheet.
+Each edit checks that every other line is byte-identical and that the parsed sheet differs only in that field, then replaces the file through a temporary file in the same folder. CRLF files keep CRLF, also on an added line. Marking reviewed is refused while the sheet has structure errors, and for a date in the future or before the sheet's `doc_date`; the reverse is not. Both report the conflicts that remain open on the sheet.
+
+## Output
+
+Every text renderer passes values through `kontor_facts::one_line`, so a value with a line break or control character never starts a line of output. The check and write texts list at most 15 entries per section, then "... N more <what>; format json for all"; JSON keeps everything.

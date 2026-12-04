@@ -7,10 +7,11 @@ The server speaks MCP over stdio through the official Rust SDK (`rmcp`, pinned t
 ## Run
 
 ```
-kontor mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--user-alias NAME ...] [--inbox eingang] [--read-only]
+kontor mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--user-alias NAME ...] [--inbox eingang] [--read-only] [--max-original-mb 250]
 ```
 
-- `--read-only` hides `sheet_write`, `sheet_review` and `ack_finding` from `tools/list` and refuses them if called anyway. The default is read-write.
+- `--read-only` hides `sheet_write`, `sheet_review`, `ack_finding` and `intake_recover` from `tools/list` and refuses them if called anyway. The default is read-write.
+- `--max-original-mb` is the largest original `sheet_write` files (default 250 MB); a larger one is refused with its size and the limit.
 - `--inbox` names the inbox folder inside the data folder (default `eingang`).
 
 - `--db` defaults to `<data>/_kontor/kontor.db`. A missing store is not an error: the bank tools say that no bank data has been imported. The server never creates the store.
@@ -39,7 +40,7 @@ Clients that take a JSON configuration (for example Claude Desktop):
 
 ## Tools
 
-All tools are read-only except `ack_finding`, `sheet_write` and `sheet_review`. Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
+All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review` and `intake_recover`. Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -52,16 +53,19 @@ All tools are read-only except `ack_finding`, `sheet_write` and `sheet_review`. 
 | `counterparty` | `text`, `from`, `to`, `limit` (12) | Count and sum per direction, then the most recent bookings |
 | `search` | `query`, `limit` (8) | Keyword hits in sheets (title, counterparty, subject, refs, facts, notes, body) and bank payees. All words must match within one item; umlauts fold both ways (`ä` and `ae`, `ß` and `ss`). A fact hit carries its level, `DISPUTED`, `[superseded]`, `(beaten by <level> <value>)`, `(replaced by <newer sheet>)`, `(the card keeps the value from <sheet>)` for an `unknown` that does not erase a known value, or `(same value as <sheet>)`; values that are not current rank last, then by hits and recency |
 | `ack_finding` | `id` (16 hex digits or a unique prefix of at least 4), `note` | Acknowledges a bank finding. Only to be called after the person confirmed the item is dealt with |
-| `inbox` | | Files in the inbox folder (one subfolder level): path, kind, size, date, SHA-256, `new` or `already filed as <sheet>`; likely page groups as a guess, in likely page order; HEIC flagged |
+| `inbox` | | Files in the inbox folder (one subfolder level), at most 50, oldest first, with the total: path, kind, size, date, SHA-256, `new` or `already filed as <sheet>`; likely page groups as a guess, in likely page order; HEIC flagged; leftovers of an interrupted write ("already filed, safe to clear", "not filed, will be moved back", "needs a look") with a pointer to `intake_recover` |
 | `intake_guide` | `subject_type` | Without `subject_type`: the filing procedure, the sheet fields, the three levels, the standard subject types and a synthetic example. With it: that type's standard keys (key, kind, cadence, one-line meaning) and the generic keys by name; a type outside the standard list gets the generic keys with meanings, not an error. Each answer says that keys and types outside the lists are fine when nothing fits, after reusing the subject's own keys, and stays under 3,000 characters. Only on request; the server instructions point to it |
 | `subject_suggest` | `counterparty`, `refs`, `subject` | Existing subjects with the reason (`equal name`, `similar name`, `ref <key> = <value>`, `same key`, `similar key`) and recurring bank series at that sender |
 | `sheet_check` | `draft`, `originals`, `vault`, `new_vault`, `as_of` | The verdict `sheet_write` will reach with the same arguments, without writing: errors, warnings, conflicts, overrides, keys read under their standard name, vocabulary notes, what kontor will set, where the originals go, and the bank cross-check of the draft's payment facts |
 | `sheet_write` | `draft`, `originals`, `vault`, `new_vault` | Files the sheet and its originals all or nothing (see `crates/kontor-intake/README.md`) |
-| `sheet_review` | `id`, `date` or `undo` | Sets `reviewed` to a date (default today) or back to `false`, editing that one line. Only after the person confirmed the facts |
+| `sheet_review` | `id`, `date` or `undo` | Sets `reviewed` to a date (default today) or back to `false`, editing that one line. Only after the person confirmed the facts. A date in the future or before the sheet's `doc_date` is refused |
+| `intake_recover` | | Repairs what an interrupted `sheet_write` left behind and reports what needs a look (see `crates/kontor-intake/README.md`, "Recovery"). Every `sheet_write` runs it first; with nothing to recover it changes nothing |
 
-Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500, `draft`: 20,000); list arguments to 20 entries of 256 characters. A longer one is a tool error that names the argument and its length but does not repeat the value.
+Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500, `draft`: 20,000); list arguments to 20 entries of 256 characters (for `originals` the same 20 the CLI allows). A longer one is a tool error that names the argument and its length but does not repeat the value.
 
-The tool annotations mark `sheet_write` and `sheet_review` as destructive (they change existing files; a client may ask the person first) and `sheet_write` as not idempotent.
+No text answer is longer than about 8,000 characters: a longer one is cut at a line and ends `... N more; narrow with <argument>` (`filter`, `within_days`, `min_severity`, ...). `sheet_check` and `sheet_write` list at most 15 entries per section. JSON answers are never cut. Every value from a sheet or the bank is shown on one line: line breaks become ` / `, tabs and other control characters a space, so no value can start a line of an answer.
+
+The tool annotations mark `sheet_write`, `sheet_review` and `intake_recover` as destructive (they change existing files; a client may ask the person first) and `sheet_write` as not idempotent.
 
 ## The subject card
 

@@ -14,7 +14,7 @@ A fact sheet is one markdown file per incoming document. It lives at `<vault>/<s
 | `counterparty` | yes | string | Who issued the document |
 | `doc_date` | yes | date | Date on the document |
 | `received` | no | date | When it reached the person |
-| `source` | yes | string or list | Path to the original, relative to the data folder, or a mail reference |
+| `source` | yes | string or list | Path to the original, relative to the data folder, or a reference with a scheme such as `mail:<id>`. `kontor intake` refuses a path that leads outside the data folder (also through a link) and a `file:` URL |
 | `originals` | no | list | Originals filed with the sheet, each `{file, sha256}`; written by `kontor intake write`, see below |
 | `pages_seen` | no | string | What part of the document was actually read |
 | `refs` | no | map | Identifiers: contract number, customer number, plate |
@@ -56,7 +56,7 @@ The parser accepts a configurable alias list for the `user` level, for example t
 | `file` | yes | Path relative to the data folder with forward slashes, for example `auto/akten/2026-03-02-beispiel-leasing-antrag-1.jpg`. No drive letter, no leading `/`, no `\`, no `:`, no `.` or `..` segment |
 | `sha256` | yes | SHA-256 of the file's content when it was filed, 64 hex digits |
 
-`kontor intake write` fills this list when it files the originals; a draft that already carries `originals` is refused. A bad entry is a structure error. `kontor facts check` warns when a listed original is missing. Comparing the content with `sha256` reads every original, so it runs only with `kontor facts check --verify-originals`; a mismatch is the warning "original changed after filing".
+`kontor intake write` fills this list when it files the originals; a draft that already carries `originals` is refused. A filed original keeps its extension in lowercase, except that a `.md` original is filed as `.md.txt` (every `.md` in a sheets folder is read as a sheet) and a missing or unusual extension becomes `.bin`. A bad entry is a structure error. `kontor facts check` warns when a listed original is missing. Comparing the content with `sha256` reads every original, so it runs only with `kontor facts check --verify-originals`; a mismatch is the warning "original changed after filing".
 
 ## Integrity rules
 The check compares facts across all sheets that share a `subject`.
