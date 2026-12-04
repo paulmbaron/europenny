@@ -17,7 +17,7 @@ use kontor_intake::{
     PullReport, PullRun, WriteRequest, drop_init, list_inbox, mark_deadline_done, note_inbox_file,
     pull_configured, recover, review_all_clean, review_sheet,
 };
-use kontor_mcp::{BankCache, Ctx, Settings, ToolOutput, call_sheet_check, call_tool};
+use kontor_mcp::{BankCache, Ctx, ServerRun, Settings, ToolOutput, call_sheet_check, call_tool};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -127,12 +127,18 @@ enum Cmd {
         /// Set reviewed: false instead
         #[arg(long)]
         undo: bool,
-        /// Review, today, the unreviewed sheets filed since the digest was
-        /// last read that have no error, conflict, warning or unknown value
+        /// Review, today, the unreviewed sheets of the digest you approved
+        /// (filed since the digest was last read, up to its cut-off, see
+        /// --until) that have no error, conflict, warning or unknown value
         /// and whose originals are unchanged; list the others with the reason
         #[arg(long, conflicts_with_all = ["id", "date", "undo"])]
         all_clean: bool,
-        /// With --all-clean: every unreviewed sheet, also those filed earlier
+        /// With --all-clean: the read_until cut-off the digest printed;
+        /// nothing filed after it is touched
+        #[arg(long, value_name = "READ_UNTIL", requires = "all_clean")]
+        until: Option<String>,
+        /// With --all-clean: also the unreviewed sheets filed before the
+        /// last read digest (never those after the cut-off)
         #[arg(long, requires = "all_clean")]
         include_older: bool,
     },
@@ -250,11 +256,13 @@ where
 {
     let settings = settings(c);
     let cache = BankCache::new();
+    let run = ServerRun::new();
     let ctx = Ctx {
         settings: &settings,
         today,
         now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         cache: &cache,
+        run: &run,
     };
     if c.json {
         args.insert("format".into(), json!("json"));
@@ -370,11 +378,17 @@ fn exec(cli: Cli) -> Result<i32> {
             date,
             undo,
             all_clean,
+            until,
             include_older,
         } => {
             let cfg = settings(&common).intake();
             if all_clean {
-                let out = review_all_clean(&cfg, today(), include_older)?;
+                let Some(until) = until.filter(|u| !u.trim().is_empty()) else {
+                    bail!(
+                        "--until is missing: run `kontor digest`, check what it lists, and give the cut-off from its read_until line; nothing was changed"
+                    );
+                };
+                let out = review_all_clean(&cfg, today(), &until, include_older)?;
                 if common.json {
                     print_json(&out)?;
                 } else {
@@ -481,9 +495,13 @@ struct DigestCli {
     /// Date for deadlines, YYYY-MM-DD (default: today)
     #[arg(long)]
     as_of: Option<NaiveDate>,
-    /// Record that you have read this digest
+    /// Record that you have read the digest whose cut-off --until gives
+    /// (its read_until line); prints a confirmation instead of a digest
     #[arg(long)]
     mark_read: bool,
+    /// With --mark-read: the read_until cut-off of the digest you read
+    #[arg(long, value_name = "READ_UNTIL", requires = "mark_read")]
+    until: Option<String>,
 }
 
 /// Entry point for `kontor digest`; the MCP tool `digest` renders it.
@@ -501,7 +519,16 @@ pub fn run_digest(args: &[String]) -> i32 {
     let mut args = Map::new();
     args.insert("since".into(), json!(cli.since));
     args.insert("as_of".into(), json!(as_of.to_string()));
-    args.insert("mark_read".into(), json!(cli.mark_read));
+    if cli.mark_read {
+        args.insert("mark_read".into(), json!(true));
+        let Some(until) = cli.until.filter(|u| !u.trim().is_empty()) else {
+            eprintln!(
+                "kontor digest: --until is missing: run `kontor digest`, read it, and give the cut-off from its read_until line with --mark-read --until; nothing was changed"
+            );
+            return 2;
+        };
+        args.insert("until".into(), json!(until));
+    }
     match via_tool(&cli.common, as_of, "digest", args) {
         Ok(()) => 0,
         Err(e) => {
@@ -777,10 +804,41 @@ mod tests {
             0
         );
         assert_eq!(run_args(&["note", "--data", &d, "../x", "x"]), 2);
-        assert_eq!(run_args(&["review", "--data", &d, "--all-clean"]), 0);
+        // The cut-off the digest prints (here taken from the library).
+        let seen = kontor_intake::digest(
+            &kontor_intake::IntakeConfig::new(tmp.path()),
+            &kontor_intake::DigestOptions {
+                since: kontor_intake::Since::Last,
+                as_of: today(),
+            },
+            &[],
+        )
+        .unwrap();
+        let until = seen.read_until.as_str();
+        // Without --until a bulk review refuses and says where to get it.
+        assert_eq!(run_args(&["review", "--data", &d, "--all-clean"]), 2);
+        assert_eq!(
+            run_args(&[
+                "review",
+                "--data",
+                &d,
+                "--all-clean",
+                "--until",
+                "1-00000000"
+            ]),
+            2
+        );
+        assert_eq!(
+            run_args(&["review", "--data", &d, "--all-clean", "--until", until]),
+            0
+        );
         assert_eq!(run_args(&["review", "--data", &d, "x", "--all-clean"]), 2);
         assert_eq!(
             run_args(&["review", "--data", &d, "x", "--include-older"]),
+            2
+        );
+        assert_eq!(
+            run_args(&["review", "--data", &d, "x", "--until", until]),
             2
         );
         assert_eq!(
@@ -789,6 +847,8 @@ mod tests {
                 "--data",
                 &d,
                 "--all-clean",
+                "--until",
+                until,
                 "--include-older",
                 "--json"
             ]),
@@ -806,7 +866,10 @@ mod tests {
         assert_eq!(digest(&["--json"]), 0);
         assert_eq!(digest(&["--since", "2026-11-01"]), 0);
         assert_eq!(digest(&["--since", "soon"]), 2);
-        assert_eq!(digest(&["--mark-read"]), 0);
+        assert_eq!(digest(&["--mark-read"]), 2);
+        assert_eq!(digest(&["--until", until]), 2);
+        assert!(!tmp.path().join(kontor_intake::MARKER_FILE).exists());
+        assert_eq!(digest(&["--mark-read", "--until", until]), 0);
         assert!(tmp.path().join(kontor_intake::MARKER_FILE).exists());
         let j = kontor_intake::read_journal(tmp.path()).unwrap();
         let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();

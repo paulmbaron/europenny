@@ -28,16 +28,8 @@ pub(crate) const MAX_LIST_ITEMS: usize = kontor_intake::MAX_ORIGINALS;
 /// Longest string argument (as in the other tools).
 const MAX_ARG: usize = 256;
 
-/// The tools that change files and are hidden by `--read-only`. The
-/// `digest` tool's `mark_read` is hidden and refused there too.
-pub(crate) const WRITING_TOOLS: [&str; 6] = [
-    "sheet_write",
-    "sheet_review",
-    "ack_finding",
-    "intake_recover",
-    "inbox_pull",
-    "inbox_note",
-];
+/// The answer when a bulk review or a digest mark comes without its cut-off.
+const UNTIL_MISSING: &str = "until is missing: give the read_until cut-off of the digest the person saw (the digest prints it on its read_until line); without it nothing is changed, so nothing filed after that digest is ever reviewed or marked read";
 
 /// The intake tools' definitions.
 pub(crate) fn definitions() -> Vec<ToolDef> {
@@ -107,13 +99,14 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_review",
-            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true and no id: marks reviewed (today) the unreviewed sheets filed since the digest was last read (the ones the person just saw) that have no error, conflict, warning or unknown value and whose originals are present unchanged; lists the others with the reason and the older sheets it left alone; call it only after the person approved the digest that lists these sheets, and before marking that digest read.",
+            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true, until and no id: marks reviewed (today) the unreviewed sheets of the digest the person approved (filed since the digest was last read, up to that digest's read_until cut-off; never one filed after it) that have no error, conflict, warning or unknown value and whose originals are present unchanged; lists the others with the reason and the older sheets it left alone; call it only after the person approved the digest that lists these sheets, and before marking that digest read.",
             input_schema: schema(
                 json!({
                     "id": {"type": "string", "maxLength": MAX_ARG, "description": "Sheet id; leave out with all_clean."},
                     "date": {"type": "string", "format": "date", "description": "Review date (YYYY-MM-DD); default today."},
                     "undo": {"type": "boolean", "description": "Set reviewed: false instead."},
-                    "all_clean": {"type": "boolean", "description": "Review the clean sheets filed since the digest was last read; only after the person approved that digest."},
+                    "all_clean": {"type": "boolean", "description": "Review the clean sheets of the digest the person approved; needs until."},
+                    "until": {"type": "string", "maxLength": 64, "description": "With all_clean: the read_until cut-off of the digest the person approved, as printed (for example 18342-3fa9c2d1)."},
                 }),
                 &[],
             ),
@@ -146,12 +139,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "digest",
-            description: "One short page for the person: what needs them (conflicts with both values, unreviewed sheets with warnings, originals not read or filed, leftovers, deadlines overdue or within 14 days, bank warnings and alerts), the sheets filed since the digest they last read (date, counterparty, subject, title, main facts), and what waits (inbox, unreviewed). Show it as it is. mark_read: true records that the person has read it, so the next digest lists only what is filed after; set it only after the person saw it.",
+            description: "One short page for the person: what needs them (conflicts with both values, unreviewed sheets with warnings, originals not read or filed, leftovers, deadlines overdue or within 14 days, bank warnings and alerts), the sheets filed since the digest they last read (date, counterparty, subject, title, main facts), and what waits (inbox, unreviewed). Show it as it is; its last lines carry the cut-off `read_until`. mark_read: true with until (that cut-off) records that the person has read that digest, so the next digest lists only what was filed after it; it answers with a confirmation instead of a new digest. Set it only after the person saw that digest.",
             input_schema: schema(
                 json!({
                     "since": {"type": "string", "maxLength": 16, "description": "last (default: since the last read digest) or a date YYYY-MM-DD."},
                     "as_of": {"type": "string", "format": "date", "description": "Date for deadlines (YYYY-MM-DD); default today."},
-                    "mark_read": {"type": "boolean", "description": "Record that the person has read this digest (writes the marker)."},
+                    "mark_read": {"type": "boolean", "description": "Record that the person has read the digest whose cut-off is until (writes the marker)."},
+                    "until": {"type": "string", "maxLength": 64, "description": "With mark_read: the read_until cut-off of the digest the person saw, as printed."},
                 }),
                 &[],
             ),
@@ -294,6 +288,7 @@ pub(crate) struct ReviewArgs {
     date: Option<String>,
     undo: Option<bool>,
     all_clean: Option<bool>,
+    until: Option<String>,
     format: Option<String>,
 }
 
@@ -320,6 +315,7 @@ pub(crate) struct DigestArgs {
     since: Option<String>,
     as_of: Option<String>,
     mark_read: Option<bool>,
+    until: Option<String>,
     format: Option<String>,
 }
 
@@ -670,14 +666,20 @@ pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, Strin
                     .to_string(),
             );
         }
-        // Only the sheets filed since the digest was last read: older ones
-        // are left to the command line (--include-older).
-        let out = review_all_clean(&ctx.settings.intake(), ctx.today, false)
+        let Some(until) = a.until.as_deref().filter(|u| !u.trim().is_empty()) else {
+            return Err(UNTIL_MISSING.to_string());
+        };
+        // Only the sheets filed since the digest was last read, up to its
+        // cut-off: older ones are left to the command line (--include-older).
+        let out = review_all_clean(&ctx.settings.intake(), ctx.today, until, false)
             .map_err(|e| e.to_string())?;
         return match format {
             Format::Json => to_json(&out),
             Format::Text => Ok(out.render_text()),
         };
+    }
+    if a.until.is_some() {
+        return Err("until goes with all_clean: true".to_string());
     }
     let Some(id) = a.id else {
         return Err("give the sheet id, or all_clean: true".to_string());
@@ -742,48 +744,50 @@ pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String
         None | Some("") | Some("last") => Since::Last,
         Some(s) => Since::Date(parse_date(s, "since")?),
     };
-    let mark = a.mark_read.unwrap_or(false);
-    if mark && ctx.settings.read_only {
-        return Err(
-            "mark_read is not available: this server runs read-only (--read-only); nothing was changed"
-                .to_string(),
-        );
+    let cfg = ctx.settings.intake();
+    if a.mark_read.unwrap_or(false) {
+        // Marks the digest the person saw, by its cut-off; never one made
+        // now, which may hold sheets nobody was shown.
+        let Some(until) = a.until.as_deref().filter(|u| !u.trim().is_empty()) else {
+            return Err(UNTIL_MISSING.to_string());
+        };
+        let m = mark_read(&cfg, until).map_err(|e| e.to_string())?;
+        return match format {
+            Format::Json => to_json(&json!({
+                "marked_read_until": m.read_until,
+                "filed": m.filed,
+                "warnings": m.warnings,
+            })),
+            Format::Text => {
+                let mut s = format!(
+                    "marked read up to {} ({} filed since the previous read): the next digest lists only what was filed after it\n",
+                    m.read_until,
+                    if m.filed == 1 {
+                        "1 sheet".to_string()
+                    } else {
+                        format!("{} sheets", m.filed)
+                    }
+                );
+                for w in &m.warnings {
+                    s.push_str(&one_line(&format!("warning: {w}")));
+                    s.push('\n');
+                }
+                Ok(s)
+            }
+        };
+    }
+    if a.until.is_some() {
+        return Err("until goes with mark_read: true".to_string());
     }
     let as_of = ctx.as_of(a.as_of.as_deref())?;
     let bank = match crate::tools::open_bank(ctx)? {
         Some(b) => b.findings(bank_date(as_of)?)?,
         None => Vec::new(),
     };
-    let cfg = ctx.settings.intake();
     let g = digest(&cfg, &DigestOptions { since, as_of }, &bank).map_err(|e| e.to_string())?;
-    let marked = if mark {
-        Some(mark_read(&cfg, &g).map_err(|e| e.to_string())?)
-    } else {
-        None
-    };
-    let warnings: Vec<String> = marked
-        .as_ref()
-        .map(|m| m.warnings.clone())
-        .unwrap_or_default();
     match format {
-        Format::Json => to_json(&json!({
-            "digest": g.capped(),
-            "marked_read_until": marked.map(|m| m.read_until),
-            "warnings": warnings,
-        })),
-        Format::Text => {
-            let mut s = g.render_text();
-            if marked.is_some() {
-                s.push_str(
-                    "marked read: the next digest lists only what is filed after this one\n",
-                );
-            }
-            for w in &warnings {
-                s.push_str(&one_line(&format!("warning: {w}")));
-                s.push('\n');
-            }
-            Ok(s)
-        }
+        Format::Json => to_json(&json!({"digest": g.capped()})),
+        Format::Text => Ok(g.render_text()),
     }
 }
 
@@ -791,7 +795,7 @@ pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String
 mod tests {
     use super::*;
     use crate::context::testutil::*;
-    use crate::context::{BankCache, Settings};
+    use crate::context::{BankCache, Settings, ToolProfile};
     use crate::tools::call_tool;
     use serde_json::Map;
 
@@ -812,6 +816,7 @@ mod tests {
     struct IntakeEnv {
         settings: Settings,
         cache: BankCache,
+        run: crate::context::ServerRun,
         tmp: tempfile::TempDir,
     }
 
@@ -827,6 +832,7 @@ mod tests {
             IntakeEnv {
                 settings,
                 cache: BankCache::new(),
+                run: crate::context::ServerRun::new(),
                 tmp,
             }
         }
@@ -836,6 +842,7 @@ mod tests {
                 today: d("2026-12-04"),
                 now: "2026-12-04T08:00:00Z".to_string(),
                 cache: &self.cache,
+                run: &self.run,
             }
         }
     }
@@ -1162,9 +1169,16 @@ mod tests {
     #[test]
     fn read_only_hides_and_refuses_the_writing_tools() {
         let mut env = IntakeEnv::new();
-        env.settings.read_only = true;
+        env.settings.profile = ToolProfile::ReadOnly;
         let ctx = env.ctx();
-        for name in WRITING_TOOLS {
+        for name in [
+            "sheet_write",
+            "sheet_review",
+            "ack_finding",
+            "intake_recover",
+            "inbox_pull",
+            "inbox_note",
+        ] {
             let out = call(&ctx, name, json!({}));
             assert!(out.is_error);
             assert!(out.text.contains("read-only"), "{name}: {}", out.text);
@@ -1197,13 +1211,116 @@ mod tests {
                 .join(kontor_intake::MARKER_FILE)
                 .exists()
         );
-        let listed = crate::tools::listed_tool_definitions(true);
+        let listed = crate::tools::listed_tool_definitions(ToolProfile::ReadOnly);
         let d = listed.iter().find(|d| d.name == "digest").unwrap();
         assert!(d.input_schema["properties"].get("mark_read").is_none());
+        assert!(d.input_schema["properties"].get("until").is_none());
         assert!(!listed.iter().any(|d| d.name == "inbox_pull"));
-        let all = crate::tools::listed_tool_definitions(false);
+        let all = crate::tools::listed_tool_definitions(ToolProfile::Full);
         let d = all.iter().find(|d| d.name == "digest").unwrap();
         assert!(d.input_schema["properties"].get("mark_read").is_some());
+    }
+
+    /// Round 8, item 2: the unattended profile offers exactly the tools of
+    /// an unattended run, refuses the others by name, refuses the digest's
+    /// mark_read and stops sheet_write at the run limit.
+    #[test]
+    fn the_unattended_profile_offers_its_tools_and_a_run_limit() {
+        let mut env = IntakeEnv::new();
+        env.settings.profile = ToolProfile::Unattended;
+        env.settings.run_limit = 1;
+        let ctx = env.ctx();
+        let data = env.settings.data_dir.clone();
+        let mut listed: Vec<&str> = crate::tools::listed_tool_definitions(ToolProfile::Unattended)
+            .iter()
+            .map(|d| d.name)
+            .collect();
+        listed.sort_unstable();
+        let mut want = vec![
+            "overview",
+            "subjects",
+            "subject",
+            "search",
+            "deadlines",
+            "findings",
+            "recurring",
+            "counterparty",
+            "inbox",
+            "intake_guide",
+            "subject_suggest",
+            "sheet_check",
+            "sheet_write",
+            "inbox_pull",
+            "inbox_note",
+            "digest",
+        ];
+        want.sort_unstable();
+        assert_eq!(listed, want);
+        for name in ["sheet_review", "ack_finding", "intake_recover"] {
+            let out = call(&ctx, name, json!({}));
+            assert!(out.is_error);
+            assert!(
+                out.text.starts_with(&format!(
+                    "{name} is not available: this server runs the unattended profile"
+                )),
+                "{name}: {}",
+                out.text
+            );
+        }
+        // Even with every argument a bulk review would need.
+        let out = call(
+            &ctx,
+            "sheet_review",
+            json!({"all_clean": true, "until": "0-e3b0c442"}),
+        );
+        assert!(out.text.contains("not available"), "{}", out.text);
+        let out = call(
+            &ctx,
+            "digest",
+            json!({"mark_read": true, "until": "0-e3b0c442"}),
+        );
+        assert!(
+            out.is_error && out.text.starts_with("mark_read is not available"),
+            "{}",
+            out.text
+        );
+        assert!(!data.join(kontor_intake::MARKER_FILE).exists());
+        let out = call(&ctx, "digest", json!({}));
+        assert!(!out.is_error, "{}", out.text);
+        // The run limit: one sheet, then refused; a failed write does not
+        // count.
+        let out = call(
+            &ctx,
+            "sheet_write",
+            json!({"draft": draft("gym-price-letter.md"), "originals": []}),
+        );
+        assert!(
+            out.is_error && !out.text.contains("run limit"),
+            "{}",
+            out.text
+        );
+        assert_eq!(ctx.run.written(), 0);
+        let out = call(
+            &ctx,
+            "sheet_write",
+            json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief.jpg"]}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert_eq!(ctx.run.written(), 1);
+        let out = call(
+            &ctx,
+            "sheet_write",
+            json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief-2.jpg"]}),
+        );
+        assert!(out.is_error);
+        assert!(out.text.starts_with("run limit reached"), "{}", out.text);
+        assert!(data.join("eingang/2026-11-28-fitness-brief-2.jpg").exists());
+        // The default limit is 20 and the full profile has none.
+        assert_eq!(
+            Settings::new("x").run_limit,
+            crate::context::DEFAULT_RUN_LIMIT
+        );
+        assert_eq!(crate::context::DEFAULT_RUN_LIMIT, 20);
     }
 
     /// A drop folder set up for the data folder (as `kontor intake
@@ -1287,19 +1404,61 @@ mod tests {
             out.text
         );
         assert!(out.text.chars().count() < 2_500 + 200, "{}", out.text);
-        let out = call(&ctx, "digest", json!({"mark_read": true, "format": "json"}));
+        assert!(out.text.contains("\nread_until: "), "{}", out.text);
+        let out = call(&ctx, "digest", json!({"format": "json"}));
         let v: Value = serde_json::from_str(&out.text).unwrap();
-        assert!(v["marked_read_until"].is_string(), "{v}");
-        assert!(data.join(kontor_intake::MARKER_FILE).exists());
+        let until = v["digest"]["read_until"].as_str().unwrap().to_string();
+        assert!(v["digest"]["covers_filed"].is_number(), "{v}");
         let bad = call(&ctx, "digest", json!({"since": "yesterday"}));
         assert!(bad.is_error);
-        // Bulk review: by flag only, never with an id.
-        let bad = call(&ctx, "sheet_review", json!({"all_clean": true, "id": "x"}));
+        // Bulk review: by flag and cut-off only, never with an id.
+        let bad = call(
+            &ctx,
+            "sheet_review",
+            json!({"all_clean": true, "id": "x", "until": until}),
+        );
         assert!(bad.is_error);
         assert!(call(&ctx, "sheet_review", json!({})).is_error);
-        let out = call(&ctx, "sheet_review", json!({"all_clean": true}));
+        let bad = call(&ctx, "sheet_review", json!({"all_clean": true}));
+        assert!(
+            bad.is_error && bad.text.starts_with("until is missing"),
+            "{}",
+            bad.text
+        );
+        let bad = call(
+            &ctx,
+            "sheet_review",
+            json!({"all_clean": true, "until": "7-00000000"}),
+        );
+        assert!(
+            bad.is_error && bad.text.contains("show the digest again"),
+            "{}",
+            bad.text
+        );
+        let out = call(
+            &ctx,
+            "sheet_review",
+            json!({"all_clean": true, "until": until}),
+        );
         assert!(!out.is_error, "{}", out.text);
         assert!(out.text.starts_with("marked reviewed: "), "{}", out.text);
+        // Mark read: only with the cut-off of the digest shown.
+        let bad = call(&ctx, "digest", json!({"mark_read": true}));
+        assert!(
+            bad.is_error && bad.text.starts_with("until is missing"),
+            "{}",
+            bad.text
+        );
+        assert!(!data.join(kontor_intake::MARKER_FILE).exists());
+        assert!(call(&ctx, "digest", json!({"until": until})).is_error);
+        let out = call(
+            &ctx,
+            "digest",
+            json!({"mark_read": true, "until": until, "format": "json"}),
+        );
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v["marked_read_until"], until.as_str(), "{v}");
+        assert!(data.join(kontor_intake::MARKER_FILE).exists());
         // Every writing step left its line in the run log.
         let j = kontor_intake::read_journal(data).unwrap();
         for op in ["pull", "inbox_note", "digest_mark_read"] {

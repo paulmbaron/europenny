@@ -185,6 +185,117 @@ pub fn read_journal_since(data_dir: &Path, from: u64) -> Result<(Journal, u64), 
     Ok((parse_lines(&text), end))
 }
 
+/// The run log lines between two positions a read returned: `from` (where
+/// an earlier read ended) up to `to` (a checked cut-off). A log shorter than
+/// `to` is read to its end.
+pub(crate) fn read_journal_between(
+    data_dir: &Path,
+    from: u64,
+    to: u64,
+) -> Result<Journal, IntakeError> {
+    let path = journal_path(data_dir);
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Journal::default()),
+        Err(e) => return Err(io_err(&path)(e)),
+    };
+    f.seek(SeekFrom::Start(from)).map_err(io_err(&path))?;
+    let mut bytes = Vec::new();
+    f.take(to.saturating_sub(from))
+        .read_to_end(&mut bytes)
+        .map_err(io_err(&path))?;
+    Ok(parse_lines(&String::from_utf8_lossy(&bytes)))
+}
+
+/// Bytes before a cut-off that its check covers.
+const CUTOFF_WINDOW: u64 = 4096;
+
+/// The bytes of the run log just before `end`; `None` when the log is
+/// shorter than `end`. A missing log is empty.
+fn window_before(data_dir: &Path, end: u64) -> Result<Option<Vec<u8>>, IntakeError> {
+    let path = journal_path(data_dir);
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((end == 0).then(Vec::new));
+        }
+        Err(e) => return Err(io_err(&path)(e)),
+    };
+    let len = f.metadata().map_err(io_err(&path))?.len();
+    if end > len {
+        return Ok(None);
+    }
+    let start = end.saturating_sub(CUTOFF_WINDOW);
+    f.seek(SeekFrom::Start(start)).map_err(io_err(&path))?;
+    let mut bytes = Vec::new();
+    f.take(end - start)
+        .read_to_end(&mut bytes)
+        .map_err(io_err(&path))?;
+    Ok(Some(bytes))
+}
+
+/// The cut-off a digest prints for the run log read up to `end` (a
+/// position after a whole line): the position and a check over the bytes
+/// before it, for example `18342-3fa9c2d1`. The check tells a cut-off of
+/// this log from a typed, guessed or stale one.
+pub(crate) fn cutoff_at(data_dir: &Path, end: u64) -> Result<String, IntakeError> {
+    let window = window_before(data_dir, end)?.unwrap_or_default();
+    let sum = kontor_facts::sha256_hex(&window);
+    Ok(format!("{end}-{}", sum.get(..8).unwrap_or(&sum)))
+}
+
+/// Check a cut-off given back by the person or the session against the run
+/// log and the position the last read digest ended at (`marked`); its
+/// position when it is one a digest of this log printed, at or after
+/// `marked`, with the position to read from (`marked`, or the start when
+/// the log no longer reaches it). Otherwise the reason, which says where to
+/// get a good one.
+pub(crate) fn check_cutoff(data_dir: &Path, text: &str, marked: u64) -> Result<(u64, u64), String> {
+    let marked = match window_before(data_dir, marked) {
+        Ok(Some(w)) if marked == 0 || w.last() == Some(&b'\n') => marked,
+        _ => 0,
+    };
+    let again = "show the digest again and give its read_until line";
+    let t = text.trim();
+    let parsed = t.split_once('-').and_then(|(pos, sum)| {
+        let ok = !pos.is_empty()
+            && pos.len() <= 20
+            && pos.bytes().all(|b| b.is_ascii_digit())
+            && sum.len() == 8
+            && sum.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        ok.then(|| pos.parse::<u64>().ok().map(|p| (p, sum)))
+            .flatten()
+    });
+    let Some((end, sum)) = parsed else {
+        return Err(format!(
+            "`{}` is not a cut-off: it looks like 18342-3fa9c2d1; {again}",
+            kontor_facts::one_line(&t.chars().take(40).collect::<String>())
+        ));
+    };
+    let window = match window_before(data_dir, end) {
+        Ok(Some(w)) => w,
+        Ok(None) => {
+            return Err(format!(
+                "cut-off {t} lies beyond the end of the run log, so no digest of this data folder printed it; {again}"
+            ));
+        }
+        Err(e) => return Err(format!("the run log could not be read: {e}")),
+    };
+    let whole_line = end == 0 || window.last() == Some(&b'\n');
+    let own = kontor_facts::sha256_hex(&window);
+    if !whole_line || own.get(..8) != Some(sum) {
+        return Err(format!(
+            "cut-off {t} does not match the run log (not printed by a digest of this data folder, or the log was replaced); {again}"
+        ));
+    }
+    if end < marked {
+        return Err(format!(
+            "cut-off {t} is from a digest older than the one last marked read; nothing up to it is left to act on; {again}"
+        ));
+    }
+    Ok((marked, end))
+}
+
 fn parse_lines(text: &str) -> Journal {
     let mut j = Journal::default();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {

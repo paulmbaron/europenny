@@ -15,7 +15,7 @@ use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
-use crate::context::{BankCache, Ctx, Settings};
+use crate::context::{BankCache, Ctx, ServerRun, Settings};
 use crate::error::McpError;
 use crate::tools::{
     INSTRUCTIONS, ToolDef, ToolOutput, call_tool, listed_tool_definitions, tool_definitions,
@@ -27,6 +27,7 @@ use crate::tools::{
 pub struct KontorServer {
     settings: Arc<Settings>,
     cache: Arc<BankCache>,
+    run: Arc<ServerRun>,
 }
 
 impl KontorServer {
@@ -35,6 +36,7 @@ impl KontorServer {
         KontorServer {
             settings: Arc::new(settings),
             cache: Arc::new(BankCache::new()),
+            run: Arc::new(ServerRun::new()),
         }
     }
 
@@ -48,10 +50,9 @@ impl KontorServer {
         to_tools(tool_definitions())
     }
 
-    /// The tools this server lists: without the writing tools when it runs
-    /// read-only.
+    /// The tools this server lists: those of its profile.
     pub fn listed_tools(&self) -> Vec<Tool> {
-        to_tools(listed_tool_definitions(self.settings.read_only))
+        to_tools(listed_tool_definitions(self.settings.profile))
     }
 
     /// Run one call with the local date as `as_of` (the person's day) and
@@ -66,6 +67,7 @@ impl KontorServer {
             today: chrono::Local::now().date_naive(),
             now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
             cache: &self.cache,
+            run: &self.run,
         };
         call_tool(&ctx, name, args)
     }
@@ -202,14 +204,17 @@ mod tests {
         // Read-only servers list 13: the six writing tools are hidden.
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 19);
-        settings.read_only = true;
-        let listed = KontorServer::new(settings).listed_tools();
+        settings.profile = crate::context::ToolProfile::ReadOnly;
+        let listed = KontorServer::new(settings.clone()).listed_tools();
         assert_eq!(listed.len(), 13);
         assert!(
             listed
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
+        // Unattended servers list the 16 of the unattended run.
+        settings.profile = crate::context::ToolProfile::Unattended;
+        assert_eq!(KontorServer::new(settings).listed_tools().len(), 16);
         let ov = tools.iter().find(|t| t.name == "overview").unwrap();
         assert_eq!(ov.annotations.as_ref().unwrap().read_only_hint, Some(true));
         assert_eq!(ov.input_schema["type"], "object");

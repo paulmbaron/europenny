@@ -395,6 +395,9 @@ pub struct BulkReview {
     /// Unreviewed sheets outside the scope (filed earlier, or not by
     /// kontor), left alone: id and path.
     pub older: Vec<(String, String)>,
+    /// Unreviewed sheets filed after the digest's cut-off, left alone: no
+    /// digest the person saw showed them. Id and path.
+    pub later: Vec<(String, String)>,
     /// Run log lines that were not written; the reviews stand.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -402,6 +405,15 @@ pub struct BulkReview {
 
 /// Names listed at most for the sheets outside the scope.
 const OLDER_LISTED: usize = 10;
+
+fn list_ids(s: &mut String, ids: &[(String, String)]) {
+    for (id, _) in ids.iter().take(OLDER_LISTED) {
+        let _ = writeln!(s, "  {id}");
+    }
+    if ids.len() > OLDER_LISTED {
+        let _ = writeln!(s, "  ... {} more", ids.len() - OLDER_LISTED);
+    }
+}
 
 impl BulkReview {
     pub fn render_text(&self) -> String {
@@ -424,15 +436,18 @@ impl BulkReview {
         if !self.older.is_empty() {
             let _ = writeln!(
                 s,
-                "left alone, not in the last digest ({}); `kontor intake review --all-clean --include-older` takes them too:",
+                "left alone, filed before the last read digest ({}); `kontor intake review --all-clean --include-older` takes them too:",
                 self.older.len()
             );
-            for (id, _) in self.older.iter().take(OLDER_LISTED) {
-                let _ = writeln!(s, "  {id}");
-            }
-            if self.older.len() > OLDER_LISTED {
-                let _ = writeln!(s, "  ... {} more", self.older.len() - OLDER_LISTED);
-            }
+            list_ids(&mut s, &self.older);
+        }
+        if !self.later.is_empty() {
+            let _ = writeln!(
+                s,
+                "left alone, filed after the digest's cut-off ({}); show a new digest to see them:",
+                self.later.len()
+            );
+            list_ids(&mut s, &self.later);
         }
         for w in &self.warnings {
             let _ = writeln!(s, "{}", kontor_facts::one_line(&format!("warning: {w}")));
@@ -505,29 +520,35 @@ fn not_clean(sheet: &Sheet, report: &Report, today: NaiveDate) -> Vec<String> {
     out
 }
 
-/// Mark reviewed, on `today`, the unreviewed sheets filed since the digest
-/// was last read (the ones the person just saw; with `include_older` every
-/// unreviewed sheet) that have no error, conflict, warning or `unknown`
-/// value and whose originals are all present with their recorded SHA-256;
-/// under one lock with one journal line per sheet. The answer lists the
-/// others with the reason, and the sheets outside the scope. Only after the
-/// person approved the digest that lists these sheets.
+/// Mark reviewed, on `today`, the unreviewed sheets of the digest whose
+/// cut-off is `until` (its `read_until` line): those filed since the digest
+/// was last read up to that cut-off (with `include_older` also those filed
+/// before the last read), that have no error, conflict, warning or
+/// `unknown` value and whose originals are all present with their recorded
+/// SHA-256; under one lock with one journal line per sheet. A sheet filed
+/// after the cut-off is never touched. The answer lists the others with the
+/// reason, and the sheets outside the scope. Only after the person approved
+/// the digest that lists these sheets; refused, with nothing changed, when
+/// the cut-off is malformed, not of this run log, beyond its end or older
+/// than the digest last marked read.
 pub fn review_all_clean(
     cfg: &IntakeConfig,
     today: NaiveDate,
+    until: &str,
     include_older: bool,
 ) -> Result<BulkReview, IntakeError> {
     let root = cfg.require_data()?;
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
     let report = base.check();
-    let (recent, scope) = crate::digest::filed_since_marker(root)?;
+    let covered = crate::digest::covered_by(root, until)?;
+    let recent = covered.recent;
     let mut out = BulkReview {
         on: Some(today),
         scope: if include_older {
-            "unreviewed, older ones included".to_string()
+            format!("unreviewed up to {}, older ones included", until.trim())
         } else {
-            scope
+            covered.label
         },
         ..BulkReview::default()
     };
@@ -539,6 +560,12 @@ pub fn review_all_clean(
     unreviewed.sort_by(|a, b| a.id.cmp(&b.id));
     let ids: Vec<&str> = unreviewed.iter().map(|s| s.id.as_str()).collect();
     for sheet in unreviewed {
+        // Written (again) after the cut-off: what the digest showed may
+        // not be what is there now.
+        if covered.later.contains(&sheet.id) {
+            out.later.push((sheet.id.clone(), sheet.path.clone()));
+            continue;
+        }
         if !include_older && !recent.contains(&sheet.id) {
             out.older.push((sheet.id.clone(), sheet.path.clone()));
             continue;
@@ -649,7 +676,7 @@ mod tests {
         let held = WriteLock::acquire(root, Some("x")).unwrap();
         let before = tree_digest(root);
         // The bulk review too: one lock for all its edits.
-        let e = review_all_clean(&cfg, d("2026-12-04"), true).unwrap_err();
+        let e = review_all_clean(&cfg, d("2026-12-04"), "0-e3b0c442", true).unwrap_err();
         assert!(matches!(e, IntakeError::Busy(_)), "{e}");
         assert_eq!(tree_digest(root), before);
         let e = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap_err();

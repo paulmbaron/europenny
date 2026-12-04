@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::SystemTime;
 
@@ -26,15 +27,93 @@ pub struct Settings {
     pub user_aliases: Vec<String>,
     /// Name of the inbox folder inside the data folder.
     pub inbox_dir: String,
-    /// Hide and refuse the tools that change files or the store.
-    pub read_only: bool,
+    /// Which tools the server offers ([`crate::tools::PROFILE_TABLE`]).
+    pub profile: ToolProfile,
+    /// Most sheets `sheet_write` files in one server run under the
+    /// unattended profile.
+    pub run_limit: usize,
     /// Largest original a write files, in MB.
     pub max_original_mb: u64,
 }
 
+/// Sheets one unattended server run files at most, unless configured.
+pub const DEFAULT_RUN_LIMIT: usize = 20;
+
+/// Which tools a server offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolProfile {
+    /// Every tool.
+    #[default]
+    Full,
+    /// The tools that only read; the digest without `mark_read`.
+    ReadOnly,
+    /// What an unattended intake run needs: reading, checking, writing
+    /// sheets (up to the run limit), pulling and noting; never reviewing,
+    /// acknowledging, recovering or marking the digest read.
+    Unattended,
+}
+
+impl ToolProfile {
+    /// The name on the command line: `full`, `read-only`, `unattended`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolProfile::Full => "full",
+            ToolProfile::ReadOnly => "read-only",
+            ToolProfile::Unattended => "unattended",
+        }
+    }
+
+    /// The profile of a command line name.
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            ToolProfile::Full,
+            ToolProfile::ReadOnly,
+            ToolProfile::Unattended,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == s.trim())
+    }
+}
+
+/// What lasts for one server run: the sheets written in it, against the
+/// unattended profile's run limit.
+#[derive(Debug, Default)]
+pub struct ServerRun {
+    sheet_writes: AtomicUsize,
+}
+
+impl ServerRun {
+    /// A run with nothing written yet.
+    pub fn new() -> Self {
+        ServerRun::default()
+    }
+
+    /// Reserve one sheet write under `limit`: false when the run has used
+    /// it up. Give it back with [`ServerRun::release`] when the write fails.
+    pub fn reserve(&self, limit: usize) -> bool {
+        self.sheet_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    /// Give back a reservation whose write did not happen.
+    pub fn release(&self) {
+        let _ = self
+            .sheet_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// Sheets written in this run so far.
+    pub fn written(&self) -> usize {
+        self.sheet_writes.load(Ordering::SeqCst)
+    }
+}
+
 impl Settings {
     /// Defaults: the store at `<data>/_kontor/kontor.db`, sheets in `akten`,
-    /// the inbox `eingang`, read-write.
+    /// the inbox `eingang`, the full profile.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         Settings {
@@ -43,7 +122,8 @@ impl Settings {
             sheets_dir: "akten".to_string(),
             user_aliases: Vec::new(),
             inbox_dir: "eingang".to_string(),
-            read_only: false,
+            profile: ToolProfile::Full,
+            run_limit: DEFAULT_RUN_LIMIT,
             max_original_mb: kontor_intake::DEFAULT_MAX_ORIGINAL_MB,
         }
     }
@@ -83,6 +163,8 @@ pub struct Ctx<'a> {
     pub now: String,
     /// Bank data kept between calls.
     pub cache: &'a BankCache,
+    /// What lasts for the server run: the sheets written in it.
+    pub run: &'a ServerRun,
 }
 
 /// What identifies the state of the store file: path, size, modification
@@ -347,6 +429,7 @@ pub(crate) mod testutil {
     pub struct Env {
         pub settings: Settings,
         pub cache: BankCache,
+        pub run: super::ServerRun,
         _tmp: tempfile::TempDir,
     }
 
@@ -357,6 +440,7 @@ pub(crate) mod testutil {
                 today: d("2026-12-04"),
                 now: "2026-12-04T08:00:00Z".to_string(),
                 cache: &self.cache,
+                run: &self.run,
             }
         }
     }
@@ -401,6 +485,7 @@ pub(crate) mod testutil {
         Env {
             settings,
             cache: BankCache::new(),
+            run: crate::context::ServerRun::new(),
             _tmp: tmp,
         }
     }
@@ -413,6 +498,7 @@ pub(crate) mod testutil {
         Env {
             settings,
             cache: BankCache::new(),
+            run: crate::context::ServerRun::new(),
             _tmp: tmp,
         }
     }
@@ -422,6 +508,33 @@ pub(crate) mod testutil {
 mod tests {
     use super::testutil::*;
     use super::*;
+
+    #[test]
+    fn a_server_run_counts_sheet_writes_up_to_the_limit() {
+        let run = ServerRun::new();
+        assert!(run.reserve(2) && run.reserve(2));
+        assert!(!run.reserve(2));
+        assert_eq!(run.written(), 2);
+        run.release();
+        assert_eq!(run.written(), 1);
+        assert!(run.reserve(2));
+        // Concurrent reservations never pass the limit.
+        let run = Arc::new(ServerRun::new());
+        let granted: usize = (0..8)
+            .map(|_| {
+                let r = Arc::clone(&run);
+                std::thread::spawn(move || (0..10).filter(|_| r.reserve(20)).count())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .sum();
+        assert_eq!(granted, 20);
+        assert!(!run.reserve(0));
+        let empty = ServerRun::new();
+        empty.release();
+        assert_eq!(empty.written(), 0);
+    }
 
     #[test]
     fn settings_defaults_and_config() {
@@ -437,7 +550,8 @@ mod tests {
         assert_eq!(cfg.sheets_dir(), "papiere");
         assert_eq!(cfg.user_aliases(), ["Anna".to_string()]);
         assert_eq!(s.inbox_dir, "eingang");
-        assert!(!s.read_only);
+        assert_eq!(s.profile, ToolProfile::Full);
+        assert_eq!(s.run_limit, DEFAULT_RUN_LIMIT);
         s.inbox_dir = "inbox".into();
         let ic = s.intake();
         assert_eq!(ic.inbox_path(), Path::new("data").join("inbox"));
@@ -468,6 +582,7 @@ mod tests {
             today: d("2026-12-04"),
             now: String::new(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         assert!(ctx.bank().err().unwrap().contains("is not a file"));
     }
@@ -554,6 +669,7 @@ mod tests {
             today: d("2026-12-04"),
             now: String::new(),
             cache: &cache,
+            run: &crate::context::ServerRun::new(),
         };
         assert!(ctx.facts().err().unwrap().contains("data folder not found"));
     }

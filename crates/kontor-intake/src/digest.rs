@@ -18,7 +18,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::IntakeConfig;
 use crate::error::{IntakeError, io_err};
-use crate::journal::{JournalEntry, now_stamp, read_journal_since};
+use crate::journal::{
+    JournalEntry, check_cutoff, cutoff_at, now_stamp, read_journal_between, read_journal_since,
+};
 use crate::lock::WriteLock;
 
 /// The marker of the last digest read, relative to the data folder.
@@ -96,18 +98,17 @@ pub struct Digest {
     pub filed_total: usize,
     pub inbox_files: usize,
     pub unreviewed: usize,
-    /// The newest run log entry this digest covers; [`mark_read`] records it.
-    pub read_until: Option<String>,
+    /// The cut-off of this digest: where it read the run log to, with a
+    /// check (`18342-3fa9c2d1`). [`mark_read`] and the bulk review take it
+    /// back and act only on what lies at or before it.
+    pub read_until: String,
+    /// Sheets filed since the digest was last read, up to the cut-off: what
+    /// a bulk review with this cut-off considers.
+    pub covers_filed: usize,
+    /// The newest run log entry this digest covers.
+    pub newest_entry: Option<String>,
     /// Run log lines that could not be read (a torn last line).
     pub journal_unreadable: usize,
-    /// Where the run log ended when it was read; [`mark_read`] keeps it, so
-    /// the next digest reads only what came after.
-    #[serde(skip)]
-    pub(crate) journal_end: u64,
-    /// Inbox notes on files still in the inbox; [`mark_read`] carries them
-    /// over, so they show until the file is filed.
-    #[serde(skip)]
-    pub(crate) open_notes: Vec<NoteLine>,
 }
 
 /// A note on an inbox file, as the marker carries it over.
@@ -188,6 +189,12 @@ impl Digest {
             plural(self.inbox_files, "file", "files"),
             plural(self.unreviewed, "sheet", "sheets")
         );
+        let _ = writeln!(
+            s,
+            "read_until: {} ({} filed since the last read; give it as until to mark this digest read or review its clean sheets)",
+            self.read_until,
+            plural(self.covers_filed, "sheet", "sheets")
+        );
         if self.journal_unreadable > 0 {
             let _ = writeln!(
                 s,
@@ -221,17 +228,14 @@ fn marker(data_dir: &Path) -> Option<Marker> {
     serde_json::from_str(&text).ok()
 }
 
-/// The sheets the run log shows filed since the last digest that was read
-/// (all it shows when none was read), oldest first, and how that bound
-/// reads in an answer.
-pub(crate) fn filed_since_marker(data_dir: &Path) -> Result<(Vec<String>, String), IntakeError> {
-    let m = marker(data_dir);
-    let (j, _) = read_journal_since(data_dir, m.as_ref().map_or(0, |m| m.offset))?;
+/// The sheets these run log entries show filed (after the marker's time
+/// when one is given), oldest first, each once.
+fn filed_ids(entries: &[JournalEntry], after: Option<&str>) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    for e in j.entries.iter().filter(|e| {
+    for e in entries.iter().filter(|e| {
         e.op == "sheet_write"
             && e.outcome.starts_with("ok")
-            && m.as_ref().is_none_or(|m| e.time > m.read_until)
+            && after.is_none_or(|t| e.time.as_str() > t)
     }) {
         for id in &e.ids {
             if !ids.contains(id) {
@@ -239,14 +243,78 @@ pub(crate) fn filed_since_marker(data_dir: &Path) -> Result<(Vec<String>, String
             }
         }
     }
+    ids
+}
+
+/// What a digest's cut-off covers, for the bulk review.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Covered {
+    /// Sheets filed since the digest was last read, up to the cut-off.
+    pub recent: Vec<String>,
+    /// Sheets filed after the cut-off: no digest the person saw showed them.
+    pub later: Vec<String>,
+    /// How the bound reads in an answer.
+    pub label: String,
+}
+
+fn refused(reason: String) -> IntakeError {
+    IntakeError::Refused(vec![reason])
+}
+
+/// Check the cut-off `until` (a digest's `read_until`) and list what it
+/// covers. Refused when it is malformed, not of this run log, beyond its
+/// end or older than the digest last marked read.
+pub(crate) fn covered_by(data_dir: &Path, until: &str) -> Result<Covered, IntakeError> {
+    let m = marker(data_dir);
+    let (from, end) =
+        check_cutoff(data_dir, until, m.as_ref().map_or(0, |m| m.offset)).map_err(refused)?;
+    let j = read_journal_between(data_dir, from, end)?;
+    let recent = filed_ids(&j.entries, m.as_ref().map(|m| m.read_until.as_str()));
+    let (after, _) = read_journal_since(data_dir, end)?;
+    let later = filed_ids(&after.entries, None);
     let label = match &m {
         Some(m) => format!(
-            "filed since the digest was last read ({})",
-            m.read_until.get(..16).unwrap_or(&m.read_until)
+            "filed since the digest was last read ({}) up to {}",
+            m.read_until.get(..16).unwrap_or(&m.read_until),
+            until.trim()
         ),
-        None => "filed by kontor (no digest read yet)".to_string(),
+        None => format!(
+            "filed by kontor up to {} (no digest read yet)",
+            until.trim()
+        ),
     };
-    Ok((ids, label))
+    Ok(Covered {
+        recent,
+        later,
+        label,
+    })
+}
+
+/// The inbox notes still open: the newest note per file still in the
+/// inbox, from these run log entries first, then the carried ones.
+fn open_notes(root: &Path, entries: &[JournalEntry], carried: Vec<NoteLine>) -> Vec<NoteLine> {
+    let mut noted: HashSet<String> = HashSet::new();
+    let mut open: Vec<NoteLine> = Vec::new();
+    let new_notes = entries
+        .iter()
+        .rev()
+        .filter(|e| e.op == "inbox_note")
+        .filter_map(|e| {
+            e.paths.first().map(|p| NoteLine {
+                path: p.clone(),
+                detail: e.detail.clone().unwrap_or_else(|| "noted".into()),
+            })
+        });
+    for n in new_notes.chain(carried) {
+        let Ok(segs) = crate::safety::plain_segments(&n.path) else {
+            continue;
+        };
+        let abs = segs.iter().fold(root.to_path_buf(), |a, s| a.join(s));
+        if abs.is_file() && noted.insert(n.path.clone()) {
+            open.push(n);
+        }
+    }
+    open
 }
 
 /// The facts a filed line shows: by the vocabulary's kind, amounts first,
@@ -387,28 +455,8 @@ pub fn digest(
         .filter(|f| f.kind == FindingKind::Original && f.severity != Severity::Info)
         .map(|f| one_line(&format!("{}: {}", f.sheet, f.message)))
         .collect();
-    let mut noted: HashSet<String> = HashSet::new();
-    let mut open_notes: Vec<NoteLine> = Vec::new();
-    let new_notes = journal
-        .entries
-        .iter()
-        .rev()
-        .filter(|e| e.op == "inbox_note")
-        .filter_map(|e| {
-            e.paths.first().map(|p| NoteLine {
-                path: p.clone(),
-                detail: e.detail.clone().unwrap_or_else(|| "noted".into()),
-            })
-        });
-    for n in new_notes.chain(carried) {
-        let Ok(segs) = crate::safety::plain_segments(&n.path) else {
-            continue;
-        };
-        let abs = segs.iter().fold(root.to_path_buf(), |a, s| a.join(s));
-        if abs.is_file() && noted.insert(n.path.clone()) {
-            unread.push(one_line(&format!("{}: {}", n.path, n.detail)));
-            open_notes.push(n);
-        }
+    for n in open_notes(root, &journal.entries, carried) {
+        unread.push(one_line(&format!("{}: {}", n.path, n.detail)));
     }
 
     // Leftovers of an interrupted write or pull.
@@ -528,12 +576,25 @@ pub fn digest(
     let inbox_files = crate::inbox::list_inbox(cfg, &base)
         .map(|l| l.total_files)
         .unwrap_or(0);
-    let read_until = journal
+    let newest_entry = journal
         .entries
         .iter()
         .map(|e| e.time.clone())
         .max()
         .or_else(|| m.as_ref().map(|m| m.read_until.clone()));
+    // What the cut-off covers for a bulk review: filed since the last read.
+    let covers_filed = match (&opts.since, &m) {
+        (Since::Last, _) => filed.len(),
+        (Since::Date(_), Some(m)) => {
+            let from = if m.offset <= journal_end { m.offset } else { 0 };
+            filed_ids(
+                &read_journal_between(root, from, journal_end)?.entries,
+                Some(&m.read_until),
+            )
+            .len()
+        }
+        (Since::Date(_), None) => filed_ids(&journal.entries, None).len(),
+    };
     Ok(Digest {
         as_of: opts.as_of,
         since: since_label,
@@ -546,39 +607,57 @@ pub fn digest(
             .iter()
             .filter(|s| !s.reviewed.is_reviewed())
             .count(),
-        read_until,
+        read_until: cutoff_at(root, journal_end)?,
+        covers_filed,
+        newest_entry,
         journal_unreadable: journal.unreadable,
-        journal_end,
-        open_notes,
     })
 }
 
 /// What [`mark_read`] recorded.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MarkRead {
+    /// The cut-off that was marked read.
     pub read_until: String,
+    /// Sheets filed since the previous read up to it.
+    pub filed: usize,
     /// A run log line that was not written; the marker stands.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
 }
 
-/// Advance the marker to the digest's [`Digest::read_until`] (now when the
-/// log was empty) and where it read the run log to: the next digest with
-/// [`Since::Last`] lists only what was filed after it and reads only the
-/// log written since. The digest's open inbox notes are carried over.
-pub fn mark_read(cfg: &IntakeConfig, digest: &Digest) -> Result<MarkRead, IntakeError> {
+/// Mark read the digest whose cut-off is `until` (its `read_until` line):
+/// the marker moves to that point of the run log, so the next digest with
+/// [`Since::Last`] lists only what was filed after it, even when more was
+/// filed between that digest and this call. The inbox notes open at that
+/// point are carried over. Refused, with nothing changed, when the cut-off
+/// is malformed, not of this run log, beyond its end or older than the
+/// digest last marked read.
+pub fn mark_read(cfg: &IntakeConfig, until: &str) -> Result<MarkRead, IntakeError> {
     let root = cfg.require_data()?;
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
-    let until = digest.read_until.clone().unwrap_or_else(now_stamp);
+    let old = marker(root);
+    let (from, end) =
+        check_cutoff(root, until, old.as_ref().map_or(0, |m| m.offset)).map_err(refused)?;
+    let j = read_journal_between(root, from, end)?;
+    let after = old.as_ref().map(|m| m.read_until.clone());
+    let filed = filed_ids(&j.entries, after.as_deref()).len();
+    let newest = j
+        .entries
+        .iter()
+        .map(|e| e.time.clone())
+        .max()
+        .or(after)
+        .unwrap_or_else(now_stamp);
+    let carried = old.map(|m| m.notes).unwrap_or_default();
+    let until = until.trim().to_string();
     let m = Marker {
-        read_until: until.clone(),
+        read_until: newest,
         marked_at: now_stamp(),
-        offset: digest.journal_end,
-        notes: digest
-            .open_notes
-            .iter()
+        offset: end,
+        notes: open_notes(root, &j.entries, carried)
+            .into_iter()
             .take(MAX_CARRIED_NOTES)
-            .cloned()
             .collect(),
     };
     let path = root.join(MARKER_FILE);
@@ -599,6 +678,7 @@ pub fn mark_read(cfg: &IntakeConfig, digest: &Digest) -> Result<MarkRead, Intake
     .collect();
     Ok(MarkRead {
         read_until: until,
+        filed,
         warnings,
     })
 }
@@ -697,6 +777,149 @@ pub(crate) mod tests {
         g.needs_you.iter().find(|s| s.title == title)
     }
 
+    /// The run log position of a cut-off.
+    fn position(cutoff: &str) -> usize {
+        cutoff.split('-').next().unwrap().parse().unwrap()
+    }
+
+    const LATE: &str = "2026-12-01-beispiel-tv-rechnung";
+
+    /// File one more clean sheet after the scenario's three.
+    fn file_late(cfg: &IntakeConfig) {
+        let root = cfg.require_data().unwrap();
+        put(
+            &root.join("eingang/2026-12-01-tv-rechnung.pdf"),
+            b"%PDF synthetic tv invoice December",
+        );
+        let draft = tv_draft()
+            .replace(TV, LATE)
+            .replace("subscription confirmation", "subscription invoice")
+            .replace("type: confirmation", "type: invoice")
+            .replace("doc_date: 2026-11-26", "doc_date: 2026-12-01");
+        let o = vec!["eingang/2026-12-01-tv-rechnung.pdf".to_string()];
+        write_sheet(
+            cfg,
+            &WriteRequest {
+                draft: &draft,
+                vault: None,
+                originals: &o,
+                create_vault: false,
+            },
+            d(TODAY),
+        )
+        .unwrap_or_else(|e| panic!("{}", e.render_text()));
+    }
+
+    /// Round 8, item 1: digest A and B, file C, bulk review and mark read
+    /// with the first digest's cut-off: C is never touched and shows in the
+    /// next digest. Older, malformed and future cut-offs are refused.
+    #[test]
+    fn bulk_review_and_mark_read_act_only_up_to_the_digest_seen() {
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        let seen = digest(&cfg, &opts(), &[]).unwrap();
+        let text = seen.render_text();
+        assert!(
+            text.contains(&format!(
+                "read_until: {} (3 sheets filed since the last read",
+                seen.read_until
+            )),
+            "{text}"
+        );
+        let json = serde_json::to_value(seen.capped()).unwrap();
+        assert_eq!(json["read_until"], seen.read_until.as_str());
+        assert_eq!(json["covers_filed"], 3);
+        file_late(&cfg);
+        let newer = digest(&cfg, &opts(), &[]).unwrap();
+        assert_eq!(newer.covers_filed, 4);
+        assert!(position(&newer.read_until) > position(&seen.read_until));
+        // The bulk review with the first digest's cut-off: TV is reviewed,
+        // the late clean sheet is left alone as filed after it.
+        let b = crate::review::review_all_clean(&cfg, d(TODAY), &seen.read_until, false).unwrap();
+        assert_eq!(b.reviewed.len(), 1, "{b:?}");
+        assert_eq!(b.reviewed[0].0, TV);
+        assert_eq!(b.later.len(), 1, "{b:?}");
+        assert_eq!(b.later[0].0, LATE);
+        assert!(
+            b.render_text().contains("filed after the digest's cut-off"),
+            "{}",
+            b.render_text()
+        );
+        let base = cfg.load_base().unwrap();
+        let late = crate::review::find_sheet(&base, LATE).unwrap();
+        assert!(!late.reviewed.is_reviewed());
+        // Even with older sheets included the late one stays.
+        let b = crate::review::review_all_clean(&cfg, d(TODAY), &seen.read_until, true).unwrap();
+        assert!(b.reviewed.is_empty(), "{b:?}");
+        assert_eq!(b.later.len(), 1, "{b:?}");
+        // Marked read up to the first digest: the late sheet is still new.
+        let marked = mark_read(&cfg, &seen.read_until).unwrap();
+        assert_eq!(marked.filed, 3);
+        let next = digest(&cfg, &opts(), &[]).unwrap();
+        let ids: Vec<&str> = next.filed.iter().map(|f| f.id.as_str()).collect();
+        assert_eq!(ids, [LATE], "{}", next.render_text());
+        assert_eq!(next.covers_filed, 1);
+        // The newer digest is still good; the first is older than the mark
+        // once the newer one is marked read.
+        let b = crate::review::review_all_clean(&cfg, d(TODAY), &newer.read_until, false).unwrap();
+        assert_eq!(b.reviewed.len(), 1, "{b:?}");
+        assert_eq!(b.reviewed[0].0, LATE);
+        assert_eq!(mark_read(&cfg, &newer.read_until).unwrap().filed, 1);
+        let marker_before = std::fs::read(root.join(MARKER_FILE)).unwrap();
+        let journal_before = std::fs::read(root.join(crate::journal::JOURNAL_FILE)).unwrap();
+        let older = crate::review::review_all_clean(&cfg, d(TODAY), &seen.read_until, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            older.contains("older than the one last marked read"),
+            "{older}"
+        );
+        let older = mark_read(&cfg, &seen.read_until).unwrap_err().to_string();
+        assert!(
+            older.contains("older than the one last marked read"),
+            "{older}"
+        );
+        // Malformed, future and forged cut-offs.
+        let len = journal_before.len();
+        let refusals = [
+            ("", "is not a cut-off"),
+            ("2026-12-04T08:00:00Z", "is not a cut-off"),
+            ("12345", "is not a cut-off"),
+            ("12-ZZZZZZZZ", "is not a cut-off"),
+            (
+                &format!("{}-00000000", len + 100),
+                "beyond the end of the run log",
+            ),
+            (&format!("{}-00000000", len), "does not match the run log"),
+            (
+                &format!(
+                    "{}-{}",
+                    len - 3,
+                    &newer.read_until[newer.read_until.len() - 8..]
+                ),
+                "does not match the run log",
+            ),
+        ];
+        for (cut, why) in refusals {
+            let e = mark_read(&cfg, cut).unwrap_err().to_string();
+            assert!(e.contains(why), "{cut}: {e}");
+            assert!(e.contains("show the digest again"), "{cut}: {e}");
+            let e = crate::review::review_all_clean(&cfg, d(TODAY), cut, true)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(why), "{cut}: {e}");
+        }
+        // Nothing changed by any refusal.
+        assert_eq!(
+            std::fs::read(root.join(MARKER_FILE)).unwrap(),
+            marker_before
+        );
+        assert_eq!(
+            std::fs::read(root.join(crate::journal::JOURNAL_FILE)).unwrap(),
+            journal_before
+        );
+    }
+
     #[test]
     fn acceptance_pull_write_digest_review_mark_read() {
         let (data, _drop, cfg) = scenario();
@@ -737,7 +960,7 @@ pub(crate) mod tests {
             "{text}"
         );
         // The person approved: bulk review takes exactly the clean one.
-        let b = crate::review::review_all_clean(&cfg, d(TODAY), false).unwrap();
+        let b = crate::review::review_all_clean(&cfg, d(TODAY), &g.read_until, false).unwrap();
         assert_eq!(
             b.reviewed,
             vec![(TV.to_string(), format!("vertraege/akten/{TV}.md"))]
@@ -766,8 +989,9 @@ pub(crate) mod tests {
             1
         );
         // Marked read: nothing new is filed; what needs the person stays.
-        let marked = mark_read(&cfg, &g).unwrap();
-        assert_eq!(Some(marked.read_until), g.read_until);
+        let marked = mark_read(&cfg, &g.read_until).unwrap();
+        assert_eq!(marked.read_until, g.read_until);
+        assert_eq!(marked.filed, 3);
         assert!(marked.warnings.is_empty());
         let g2 = digest(&cfg, &opts(), &[]).unwrap();
         let text2 = g2.render_text();
@@ -858,7 +1082,10 @@ pub(crate) mod tests {
         let tv = crate::review::find_sheet(&base, TV).unwrap();
         let original = root.join(&tv.originals[0].file);
         let bytes = std::fs::read(&original).unwrap();
-        let review = |older: bool| crate::review::review_all_clean(&cfg, d(TODAY), older).unwrap();
+        let g0 = digest(&cfg, &opts(), &[]).unwrap();
+        let review = |until: &str, older: bool| {
+            crate::review::review_all_clean(&cfg, d(TODAY), until, older).unwrap()
+        };
         let why = |b: &crate::review::BulkReview| {
             b.skipped
                 .iter()
@@ -867,18 +1094,18 @@ pub(crate) mod tests {
                 .unwrap_or_default()
         };
         std::fs::write(&original, b"changed after filing").unwrap();
-        let b = review(false);
+        let b = review(&g0.read_until, false);
         assert!(b.reviewed.is_empty(), "{b:?}");
         assert!(why(&b).contains("changed after filing"), "{}", why(&b));
         std::fs::remove_file(&original).unwrap();
-        let b = review(false);
+        let b = review(&g0.read_until, false);
         assert!(b.reviewed.is_empty(), "{b:?}");
         assert!(why(&b).contains("is missing"), "{}", why(&b));
         std::fs::write(&original, &bytes).unwrap();
         // The digest was read: its sheets are older now and left alone.
         let g = digest(&cfg, &opts(), &[]).unwrap();
-        mark_read(&cfg, &g).unwrap();
-        let b = review(false);
+        mark_read(&cfg, &g.read_until).unwrap();
+        let b = review(&g.read_until, false);
         assert!(b.reviewed.is_empty() && b.skipped.is_empty(), "{b:?}");
         assert!(b.older.iter().any(|(id, _)| id == TV), "{b:?}");
         let text = b.render_text();
@@ -888,7 +1115,7 @@ pub(crate) mod tests {
             "{text}"
         );
         // Wider on request (command line only).
-        let b = review(true);
+        let b = review(&g.read_until, true);
         assert_eq!(b.reviewed, vec![(TV.to_string(), tv.path.clone())]);
         assert!(b.older.is_empty());
     }
@@ -903,13 +1130,13 @@ pub(crate) mod tests {
         crate::journal::note_inbox_file(&cfg, "eingang/unlesbar.pdf", "page 2 is unreadable")
             .unwrap();
         let g = digest(&cfg, &opts(), &[]).unwrap();
-        assert!(g.journal_end > 0);
-        mark_read(&cfg, &g).unwrap();
+        let end = position(&g.read_until);
+        assert!(end > 0);
+        mark_read(&cfg, &g.read_until).unwrap();
         // Damage everything before the marker's offset, line by line: a
         // digest since the last read never reads it.
         let p = root.join(crate::journal::JOURNAL_FILE);
         let bytes = std::fs::read(&p).unwrap();
-        let end = usize::try_from(g.journal_end).unwrap();
         let mut damaged: Vec<u8> = bytes[..end]
             .iter()
             .map(|b| if *b == b'\n' { b'\n' } else { b'#' })
