@@ -2,8 +2,9 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::model::{Fact, Sheet};
+use crate::model::{Fact, Scope, Sheet};
 use crate::report::{Finding, FindingKind, Severity, Side};
+use crate::vocab::{KeyReading, Vocabulary};
 
 /// Transitive supersession over sheet ids. Sheets that sit in a supersession loop are
 /// never counted as replaced: a loop is an error, and nothing disappears because of it.
@@ -106,15 +107,74 @@ impl<'a> Supersession<'a> {
 
 pub(crate) type Candidate<'a> = (&'a Sheet, &'a Fact);
 
-/// All facts of the given sheets grouped by key.
-pub(crate) fn group_by_key<'a>(sheets: &[&'a Sheet]) -> BTreeMap<&'a str, Vec<Candidate<'a>>> {
-    let mut by_key: BTreeMap<&str, Vec<Candidate<'_>>> = BTreeMap::new();
+/// The name each written key of one subject is compared under: the canonical
+/// key for an alias of the vocabulary, else the key as written.
+/// Also records which facts are document-scoped (see [`Vocabulary::scope_of`]).
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KeyNames {
+    renamed: HashMap<String, String>,
+    /// (sheet id, written key) of every document-scoped fact.
+    document: HashSet<(String, String)>,
+}
+
+impl KeyNames {
+    /// Read every key of `sheets` with `vocab` for `subject_type`.
+    pub(crate) fn new(sheets: &[&Sheet], vocab: &Vocabulary, subject_type: Option<&str>) -> Self {
+        let mut renamed = HashMap::new();
+        let mut document = HashSet::new();
+        for s in sheets {
+            for f in &s.facts {
+                let canonical = match vocab.read_key(&f.key, subject_type) {
+                    KeyReading::Alias { canonical } => {
+                        renamed.insert(f.key.clone(), canonical.clone());
+                        canonical
+                    }
+                    _ => f.key.clone(),
+                };
+                if vocab.scope_of(&canonical, f.scope, s.doc_type.as_deref()) == Scope::Document {
+                    document.insert((s.id.clone(), f.key.clone()));
+                }
+            }
+        }
+        KeyNames { renamed, document }
+    }
+
+    pub(crate) fn canonical<'a>(&'a self, key: &'a str) -> &'a str {
+        self.renamed.get(key).map_or(key, String::as_str)
+    }
+
+    /// True for a fact that is true only for its own document.
+    pub(crate) fn is_document(&self, c: &Candidate<'_>) -> bool {
+        !self.document.is_empty() && self.document.contains(&(c.0.id.clone(), c.1.key.clone()))
+    }
+}
+
+/// All facts of the given sheets grouped by the name they are compared under.
+pub(crate) fn group_by_key<'a>(
+    sheets: &[&'a Sheet],
+    names: &KeyNames,
+) -> BTreeMap<String, Vec<Candidate<'a>>> {
+    let mut by_key: BTreeMap<String, Vec<Candidate<'_>>> = BTreeMap::new();
     for s in sheets {
         for f in &s.facts {
-            by_key.entry(f.key.as_str()).or_default().push((s, f));
+            by_key
+                .entry(names.canonical(&f.key).to_string())
+                .or_default()
+                .push((s, f));
         }
     }
     by_key
+}
+
+/// `; written as `a` and `b`` when the sides used other names than `key`.
+fn written_as(key: &str, sides: &[&Candidate<'_>]) -> String {
+    let mut names: Vec<&str> = sides.iter().map(|c| c.1.key.as_str()).collect();
+    if names.iter().all(|n| *n == key) {
+        return String::new();
+    }
+    names.dedup();
+    let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    format!("; written as {}", quoted.join(" and "))
 }
 
 pub(crate) fn side(c: &Candidate<'_>) -> Side {
@@ -128,7 +188,7 @@ pub(crate) fn side(c: &Candidate<'_>) -> Side {
 
 /// Two facts agree when the values are equal and the units do not contradict. A fact
 /// without unit does not contradict one with a unit.
-fn agree(x: &Fact, y: &Fact) -> bool {
+pub(crate) fn agree(x: &Fact, y: &Fact) -> bool {
     x.value == y.value
         && match (&x.unit, &y.unit) {
             (Some(a), Some(b)) => a == b,
@@ -152,6 +212,68 @@ pub(crate) struct KeyResolution<'a> {
     pub competing: Vec<Candidate<'a>>,
     /// Set when only an `unknown` is current and the winner is the last known value.
     pub newer_unknown: Option<Candidate<'a>>,
+    /// For a document-scoped key: the values of the other documents
+    /// (superseded ones included), newest first.
+    pub earlier: Vec<Candidate<'a>>,
+    /// For a document-scoped key: documents of the winner's date that give
+    /// another value, with no supersession between them. Shown next to the
+    /// winner; no tie is broken silently.
+    pub same_date: Vec<Candidate<'a>>,
+}
+
+/// [`resolve_key`] with scopes: the standing (subject-scoped) facts of a key
+/// resolve as always. When the key has only document-scoped facts, a sheet
+/// replaced (through `supersedes`) by another sheet carrying the key never
+/// supplies the value; among the rest the newest `doc_date` wins and the
+/// others are `earlier`, never compared. Documents of that same date with
+/// other values are `same_date`.
+pub(crate) fn resolve_scoped<'a>(
+    cands: &[Candidate<'a>],
+    sup: &Supersession<'_>,
+    names: &KeyNames,
+) -> KeyResolution<'a> {
+    let standing: Vec<Candidate<'a>> = cands
+        .iter()
+        .filter(|c| !names.is_document(c))
+        .copied()
+        .collect();
+    if !standing.is_empty() {
+        return resolve_key(&standing, sup);
+    }
+    let replaced = |c: &Candidate<'_>| {
+        cands
+            .iter()
+            .any(|o| !std::ptr::eq(o.0, c.0) && sup.supersedes(&o.0.id, &c.0.id))
+    };
+    let newest_first = |a: &Candidate<'_>, b: &Candidate<'_>| {
+        (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id))
+    };
+    let (mut live, mut gone): (Vec<Candidate<'a>>, Vec<Candidate<'a>>) =
+        cands.iter().copied().partition(|c| !replaced(c));
+    live.sort_by(newest_first);
+    gone.sort_by(newest_first);
+    let winner = live.first().copied();
+    let mut same_date = Vec::new();
+    let mut earlier = Vec::new();
+    for c in live.into_iter().skip(1) {
+        match winner {
+            Some(w) if c.0.doc_date == w.0.doc_date && !agree(c.1, w.1) => same_date.push(c),
+            _ => earlier.push(c),
+        }
+    }
+    earlier.extend(gone);
+    earlier.sort_by(newest_first);
+    KeyResolution {
+        winner,
+        alive_known: winner
+            .filter(|w| !w.1.value.is_unknown())
+            .into_iter()
+            .collect(),
+        competing: Vec::new(),
+        newer_unknown: None,
+        earlier,
+        same_date,
+    }
 }
 
 pub(crate) fn resolve_key<'a>(
@@ -185,6 +307,8 @@ pub(crate) fn resolve_key<'a>(
             alive_known,
             competing,
             newer_unknown: None,
+            earlier: Vec::new(),
+            same_date: Vec::new(),
         };
     }
     // Only unknown values are current. For each, walk back along the supersession chain
@@ -218,12 +342,16 @@ pub(crate) fn resolve_key<'a>(
             alive_known,
             competing: Vec::new(),
             newer_unknown: Some(u),
+            earlier: Vec::new(),
+            same_date: Vec::new(),
         },
         None => KeyResolution {
             winner: alive.iter().max_by_key(|c| rank_of(c)).copied(),
             alive_known,
             competing: Vec::new(),
             newer_unknown: None,
+            earlier: Vec::new(),
+            same_date: Vec::new(),
         },
     }
 }
@@ -233,9 +361,20 @@ pub(crate) fn subject_findings(
     subject: &str,
     sheets: &[&Sheet],
     sup: &Supersession<'_>,
+    names: &KeyNames,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
-    for (key, cands) in group_by_key(sheets) {
+    for (key, cands) in group_by_key(sheets, names) {
+        let key = key.as_str();
+        // Document-scoped facts are true for their own document only: never
+        // compared across sheets, never beat or beaten.
+        let cands: Vec<Candidate<'_>> = cands
+            .into_iter()
+            .filter(|c| !names.is_document(c))
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
         let res = resolve_key(&cands, sup);
         let alive = &res.alive_known;
         for i in 0..alive.len() {
@@ -255,7 +394,10 @@ pub(crate) fn subject_findings(
                         key: Some(key.to_string()),
                         a: Some(side(a)),
                         b: Some(side(b)),
-                        message: "same value, but only one sheet gives a unit".to_string(),
+                        message: format!(
+                            "same value, but only one sheet gives a unit{}",
+                            written_as(key, &[a, b])
+                        ),
                     });
                     continue;
                 }
@@ -281,8 +423,9 @@ pub(crate) fn subject_findings(
                         a: Some(side(a)),
                         b: Some(side(b)),
                         message: format!(
-                            "{why}; same level ({}), no supersession; needs a decision",
-                            a.1.level
+                            "{why}; same level ({}), no supersession; needs a decision{}",
+                            a.1.level,
+                            written_as(key, &[a, b])
                         ),
                     });
                 } else {
@@ -297,8 +440,10 @@ pub(crate) fn subject_findings(
                         a: Some(side(w)),
                         b: Some(side(l)),
                         message: format!(
-                            "{why}; resolved in favour of the {} fact over the {} fact",
-                            w.1.level, l.1.level
+                            "{why}; resolved in favour of the {} fact over the {} fact{}",
+                            w.1.level,
+                            l.1.level,
+                            written_as(key, &[w, l])
                         ),
                     });
                 }
@@ -314,7 +459,10 @@ pub(crate) fn subject_findings(
                 key: Some(key.to_string()),
                 a: Some(side(u)),
                 b: Some(side(k)),
-                message: "a newer sheet says unknown; the last known value is kept".to_string(),
+                message: format!(
+                    "a newer sheet says unknown; the last known value is kept{}",
+                    written_as(key, &[u, k])
+                ),
             });
         }
     }
@@ -359,7 +507,7 @@ pub(crate) mod tests {
     fn run(sheets: &[Sheet]) -> Vec<Finding> {
         let sup = Supersession::new(sheets);
         let refs: Vec<&Sheet> = sheets.iter().collect();
-        subject_findings("s", &refs, &sup)
+        subject_findings("s", &refs, &sup, &KeyNames::default())
     }
 
     const A: &str = "2026-01-01-a-x";
@@ -490,7 +638,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         let r = resolve_key(&g["rate"], &sup);
         let w = r.winner.unwrap();
         assert_eq!(w.0.id, B);
@@ -533,7 +681,7 @@ pub(crate) mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, FindingKind::Conflict);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         assert_eq!(resolve_key(&g["rate"], &sup).alive_known.len(), 2);
         // Longer loop plus an outside sheet that replaces one of its members.
         let s = [
@@ -583,7 +731,7 @@ pub(crate) mod tests {
         assert_eq!(f[0].severity, Severity::Warning);
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         let r = resolve_key(&g["rate"], &sup);
         assert_eq!(r.winner.unwrap().0.id, A);
         assert_eq!(r.newer_unknown.unwrap().0.id, B);
@@ -598,7 +746,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
         let s2 = [
             sheet(A, &[], &["{key: k, value: 1, level: document}"]),
@@ -606,7 +754,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s2);
         let refs: Vec<&Sheet> = s2.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
         // Equal-level disagreement: latest wins and the other is competing.
         let s3 = [
@@ -615,7 +763,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s3);
         let refs: Vec<&Sheet> = s3.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         let r = resolve_key(&g["k"], &sup);
         assert_eq!(r.winner.unwrap().0.id, B);
         assert_eq!(r.competing.len(), 1);

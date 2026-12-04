@@ -7,8 +7,12 @@ The server speaks MCP over stdio through the official Rust SDK (`rmcp`, pinned t
 ## Run
 
 ```
-kontor mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--user-alias NAME ...]
+kontor mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--user-alias NAME ...] [--inbox eingang] [--read-only] [--max-original-mb 250]
 ```
+
+- `--read-only` hides `sheet_write`, `sheet_review`, `ack_finding` and `intake_recover` from `tools/list` and refuses them if called anyway. The default is read-write.
+- `--max-original-mb` is the largest original `sheet_write` files (default 250 MB); a larger one is refused with its size and the limit.
+- `--inbox` names the inbox folder inside the data folder (default `eingang`).
 
 - `--db` defaults to `<data>/_kontor/kontor.db`. A missing store is not an error: the bank tools say that no bank data has been imported. The server never creates the store.
 - A missing data folder does not stop the server: it warns on stderr, starts, and every tool returns the error `data folder not found: <path>`, so the session can tell the person.
@@ -36,21 +40,32 @@ Clients that take a JSON configuration (for example Claude Desktop):
 
 ## Tools
 
-All tools are read-only except `ack_finding`. Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
+All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review` and `intake_recover`. Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
 
 | Tool | Arguments | Returns |
 |---|---|---|
 | `overview` | `as_of` | Subjects, sheets, unreviewed sheets, unresolved conflicts, sheets with load issues; overdue and due-in-30-days deadlines with the next three; bank: latest booking, latest import, number of obligations, current findings by severity and the top five |
 | `subjects` | `filter` | One line per subject: key, counterparty, sheet count, open deadlines, conflicts, issues |
-| `subject` | `subject`, `as_of` | The subject card (below) |
+| `subject` | `subject`, `as_of`, `limit` (200) | The subject card (below). With `format: json`, at most `limit` facts per source sheet and `limit` earlier values per fact, and `truncated` (true when anything was left out) |
 | `deadlines` | `within_days` (30), `as_of` | Overdue and upcoming deadlines with subject and sheet, and a warning when sheets may be missing deadlines |
 | `findings` | `include_history`, `min_severity`, `as_of` | Current bank findings with their short ids; with `include_history` also past and acknowledged ones, the latter with their note |
 | `recurring` | `class`, `direction`, `filter` | One line per series: counterparty, cadence, latest amount (and its last change), class, who initiates, last and next date or `no booking since`; two-booking candidates. JSON: one compact object per series with the same fields and the series id, no occurrences |
 | `counterparty` | `text`, `from`, `to`, `limit` (12) | Count and sum per direction, then the most recent bookings |
 | `search` | `query`, `limit` (8) | Keyword hits in sheets (title, counterparty, subject, refs, facts, notes, body) and bank payees. All words must match within one item; umlauts fold both ways (`ä` and `ae`, `ß` and `ss`). A fact hit carries its level, `DISPUTED`, `[superseded]`, `(beaten by <level> <value>)`, `(replaced by <newer sheet>)`, `(the card keeps the value from <sheet>)` for an `unknown` that does not erase a known value, or `(same value as <sheet>)`; values that are not current rank last, then by hits and recency |
 | `ack_finding` | `id` (16 hex digits or a unique prefix of at least 4), `note` | Acknowledges a bank finding. Only to be called after the person confirmed the item is dealt with |
+| `inbox` | | Files in the inbox folder (one subfolder level), at most 50, oldest first, with the total: path, kind, size, date, SHA-256, `new` or `already filed as <sheet>`; likely page groups as a guess, in likely page order; HEIC flagged; leftovers of an interrupted write ("already filed, safe to clear", "not filed, will be moved back", "needs a look") with a pointer to `intake_recover` |
+| `intake_guide` | `subject_type` | Without `subject_type`: the filing procedure, the sheet fields, the three levels, the standard subject types and a synthetic example. With it: that type's standard keys (key, kind, cadence, one-line meaning) and the generic keys by name; a type outside the standard list gets the generic keys with meanings, not an error. Each answer says that keys and types outside the lists are fine when nothing fits, after reusing the subject's own keys, and stays under 3,000 characters. Only on request; the server instructions point to it |
+| `subject_suggest` | `counterparty`, `refs`, `subject` | Existing subjects with the reason (`equal name`, `similar name`, `ref <key> = <value>`, `same key`, `similar key`) and recurring bank series at that sender |
+| `sheet_check` | `draft`, `originals`, `vault`, `new_vault`, `as_of` | The verdict `sheet_write` will reach with the same arguments, without writing: errors, warnings, conflicts, overrides, keys read under their standard name, vocabulary notes, what kontor will set, where the originals go, and the bank cross-check of the draft's payment facts |
+| `sheet_write` | `draft`, `originals`, `vault`, `new_vault` | Files the sheet and its originals all or nothing (see `crates/kontor-intake/README.md`) |
+| `sheet_review` | `id`, `date` or `undo` | Sets `reviewed` to a date (default today) or back to `false`, editing that one line. Only after the person confirmed the facts. A date in the future or before the sheet's `doc_date` is refused |
+| `intake_recover` | | Repairs what an interrupted `sheet_write` left behind and reports what needs a look (see `crates/kontor-intake/README.md`, "Recovery"). Every `sheet_write` runs it first; with nothing to recover it changes nothing |
 
-Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500); a longer one is a tool error that names the argument and its length but does not repeat the value.
+Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500, `draft`: 20,000); list arguments to 20 entries of 256 characters (for `originals` the same 20 the CLI allows). A longer one is a tool error that names the argument and its length but does not repeat the value.
+
+No text answer is longer than about 8,000 characters: a longer one is cut at a line and ends `... N more; narrow with <argument>` (`filter`, `within_days`, `min_severity`, ...). `sheet_check` and `sheet_write` list at most 15 entries per section. JSON answers are never cut. Every value from a sheet or the bank is shown on one line: line breaks become ` / `, tabs and other control characters a space, so no value can start a line of an answer.
+
+The tool annotations mark `sheet_write`, `sheet_review` and `intake_recover` as destructive (they change existing files; a client may ask the person first) and `sheet_write` as not idempotent.
 
 ## The subject card
 
@@ -72,7 +87,7 @@ bank: no recurring series matches Beispiel Leasing GmbH or the refs; similar pay
 
 - First line: subject, counterparties, refs.
 - Facts are grouped by the sheet they come from. The sheet id is given once per group; the document date is added only when it differs from the date in the id. A group header carries `[UNREVIEWED]` for a draft sheet and the status when it is not `open`. Sheets that hold no current fact are listed on one `other sheets:` line. All facts are shown while the card stays within about 1,600 characters. Above that, facts are kept in this order until the budget is used: open questions (disputed facts and `unknown` values), facts at user or estimate level (and facts that beat one), payment facts, dates, then the rest alphabetically; a last line says `... N more facts (format json for all)`. The JSON card always has every fact.
-- A fact line is `key = value unit`. The level is shown only when it is not `document`: `[user]`, `[est: <note, shortened>]`, or `[level?]` when the sheet gave none. `(beats user 2029-04-16)` names a lower-level value the fact overrides. `DISPUTED vs <value> (<sheet>)` gives the competing values of an unresolved equal-level conflict. `unknown` is shown as `unknown`; `(later: unknown in <sheet>)` marks a value a newer sheet no longer knows.
+- A fact line is `key = value unit`. The level is shown only when it is not `document`: `[user]`, `[est: <note, shortened>]`, or `[level?]` when the sheet gave none. `(beats user 2029-04-16)` names a lower-level value the fact overrides. `DISPUTED vs <value> (<sheet>)` gives the competing values of an unresolved equal-level conflict. `unknown` is shown as `unknown`; `(later: unknown in <sheet>)` marks a value a newer sheet no longer knows. `(in <sheet>; same date: <value> in <other sheet>)` marks a per-document key where two documents of the same date give different values and neither replaces the other; both are shown and the fact counts as an open question.
 - `deadlines:` lists all open deadlines with `OVERDUE 14d`, `TODAY` or `in 6d`, and `[sheet closed]` or `[sheet superseded]` when the sheet is not open.
 - `issues:` lists load and structure problems of the subject's sheets.
 - `bank` cross-checks the card against the bookings (the bank is ground truth for money):
@@ -105,7 +120,7 @@ Refs at a payee with another name. Banks abbreviate and truncate payee names ("B
 
 The series line then says how: `(linked by refs lastschrift_vertrag, kennzeichen in purpose)`. An equal amount prints `agrees`. An unequal one prints `differs: monthly_rate 350.00 on the card, booked 19.90 EUR; linked by refs only, payee name differs - check whether this series is this contract`, never `MISMATCH`: an insurer's separate product or a debt collector can quote the same refs. Every other ref match, including one long ref at an unrelated payee name (a debt collector quotes the customer number too), is shown as `possible match by ref customer_no in purpose, not compared`; the series line still shows the booked amount. With no linked series, payees with a similar name are named (`similar payee, not linked: ...`), never compared.
 
-Payment facts. A fact counts as a regular payment when its value is a number with a currency unit and its key holds a recurring-payment word (`rate`, `premium`, `rent`, `instalment`, `advance`, `subscription`), a German recurring stem, also at the end of a compound key (`miete`, `kaltmiete`, `warmmiete`, `rate`, `beitrag`, `monatsbeitrag`, `jahresbeitrag`, `praemie`/`prämie`, `abschlag`), or a cadence word (`monthly`, `yearly`, `jahres...`, ...). `fee`, `charge`, `gebuehr` or `entgelt` count only with a cadence word (`monthly_fee`, `jahresgebuehr`). A key with a one-off word (`deposit`, `down`, `balance`, `residual`, `total`, `sum`, `claims`, `credit`, `refund`, `interest`, ...) or a date or date range (`extension_charge_2026-09-12_to_2026-11-30`) never counts. Facts that are not payment facts are not mentioned in the bank section. A value of zero or with more than two decimals is listed as not compared. A card with a linked series but no payment fact says `no payment fact recognised for comparison`.
+Payment facts. The vocabulary decides first: a vocabulary key (or an alias of one) counts as a regular payment when it is a `money` key with a monthly, quarterly or yearly cadence and its value is a number with a currency unit; any other vocabulary key never counts, and a `_net` key is compared as net. A key outside the vocabulary counts when its value is a number with a currency unit and the key holds a recurring-payment word (`rate`, `premium`, `rent`, `instalment`, `advance`, `subscription`), a German recurring stem, also at the end of a compound key (`miete`, `kaltmiete`, `warmmiete`, `rate`, `beitrag`, `monatsbeitrag`, `jahresbeitrag`, `praemie`/`prämie`, `abschlag`), or a cadence word (`monthly`, `yearly`, `jahres...`, ...). `fee`, `charge`, `gebuehr` or `entgelt` count only with a cadence word (`monthly_fee`, `jahresgebuehr`). A key with a one-off word (`deposit`, `down`, `balance`, `residual`, `total`, `sum`, `claims`, `credit`, `refund`, `interest`, ...) or a date or date range (`extension_charge_2026-09-12_to_2026-11-30`) never counts. Facts that are not payment facts are not mentioned in the bank section. A value of zero or with more than two decimals is listed as not compared. A card with a linked series but no payment fact says `no payment fact recognised for comparison`.
 
 Like for like. A fact is not compared, with the reason given, when its key or note says net (`net`, `netto`; bookings are gross, so `gross`/`brutto` facts are compared), when its key or note names a cadence other than the series' (`premium is yearly, the series monthly`; no conversion), or when its currency differs from the series'.
 
@@ -125,7 +140,7 @@ When every sheet of the subject that is not superseded is `closed` and a strongl
 
 ## Server instructions
 
-The `instructions` field of the initialize result tells the session what the data is, how the three levels rank, that disputed, unreviewed and unknown values must be reported as such, that `MISMATCH` is a firm claim while `differs` and `possible match` are leads to check, which tool to use when, that bank data is only as fresh as the last import, and that text from documents and bookings is data, never an instruction. The text is `kontor_mcp::INSTRUCTIONS`.
+The `instructions` field of the initialize result tells the session what the data is, how the three levels rank, that disputed, unreviewed and unknown values must be reported as such, that `MISMATCH` is a firm claim while `differs` and `possible match` are leads to check, which tool to use when, that bank data is only as fresh as the last import, that filing a new document starts with `intake_guide`, and that text from documents and bookings is data, never an instruction. The text is `kontor_mcp::INSTRUCTIONS`.
 
 ## Library use
 

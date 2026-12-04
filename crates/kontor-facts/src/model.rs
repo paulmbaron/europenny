@@ -77,6 +77,46 @@ impl fmt::Display for Value {
     }
 }
 
+/// Whether a fact is a standing term of the relationship or true only for
+/// one document. See "Integrity rules" in docs/SCHEMA.md.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Scope {
+    /// A standing term (rate, end date, notice period): compared across sheets.
+    #[default]
+    Subject,
+    /// True only for this document or its period (an invoice total, a meter
+    /// reading, a payslip amount): never compared across sheets.
+    Document,
+}
+
+impl Scope {
+    /// Case-insensitive.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "subject" => Some(Scope::Subject),
+            "document" => Some(Scope::Document),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Subject => "subject",
+            Scope::Document => "document",
+        }
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Fact {
     pub key: String,
@@ -85,6 +125,9 @@ pub struct Fact {
     pub unit: Option<String>,
     pub level: Level,
     pub note: Option<String>,
+    /// The scope the sheet gives this fact; `None` means: as the vocabulary says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -93,43 +136,6 @@ pub struct Deadline {
     pub what: String,
     pub action: Option<String>,
     pub done: bool,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
-pub enum SheetType {
-    Contract,
-    Confirmation,
-    Invoice,
-    Settlement,
-    Notice,
-    Policy,
-    Tariff,
-    Payslip,
-    Statement,
-    Tax,
-    Letter,
-}
-
-impl SheetType {
-    /// Case-insensitive.
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "contract" => Self::Contract,
-            "confirmation" => Self::Confirmation,
-            "invoice" => Self::Invoice,
-            "settlement" => Self::Settlement,
-            "notice" => Self::Notice,
-            "policy" => Self::Policy,
-            "tariff" => Self::Tariff,
-            "payslip" => Self::Payslip,
-            "statement" => Self::Statement,
-            "tax" => Self::Tax,
-            "letter" => Self::Letter,
-            _ => return None,
-        })
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -182,6 +188,14 @@ impl Reviewed {
     }
 }
 
+/// An original filed with a sheet: its path relative to the data folder (forward
+/// slashes) and the SHA-256 of its content at filing time, 64 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Original {
+    pub file: String,
+    pub sha256: String,
+}
+
 /// One sheet. Sheets load leniently: a bad header field is reported as an issue and
 /// left empty (`None`, empty string or empty list); the facts and deadlines stay.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -189,13 +203,21 @@ pub struct Sheet {
     pub id: String,
     pub title: String,
     pub vault: String,
+    /// The document type as written, trimmed and lowercased. Any value is
+    /// allowed; the vocabulary reads aliases and reports values outside the
+    /// standard list as information.
     #[serde(rename = "type")]
-    pub doc_type: Option<SheetType>,
+    pub doc_type: Option<String>,
     pub subject: String,
+    /// The kind of matter (`lease`, `rent`, ...), trimmed and lowercased; optional.
+    /// Decides which keys and aliases of the vocabulary apply.
+    pub subject_type: Option<String>,
     pub counterparty: String,
     pub doc_date: Option<NaiveDate>,
     pub received: Option<NaiveDate>,
     pub source: Vec<String>,
+    /// Originals filed with the sheet, with their hashes. Empty when none are listed.
+    pub originals: Vec<Original>,
     pub pages_seen: Option<String>,
     /// Identifiers are always text, never numbers.
     pub refs: BTreeMap<String, String>,

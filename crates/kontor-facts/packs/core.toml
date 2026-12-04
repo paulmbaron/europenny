@@ -1,0 +1,237 @@
+# kontor standard vocabulary, part 1: subject types, document types and the
+# generic keys with English names and aliases. German instruments and German
+# aliases are in de.toml. See docs/SCHEMA.md, "Vocabulary".
+#
+# THE ALIAS RULE. An alias must mean exactly its key in every ordinary use
+# within that subject type. It must not add anything the word itself does not
+# carry: no cadence, no net or gross, no advance versus total, no component
+# versus whole. A cadence may be implied only where German household usage is
+# practically uniform (Leasingrate, Kaltmiete, Warmmiete, Abschlag and
+# Grundgebuehr are monthly). No single generic word as an alias of a fact key,
+# unless it is an established abbreviation used as a key in practice (vin, fin,
+# malo, kest). When in doubt, leave the alias out: an unknown key costs one
+# information line, a wrong alias silently corrupts the comparison.
+#
+# A key entry: kind (money, date, duration, count, percent, text, flag,
+# identifier), optional cadence (monthly, quarterly, yearly, one_off; only for
+# amounts that recur or happen once as payments), meaning (one short line),
+# optional types (the subject types it belongs to; none means every type) and
+# aliases (other names read as this key). Keys and aliases are lowercase_snake.
+# An alias belongs to the subject types of its key, so the same alias may stand
+# for different keys in different subject types.
+
+[subject_types]
+lease = { meaning = "Leasing of a car or other goods" }
+rent = { meaning = "Renting a flat, house, garage or parking space", aliases = ["rental", "tenancy"] }
+insurance = { meaning = "Any insurance policy" }
+subscription = { meaning = "Streaming, press, software or other recurring service" }
+telecom = { meaning = "Mobile, landline, internet or TV contract", aliases = ["mobile", "internet", "phone"] }
+utility = { meaning = "Electricity, gas, water or heating supply", aliases = ["energy", "electricity"] }
+employment = { meaning = "Job: contract, payslips, employer letters", aliases = ["job", "salary"] }
+loan = { meaning = "Credit, financing or mortgage", aliases = ["financing", "mortgage"] }
+bank_account = { meaning = "Current, savings or fixed-term account, card, depot", aliases = ["bank"] }
+membership = { meaning = "Gym, club, association or union", aliases = ["club", "gym"] }
+vehicle = { meaning = "An owned vehicle: registration, tax, inspection, repairs" }
+tax = { meaning = "Income tax: returns, assessments, prepayments", aliases = ["taxes"] }
+health = { meaning = "Doctor, dentist, therapy, prescriptions", aliases = ["medical"] }
+other = { meaning = "Nothing above fits" }
+
+[document_types]
+contract = { meaning = "A contract or its terms", aliases = ["agreement"] }
+confirmation = { meaning = "Confirmation of an order, start, change or cancellation", aliases = ["order_confirmation", "acknowledgement"] }
+invoice = { meaning = "Invoice, bill or receipt", aliases = ["bill", "receipt"] }
+settlement = { meaning = "Annual or final settlement", aliases = ["annual_settlement", "final_bill"] }
+notice = { meaning = "Notice of a change: price, terms, cancellation", aliases = ["notification", "change_notice"] }
+policy = { meaning = "Insurance policy or its amendment", aliases = ["insurance_policy"] }
+tariff = { meaning = "Price list or tariff sheet", aliases = ["price_list", "price_sheet"] }
+payslip = { meaning = "Salary statement", aliases = ["pay_slip", "salary_statement"] }
+statement = { meaning = "Account or depot statement", aliases = ["account_statement", "bank_statement"] }
+tax = { meaning = "Tax return, assessment or tax office letter", aliases = ["tax_assessment", "tax_notice"] }
+letter = { meaning = "Any other letter or mail", aliases = ["mail", "email", "correspondence"] }
+
+[keys]
+# Generic: every subject type.
+start_date = { kind = "date", meaning = "First day the contract or service runs", aliases = ["begin_date", "contract_start"] }
+end_date = { kind = "date", meaning = "Last day the contract runs as agreed", aliases = ["contract_end", "expiry_date"] }
+signing_date = { kind = "date", meaning = "Day the contract was signed or concluded", aliases = ["signed_on", "concluded_on"] }
+effective_date = { kind = "date", scope = "document", meaning = "Day a change on this document takes effect", aliases = ["valid_from", "effective_from"] }
+price_change_date = { kind = "date", scope = "document", meaning = "Day a new price or fee applies", aliases = ["price_change_from", "fee_change_from", "new_price_from"] }
+term_months = { kind = "duration", meaning = "Agreed total term, unit months", aliases = ["duration_months"] }
+minimum_term = { kind = "duration", meaning = "Minimum term before ordinary notice is possible", aliases = ["min_term", "minimum_term_months", "min_contract_term"] }
+notice_period = { kind = "duration", meaning = "Notice needed to end the contract", aliases = ["cancellation_period"] }
+notice_deadline = { kind = "date", meaning = "Last day to give notice for the next possible end", aliases = ["cancel_by", "cancellation_deadline", "notice_by"] }
+renewal_period = { kind = "duration", meaning = "How long the contract runs on when not cancelled", aliases = ["extension_period", "auto_renewal_period"] }
+auto_renewal = { kind = "flag", meaning = "The contract renews unless cancelled", aliases = ["renews_automatically", "automatic_renewal"] }
+cancellation_date = { kind = "date", meaning = "Day notice was given", aliases = ["cancelled_on", "notice_given_on"] }
+cancellation_effective_date = { kind = "date", meaning = "Day a cancellation takes effect", aliases = ["terminated_effective", "cancellation_effective"] }
+payment_day = { kind = "count", meaning = "Day of the month a payment is due or debited", aliases = ["due_day", "debit_day"] }
+payment_frequency = { kind = "text", meaning = "How often it is paid: monthly, quarterly, yearly", aliases = ["billing_cycle", "payment_interval"] }
+monthly_cost = { kind = "money", cadence = "monthly", meaning = "Total per month when no specific key fits", aliases = ["monthly_total", "cost_monthly"] }
+yearly_cost = { kind = "money", cadence = "yearly", meaning = "Total per year when no specific key fits", aliases = ["yearly_total", "annual_cost", "annual_total"] }
+setup_fee = { kind = "money", cadence = "one_off", meaning = "One-off fee at the start", aliases = ["sign_up_fee", "activation_fee", "joining_fee", "connection_fee"] }
+cancellation_fee = { kind = "money", cadence = "one_off", meaning = "Fee for ending early", aliases = ["early_termination_fee", "exit_fee"] }
+late_fee = { kind = "money", scope = "document", cadence = "one_off", meaning = "Dunning or late payment fee", aliases = ["dunning_fee", "reminder_fee"] }
+invoice_total = { kind = "money", scope = "document", cadence = "one_off", meaning = "Total of an invoice or bill", aliases = ["invoice_amount"] }
+amount_due = { kind = "money", scope = "document", cadence = "one_off", meaning = "Amount to pay on this document", aliases = ["payable_amount", "balance_due"] }
+due_date = { kind = "date", scope = "document", meaning = "Day a payment is due", aliases = ["pay_by"] }
+refund = { kind = "money", scope = "document", cadence = "one_off", meaning = "Money paid back to you" }
+deposit = { kind = "money", cadence = "one_off", meaning = "Security deposit", aliases = ["security_deposit"] }
+price_increase_percent = { kind = "percent", scope = "document", meaning = "Announced price change in percent", aliases = ["increase_percent"] }
+billing_period_start = { kind = "date", scope = "document", meaning = "First day a bill or settlement covers", aliases = ["period_start", "billing_from"] }
+billing_period_end = { kind = "date", scope = "document", meaning = "Last day a bill or settlement covers", aliases = ["period_end", "billing_to"] }
+settlement_date = { kind = "date", scope = "document", meaning = "Date of a settlement" }
+total_claimed = { kind = "money", scope = "document", cadence = "one_off", meaning = "Sum of all claims or costs in a settlement", aliases = ["claims_total"] }
+total_paid = { kind = "money", scope = "document", cadence = "one_off", meaning = "Sum of all payments a settlement counts", aliases = ["payments_total"] }
+credit_balance = { kind = "money", scope = "document", cadence = "one_off", meaning = "Settlement result in your favour" }
+back_payment = { kind = "money", scope = "document", cadence = "one_off", meaning = "Settlement result against you, to pay" }
+customer_number = { kind = "identifier", meaning = "Customer number at the counterparty", aliases = ["customer_no", "customer_id"] }
+contract_number = { kind = "identifier", meaning = "Contract number", aliases = ["contract_no", "contract_id"] }
+counterparty_iban = { kind = "identifier", meaning = "IBAN of the counterparty, for payments to or from it", aliases = ["payee_iban", "creditor_iban"] }
+sepa_mandate = { kind = "identifier", meaning = "SEPA direct debit mandate reference", aliases = ["mandate_reference", "sepa_mandate_reference"] }
+creditor_id = { kind = "identifier", meaning = "SEPA creditor identifier of the counterparty", aliases = ["sepa_creditor_id", "creditor_identifier"] }
+
+# Lease and loan instalments.
+monthly_rate = { kind = "money", cadence = "monthly", types = ["lease", "loan"], meaning = "Regular monthly instalment", aliases = ["monthly_payment", "monthly_instalment"] }
+monthly_rate_net = { kind = "money", cadence = "monthly", types = ["lease", "loan"], meaning = "Monthly instalment without VAT", aliases = ["net_monthly_rate", "monthly_instalment_net"] }
+monthly_rate_gross = { kind = "money", cadence = "monthly", types = ["lease", "loan"], meaning = "Monthly instalment including VAT", aliases = ["gross_monthly_rate", "monthly_instalment_gross"] }
+down_payment = { kind = "money", cadence = "one_off", types = ["lease", "loan", "vehicle"], meaning = "One-off payment at the start", aliases = ["initial_payment", "upfront_payment"] }
+
+# Lease.
+finance_rate_net = { kind = "money", cadence = "monthly", types = ["lease"], meaning = "Financing part of the monthly rate, without VAT" }
+maintenance_rate_net = { kind = "money", cadence = "monthly", types = ["lease"], meaning = "Maintenance and wear part of the monthly rate, without VAT" }
+rate_insurance = { kind = "money", cadence = "monthly", types = ["lease"], meaning = "Lease rate insurance per month" }
+residual_value = { kind = "money", cadence = "one_off", types = ["lease"], meaning = "Agreed value of the vehicle at the end", aliases = ["calculated_residual_value"] }
+mileage_per_year = { kind = "count", cadence = "yearly", types = ["lease", "vehicle", "insurance"], meaning = "Kilometres per year, unit km", aliases = ["annual_mileage", "yearly_mileage", "km_per_year"] }
+excess_km_charge = { kind = "money", types = ["lease"], meaning = "Price per kilometre above the allowance", aliases = ["excess_mileage_charge", "extra_km_rate"] }
+under_km_credit = { kind = "money", types = ["lease"], meaning = "Credit per kilometre below the allowance", aliases = ["unused_km_credit", "low_mileage_credit"] }
+km_tolerance = { kind = "count", types = ["lease"], meaning = "Kilometres free of charge around the allowance", aliases = ["mileage_tolerance"] }
+transfer_fee = { kind = "money", cadence = "one_off", types = ["lease", "vehicle"], meaning = "Cost of delivering the vehicle", aliases = ["delivery_fee", "delivery_cost"] }
+registration_fee = { kind = "money", cadence = "one_off", types = ["lease", "vehicle"], meaning = "Cost of registering the vehicle", aliases = ["registration_cost"] }
+list_price_gross = { kind = "money", cadence = "one_off", types = ["lease", "vehicle"], meaning = "Gross list price including options", aliases = ["gross_list_price"] }
+delivery_date = { kind = "date", types = ["lease", "vehicle"], meaning = "Day the vehicle was handed over", aliases = ["handover_date", "handed_over_on"] }
+return_date = { kind = "date", types = ["lease"], meaning = "Day the vehicle goes back", aliases = ["return_by", "handback_date"] }
+lease_type = { kind = "text", types = ["lease"], meaning = "Kilometre lease or residual value lease", aliases = ["leasing_type"] }
+gap_cover = { kind = "flag", types = ["lease"], meaning = "GAP cover included", aliases = ["gap_included"] }
+
+# Vehicle.
+license_plate = { kind = "identifier", types = ["vehicle", "insurance"], meaning = "Registration plate", aliases = ["registration_number"] }
+vin = { kind = "identifier", types = ["vehicle"], meaning = "Vehicle identification number", aliases = ["chassis_number", "vehicle_identification_number"] }
+first_registration = { kind = "date", types = ["vehicle"], meaning = "Date of first registration", aliases = ["first_registration_date", "first_registered"] }
+vehicle_model = { kind = "text", types = ["vehicle", "lease", "loan"], meaning = "Make and model", aliases = ["car_model", "make_model"] }
+odometer = { kind = "count", scope = "document", types = ["vehicle"], meaning = "Kilometre reading on the document date", aliases = ["km_reading", "odometer_reading"] }
+fuel_type = { kind = "text", types = ["vehicle"], meaning = "Petrol, diesel, electric or hybrid" }
+co2_emissions = { kind = "count", types = ["vehicle", "tax"], meaning = "CO2 emissions, unit g/km" }
+purchase_price = { kind = "money", cadence = "one_off", types = ["vehicle", "loan"], meaning = "Price paid", aliases = ["sale_price"] }
+service_due = { kind = "date", scope = "document", types = ["vehicle"], meaning = "Next workshop service", aliases = ["next_service"] }
+repair_cost = { kind = "money", scope = "document", cadence = "one_off", types = ["vehicle"], meaning = "Cost of a repair", aliases = ["repair_total", "workshop_bill"] }
+cost_estimate = { kind = "money", scope = "document", cadence = "one_off", types = ["vehicle", "health"], meaning = "Cost estimate before work or treatment starts", aliases = ["estimated_cost"] }
+
+# Rent.
+parking_rent = { kind = "money", cadence = "monthly", types = ["rent"], meaning = "Monthly rent for a garage or parking space", aliases = ["garage_rent", "parking_space_rent"] }
+living_space = { kind = "count", types = ["rent"], meaning = "Living space, unit m2", aliases = ["floor_area", "area_sqm", "living_area"] }
+settlement_balance = { kind = "money", scope = "document", cadence = "one_off", types = ["rent", "utility"], meaning = "Settlement result: positive you pay, negative you get back", aliases = ["settlement_result", "annual_settlement_balance"] }
+move_in_date = { kind = "date", types = ["rent"], meaning = "Day of moving in", aliases = ["move_in"] }
+
+# Insurance.
+monthly_premium = { kind = "money", cadence = "monthly", types = ["insurance"], meaning = "Premium per month", aliases = ["premium_monthly", "monthly_contribution"] }
+quarterly_premium = { kind = "money", cadence = "quarterly", types = ["insurance"], meaning = "Premium per quarter", aliases = ["premium_quarterly"] }
+yearly_premium = { kind = "money", cadence = "yearly", types = ["insurance"], meaning = "Premium per year", aliases = ["premium_yearly", "annual_premium", "premium_annual"] }
+coverage = { kind = "money", types = ["insurance"], meaning = "Sum insured or cover limit", aliases = ["sum_insured", "coverage_sum"] }
+policy_number = { kind = "identifier", types = ["insurance"], meaning = "Policy number", aliases = ["policy_no", "policy_id"] }
+insurance_line = { kind = "text", types = ["insurance"], meaning = "Kind of cover: liability, household, car, legal", aliases = ["insurance_kind"] }
+insured_object = { kind = "text", types = ["insurance"], meaning = "What or who is insured", aliases = ["insured_item"] }
+claim_amount = { kind = "money", scope = "document", cadence = "one_off", types = ["insurance"], meaning = "Amount of a claim", aliases = ["damage_amount", "loss_amount"] }
+payout = { kind = "money", scope = "document", cadence = "one_off", types = ["insurance"], meaning = "Amount the insurer pays", aliases = ["settlement_amount"] }
+claim_number = { kind = "identifier", scope = "document", types = ["insurance"], meaning = "Claim number of one claim", aliases = ["claim_no", "claim_id"] }
+
+# Telecom, subscription, membership.
+monthly_fee = { kind = "money", cadence = "monthly", types = ["telecom", "subscription", "membership"], meaning = "Regular fee per month", aliases = ["fee_monthly", "monthly_charge", "monthly_price"] }
+yearly_fee = { kind = "money", cadence = "yearly", types = ["telecom", "subscription", "membership"], meaning = "Regular fee per year", aliases = ["fee_yearly", "annual_fee"] }
+promo_monthly_fee = { kind = "money", cadence = "monthly", types = ["telecom", "subscription"], meaning = "Reduced monthly fee during a promotion", aliases = ["promo_fee_monthly"] }
+promo_months = { kind = "count", types = ["telecom", "subscription"], meaning = "Months at the promotional price", aliases = ["discount_months", "promo_period_months"] }
+tariff_name = { kind = "text", types = ["telecom", "subscription", "utility"], meaning = "Name of the tariff or plan", aliases = ["plan_name"] }
+included_services = { kind = "text", types = ["telecom", "subscription", "membership"], meaning = "What the plan includes" }
+next_billing_date = { kind = "date", scope = "document", types = ["telecom", "subscription"], meaning = "Next charge day", aliases = ["next_charge_date"] }
+data_volume = { kind = "count", types = ["telecom"], meaning = "Included data per month, unit GB", aliases = ["data_allowance", "data_gb"] }
+phone_number = { kind = "identifier", types = ["telecom"], meaning = "Phone number of the line or SIM", aliases = ["mobile_number", "phone_no"] }
+bandwidth_down = { kind = "count", types = ["telecom"], meaning = "Download speed, unit Mbit/s", aliases = ["download_speed"] }
+device_rate = { kind = "money", cadence = "monthly", types = ["telecom"], meaning = "Monthly instalment for a device", aliases = ["device_instalment", "handset_rate", "hardware_rate"] }
+device_price = { kind = "money", cadence = "one_off", types = ["telecom"], meaning = "One-off payment for a device", aliases = ["handset_price"] }
+router_fee = { kind = "money", cadence = "monthly", types = ["telecom"], meaning = "Monthly router rent", aliases = ["router_rent", "router_rental"] }
+price_guarantee_until = { kind = "date", types = ["telecom", "utility"], meaning = "End of the price guarantee", aliases = ["price_fixed_until"] }
+new_customer_bonus = { kind = "money", cadence = "one_off", types = ["telecom", "utility"], meaning = "Bonus for new customers", aliases = ["sign_up_bonus", "switching_bonus", "welcome_bonus"] }
+trial_end = { kind = "date", types = ["subscription", "membership"], meaning = "End of a free or reduced trial", aliases = ["trial_until", "free_trial_end"] }
+pause_until = { kind = "date", types = ["subscription", "membership"], meaning = "The contract is paused until this day", aliases = ["paused_until", "suspended_until"] }
+membership_number = { kind = "identifier", types = ["membership"], meaning = "Membership number", aliases = ["member_no", "member_number", "membership_no"] }
+card_fee = { kind = "money", cadence = "one_off", types = ["membership"], meaning = "One-off fee for the access card or chip", aliases = ["chip_fee", "access_card_fee"] }
+service_fee = { kind = "money", types = ["membership"], meaning = "Recurring service or admin fee, as charged" }
+
+# Utility.
+monthly_advance = { kind = "money", cadence = "monthly", types = ["utility"], meaning = "Monthly prepayment (Abschlag)", aliases = ["monthly_prepayment", "monthly_advance_payment"] }
+unit_price = { kind = "money", types = ["utility"], meaning = "Price per kWh or m3, unit e.g. ct/kWh", aliases = ["price_per_kwh", "working_price", "price_per_unit"] }
+monthly_base_price = { kind = "money", cadence = "monthly", types = ["utility"], meaning = "Base price per month", aliases = ["base_price_monthly", "standing_charge_monthly"] }
+yearly_base_price = { kind = "money", cadence = "yearly", types = ["utility"], meaning = "Base price per year", aliases = ["base_price_yearly", "standing_charge_yearly"] }
+yearly_consumption = { kind = "count", scope = "document", cadence = "yearly", types = ["utility"], meaning = "Consumption per year, unit kWh or m3", aliases = ["annual_consumption", "yearly_usage"] }
+meter_reading = { kind = "count", scope = "document", types = ["utility"], meaning = "Meter reading", aliases = ["meter_value"] }
+meter_reading_date = { kind = "date", scope = "document", types = ["utility"], meaning = "Day of the meter reading", aliases = ["reading_date"] }
+meter_number = { kind = "identifier", types = ["utility"], meaning = "Meter number", aliases = ["meter_no", "meter_id"] }
+energy_type = { kind = "text", types = ["utility"], meaning = "Electricity, gas, water or heat", aliases = ["supply_type"] }
+
+# Employment.
+yearly_salary_gross = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Gross salary per year", aliases = ["annual_gross_salary", "yearly_gross_salary", "gross_annual_salary"] }
+monthly_salary_gross = { kind = "money", cadence = "monthly", types = ["employment"], meaning = "Gross salary per month", aliases = ["monthly_gross_salary", "gross_monthly_salary"] }
+monthly_salary_net = { kind = "money", cadence = "monthly", types = ["employment"], meaning = "Net pay per month", aliases = ["monthly_net_salary", "net_monthly_salary"] }
+on_target_earnings = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Gross yearly pay at 100 % target, salary plus variable" }
+bonus_target = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Target bonus per year", aliases = ["target_bonus", "yearly_target_bonus"] }
+bonus_paid = { kind = "money", scope = "document", cadence = "one_off", types = ["employment"], meaning = "Bonus actually paid", aliases = ["bonus_payment", "bonus_payout"] }
+sign_on_bonus = { kind = "money", cadence = "one_off", types = ["employment"], meaning = "One-off bonus for joining", aliases = ["signing_bonus"] }
+rsu_grant_value = { kind = "money", scope = "document", cadence = "one_off", types = ["employment"], meaning = "Value of a share grant (RSU) at grant" }
+vacation_days = { kind = "count", cadence = "yearly", types = ["employment"], meaning = "Paid leave entitlement per year, in days", aliases = ["annual_leave", "annual_leave_days", "vacation_days_per_year"] }
+weekly_hours = { kind = "count", types = ["employment"], meaning = "Contract hours per week", aliases = ["hours_per_week", "weekly_working_hours"] }
+probation_period = { kind = "duration", types = ["employment"], meaning = "Length of the probation period", aliases = ["probation_length"] }
+probation_end = { kind = "date", types = ["employment"], meaning = "Last day of probation", aliases = ["probation_until", "end_of_probation"] }
+job_title = { kind = "text", types = ["employment"], meaning = "Job title" }
+monthly_pension_contribution = { kind = "money", cadence = "monthly", types = ["employment"], meaning = "Company pension contribution per month", aliases = ["monthly_company_pension_contribution"] }
+payslip_gross = { kind = "money", scope = "document", types = ["employment"], meaning = "Total gross pay on one payslip", aliases = ["payslip_gross_pay"] }
+payslip_net_payout = { kind = "money", scope = "document", types = ["employment"], meaning = "Amount paid out on one payslip", aliases = ["net_payout"] }
+ytd_gross = { kind = "money", scope = "document", types = ["employment"], meaning = "Gross pay of the year to date, as on the payslip", aliases = ["gross_year_to_date", "year_to_date_gross"] }
+
+# Loan.
+loan_amount = { kind = "money", cadence = "one_off", types = ["loan"], meaning = "Nominal loan amount, before fees are deducted", aliases = ["nominal_loan_amount"] }
+net_loan_amount = { kind = "money", cadence = "one_off", types = ["loan"], meaning = "Net loan amount actually paid out" }
+total_payable = { kind = "money", cadence = "one_off", types = ["loan"], meaning = "Total of all payments", aliases = ["total_amount_payable"] }
+nominal_rate = { kind = "percent", types = ["loan"], meaning = "Borrowing (nominal) interest rate per year", aliases = ["nominal_interest_rate", "borrowing_rate"] }
+effective_rate = { kind = "percent", types = ["loan"], meaning = "Effective annual interest rate", aliases = ["apr", "effective_interest_rate", "effective_annual_rate"] }
+remaining_balance = { kind = "money", scope = "document", cadence = "one_off", types = ["loan"], meaning = "Debt left on the document date", aliases = ["outstanding_balance", "remaining_debt"] }
+final_instalment = { kind = "money", cadence = "one_off", types = ["loan"], meaning = "Final (balloon) instalment", aliases = ["balloon_payment"] }
+fixed_rate_until = { kind = "date", types = ["loan"], meaning = "End of the fixed interest period", aliases = ["rate_fixed_until", "fixed_interest_until"] }
+first_instalment_date = { kind = "date", types = ["loan"], meaning = "Day of the first instalment", aliases = ["first_payment_date"] }
+last_instalment_date = { kind = "date", types = ["loan"], meaning = "Day of the last instalment", aliases = ["last_payment_date"] }
+initial_repayment_rate = { kind = "percent", types = ["loan"], meaning = "Initial repayment per year, in percent", aliases = ["initial_repayment_percent"] }
+
+# Bank account.
+monthly_account_fee = { kind = "money", cadence = "monthly", types = ["bank_account"], meaning = "Account fee per month", aliases = ["account_fee_monthly"] }
+yearly_card_fee = { kind = "money", cadence = "yearly", types = ["bank_account"], meaning = "Card fee per year", aliases = ["card_fee_yearly", "annual_card_fee"] }
+interest_rate = { kind = "percent", types = ["bank_account"], meaning = "Interest paid on the balance", aliases = ["deposit_rate", "savings_rate"] }
+overdraft_rate = { kind = "percent", types = ["bank_account"], meaning = "Interest rate on an overdraft", aliases = ["overdraft_interest_rate"] }
+overdraft_limit = { kind = "money", types = ["bank_account"], meaning = "Overdraft limit", aliases = ["credit_line"] }
+balance = { kind = "money", scope = "document", types = ["bank_account"], meaning = "Balance on the document date", aliases = ["account_balance", "closing_balance"] }
+interest_paid = { kind = "money", scope = "document", cadence = "one_off", types = ["bank_account"], meaning = "Interest credited", aliases = ["interest_income", "interest_credited"] }
+fixed_term_end = { kind = "date", types = ["bank_account"], meaning = "End of a fixed-term deposit", aliases = ["maturity_date"] }
+iban = { kind = "identifier", types = ["bank_account"], meaning = "Account IBAN" }
+
+# Tax. Amounts of a tax year carry no cadence: they are not payments.
+tax_year = { kind = "count", scope = "document", types = ["tax"], meaning = "Year the return or assessment covers", aliases = ["assessment_year"] }
+taxable_income = { kind = "money", scope = "document", types = ["tax"], meaning = "Taxable income of the tax year", aliases = ["taxable_amount"] }
+income_tax_assessed = { kind = "money", scope = "document", types = ["tax"], meaning = "Income tax set by the assessment", aliases = ["assessed_income_tax"] }
+tax_refund = { kind = "money", scope = "document", cadence = "one_off", types = ["tax"], meaning = "Refund from the tax office" }
+tax_back_payment = { kind = "money", scope = "document", cadence = "one_off", types = ["tax"], meaning = "Additional tax to pay" }
+quarterly_tax_prepayment = { kind = "money", cadence = "quarterly", types = ["tax"], meaning = "Income tax prepayment per quarter", aliases = ["quarterly_income_tax_prepayment"] }
+assessment_date = { kind = "date", scope = "document", types = ["tax"], meaning = "Date of the tax assessment" }
+objection_deadline = { kind = "date", scope = "document", types = ["tax"], meaning = "Last day to file an objection (Einspruch)", aliases = ["appeal_deadline", "objection_until"] }
+
+# Health.
+reimbursed_amount = { kind = "money", scope = "document", cadence = "one_off", types = ["health"], meaning = "Amount the insurer refunds for a bill", aliases = ["amount_reimbursed"] }
+co_payment = { kind = "money", scope = "document", cadence = "one_off", types = ["health"], meaning = "Your share of the cost", aliases = ["patient_share"] }
+treatment_date = { kind = "date", scope = "document", types = ["health"], meaning = "Day of treatment", aliases = ["date_of_treatment", "treated_on"] }
+next_appointment = { kind = "date", scope = "document", types = ["health"], meaning = "Next appointment", aliases = ["next_appointment_date"] }

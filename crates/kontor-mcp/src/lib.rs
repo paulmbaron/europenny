@@ -23,6 +23,7 @@ mod card;
 mod card_cases;
 mod context;
 mod error;
+mod intake;
 mod search;
 mod server;
 mod text;
@@ -31,4 +32,7 @@ mod tools;
 pub use context::{BankCache, Ctx, Settings};
 pub use error::McpError;
 pub use server::{KontorServer, serve_stdio};
-pub use tools::{INSTRUCTIONS, ToolDef, ToolOutput, call_tool, tool_definitions};
+pub use tools::{
+    INSTRUCTIONS, ToolDef, ToolOutput, call_sheet_check, call_tool, listed_tool_definitions,
+    tool_definitions,
+};

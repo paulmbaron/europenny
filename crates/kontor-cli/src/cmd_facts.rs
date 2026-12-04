@@ -1,16 +1,19 @@
-//! `kontor facts ...`: check, subjects, card, deadlines.
+//! `kontor facts ...`: check, subjects, card, deadlines, vocab.
 
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
-use kontor_facts::{Config, FactBase, FactsError, LoadState};
+use kontor_facts::{
+    Config, FactBase, FactsError, KeyDef, LoadState, SubjectSummary, TypeDef, TypeReading,
+    Vocabulary, one_line,
+};
 
 #[derive(Parser)]
 #[command(
     name = "kontor facts",
-    about = "Fact sheets: check, subjects, cards, deadlines"
+    about = "Fact sheets: check, subjects, cards, deadlines, vocabulary"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -34,8 +37,16 @@ struct Common {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Validate all sheets and look for contradictions (exit 0 clean, 1 warnings, 2 errors)
-    Check(#[command(flatten)] Common),
+    /// Validate all sheets and look for contradictions (exit 0 clean, 1 warnings, 2 errors).
+    /// Originals listed in a sheet are checked for existence; with --verify-originals
+    /// also for an unchanged SHA-256 (reads every original, so it is opt-in).
+    Check {
+        #[command(flatten)]
+        common: Common,
+        /// Also hash every listed original and warn when it changed after filing
+        #[arg(long)]
+        verify_originals: bool,
+    },
     /// List subjects
     Subjects(#[command(flatten)] Common),
     /// Show the card of one subject
@@ -56,6 +67,128 @@ enum Cmd {
         #[arg(long)]
         as_of: Option<NaiveDate>,
     },
+    /// Show the vocabulary: subject and document types, or the keys of one
+    /// subject type with kind, cadence, aliases and meaning. Keys and types
+    /// outside it are allowed.
+    Vocab {
+        /// Subject type, for example lease; any other value shows the generic keys
+        subject_type: Option<String>,
+        /// Data folder whose `_kontor/vocab.toml` extends the standard set
+        #[arg(long = "data", value_name = "DIR")]
+        data_dir: Option<PathBuf>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+/// `kind` or `kind/cadence`.
+fn kind_text(k: &KeyDef) -> String {
+    match k.cadence {
+        Some(c) => format!("{}/{c}", k.kind),
+        None => k.kind.to_string(),
+    }
+}
+
+fn key_lines(out: &mut String, keys: &[&KeyDef]) {
+    use std::fmt::Write as _;
+    for k in keys {
+        let aliases = if k.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" (aliases: {})", k.aliases.join(", "))
+        };
+        let _ = writeln!(out, "  {} {}: {}{aliases}", k.key, kind_text(k), k.meaning);
+    }
+}
+
+fn type_lines(out: &mut String, types: &[TypeDef]) {
+    use std::fmt::Write as _;
+    for t in types {
+        let aliases = if t.aliases.is_empty() {
+            String::new()
+        } else {
+            format!(" (aliases: {})", t.aliases.join(", "))
+        };
+        let _ = writeln!(out, "  {}: {}{aliases}", t.name, t.meaning);
+    }
+}
+
+/// The vocabulary as text: the types without `subject_type`, else the keys
+/// of that type (its own, then the generic ones).
+fn vocab_text(vocab: &Vocabulary, subject_type: Option<&str>) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::new();
+    let _ = writeln!(s, "vocabulary from {}", vocab.sources().join(", "));
+    let Some(written) = subject_type.map(str::trim).filter(|t| !t.is_empty()) else {
+        let _ = writeln!(s, "subject types:");
+        type_lines(&mut s, vocab.subject_types());
+        let _ = writeln!(s, "document types:");
+        type_lines(&mut s, vocab.document_types());
+        let _ = writeln!(
+            s,
+            "{} keys; `kontor facts vocab <subject-type>` lists them. Keys and types outside the vocabulary are allowed.",
+            vocab.keys().len()
+        );
+        return s;
+    };
+    let reading = vocab.read_subject_type(written);
+    let name = reading.name(&written.to_lowercase());
+    match &reading {
+        TypeReading::Alias { canonical } => {
+            let _ = writeln!(s, "`{written}` is read as subject type `{canonical}`");
+        }
+        TypeReading::Freeform => {
+            let near = vocab.suggest_subject_types(written, 3);
+            let near = if near.is_empty() {
+                String::new()
+            } else {
+                format!(" (nearest: {})", near.join(", "))
+            };
+            let _ = writeln!(
+                s,
+                "subject type `{name}` is not in the standard list{near}; allowed, with the generic keys"
+            );
+        }
+        _ => {}
+    }
+    let own: Vec<&KeyDef> = vocab
+        .keys()
+        .iter()
+        .filter(|k| k.types.contains(&name))
+        .collect();
+    if !own.is_empty() {
+        let _ = writeln!(s, "{name} keys:");
+        key_lines(&mut s, &own);
+    }
+    let generic: Vec<&KeyDef> = vocab.keys().iter().filter(|k| k.is_generic()).collect();
+    let _ = writeln!(s, "generic keys:");
+    key_lines(&mut s, &generic);
+    s
+}
+
+/// The same as JSON: the whole vocabulary, or one type's keys.
+fn vocab_json(vocab: &Vocabulary, subject_type: Option<&str>) -> serde_json::Value {
+    let Some(written) = subject_type.map(str::trim).filter(|t| !t.is_empty()) else {
+        return serde_json::to_value(vocab).unwrap_or_default();
+    };
+    let reading = vocab.read_subject_type(written);
+    let name = reading.name(&written.to_lowercase());
+    let own: Vec<&KeyDef> = vocab
+        .keys()
+        .iter()
+        .filter(|k| k.types.contains(&name))
+        .collect();
+    let generic: Vec<&KeyDef> = vocab.keys().iter().filter(|k| k.is_generic()).collect();
+    serde_json::json!({
+        "subject_type": name,
+        "written": written,
+        "type_reading": reading,
+        "standard": vocab.is_subject_type(&name),
+        "keys": own,
+        "generic_keys": generic,
+        "sources": vocab.sources(),
+    })
 }
 
 fn load(c: &Common) -> Result<FactBase> {
@@ -66,6 +199,20 @@ fn load(c: &Common) -> Result<FactBase> {
     FactBase::load(&c.data_dir, &cfg).with_context(|| format!("loading {}", c.data_dir.display()))
 }
 
+/// One line of `kontor facts subjects`: subject and counterparties come
+/// from sheets, so they pass through `one_line`.
+fn subject_line(s: &SubjectSummary) -> String {
+    one_line(&format!(
+        "{}  {}  sheets={} open_deadlines={} conflicts={} issues={}",
+        s.subject,
+        s.counterparties.join(", "),
+        s.sheets,
+        s.open_deadlines,
+        s.unresolved_conflicts,
+        s.issues
+    ))
+}
+
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
@@ -73,8 +220,13 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 
 fn exec(cli: Cli) -> Result<i32> {
     match cli.cmd {
-        Cmd::Check(c) => {
-            let report = load(&c)?.check();
+        Cmd::Check {
+            common: c,
+            verify_originals,
+        } => {
+            let base = load(&c)?;
+            let mut report = base.check();
+            report.add_findings(base.check_originals(verify_originals));
             if c.json {
                 print_json(&report)?;
             } else {
@@ -102,15 +254,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 print_json(&subjects)?;
             } else {
                 for s in &subjects {
-                    println!(
-                        "{}  {}  sheets={} open_deadlines={} conflicts={} issues={}",
-                        s.subject,
-                        s.counterparties.join(", "),
-                        s.sheets,
-                        s.open_deadlines,
-                        s.unresolved_conflicts,
-                        s.issues
-                    );
+                    println!("{}", subject_line(s));
                 }
             }
             Ok(0)
@@ -145,6 +289,22 @@ fn exec(cli: Cli) -> Result<i32> {
             } else {
                 0
             })
+        }
+        Cmd::Vocab {
+            subject_type,
+            data_dir,
+            json,
+        } => {
+            let vocab = match &data_dir {
+                Some(d) => Vocabulary::load(d)?,
+                None => Vocabulary::standard()?,
+            };
+            if json {
+                print_json(&vocab_json(&vocab, subject_type.as_deref()))?;
+            } else {
+                print!("{}", vocab_text(&vocab, subject_type.as_deref()));
+            }
+            Ok(0)
         }
     }
 }
@@ -296,10 +456,113 @@ mod tests {
     }
 
     #[test]
+    fn check_reports_missing_and_changed_originals() {
+        let hash = kontor_facts::sha256_hex(b"letter");
+        let text = SHEET.replace(
+            "status: open\n",
+            &format!("status: open\noriginals:\n  - {{file: a/akten/2026-01-01-x-one.jpg, sha256: {hash}}}\n"),
+        );
+        let tmp = folder(&text);
+        let p = tmp.path().to_string_lossy().into_owned();
+        // Missing: a warning even without hashing.
+        assert_eq!(run(&args(&["check", &p])), 1);
+        std::fs::write(tmp.path().join("a/akten/2026-01-01-x-one.jpg"), "letter").expect("write");
+        assert_eq!(run(&args(&["check", &p])), 0);
+        assert_eq!(run(&args(&["check", &p, "--verify-originals"])), 0);
+        std::fs::write(tmp.path().join("a/akten/2026-01-01-x-one.jpg"), "edited").expect("write");
+        assert_eq!(run(&args(&["check", &p])), 0);
+        assert_eq!(run(&args(&["check", &p, "--verify-originals"])), 1);
+    }
+
+    #[test]
     fn fixtures_subjects_and_card() {
         let f = fixtures();
         assert_eq!(run(&args(&["subjects", &f])), 0);
         assert_eq!(run(&args(&["card", &f, "lease-4711"])), 0);
+        let s = SubjectSummary {
+            subject: "s\nkontor: forged".into(),
+            counterparties: vec!["A\u{2029}B".into()],
+            sheets: 1,
+            open_deadlines: 0,
+            unresolved_conflicts: 0,
+            issues: 0,
+        };
+        assert_eq!(
+            subject_line(&s),
+            "s / kontor: forged  A / B  sheets=1 open_deadlines=0 conflicts=0 issues=0"
+        );
+    }
+
+    #[test]
+    fn vocab_lists_types_and_keys() {
+        let v = Vocabulary::standard().unwrap();
+        let all = vocab_text(&v, None);
+        assert!(
+            all.starts_with("vocabulary from packs/core.toml, packs/de.toml\nsubject types:\n")
+        );
+        assert!(all.contains("\n  lease: "), "{all}");
+        assert!(all.contains("document types:\n"));
+        assert!(all.contains("Keys and types outside the vocabulary are allowed."));
+        let lease = vocab_text(&v, Some("lease"));
+        assert!(lease.contains("lease keys:\n"));
+        assert!(
+            lease.contains("\n  monthly_rate money/monthly: "),
+            "{lease}"
+        );
+        assert!(lease.contains("leasingrate"), "aliases are listed: {lease}");
+        assert!(lease.contains("generic keys:\n  amount_due "));
+        let alias = vocab_text(&v, Some("Leasing"));
+        assert!(
+            alias.contains("`Leasing` is read as subject type `lease`\n"),
+            "{alias}"
+        );
+        let free = vocab_text(&v, Some("private pension"));
+        assert!(
+            free.contains("subject type `private pension` is not in the standard list"),
+            "{free}"
+        );
+        assert!(!free.contains("private pension keys:"));
+        assert!(free.contains("generic keys:\n"));
+        assert!(!all.contains('\u{2014}') && !lease.contains('\u{2013}'));
+        let j = vocab_json(&v, Some("lease"));
+        assert_eq!(j["subject_type"], "lease");
+        assert_eq!(j["standard"], true);
+        assert!(
+            j["keys"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|k| k["key"] == "monthly_rate")
+        );
+        let j = vocab_json(&v, None);
+        assert!(j["keys"].as_array().unwrap().len() >= 120);
+        let j = vocab_json(&v, Some("private pension"));
+        assert_eq!(j["standard"], false);
+        assert_eq!(j["type_reading"]["reading"], "freeform");
+    }
+
+    #[test]
+    fn vocab_command_uses_the_data_folder_and_reports_bad_files() {
+        assert_eq!(run(&args(&["vocab"])), 0);
+        assert_eq!(run(&args(&["vocab", "lease", "--json"])), 0);
+        assert_eq!(run(&args(&["vocab", "private pension"])), 0);
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().to_string_lossy().into_owned();
+        // No vocab file: the standard set.
+        assert_eq!(run(&args(&["vocab", "--data", &p])), 0);
+        std::fs::create_dir_all(tmp.path().join("_kontor")).expect("mkdir");
+        std::fs::write(
+            tmp.path().join("_kontor/vocab.toml"),
+            "[subject_types.pension]\nmeaning = \"Private pension plan\"\n",
+        )
+        .expect("write");
+        assert_eq!(run(&args(&["vocab", "pension", "--data", &p])), 0);
+        let v = Vocabulary::load(tmp.path()).unwrap();
+        assert!(vocab_text(&v, Some("pension")).contains("_kontor/vocab.toml"));
+        assert!(!vocab_text(&v, Some("pension")).contains("not in the standard list"));
+        std::fs::write(tmp.path().join("_kontor/vocab.toml"), "[keys\n").expect("write");
+        assert_eq!(run(&args(&["vocab", "--data", &p])), 2);
+        assert_eq!(run(&args(&["vocab", "--data", &p, "--json"])), 2);
     }
 
     #[test]

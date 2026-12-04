@@ -8,23 +8,38 @@ description: Personal paperwork intake and weekly check. Use when the user sends
 Paths: the data folder is `DATA_FOLDER` (local git, no remote). The system repo is `SYSTEM_REPO`. The schema is `docs\SCHEMA.md` in the system repo. Rule files inside the data folder (a `CLAUDE.md` in a vault) apply on top of this skill. Replace both placeholders when installing the skill.
 
 ## Mode 1: intake of a document
-1. **Read the whole document yourself.** Photo: view it. PDF: read every page. Mail: read it and save the attachments. Note what you could not read or did not see (`pages_seen`).
-2. **Classify:** document type, vault, subject. Reuse an existing subject key if one fits (search the `akten` folders for the counterparty and the reference numbers).
-3. **File the original** next to the sheet under the same id, or leave it where it is and reference it in `source`. Move items out of `eingang` once filed.
-4. **Write the fact sheet** at `<vault>\akten\<id>.md` following the schema. Levels: `document` only for what the document itself states; `user` for what the user said; `estimate` for anything calculated, with the inputs in `note`. Set `reviewed: false`.
-5. **Integrity check:** compare the new facts with existing sheets of the same subject and with the vault's narrative ledger. If the kontor binary is built, run `kontor facts check <data folder>`. A conflict between equal levels is put to the user; a higher level wins and is reported.
-6. **Cross-check money against the bank** where the document claims payments or announces a debit.
-7. **Update the rest:** deadlines and open items in `_kontor\OPEN-ITEMS.md`; one pointer line in the vault's narrative ledger; a line in the tax ledger if tax-relevant.
-8. **Commit** in the data folder: one commit per intake.
-9. **Report in five lines or fewer:** what it is, the numbers that matter, what it changes, conflicts found, deadlines. Ask for the user's ok; on ok set `reviewed` to today's date and commit.
+kontor never reads a document and makes no model call: you read, kontor checks and files. Never write a sheet or move an original by hand; kontor's write refuses anything the check would reject and never overwrites.
 
-Never invent a value. A missing value is `unknown`.
+**With the kontor MCP server connected** (tools `inbox`, `intake_guide`, `sheet_check`, ...): call `intake_guide` once and follow it. In short:
+1. `inbox`: what is waiting. A page group is a guess; check it against the pages. A mail: save its attachments into `eingang` first.
+2. **Read the whole document yourself.** Photo: view it. PDF: read every page. Note what you could not read (`pages_seen`). A value you cannot read is `unknown`, never a guess.
+3. `subject_suggest` with the sender and the reference numbers; reuse an existing subject key for the same matter.
+4. **Draft the sheet** (fields and levels in `intake_guide` and the schema). Set `subject_type` and use its standard keys (`intake_guide` with `subject_type`); reuse the subject's existing keys; a new key is fine when nothing fits. `sheet_check` it with its inbox files in page order as `originals`. Fix every error and check again. Replace an alias the check names with the standard key.
+5. `sheet_write` with the same draft and originals. kontor moves the originals to `<vault>\akten\<id>.<ext>`, writes the sheet with `reviewed: false` and fills `originals` and `source`. Conflicts do not block; they are listed. If `inbox` or a refusal names leftovers of an interrupted write, `intake_recover` repairs them (every write runs it first); report anything it leaves as "needs a look".
+6. **Update the rest:** open items in `_kontor\OPEN-ITEMS.md`; one pointer line in the vault's narrative ledger; a line in the tax ledger if tax-relevant. **Commit** in the data folder: one commit per intake.
+7. **Report in five lines or fewer:** what it is, the numbers that matter, what it changes, each conflict and warning from the write, the bank cross-check, deadlines. Ask for the user's ok.
+8. Only on the user's explicit ok: `sheet_review` with the id, then commit.
+
+**Without the MCP server**, use the CLI with the same steps (`--data DATA_FOLDER`; every command takes `--json`):
+```
+kontor intake list --data DATA_FOLDER
+kontor facts vocab <subject-type> --data DATA_FOLDER     (the standard keys)
+kontor intake suggest --data DATA_FOLDER --counterparty "<sender>" --ref <number>
+kontor intake check <draft.md|-> --data DATA_FOLDER --original eingang/<page-1> --original eingang/<page-2>
+kontor intake write <draft.md|-> --data DATA_FOLDER --original eingang/<page-1> --original eingang/<page-2>
+kontor intake review <id> --data DATA_FOLDER            (only after the user's ok)
+kontor intake done <id> --date YYYY-MM-DD --what "<part of the deadline text>" --data DATA_FOLDER
+kontor intake recover --data DATA_FOLDER              (repairs an interrupted write; every write runs it first)
+```
+`check` exits 0 clean, 1 with conflicts or warnings to put to the user, 2 when `write` would refuse. Notes (unknown keys, freeform types) are information only.
+
+Levels: `document` only for what the document itself states; `user` (or the configured alias) for what the user said; `estimate` for anything calculated or inferred, with the inputs in `note`. Never invent a value. A missing value is `unknown`.
 
 ## Mode 2: weekly check
 1. Ask for a fresh bank export if the last one is older than a week; import it (`kontor bank import`).
 2. Run `kontor bank findings` and `kontor facts deadlines --within 30`.
 3. Scan the mailbox (read-only) for bills, contract letters and confirmations since the last check; run intake on each relevant one.
-4. Process everything in `eingang`.
+4. Process everything in `eingang` (`inbox` or `kontor intake list`).
 5. Report: balances, what is due in the next 30 days, what is overdue, what we are waiting for, anything that looks wrong. Update `_kontor\OPEN-ITEMS.md` and commit.
 
 ## Limits

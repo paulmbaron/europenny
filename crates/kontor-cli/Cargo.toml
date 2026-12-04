@@ -12,6 +12,7 @@ path = "src/main.rs"
 [dependencies]
 kontor-facts = { path = "../kontor-facts" }
 kontor-bank = { path = "../kontor-bank" }
+kontor-intake = { path = "../kontor-intake" }
 kontor-mcp = { path = "../kontor-mcp" }
 anyhow = "1"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }

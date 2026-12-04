@@ -58,7 +58,7 @@ The model provider sits behind a trait. The person brings their own key.
 | `kontor-cli` | M1 | The `kontor` binary |
 | `kontor-mcp` | M2 | MCP server over facts, subjects and books |
 | `kontor-index` | M4 | Embedding index over document bodies and mail, next to the keyword search in `kontor-mcp` |
-| `kontor-intake` | M3 | Inbox watcher, photo and PDF reading through T2, fact sheet drafting |
+| `kontor-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; a provider trait for unattended runs comes later |
 | `kontor-mail` | M4 | Mail connectors and the T0/T1 triage |
 | `kontor-pack-de` | M4 | German pack |
 
@@ -88,3 +88,11 @@ Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 
 - **Synthetic tests pass where real data fails.** Each milestone so far needed a run on a real history outside the repository to find what the fixtures did not contain.
 - **Speed is a correctness matter for a server.** Series detection was rewritten under a digest test over its full output and checked against the old code on random histories before it replaced it.
 - **Search stays keyword-only until there is unstructured text to search.** Embeddings arrive with document bodies and mail.
+
+## Lessons from M3
+- **The session reads, kontor files.** No model and no network call sits inside the tool. Whatever model drives it, the folder must stay consistent, so every write is planned, checked and all-or-nothing.
+- **Words need a standard as much as the format does.** The contradiction check only fires when two sheets use the same key. The vocabulary gives standard keys with aliases; freeform keys and types stay allowed, because a vocabulary is never complete.
+- **An alias is a claim.** It silently decides which facts are compared. An alias may only mean exactly its key: no added cadence, no net or gross, no advance against total, no part against whole. When in doubt it is left out.
+- **Standing terms and per-document figures are different facts.** A rate conflicts across documents; an invoice total never does. Without this every second monthly bill is a false conflict.
+- **Recovery must not guess.** A write records a manifest before it moves anything, and recovery touches only what the manifest lists. The lock is held by the operating system, so a crash never blocks the next run.
+- **Three review passes found what tests did not:** bytes appended during a write, a note filed as a sheet, a freeform type hiding a conflict, a stale lock after a kill.

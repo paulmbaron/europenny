@@ -11,8 +11,29 @@ use crate::model::{Level, Value};
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Severity {
+    /// Information only: never changes an exit code or blocks a write.
+    Info,
     Warning,
     Error,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Error => "error",
+        }
+    }
+
+    /// Errors first, then warnings, then information.
+    fn order(self) -> u8 {
+        match self {
+            Severity::Error => 0,
+            Severity::Warning => 1,
+            Severity::Info => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -30,11 +51,67 @@ pub enum FindingKind {
     UnknownReplaces,
     /// Equal values where one side has a unit and the other has none.
     UnitMissing,
+    /// An original listed under `originals` is missing or its content changed.
+    Original,
+    /// A key written as an alias of a vocabulary key (warning), or two names
+    /// for one key with the same value on one sheet (warning; with different
+    /// values it is a `Conflict`).
+    Alias,
+    /// Keys outside the vocabulary, one line per sheet (info).
+    UnknownKey,
+    /// Two current facts under different keys with the same kind and unit and
+    /// values equal, a rounding 0.02 apart, or within 0.01 percent (info).
+    PossibleDuplicate,
+    /// A known key whose value does not fit its kind (warning).
+    KindMismatch,
+    /// The sheets of a subject give different subject types (warning).
+    SubjectType,
+    /// A subject type or document type outside the standard list, or written
+    /// as an alias of one (info).
+    TypeName,
+    /// How a key's scope came about where it could hide something (info): a
+    /// key outside the vocabulary taken as per-document from the document
+    /// type while another sheet gives another value, a per-fact `scope`
+    /// against the vocabulary, or two documents of the same date with
+    /// different values.
+    Scope,
 }
 
-/// Render a value on one line: line breaks are shown as ` / `.
-pub(crate) fn one_line(s: &str) -> String {
-    s.replace("\r\n", " / ").replace(['\n', '\r'], " / ")
+/// The order of findings in a report: errors first, then warnings, then
+/// information; within each by subject, key, sheet and message.
+pub(crate) fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| {
+        (a.severity.order(), &a.subject, &a.key, &a.sheet, &a.message).cmp(&(
+            b.severity.order(),
+            &b.subject,
+            &b.key,
+            &b.sheet,
+            &b.message,
+        ))
+    });
+}
+
+/// Render a value on one line: line breaks (CR, LF, CRLF, U+0085, U+2028,
+/// U+2029) are shown as ` / `, tabs and other control characters as a space.
+/// Every text renderer passes sheet values through this, so a value can never
+/// forge a line of output.
+pub fn one_line(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str(" / ");
+            }
+            '\n' | '\u{85}' | '\u{2028}' | '\u{2029}' => out.push_str(" / "),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// One side of a conflict.
@@ -54,13 +131,10 @@ impl Side {
             .as_deref()
             .map(|u| format!(" {u}"))
             .unwrap_or_default();
-        format!(
+        one_line(&format!(
             "{} ({} {}{})",
-            self.sheet,
-            self.level,
-            one_line(&self.value.to_string()),
-            unit
-        )
+            self.sheet, self.level, self.value, unit
+        ))
     }
 }
 
@@ -103,11 +177,7 @@ impl Finding {
     }
 
     pub fn render(&self) -> String {
-        let sev = match self.severity {
-            Severity::Warning => "warning",
-            Severity::Error => "error",
-        };
-        let mut s = format!("{sev}: ");
+        let mut s = format!("{}: ", self.severity.as_str());
         if let Some(subj) = &self.subject {
             let _ = write!(s, "[{subj}] ");
         }
@@ -126,7 +196,7 @@ impl Finding {
                 let _ = write!(s, " - {}", self.message);
             }
         }
-        s
+        one_line(&s)
     }
 }
 
@@ -159,7 +229,22 @@ impl Report {
             .count()
     }
 
-    /// 0 clean, 1 warnings only, 2 errors.
+    /// Information lines; they never change the exit code.
+    pub fn infos(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Info)
+            .count()
+    }
+
+    /// Add findings (for example from [`crate::FactBase::check_originals`]) and
+    /// keep the report's order.
+    pub fn add_findings(&mut self, more: Vec<Finding>) {
+        self.findings.extend(more);
+        sort_findings(&mut self.findings);
+    }
+
+    /// 0 clean, 1 warnings only, 2 errors. Information does not count.
     pub fn exit_code(&self) -> i32 {
         if self.errors() > 0 {
             2
@@ -179,10 +264,14 @@ impl Report {
             let _ = writeln!(s, "unreviewed sheets ({}):", self.unreviewed.len());
             for u in &self.unreviewed {
                 let date = u.doc_date.map(|d| d.to_string()).unwrap_or_default();
-                let _ = writeln!(s, "  {} [{}] {}", u.id, u.subject, date);
+                let _ = writeln!(
+                    s,
+                    "{}",
+                    one_line(&format!("  {} [{}] {}", u.id, u.subject, date))
+                );
             }
         }
-        let _ = writeln!(
+        let _ = write!(
             s,
             "{} sheets checked: {} errors, {} warnings, {} unreviewed",
             self.sheets_checked,
@@ -190,6 +279,39 @@ impl Report {
             self.warnings(),
             self.unreviewed.len()
         );
+        let infos = self.infos();
+        if infos > 0 {
+            let _ = write!(s, ", {infos} info");
+        }
+        s.push('\n');
         s
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_line_removes_every_line_break_and_control_character() {
+        assert_eq!(one_line("a\r\nb\nc\rd"), "a / b / c / d");
+        assert_eq!(one_line("a\u{2028}b\u{2029}c\u{85}d"), "a / b / c / d");
+        assert_eq!(one_line("a\tb\u{1b}[31mc\0"), "a b [31mc ");
+        assert_eq!(
+            one_line("Mueller & Co. - 12,50 EUR"),
+            "Mueller & Co. - 12,50 EUR"
+        );
+        let f = Finding {
+            severity: Severity::Error,
+            kind: FindingKind::Structure,
+            sheet: "s\nerror: forged".into(),
+            path: None,
+            subject: Some("x".into()),
+            key: None,
+            a: None,
+            b: None,
+            message: "m\u{2028}error: forged".into(),
+        };
+        assert_eq!(f.render().lines().count(), 1);
     }
 }

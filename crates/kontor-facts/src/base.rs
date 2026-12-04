@@ -7,10 +7,15 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
-use crate::check::{Supersession, group_by_key, resolve_key, side, subject_findings};
-use crate::model::{Config, Level, Sheet, SheetType, Status, Value};
+use crate::check::{Supersession, group_by_key, resolve_scoped, side, subject_findings};
+use crate::model::{Config, Level, Scope, Sheet, Status, Value};
+use crate::parse::Parsed;
 use crate::parse::{Location, parse_sheet};
-use crate::report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line};
+use crate::report::{
+    Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line, sort_findings,
+};
+use crate::vocab::{USER_VOCAB_FILE, Vocabulary};
+use crate::vocab_check::{Suggestions, key_names, vocab_findings};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -24,10 +29,10 @@ pub enum FactsError {
     #[error("data folder not found: {0}")]
     NotFound(PathBuf),
     /// No sheet and no load problem mentions this subject.
-    #[error("unknown subject `{0}`")]
+    #[error("unknown subject `{}`", one_line(.0))]
     UnknownSubject(String),
     /// Sheets of this subject exist but none could be loaded; `issues` says why.
-    #[error("subject `{subject}` has no readable sheet ({} load problems)", issues.len())]
+    #[error("subject `{}` has no readable sheet ({} load problems)", one_line(.subject), .issues.len())]
     SubjectUnreadable {
         subject: String,
         issues: Vec<Finding>,
@@ -42,7 +47,10 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> FactsError {
 /// A winning fact on a subject card.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CardFact {
+    /// The key it is compared under: the canonical key for an alias.
     pub key: String,
+    /// The key as written on the winning sheet, when that is an alias of `key`.
+    pub written_as: Option<String>,
     #[serde(flatten)]
     pub value: Value,
     pub unit: Option<String>,
@@ -60,6 +68,18 @@ pub struct CardFact {
     pub competing: Vec<Side>,
     /// Set when a newer sheet says `unknown`: the id of that sheet. The value shown is the last known one.
     pub newer_unknown: Option<String>,
+    /// `document` when the value is true only for its own document (an
+    /// invoice total, a reading): the card shows the newest document's value.
+    pub scope: Scope,
+    /// For a document-scoped key: the values of older documents, newest
+    /// first. Left out of the text card.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Side>,
+    /// For a document-scoped key: documents of the same date as the shown
+    /// one that give another value, with no supersession between them. Both
+    /// are shown; nothing picks one silently.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub same_date: Vec<Side>,
 }
 
 /// An open deadline with its origin.
@@ -153,7 +173,11 @@ impl DeadlineReport {
                 self.sheets_with_deadline_risk.len()
             );
             for r in &self.sheets_with_deadline_risk {
-                let _ = writeln!(s, "  {} ({})", r.sheet, r.reasons.join("; "));
+                let _ = writeln!(
+                    s,
+                    "{}",
+                    one_line(&format!("  {} ({})", r.sheet, r.reasons.join("; ")))
+                );
             }
         }
         s
@@ -165,7 +189,7 @@ pub struct SheetRef {
     pub id: String,
     pub title: String,
     #[serde(rename = "type")]
-    pub doc_type: Option<SheetType>,
+    pub doc_type: Option<String>,
     pub doc_date: Option<NaiveDate>,
     pub status: Option<Status>,
     pub reviewed: bool,
@@ -195,6 +219,9 @@ pub struct SubjectSummary {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubjectCard {
     pub subject: String,
+    /// The subject type its sheets give (canonical for a standard type or
+    /// alias, as written for a freeform one); `None` when no sheet gives one.
+    pub subject_type: Option<String>,
     pub counterparties: Vec<String>,
     pub facts: Vec<CardFact>,
     pub refs: Vec<CardRef>,
@@ -209,7 +236,17 @@ pub struct SubjectCard {
 impl SubjectCard {
     pub fn render_text(&self) -> String {
         let mut s = String::new();
-        let _ = writeln!(s, "{} ({})", self.subject, self.counterparties.join(", "));
+        let stype = self
+            .subject_type
+            .as_deref()
+            .map(|t| format!(" type {t}"))
+            .unwrap_or_default();
+        let head = format!(
+            "{} ({}){stype}",
+            self.subject,
+            self.counterparties.join(", ")
+        );
+        let _ = writeln!(s, "{}", one_line(&head));
         let _ = writeln!(s, "facts:");
         for f in &self.facts {
             let unit = f
@@ -225,14 +262,20 @@ impl SubjectCard {
             if !f.reviewed {
                 flags.push_str("; unreviewed");
             }
+            if let Some(w) = &f.written_as {
+                let _ = write!(flags, "; written as {}", one_line(w));
+            }
+            if !f.earlier.is_empty() {
+                let _ = write!(flags, "; latest of {} documents", f.earlier.len() + 1);
+            }
             let _ = writeln!(
                 s,
                 "  {} = {}{} [{}; {}; {}{flags}]",
-                f.key,
+                one_line(&f.key),
                 one_line(&f.value.to_string()),
-                unit,
+                one_line(&unit),
                 f.level,
-                f.sheet,
+                one_line(&f.sheet),
                 date
             );
             for c in &f.competing {
@@ -241,27 +284,40 @@ impl SubjectCard {
                     .as_deref()
                     .map(|u| format!(" {u}"))
                     .unwrap_or_default();
-                let _ = writeln!(
-                    s,
+                let line = format!(
                     "      competing: {} = {}{} [{}; {}]",
-                    f.key,
-                    one_line(&c.value.to_string()),
-                    cunit,
-                    c.level,
-                    c.sheet
+                    f.key, c.value, cunit, c.level, c.sheet
                 );
+                let _ = writeln!(s, "{}", one_line(&line));
             }
             if let Some(u) = &f.newer_unknown {
                 let _ = writeln!(
                     s,
-                    "      note: newer sheet {u} says unknown; last known value shown"
+                    "      note: newer sheet {} says unknown; last known value shown",
+                    one_line(u)
                 );
+            }
+            for c in &f.same_date {
+                let cunit = c
+                    .unit
+                    .as_deref()
+                    .map(|u| format!(" {u}"))
+                    .unwrap_or_default();
+                let line = format!(
+                    "      same date: {} = {}{} [{}; {}]",
+                    f.key, c.value, cunit, c.level, c.sheet
+                );
+                let _ = writeln!(s, "{}", one_line(&line));
             }
         }
         if !self.refs.is_empty() {
             let _ = writeln!(s, "refs:");
             for r in &self.refs {
-                let _ = writeln!(s, "  {} = {} [{}]", r.key, one_line(&r.value), r.sheet);
+                let _ = writeln!(
+                    s,
+                    "{}",
+                    one_line(&format!("  {} = {} [{}]", r.key, r.value, r.sheet))
+                );
             }
         }
         if !self.open_deadlines.is_empty() {
@@ -285,7 +341,11 @@ impl SubjectCard {
         let _ = writeln!(s, "sheets:");
         for r in &self.sheets {
             let rev = if r.reviewed { "" } else { " (unreviewed)" };
-            let _ = writeln!(s, "  {} - {}{}", r.id, r.title, rev);
+            let _ = writeln!(
+                s,
+                "{}",
+                one_line(&format!("  {} - {}{}", r.id, r.title, rev))
+            );
         }
         s
     }
@@ -313,10 +373,10 @@ impl DeadlineEntry {
             Some(Status::Open) | None => String::new(),
             Some(s) => format!(" [sheet {s}]"),
         };
-        format!(
+        one_line(&format!(
             "{}{when} {subj}{}{action} ({}){status}",
             self.date, self.what, self.sheet
-        )
+        ))
     }
 }
 
@@ -342,6 +402,33 @@ pub struct FactBase {
     deadline_risks: Vec<DeadlineRisk>,
     sheets_dir: String,
     data_dir: Option<PathBuf>,
+    vocab: Vocabulary,
+    /// Why the data folder's vocabulary file could not be used (an error finding).
+    vocab_issue: Option<Finding>,
+}
+
+/// The standard vocabulary, or an empty one if the embedded packs were broken
+/// (a test guards against that).
+fn standard_vocab() -> Vocabulary {
+    Vocabulary::standard().unwrap_or_else(|_| Vocabulary::empty())
+}
+
+/// The data folder's vocabulary; on error the standard one and an error finding.
+fn load_vocab(data_dir: &Path) -> (Vocabulary, Option<Finding>) {
+    match Vocabulary::load(data_dir) {
+        Ok(v) => (v, None),
+        Err(e) => {
+            let f = Finding::structure(
+                Severity::Error,
+                "",
+                USER_VOCAB_FILE,
+                None,
+                None,
+                format!("{e}; the standard vocabulary is used until it is fixed"),
+            );
+            (standard_vocab(), Some(f))
+        }
+    }
 }
 
 impl FactBase {
@@ -430,16 +517,20 @@ impl FactBase {
                 sheets.extend(parsed.sheet);
             }
         }
+        let (vocab, vocab_issue) = load_vocab(data_dir);
         Ok(FactBase {
             sheets,
             load_issues: issues,
             deadline_risks: risks,
             sheets_dir: cfg.sheets_dir().to_string(),
             data_dir: Some(data_dir.to_path_buf()),
+            vocab,
+            vocab_issue,
         })
     }
 
     /// Build from already parsed sheets (tests and callers with their own source).
+    /// The vocabulary is the standard one; see [`FactBase::with_vocabulary`].
     pub fn from_sheets(sheets: Vec<Sheet>, load_issues: Vec<Finding>) -> Self {
         FactBase {
             sheets,
@@ -447,7 +538,40 @@ impl FactBase {
             deadline_risks: Vec::new(),
             sheets_dir: Config::default().sheets_dir().to_string(),
             data_dir: None,
+            vocab: standard_vocab(),
+            vocab_issue: None,
         }
+    }
+
+    /// Use another vocabulary (for example [`Vocabulary::empty`]).
+    pub fn with_vocabulary(mut self, vocab: Vocabulary) -> Self {
+        self.vocab = vocab;
+        self
+    }
+
+    /// The vocabulary the check and the cards read keys with.
+    pub fn vocabulary(&self) -> &Vocabulary {
+        &self.vocab
+    }
+
+    /// The subject type of `subject`: the one its sheets agree on, else the
+    /// latest sheet's. `None` when no sheet gives one.
+    pub fn subject_type(&self, subject: &str) -> Option<String> {
+        let sheets = self.subject_sheets(subject);
+        key_names(&sheets, &self.vocab).0.name
+    }
+
+    /// How `key` reads on a sheet of `subject`: standard, alias, ambiguous or unknown.
+    pub fn read_key(&self, subject: &str, key: &str) -> crate::vocab::KeyReading {
+        self.vocab
+            .read_key(key, self.subject_type(subject).as_deref())
+    }
+
+    /// The name `key` on a sheet of `subject` is compared and shown under:
+    /// the canonical key for an alias, else `key` itself.
+    pub fn canonical_key(&self, subject: &str, key: &str) -> String {
+        self.vocab
+            .canonical_key(key, self.subject_type(subject).as_deref())
     }
 
     /// Attach deadline risks to a base built with `from_sheets`.
@@ -505,6 +629,81 @@ impl FactBase {
         &self.load_issues
     }
 
+    /// The data folder the base was loaded from; `None` for [`FactBase::from_sheets`].
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    /// Add one parsed sheet (its issues and deadline risks too) as if it had been
+    /// loaded from `rel_path`. The intake uses this to check a draft against the
+    /// real base without writing it.
+    pub fn insert_parsed(&mut self, parsed: Parsed, rel_path: &str) {
+        if !parsed.deadline_risks.is_empty() {
+            let (sheet, subject) = match &parsed.sheet {
+                Some(s) => (s.id.clone(), Some(s.subject.clone())),
+                None => (
+                    rel_path.to_string(),
+                    parsed.issues.iter().find_map(|f| f.subject.clone()),
+                ),
+            };
+            self.deadline_risks.push(DeadlineRisk {
+                sheet,
+                path: rel_path.to_string(),
+                subject,
+                reasons: parsed.deadline_risks,
+            });
+        }
+        self.load_issues.extend(parsed.issues);
+        self.sheets.extend(parsed.sheet);
+    }
+
+    /// Warnings for originals listed under `originals`: one when the file is
+    /// missing, and with `verify_hashes` one when its SHA-256 differs from the
+    /// recorded one ("original changed after filing"). Hashing reads every
+    /// original, so it is opt-in. A base without a data folder gives nothing.
+    pub fn check_originals(&self, verify_hashes: bool) -> Vec<Finding> {
+        let Some(root) = &self.data_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in &self.sheets {
+            for o in &s.originals {
+                if !crate::parse::is_relative_inside(&o.file) {
+                    continue;
+                }
+                let path = o.file.split('/').fold(root.clone(), |p, seg| p.join(seg));
+                let message = if !path.is_file() {
+                    Some(format!("original `{}` is missing", o.file))
+                } else if verify_hashes {
+                    match crate::hash::sha256_file(&path) {
+                        Ok(h) if h == o.sha256 => None,
+                        Ok(_) => Some(format!(
+                            "original `{}` changed after filing (SHA-256 differs)",
+                            o.file
+                        )),
+                        Err(e) => Some(format!("cannot read original `{}`: {e}", o.file)),
+                    }
+                } else {
+                    None
+                };
+                if let Some(message) = message {
+                    out.push(Finding {
+                        severity: Severity::Warning,
+                        kind: FindingKind::Original,
+                        sheet: s.id.clone(),
+                        path: Some(s.path.clone()),
+                        subject: Some(s.subject.clone()),
+                        key: None,
+                        a: None,
+                        b: None,
+                        message,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     fn subject_sheets(&self, subject: &str) -> Vec<&Sheet> {
         self.sheets
             .iter()
@@ -522,6 +721,7 @@ impl FactBase {
     /// supersedes targets, self-supersession and supersession loops.
     pub fn structure_findings(&self) -> Vec<Finding> {
         let mut findings = self.load_issues.clone();
+        findings.extend(self.vocab_issue.clone());
         let mut ids: HashSet<&str> = HashSet::new();
         for s in &self.sheets {
             if !ids.insert(s.id.as_str()) {
@@ -591,29 +791,16 @@ impl FactBase {
             });
         }
         let sup = Supersession::new(&self.sheets);
+        // Nearest-name suggestions are the same for every sheet that writes
+        // a key: worked out once per key and subject type.
+        let mut nearest = Suggestions::default();
         for subject in self.subject_keys() {
-            findings.extend(subject_findings(
-                subject,
-                &self.subject_sheets(subject),
-                &sup,
-            ));
+            let sheets = self.subject_sheets(subject);
+            let (_, names) = key_names(&sheets, &self.vocab);
+            findings.extend(subject_findings(subject, &sheets, &sup, &names));
+            findings.extend(vocab_findings(&sheets, &self.vocab, &sup, &mut nearest));
         }
-        findings.sort_by(|a, b| {
-            (
-                a.severity == Severity::Warning,
-                &a.subject,
-                &a.key,
-                &a.sheet,
-                &a.message,
-            )
-                .cmp(&(
-                    b.severity == Severity::Warning,
-                    &b.subject,
-                    &b.key,
-                    &b.sheet,
-                    &b.message,
-                ))
-        });
+        sort_findings(&mut findings);
         let mut unreviewed: Vec<UnreviewedSheet> = self
             .sheets
             .iter()
@@ -641,7 +828,8 @@ impl FactBase {
             .into_iter()
             .map(|subject| {
                 let sheets = self.subject_sheets(subject);
-                let conflicts = subject_findings(subject, &sheets, &sup)
+                let (_, names) = key_names(&sheets, &self.vocab);
+                let conflicts = subject_findings(subject, &sheets, &sup, &names)
                     .iter()
                     .filter(|f| f.kind == FindingKind::Conflict)
                     .count();
@@ -684,13 +872,23 @@ impl FactBase {
             });
         }
         let sup = Supersession::new(&self.sheets);
-        let facts = group_by_key(&sheets)
+        let (stype, names) = key_names(&sheets, &self.vocab);
+        let facts = group_by_key(&sheets, &names)
             .into_iter()
             .filter_map(|(key, cands)| {
-                let res = resolve_key(&cands, &sup);
+                let res = resolve_scoped(&cands, &sup, &names);
                 let (sheet, fact) = res.winner?;
+                let scope = if names.is_document(&(sheet, fact)) {
+                    Scope::Document
+                } else {
+                    Scope::Subject
+                };
                 Some(CardFact {
-                    key: key.to_string(),
+                    scope,
+                    earlier: res.earlier.iter().map(side).collect(),
+                    same_date: res.same_date.iter().map(side).collect(),
+                    written_as: (fact.key != key).then(|| fact.key.clone()),
+                    key,
                     value: fact.value.clone(),
                     unit: fact.unit.clone(),
                     level: fact.level,
@@ -712,19 +910,20 @@ impl FactBase {
             .map(|s| SheetRef {
                 id: s.id.clone(),
                 title: s.title.clone(),
-                doc_type: s.doc_type,
+                doc_type: s.doc_type.clone(),
                 doc_date: s.doc_date,
                 status: s.status,
                 reviewed: s.reviewed.is_reviewed(),
             })
             .collect();
         refs.sort_by(|a, b| (a.doc_date, &a.id).cmp(&(b.doc_date, &b.id)));
-        let conflicts = subject_findings(subject, &sheets, &sup)
+        let conflicts = subject_findings(subject, &sheets, &sup, &names)
             .into_iter()
             .filter(|f| f.kind == FindingKind::Conflict)
             .collect();
         Ok(SubjectCard {
             subject: subject.to_string(),
+            subject_type: stype.name,
             counterparties: counterparties(&sheets),
             facts,
             refs: merged_refs(&sheets),
@@ -1032,7 +1231,7 @@ mod tests {
             "2026-01-01-a-x",
             &[],
             &[
-                "{key: rate, value: 635.11, unit: EUR, level: document}",
+                "{key: leasingrate, value: 635.11, unit: EUR, level: document}",
                 "{key: ends, value: 2027-01-16, level: user}",
             ],
         );
@@ -1041,7 +1240,7 @@ mod tests {
                 "2026-02-01-b-x",
                 &["2026-01-01-a-x"],
                 &[
-                    "{key: rate, value: 635.10, unit: EUR, level: document, note: \"page 2\"}",
+                    "{key: leasingrate, value: 635.10, unit: EUR, level: document, note: \"page 2\"}",
                     "{key: ends, value: 2027-01-17, level: document}",
                 ],
             ),
@@ -1050,7 +1249,8 @@ mod tests {
         let fb = FactBase::from_sheets(vec![a, b], vec![]);
         let card = fb.card("s").unwrap();
         assert_eq!(card.facts.len(), 2);
-        let rate = card.facts.iter().find(|f| f.key == "rate").unwrap();
+        let rate = card.facts.iter().find(|f| f.key == "monthly_rate").unwrap();
+        assert_eq!(rate.written_as.as_deref(), Some("leasingrate"));
         assert_eq!(rate.sheet, "2026-02-01-b-x");
         assert_eq!(rate.value.to_string(), "635.10");
         assert_eq!(rate.note.as_deref(), Some("page 2"));
@@ -1059,7 +1259,8 @@ mod tests {
         assert_eq!(card.open_deadlines.len(), 1);
         assert_eq!(card.sheets.len(), 2);
         assert!(card.conflicts.is_empty() && card.issues.is_empty());
-        assert!(card.render_text().contains("rate = 635.10 EUR"));
+        assert!(card.render_text().contains("monthly_rate = 635.10 EUR"));
+        assert!(card.render_text().contains("; written as leasingrate]"));
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
         assert_eq!(json["facts"][1]["value"], "635.10");
@@ -1078,6 +1279,146 @@ mod tests {
             ),
             (2, 1, 0, 0)
         );
+    }
+
+    #[test]
+    fn supersession_beats_date_and_same_dates_show_both() {
+        let invoice = |id: &str, sup: &[&str], total: &str| {
+            let mut s = sheet(
+                id,
+                sup,
+                &[&format!(
+                    "{{key: invoice_total, value: {total}, unit: EUR, level: document}}"
+                )],
+            );
+            s.doc_type = Some("invoice".into());
+            s
+        };
+        // The correction is dated earlier than the invoice it replaces.
+        let fb = FactBase::from_sheets(
+            vec![
+                invoice("2026-03-10-invoice-x", &[], "80.00"),
+                invoice(
+                    "2026-03-01-correction-x",
+                    &["2026-03-10-invoice-x"],
+                    "75.00",
+                ),
+                invoice("2026-02-01-invoice-x", &[], "70.00"),
+            ],
+            vec![],
+        );
+        let card = fb.card("s").unwrap();
+        let t = &card.facts[0];
+        assert_eq!(
+            (t.sheet.as_str(), t.value.to_string().as_str()),
+            ("2026-03-01-correction-x", "75.00")
+        );
+        assert!(t.same_date.is_empty());
+        let earlier: Vec<&str> = t.earlier.iter().map(|e| e.sheet.as_str()).collect();
+        assert_eq!(earlier, ["2026-03-10-invoice-x", "2026-02-01-invoice-x"]);
+        // Two documents of one date, different values, no supersession: both shown.
+        let fb = FactBase::from_sheets(
+            vec![
+                invoice("2026-03-10-invoice-a", &[], "80.00"),
+                invoice("2026-03-10-invoice-b", &[], "81.00"),
+                invoice("2026-03-10-invoice-c", &[], "80.00"),
+            ],
+            vec![],
+        );
+        let card = fb.card("s").unwrap();
+        let t = &card.facts[0];
+        assert_eq!(t.same_date.len(), 1, "{t:?}");
+        let other = if t.sheet == "2026-03-10-invoice-b" {
+            "80.00"
+        } else {
+            "81.00"
+        };
+        assert_eq!(t.same_date[0].value.to_string(), other);
+        let text = card.render_text();
+        assert!(text.contains("      same date: invoice_total = "), "{text}");
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["facts"][0]["same_date"].as_array().unwrap().len(), 1);
+        let r = fb.check();
+        let notes: Vec<&Finding> = r
+            .findings
+            .iter()
+            .filter(|f| f.kind == FindingKind::Scope)
+            .collect();
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert_eq!(notes[0].severity, Severity::Info);
+        assert!(
+            notes[0]
+                .message
+                .contains("both dated 2026-03-10; both are shown"),
+            "{}",
+            notes[0].message
+        );
+    }
+
+    #[test]
+    fn twelve_invoices_give_one_total_and_no_conflict() {
+        let mut sheets = vec![sheet(
+            "2026-01-01-contract-x",
+            &[],
+            &["{key: monthly_cost, value: 49.99, unit: EUR, level: document}"],
+        )];
+        for m in 1..=12 {
+            let mut s = sheet(
+                &format!("2026-{m:02}-15-invoice-x"),
+                &[],
+                &[
+                    &format!(
+                        "{{key: invoice_total, value: {}.{m:02}, unit: EUR, level: document}}",
+                        48 + m % 3
+                    ),
+                    &format!("{{key: due_date, value: 2026-{m:02}-28, level: document}}"),
+                ],
+            );
+            s.doc_type = Some("invoice".into());
+            sheets.push(s);
+        }
+        let fb = FactBase::from_sheets(sheets, vec![]);
+        let r = fb.check();
+        assert!(
+            r.findings.iter().all(|f| f.kind != FindingKind::Conflict),
+            "{:?}",
+            r.findings
+        );
+        assert_eq!(fb.subjects()[0].unresolved_conflicts, 0);
+        let card = fb.card("s").unwrap();
+        assert!(card.conflicts.is_empty());
+        let total = card
+            .facts
+            .iter()
+            .find(|f| f.key == "invoice_total")
+            .unwrap();
+        assert_eq!(total.sheet, "2026-12-15-invoice-x");
+        assert_eq!(total.value.to_string(), "48.12");
+        assert_eq!(total.scope, Scope::Document);
+        assert!(!total.disputed && total.competing.is_empty());
+        assert_eq!(total.earlier.len(), 11);
+        assert_eq!(total.earlier[0].sheet, "2026-11-15-invoice-x");
+        let text = card.render_text();
+        assert_eq!(text.matches("invoice_total = ").count(), 1, "{text}");
+        assert!(text.contains("invoice_total = 48.12 EUR"), "{text}");
+        assert!(!text.contains("50.11"), "{text}");
+        let json = serde_json::to_value(&card).unwrap();
+        let jt = json["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "invoice_total")
+            .unwrap();
+        assert_eq!(jt["scope"], "document");
+        assert_eq!(jt["earlier"].as_array().unwrap().len(), 11);
+        assert_eq!(jt["earlier"][0]["value"], "50.11");
+        assert_eq!(jt["earlier"][0]["sheet"], "2026-11-15-invoice-x");
+        // A standing key keeps its card entry unchanged.
+        let cost = card.facts.iter().find(|f| f.key == "monthly_cost").unwrap();
+        assert_eq!(cost.scope, Scope::Subject);
+        assert!(cost.earlier.is_empty());
+        assert!(serde_json::to_value(cost).unwrap().get("earlier").is_none());
+        println!("{text}");
     }
 
     #[test]
@@ -1183,7 +1524,7 @@ mod tests {
 
     fn sheet_text(id: &str, subject: &str, rate: &str) -> String {
         format!(
-            "---\nid: {id}\ntitle: T\nvault: V\ntype: letter\nsubject: {subject}\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: rate, value: {rate}, level: document}}\n---\n",
+            "---\nid: {id}\ntitle: T\nvault: V\ntype: letter\nsubject: {subject}\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: score, value: {rate}, level: document}}\n---\n",
             &id[..10]
         )
     }
@@ -1243,6 +1584,84 @@ mod tests {
     }
 
     #[test]
+    fn originals_missing_and_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let content = b"synthetic letter";
+        write(
+            tmp.path(),
+            "a/akten/2026-01-01-x-one.jpg",
+            "synthetic letter",
+        );
+        let good = crate::hash::sha256_hex(content);
+        let text = sheet_text("2026-01-01-x-one", "s1", "1")
+            .replace("vault: V", "vault: a")
+            .replace(
+                "status: open\n",
+                &format!(
+                    "status: open\noriginals:\n  - {{file: a/akten/2026-01-01-x-one.jpg, sha256: {good}}}\n  - {{file: a/akten/gone.pdf, sha256: {good}}}\n"
+                ),
+            );
+        write(tmp.path(), "a/akten/2026-01-01-x-one.md", &text);
+        let fb = FactBase::load(tmp.path(), &Config::default()).unwrap();
+        assert_eq!(fb.data_dir(), Some(tmp.path()));
+        let quick = fb.check_originals(false);
+        assert_eq!(quick.len(), 1);
+        assert!(quick[0].message.contains("`a/akten/gone.pdf` is missing"));
+        assert_eq!(quick[0].kind, FindingKind::Original);
+        assert!(fb.check_originals(true).len() == 1);
+        write(tmp.path(), "a/akten/2026-01-01-x-one.jpg", "changed");
+        let full = fb.check_originals(true);
+        assert!(
+            full.iter()
+                .any(|f| f.message.contains("changed after filing")),
+            "{full:?}"
+        );
+        let mut r = fb.check();
+        assert_eq!(r.exit_code(), 0);
+        r.add_findings(full);
+        assert_eq!(r.exit_code(), 1);
+        assert!(
+            FactBase::from_sheets(vec![], vec![])
+                .check_originals(true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn insert_parsed_adds_sheet_issues_and_risks() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "a/akten/2026-01-01-x-one.md",
+            &sheet_text("2026-01-01-x-one", "s1", "1").replace("vault: V", "vault: a"),
+        );
+        let mut fb = FactBase::load(tmp.path(), &Config::default()).unwrap();
+        let draft = sheet_text("2026-02-01-x-two", "s1", "2")
+            .replace("vault: V", "vault: a")
+            .replace("facts:", "deadline: x\nfacts:");
+        let loc = Location {
+            vault: "a",
+            file_stem: "2026-02-01-x-two",
+            rel_path: "a/akten/2026-02-01-x-two.md",
+        };
+        fb.insert_parsed(parse_sheet(&draft, &loc, &Config::default()), loc.rel_path);
+        assert_eq!(fb.sheets().len(), 2);
+        assert_eq!(fb.deadline_risks().len(), 1);
+        assert!(
+            fb.check()
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::Conflict)
+        );
+        fb.insert_parsed(
+            parse_sheet("garbage", &loc, &Config::default()),
+            loc.rel_path,
+        );
+        assert_eq!(fb.sheets().len(), 2);
+        assert_eq!(fb.deadline_risks().len(), 2);
+    }
+
+    #[test]
     fn lenient_load_keeps_deadlines_of_a_sheet_with_a_bad_header() {
         let tmp = tempfile::tempdir().unwrap();
         let text = "---\nid: 2026-01-01-x-one\ntitle: T\nvault: a\ntype: letter\nsubject: s1\ncounterparty: C\ndoc_date: 2026-01-01\nsource: x\nstatus: Gone\nreviewed: 2026-01-01\nfacts: []\ndeadlines:\n  - {date: 2026-12-10, what: Pay}\n---\n";
@@ -1254,5 +1673,91 @@ mod tests {
         let card = fb.card("s1").unwrap();
         assert_eq!(card.issues.len(), 1);
         assert_eq!(fb.subjects()[0].issues, 1);
+    }
+
+    #[test]
+    fn data_folder_vocabulary_is_used_and_errors_are_findings() {
+        use crate::vocab::KeyReading;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sheet = |id: &str, key: &str, value: &str| {
+            format!(
+                "---\nid: {id}\ntitle: T\nvault: a\ntype: letter\nsubject: s1\nsubject_type: lease\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: {key}, value: {value}, unit: EUR, level: document}}\n---\n",
+                &id[..10]
+            )
+        };
+        write(
+            root,
+            "a/akten/2026-01-01-x-one.md",
+            &sheet("2026-01-01-x-one", "rate_pm", "635.11"),
+        );
+        write(
+            root,
+            "a/akten/2026-02-01-x-two.md",
+            &sheet("2026-02-01-x-two", "monthly_rate", "635.10"),
+        );
+        // Standard vocabulary: `rate_pm` is unknown, so nothing conflicts.
+        let fb = FactBase::load(root, &Config::default()).unwrap();
+        assert_eq!(fb.subject_type("s1").as_deref(), Some("lease"));
+        assert_eq!(fb.read_key("s1", "rate_pm"), KeyReading::Unknown);
+        assert_eq!(fb.canonical_key("s1", "rate_pm"), "rate_pm");
+        assert_eq!(fb.canonical_key("s1", "leasingrate"), "monthly_rate");
+        assert_eq!(fb.subject_type("nope"), None);
+        assert_eq!(fb.check().exit_code(), 0);
+        // The data folder adds the alias: now the two sheets conflict.
+        write(
+            root,
+            "_kontor/vocab.toml",
+            "[keys]\nmonthly_rate = { aliases = [\"rate_pm\"] }\n",
+        );
+        let fb = FactBase::load(root, &Config::default()).unwrap();
+        assert!(
+            fb.vocabulary()
+                .sources()
+                .iter()
+                .any(|s| s == USER_VOCAB_FILE)
+        );
+        let r = fb.check();
+        assert_eq!(r.exit_code(), 2);
+        assert!(
+            r.findings.iter().any(
+                |f| f.kind == FindingKind::Conflict && f.key.as_deref() == Some("monthly_rate")
+            )
+        );
+        assert_eq!(fb.card("s1").unwrap().facts.len(), 1);
+        // With an empty vocabulary nothing is read as an alias.
+        let plain = fb.clone().with_vocabulary(Vocabulary::empty());
+        assert_eq!(plain.card("s1").unwrap().facts.len(), 2);
+        // A malformed file: an error finding naming file and line; the standard set still applies.
+        write(
+            root,
+            "_kontor/vocab.toml",
+            "[keys]\nmonthly_rate = { aliases = [\"rate_pm\"\n",
+        );
+        let fb = FactBase::load(root, &Config::default()).unwrap();
+        let r = fb.check();
+        let e = r
+            .findings
+            .iter()
+            .find(|f| f.path.as_deref() == Some(USER_VOCAB_FILE))
+            .expect("vocab error");
+        assert_eq!(e.severity, Severity::Error);
+        assert!(
+            e.message
+                .starts_with("vocabulary file _kontor/vocab.toml, line 2: "),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message
+                .ends_with("the standard vocabulary is used until it is fixed")
+        );
+        assert_eq!(
+            fb.read_key("s1", "leasingrate"),
+            KeyReading::Alias {
+                canonical: "monthly_rate".into()
+            }
+        );
+        assert_eq!(fb.load_state(), LoadState::Ok);
     }
 }

@@ -55,20 +55,91 @@ fn case3_rate_conflict_without_supersedes_is_error() {
 }
 
 #[test]
+fn case3_under_two_key_names_is_a_conflict() {
+    let report = load(&Config::default()).check();
+    let f: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.subject.as_deref() == Some("lease-van-2026"))
+        .collect();
+    let conflict = f
+        .iter()
+        .find(|f| f.kind == FindingKind::Conflict)
+        .expect("alias conflict");
+    assert_eq!(conflict.key.as_deref(), Some("monthly_rate"));
+    assert_eq!(conflict.severity, Severity::Error);
+    assert_eq!(conflict.a.as_ref().unwrap().value.to_string(), "635.11");
+    assert_eq!(conflict.b.as_ref().unwrap().value.to_string(), "635.10");
+    assert!(
+        conflict
+            .message
+            .ends_with("written as `leasingrate` and `monthly_rate`")
+    );
+    // The alias is a warning naming the canonical key; `laufzeit_monate` reads as term_months.
+    let aliases: Vec<&str> = f
+        .iter()
+        .filter(|f| f.kind == FindingKind::Alias)
+        .map(|f| f.message.as_str())
+        .collect();
+    assert_eq!(
+        aliases,
+        [
+            "`leasingrate` is read as `monthly_rate`; write `monthly_rate`",
+            "`laufzeit_monate` is read as `term_months`; write `term_months`"
+        ]
+    );
+    // `type: angebot` and `subject_type: leasing` are information only.
+    let infos: Vec<&str> = f
+        .iter()
+        .filter(|f| f.severity == Severity::Info)
+        .map(|f| f.message.as_str())
+        .collect();
+    assert!(
+        infos
+            .iter()
+            .any(|m| m.starts_with("type `angebot` is not in the standard list")),
+        "{infos:?}"
+    );
+    assert!(
+        infos.contains(&"subject type `leasing` is read as `lease`"),
+        "{infos:?}"
+    );
+    let card = load(&Config::default()).card("lease-van-2026").unwrap();
+    assert_eq!(card.subject_type.as_deref(), Some("lease"));
+    let rate = card.facts.iter().find(|f| f.key == "monthly_rate").unwrap();
+    assert!(rate.disputed);
+    assert_eq!(card.conflicts.len(), 1);
+    assert!(card.facts.iter().all(|f| f.key != "leasingrate"));
+}
+
+#[test]
 fn case3_supersedes_variant_is_silent() {
     let report = load(&Config::default()).check();
-    assert!(
-        !report
-            .findings
-            .iter()
-            .any(|f| f.subject.as_deref() == Some("liability-88"))
-    );
+    // No comparison finding: the amendment supersedes the earlier sheets.
+    assert!(!report.findings.iter().any(|f| {
+        f.subject.as_deref() == Some("liability-88")
+            && matches!(
+                f.kind,
+                FindingKind::Conflict
+                    | FindingKind::LevelResolved
+                    | FindingKind::UnitMissing
+                    | FindingKind::UnknownReplaces
+            )
+    }));
+    // The fixture writes `premium_monthly` and `deductible`, aliases of the
+    // vocabulary keys `monthly_premium` and `selbstbeteiligung`: warnings.
+    assert!(report.findings.iter().any(|f| {
+        f.subject.as_deref() == Some("liability-88")
+            && f.kind == FindingKind::Alias
+            && f.key.as_deref() == Some("monthly_premium")
+    }));
     let card = load(&Config::default()).card("liability-88").unwrap();
     let premium = card
         .facts
         .iter()
-        .find(|f| f.key == "premium_monthly")
+        .find(|f| f.key == "monthly_premium")
         .unwrap();
+    assert_eq!(premium.written_as.as_deref(), Some("premium_monthly"));
     assert_eq!(premium.sheet, "2026-06-01-muster-versicherung-nachtrag");
     assert_eq!(premium.value.to_string(), "13.40");
     let coverage = card.facts.iter().find(|f| f.key == "coverage").unwrap();
@@ -140,13 +211,13 @@ fn unreviewed_sheet_is_listed() {
             .iter()
             .any(|u| u.id == "2026-11-30-beispiel-hausverwaltung-nebenkosten")
     );
-    // Counted in the check: its user-vs-document utilities_advance shows as a warning.
-    assert!(
-        report
-            .findings
-            .iter()
-            .any(|f| f.key.as_deref() == Some("utilities_advance"))
-    );
+    // Counted in the check: its user-vs-document utilities_advance shows as a
+    // warning, under the canonical key it is an alias of.
+    assert!(report.findings.iter().any(|f| {
+        f.key.as_deref() == Some("nebenkosten_vorauszahlung")
+            && f.kind == FindingKind::LevelResolved
+            && f.message.ends_with("written as `utilities_advance`")
+    }));
 }
 
 #[test]

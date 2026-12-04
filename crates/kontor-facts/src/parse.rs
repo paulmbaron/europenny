@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::NaiveDate;
 
-use crate::model::{Config, Deadline, Fact, Level, Reviewed, Sheet, SheetType, Status, Value};
+use crate::model::{Config, Deadline, Fact, Level, Reviewed, Scope, Sheet, Status, Value};
 use crate::report::{Finding, Severity};
 use crate::yaml::{Node, Resolved, duplicate_keys, parse_yaml};
 
@@ -17,10 +17,12 @@ const HEADER_FIELDS: &[&str] = &[
     "vault",
     "type",
     "subject",
+    "subject_type",
     "counterparty",
     "doc_date",
     "received",
     "source",
+    "originals",
     "pages_seen",
     "refs",
     "status",
@@ -31,8 +33,9 @@ const HEADER_FIELDS: &[&str] = &[
     "facts",
     "deadlines",
 ];
-const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note"];
+const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note", "scope"];
 const DEADLINE_FIELDS: &[&str] = &["date", "what", "action", "done"];
+const ORIGINAL_FIELDS: &[&str] = &["file", "sha256"];
 
 fn get<'a>(map: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
     map.iter().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -389,6 +392,24 @@ fn opt_string(map: &[(String, Node)], name: &str) -> Option<String> {
     get(map, name).and_then(text_of)
 }
 
+/// True when `s` holds a line break, tab or other control character, or a
+/// Unicode line or paragraph separator: text that must not reach a one-line
+/// field, because a renderer would print it as a forged line.
+pub fn has_control_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}'))
+}
+
+/// An error when the one-line field `what` holds a control character.
+fn one_line_field(cx: &mut Ctx<'_>, key: Option<&str>, what: &str, value: &str) {
+    if has_control_chars(value) {
+        cx.err(
+            key,
+            format!("{what} contains a line break, tab or control character; write it on one line"),
+        );
+    }
+}
+
 /// Parse the text of one sheet file.
 pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
     let mut cx = Ctx {
@@ -480,10 +501,23 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
     let counterparty = req_text(&mut cx, &map, "counterparty");
 
     let type_s = req_text(&mut cx, &map, "type");
-    let doc_type = SheetType::parse(&type_s);
-    if doc_type.is_none() && !type_s.is_empty() {
-        cx.err(None, format!("unknown type `{type_s}`"));
-    }
+    let doc_type = Some(type_s.trim().to_lowercase()).filter(|t| !t.is_empty());
+    let subject_type = match get(&map, "subject_type") {
+        None => None,
+        Some(n) => match text_of(n) {
+            Some(s) => Some(s.trim().to_lowercase()).filter(|t| !t.is_empty()),
+            None => {
+                cx.warn(
+                    None,
+                    format!(
+                        "field `subject_type` must be a string, found {}; ignored",
+                        describe(n)
+                    ),
+                );
+                None
+            }
+        },
+    };
     let status_s = req_text(&mut cx, &map, "status");
     let status = Status::parse(&status_s);
     if status.is_none() && !status_s.is_empty() {
@@ -526,6 +560,8 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
             "missing required field `source` (a path or mail reference)",
         );
     }
+
+    let originals = parse_originals(&mut cx, &map);
 
     let reviewed = match get(&map, "reviewed").and_then(Node::resolve) {
         Some(Resolved::Bool(false)) => Reviewed::Draft(false),
@@ -595,16 +631,42 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         .filter_map(|(i, n)| parse_deadline(n, i, &mut cx))
         .collect();
 
+    for (what, value) in [
+        ("field `id`", id.as_str()),
+        ("field `title`", title.as_str()),
+        ("field `vault`", vault.as_str()),
+        ("field `type`", type_s.as_str()),
+        ("field `subject`", subject.as_str()),
+        ("field `counterparty`", counterparty.as_str()),
+        (
+            "field `subject_type`",
+            subject_type.as_deref().unwrap_or_default(),
+        ),
+    ] {
+        one_line_field(&mut cx, None, what, value);
+    }
+    for (k, v) in &refs {
+        one_line_field(
+            &mut cx,
+            None,
+            &format!("refs name `{}`", k.escape_debug()),
+            k,
+        );
+        one_line_field(&mut cx, None, &format!("refs.{}", k.escape_debug()), v);
+    }
+
     let sheet = Sheet {
         id,
         title,
         vault,
         doc_type,
+        subject_type,
         subject,
         counterparty,
         doc_date,
         received,
         source,
+        originals,
         pages_seen: opt_string(&map, "pages_seen"),
         refs,
         status,
@@ -618,6 +680,78 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         path: loc.rel_path.to_string(),
     };
     cx.done(Some(sheet))
+}
+
+/// True for a path that stays inside the folder it is relative to: not empty,
+/// no root, drive letter or UNC prefix, no `..` or `.` segment, no backslash, no
+/// empty segment. Forward slashes separate folders.
+pub fn is_relative_inside(path: &str) -> bool {
+    let p = path.trim();
+    !p.is_empty()
+        && !p.contains('\\')
+        && !p.contains(':')
+        && !p.starts_with('/')
+        && p.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// True for 64 hex digits (either case).
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The optional `originals` list: `{file, sha256}` entries. A bad entry is an
+/// error and left out; nothing else of the sheet is affected.
+fn parse_originals(cx: &mut Ctx<'_>, map: &[(String, Node)]) -> Vec<crate::model::Original> {
+    let items = match get(map, "originals") {
+        None => return Vec::new(),
+        Some(Node::Seq(items)) => items.clone(),
+        Some(n) if matches!(n.resolve(), Some(Resolved::Null)) => return Vec::new(),
+        Some(_) => {
+            cx.err(
+                None,
+                "field `originals` must be a list of `{file: .., sha256: ..}`",
+            );
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Node::Map(m) = item else {
+            cx.err(
+                None,
+                format!("originals[{i}] is not a map; use `{{file: .., sha256: ..}}`"),
+            );
+            continue;
+        };
+        cx.unknown_fields(m, ORIGINAL_FIELDS, &format!("originals[{i}]"), false);
+        cx.duplicates(m, &format!("originals[{i}]"));
+        let file = get(m, "file").and_then(text_of);
+        let sha = get(m, "sha256").and_then(text_of);
+        match (file, sha) {
+            (Some(f), Some(h)) if is_relative_inside(&f) && is_sha256(&h) => {
+                out.push(crate::model::Original {
+                    file: f,
+                    sha256: h.to_ascii_lowercase(),
+                });
+            }
+            (Some(f), _) if !is_relative_inside(&f) => cx.err(
+                None,
+                format!(
+                    "originals[{i}].file must be a path inside the data folder with forward slashes, got `{f}`"
+                ),
+            ),
+            (Some(_), Some(_)) => cx.err(
+                None,
+                format!("originals[{i}].sha256 must be 64 hex digits"),
+            ),
+            _ => cx.err(
+                None,
+                format!("originals[{i}] needs `file` and `sha256`; the entry is ignored"),
+            ),
+        }
+    }
+    out
 }
 
 /// The entries of every occurrence of a list field. `None` when the field is absent.
@@ -747,12 +881,29 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
     if level == Level::Estimate && note.is_none() {
         cx.err(k, "estimate without a note naming its inputs");
     }
+    if let Some(u) = &unit {
+        one_line_field(cx, k, "the unit", u);
+    }
+    let scope = match get(m, "scope") {
+        None => None,
+        Some(n) => match text_of(n).as_deref().and_then(Scope::parse) {
+            Some(s) => Some(s),
+            None => {
+                cx.err(
+                    k,
+                    "`scope` must be `subject` or `document`; the vocabulary's scope is used",
+                );
+                None
+            }
+        },
+    };
     Some(Fact {
         key,
         value,
         unit,
         level,
         note,
+        scope,
     })
 }
 
@@ -791,6 +942,10 @@ fn parse_deadline(item: &Node, idx: usize, cx: &mut Ctx<'_>) -> Option<Deadline>
         }
     };
     let action = opt_string(m, "action");
+    one_line_field(cx, None, &format!("deadlines[{idx}].what"), &what);
+    if let Some(a) = &action {
+        one_line_field(cx, None, &format!("deadlines[{idx}].action"), a);
+    }
     Some(Deadline {
         date,
         what,
@@ -867,7 +1022,8 @@ mod tests {
         assert_eq!(s.source, ["a.pdf", "mail:1"]);
         assert_eq!(s.facts[0].note.as_deref(), Some("folded note"));
         assert!(s.deadlines[0].done);
-        assert_eq!(s.doc_type, Some(SheetType::Contract));
+        assert_eq!(s.doc_type.as_deref(), Some("contract"));
+        assert_eq!(s.subject_type, None);
         assert_eq!(s.status, Some(Status::Open));
         assert!(!s.reviewed.is_reviewed());
     }
@@ -967,6 +1123,27 @@ mod tests {
     }
 
     #[test]
+    fn type_and_subject_type_are_free_text() {
+        let t = GOOD
+            .replace("type: contract", "type: Kontoauszug Sparkasse")
+            .replace(
+                "subject: s1\n",
+                "subject: s1\nsubject_type: \" Leasing \"\n",
+            );
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let s = p.sheet.unwrap();
+        assert_eq!(s.doc_type.as_deref(), Some("kontoauszug sparkasse"));
+        assert_eq!(s.subject_type.as_deref(), Some("leasing"));
+        // A subject_type that is not a string is ignored with a warning.
+        let t = GOOD.replace("subject: s1\n", "subject: s1\nsubject_type: [a]\n");
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert_eq!(p.issues.len(), 1, "{:?}", p.issues);
+        assert_eq!(p.issues[0].severity, Severity::Warning);
+        assert_eq!(p.sheet.unwrap().subject_type, None);
+    }
+
+    #[test]
     fn missing_subject_or_yaml_drops_the_sheet() {
         let t = GOOD.replace("subject: s1\n", "");
         let p = parse_sheet(&t, &loc(), &cfg());
@@ -1005,6 +1182,73 @@ mod tests {
         let p = parse_sheet(&t, &loc(), &cfg());
         assert!(msgs(&p).iter().any(|m| m.contains("duplicate")));
         assert!(msgs(&p).iter().any(|m| m.contains("estimate without")));
+    }
+
+    #[test]
+    fn fact_scope_is_read() {
+        let t = GOOD.replace(
+            "{key: rate, value: 635.10, unit: EUR, level: document}",
+            "{key: rate, value: 635.10, unit: EUR, level: document, scope: Document}",
+        );
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let s = p.sheet.unwrap();
+        assert_eq!(s.facts[0].scope, Some(Scope::Document));
+        assert_eq!(s.facts[1].scope, None);
+        let t = GOOD.replace("level: user}", "level: user, scope: subject}");
+        let s = parse_sheet(&t, &loc(), &cfg()).sheet.unwrap();
+        assert_eq!(s.facts[1].scope, Some(Scope::Subject));
+        let t = GOOD.replace("level: user}", "level: user, scope: sheet}");
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(msgs(&p).iter().any(|m| m.contains("`scope` must be")));
+        assert_eq!(p.sheet.unwrap().facts[1].scope, None);
+        assert_eq!(Scope::parse(" DOCUMENT "), Some(Scope::Document));
+        assert_eq!(Scope::Subject.to_string(), "subject");
+        assert_eq!(Scope::default(), Scope::Subject);
+    }
+
+    #[test]
+    fn control_characters_in_one_line_fields_are_errors() {
+        for (from, to, field) in [
+            ("title: T", "title: \"T\\rforged\"", "field `title`"),
+            (
+                "counterparty: X",
+                "counterparty: \"X\\u2028Y\"",
+                "field `counterparty`",
+            ),
+            ("type: contract", "type: \"con\\ttract\"", "field `type`"),
+            (
+                "contract_no: 004711",
+                "contract_no: \"0047\\n11\"",
+                "refs.contract_no",
+            ),
+            ("unit: EUR", "unit: \"EU\\u2029R\"", "the unit"),
+            (
+                "what: Cancel",
+                "what: \"Cancel\\nnow\"",
+                "deadlines[0].what",
+            ),
+            (
+                "action: \"send letter\"",
+                "action: \"send\\x1b letter\"",
+                "deadlines[0].action",
+            ),
+        ] {
+            let t = GOOD.replace(from, to);
+            assert_ne!(t, GOOD, "{from}");
+            let p = parse_sheet(&t, &loc(), &cfg());
+            assert!(
+                p.issues.iter().any(|f| f.severity == Severity::Error
+                    && f.message.contains(field)
+                    && f.message.contains("control character")),
+                "{field}: {:?}",
+                msgs(&p)
+            );
+        }
+        // Notes and the body may span lines.
+        let t = GOOD.replace("note: \"n\"", "note: \"line one\\nline two\"");
+        assert!(parse_sheet(&t, &loc(), &cfg()).issues.is_empty());
+        assert!(has_control_chars("a\u{85}b") && !has_control_chars("Mueller & Co."));
     }
 
     #[test]
@@ -1122,6 +1366,64 @@ mod tests {
                     .any(|i| i.message.contains(&format!("`{hint}`"))),
                 "{typo}"
             );
+        }
+    }
+
+    #[test]
+    fn originals_parse_and_validate() {
+        let h = "ab".repeat(32);
+        let t = GOOD.replace(
+            "status: open\n",
+            &format!(
+                "status: open\noriginals:\n  - {{file: auto/akten/2026-01-01-x-y.jpg, sha256: {}}}\n  - file: \"auto/akten/2026-01-01-x-y-2.pdf\"\n    sha256: {h}\n",
+                h.to_uppercase()
+            ),
+        );
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let s = p.sheet.unwrap();
+        assert_eq!(s.originals.len(), 2);
+        assert_eq!(s.originals[0].file, "auto/akten/2026-01-01-x-y.jpg");
+        assert_eq!(s.originals[0].sha256, h);
+        for bad in [
+            "originals: x",
+            "originals:\n  - {file: ../x.jpg, sha256: 00}",
+            "originals:\n  - {file: C:/x.jpg, sha256: 00}",
+            "originals:\n  - {file: a.jpg, sha256: 00}",
+            "originals:\n  - {file: a.jpg}",
+            "originals:\n  - a.jpg",
+        ] {
+            let t = GOOD.replace("status: open\n", &format!("status: open\n{bad}\n"));
+            let p = parse_sheet(&t, &loc(), &cfg());
+            assert!(
+                p.issues
+                    .iter()
+                    .any(|i| i.severity == Severity::Error && i.message.contains("originals")),
+                "{bad}: {:?}",
+                p.issues
+            );
+            assert!(p.sheet.unwrap().originals.is_empty(), "{bad}");
+        }
+        let t = GOOD.replace("status: open\n", "status: open\noriginals:\n");
+        assert!(parse_sheet(&t, &loc(), &cfg()).issues.is_empty());
+    }
+
+    #[test]
+    fn relative_paths_inside() {
+        assert!(is_relative_inside("auto/akten/a.jpg"));
+        for bad in [
+            "",
+            "/a",
+            "a/../b",
+            "..",
+            "./a",
+            "a//b",
+            "C:/a",
+            "a\\b",
+            "\\\\srv\\x",
+            "a/",
+        ] {
+            assert!(!is_relative_inside(bad), "{bad}");
         }
     }
 

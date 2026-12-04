@@ -8,6 +8,7 @@ repository.workspace = true
 [dependencies]
 kontor-facts = { path = "../kontor-facts" }
 kontor-bank = { path = "../kontor-bank" }
+kontor-intake = { path = "../kontor-intake" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 # Pinned to the version whose API was read for this crate. Default features are
 # off: no macros (tools are dispatched by hand) and no chrono feature.

@@ -24,10 +24,17 @@ pub struct Settings {
     pub sheets_dir: String,
     /// Names accepted as the `user` level.
     pub user_aliases: Vec<String>,
+    /// Name of the inbox folder inside the data folder.
+    pub inbox_dir: String,
+    /// Hide and refuse the tools that change files or the store.
+    pub read_only: bool,
+    /// Largest original a write files, in MB.
+    pub max_original_mb: u64,
 }
 
 impl Settings {
-    /// Defaults: the store at `<data>/_kontor/kontor.db`, sheets in `akten`.
+    /// Defaults: the store at `<data>/_kontor/kontor.db`, sheets in `akten`,
+    /// the inbox `eingang`, read-write.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
         Settings {
@@ -35,7 +42,18 @@ impl Settings {
             data_dir,
             sheets_dir: "akten".to_string(),
             user_aliases: Vec::new(),
+            inbox_dir: "eingang".to_string(),
+            read_only: false,
+            max_original_mb: kontor_intake::DEFAULT_MAX_ORIGINAL_MB,
         }
+    }
+
+    /// The intake crate's settings.
+    pub fn intake(&self) -> kontor_intake::IntakeConfig {
+        kontor_intake::IntakeConfig::new(&self.data_dir)
+            .with_inbox_dir(&self.inbox_dir)
+            .with_facts(self.config())
+            .with_max_original_mb(self.max_original_mb)
     }
 
     /// The facts crate's parse settings.
@@ -396,6 +414,12 @@ mod tests {
         let cfg = s.config();
         assert_eq!(cfg.sheets_dir(), "papiere");
         assert_eq!(cfg.user_aliases(), ["Anna".to_string()]);
+        assert_eq!(s.inbox_dir, "eingang");
+        assert!(!s.read_only);
+        s.inbox_dir = "inbox".into();
+        let ic = s.intake();
+        assert_eq!(ic.inbox_path(), Path::new("data").join("inbox"));
+        assert_eq!(ic.facts.sheets_dir(), "papiere");
     }
 
     #[test]

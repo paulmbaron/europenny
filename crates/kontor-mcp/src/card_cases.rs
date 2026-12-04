@@ -86,6 +86,7 @@ pub fn monthly(
 pub fn fact(key: &str, value: &str, unit: &str) -> CardFact {
     CardFact {
         key: key.into(),
+        written_as: None,
         value: Value::Number(value.parse().unwrap()),
         unit: Some(unit.into()),
         level: Level::Document,
@@ -97,6 +98,9 @@ pub fn fact(key: &str, value: &str, unit: &str) -> CardFact {
         disputed: false,
         competing: vec![],
         newer_unknown: None,
+        scope: kontor_facts::Scope::Subject,
+        earlier: vec![],
+        same_date: vec![],
     }
 }
 
@@ -108,6 +112,7 @@ pub fn card(
 ) -> SubjectCard {
     SubjectCard {
         subject: subject.into(),
+        subject_type: None,
         counterparties: vec![counterparty.into()],
         facts,
         refs: refs

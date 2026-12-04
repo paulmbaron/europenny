@@ -146,7 +146,9 @@ fn unrelated_issues_are_not_a_deadline_risk() {
         ),
         good().replace("subject: s1", "subject: Lease 1"),
         good().replace("status: open", "status: Gone"),
-        good().replace("type: letter", "type: nonsense"),
+        // A freeform type is allowed now (information in the check); a type
+        // that is not a string is still an issue.
+        good().replace("type: letter", "type: [nonsense]"),
         good().replace(
             "facts: []",
             "facts:\n  - {key: e, value: 1, level: document, nots: x}",

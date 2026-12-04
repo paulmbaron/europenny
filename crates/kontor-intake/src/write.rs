@@ -1,0 +1,1910 @@
+//! File a checked sheet: move its originals out of the inbox and write the
+//! sheet, all or nothing.
+//!
+//! # Order of steps
+//! 0. Take the OS-held write lock of the data folder (one write at a time;
+//!    see `lock.rs`) and recover what an earlier interrupted write left
+//!    behind (see `recover.rs`).
+//! 1. Plan, reading only: resolve every original inside the inbox, check its
+//!    size, hash it in chunks, choose the target names, prepare the sheet
+//!    text (`reviewed: false`, `originals`, `source`), check it on the real
+//!    base, and check the vault and sheets folders. Any problem refuses the
+//!    write; nothing has been touched. The plan includes the manifest.
+//! 2. Create the staging folder `<inbox>/.kontor-staging-<id>/` with
+//!    create-new and write the manifest into it (temporary file, then
+//!    rename): every source, staged name, target and temporary file the
+//!    write will create. Recovery acts only on what it lists. Then create
+//!    the vault folder (only when asked) and the sheets folder.
+//! 3. Move the inbox files into the staging folder by rename. A locked
+//!    file fails here, while everything can still be undone.
+//! 4. Copy each original from the staging folder to its target, in chunks:
+//!    a hidden temporary file is written while the bytes are hashed, flushed
+//!    and read back. Both hashes must equal the one the plan recorded, so a
+//!    file changed after it was read is never filed (the write is undone).
+//!    The target name is then reserved with create-new (it never overwrites
+//!    a file) and the temporary file is renamed onto that reservation.
+//! 5. Write the sheet the same way.
+//! 6. Delete the staged files, each only after hashing it once more, then
+//!    the manifest and the staging folder. A failure here leaves the filed
+//!    originals and the sheet in place and is reported as a warning;
+//!    recovery clears the staging folder later.
+//!
+//! For the tests that kill a real write, `KONTOR_TEST_PAUSE_AT=<point>`
+//! makes the write stop at a named point and wait (see `checkpoint`).
+//!
+//! When a step from 2 to 5 fails, the steps done so far are undone in
+//! reverse order: written files and created folders are removed, inbox
+//! files are renamed back. What could not be undone is reported.
+
+use std::fs::{File, OpenOptions};
+use std::path::{Path, PathBuf};
+
+use chrono::NaiveDate;
+use kontor_facts::edit::{append_header_lines, header_has, set_header_value, yaml_quote};
+use kontor_facts::{FactBase, Location, Reviewed, parse_sheet, sha256_copy, sha256_file};
+use serde::Serialize;
+
+use crate::config::IntakeConfig;
+use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
+use crate::error::IntakeError;
+use crate::inbox::{STAGING_PREFIX, human_size};
+use crate::lock::WriteLock;
+use crate::recover::{
+    LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
+};
+use crate::safety::{
+    canonical_inside, check_folder_setting, check_id, check_vault, is_link, plain_segments, shown,
+    spelling_on_disk,
+};
+
+/// The most originals one sheet files, for the CLI and the MCP tools alike.
+pub const MAX_ORIGINALS: usize = 20;
+
+/// What the session asks to file.
+#[derive(Debug, Clone, Copy)]
+pub struct WriteRequest<'a> {
+    /// The drafted sheet: markdown with YAML frontmatter.
+    pub draft: &'a str,
+    /// The vault; default the draft's `vault`.
+    pub vault: Option<&'a str>,
+    /// Inbox files that are the document's originals, in page order, as the
+    /// inbox listing names them (`eingang/brief.jpg`) or relative to the inbox.
+    pub originals: &'a [String],
+    /// Allow creating a vault folder that does not exist yet.
+    pub create_vault: bool,
+}
+
+/// One original as planned and, after a write, as filed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedOriginal {
+    /// Inbox path relative to the data folder.
+    pub from: String,
+    /// Target relative to the data folder.
+    pub to: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(skip)]
+    from_abs: PathBuf,
+    #[serde(skip)]
+    to_abs: PathBuf,
+}
+
+/// Everything a write would do, worked out without changing anything.
+#[derive(Debug, Clone, Serialize)]
+pub struct WritePlan {
+    pub check: DraftCheck,
+    /// Changes kontor makes to the draft text: `reviewed`, `source`, `originals`.
+    pub corrections: Vec<String>,
+    pub originals: Vec<PlannedOriginal>,
+    /// Why the write would be refused; empty when it would go ahead.
+    pub refusals: Vec<String>,
+    /// The sheet text that would be written.
+    #[serde(skip)]
+    pub text: String,
+    #[serde(skip)]
+    vault_dir: Option<PathBuf>,
+    #[serde(skip)]
+    sheets_dir: Option<PathBuf>,
+    #[serde(skip)]
+    sheet_abs: Option<PathBuf>,
+    #[serde(skip)]
+    staging: Option<PathBuf>,
+    #[serde(skip)]
+    manifest: Option<Manifest>,
+}
+
+impl WritePlan {
+    pub fn can_write(&self) -> bool {
+        self.refusals.is_empty()
+    }
+
+    /// 2 when the write would be refused, else the check's code (1 when
+    /// something must be put to the person, 0 when clean).
+    pub fn exit_code(&self) -> i32 {
+        if self.can_write() {
+            self.check.exit_code()
+        } else {
+            2
+        }
+    }
+
+    /// The check's text with every refusal of the write, what kontor will
+    /// set and where the originals go: the verdict `sheet_write` will reach.
+    pub fn render_text(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = self.check.render_with(&self.refusals);
+        if self.can_write() {
+            section(
+                &mut s,
+                "on writing, kontor sets",
+                &self.corrections,
+                "settings",
+            );
+            for o in &self.originals {
+                let line = format!("original: {} -> {}", o.from, o.to);
+                let _ = writeln!(s, "{}", kontor_facts::one_line(&line));
+            }
+        }
+        s
+    }
+}
+
+/// A filed sheet.
+#[derive(Debug, Clone, Serialize)]
+pub struct WriteOutcome {
+    pub id: String,
+    pub subject: String,
+    /// The sheet, relative to the data folder.
+    pub sheet: String,
+    pub originals: Vec<PlannedOriginal>,
+    pub corrections: Vec<String>,
+    /// Conflicts and other effects that must be put to the person.
+    pub check: DraftCheck,
+    /// Problems after the write that did not undo it (a staged inbox copy
+    /// that could not be deleted).
+    pub warnings: Vec<String>,
+    /// What the recovery before this write repaired or left for a person.
+    #[serde(skip_serializing_if = "RecoveryReport::is_clean")]
+    pub recovered: RecoveryReport,
+}
+
+impl WriteOutcome {
+    /// 1 when something must be put to the person, 0 when not.
+    pub fn exit_code(&self) -> i32 {
+        i32::from(self.check.exit_code() > 0 || !self.warnings.is_empty())
+    }
+
+    pub fn render_text(&self) -> String {
+        use std::fmt::Write as _;
+        let one = kontor_facts::one_line;
+        let mut s = one(&format!(
+            "written: {} (subject {}, reviewed: false)",
+            self.sheet, self.subject
+        ));
+        s.push('\n');
+        for o in &self.originals {
+            let line = format!(
+                "original filed: {} -> {} (sha256 {})",
+                o.from,
+                o.to,
+                o.sha256.get(..12).unwrap_or(&o.sha256)
+            );
+            let _ = writeln!(s, "{}", one(&line));
+        }
+        for c in &self.corrections {
+            let _ = writeln!(s, "set: {}", one(c));
+        }
+        for w in &self.warnings {
+            let _ = writeln!(s, "warning: {}", one(w));
+        }
+        for r in self.recovered.summary_lines() {
+            let _ = writeln!(s, "recovered first: {r}");
+        }
+        let check = self.check.render_text();
+        // Skip the check's first two lines (id and verdict): the write is done.
+        for line in check.lines().skip(2) {
+            let _ = writeln!(s, "{line}");
+        }
+        if !self.check.conflicts.is_empty() {
+            let _ = writeln!(
+                s,
+                "put each conflict to the person; the card shows them as DISPUTED until settled"
+            );
+        }
+        let _ = writeln!(
+            s,
+            "next: report to the person; mark reviewed only after their explicit ok"
+        );
+        s
+    }
+}
+
+/// Why a write did not happen.
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum WriteError {
+    /// Refused before anything was changed (apart from the recovery of an
+    /// earlier interrupted write, listed in `recovered`).
+    #[error("refused, nothing was changed: {}", crate::error::joined(.reasons))]
+    Refused {
+        reasons: Vec<String>,
+        plan: Option<Box<WritePlan>>,
+        recovered: RecoveryReport,
+    },
+    /// A step failed; the earlier steps were undone (see `undo_problems`).
+    #[error("failed at {step}: {error}; {}", undo_text(.undo_problems))]
+    Failed {
+        step: String,
+        error: String,
+        undo_problems: Vec<String>,
+    },
+    #[error(transparent)]
+    Intake(#[from] IntakeError),
+}
+
+impl WriteError {
+    /// The refusal as a list with what to do next; other errors as their message.
+    pub fn render_text(&self) -> String {
+        match self {
+            WriteError::Refused {
+                reasons, recovered, ..
+            } => {
+                let mut s = String::from("refused, nothing was changed:\n");
+                for r in reasons.iter().take(MAX_SECTION) {
+                    s.push_str("  - ");
+                    s.push_str(&kontor_facts::one_line(r));
+                    s.push('\n');
+                }
+                if reasons.len() > MAX_SECTION {
+                    s.push_str(&format!(
+                        "  ... {} more reasons; sheet_check with format json lists all\n",
+                        reasons.len() - MAX_SECTION
+                    ));
+                }
+                s.push_str(
+                    "fix the draft or the arguments; the check shows the draft's problems\n",
+                );
+                for r in recovered.summary_lines() {
+                    s.push_str("before this, kontor recovered an interrupted write: ");
+                    s.push_str(&r);
+                    s.push('\n');
+                }
+                s
+            }
+            other => format!("{other}\n"),
+        }
+    }
+}
+
+fn undo_text(p: &[String]) -> String {
+    if p.is_empty() {
+        "everything was undone: the inbox and the vault are as before".to_string()
+    } else {
+        format!("NOT everything could be undone: {}", p.join("; "))
+    }
+}
+
+// ------------------------------------------------------------------ faults
+
+/// Failure injection for tests: a named step fails as if the disk had.
+#[cfg(test)]
+pub(crate) mod faults {
+    use std::cell::RefCell;
+
+    thread_local! {
+        static AT: RefCell<Option<String>> = const { RefCell::new(None) };
+    }
+
+    pub fn set(point: Option<&str>) {
+        AT.with(|a| *a.borrow_mut() = point.map(str::to_string));
+    }
+
+    pub fn hit(point: &str) -> bool {
+        AT.with(|a| a.borrow().as_deref() == Some(point))
+    }
+}
+
+fn fault(point: &str) -> std::io::Result<()> {
+    #[cfg(test)]
+    if faults::hit(point) {
+        return Err(std::io::Error::other(format!(
+            "injected failure at {point}"
+        )));
+    }
+    let _ = point;
+    Ok(())
+}
+
+// ------------------------------------------------------------------ plan
+
+/// The suffix of an original's target name: its extension in lowercase when
+/// that is letters and digits only, at most ten; `.bin` when it has none or
+/// an odd one (never a name ending in a dot). An extension the sheet loader
+/// reads (`.md`) gets `.txt` added, so a filed original is never read as a sheet.
+fn target_ext(name: &str) -> String {
+    let ext = Path::new(name)
+        .extension()
+        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.len() <= 10 && e.chars().all(|c| c.is_ascii_alphanumeric()));
+    match ext.as_deref() {
+        Some("md") => ".md.txt".to_string(),
+        Some(e) => format!(".{e}"),
+        None => ".bin".to_string(),
+    }
+}
+
+/// Resolve one original the session named: it must be a regular file inside
+/// the inbox (after following links), not a link itself.
+fn resolve_original(
+    cfg: &IntakeConfig,
+    inbox_canon: &Path,
+    given: &str,
+) -> Result<(PathBuf, String), String> {
+    let mut segs = plain_segments(given)?;
+    if segs.len() > 1 && segs[0].eq_ignore_ascii_case(&cfg.inbox_dir) {
+        segs.remove(0);
+    }
+    let abs = segs.iter().fold(cfg.inbox_path(), |p, s| p.join(s));
+    let rel = std::iter::once(cfg.inbox_dir.clone())
+        .chain(segs.iter().cloned())
+        .collect::<Vec<_>>()
+        .join("/");
+    let meta = std::fs::symlink_metadata(&abs).map_err(|_| {
+        format!(
+            "`{given}` is not in the inbox {}/ (call inbox for the names)",
+            cfg.inbox_dir
+        )
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "`{given}` is a link; put the file itself into the inbox"
+        ));
+    }
+    if !meta.is_file() {
+        return Err(format!("`{given}` is not a file"));
+    }
+    let canon = canonical_inside(inbox_canon, &abs)
+        .map_err(|_| format!("`{given}` lies outside the inbox; only inbox files can be filed"))?;
+    Ok((canon, rel))
+}
+
+/// Prepare the sheet text: `reviewed: false`, `source` when empty, the
+/// `originals` list. Returns the text and what was changed.
+fn prepare_text(
+    cfg: &IntakeConfig,
+    draft: &str,
+    originals: &[PlannedOriginal],
+) -> Result<(String, Vec<String>), String> {
+    let mut text = draft.to_string();
+    let mut corrections = Vec::new();
+    // Without known targets (a bad id or vault) there is nothing to record;
+    // the refusal names the real reason.
+    let originals: &[PlannedOriginal] = if originals.iter().any(|o| o.to.is_empty()) {
+        &[]
+    } else {
+        originals
+    };
+    let probe = parse_sheet(
+        draft,
+        &Location {
+            vault: "",
+            file_stem: "",
+            rel_path: "",
+        },
+        &cfg.facts,
+    );
+    let Some(sheet) = probe.sheet else {
+        // The check reports why; nothing to prepare.
+        return Ok((text, corrections));
+    };
+    match header_has(&text, "reviewed") {
+        Ok(true) => {
+            let new = set_header_value(&text, "reviewed", "false").map_err(|e| e.to_string())?;
+            if new != text {
+                let was = match sheet.reviewed {
+                    Reviewed::On(d) => d.to_string(),
+                    _ => "not false".to_string(),
+                };
+                corrections.push(format!(
+                    "reviewed: false (the draft said {was}; only the person's ok marks a sheet reviewed)"
+                ));
+                text = new;
+            }
+        }
+        Ok(false) => {
+            text = append_header_lines(&text, &["reviewed: false".to_string()])
+                .map_err(|e| e.to_string())?;
+            corrections.push("reviewed: false (the draft had no `reviewed`)".to_string());
+        }
+        Err(e) => return Err(e.to_string()),
+    }
+    if let Some(first) = originals.first()
+        && sheet.source.is_empty()
+    {
+        let value = yaml_quote(&first.to);
+        text = if header_has(&text, "source").map_err(|e| e.to_string())? {
+            set_header_value(&text, "source", &value).map_err(|e| e.to_string())?
+        } else {
+            append_header_lines(&text, &[format!("source: {value}")]).map_err(|e| e.to_string())?
+        };
+        corrections.push(format!("source: {} (the draft left it empty)", first.to));
+    }
+    if !originals.is_empty() && !header_has(&text, "originals").map_err(|e| e.to_string())? {
+        let mut lines = vec!["originals:".to_string()];
+        for o in originals {
+            lines.push(format!(
+                "  - {{file: {}, sha256: {}}}",
+                yaml_quote(&o.to),
+                o.sha256
+            ));
+        }
+        text = append_header_lines(&text, &lines).map_err(|e| e.to_string())?;
+        corrections.push(format!(
+            "originals: {} with their SHA-256",
+            originals
+                .iter()
+                .map(|o| o.to.as_str())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    Ok((text, corrections))
+}
+
+/// Work out a write without changing anything: every refusal is collected,
+/// so the session sees all problems at once.
+pub fn plan_write(
+    cfg: &IntakeConfig,
+    base: &FactBase,
+    req: &WriteRequest<'_>,
+    today: NaiveDate,
+) -> Result<WritePlan, IntakeError> {
+    let root = cfg.require_data()?;
+    let root_canon = std::fs::canonicalize(root).map_err(crate::error::io_err(root))?;
+    let mut refusals: Vec<String> = Vec::new();
+    for (what, name) in [
+        ("the sheets folder setting", cfg.facts.sheets_dir()),
+        ("the inbox setting", cfg.inbox_dir.as_str()),
+    ] {
+        if let Err(e) = check_folder_setting(what, name) {
+            refusals.push(e);
+        }
+    }
+    let (id, vault) = draft_id_vault(cfg, req.draft, req.vault);
+    // What a write would recover first: its removals do not block the plan.
+    let pending = crate::recover::run(cfg, base, false).unwrap_or_default();
+    let id_ok = id.as_deref().is_some_and(|i| check_id(i).is_ok());
+    let vault_ok = vault
+        .as_deref()
+        .is_some_and(|v| check_vault(v, &cfg.inbox_dir).is_ok());
+    let sheets_ok = refusals.is_empty();
+
+    // The inbox and the originals in it.
+    let inbox = cfg.inbox_path();
+    let mut planned: Vec<PlannedOriginal> = Vec::new();
+    // Targets that exist already; left out when the check says the id is taken.
+    let mut taken: Vec<String> = Vec::new();
+    if req.originals.len() > MAX_ORIGINALS {
+        refusals.push(format!(
+            "{} originals given; one sheet files at most {MAX_ORIGINALS} - split the document or merge pages into one PDF",
+            req.originals.len()
+        ));
+    } else if !req.originals.is_empty() {
+        let inbox_canon = if is_link(&inbox) {
+            refusals.push(format!(
+                "the inbox {}/ is a link; it must be a folder",
+                cfg.inbox_dir
+            ));
+            None
+        } else {
+            match canonical_inside(&root_canon, &inbox) {
+                Ok(c) => Some(c),
+                Err(_) => {
+                    refusals.push(format!(
+                        "there is no inbox folder {}/ in the data folder",
+                        cfg.inbox_dir
+                    ));
+                    None
+                }
+            }
+        };
+        let n = req.originals.len();
+        for (k, given) in req.originals.iter().enumerate() {
+            let Some(inbox_canon) = &inbox_canon else {
+                break;
+            };
+            let (abs, rel) = match resolve_original(cfg, inbox_canon, given) {
+                Ok(x) => x,
+                Err(e) => {
+                    refusals.push(e);
+                    continue;
+                }
+            };
+            if planned.iter().any(|p| p.from_abs == abs) {
+                refusals.push(format!("`{given}` is listed twice"));
+                continue;
+            }
+            let size = match std::fs::metadata(&abs) {
+                Ok(m) => m.len(),
+                Err(e) => {
+                    refusals.push(format!("cannot read `{given}`: {e}"));
+                    continue;
+                }
+            };
+            if size > cfg.max_original_bytes {
+                refusals.push(format!(
+                    "`{given}` is {}, above the limit of {} per original; raise the limit (--max-original-mb) if it really is one document",
+                    human_size(size),
+                    human_size(cfg.max_original_bytes)
+                ));
+                continue;
+            }
+            // Hashed in chunks; the file is not held in memory.
+            let sha256 = match sha256_file(&abs) {
+                Ok(h) => h,
+                Err(e) => {
+                    refusals.push(format!("cannot read `{given}`: {e}"));
+                    continue;
+                }
+            };
+            let (to, to_abs) = match (&id, &vault, id_ok && vault_ok && sheets_ok) {
+                (Some(i), Some(v), true) => {
+                    let name = if n == 1 {
+                        format!("{i}{}", target_ext(&rel))
+                    } else {
+                        format!("{i}-{}{}", k + 1, target_ext(&rel))
+                    };
+                    let to = format!("{v}/{}/{name}", cfg.facts.sheets_dir());
+                    let to_abs = root.join(v).join(cfg.facts.sheets_dir()).join(&name);
+                    (to, to_abs)
+                }
+                _ => (String::new(), PathBuf::new()),
+            };
+            if !to.is_empty()
+                && std::fs::symlink_metadata(&to_abs).is_ok()
+                && !pending.cleared.contains(&to_abs)
+            {
+                taken.push(format!(
+                    "{to} already exists; nothing is overwritten - choose another id"
+                ));
+            }
+            planned.push(PlannedOriginal {
+                from: rel,
+                to,
+                sha256,
+                size,
+                from_abs: abs,
+                to_abs,
+            });
+        }
+    }
+
+    // The sheet text and its check on the real base.
+    if header_has(req.draft, "originals").unwrap_or(false) {
+        refusals.push(
+            "remove the `originals` field: kontor fills it when it files the originals".into(),
+        );
+    }
+    let (text, corrections) = match prepare_text(cfg, req.draft, &planned) {
+        Ok(x) => x,
+        Err(e) => {
+            refusals.push(format!("cannot prepare the sheet: {e}"));
+            (req.draft.to_string(), Vec::new())
+        }
+    };
+    let check = check_text(cfg, base, &text, vault.as_deref(), today, true);
+    for b in check.blocking() {
+        let no_source = b.starts_with("missing required field `source`");
+        if no_source && (!req.originals.is_empty() || !id_ok) {
+            // kontor sets `source` from the originals; when it could not,
+            // another refusal names why. With an unusable id that reason
+            // comes first: the id is fixed before anything else.
+            continue;
+        }
+        let b = if planned.is_empty() && no_source {
+            format!(
+                "{b}: name the document's inbox files as originals (kontor then sets source), or write source: mail:<id> for a mail"
+            )
+        } else {
+            b
+        };
+        if !refusals.contains(&b) {
+            refusals.push(b);
+        }
+    }
+
+    // The folders written into: plain folders directly in the data folder.
+    let mut plan = WritePlan {
+        check,
+        corrections,
+        originals: planned,
+        refusals: Vec::new(),
+        text,
+        vault_dir: None,
+        sheets_dir: None,
+        sheet_abs: None,
+        staging: None,
+        manifest: None,
+    };
+    if let (Some(i), Some(v), true) = (&id, &vault, id_ok && vault_ok && sheets_ok) {
+        let vault_dir = root.join(v);
+        let sheets_dir = vault_dir.join(cfg.facts.sheets_dir());
+        if let Some(real) = spelling_on_disk(root, v) {
+            refusals.push(format!(
+                "the vault is spelled `{real}` on disk, not `{v}`; write vault: {real}"
+            ));
+        }
+        match std::fs::symlink_metadata(&vault_dir) {
+            Err(_) if !req.create_vault => refusals.push(format!(
+                "the vault `{v}` does not exist; ask the person, then write with new_vault to create it"
+            )),
+            Err(_) => {}
+            Ok(m) if m.file_type().is_symlink() => {
+                refusals.push(format!("the vault `{v}` is a link; kontor writes only into real folders"));
+            }
+            Ok(m) if !m.is_dir() => refusals.push(format!("`{v}` is not a folder")),
+            Ok(_) => match canonical_inside(&root_canon, &vault_dir) {
+                Ok(c) if c.parent() == Some(root_canon.as_path()) => {}
+                _ => refusals.push(format!("the vault `{v}` does not resolve to a folder of the data folder")),
+            },
+        }
+        match std::fs::symlink_metadata(&sheets_dir) {
+            Err(_) => {}
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => refusals.push(format!(
+                "{} is a link or a file; kontor writes only into real folders",
+                shown(Path::new(&format!("{v}/{}", cfg.facts.sheets_dir())))
+            )),
+            Ok(_) => {
+                let ok = match (
+                    std::fs::canonicalize(&sheets_dir),
+                    std::fs::canonicalize(&vault_dir),
+                ) {
+                    (Ok(s), Ok(vd)) => {
+                        s.parent() == Some(vd.as_path()) && s.starts_with(&root_canon)
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    refusals.push(format!(
+                        "{v}/{} does not resolve to a folder inside the vault",
+                        cfg.facts.sheets_dir()
+                    ));
+                }
+            }
+        }
+        let sheet_abs = sheets_dir.join(format!("{i}.md"));
+        if std::fs::symlink_metadata(&sheet_abs).is_ok() && !pending.cleared.contains(&sheet_abs) {
+            taken.push(format!(
+                "{v}/{}/{i}.md already exists; nothing is overwritten - choose another id",
+                cfg.facts.sheets_dir()
+            ));
+        }
+        // The staging folder holds the manifest, so the inbox must be a real folder.
+        match std::fs::symlink_metadata(&inbox) {
+            Ok(m) if m.file_type().is_symlink() || is_link(&inbox) || !m.is_dir() => {
+                refusals.push(format!(
+                    "the inbox {}/ is a link or a file; it must be a folder",
+                    cfg.inbox_dir
+                ));
+            }
+            _ => {}
+        }
+        let staging = inbox.join(format!("{STAGING_PREFIX}{i}"));
+        if std::fs::symlink_metadata(&staging).is_ok() {
+            // A write recovers this first; only what recovery leaves for a
+            // person stops it.
+            let shown_st = format!("{}/{STAGING_PREFIX}{i}", cfg.inbox_dir);
+            let left = pending
+                .leftovers
+                .iter()
+                .any(|l| l.path == shown_st && l.state == LeftoverState::NeedsLook);
+            if left {
+                refusals.push(format!(
+                    "{shown_st} is left from an earlier write that did not finish and needs a look; run intake_recover and follow what it says"
+                ));
+            }
+        }
+        let sheet_rel = format!("{v}/{}/{i}.md", cfg.facts.sheets_dir());
+        let mut manifest = Manifest::new(
+            i,
+            &sheet_rel,
+            &kontor_facts::sha256_hex(plan.text.as_bytes()),
+        );
+        for (k, o) in plan.originals.iter().enumerate() {
+            let file = o.from.rsplit('/').next().unwrap_or_default();
+            manifest.originals.push(ManifestOriginal {
+                source: o.from.clone(),
+                staged: format!("{}-{file}", k + 1),
+                sha256: o.sha256.clone(),
+                size: o.size,
+                target: o.to.clone(),
+                tmp: tmp_of(&o.to),
+            });
+        }
+        plan.manifest = Some(manifest);
+        plan.staging = Some(staging);
+        plan.vault_dir = Some(vault_dir);
+        plan.sheets_dir = Some(sheets_dir);
+        plan.sheet_abs = Some(sheet_abs);
+    }
+    // A taken id is said once: the check's reason covers its files.
+    let id_taken = plan.check.problems.iter().any(|p| p.code == "id_exists");
+    if !id_taken {
+        for t in taken {
+            if !refusals.contains(&t) {
+                refusals.push(t);
+            }
+        }
+    }
+    plan.refusals = refusals;
+    Ok(plan)
+}
+
+// ------------------------------------------------------------------ execute
+
+enum Undo {
+    RemoveFile(PathBuf),
+    RemoveDir(PathBuf),
+    Unstage { staged: PathBuf, back: PathBuf },
+}
+
+fn run_undo(journal: Vec<Undo>) -> Vec<String> {
+    let mut problems = Vec::new();
+    for u in journal.into_iter().rev() {
+        let r = match &u {
+            Undo::RemoveFile(p) => std::fs::remove_file(p).map_err(|e| (p.clone(), e)),
+            Undo::RemoveDir(p) => std::fs::remove_dir(p).map_err(|e| (p.clone(), e)),
+            Undo::Unstage { staged, back } => {
+                std::fs::rename(staged, back).map_err(|e| (staged.clone(), e))
+            }
+        };
+        if let Err((p, e)) = r {
+            let what = match u {
+                Undo::Unstage { back, .. } => {
+                    format!("could not move {} back to {}: {e}", shown(&p), shown(&back))
+                }
+                _ => format!("could not remove {}: {e}", shown(&p)),
+            };
+            problems.push(what);
+        }
+    }
+    problems
+}
+
+/// A point where a write can be stopped from outside, for the tests that
+/// kill a real write: with `KONTOR_TEST_PAUSE_AT=<point>` in the
+/// environment the write reports on stderr and waits there for five
+/// minutes. In unit tests, `crash:<point>` makes it panic there without
+/// undoing anything, as a killed process would.
+fn checkpoint(point: &str) {
+    #[cfg(test)]
+    if faults::hit(&format!("crash:{point}")) {
+        panic!("injected crash at {point}");
+    }
+    if std::env::var("KONTOR_TEST_PAUSE_AT").is_ok_and(|p| p == point) {
+        eprintln!("kontor: paused at {point} (KONTOR_TEST_PAUSE_AT)");
+        std::thread::sleep(std::time::Duration::from_secs(300));
+    }
+}
+
+/// What `place_file` copies: bytes in memory (the sheet) or a file, which is
+/// read in chunks.
+enum Source<'a> {
+    Bytes(&'a [u8]),
+    File(&'a Path),
+}
+
+/// Copy `source` to `target` without ever overwriting: a hidden temporary
+/// file is written in chunks while the bytes are hashed, flushed and read
+/// back; both hashes must equal `sha256`. Then the target name is reserved
+/// with create-new and the temporary file renamed onto it. On failure
+/// nothing of it is left. `changed` is the message for a source whose hash
+/// is not `sha256`.
+fn place_file(
+    source: Source<'_>,
+    sha256: &str,
+    target: &Path,
+    label: &str,
+    changed: &str,
+) -> Result<(), String> {
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let tmp = target.with_file_name(format!(".{name}{TMP_SUFFIX}"));
+    let shown_t = shown(target);
+    let write_tmp = || -> std::io::Result<String> {
+        fault(&format!("copy:{label}"))?;
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        let (h, _) = match source {
+            Source::Bytes(b) => sha256_copy(&mut &b[..], &mut f)?,
+            Source::File(p) => sha256_copy(&mut File::open(p)?, &mut f)?,
+        };
+        f.sync_all()?;
+        Ok(h)
+    };
+    let copied = match write_tmp() {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot write {shown_t}: {e}"));
+        }
+    };
+    if copied != sha256 || fault(&format!("change:{label}")).is_err() {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(changed.to_string());
+    }
+    let back = sha256_file(&tmp);
+    let corrupted = fault(&format!("verify:{label}")).is_err();
+    match back {
+        Ok(h) if h == sha256 && !corrupted => {}
+        Ok(_) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!(
+                "the copy for {shown_t} does not have the SHA-256 of the source; nothing was filed"
+            ));
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(format!("cannot read back {shown_t}: {e}"));
+        }
+    }
+    let reserve = fault(&format!("reserve:{label}"))
+        .and_then(|()| OpenOptions::new().write(true).create_new(true).open(target));
+    if let Err(e) = reserve {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{shown_t} already exists; another write of this id is in progress or completed - nothing is overwritten"
+            )
+        } else {
+            format!("cannot create {shown_t}: {e}")
+        });
+    }
+    checkpoint(&format!("reserved:{label}"));
+    if let Err(e) = std::fs::rename(&tmp, target) {
+        let _ = std::fs::remove_file(target);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("cannot move the copy to {shown_t}: {e}"));
+    }
+    Ok(())
+}
+
+fn execute(
+    plan: WritePlan,
+    cfg: &IntakeConfig,
+    recovered: RecoveryReport,
+) -> Result<WriteOutcome, WriteError> {
+    let (Some(vault_dir), Some(sheets_dir), Some(sheet_abs), Some(staging), Some(manifest)) = (
+        &plan.vault_dir,
+        &plan.sheets_dir,
+        &plan.sheet_abs,
+        &plan.staging,
+        &plan.manifest,
+    ) else {
+        return Err(WriteError::Refused {
+            reasons: vec!["the target folder could not be worked out".into()],
+            plan: Some(Box::new(plan)),
+            recovered,
+        });
+    };
+    let mut journal: Vec<Undo> = Vec::new();
+    let fail = |journal: Vec<Undo>, step: &str, error: String| WriteError::Failed {
+        step: step.to_string(),
+        error,
+        undo_problems: run_undo(journal),
+    };
+    // The staging folder and its manifest come before anything else is
+    // created or moved: recovery acts only on what the manifest lists.
+    let inbox = cfg.inbox_path();
+    if !inbox.exists() {
+        if let Err(e) = fault("inbox").and_then(|()| std::fs::create_dir(&inbox)) {
+            return Err(fail(
+                journal,
+                "preparing the inbox",
+                format!("{}: {e}", shown(&inbox)),
+            ));
+        }
+        journal.push(Undo::RemoveDir(inbox.clone()));
+    }
+    if let Err(e) = fault("staging").and_then(|()| std::fs::create_dir(staging)) {
+        let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{} exists: another write of this id is in progress or completed",
+                shown(staging.strip_prefix(&cfg.data_dir).unwrap_or(staging))
+            )
+        } else {
+            format!("{}: {e}", shown(staging))
+        };
+        return Err(fail(journal, "preparing the inbox", msg));
+    }
+    journal.push(Undo::RemoveDir(staging.clone()));
+    checkpoint("staging");
+    let manifest_abs = staging.join(MANIFEST);
+    let json = manifest.to_json();
+    if let Err(e) = place_file(
+        Source::Bytes(json.as_bytes()),
+        &kontor_facts::sha256_hex(json.as_bytes()),
+        &manifest_abs,
+        "manifest",
+        "the manifest changed while it was written",
+    ) {
+        return Err(fail(journal, "writing the manifest", e));
+    }
+    journal.push(Undo::RemoveFile(manifest_abs.clone()));
+    checkpoint("manifest");
+    // Folders.
+    for dir in [vault_dir, sheets_dir] {
+        if dir.exists() {
+            continue;
+        }
+        if let Err(e) = fault("dir").and_then(|()| std::fs::create_dir(dir)) {
+            return Err(fail(
+                journal,
+                "creating folders",
+                format!("{}: {e}", shown(dir)),
+            ));
+        }
+        journal.push(Undo::RemoveDir(dir.clone()));
+    }
+    // Move the inbox files aside: from here on nobody can change what is
+    // filed, and a locked file fails while everything can be undone.
+    let mut staged: Vec<PathBuf> = Vec::new();
+    for (k, (o, m)) in plan.originals.iter().zip(&manifest.originals).enumerate() {
+        let target = staging.join(&m.staged);
+        if let Err(e) =
+            fault(&format!("stage:{k}")).and_then(|()| std::fs::rename(&o.from_abs, &target))
+        {
+            return Err(fail(
+                journal,
+                "moving the original out of the inbox",
+                format!("{}: {e} (is it open in another program?)", o.from),
+            ));
+        }
+        journal.push(Undo::Unstage {
+            staged: target.clone(),
+            back: o.from_abs.clone(),
+        });
+        staged.push(target);
+    }
+    checkpoint("staged");
+    // Originals from the staging folder, then the sheet.
+    for (k, (o, from)) in plan.originals.iter().zip(&staged).enumerate() {
+        let changed = format!(
+            "{} changed after it was read (its SHA-256 is no longer {}); nothing was filed - check the file and write again",
+            o.from,
+            o.sha256.get(..12).unwrap_or(&o.sha256)
+        );
+        if let Err(e) = place_file(
+            Source::File(from),
+            &o.sha256,
+            &o.to_abs,
+            &k.to_string(),
+            &changed,
+        ) {
+            return Err(fail(journal, "copying an original", e));
+        }
+        journal.push(Undo::RemoveFile(o.to_abs.clone()));
+        checkpoint(&format!("copied:{k}"));
+    }
+    if let Err(e) = place_file(
+        Source::Bytes(plan.text.as_bytes()),
+        &manifest.sheet_sha256,
+        sheet_abs,
+        "sheet",
+        "the sheet text changed while it was written",
+    ) {
+        return Err(fail(journal, "writing the sheet", e));
+    }
+    journal.push(Undo::RemoveFile(sheet_abs.clone()));
+    checkpoint("written");
+    // Done: nothing below undoes the write. A staged file is deleted only
+    // when it still has the hash of its filed copy.
+    let mut warnings = Vec::new();
+    for (k, (o, p)) in plan.originals.iter().zip(&staged).enumerate() {
+        let shown_p = shown(p.strip_prefix(&cfg.data_dir).unwrap_or(p));
+        let now = fault("rehash").and_then(|()| sha256_file(p));
+        match now {
+            Ok(h) if h == o.sha256 => {
+                if let Err(e) = fault("commit").and_then(|()| std::fs::remove_file(p)) {
+                    warnings.push(format!(
+                        "the filed original's inbox copy {shown_p} could not be deleted ({e}); intake_recover clears it later"
+                    ));
+                }
+            }
+            Ok(_) => warnings.push(format!(
+                "{shown_p} changed after it was filed as {}; it is kept, intake_recover reports it",
+                o.to
+            )),
+            Err(e) => warnings.push(format!(
+                "{shown_p} could not be read again ({e}); it is kept, intake_recover reports it"
+            )),
+        }
+        checkpoint(&format!("committed:{k}"));
+    }
+    if warnings.is_empty() {
+        let removed =
+            std::fs::remove_file(&manifest_abs).and_then(|()| std::fs::remove_dir(staging));
+        if let Err(e) = removed {
+            warnings.push(format!(
+                "could not remove {}: {e}; intake_recover clears it later",
+                shown(staging.strip_prefix(&cfg.data_dir).unwrap_or(staging))
+            ));
+        }
+    }
+    let sheet = plan.check.path.clone().unwrap_or_default();
+    Ok(WriteOutcome {
+        id: plan.check.id.clone().unwrap_or_default(),
+        subject: plan.check.subject.clone().unwrap_or_default(),
+        sheet,
+        originals: plan.originals,
+        corrections: plan.corrections,
+        check: plan.check,
+        warnings,
+        recovered,
+    })
+}
+
+/// File a sheet and its originals, all or nothing (see the module docs).
+/// Takes the data folder's write lock and first recovers what an earlier
+/// interrupted write left behind.
+pub fn write_sheet(
+    cfg: &IntakeConfig,
+    req: &WriteRequest<'_>,
+    today: NaiveDate,
+) -> Result<WriteOutcome, WriteError> {
+    let root = cfg.require_data()?;
+    let (id, _) = draft_id_vault(cfg, req.draft, req.vault);
+    let _lock = WriteLock::acquire(root, id.as_deref()).map_err(|e| WriteError::Refused {
+        reasons: vec![e],
+        plan: None,
+        recovered: RecoveryReport::default(),
+    })?;
+    checkpoint("locked");
+    let recovered = crate::recover::run(cfg, &cfg.load_base()?, true)?;
+    let base = cfg.load_base()?;
+    let plan = plan_write(cfg, &base, req, today)?;
+    if !plan.can_write() {
+        return Err(WriteError::Refused {
+            reasons: plan.refusals.clone(),
+            plan: Some(Box::new(plan)),
+            recovered,
+        });
+    }
+    execute(plan, cfg, recovered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::{data_copy, draft, tree_digest};
+    use kontor_facts::sha256_hex;
+
+    fn d(s: &str) -> NaiveDate {
+        kontor_facts::parse_iso_date(s).unwrap()
+    }
+
+    const TODAY: &str = "2026-12-04";
+    const P1: &str = "eingang/2026-11-28-fitness-brief.jpg";
+    const P2: &str = "eingang/2026-11-28-fitness-brief-2.jpg";
+
+    fn originals(list: &[&str]) -> Vec<String> {
+        list.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn req<'a>(draft: &'a str, o: &'a [String]) -> WriteRequest<'a> {
+        WriteRequest {
+            draft,
+            vault: None,
+            originals: o,
+            create_vault: false,
+        }
+    }
+
+    /// Run a write that must not happen and prove the folder is untouched.
+    fn refused_untouched(root: &Path, r: &WriteRequest<'_>) -> WriteError {
+        let before = tree_digest(root);
+        let cfg = IntakeConfig::new(root);
+        let e = write_sheet(&cfg, r, d(TODAY)).expect_err("must not write");
+        assert_eq!(tree_digest(root), before, "the data folder changed: {e}");
+        e
+    }
+
+    #[test]
+    fn writes_sheet_and_originals_and_empties_the_inbox() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let text = draft("gym-price-letter.md");
+        let o = originals(&[P1, P2]);
+        let page1 = std::fs::read(tmp.path().join(P1)).unwrap();
+        let out = write_sheet(&cfg, &req(&text, &o), d(TODAY)).unwrap();
+        assert_eq!(
+            out.sheet,
+            "vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md"
+        );
+        assert_eq!(
+            out.originals[0].to,
+            "vertraege/akten/2026-11-28-beispiel-fitness-beitrag-1.jpg"
+        );
+        assert_eq!(
+            out.originals[1].to,
+            "vertraege/akten/2026-11-28-beispiel-fitness-beitrag-2.jpg"
+        );
+        assert!(!tmp.path().join(P1).exists() && !tmp.path().join(P2).exists());
+        assert_eq!(
+            std::fs::read(tmp.path().join(&out.originals[0].to)).unwrap(),
+            page1
+        );
+        assert!(
+            !tmp.path()
+                .join("eingang")
+                .join(format!(
+                    "{STAGING_PREFIX}2026-11-28-beispiel-fitness-beitrag"
+                ))
+                .exists()
+        );
+        let written = std::fs::read_to_string(tmp.path().join(&out.sheet)).unwrap();
+        // The draft is kept as written, with the fields kontor sets.
+        let head_end = text.find("deadlines:").unwrap();
+        assert!(written.starts_with(&text[..head_end]), "{written}");
+        assert!(
+            written.contains(
+                "source: \"vertraege/akten/2026-11-28-beispiel-fitness-beitrag-1.jpg\"\n"
+            )
+        );
+        assert!(written.contains(&format!("  - {{file: \"vertraege/akten/2026-11-28-beispiel-fitness-beitrag-1.jpg\", sha256: {}}}\n", sha256_hex(&page1))));
+        assert!(written.ends_with("---\nSynthetic draft. The gym letter states 49.90 a month; the membership sheet says 44.90.\n"));
+        // The conflict is surfaced, not blocking.
+        assert_eq!(out.check.conflicts.len(), 1);
+        assert_eq!(out.exit_code(), 1);
+        assert!(
+            out.render_text()
+                .contains("put each conflict to the person")
+        );
+        // The real loader reads it back cleanly, with the originals.
+        let base = cfg.load_base().unwrap();
+        let s = base.sheets().iter().find(|s| s.id == out.id).unwrap();
+        assert_eq!(s.originals.len(), 2);
+        assert!(!s.reviewed.is_reviewed());
+        let mut report = base.check();
+        report.add_findings(base.check_originals(true));
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.sheet == out.id && f.kind == kontor_facts::FindingKind::Structure),
+            "{}",
+            report.render_text()
+        );
+        assert!(
+            !report
+                .findings
+                .iter()
+                .any(|f| f.kind == kontor_facts::FindingKind::Original)
+        );
+        // The inbox now lists neither page.
+        let l = crate::inbox::list_inbox(&cfg, &base).unwrap();
+        assert!(l.files.iter().all(|f| !f.path.contains("fitness-brief")));
+    }
+
+    #[test]
+    fn single_original_mail_without_original_and_review_claim() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let text = draft("gym-price-letter.md").replace("reviewed: false", "reviewed: 2026-12-02");
+        let o = originals(&["2026-11-28-fitness-brief.jpg"]);
+        let out = write_sheet(&cfg, &req(&text, &o), d(TODAY)).unwrap();
+        assert_eq!(
+            out.originals[0].to,
+            "vertraege/akten/2026-11-28-beispiel-fitness-beitrag.jpg"
+        );
+        assert!(
+            out.corrections
+                .iter()
+                .any(|c| c.contains("the draft said 2026-12-02"))
+        );
+        let written = std::fs::read_to_string(tmp.path().join(&out.sheet)).unwrap();
+        assert!(written.contains("\nreviewed: false\n"));
+        // A mail: no original, a source given.
+        let mail = draft("gym-price-letter.md")
+            .replace(
+                "2026-11-28-beispiel-fitness-beitrag",
+                "2026-11-30-beispiel-fitness-mail",
+            )
+            .replace("pages_seen: both pages", "source: \"mail:synthetic-2\"");
+        let out = write_sheet(&cfg, &req(&mail, &[]), d(TODAY)).unwrap();
+        assert!(out.originals.is_empty());
+        assert!(tmp.path().join(&out.sheet).exists());
+    }
+
+    #[test]
+    fn refusals_leave_the_folder_byte_identical() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        let o1 = originals(&[P1]);
+        // Structure error.
+        let e = refused_untouched(root, &req(&draft("broken.md"), &o1));
+        assert!(e.to_string().contains("unknown level"), "{e}");
+        assert!(
+            e.render_text()
+                .starts_with("refused, nothing was changed:\n  - ")
+        );
+        let failed = WriteError::Failed {
+            step: "x".into(),
+            error: "y".into(),
+            undo_problems: vec![],
+        };
+        assert!(failed.render_text().contains("everything was undone"));
+        // Bad ids.
+        for bad in ["../../evil", "con", "_hidden", "a/b", "C:\\x"] {
+            let t = good.replace(
+                "id: 2026-11-28-beispiel-fitness-beitrag",
+                &format!("id: \"{}\"", bad.replace('\\', "\\\\")),
+            );
+            let e = refused_untouched(root, &req(&t, &o1));
+            assert!(matches!(e, WriteError::Refused { .. }), "{bad}: {e}");
+        }
+        // Vault escapes, as argument and in the draft.
+        for bad in [
+            "..",
+            "../outside",
+            "..\\outside",
+            "/abs",
+            "C:\\Windows",
+            "C:",
+            "\\\\server\\share",
+            "\\\\?\\C:\\x",
+            "_kontor",
+            ".git",
+            "eingang",
+            "nul",
+            "vertraege/akten",
+        ] {
+            let r = WriteRequest {
+                vault: Some(bad),
+                ..req(&good, &o1)
+            };
+            let e = refused_untouched(root, &r);
+            assert!(matches!(e, WriteError::Refused { .. }), "{bad}: {e}");
+            let t = good.replace(
+                "vault: vertraege",
+                &format!("vault: \"{}\"", bad.replace('\\', "\\\\")),
+            );
+            let e = refused_untouched(root, &req(&t, &o1));
+            assert!(matches!(e, WriteError::Refused { .. }), "draft {bad}: {e}");
+        }
+        // A vault that does not exist, without the flag.
+        let t = good.replace("vault: vertraege", "vault: neu");
+        let e = refused_untouched(root, &req(&t, &o1));
+        assert!(e.to_string().contains("new_vault"), "{e}");
+        // Originals outside the inbox, in several spellings.
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("x.jpg"), "x").unwrap();
+        for bad in [
+            "../vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md",
+            "eingang/../vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md",
+            "vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md",
+            &outside.path().join("x.jpg").to_string_lossy(),
+            "C:\\Windows\\win.ini",
+            "\\\\server\\share\\x.jpg",
+            "eingang/missing.jpg",
+            "eingang",
+            "eingang/2026-11-28-fitness-brief.jpg:stream",
+        ] {
+            let o = originals(&[bad]);
+            let e = refused_untouched(root, &req(&good, &o));
+            assert!(matches!(e, WriteError::Refused { .. }), "{bad}: {e}");
+        }
+        // The same original twice.
+        let o = originals(&[P1, "2026-11-28-fitness-brief.jpg"]);
+        let e = refused_untouched(root, &req(&good, &o));
+        assert!(e.to_string().contains("listed twice"), "{e}");
+        // Target exists: an existing id, an existing original target.
+        let t = good.replace(
+            "id: 2026-11-28-beispiel-fitness-beitrag",
+            "id: 2025-09-20-beispiel-fitness-mitgliedschaft",
+        );
+        let e = refused_untouched(root, &req(&t, &o1));
+        assert!(e.to_string().contains("already used"), "{e}");
+        std::fs::write(
+            root.join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.jpg"),
+            "someone else's",
+        )
+        .unwrap();
+        let e = refused_untouched(root, &req(&good, &o1));
+        assert!(e.to_string().contains("already exists"), "{e}");
+        std::fs::remove_file(root.join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.jpg"))
+            .unwrap();
+        // The draft names originals itself.
+        let t = good.replace("facts:", "originals: []\nfacts:");
+        let e = refused_untouched(root, &req(&t, &o1));
+        assert!(
+            e.to_string().contains("remove the `originals` field"),
+            "{e}"
+        );
+        // A leftover staging folder that recovery cannot settle (its file's
+        // name is taken in the inbox again): refused, nothing touched.
+        let st = root.join("eingang").join(format!(
+            "{STAGING_PREFIX}2026-11-28-beispiel-fitness-beitrag"
+        ));
+        std::fs::create_dir(&st).unwrap();
+        std::fs::write(st.join("1-2026-11-28-fitness-brief.jpg"), "older copy").unwrap();
+        let e = refused_untouched(root, &req(&good, &o1));
+        assert!(
+            e.to_string().contains("did not finish and needs a look"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("intake_recover"), "{e}");
+        let WriteError::Refused { recovered, .. } = &e else {
+            panic!("{e}");
+        };
+        assert_eq!(recovered.leftovers[0].state, LeftoverState::NeedsLook);
+        assert!(
+            e.render_text()
+                .contains("before this, kontor recovered an interrupted write"),
+            "{}",
+            e.render_text()
+        );
+    }
+
+    #[test]
+    fn invalid_id_gives_only_the_real_reason() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        let o = originals(&[P1, P2]);
+        for bad in ["../../evil", "Bad Id", "con"] {
+            let t = good.replace(
+                "id: 2026-11-28-beispiel-fitness-beitrag",
+                &format!("id: \"{bad}\""),
+            );
+            let WriteError::Refused { reasons, .. } = refused_untouched(root, &req(&t, &o)) else {
+                panic!("{bad}");
+            };
+            assert_eq!(reasons.len(), 1, "{bad}: {reasons:?}");
+            assert!(reasons[0].contains("the id"), "{bad}: {reasons:?}");
+            // Without originals the missing source is not listed as well.
+            let WriteError::Refused { reasons, .. } = refused_untouched(root, &req(&t, &[])) else {
+                panic!("{bad}");
+            };
+            assert_eq!(reasons.len(), 1, "{bad} without originals: {reasons:?}");
+        }
+    }
+
+    #[test]
+    fn a_taken_id_is_said_once() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let good = draft("gym-price-letter.md");
+        write_sheet(&cfg, &req(&good, &originals(&[P1])), d(TODAY)).unwrap();
+        std::fs::copy(
+            root.join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.jpg"),
+            root.join("eingang/neu.jpg"),
+        )
+        .unwrap();
+        let WriteError::Refused { reasons, .. } =
+            refused_untouched(root, &req(&good, &originals(&["eingang/neu.jpg"])))
+        else {
+            panic!("must refuse");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].contains("is already used by"), "{reasons:?}");
+    }
+
+    #[test]
+    fn vault_spelling_and_windows_names() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        let o = originals(&[P1]);
+        // `vertraege` exists; `Vertraege` differs only in case.
+        let t = good.replace("vault: vertraege", "vault: Vertraege");
+        let e = refused_untouched(root, &req(&t, &o));
+        assert!(
+            e.to_string()
+                .contains("the vault is spelled `vertraege` on disk, not `Vertraege`"),
+            "{e}"
+        );
+        for bad in [
+            "$Recycle.Bin",
+            "System Volume Information",
+            "desktop.ini",
+            "Thumbs.db",
+        ] {
+            let r = WriteRequest {
+                vault: Some(bad),
+                create_vault: true,
+                ..req(&good, &o)
+            };
+            let e = refused_untouched(root, &r);
+            assert!(e.to_string().contains("Windows uses"), "{bad}: {e}");
+        }
+    }
+
+    #[test]
+    fn size_and_count_limits() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        // Over the size limit: refused with the size and the limit.
+        std::fs::write(root.join("eingang/big.pdf"), vec![7u8; 2 * 1024 * 1024 + 1]).unwrap();
+        let o = originals(&["eingang/big.pdf"]);
+        let before = tree_digest(root);
+        let cfg = IntakeConfig::new(root).with_max_original_mb(2);
+        let e = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap_err();
+        assert_eq!(tree_digest(root), before);
+        assert!(
+            e.to_string()
+                .contains("above the limit of 2.0 MB per original"),
+            "{e}"
+        );
+        assert!(e.to_string().contains("--max-original-mb"), "{e}");
+        // Raised: it is filed.
+        let cfg = IntakeConfig::new(root).with_max_original_mb(3);
+        let out = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap();
+        assert_eq!(
+            std::fs::metadata(root.join(&out.originals[0].to))
+                .unwrap()
+                .len(),
+            2 * 1024 * 1024 + 1
+        );
+        // More than 20 originals.
+        let many: Vec<String> = (0..=MAX_ORIGINALS)
+            .map(|i| format!("eingang/p{i}.jpg"))
+            .collect();
+        let t = good.replace(
+            "2026-11-28-beispiel-fitness-beitrag",
+            "2026-11-29-beispiel-fitness-x",
+        );
+        let e = refused_untouched(root, &req(&t, &many));
+        assert!(
+            e.to_string()
+                .contains("21 originals given; one sheet files at most 20"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn originals_with_a_sheet_extension_are_not_read_as_sheets() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let issues_before = cfg.load_base().unwrap().load_issues().len();
+        std::fs::write(
+            root.join("eingang/notiz.MD"),
+            "---\nid: x\n---\nnot a sheet\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("eingang/scan"), "no extension").unwrap();
+        let good = draft("gym-price-letter.md");
+        let o = originals(&["eingang/notiz.MD", "eingang/scan"]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&good, &o), d(TODAY)).unwrap();
+        assert_eq!(
+            plan.originals[0].to,
+            "vertraege/akten/2026-11-28-beispiel-fitness-beitrag-1.md.txt"
+        );
+        assert_eq!(
+            plan.originals[1].to,
+            "vertraege/akten/2026-11-28-beispiel-fitness-beitrag-2.bin"
+        );
+        let out = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap();
+        assert_eq!(out.originals[0].to, plan.originals[0].to);
+        // The loader still sees exactly the sheets, and checks clean for them.
+        let base = cfg.load_base().unwrap();
+        assert_eq!(
+            base.load_issues().len(),
+            issues_before,
+            "{:?}",
+            base.load_issues()
+        );
+        assert!(base.sheets().iter().any(|s| s.id == out.id));
+    }
+
+    #[test]
+    fn a_file_changed_after_it_was_read_is_not_filed() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let good = draft("gym-price-letter.md");
+        let o = originals(&[P1, P2]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&good, &o), d(TODAY)).unwrap();
+        assert!(plan.can_write());
+        // Someone changes page 2 between the plan and the write.
+        std::fs::write(root.join(P2), "changed meanwhile").unwrap();
+        let before = tree_digest(root);
+        let e = execute(plan, &cfg, RecoveryReport::default()).unwrap_err();
+        assert!(e.to_string().contains("changed after it was read"), "{e}");
+        assert!(e.to_string().contains("everything was undone"), "{e}");
+        assert_eq!(tree_digest(root), before);
+        assert_eq!(std::fs::read(root.join(P2)).unwrap(), b"changed meanwhile");
+        // Changed after it was filed (fault): the staged copy is kept and reported.
+        faults::set(Some("rehash"));
+        let out = write_sheet(&cfg, &req(&good, &o), d(TODAY));
+        faults::set(None);
+        let out = out.unwrap();
+        assert!(
+            out.warnings
+                .iter()
+                .any(|w| w.contains("could not be read again")),
+            "{:?}",
+            out.warnings
+        );
+        assert!(root.join(&out.sheet).exists());
+        // The next write (or recovery) reports the staging folder; the files are filed.
+        let r = crate::recover::recover(&cfg).unwrap();
+        assert_eq!(r.leftovers.len(), 1, "{r:?}");
+        assert_eq!(r.leftovers[0].state, LeftoverState::AlreadyFiled);
+    }
+
+    #[test]
+    fn a_second_write_of_the_same_id_is_told_so() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let good = draft("gym-price-letter.md");
+        let o = originals(&[P1]);
+        // A write of this id holds the lock.
+        let lock = WriteLock::acquire(root, Some("2026-11-28-beispiel-fitness-beitrag")).unwrap();
+        let e = write_sheet(&cfg, &req(&good, &o), d(TODAY)).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("another write of this id (`2026-11-28-beispiel-fitness-beitrag`) is in progress or completed"),
+            "{e}"
+        );
+        drop(lock);
+        // Without the lock, a staging folder appearing between plan and write.
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&good, &o), d(TODAY)).unwrap();
+        std::fs::create_dir(root.join(format!(
+            "eingang/{STAGING_PREFIX}2026-11-28-beispiel-fitness-beitrag"
+        )))
+        .unwrap();
+        let e = execute(plan, &cfg, RecoveryReport::default()).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("another write of this id is in progress or completed"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn links_are_refused() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::write(outside.path().join("secret.jpg"), "outside").unwrap();
+        // A file link in the inbox; on Windows creating it may need a privilege.
+        let link = root.join("eingang/link.jpg");
+        let made = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(outside.path().join("secret.jpg"), &link).is_ok()
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path().join("secret.jpg"), &link).is_ok()
+            }
+        };
+        if made {
+            let o = originals(&["eingang/link.jpg"]);
+            let e = refused_untouched(root, &req(&good, &o));
+            assert!(e.to_string().contains("is a link"), "{e}");
+            std::fs::remove_file(&link).unwrap();
+        }
+        // A vault that is a directory link (a junction on Windows needs no privilege, but
+        // std cannot create one; a directory symlink may fail without the privilege).
+        let vlink = root.join("linked");
+        let made = {
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_dir(outside.path(), &vlink).is_ok()
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(outside.path(), &vlink).is_ok()
+            }
+        };
+        if made {
+            let t = good.replace("vault: vertraege", "vault: linked");
+            let o = originals(&[P1]);
+            let e = refused_untouched(root, &req(&t, &o));
+            assert!(e.to_string().contains("link"), "{e}");
+        }
+    }
+
+    #[test]
+    fn freeform_types_and_keys_pass_and_show_unchanged() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let text = "---\nid: 2026-11-28-nordlicht-renteninformation\ntitle: Pension statement\nvault: vertraege\ntype: Renteninformation\nsubject: pension-nordlicht\nsubject_type: private pension\ncounterparty: Altersvorsorgekasse Nordlicht AG\ndoc_date: 2026-11-28\nstatus: open\nreviewed: false\nfacts:\n  - {key: expected_pension_at_67, value: 812.40, unit: EUR, level: document}\n  - {key: contribution_years, value: 23, level: document}\n  - {key: statement_reference_day, value: 2026-07-01, level: document}\n---\nSynthetic pension statement.\n";
+        let o = originals(&[P1]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(text, &o), d(TODAY)).unwrap();
+        let shown = plan.render_text();
+        assert!(plan.can_write(), "{shown}");
+        assert_eq!(plan.exit_code(), 0, "{shown}");
+        assert!(plan.check.warnings().is_empty(), "{shown}");
+        assert!(plan.check.read_as.is_empty());
+        let notes = plan.check.notes();
+        assert_eq!(notes.len(), 3, "{notes:?}");
+        assert!(
+            notes.iter().any(
+                |n| n.starts_with("subject type `private pension` is not in the standard list")
+            )
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("type `renteninformation` is not in the standard list"))
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("keys outside the vocabulary: expected_pension_at_67"))
+        );
+        assert!(shown.contains("notes (information only):"), "{shown}");
+        let out = write_sheet(&cfg, &req(text, &o), d(TODAY)).unwrap();
+        assert_eq!(out.exit_code(), 0, "{}", out.render_text());
+        let fb = cfg.load_base().unwrap();
+        let card = fb.card("pension-nordlicht").unwrap();
+        assert_eq!(card.subject_type.as_deref(), Some("private pension"));
+        let facts: Vec<(&str, String)> = card
+            .facts
+            .iter()
+            .map(|f| (f.key.as_str(), f.value.to_string()))
+            .collect();
+        assert_eq!(
+            facts,
+            [
+                ("contribution_years", "23".to_string()),
+                ("expected_pension_at_67", "812.40".to_string()),
+                ("statement_reference_day", "2026-07-01".to_string())
+            ]
+        );
+        assert!(card.facts.iter().all(|f| f.written_as.is_none()));
+        assert_eq!(
+            card.sheets[0].doc_type.as_deref(),
+            Some("renteninformation")
+        );
+        // The whole check: only information for this subject.
+        assert!(
+            fb.check()
+                .findings
+                .iter()
+                .filter(|f| f.subject.as_deref() == Some("pension-nordlicht"))
+                .all(|f| f.severity == kontor_facts::Severity::Info)
+        );
+    }
+
+    #[test]
+    fn aliases_are_reported_and_kept_as_written() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let text = draft("gym-price-letter.md")
+            .replace("key: monthly_fee", "key: monatsbeitrag")
+            .replace(
+                "subject: gym-beispiel-fitness\n",
+                "subject: gym-beispiel-fitness\nsubject_type: Mitgliedschaft\n",
+            );
+        let o = originals(&[P1, P2]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&text, &o), d(TODAY)).unwrap();
+        let read: Vec<(&str, &str)> = plan
+            .check
+            .read_as
+            .iter()
+            .map(|r| (r.written.as_str(), r.canonical.as_str()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("monatsbeitrag", "monthly_fee"),
+                ("fee_change_from", "price_change_date")
+            ]
+        );
+        // `beitrag` words mean monthly_fee for a membership: the old 44.90 conflicts.
+        assert_eq!(plan.check.conflicts.len(), 1, "{}", plan.render_text());
+        assert_eq!(plan.check.conflicts[0].key.as_deref(), Some("monthly_fee"));
+        let shown = plan.render_text();
+        assert!(shown.contains("keys read under their standard name (the sheet keeps them as written): monatsbeitrag as monthly_fee, fee_change_from as price_change_date\n"), "{shown}");
+        assert!(
+            shown.contains("  - `monatsbeitrag` is read as `monthly_fee`; write `monthly_fee`\n"),
+            "{shown}"
+        );
+        assert!(
+            shown.contains("subject type `mitgliedschaft` is read as `membership`"),
+            "{shown}"
+        );
+        let out = write_sheet(&cfg, &req(&text, &o), d(TODAY)).unwrap();
+        assert!(
+            out.render_text()
+                .contains("keys read under their standard name")
+        );
+        let written = std::fs::read_to_string(tmp.path().join(&out.sheet)).unwrap();
+        assert!(
+            written.contains("{key: monatsbeitrag, value: 49.90"),
+            "{written}"
+        );
+        assert!(!written.contains("key: monthly_fee"));
+    }
+
+    /// Junctions need no privilege on Windows, so these always run there:
+    /// a vault, a sheets folder and an inbox subfolder that are junctions to
+    /// a folder outside the data folder are all refused.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_refused() {
+        fn junction(link: &Path, target: &Path) {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("akten")).unwrap();
+        std::fs::write(outside.path().join("secret.jpg"), "outside").unwrap();
+        let o = originals(&[P1]);
+        // The vault is a junction.
+        junction(&root.join("linked"), outside.path());
+        let t = good.replace("vault: vertraege", "vault: linked");
+        let e = refused_untouched(root, &req(&t, &o));
+        assert!(e.to_string().contains("is a link"), "{e}");
+        // The vault's sheets folder is a junction.
+        std::fs::create_dir(root.join("neu")).unwrap();
+        junction(
+            &root.join("neu").join("akten"),
+            &outside.path().join("akten"),
+        );
+        let t = good.replace("vault: vertraege", "vault: neu");
+        let e = refused_untouched(root, &req(&t, &o));
+        assert!(e.to_string().contains("link or a file"), "{e}");
+        // An inbox subfolder is a junction: its file resolves outside the inbox.
+        junction(&root.join("eingang").join("sub"), outside.path());
+        let o = originals(&["eingang/sub/secret.jpg"]);
+        let e = refused_untouched(root, &req(&good, &o));
+        assert!(e.to_string().contains("outside the inbox"), "{e}");
+        assert!(outside.path().join("secret.jpg").exists());
+        assert_eq!(
+            std::fs::read_dir(outside.path().join("akten"))
+                .unwrap()
+                .count(),
+            0
+        );
+        // The inbox listing does not follow it either.
+        let cfg = IntakeConfig::new(root);
+        let l = crate::inbox::list_inbox(&cfg, &cfg.load_base().unwrap()).unwrap();
+        assert!(
+            l.files.iter().all(|f| !f.path.contains("secret")),
+            "{:?}",
+            l.files
+        );
+    }
+
+    #[test]
+    fn failures_are_undone_completely() {
+        let good = draft("gym-price-letter.md");
+        for point in [
+            "dir",
+            "copy:0",
+            "copy:1",
+            "verify:0",
+            "verify:1",
+            "reserve:1",
+            "copy:sheet",
+            "verify:sheet",
+            "reserve:sheet",
+            "staging",
+            "stage:0",
+            "stage:1",
+        ] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            // A new vault so that folder creation is part of the write.
+            let t = good.replace("vault: vertraege", "vault: neu");
+            let o = originals(&[P1, P2]);
+            let r = WriteRequest {
+                create_vault: true,
+                ..req(&t, &o)
+            };
+            let before = tree_digest(root);
+            faults::set(Some(point));
+            let res = write_sheet(&IntakeConfig::new(root), &r, d(TODAY));
+            faults::set(None);
+            let Err(WriteError::Failed {
+                undo_problems,
+                error,
+                ..
+            }) = res
+            else {
+                panic!("{point}: expected a failure");
+            };
+            assert!(undo_problems.is_empty(), "{point}: {undo_problems:?}");
+            assert_eq!(tree_digest(root), before, "{point}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_failure_after_the_write_is_a_warning_not_an_undo() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let o = originals(&[P1]);
+        faults::set(Some("commit"));
+        let out = write_sheet(
+            &IntakeConfig::new(root),
+            &req(&draft("gym-price-letter.md"), &o),
+            d(TODAY),
+        );
+        faults::set(None);
+        let out = out.unwrap();
+        assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
+        assert!(out.warnings[0].contains("intake_recover clears it later"));
+        assert!(root.join(&out.sheet).exists());
+        // The leftover is named by the inbox listing.
+        let cfg = IntakeConfig::new(root);
+        let l = crate::inbox::list_inbox(&cfg, &cfg.load_base().unwrap()).unwrap();
+        assert!(
+            l.notes.iter().any(|n| n.contains("did not finish")),
+            "{:?}",
+            l.notes
+        );
+    }
+
+    #[test]
+    fn plan_and_text_preparation() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let base = cfg.load_base().unwrap();
+        let text = draft("gym-price-letter.md");
+        let o = originals(&[P1]);
+        let plan = plan_write(&cfg, &base, &req(&text, &o), d(TODAY)).unwrap();
+        assert!(plan.can_write(), "{:?}", plan.refusals);
+        let t = plan.render_text();
+        assert!(t.contains("on writing, kontor sets:"), "{t}");
+        assert!(t.contains("original: eingang/2026-11-28-fitness-brief.jpg -> vertraege/akten/2026-11-28-beispiel-fitness-beitrag.jpg"), "{t}");
+        // Without originals the missing source is an error.
+        let plan = plan_write(&cfg, &base, &req(&text, &[]), d(TODAY)).unwrap();
+        assert!(
+            plan.refusals.iter().any(|r| r.contains("`source`")),
+            "{:?}",
+            plan.refusals
+        );
+        // CRLF and BOM drafts keep their line endings.
+        let crlf = format!("\u{feff}{}", text.replace('\n', "\r\n"));
+        let plan = plan_write(&cfg, &base, &req(&crlf, &o), d(TODAY)).unwrap();
+        assert!(plan.can_write(), "{:?}", plan.refusals);
+        assert!(plan.text.starts_with('\u{feff}'));
+        assert!(
+            !plan.text.replace("\r\n", "").contains('\n'),
+            "mixed line endings"
+        );
+        // A missing `reviewed` is added.
+        let t = text.replace("reviewed: false\n", "");
+        let plan = plan_write(&cfg, &base, &req(&t, &o), d(TODAY)).unwrap();
+        assert!(
+            plan.corrections
+                .iter()
+                .any(|c| c.contains("had no `reviewed`"))
+        );
+        assert!(plan.can_write(), "{:?}", plan.refusals);
+        assert_eq!(target_ext("a.JPG"), ".jpg");
+        assert_eq!(target_ext("a"), ".bin");
+        assert_eq!(target_ext("a."), ".bin");
+        assert_eq!(target_ext("brief.Md"), ".md.txt");
+        assert_eq!(target_ext("a.j p g"), ".bin");
+    }
+}
