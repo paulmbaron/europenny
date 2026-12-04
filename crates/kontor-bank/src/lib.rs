@@ -57,7 +57,7 @@ pub use normalize::{normalize_iban, normalize_payee};
 pub use profile::{BUILTIN_PROFILES, Columns, Profile};
 pub use query::{CounterpartyQuery, CounterpartyReport, DirectionTotal, counterparty_report};
 pub use recurring::{
-    AmountKind, Cadence, Candidate, Detection, MIN_OCCURRENCES, MatchQuality, Occurrence,
-    ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
+    AmountKind, Cadence, Candidate, Detection, Initiator, MIN_OCCURRENCES, MatchQuality,
+    Occurrence, ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
 };
 pub use store::{ImportReport, SCHEMA_VERSION, Store};

@@ -54,6 +54,14 @@ pub(crate) fn series(dates: &[&str], amount: i64, payee: &str, iban: &str) -> Ve
         .collect()
 }
 
+/// The same transactions with another kind.
+pub(crate) fn with_kind(mut txns: Vec<Transaction>, kind: TxKind) -> Vec<Transaction> {
+    for t in &mut txns {
+        t.kind = kind;
+    }
+    txns
+}
+
 /// The first `n` months starting at `(year, month)` on `day` (clamped), moved
 /// to Monday when on a weekend, as ISO strings.
 pub(crate) fn monthly(year: i32, month: u8, day: u8, n: usize) -> Vec<String> {

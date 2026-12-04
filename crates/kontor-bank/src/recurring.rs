@@ -2,12 +2,20 @@
 //!
 //! # Grouping
 //! Bookings are grouped by counterparty, direction and currency. The
-//! counterparty is the IBAN when the booking has one, else the normalized
-//! payee name (see [`crate::normalize_payee`]). Zero amounts are ignored.
+//! counterparty is the IBAN when the booking has one, else the payee
+//! identity: the normalized payee name (see [`crate::normalize_payee`]) plus
+//! every token with a digit that recurs, unchanged, in at least two bookings
+//! with the same normalized name. A customer number that stays the same
+//! ("KD 12345678" and "KD 87654321") separates two counterparties; a
+//! reference that changes with every booking ("Ref 100231", "Ref 100232") is
+//! dropped. Zero amounts are ignored.
+//!
 //! A payee group without IBAN is merged into an IBAN group of the same
-//! direction whose bookings mostly carry the same normalized payee, when the
-//! combined bookings fit one schedule (the two follow each other or
-//! interleave). If several IBAN groups qualify, the largest that fits wins.
+//! direction and currency whose most common payee identity is the same, when
+//! the combined bookings fit one schedule (the two follow each other or
+//! interleave). When several IBAN groups qualify, only those whose most
+//! common raw payee name equals the payee group's stay; unless exactly one
+//! remains, nothing merges.
 //!
 //! # Schedules instead of gaps
 //! A cadence is tested by fitting a schedule of expected dates, not by
@@ -59,25 +67,41 @@
 //! with one insurer), they are split, first by purpose shape (the purpose
 //! without digits and month names), then the rest by exact amount. Every part
 //! that fits on its own becomes a series with a stream key (`shape:...` or
-//! `amount:...`); the rest is left alone. A price change does not split a
-//! series, because the old and the new amount follow each other in time and
-//! fit one schedule together.
+//! `amount:...`); the rest is left alone. An amount stream needs at least 4
+//! bookings and a weekly or monthly cadence (so three equal amounts half a
+//! year apart at a busy merchant are not a series), and an amount stream of
+//! card payments is always a habit. A price change does not split a series,
+//! because the old and the new amount follow each other in time and fit one
+//! schedule together.
 //!
 //! # When the whole history does not fit
 //! When no day-based schedule fits the whole history, these are tried in
 //! order and the first that works is used:
-//! 1. split into streams (below);
-//! 2. change of payment day: unless most bookings are card payments, the
-//!    longest recent suffix (searched within the last 36 bookings) that fits
-//!    a day-based schedule with at least 3 occupied slots, starting with a
-//!    booking within the cadence's median deviation of its expected date,
-//!    and whose earlier bookings (at least two, all within tolerance) were
-//!    regular on another day: more than 3 days away for month-based
-//!    cadences, another weekday for weekly ones. The series is the suffix
-//!    and carries a [`ScheduleChange`];
+//! 1. split into streams (above);
+//! 2. unless most bookings are card payments, a regular core followed by
+//!    zero, one or two bookings paid off the schedule (see below). The core
+//!    is the whole history before those bookings, or a confirmed change of
+//!    payment day: the longest recent suffix (searched within the last 36
+//!    bookings) that fits a day-based schedule with at least 3 occupied
+//!    slots, starting with a booking within the cadence's median deviation
+//!    of its expected date, where the three bookings before it fit on their
+//!    own (all within tolerance) on another day: more than 3 days away for
+//!    month-based cadences, another weekday for weekly ones. That series is
+//!    the suffix and carries a confirmed [`ScheduleChange`]. A second move is
+//!    found the same way;
 //! 3. the within-month schedule over the whole history;
 //! 4. the same recent suffix without the condition on earlier bookings, so a
 //!    series that became regular lately stays alive.
+//!
+//! # Paid off the schedule
+//! For month-based day schedules, a booking outside the tolerance still pays
+//! a slot when its amount is in the series' amount class (exact for fixed,
+//! within 30 percent for variable), it lies inside the slot's interval (its
+//! calendar month for monthly series), and the slot is empty and not before
+//! the first one. It is marked `off_schedule`. When such a booking comes
+//! after the last regular slot, the series carries an unconfirmed
+//! [`ScheduleChange`] from the first of them, and the next slots are expected
+//! on the new day until the change is confirmed or disproved.
 //!
 //! # Amounts
 //! Within a slot holding several bookings, the booking closest to the
@@ -96,7 +120,13 @@
 //! transfers, standing orders or unmapped kinds, or when it is a card series
 //! with a fixed amount at a monthly or longer cadence. Everything else (card
 //! or cash spending with variable amounts, weekly card payments) is a
-//! `habit`. Habits are listed but never produce findings.
+//! `habit`. Habits are listed but never produce series findings.
+//!
+//! # Initiator
+//! Who starts a payment: `incoming` for credits; for debits `creditor` when
+//! most bookings are direct debits or card payments (the payee collects),
+//! else `user` (transfers, standing orders, cash and unmapped kinds: the
+//! person sends it).
 //!
 //! # Expected date, due date and grace
 //! The expected next date is the slot after the last booking's slot. The due
@@ -104,15 +134,16 @@
 //! last day of the month for within-month series). The grace period is the
 //! base grace for the cadence, or the 75th percentile of how late the last
 //! six bookings were plus two days if that is more, capped at the tolerance.
-//! Within-month series use the base grace.
+//! Off-schedule bookings do not count towards it. Within-month series use the
+//! base grace.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 
 use crate::date::Date;
 use crate::model::{Direction, Transaction, TxKind};
-use crate::normalize::{normalize_iban, normalize_payee, purpose_shape};
+use crate::normalize::{normalize_iban, normalize_payee, payee_parts, purpose_shape};
 
 /// Fewest occupied slots that make a series.
 pub const MIN_OCCURRENCES: usize = 3;
@@ -248,6 +279,16 @@ impl Schedule {
         } else {
             self.slot_date(k).next_business_day()
         }
+    }
+
+    /// The slot whose interval holds `d`, for month-based day schedules:
+    /// slot `k` covers the months from its own up to the next slot's.
+    fn interval_slot(&self, d: Date) -> Option<i64> {
+        if self.within_month {
+            return None;
+        }
+        let p = self.cadence.months()?;
+        Some((d.month_index() - self.phase).div_euclid(p))
     }
 
     /// Day of month, or weekday (0 = Monday) for weekly schedules.
@@ -528,7 +569,30 @@ impl SeriesClass {
     }
 }
 
-/// A permanent move of the payment day.
+/// Who starts a payment, which decides how urgent a missing one is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Initiator {
+    /// The account holder sends it: transfers, standing orders, cash.
+    User,
+    /// The payee collects it: direct debits and card payments.
+    Creditor,
+    /// Money coming in.
+    Incoming,
+}
+
+impl Initiator {
+    /// `user`, `creditor` or `incoming`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Initiator::User => "user",
+            Initiator::Creditor => "creditor",
+            Initiator::Incoming => "incoming",
+        }
+    }
+}
+
+/// A move of the payment day.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ScheduleChange {
     /// Day of month (weekday 0 = Monday for weekly series) before the change.
@@ -537,6 +601,9 @@ pub struct ScheduleChange {
     pub new_day: u8,
     /// First booking on the new day.
     pub since: Date,
+    /// True when at least 3 bookings follow the new day; false for a
+    /// candidate seen in one or two bookings.
+    pub confirmed: bool,
 }
 
 /// One booking of a series.
@@ -554,6 +621,8 @@ pub struct Occurrence {
     pub deviation_days: i64,
     /// False for an extra booking in a slot that already has one.
     pub primary: bool,
+    /// Outside the tolerance but inside the slot's interval: it pays the slot.
+    pub off_schedule: bool,
     #[serde(skip)]
     pub(crate) slot: i64,
 }
@@ -566,7 +635,7 @@ pub struct Series {
     pub id: String,
     /// Counterparty name from the latest booking.
     pub counterparty: String,
-    /// `iban:<IBAN>` or `payee:<normalized name>`.
+    /// `iban:<IBAN>` or `payee:<payee identity>` (see the module docs).
     pub counterparty_key: String,
     /// Counterparty IBAN, when grouped by IBAN.
     pub iban: Option<String>,
@@ -576,6 +645,8 @@ pub struct Series {
     pub currency: String,
     /// Obligation or habit.
     pub class: SeriesClass,
+    /// Who starts the payments.
+    pub initiator: Initiator,
     /// Detected cadence.
     pub cadence: Cadence,
     /// Day of month of the schedule, for month-based cadences.
@@ -604,23 +675,41 @@ pub struct Series {
     pub grace_days: i64,
     /// Stream key when the counterparty was split, for example `amount:-1230`.
     pub stream: Option<String>,
-    /// Set when the payment day moved.
+    /// Set when the payment day moved (or, unconfirmed, seems to have moved).
     pub schedule_change: Option<ScheduleChange>,
     /// The bookings, oldest first.
     pub occurrences: Vec<Occurrence>,
     #[serde(skip)]
     pub(crate) schedule: Schedule,
+    /// Schedule for slots after the last booking, when an unconfirmed day
+    /// change says the next payment comes on the new day.
+    #[serde(skip)]
+    pub(crate) next_schedule: Option<Schedule>,
 }
 
 impl Series {
+    fn schedule_for(&self, k: i64) -> &Schedule {
+        match &self.next_schedule {
+            Some(next) if k > self.last_slot() => next,
+            _ => &self.schedule,
+        }
+    }
+
     /// Expected date of slot `k` of this series.
     pub(crate) fn slot_date(&self, k: i64) -> Date {
-        self.schedule.slot_date(k)
+        self.schedule_for(k).slot_date(k)
     }
 
     /// Due date of slot `k` of this series.
     pub(crate) fn due_date(&self, k: i64) -> Date {
-        self.schedule.due_date(k)
+        self.schedule_for(k).due_date(k)
+    }
+
+    /// The calendar month of slot `k`, `YYYY-MM`: the stable name of a slot
+    /// of a within-month series.
+    pub(crate) fn slot_month(&self, k: i64) -> String {
+        let d = self.slot_date(k);
+        format!("{:04}-{:02}", d.year(), d.month())
     }
 
     /// Primary bookings, oldest first.
@@ -790,7 +879,9 @@ impl Detection {
     }
 }
 
-/// Grouping key of a booking, or `None` when it has neither IBAN nor payee.
+/// Grouping key of a booking on its own, or `None` when it has neither IBAN
+/// nor payee. Detection adds recurring digit tokens to payee keys, which
+/// needs all bookings (see the module docs).
 pub fn counterparty_key(t: &Transaction) -> Option<String> {
     match &t.iban {
         Some(iban) if !iban.is_empty() => Some(format!("iban:{iban}")),
@@ -805,81 +896,157 @@ pub fn detect_series(txns: &[Transaction]) -> Detection {
     detect_refs(&refs)
 }
 
-type GroupKey = (String, Direction, String);
+/// Counterparty key, direction and currency.
+pub(crate) type GroupKey = (String, Direction, String);
+
+/// Bookings per counterparty, oldest first.
+pub(crate) type Groups<'a> = BTreeMap<GroupKey, Vec<&'a Transaction>>;
 
 fn sort_members(members: &mut [&Transaction]) {
     members.sort_by(|a, b| (a.booking_date, &a.id).cmp(&(b.booking_date, &b.id)));
 }
 
-/// Most common normalized payee of a group.
-fn main_payee(members: &[&Transaction]) -> Option<String> {
-    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
-    for t in members {
-        *counts.entry(t.payee_norm.as_str()).or_default() += 1;
+/// Payee identity per transaction id: the base name plus every digit token
+/// that recurs in at least two bookings with the same base name.
+fn payee_identities<'a>(txns: &[&'a Transaction]) -> HashMap<&'a str, String> {
+    let parts: Vec<(&str, String, Vec<String>)> = txns
+        .iter()
+        .map(|t| {
+            let (base, digits) = payee_parts(&t.payee);
+            (t.id.as_str(), base, digits)
+        })
+        .collect();
+    let mut counts: HashMap<(&str, &str), usize> = HashMap::new();
+    for (_, base, digits) in &parts {
+        let unique: HashSet<&String> = digits.iter().collect();
+        for d in unique {
+            *counts.entry((base.as_str(), d.as_str())).or_default() += 1;
+        }
     }
-    counts
-        .into_iter()
-        .max_by_key(|(_, c)| *c)
-        .map(|(p, _)| p.to_string())
+    parts
+        .iter()
+        .map(|(id, base, digits)| {
+            let mut name = base.clone();
+            for d in digits {
+                if counts
+                    .get(&(base.as_str(), d.as_str()))
+                    .copied()
+                    .unwrap_or(0)
+                    >= 2
+                {
+                    name.push(' ');
+                    name.push_str(d);
+                }
+            }
+            (*id, name)
+        })
+        .collect()
 }
 
-/// Merge payee groups without IBAN into a fitting IBAN group of the same payee.
-fn merge_payee_groups(groups: &mut BTreeMap<GroupKey, Vec<&Transaction>>) {
+/// Most common value of `f` over a group; `None` on a tie.
+fn most_common<'a>(
+    members: &[&'a Transaction],
+    f: impl Fn(&'a Transaction) -> &'a str,
+) -> Option<&'a str> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in members {
+        *counts.entry(f(t)).or_default() += 1;
+    }
+    let top = counts.values().copied().max()?;
+    let mut best = counts.into_iter().filter(|(_, c)| *c == top);
+    let first = best.next().map(|(v, _)| v);
+    if best.next().is_some() { None } else { first }
+}
+
+/// Merge payee groups without IBAN into the IBAN group of the same payee
+/// identity, when the combined bookings fit one schedule. Several fitting
+/// IBAN groups are narrowed to those whose usual raw payee name equals the
+/// payee group's; if still more than one (or none) remains, nothing merges.
+fn merge_payee_groups(groups: &mut Groups<'_>, identity: &HashMap<&str, String>) {
+    let ident =
+        |t: &Transaction| -> String { identity.get(t.id.as_str()).cloned().unwrap_or_default() };
     let payee_keys: Vec<GroupKey> = groups
         .keys()
         .filter(|k| k.0.starts_with("payee:"))
         .cloned()
         .collect();
     for pk in payee_keys {
-        let norm = pk.0.trim_start_matches("payee:").to_string();
-        let mut targets: Vec<(usize, GroupKey)> = groups
-            .iter()
-            .filter(|(k, v)| {
-                k.0.starts_with("iban:")
-                    && k.1 == pk.1
-                    && k.2 == pk.2
-                    && main_payee(v).as_deref() == Some(norm.as_str())
-            })
-            .map(|(k, v)| (v.len(), k.clone()))
-            .collect();
-        targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let name = pk.0.trim_start_matches("payee:").to_string();
         let Some(extra) = groups.get(&pk).cloned() else {
             continue;
         };
-        for (_, ik) in targets {
-            let Some(base) = groups.get(&ik) else {
+        let raw = most_common(&extra, |t| t.payee.as_str());
+        let mut fitting: Vec<(GroupKey, Vec<&Transaction>, bool)> = Vec::new();
+        for (k, v) in groups.iter() {
+            if !k.0.starts_with("iban:") || k.1 != pk.1 || k.2 != pk.2 {
                 continue;
-            };
-            let mut combined: Vec<&Transaction> = base.iter().chain(&extra).copied().collect();
+            }
+            let idents: Vec<String> = v.iter().map(|t| ident(t)).collect();
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            for i in &idents {
+                *counts.entry(i.as_str()).or_default() += 1;
+            }
+            let top = counts.iter().max_by_key(|(_, c)| **c).map(|(i, _)| *i);
+            if top != Some(name.as_str()) {
+                continue;
+            }
+            let mut combined: Vec<&Transaction> = v.iter().chain(&extra).copied().collect();
             sort_members(&mut combined);
             if choose(&dates_of(&combined)).is_some() {
-                groups.insert(ik, combined);
-                groups.remove(&pk);
-                break;
+                let exact = raw.is_some() && most_common(v, |t| t.payee.as_str()) == raw;
+                fitting.push((k.clone(), combined, exact));
             }
+        }
+        if fitting.len() > 1 {
+            fitting.retain(|f| f.2);
+        }
+        if let [(ik, combined, _)] = fitting.as_slice() {
+            groups.insert(ik.clone(), combined.clone());
+            groups.remove(&pk);
         }
     }
 }
 
-pub(crate) fn detect_refs(txns: &[&Transaction]) -> Detection {
-    let mut groups: BTreeMap<GroupKey, Vec<&Transaction>> = BTreeMap::new();
+/// Group bookings by counterparty: the IBAN when there is one, else the
+/// payee identity; then merge payee groups into IBAN groups.
+pub(crate) fn group_refs<'a>(txns: &[&'a Transaction]) -> Groups<'a> {
+    let identity = payee_identities(txns);
+    let mut groups: Groups<'a> = BTreeMap::new();
     for t in txns.iter().copied() {
         if t.amount_minor == 0 {
             continue;
         }
-        if let Some(key) = counterparty_key(t) {
-            groups
-                .entry((key, t.direction(), t.currency.clone()))
-                .or_default()
-                .push(t);
-        }
+        let key = match &t.iban {
+            Some(iban) if !iban.is_empty() => format!("iban:{iban}"),
+            _ => match identity.get(t.id.as_str()) {
+                Some(name) if !name.is_empty() => format!("payee:{name}"),
+                _ => continue,
+            },
+        };
+        groups
+            .entry((key, t.direction(), t.currency.clone()))
+            .or_default()
+            .push(t);
     }
     for members in groups.values_mut() {
         sort_members(members);
     }
-    merge_payee_groups(&mut groups);
+    merge_payee_groups(&mut groups, &identity);
+    groups
+}
+
+/// The id of a whole counterparty group (a series id without stream).
+pub(crate) fn group_id(key: &GroupKey) -> String {
+    series_id(key, None)
+}
+
+pub(crate) fn detect_refs(txns: &[&Transaction]) -> Detection {
+    detect_groups(&group_refs(txns))
+}
+
+pub(crate) fn detect_groups(groups: &Groups<'_>) -> Detection {
     let mut out = Detection::default();
-    for (key, members) in &groups {
+    for (key, members) in groups {
         analyse_group(key, members, &mut out);
     }
     out.series.sort_by(|a, b| {
@@ -931,7 +1098,7 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
     });
     if by_shape.len() >= 2 {
         for (shape, part) in &by_shape {
-            try_part(key, part, &format!("shape:{shape}"), &mut taken, out);
+            try_part(key, part, &format!("shape:{shape}"), false, &mut taken, out);
         }
     }
     let rest: Vec<&Transaction> = members
@@ -942,7 +1109,14 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
     let by_amount = partition(&rest, |t| t.amount_minor);
     if by_amount.len() >= 2 {
         for (amount, part) in &by_amount {
-            try_part(key, part, &format!("amount:{amount}"), &mut taken, out);
+            try_part(
+                key,
+                part,
+                &format!("amount:{amount}"),
+                true,
+                &mut taken,
+                out,
+            );
         }
     }
     if out.series.len() > before {
@@ -952,14 +1126,33 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
     let card_like = members.iter().filter(|t| is_card_like(t)).count();
     let mostly_card = card_like * 2 > members.len();
 
-    // The payment day moved for good: the earlier bookings were regular on
-    // another day, the recent ones are regular on the new day.
-    if !mostly_card && let Some((start, fit)) = recent_suffix(members) {
-        let (prefix, suffix) = members.split_at(start);
-        if let Some(change) = schedule_change(prefix, suffix, &fit) {
-            out.series
-                .push(build_series(key, suffix, &fit, None, Some(change)));
-            return;
+    // A regular core (the whole history, or a confirmed new payment day),
+    // possibly followed by one or two bookings off the schedule that still
+    // pay their slot.
+    if !mostly_card {
+        let n = members.len();
+        for k in 0..MIN_OCCURRENCES {
+            let Some(head) = members.get(..n - k).filter(|h| h.len() >= MIN_OCCURRENCES) else {
+                break;
+            };
+            let Some((start, fit, change)) = core_fit(head) else {
+                continue;
+            };
+            let all = members.get(start..).unwrap_or_default();
+            let fit_all = Fit::with(&dates_of(all), fit.schedule);
+            let series = build_series(key, all, &fit_all, None, change);
+            // Each trailing booking must pay its slot off the schedule; one
+            // that fits the schedule would have to pass the whole-history fit.
+            let tail_paid = members.get(n - k..).unwrap_or_default().iter().all(|t| {
+                series
+                    .occurrences
+                    .iter()
+                    .any(|o| o.transaction_id == t.id && o.off_schedule)
+            });
+            if tail_paid {
+                out.series.push(series);
+                return;
+            }
         }
     }
 
@@ -998,8 +1191,29 @@ fn recent_suffix(members: &[&Transaction]) -> Option<(usize, Fit)> {
     None
 }
 
-/// The move of the payment day, when the earlier bookings were themselves
-/// regular (at least two, all within tolerance) on a different day.
+/// A regular schedule for the whole of `members`, or for a recent suffix
+/// after a confirmed move of the payment day: `(start, fit, change)`.
+fn core_fit(members: &[&Transaction]) -> Option<(usize, Fit, Option<ScheduleChange>)> {
+    if let Some((fit, _)) = choose_regular(&dates_of(members)) {
+        return Some((0, fit, None));
+    }
+    let (start, fit) = recent_suffix(members)?;
+    let (prefix, suffix) = members.split_at(start);
+    let change = schedule_change(prefix, suffix, &fit)?;
+    Some((start, fit, Some(change)))
+}
+
+/// Days between two days of month (or weekdays), the short way round.
+fn day_distance(a: u8, b: u8, weekly: bool) -> i32 {
+    let modulus = if weekly { 7 } else { 31 };
+    let raw = (i32::from(a) - i32::from(b)).abs();
+    raw.min(modulus - raw)
+}
+
+/// The move of the payment day, when the three bookings just before the
+/// suffix were regular on their own (all within tolerance, small median
+/// deviation) on a different day. A second move is found the same way as
+/// the first.
 fn schedule_change(
     prefix: &[&Transaction],
     suffix: &[&Transaction],
@@ -1007,22 +1221,18 @@ fn schedule_change(
 ) -> Option<ScheduleChange> {
     let since = suffix.first()?.booking_date;
     let new_day = fit.schedule.day_label();
-    let weekly = fit.schedule.cadence == Cadence::Weekly;
-    if prefix.len() < 2 {
-        return None;
-    }
-    let old = Fit::best(&dates_of(prefix), fit.schedule.cadence)?;
-    if old.inliers != prefix.len() || !accepted_with(&old, 2) {
-        return None;
-    }
+    let cadence = fit.schedule.cadence;
+    let weekly = cadence == Cadence::Weekly;
+    let run = prefix.get(prefix.len().checked_sub(MIN_OCCURRENCES)?..)?;
+    let old =
+        Fit::best(&dates_of(run), cadence).filter(|f| f.inliers == run.len() && accepted(f))?;
     let previous_day = old.schedule.day_label();
-    let (modulus, min_diff) = if weekly { (7, 1) } else { (31, 4) };
-    let raw = (i32::from(previous_day) - i32::from(new_day)).abs();
-    let diff = raw.min(modulus - raw);
-    (diff >= min_diff).then_some(ScheduleChange {
+    let min_diff = if weekly { 1 } else { 4 };
+    (day_distance(previous_day, new_day, weekly) >= min_diff).then_some(ScheduleChange {
         previous_day,
         new_day,
         since,
+        confirmed: true,
     })
 }
 
@@ -1037,17 +1247,28 @@ fn partition<'a, K: Ord>(
     map
 }
 
+/// Fewest bookings of a stream found by splitting on the exact amount.
+const MIN_AMOUNT_STREAM: usize = 4;
+
 fn try_part<'a>(
     key: &GroupKey,
     part: &[&'a Transaction],
     stream: &str,
+    by_amount: bool,
     taken: &mut HashSet<&'a str>,
     out: &mut Detection,
 ) {
-    if part.len() < MIN_OCCURRENCES {
+    let min = if by_amount {
+        MIN_AMOUNT_STREAM
+    } else {
+        MIN_OCCURRENCES
+    };
+    if part.len() < min {
         return;
     }
-    if let Some(fit) = choose(&dates_of(part)) {
+    let fit =
+        choose(&dates_of(part)).filter(|f| !by_amount || f.schedule.cadence <= Cadence::Monthly);
+    if let Some(fit) = fit {
         let series = build_series(key, part, &fit, Some(stream.to_string()), None);
         for o in &series.occurrences {
             if let Some(t) = part.iter().find(|t| t.id == o.transaction_id) {
@@ -1178,7 +1399,7 @@ fn build_series(
             primary[b] = true;
         }
     }
-    let occurrences: Vec<Occurrence> = inliers
+    let mut occurrences: Vec<Occurrence> = inliers
         .iter()
         .zip(&primary)
         .map(|((t, k, dev), p)| Occurrence {
@@ -1188,6 +1409,7 @@ fn build_series(
             expected_date: schedule.slot_date(*k),
             deviation_days: *dev,
             primary: *p,
+            off_schedule: false,
             slot: *k,
         })
         .collect();
@@ -1217,21 +1439,91 @@ fn build_series(
             .min(cadence.tolerance_days().max(base))
     };
 
+    // Bookings outside the tolerance that still pay an empty slot: same
+    // amount class, inside the slot's interval, not before the first slot.
+    let regular_last = occurrences.iter().map(|o| o.slot).max().unwrap_or(0);
+    let regular_first = occurrences.iter().map(|o| o.slot).min().unwrap_or(0);
+    let mut occupied: HashSet<i64> = occurrences.iter().map(|o| o.slot).collect();
+    for (t, a) in members.iter().zip(&fit.assign) {
+        if a.is_some()
+            || amount_kind.differs(t.amount_minor, typical_amount_minor, typical_amount_minor)
+        {
+            continue;
+        }
+        let Some(k) = schedule.interval_slot(t.booking_date) else {
+            continue;
+        };
+        if k < regular_first || !occupied.insert(k) {
+            continue;
+        }
+        occurrences.push(Occurrence {
+            transaction_id: t.id.clone(),
+            date: t.booking_date,
+            amount_minor: t.amount_minor,
+            expected_date: schedule.slot_date(k),
+            deviation_days: t.booking_date.days_since(schedule.slot_date(k)),
+            primary: true,
+            off_schedule: true,
+            slot: k,
+        });
+    }
+    occurrences.sort_by_key(|o| (o.date, o.slot));
+
+    // Paid off the schedule after the last regular slot: the payment day may
+    // have moved. Until confirmed, the next slots follow the new day.
+    let mut schedule_change = schedule_change;
+    let mut next_schedule = None;
+    if let Some(first_off) = occurrences
+        .iter()
+        .find(|o| o.off_schedule && o.slot > regular_last)
+    {
+        let new_day = first_off.date.day();
+        schedule_change = Some(ScheduleChange {
+            previous_day: schedule.day_label(),
+            new_day,
+            since: first_off.date,
+            confirmed: false,
+        });
+        next_schedule = Some(Schedule {
+            day: new_day,
+            ..schedule
+        });
+    }
+
     let card_like = inliers.iter().filter(|(t, _, _)| is_card_like(t)).count();
-    let class = if card_like * 2 <= inliers.len()
-        || (amount_kind == AmountKind::Fixed && cadence >= Cadence::Monthly)
+    let mostly_card = card_like * 2 > inliers.len();
+    let amount_stream = stream.as_deref().is_some_and(|s| s.starts_with("amount:"));
+    let class = if !mostly_card
+        || (!amount_stream && amount_kind == AmountKind::Fixed && cadence >= Cadence::Monthly)
     {
         SeriesClass::Obligation
     } else {
         SeriesClass::Habit
     };
+    let user_kinds = inliers
+        .iter()
+        .filter(|(t, _, _)| !matches!(t.kind, TxKind::DirectDebit | TxKind::Card))
+        .count();
+    let initiator = match key.1 {
+        Direction::Credit => Initiator::Incoming,
+        Direction::Debit if user_kinds * 2 > inliers.len() => Initiator::User,
+        Direction::Debit => Initiator::Creditor,
+    };
 
     let first_date = occurrences
         .first()
         .map_or(Date::from_epoch_days(0), |o| o.date);
-    let last_date = occurrences.last().map_or(first_date, |o| o.date);
+    let last_date = occurrences
+        .iter()
+        .map(|o| o.date)
+        .max()
+        .unwrap_or(first_date);
     let last_slot = occurrences.iter().map(|o| o.slot).max().unwrap_or(0);
-    let latest = inliers.last().map(|(t, _, _)| *t);
+    let latest = members
+        .iter()
+        .rev()
+        .find(|t| occurrences.iter().any(|o| o.transaction_id == t.id));
+    let next = next_schedule.unwrap_or(schedule);
     let weekly = cadence == Cadence::Weekly;
     Series {
         id: series_id(key, stream.as_deref()),
@@ -1241,29 +1533,31 @@ fn build_series(
         direction: key.1,
         currency: key.2.clone(),
         class,
+        initiator,
         cadence,
-        schedule_day: (!weekly).then_some(schedule.day_label()),
-        schedule_weekday: weekly.then_some(schedule.day_label()),
+        schedule_day: (!weekly).then_some(next.day_label()),
+        schedule_weekday: weekly.then_some(next.day_label()),
         within_month: schedule.within_month,
         typical_amount_minor,
         amount_kind,
         first_date,
         last_date,
         count: occurrences.len(),
-        expected_next: schedule.slot_date(last_slot + 1),
-        next_due: schedule.due_date(last_slot + 1),
+        expected_next: next.slot_date(last_slot + 1),
+        next_due: next.due_date(last_slot + 1),
         grace_days,
         stream,
         schedule_change,
         occurrences,
         schedule,
+        next_schedule,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{date, monthly, refs, series, tx};
+    use crate::testutil::{date, monthly, refs, series, tx, with_kind};
 
     const IBAN: &str = "DE00123400000000000001";
 
@@ -1701,6 +1995,192 @@ mod tests {
             other.push(tx(&d, -1_000, "Andere Firma", None, ""));
         }
         assert_eq!(detect_series(&other).series.len(), 2);
+    }
+
+    #[test]
+    fn recurring_digit_tokens_are_part_of_the_name() {
+        let dates = monthly(2026, 1, 5, 6);
+        let mut txns = Vec::new();
+        for d in &dates {
+            txns.push(tx(d, -999, "MERCHANT* KD 12345678", None, ""));
+            txns.push(tx(d, -999, "MERCHANT* KD 87654321", None, ""));
+            txns.push(tx(d, -5_000, "Parkhaus 1", None, ""));
+            txns.push(tx(d, -5_000, "Parkhaus 2", None, ""));
+        }
+        // A reference that changes every month is not part of the name.
+        for (i, d) in monthly(2026, 1, 20, 6).iter().enumerate() {
+            txns.push(tx(
+                d,
+                -7_800,
+                &format!("Stadtwerke Ref 10023{i}"),
+                Some(IBAN),
+                "",
+            ));
+            txns.push(tx(d, -1_200, &format!("Stadtwerke Ref 20023{i}"), None, ""));
+        }
+        let d = detect_series(&txns);
+        let mut keys: Vec<&str> = d
+            .series
+            .iter()
+            .map(|s| s.counterparty_key.as_str())
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                format!("iban:{IBAN}"),
+                "payee:merchant kd 12345678".to_string(),
+                "payee:merchant kd 87654321".to_string(),
+                "payee:parkhaus 1".to_string(),
+                "payee:parkhaus 2".to_string(),
+                "payee:stadtwerke ref".to_string(),
+            ]
+        );
+        assert!(d.series.iter().all(|s| s.count == 6));
+        // Searching by the name finds both customer accounts.
+        assert_eq!(d.series_for_counterparty("MERCHANT* KD").len(), 2);
+        assert_eq!(d.series_for_counterparty("parkhaus").len(), 2);
+    }
+
+    #[test]
+    fn look_alike_payees_merge_only_into_their_own_iban() {
+        let a = "DE00100000000000000003";
+        let b = "DE00100000000000000007";
+        let dates = monthly(2026, 1, 1, 10);
+        let mut txns = series(&refs(&dates[..6]), -50_000, "Wohnung 3", a);
+        txns.extend(series(&refs(&dates[..6]), -50_000, "Wohnung 7", b));
+        for d in &dates[6..] {
+            txns.push(tx(d, -50_000, "Wohnung 3", None, "Miete"));
+        }
+        let d = detect_series(&txns);
+        let wohnung3 = d
+            .series
+            .iter()
+            .find(|s| s.iban.as_deref() == Some(a))
+            .unwrap();
+        assert_eq!(wohnung3.count, 10);
+        let wohnung7 = d
+            .series
+            .iter()
+            .find(|s| s.iban.as_deref() == Some(b))
+            .unwrap();
+        assert_eq!(wohnung7.count, 6);
+        assert_eq!(d.series.len(), 2);
+    }
+
+    #[test]
+    fn tied_merge_candidates_prefer_the_exact_name_or_stay_apart() {
+        let a = "DE00100000000000000001";
+        let b = "DE00100000000000000002";
+        let dates = monthly(2026, 1, 1, 10);
+        let build = |b_name: &str| {
+            let mut txns = series(&refs(&dates[..6]), -50_000, "Wohnung", a);
+            txns.extend(series(&refs(&dates[..6]), -50_000, b_name, b));
+            for d in &dates[6..] {
+                txns.push(tx(d, -50_000, "Wohnung", None, "Miete"));
+            }
+            detect_series(&txns)
+        };
+        // Same raw name at both IBANs: a tie, nothing merges.
+        let tie = build("Wohnung");
+        assert_eq!(tie.series.len(), 3);
+        assert!(tie.series.iter().all(|s| s.count == 6 || s.count == 4));
+        // Only one IBAN carries the exact raw name: that one wins.
+        let exact = build("WOHNUNG");
+        assert_eq!(exact.series.len(), 2);
+        let merged = exact
+            .series
+            .iter()
+            .find(|s| s.iban.as_deref() == Some(a))
+            .unwrap();
+        assert_eq!(merged.count, 10);
+    }
+
+    #[test]
+    fn amount_streams_need_four_bookings_and_a_short_cadence() {
+        // A dense merchant where 19.99 recurs three times half a year apart.
+        let mut txns = Vec::new();
+        for d in ["2025-01-10", "2025-07-10", "2026-01-12"] {
+            txns.push(tx(d, -1_999, "Beispielmarkt", None, ""));
+        }
+        let mut day = date("2025-01-02");
+        for i in 0..60 {
+            txns.push(tx(
+                &day.to_string(),
+                -1_000 - 173 * i,
+                "Beispielmarkt",
+                None,
+                "",
+            ));
+            day = day.add_days(3 + i % 5);
+        }
+        assert!(detect_series(&txns).series.is_empty());
+        // Four monthly 9.99 card bookings inside the noise form a stream,
+        // but found only by amount it is a habit, never an obligation.
+        for d in monthly(2025, 3, 14, 4) {
+            txns.push(tx(&d, -999, "Beispielmarkt", None, ""));
+        }
+        let d = detect_series(&txns);
+        assert_eq!(d.series.len(), 1, "{:#?}", d.series);
+        assert_eq!(d.series[0].stream.as_deref(), Some("amount:-999"));
+        assert_eq!(d.series[0].class, SeriesClass::Habit);
+    }
+
+    #[test]
+    fn off_schedule_booking_pays_its_slot() {
+        let mut dates = monthly(2026, 1, 1, 6);
+        dates.push("2026-07-15".into());
+        let txns = with_kind(
+            series(&refs(&dates), -115_000, "Vermietung", IBAN),
+            TxKind::Transfer,
+        );
+        let s = only_series(&txns);
+        assert_eq!(s.count, 7);
+        assert_eq!(s.initiator, Initiator::User);
+        let last = s.occurrences.last().unwrap();
+        assert!(last.off_schedule && last.primary);
+        assert_eq!(last.expected_date, date("2026-07-01"));
+        assert_eq!(s.expected_next, date("2026-08-15"));
+        assert_eq!(s.next_due, date("2026-08-17"));
+        assert_eq!(s.schedule_day, Some(15));
+        assert_eq!(
+            s.schedule_change,
+            Some(ScheduleChange {
+                previous_day: 1,
+                new_day: 15,
+                since: date("2026-07-15"),
+                confirmed: false,
+            })
+        );
+        // A different amount on the 15th is not the rent.
+        let mut other = series(&refs(&dates[..6]), -115_000, "Vermietung", IBAN);
+        other.push(tx(
+            "2026-07-15",
+            -9_900,
+            "Vermietung",
+            Some(IBAN),
+            "Nebenkosten",
+        ));
+        let s = only_series(&other);
+        assert_eq!(s.count, 6);
+        assert_eq!(s.schedule_change, None);
+    }
+
+    #[test]
+    fn initiator_follows_the_booking_kind() {
+        let dates = monthly(2026, 1, 5, 4);
+        let debit = only_series(&series(&refs(&dates), -999, "Abo", IBAN));
+        assert_eq!(debit.initiator, Initiator::Creditor);
+        let card: Vec<Transaction> = dates.iter().map(|d| tx(d, -999, "Abo", None, "")).collect();
+        assert_eq!(only_series(&card).initiator, Initiator::Creditor);
+        let order = with_kind(
+            series(&refs(&dates), -999, "Abo", IBAN),
+            TxKind::StandingOrder,
+        );
+        assert_eq!(only_series(&order).initiator, Initiator::User);
+        let income = series(&refs(&dates), 999, "Abo", IBAN);
+        assert_eq!(only_series(&income).initiator, Initiator::Incoming);
+        assert_eq!(Initiator::Creditor.as_str(), "creditor");
     }
 
     #[test]

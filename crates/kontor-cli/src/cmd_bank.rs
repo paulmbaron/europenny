@@ -8,9 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use kontor_bank::{
-    BUILTIN_PROFILES, CounterpartyQuery, Date, Detection, Direction, Finding, FindingsConfig,
-    ImportReport, Profile, Severity, Store, apply_acknowledgements, counterparty_report,
-    detect_series, findings, format_minor, parse_csv,
+    BUILTIN_PROFILES, CounterpartyQuery, Date, Detection, Direction, Finding, FindingKind,
+    FindingsConfig, ImportReport, Profile, Severity, Store, apply_acknowledgements,
+    counterparty_report, detect_series, findings, format_minor, parse_csv,
 };
 use serde_json::{Value, json};
 
@@ -538,6 +538,16 @@ fn print_findings(
         )?;
     }
     writeln!(out)?;
+    let shown_ids: Vec<&str> = shown.iter().map(|f| f.id.as_str()).collect();
+    for kind in FindingKind::ALL {
+        let n = all
+            .iter()
+            .filter(|f| f.kind == kind && f.historic && !shown_ids.contains(&f.id.as_str()))
+            .count();
+        if n > 0 {
+            writeln!(out, "  in history: {n} {}", kind.as_str())?;
+        }
+    }
     if !shown.is_empty() {
         writeln!(out)?;
     }
@@ -701,6 +711,17 @@ mod tests {
         ]);
         assert!(hist.contains("duplicate_payment"), "{hist}");
         assert!(hist.contains("[history]"), "{hist}");
+        assert!(!hist.contains("in history:"), "{hist}");
+        // The default view says what the history holds, one kind per line.
+        let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
+        assert!(
+            text.contains("\n  in history: 2 missing_payment\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  in history: 1 duplicate_payment\n"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -711,7 +732,7 @@ mod tests {
         let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
         let line = text
             .lines()
-            .find(|l| l.contains("amount_change"))
+            .find(|l| l.contains("amount_change") && l.contains("Streamflix"))
             .unwrap()
             .to_string();
         let prefix = &line[..SHORT_ID];
@@ -727,14 +748,14 @@ mod tests {
         ]);
         assert!(out.starts_with("acknowledged "), "{out}");
         let after = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
-        assert!(!after.contains("amount_change"), "{after}");
+        assert!(!after.contains("Streamflix"), "{after}");
         assert!(after.contains("1 acknowledged"), "{after}");
         let all = exec(&["findings", "--db", db, "--as-of", "2026-12-04", "--all"]);
         assert!(all.contains("[acknowledged: cancelled]"), "{all}");
         let out = exec(&["unack", prefix, "--db", db]);
         assert!(out.starts_with("removed acknowledgement "), "{out}");
         let again = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
-        assert!(again.contains("amount_change"), "{again}");
+        assert!(again.contains("Streamflix"), "{again}");
     }
 
     #[test]

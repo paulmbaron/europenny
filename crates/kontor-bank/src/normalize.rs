@@ -83,26 +83,43 @@ fn fold(s: &str) -> String {
     out
 }
 
-/// Normalize a payee name for grouping.
+/// Normalize a payee name: the base name, without any token that contains a
+/// digit.
 ///
 /// Drops everything after `//` (card exports often append a city), folds case
 /// and umlauts, removes punctuation, legal forms (GmbH, AG, Ltd and so on),
-/// single letters and every token that contains a digit (branch numbers and
-/// reference suffixes such as `KD1X`). When nothing is left, the folded text
-/// is kept whole.
+/// single letters and every token that contains a digit. When nothing is
+/// left, the folded text is kept whole.
+///
+/// This is the stored, searchable name. Grouping into counterparties adds
+/// back the digit tokens that recur (see the recurring module): a customer
+/// number that stays the same is part of who the counterparty is, a
+/// reference that changes with every booking is not.
 pub fn normalize_payee(payee: &str) -> String {
+    payee_parts(payee).0
+}
+
+/// The base name (as [`normalize_payee`]) and the tokens that contain a
+/// digit, in order of appearance.
+pub(crate) fn payee_parts(payee: &str) -> (String, Vec<String>) {
     let head = payee.split("//").next().unwrap_or(payee);
     let folded = fold(head);
-    let tokens: Vec<&str> = folded
-        .split_whitespace()
-        .filter(|t| t.chars().count() > 1)
-        .filter(|t| !t.chars().any(|c| c.is_ascii_digit()))
-        .filter(|t| !LEGAL_FORMS.contains(t))
-        .collect();
-    if tokens.is_empty() {
-        folded.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut base: Vec<&str> = Vec::new();
+    let mut digits: Vec<String> = Vec::new();
+    for t in folded.split_whitespace() {
+        if t.chars().any(|c| c.is_ascii_digit()) {
+            digits.push(t.to_string());
+        } else if t.chars().count() > 1 && !LEGAL_FORMS.contains(&t) {
+            base.push(t);
+        }
+    }
+    if base.is_empty() {
+        (
+            folded.split_whitespace().collect::<Vec<_>>().join(" "),
+            Vec::new(),
+        )
     } else {
-        tokens.join(" ")
+        (base.join(" "), digits)
     }
 }
 
@@ -159,6 +176,19 @@ mod tests {
             normalize_payee("STREAMFLIX DIGITAL LTD")
         );
         assert_eq!(normalize_payee("Musikdienst 4F2A9"), "musikdienst");
+    }
+
+    #[test]
+    fn payee_parts_keep_digit_tokens_apart() {
+        assert_eq!(
+            payee_parts("MERCHANT* KD 12345678"),
+            ("merchant kd".to_string(), vec!["12345678".to_string()])
+        );
+        assert_eq!(
+            payee_parts("Wohnung 3"),
+            ("wohnung".to_string(), vec!["3".to_string()])
+        );
+        assert_eq!(payee_parts("1234"), ("1234".to_string(), vec![]));
     }
 
     #[test]
