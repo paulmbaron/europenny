@@ -98,27 +98,31 @@ impl WritePlan {
         self.refusals.is_empty()
     }
 
-    /// The check's text with the corrections, the planned moves and the refusals.
+    /// 2 when the write would be refused, else the check's code (1 when
+    /// something must be put to the person, 0 when clean).
+    pub fn exit_code(&self) -> i32 {
+        if self.can_write() {
+            self.check.exit_code()
+        } else {
+            2
+        }
+    }
+
+    /// The check's text with every refusal of the write, what kontor will
+    /// set and where the originals go: the verdict `sheet_write` will reach.
     pub fn render_text(&self) -> String {
         use std::fmt::Write as _;
-        let mut s = self.check.render_text();
-        // The check's own errors are in its text; add the ones only the plan knows.
-        let own: Vec<String> = self.check.blocking();
-        let extra: Vec<&String> = self.refusals.iter().filter(|r| !own.contains(r)).collect();
-        if !extra.is_empty() {
-            let _ = writeln!(s, "writing would be refused:");
-            for r in extra {
-                let _ = writeln!(s, "  - {r}");
+        let mut s = self.check.render_with(&self.refusals);
+        if self.can_write() {
+            if !self.corrections.is_empty() {
+                let _ = writeln!(s, "on writing, kontor sets:");
+                for c in &self.corrections {
+                    let _ = writeln!(s, "  - {c}");
+                }
             }
-        }
-        if !self.corrections.is_empty() {
-            let _ = writeln!(s, "on writing, kontor sets:");
-            for c in &self.corrections {
-                let _ = writeln!(s, "  - {c}");
+            for o in &self.originals {
+                let _ = writeln!(s, "original: {} -> {}", o.from, o.to);
             }
-        }
-        for o in &self.originals {
-            let _ = writeln!(s, "original: {} -> {}", o.from, o.to);
         }
         s
     }
@@ -205,6 +209,27 @@ pub enum WriteError {
     },
     #[error(transparent)]
     Intake(#[from] IntakeError),
+}
+
+impl WriteError {
+    /// The refusal as a list with what to do next; other errors as their message.
+    pub fn render_text(&self) -> String {
+        match self {
+            WriteError::Refused { reasons, .. } => {
+                let mut s = String::from("refused, nothing was changed:\n");
+                for r in reasons {
+                    s.push_str("  - ");
+                    s.push_str(r);
+                    s.push('\n');
+                }
+                s.push_str(
+                    "fix the draft or the arguments; the check shows the draft's problems\n",
+                );
+                s
+            }
+            other => format!("{other}\n"),
+        }
+    }
 }
 
 fn undo_text(p: &[String]) -> String {
@@ -486,6 +511,13 @@ pub fn plan_write(
     };
     let check = check_text(cfg, base, &text, vault.as_deref(), today, true);
     for b in check.blocking() {
+        let b = if planned.is_empty() && b.starts_with("missing required field `source`") {
+            format!(
+                "{b}: name the document's inbox files as originals (kontor then sets source), or write source: mail:<id> for a mail"
+            )
+        } else {
+            b
+        };
         if !refusals.contains(&b) {
             refusals.push(b);
         }
@@ -929,6 +961,16 @@ mod tests {
         // Structure error.
         let e = refused_untouched(root, &req(&draft("broken.md"), &o1));
         assert!(e.to_string().contains("unknown level"), "{e}");
+        assert!(
+            e.render_text()
+                .starts_with("refused, nothing was changed:\n  - ")
+        );
+        let failed = WriteError::Failed {
+            step: "x".into(),
+            error: "y".into(),
+            undo_problems: vec![],
+        };
+        assert!(failed.render_text().contains("everything was undone"));
         // Bad ids.
         for bad in ["../../evil", "con", "_hidden", "a/b", "C:\\x"] {
             let t = good.replace(
@@ -1069,6 +1111,68 @@ mod tests {
             let e = refused_untouched(root, &req(&t, &o));
             assert!(e.to_string().contains("link"), "{e}");
         }
+    }
+
+    /// Junctions need no privilege on Windows, so these always run there:
+    /// a vault, a sheets folder and an inbox subfolder that are junctions to
+    /// a folder outside the data folder are all refused.
+    #[cfg(windows)]
+    #[test]
+    fn junctions_are_refused() {
+        fn junction(link: &Path, target: &Path) {
+            let out = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        let tmp = data_copy();
+        let root = tmp.path();
+        let good = draft("gym-price-letter.md");
+        let outside = tempfile::tempdir().unwrap();
+        std::fs::create_dir(outside.path().join("akten")).unwrap();
+        std::fs::write(outside.path().join("secret.jpg"), "outside").unwrap();
+        let o = originals(&[P1]);
+        // The vault is a junction.
+        junction(&root.join("linked"), outside.path());
+        let t = good.replace("vault: vertraege", "vault: linked");
+        let e = refused_untouched(root, &req(&t, &o));
+        assert!(e.to_string().contains("is a link"), "{e}");
+        // The vault's sheets folder is a junction.
+        std::fs::create_dir(root.join("neu")).unwrap();
+        junction(
+            &root.join("neu").join("akten"),
+            &outside.path().join("akten"),
+        );
+        let t = good.replace("vault: vertraege", "vault: neu");
+        let e = refused_untouched(root, &req(&t, &o));
+        assert!(e.to_string().contains("link or a file"), "{e}");
+        // An inbox subfolder is a junction: its file resolves outside the inbox.
+        junction(&root.join("eingang").join("sub"), outside.path());
+        let o = originals(&["eingang/sub/secret.jpg"]);
+        let e = refused_untouched(root, &req(&good, &o));
+        assert!(e.to_string().contains("outside the inbox"), "{e}");
+        assert!(outside.path().join("secret.jpg").exists());
+        assert_eq!(
+            std::fs::read_dir(outside.path().join("akten"))
+                .unwrap()
+                .count(),
+            0
+        );
+        // The inbox listing does not follow it either.
+        let cfg = IntakeConfig::new(root);
+        let l = crate::inbox::list_inbox(&cfg, &cfg.load_base().unwrap()).unwrap();
+        assert!(
+            l.files.iter().all(|f| !f.path.contains("secret")),
+            "{:?}",
+            l.files
+        );
     }
 
     #[test]

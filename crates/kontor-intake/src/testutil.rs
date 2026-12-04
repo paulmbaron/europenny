@@ -55,7 +55,11 @@ pub fn tree_digest(root: &Path) -> BTreeMap<String, String> {
                 .unwrap()
                 .to_string_lossy()
                 .replace('\\', "/");
-            if p.is_dir() {
+            let meta = std::fs::symlink_metadata(&p).unwrap();
+            if meta.file_type().is_symlink() || crate::safety::is_link(&p) {
+                // Links (and junctions) are recorded, never followed.
+                out.insert(format!("{rel}@"), String::new());
+            } else if meta.is_dir() {
                 out.insert(format!("{rel}/"), String::new());
                 walk(root, &p, out);
             } else {

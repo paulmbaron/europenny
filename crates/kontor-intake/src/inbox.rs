@@ -235,7 +235,18 @@ fn group_pages(files: &[InboxFile]) -> Vec<PageGroup> {
     groups
         .into_values()
         .filter(|m| m.len() > 1)
-        .map(|m| {
+        .map(|mut m| {
+            // Likely page order: an unnumbered name first, then by page
+            // number, then by time, then by name.
+            m.sort_by_key(|&i| {
+                let f = &files[i];
+                let stem = Path::new(&f.path)
+                    .file_stem()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                let page = page_base(&stem).map_or(0, |(_, n)| n);
+                (page, f.modified_at, f.path.clone())
+            });
             let mut rs: Vec<String> = m
                 .iter()
                 .flat_map(|i| reasons[*i].iter().map(|r| r.to_string()))
@@ -420,9 +431,14 @@ impl InboxListing {
         }
         let _ = writeln!(
             s,
-            "inbox {}/: {} files, {} new",
+            "inbox {}/: {} {}, {} new",
             self.inbox,
             self.files.len(),
+            if self.files.len() == 1 {
+                "file"
+            } else {
+                "files"
+            },
             self.new_files()
         );
         for f in &self.files {
@@ -448,7 +464,7 @@ impl InboxListing {
         for g in &self.groups {
             let _ = writeln!(
                 s,
-                "maybe one document (a guess: {}): {}",
+                "maybe one document, in likely page order (a guess: {}): {}",
                 g.reasons.join("; "),
                 g.files.join(", ")
             );

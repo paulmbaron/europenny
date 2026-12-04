@@ -377,6 +377,15 @@ pub(crate) fn check_text(
     check
 }
 
+/// `1 conflict`, `2 conflicts`.
+fn count(n: usize, word: &str) -> String {
+    if n == 1 {
+        format!("1 {word}")
+    } else {
+        format!("{n} {word}s")
+    }
+}
+
 fn side_text(s: &Side) -> String {
     let unit = s
         .unit
@@ -451,6 +460,12 @@ impl DraftCheck {
 
     /// Compact text for a session: verdict, errors, warnings, then the effects.
     pub fn render_text(&self) -> String {
+        self.render_with(&self.blocking())
+    }
+
+    /// The text with `blocking` as the reasons a write is refused (a write
+    /// plan adds its own, for example an original outside the inbox).
+    pub(crate) fn render_with(&self, blocking: &[String]) -> String {
         let mut s = String::new();
         let id = self.id.as_deref().unwrap_or("(no id)");
         let _ = writeln!(
@@ -459,24 +474,23 @@ impl DraftCheck {
             self.subject.as_deref().unwrap_or("?"),
             self.vault.as_deref().unwrap_or("?")
         );
-        let blocking = self.blocking();
         let warnings = self.warnings();
         if blocking.is_empty() {
             let _ = writeln!(
                 s,
-                "result: can be written; {} conflicts to put to the person, {} warnings",
-                self.conflicts.len(),
-                warnings.len()
+                "result: can be written; {} to put to the person, {}",
+                count(self.conflicts.len(), "conflict"),
+                count(warnings.len(), "warning")
             );
         } else {
             let _ = writeln!(
                 s,
-                "result: NOT writable until fixed ({} errors, {} warnings)",
-                blocking.len(),
-                warnings.len()
+                "result: NOT writable until fixed ({}, {})",
+                count(blocking.len(), "error"),
+                count(warnings.len(), "warning")
             );
             let _ = writeln!(s, "errors:");
-            for b in &blocking {
+            for b in blocking {
                 let _ = writeln!(s, "  - {b}");
             }
         }
@@ -494,10 +508,23 @@ impl DraftCheck {
                 (Some(a), Some(b)) => (b, a),
                 _ => return (key, String::new(), f.message.clone()),
             };
+            // A level the parser did not know shows as `level?`, not as a value.
+            let level = |l: String| {
+                if l == "unknown" {
+                    "level?".to_string()
+                } else {
+                    l
+                }
+            };
             (
                 key,
-                format!("{} [{}]", side_text(mine), mine.level),
-                format!("{} [{}] in {}", side_text(other), other.level, other.sheet),
+                format!("{} [{}]", side_text(mine), level(mine.level.to_string())),
+                format!(
+                    "{} [{}] in {}",
+                    side_text(other),
+                    level(other.level.to_string()),
+                    other.sheet
+                ),
             )
         };
         if !self.conflicts.is_empty() {
@@ -571,7 +598,7 @@ mod tests {
         assert!(!c.subject_is_new);
         let text = c.render_text();
         assert!(
-            text.contains("result: can be written; 1 conflicts"),
+            text.contains("result: can be written; 1 conflict to put"),
             "{text}"
         );
         assert!(
