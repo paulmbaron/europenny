@@ -123,6 +123,24 @@ pub(crate) fn payee_parts(payee: &str) -> (String, Vec<String>) {
     }
 }
 
+/// True when `query` holds a token with a digit (such as "Parkhaus 1").
+pub(crate) fn has_digit_token(query: &str) -> bool {
+    query.chars().any(|c| c.is_ascii_digit())
+}
+
+/// True when the folded tokens of `query` appear, in order and next to each
+/// other, among the folded tokens of `text` (the part before `//`): "Parkhaus
+/// 1" matches "PARKHAUS 1 // Musterstadt" but not "Parkhaus 10" or
+/// "Parkhaus 2".
+pub(crate) fn tokens_match(query: &str, text: &str) -> bool {
+    let q = fold(query);
+    let q: Vec<&str> = q.split_whitespace().collect();
+    let head = text.split("//").next().unwrap_or(text);
+    let t = fold(head);
+    let t: Vec<&str> = t.split_whitespace().collect();
+    !q.is_empty() && t.windows(q.len()).any(|w| w == q.as_slice())
+}
+
 /// The shape of a purpose text: words without digits, month names or single
 /// letters. Reference numbers and dates vary per booking; the shape does not.
 pub(crate) fn purpose_shape(purpose: &str) -> String {
@@ -189,6 +207,17 @@ mod tests {
             ("wohnung".to_string(), vec!["3".to_string()])
         );
         assert_eq!(payee_parts("1234"), ("1234".to_string(), vec![]));
+    }
+
+    #[test]
+    fn digit_queries_match_whole_tokens() {
+        assert!(has_digit_token("Parkhaus 1"));
+        assert!(!has_digit_token("Parkhaus"));
+        assert!(tokens_match("Parkhaus 1", "PARKHAUS 1 // Musterstadt"));
+        assert!(!tokens_match("Parkhaus 1", "Parkhaus 10"));
+        assert!(!tokens_match("Parkhaus 1", "Parkhaus 2"));
+        assert!(tokens_match("kd 4711", "Versand KD 4711 GmbH"));
+        assert!(!tokens_match("", "x"));
     }
 
     #[test]

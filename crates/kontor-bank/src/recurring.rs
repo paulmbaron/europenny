@@ -8,7 +8,14 @@
 //! with the same normalized name. A customer number that stays the same
 //! ("KD 12345678" and "KD 87654321") separates two counterparties; a
 //! reference that changes with every booking ("Ref 100231", "Ref 100232") is
-//! dropped. Zero amounts are ignored.
+//! dropped. Zero amounts are ignored, and so are refunds, cash and returned
+//! direct debits: they never form or join a series.
+//!
+//! A customer number printed on only some bookings ("Versand" for three
+//! months, then "Versand 4711") would split one counterparty in two: a payee
+//! group whose name has no digit merges into the single payee group named
+//! the same plus digit tokens, when the two do not overlap in time and fit
+//! one schedule together.
 //!
 //! A payee group without IBAN is merged into an IBAN group of the same
 //! direction and currency whose most common payee identity is the same, when
@@ -123,10 +130,15 @@
 //! `habit`. Habits are listed but never produce series findings.
 //!
 //! # Initiator
-//! Who starts a payment: `incoming` for credits; for debits `creditor` when
-//! most bookings are direct debits or card payments (the payee collects),
-//! else `user` (transfers, standing orders, cash and unmapped kinds: the
-//! person sends it).
+//! Who starts a payment: `incoming` for credits; for debits `user` when most
+//! bookings are transfers or standing orders (the person sends it),
+//! `creditor` when most are direct debits or card payments (the payee
+//! collects), else `unknown` (labels the profile does not map), which never
+//! raises an alert. The series also carries its most common booking kind;
+//! interest series never produce findings.
+//!
+//! [`Series::matches_counterparty`] matches a text with a digit ("Parkhaus
+//! 1") against whole words of the name, so it does not find "Parkhaus 2".
 //!
 //! # Expected date, due date and grace
 //! The expected next date is the slot after the last booking's slot. The due
@@ -143,7 +155,9 @@ use serde::Serialize;
 
 use crate::date::Date;
 use crate::model::{Direction, Transaction, TxKind};
-use crate::normalize::{normalize_iban, normalize_payee, payee_parts, purpose_shape};
+use crate::normalize::{
+    has_digit_token, normalize_iban, normalize_payee, payee_parts, purpose_shape, tokens_match,
+};
 
 /// Fewest occupied slots that make a series.
 pub const MIN_OCCURRENCES: usize = 3;
@@ -579,15 +593,18 @@ pub enum Initiator {
     Creditor,
     /// Money coming in.
     Incoming,
+    /// Debits whose bank label the profile does not map.
+    Unknown,
 }
 
 impl Initiator {
-    /// `user`, `creditor` or `incoming`.
+    /// `user`, `creditor`, `incoming` or `unknown`.
     pub fn as_str(self) -> &'static str {
         match self {
             Initiator::User => "user",
             Initiator::Creditor => "creditor",
             Initiator::Incoming => "incoming",
+            Initiator::Unknown => "unknown",
         }
     }
 }
@@ -647,6 +664,8 @@ pub struct Series {
     pub class: SeriesClass,
     /// Who starts the payments.
     pub initiator: Initiator,
+    /// The most common booking kind.
+    pub kind: TxKind,
     /// Detected cadence.
     pub cadence: Cadence,
     /// Day of month of the schedule, for month-based cadences.
@@ -741,6 +760,16 @@ fn text_matches(text: &str, name: &str, key: &str, iban: Option<&str>) -> bool {
     let lower = text.trim().to_lowercase();
     if lower.is_empty() {
         return false;
+    }
+    if has_digit_token(text) {
+        // "Parkhaus 1" must not find "Parkhaus 2": match whole tokens.
+        let in_key = key
+            .strip_prefix("payee:")
+            .is_some_and(|p| tokens_match(text, p));
+        let in_iban = normalize_iban(text)
+            .zip(iban)
+            .is_some_and(|(q, i)| q.len() >= 4 && i.contains(&q));
+        return tokens_match(text, name) || in_key || in_iban;
     }
     if name.to_lowercase().contains(&lower) {
         return true;
@@ -1013,7 +1042,7 @@ pub(crate) fn group_refs<'a>(txns: &[&'a Transaction]) -> Groups<'a> {
     let identity = payee_identities(txns);
     let mut groups: Groups<'a> = BTreeMap::new();
     for t in txns.iter().copied() {
-        if t.amount_minor == 0 {
+        if t.amount_minor == 0 || !t.kind.is_series_kind() {
             continue;
         }
         let key = match &t.iban {
@@ -1031,8 +1060,59 @@ pub(crate) fn group_refs<'a>(txns: &[&'a Transaction]) -> Groups<'a> {
     for members in groups.values_mut() {
         sort_members(members);
     }
+    merge_customer_numbers(&mut groups);
     merge_payee_groups(&mut groups, &identity);
     groups
+}
+
+/// A customer number printed on only some bookings: merge the payee group
+/// of the bare name into the one group whose name is the bare name plus
+/// digit tokens, when the two do not overlap in time and fit one schedule.
+fn merge_customer_numbers(groups: &mut Groups<'_>) {
+    let bare_keys: Vec<GroupKey> = groups
+        .keys()
+        .filter(|k| {
+            k.0.strip_prefix("payee:")
+                .is_some_and(|n| !n.chars().any(|c| c.is_ascii_digit()))
+        })
+        .cloned()
+        .collect();
+    for bk in bare_keys {
+        let prefix = format!("{} ", bk.0);
+        let numbered: Vec<GroupKey> = groups
+            .keys()
+            .filter(|k| {
+                k.1 == bk.1
+                    && k.2 == bk.2
+                    && k.0.strip_prefix(&prefix).is_some_and(|rest| {
+                        rest.split(' ')
+                            .all(|tok| tok.chars().any(|c| c.is_ascii_digit()))
+                    })
+            })
+            .cloned()
+            .collect();
+        let [nk] = numbered.as_slice() else {
+            continue;
+        };
+        let (Some(bare), Some(num)) = (groups.get(&bk), groups.get(nk)) else {
+            continue;
+        };
+        let span = |v: &[&Transaction]| {
+            (
+                v.first().map(|t| t.booking_date),
+                v.last().map(|t| t.booking_date),
+            )
+        };
+        let (bf, bl) = span(bare);
+        let (nf, nl) = span(num);
+        let apart = bl < nf || nl < bf;
+        let mut combined: Vec<&Transaction> = bare.iter().chain(num).copied().collect();
+        sort_members(&mut combined);
+        if apart && choose(&dates_of(&combined)).is_some() {
+            groups.insert(nk.clone(), combined);
+            groups.remove(&bk);
+        }
+    }
 }
 
 /// The id of a whole counterparty group (a series id without stream).
@@ -1500,15 +1580,23 @@ fn build_series(
     } else {
         SeriesClass::Habit
     };
-    let user_kinds = inliers
-        .iter()
-        .filter(|(t, _, _)| !matches!(t.kind, TxKind::DirectDebit | TxKind::Card))
-        .count();
+    let count_kinds = |f: fn(TxKind) -> bool| inliers.iter().filter(|(t, _, _)| f(t.kind)).count();
+    let user_kinds = count_kinds(|k| matches!(k, TxKind::Transfer | TxKind::StandingOrder));
+    let creditor_kinds = count_kinds(|k| matches!(k, TxKind::DirectDebit | TxKind::Card));
     let initiator = match key.1 {
         Direction::Credit => Initiator::Incoming,
         Direction::Debit if user_kinds * 2 > inliers.len() => Initiator::User,
-        Direction::Debit => Initiator::Creditor,
+        Direction::Debit if creditor_kinds * 2 > inliers.len() => Initiator::Creditor,
+        Direction::Debit => Initiator::Unknown,
     };
+    let mut kind_counts: BTreeMap<TxKind, usize> = BTreeMap::new();
+    for (t, _, _) in &inliers {
+        *kind_counts.entry(t.kind).or_default() += 1;
+    }
+    let kind = kind_counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map_or(TxKind::Other, |(k, _)| k);
 
     let first_date = occurrences
         .first()
@@ -1534,6 +1622,7 @@ fn build_series(
         currency: key.2.clone(),
         class,
         initiator,
+        kind,
         cadence,
         schedule_day: (!weekly).then_some(next.day_label()),
         schedule_weekday: weekly.then_some(next.day_label()),
@@ -2040,6 +2129,54 @@ mod tests {
         // Searching by the name finds both customer accounts.
         assert_eq!(d.series_for_counterparty("MERCHANT* KD").len(), 2);
         assert_eq!(d.series_for_counterparty("parkhaus").len(), 2);
+        let one = d.series_for_counterparty("Parkhaus 1");
+        assert_eq!(one.len(), 1);
+        assert_eq!(one[0].counterparty, "Parkhaus 1");
+    }
+
+    #[test]
+    fn customer_number_on_some_bookings_is_one_counterparty() {
+        let dates = monthly(2026, 1, 8, 8);
+        let mut txns: Vec<Transaction> = dates[..3]
+            .iter()
+            .map(|d| tx(d, -1_499, "Versand", None, ""))
+            .collect();
+        for d in &dates[3..] {
+            txns.push(tx(d, -1_499, "Versand 4711", None, ""));
+        }
+        let s = only_series(&txns);
+        assert_eq!(s.count, 8);
+        assert_eq!(s.counterparty_key, "payee:versand 4711");
+        // Overlapping in time: two different things, not merged.
+        let mut both = txns.clone();
+        for d in monthly(2026, 4, 22, 5) {
+            both.push(tx(&d, -700, "Versand", None, ""));
+        }
+        let d = detect_series(&both);
+        assert!(d.series.iter().all(|s| s.count < 13), "{:#?}", d.series);
+        assert!(
+            d.series
+                .iter()
+                .any(|s| s.counterparty_key == "payee:versand 4711")
+        );
+    }
+
+    #[test]
+    fn refunds_cash_and_returns_never_form_a_series() {
+        let dates = monthly(2026, 1, 8, 6);
+        for kind in [TxKind::Refund, TxKind::Cash, TxKind::ReturnedDebit] {
+            let txns = with_kind(series(&refs(&dates), 2_000, "Beispielmarkt", IBAN), kind);
+            assert!(detect_series(&txns).series.is_empty(), "{kind:?}");
+        }
+        // A refund does not join the card series it reverses.
+        let mut card: Vec<Transaction> = dates
+            .iter()
+            .map(|d| tx(d, -999, "Musikdienst", None, ""))
+            .collect();
+        let mut refund = tx("2026-03-20", -999, "Musikdienst", None, "");
+        refund.kind = TxKind::Refund;
+        card.push(refund);
+        assert_eq!(only_series(&card).count, 6);
     }
 
     #[test]

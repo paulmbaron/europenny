@@ -16,7 +16,7 @@
 //! Version 2 adds the `acknowledgements` table and recomputes the stored
 //! normalized payee with the current rules.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -27,6 +27,7 @@ use crate::error::{BankError, Result};
 use crate::findings::Acknowledgement;
 use crate::model::{ParsedRow, Transaction, TxKind};
 use crate::normalize::normalize_payee;
+use crate::profile::Profile;
 
 /// Migrations in order. Never edit a released entry; append a new one.
 const MIGRATIONS: &[(i64, &str, &str)] = &[
@@ -99,6 +100,8 @@ pub struct ImportReport {
     pub first_date: Option<Date>,
     /// Latest booking date in the file.
     pub last_date: Option<Date>,
+    /// Type labels the profile does not map, with their row counts.
+    pub unknown_kinds: BTreeMap<String, usize>,
 }
 
 /// Handle to the SQLite store.
@@ -248,6 +251,12 @@ impl Store {
         }
         let first_date = rows.iter().map(|r| r.booking_date).min();
         let last_date = rows.iter().map(|r| r.booking_date).max();
+        let mut unknown_kinds: BTreeMap<String, usize> = BTreeMap::new();
+        for row in rows.iter().filter(|r| r.kind == TxKind::Other) {
+            if let Some(label) = row.kind_raw.as_deref().filter(|l| !l.trim().is_empty()) {
+                *unknown_kinds.entry(label.trim().to_string()).or_default() += 1;
+            }
+        }
         let report = ImportReport {
             source_file: source_file.to_string(),
             rows_read: rows.len(),
@@ -255,6 +264,7 @@ impl Store {
             skipped_duplicates: rows.len() - imported,
             first_date,
             last_date,
+            unknown_kinds,
         };
         tx.execute(
             "INSERT INTO imports (source_file, imported_at, rows_read, imported, skipped,
@@ -272,6 +282,20 @@ impl Store {
         )?;
         tx.commit()?;
         Ok(report)
+    }
+
+    /// Re-apply a profile's label mapping to stored rows that were imported
+    /// as `other` (for example before the profile knew their label).
+    /// Returns the number of rows changed.
+    pub fn apply_kind_mapping(&self, profile: &Profile) -> Result<usize> {
+        let mut changed = 0;
+        for (label, kind) in &profile.kinds {
+            changed += self.conn.execute(
+                "UPDATE transactions SET kind = ?1 WHERE kind = 'other' AND TRIM(kind_raw) = ?2",
+                params![kind.as_str(), label.trim()],
+            )?;
+        }
+        Ok(changed)
     }
 
     /// Transactions with a booking date in `[from, to]` (either bound
@@ -491,6 +515,54 @@ mod tests {
         let recat = GYM_OCT.replace("Freizeit,Sport", "Gesundheit,Fitness");
         let report = store.import(&rows(&[&recat]), "b.csv", "t2").unwrap();
         assert_eq!(report.imported, 0);
+    }
+
+    #[test]
+    fn unknown_labels_are_counted_and_later_mapped() {
+        let lines = [
+            GYM_OCT.replacen("SEPA-Lastschrift", "Sonderbuchung", 1),
+            GYM_SEP.replacen("SEPA-Lastschrift", "Sonderbuchung", 1),
+            GYM_AUG.replacen("SEPA-Lastschrift", "Neuer Typ", 1),
+            LOAN.to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        let mut store = Store::open_in_memory().unwrap();
+        let report = store.import(&rows(&refs), "a.csv", "t").unwrap();
+        assert_eq!(
+            report.unknown_kinds.into_iter().collect::<Vec<_>>(),
+            [
+                ("Neuer Typ".to_string(), 1),
+                ("Sonderbuchung".to_string(), 2)
+            ]
+        );
+        let kinds = |s: &Store| -> Vec<TxKind> {
+            s.transactions(None, None)
+                .unwrap()
+                .iter()
+                .map(|t| t.kind)
+                .collect()
+        };
+        assert_eq!(
+            kinds(&store)
+                .iter()
+                .filter(|k| **k == TxKind::Other)
+                .count(),
+            3
+        );
+        // The profile learns the label: stored rows follow.
+        let mut profile = Profile::builtin("c24").unwrap();
+        profile
+            .kinds
+            .insert("Sonderbuchung".to_string(), TxKind::DirectDebit);
+        assert_eq!(store.apply_kind_mapping(&profile).unwrap(), 2);
+        assert_eq!(
+            kinds(&store)
+                .iter()
+                .filter(|k| **k == TxKind::Other)
+                .count(),
+            1
+        );
+        assert_eq!(store.apply_kind_mapping(&profile).unwrap(), 0);
     }
 
     #[test]

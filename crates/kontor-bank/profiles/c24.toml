@@ -28,7 +28,17 @@ category = "Kategorie"
 subcategory = "Unterkategorie"
 card_time = "Karteneinsatz"
 
+# Every type label of the export. Unknown labels import as "other" and are
+# listed by `kontor bank import`.
 [kinds]
-"SEPA-Lastschrift" = "direct_debit"
-"SEPA-Überweisung" = "transfer"
 "Kartenzahlung" = "card"
+"Online-Kartenzahlung" = "card"
+"SEPA-Lastschrift" = "direct_debit"
+"Abbuchung" = "direct_debit"
+"SEPA-Überweisung" = "transfer"
+"Echtzeit-Überweisung" = "transfer"
+"Gutschrift" = "credit"
+"Rückerstattung" = "refund"
+"Zinszahlung" = "interest"
+"Bargeldabhebung" = "cash"
+"Lastschriftrückgabe" = "returned_debit"

@@ -8,8 +8,9 @@
 //! A quoted field may span lines (a purpose with a line break). A stray,
 //! unclosed quote would instead swallow the following rows; so a record is
 //! rejected when a quoted field continues past a line break onto a line that
-//! on its own parses as a booking row (valid date and amount columns). The
-//! error names the line where the quote opened.
+//! on its own parses as a booking row (valid date and amount columns), or
+//! when the file ends inside a quoted field. The error names the line where
+//! the quote opened.
 
 use sha2::{Digest, Sha256};
 
@@ -80,35 +81,46 @@ impl ColumnIndex {
 /// against the physical line after the break: when that line parses as a
 /// booking row of this profile (its date and amount columns are valid), the
 /// quote was never meant to span lines and the record swallowed a booking.
+/// A quote still open at the end of the record (the file ended inside a
+/// quoted field) is rejected the same way. Only a quote at the start of a
+/// field opens a quoted field, as in the CSV reader.
 /// Returns the 0-based line within the record where that quote opened.
 fn swallowed_row(raw: &str, profile: &Profile, cols: &ColumnIndex) -> Option<u64> {
     let quote = char::from(profile.quote_byte());
+    let delimiter = char::from(profile.delimiter_byte());
     let mut in_quote = false;
+    let mut field_start = true;
     let mut line = 0u64;
     let mut open_line = 0u64;
     let mut chars = raw.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if c == quote {
-            if in_quote && chars.peek().is_some_and(|(_, n)| *n == quote) {
-                chars.next();
-                continue;
-            }
-            in_quote = !in_quote;
-            if in_quote {
-                open_line = line;
-            }
-        } else if c == '\n' {
-            if in_quote {
+        if in_quote {
+            if c == quote {
+                if chars.peek().is_some_and(|(_, n)| *n == quote) {
+                    chars.next();
+                } else {
+                    in_quote = false;
+                }
+            } else if c == '\n' {
                 let next = raw.get(i + 1..).unwrap_or("");
                 let next = next.split('\n').next().unwrap_or("").trim_end_matches('\r');
                 if looks_like_row(next, profile, cols) {
                     return Some(open_line);
                 }
+                line += 1;
             }
+            continue;
+        }
+        if c == quote && field_start {
+            in_quote = true;
+            open_line = line;
+        }
+        if c == '\n' {
             line += 1;
         }
+        field_start = c == delimiter || c == '\n';
     }
-    None
+    in_quote.then_some(open_line)
 }
 
 /// True when `line` on its own parses as a booking row of this profile.
@@ -254,8 +266,8 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
         if let Some(open) = swallowed_row(&raw, profile, &cols) {
             return Err(BankError::Csv {
                 line: line + open,
-                reason: "a quoted field opened on this line is not closed before a line that \
-                         looks like the next booking; check the export for a stray quote"
+                reason: "a quoted field opened on this line is not closed before the next \
+                         booking or the end of the file; check the export for a stray quote"
                     .to_string(),
             });
         }
@@ -467,6 +479,24 @@ mod tests {
             }
             other => panic!("expected a CSV error, got {other:?}"),
         }
+        // The same on the last row, where the quote runs to the end of the file.
+        let last = [
+            "Kartenzahlung,03.10.2026,,\"-1,00 €\",Erster",
+            "Kartenzahlung,04.10.2026,,\"-2,00 €\",\"Letzter ohne Ende",
+        ];
+        match parse_csv(&csv(&last), &c24()) {
+            Err(BankError::Csv { line, reason }) => {
+                assert_eq!(line, 3, "{reason}");
+                assert!(reason.contains("not closed"), "{reason}");
+            }
+            other => panic!("expected a CSV error, got {other:?}"),
+        }
+        // A quote inside an unquoted field is a plain character.
+        let inner = ["Kartenzahlung,03.10.2026,,\"-1,00 €\",Cafe 5\" Eck"];
+        assert_eq!(
+            parse_csv(&csv(&inner), &c24()).unwrap()[0].payee,
+            "Cafe 5\" Eck"
+        );
         // A real multi-line purpose that does not look like a row imports.
         let ok = [
             "Kartenzahlung,03.10.2026,,\"-1,00 €\",\"Zeile eins\n04.10.2026 Zeile zwei\"",

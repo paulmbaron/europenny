@@ -262,7 +262,8 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             let mut store =
                 Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
             let report = store.import(&rows, &name, now)?;
-            print_import(&report, &profile.name, json, out)?;
+            let remapped = store.apply_kind_mapping(&profile)?;
+            print_import(&report, &profile.name, remapped, json, out)?;
             Ok(0)
         }
         Command::Recurring { db, json } => {
@@ -306,10 +307,19 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             let store = open_existing(&db)?;
             let list = all_findings(&store, as_of)?;
             let full = resolve_prefix(&id, list.iter().map(|f| f.id.as_str()))?;
-            store.acknowledge(&full, note.as_deref(), now)?;
-            if let Some(f) = list.iter().find(|f| f.id == full) {
-                writeln!(out, "acknowledged {full}: {}", f.message)?;
+            let Some(f) = list.iter().find(|f| f.id == full) else {
+                bail!("no finding {full}");
+            };
+            // Stored under the ack key: for amount changes it names the
+            // latest change, so a further change shows the finding again.
+            // An older acknowledgement of the same finding is replaced.
+            for old in store.acknowledgements()? {
+                if old.finding_id.starts_with(&f.id) && old.finding_id != f.ack_key {
+                    store.unacknowledge(&old.finding_id)?;
+                }
             }
+            store.acknowledge(&f.ack_key, note.as_deref(), now)?;
+            writeln!(out, "acknowledged {full}: {}", f.message)?;
             Ok(0)
         }
         Command::Unack { id, db } => {
@@ -421,11 +431,12 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
 fn print_import(
     report: &ImportReport,
     profile: &str,
+    remapped: usize,
     json: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
     if json {
-        let value = json!({ "profile": profile, "report": report });
+        let value = json!({ "profile": profile, "report": report, "remapped_kinds": remapped });
         writeln!(out, "{}", serde_json::to_string_pretty(&value)?)?;
         return Ok(());
     }
@@ -438,6 +449,18 @@ fn print_import(
     writeln!(out, "imported:             {}", report.imported)?;
     writeln!(out, "skipped (duplicates): {}", report.skipped_duplicates)?;
     writeln!(out, "date range:           {range}")?;
+    if remapped > 0 {
+        writeln!(out, "stored rows re-typed by the profile: {remapped}")?;
+    }
+    if !report.unknown_kinds.is_empty() {
+        writeln!(
+            out,
+            "unknown type labels (stored as \"other\"; add them to the profile's [kinds]):"
+        )?;
+        for (label, count) in &report.unknown_kinds {
+            writeln!(out, "  {label:?}: {count} rows")?;
+        }
+    }
     Ok(())
 }
 
@@ -630,6 +653,39 @@ mod tests {
                 db,
             ]),
         )
+    }
+
+    #[test]
+    fn import_lists_unknown_type_labels() {
+        let db = temp_db("labels");
+        let csv = db.with_file_name("labels.csv");
+        let header = "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung";
+        let rows = [
+            "Online-Kartenzahlung,03.10.2026,,\"-9,99 €\",Musikdienst,,,,,1,Giro,,,",
+            "Sonderposten,04.10.2026,,\"-1,00 €\",Bank,,,,,1,Giro,,,",
+            "Sonderposten,05.10.2026,,\"-2,00 €\",Bank,,,,,1,Giro,,,",
+            "Lastschriftrückgabe,06.10.2026,,\"9,99 €\",Musikdienst,,,,,1,Giro,,,",
+        ];
+        std::fs::write(&csv, format!("{header}\n{}\n", rows.join("\n"))).unwrap();
+        let text = exec(&[
+            "import",
+            csv.to_str().unwrap(),
+            "--profile",
+            "c24",
+            "--db",
+            db.to_str().unwrap(),
+        ]);
+        assert!(text.contains("unknown type labels"), "{text}");
+        assert!(text.contains("  \"Sonderposten\": 2 rows"), "{text}");
+        assert!(!text.contains("Online-Kartenzahlung"), "{text}");
+        let findings = exec(&[
+            "findings",
+            "--db",
+            db.to_str().unwrap(),
+            "--as-of",
+            "2026-10-10",
+        ]);
+        assert!(findings.contains("ALERT    returned_debit"), "{findings}");
     }
 
     #[test]

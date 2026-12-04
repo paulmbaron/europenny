@@ -5,13 +5,16 @@ use serde::Serialize;
 
 use crate::date::Date;
 use crate::model::{Direction, Transaction};
-use crate::normalize::{normalize_iban, normalize_payee};
+use crate::normalize::{has_digit_token, normalize_iban, normalize_payee, tokens_match};
 
 /// What to search for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CounterpartyQuery {
     /// Search text, matched case-insensitively against the payee name, the
-    /// normalized payee name and the IBAN (spaces ignored).
+    /// normalized payee name and the IBAN (spaces ignored). When the text
+    /// holds a digit, it must match whole words of the raw payee name in
+    /// order ("Parkhaus 1" finds "PARKHAUS 1", not "Parkhaus 2" or
+    /// "Parkhaus 10"), or the IBAN.
     pub text: String,
     /// Earliest booking date, inclusive.
     pub from: Option<Date>,
@@ -62,14 +65,21 @@ fn matches(t: &Transaction, q: &CounterpartyQuery, lower: &str, norm: &str, iban
     if q.from.is_some_and(|f| t.booking_date < f) || q.to.is_some_and(|to| t.booking_date > to) {
         return false;
     }
-    if t.payee.to_lowercase().contains(lower) {
-        return true;
-    }
-    if !norm.is_empty() && t.payee_norm.contains(norm) {
-        return true;
-    }
     if !iban.is_empty() && t.iban.as_deref().is_some_and(|i| i.contains(iban)) {
         return true;
+    }
+    if has_digit_token(&q.text) {
+        // A digit token is part of the name: "Parkhaus 1" is not "Parkhaus 2".
+        if tokens_match(&q.text, &t.payee) {
+            return true;
+        }
+    } else {
+        if t.payee.to_lowercase().contains(lower) {
+            return true;
+        }
+        if !norm.is_empty() && t.payee_norm.contains(norm) {
+            return true;
+        }
     }
     q.include_purpose
         && t.purpose
@@ -207,6 +217,39 @@ mod tests {
             to: None,
             include_purpose: false,
         }
+    }
+
+    #[test]
+    fn digit_in_the_query_matches_whole_words() {
+        let txns = vec![
+            tx("p1", "2026-01-05", -500, "Parkhaus 1", None, ""),
+            tx("p2", "2026-01-05", -500, "Parkhaus 2", None, ""),
+            tx(
+                "p10",
+                "2026-01-06",
+                -500,
+                "PARKHAUS 10 // Musterstadt",
+                None,
+                "",
+            ),
+        ];
+        let ids = |text: &str| -> Vec<String> {
+            counterparty_report(&txns, &q(text))
+                .bookings
+                .into_iter()
+                .map(|t| t.id)
+                .collect()
+        };
+        assert_eq!(ids("Parkhaus 1"), ["p1"]);
+        assert_eq!(ids("parkhaus 10"), ["p10"]);
+        assert_eq!(ids("Parkhaus"), ["p1", "p2", "p10"]);
+        // IBAN queries hold digits too and still work.
+        assert_eq!(
+            counterparty_report(&sample(), &q("DE00 7777 0000"))
+                .bookings
+                .len(),
+            4
+        );
     }
 
     #[test]

@@ -14,15 +14,37 @@ pub enum TxKind {
     Transfer,
     /// Standing order.
     StandingOrder,
-    /// Card payment.
+    /// Card payment, in a shop or online.
     Card,
-    /// Cash withdrawal or deposit.
+    /// Cash withdrawal or deposit. Never part of a series.
     Cash,
+    /// Incoming credit (Gutschrift).
+    Credit,
+    /// Refund from a merchant, reversing card spending. Never part of a series.
+    Refund,
+    /// Interest. Never produces findings.
+    Interest,
+    /// A direct debit returned to the creditor (it bounced).
+    ReturnedDebit,
     /// Anything the profile does not map.
     Other,
 }
 
 impl TxKind {
+    /// All kinds.
+    pub const ALL: [TxKind; 10] = [
+        TxKind::DirectDebit,
+        TxKind::Transfer,
+        TxKind::StandingOrder,
+        TxKind::Card,
+        TxKind::Cash,
+        TxKind::Credit,
+        TxKind::Refund,
+        TxKind::Interest,
+        TxKind::ReturnedDebit,
+        TxKind::Other,
+    ];
+
     /// The stable snake_case name used in the store and in JSON.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -31,21 +53,23 @@ impl TxKind {
             TxKind::StandingOrder => "standing_order",
             TxKind::Card => "card",
             TxKind::Cash => "cash",
+            TxKind::Credit => "credit",
+            TxKind::Refund => "refund",
+            TxKind::Interest => "interest",
+            TxKind::ReturnedDebit => "returned_debit",
             TxKind::Other => "other",
         }
     }
 
     /// Inverse of [`TxKind::as_str`].
     pub fn parse(s: &str) -> Option<TxKind> {
-        Some(match s {
-            "direct_debit" => TxKind::DirectDebit,
-            "transfer" => TxKind::Transfer,
-            "standing_order" => TxKind::StandingOrder,
-            "card" => TxKind::Card,
-            "cash" => TxKind::Cash,
-            "other" => TxKind::Other,
-            _ => return None,
-        })
+        TxKind::ALL.into_iter().find(|k| k.as_str() == s)
+    }
+
+    /// True for kinds that never form or join a recurring series: cash,
+    /// refunds and returned direct debits.
+    pub fn is_series_kind(self) -> bool {
+        !matches!(self, TxKind::Cash | TxKind::Refund | TxKind::ReturnedDebit)
     }
 }
 
@@ -165,17 +189,15 @@ mod tests {
 
     #[test]
     fn kind_round_trip() {
-        for k in [
-            TxKind::DirectDebit,
-            TxKind::Transfer,
-            TxKind::StandingOrder,
-            TxKind::Card,
-            TxKind::Cash,
-            TxKind::Other,
-        ] {
+        for k in TxKind::ALL {
             assert_eq!(TxKind::parse(k.as_str()), Some(k));
         }
         assert_eq!(TxKind::parse("nope"), None);
+        assert!(TxKind::Card.is_series_kind());
+        assert!(TxKind::Other.is_series_kind());
+        assert!(!TxKind::Refund.is_series_kind());
+        assert!(!TxKind::Cash.is_series_kind());
+        assert!(!TxKind::ReturnedDebit.is_series_kind());
     }
 
     #[test]

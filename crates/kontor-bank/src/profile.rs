@@ -37,6 +37,29 @@
 //! [kinds]                        # bank label to kind; unmapped labels become "other"
 //! "SEPA-Lastschrift" = "direct_debit"
 //! ```
+//!
+//! Kinds and what they mean for analysis:
+//!
+//! | Kind | Meaning | Series | Initiator |
+//! |---|---|---|---|
+//! | `card` | card payment, in a shop or online | yes | creditor |
+//! | `direct_debit` | SEPA direct debit | yes | creditor |
+//! | `transfer` | transfer (outgoing or received) | yes | user (outgoing) |
+//! | `standing_order` | standing order | yes | user |
+//! | `credit` | incoming credit | yes | incoming |
+//! | `interest` | interest | yes, never findings | incoming |
+//! | `refund` | refund reversing card spending | never | - |
+//! | `cash` | cash withdrawal or deposit | never | - |
+//! | `returned_debit` | a direct debit that bounced | never; a `returned_debit` finding | - |
+//! | `other` | unmapped label | yes, never alert-grade | unknown |
+//!
+//! The built-in `c24` profile maps all eleven labels of that export:
+//! `Kartenzahlung`, `Online-Kartenzahlung` (card), `SEPA-Lastschrift`,
+//! `Abbuchung` (direct debit), `SEPA-Überweisung`, `Echtzeit-Überweisung`
+//! (transfer), `Gutschrift` (credit), `Rückerstattung` (refund),
+//! `Zinszahlung` (interest), `Bargeldabhebung` (cash) and
+//! `Lastschriftrückgabe` (returned debit). An import lists the labels it did
+//! not know, with row counts, so a profile can be extended.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -230,8 +253,22 @@ mod tests {
         assert_eq!(p.amount.thousands_separator, Some('.'));
         assert_eq!(p.amount.sign, SignConvention::NegativeIsDebit);
         assert_eq!(p.columns.payee, "Zahlungsempfänger");
-        assert_eq!(p.kind_for(Some("Kartenzahlung")), TxKind::Card);
-        assert_eq!(p.kind_for(Some("SEPA-Überweisung")), TxKind::Transfer);
+        for (label, kind) in [
+            ("Kartenzahlung", TxKind::Card),
+            ("Online-Kartenzahlung", TxKind::Card),
+            ("SEPA-Lastschrift", TxKind::DirectDebit),
+            ("Abbuchung", TxKind::DirectDebit),
+            ("SEPA-Überweisung", TxKind::Transfer),
+            ("Echtzeit-Überweisung", TxKind::Transfer),
+            ("Gutschrift", TxKind::Credit),
+            ("Rückerstattung", TxKind::Refund),
+            ("Zinszahlung", TxKind::Interest),
+            ("Bargeldabhebung", TxKind::Cash),
+            ("Lastschriftrückgabe", TxKind::ReturnedDebit),
+        ] {
+            assert_eq!(p.kind_for(Some(label)), kind, "{label}");
+        }
+        assert_eq!(p.kinds.len(), 11);
         assert_eq!(p.kind_for(Some("Unbekannt")), TxKind::Other);
         assert_eq!(p.kind_for(None), TxKind::Other);
         assert_eq!(BUILTIN_PROFILES, &["c24"]);
