@@ -1,5 +1,6 @@
 //! `kontor intake ...`: list the inbox, suggest a subject, check a draft,
-//! file it, mark it reviewed, mark a deadline done.
+//! file it, recover an interrupted write, mark it reviewed, mark a deadline
+//! done.
 //!
 //! `suggest` and `check` run the MCP tools' handlers, so the CLI and the MCP
 //! server give the same text and JSON (including the bank cross-check).
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
-use kontor_intake::{WriteRequest, list_inbox, mark_deadline_done, review_sheet};
+use kontor_intake::{WriteRequest, list_inbox, mark_deadline_done, recover, review_sheet};
 use kontor_mcp::{BankCache, Ctx, Settings, ToolOutput, call_sheet_check, call_tool};
 use serde_json::{Map, Value, json};
 
@@ -43,6 +44,9 @@ struct Common {
     /// Name accepted as the `user` level (repeatable)
     #[arg(long = "user-alias", value_name = "NAME")]
     user_alias: Vec<String>,
+    /// Largest original `write` files, in MB
+    #[arg(long, value_name = "MB", default_value_t = kontor_intake::DEFAULT_MAX_ORIGINAL_MB)]
+    max_original_mb: u64,
     /// Machine-readable output
     #[arg(long)]
     json: bool,
@@ -103,6 +107,9 @@ enum Cmd {
         #[arg(long)]
         new_vault: bool,
     },
+    /// Repair what an interrupted write left behind (every write runs this first);
+    /// exit 0 repaired or nothing there, 1 something left that needs a look.
+    Recover(#[command(flatten)] Common),
     /// Mark a sheet reviewed (after the person confirmed its facts), or back with --undo.
     Review {
         #[command(flatten)]
@@ -142,6 +149,7 @@ fn settings(c: &Common) -> Settings {
     s.sheets_dir = c.sheets_dir.clone();
     s.user_aliases = c.user_alias.clone();
     s.inbox_dir = c.inbox.clone();
+    s.max_original_mb = c.max_original_mb;
     s
 }
 
@@ -284,6 +292,15 @@ fn exec(cli: Cli) -> Result<i32> {
                 }
             }
         }
+        Cmd::Recover(c) => {
+            let report = recover(&settings(&c).intake())?;
+            if c.json {
+                print_json(&report)?;
+            } else {
+                print!("{}", report.render_text());
+            }
+            Ok(report.exit_code())
+        }
         Cmd::Review {
             common,
             id,
@@ -296,7 +313,7 @@ fn exec(cli: Cli) -> Result<i32> {
             } else {
                 Some(date.unwrap_or_else(today))
             };
-            let out = review_sheet(&cfg, &id, on)?;
+            let out = review_sheet(&cfg, &id, on, today())?;
             if common.json {
                 print_json(&out)?;
             } else {
@@ -496,5 +513,54 @@ mod tests {
         );
         assert_eq!(run_args(&["nonsense"]), 2);
         assert_eq!(run_args(&["--help"]), 0);
+    }
+
+    #[test]
+    fn recover_and_the_size_limit() {
+        let tmp = data();
+        let d = tmp.path().to_string_lossy().into_owned();
+        let good = fixtures()
+            .join("intake/drafts/gym-price-letter.md")
+            .to_string_lossy()
+            .into_owned();
+        assert_eq!(run_args(&["recover", "--data", &d]), 0);
+        assert_eq!(run_args(&["recover", "--data", &d, "--json"]), 0);
+        // A staging folder whose file's name is taken again: needs a look, 1.
+        let st = tmp
+            .path()
+            .join("eingang/.kontor-staging-2026-11-28-beispiel-fitness-beitrag");
+        std::fs::create_dir(&st).unwrap();
+        std::fs::write(st.join("1-2026-11-28-fitness-brief.jpg"), "other bytes").unwrap();
+        assert_eq!(run_args(&["recover", "--data", &d]), 1);
+        assert!(st.join("1-2026-11-28-fitness-brief.jpg").exists());
+        std::fs::remove_dir_all(&st).unwrap();
+        // The size limit: 0 MB refuses every original, the default files it.
+        let page = "eingang/2026-11-28-fitness-brief.jpg";
+        assert_eq!(
+            run_args(&[
+                "write",
+                &good,
+                "--data",
+                &d,
+                "--max-original-mb",
+                "0",
+                "--original",
+                page
+            ]),
+            2
+        );
+        assert!(tmp.path().join(page).exists());
+        // A future review date is refused.
+        assert_eq!(
+            run_args(&[
+                "review",
+                "2025-09-20-beispiel-fitness-mitgliedschaft",
+                "--data",
+                &d,
+                "--date",
+                "2999-01-01"
+            ]),
+            2
+        );
     }
 }

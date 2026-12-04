@@ -111,7 +111,28 @@ pub fn check_vault(vault: &str, inbox_dir: &str) -> Result<(), String> {
     if vault.eq_ignore_ascii_case(inbox_dir) {
         return Err(format!("the vault must not be the inbox `{inbox_dir}`"));
     }
+    if vault.starts_with('$')
+        || ["system volume information", "desktop.ini", "thumbs.db"]
+            .iter()
+            .any(|n| vault.eq_ignore_ascii_case(n))
+    {
+        return Err(format!(
+            "the vault `{vault}` is a name Windows uses for its own files; choose another name"
+        ));
+    }
     Ok(())
+}
+
+/// The spelling a folder has on disk when it differs from `name` only in
+/// case: `Some("Vertraege")` for `vertraege`. `None` when there is no such
+/// folder or the spelling is the same.
+pub fn spelling_on_disk(parent: &Path, name: &str) -> Option<String> {
+    let want = name.to_lowercase();
+    std::fs::read_dir(parent)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .find(|n| n != name && n.to_lowercase() == want)
 }
 
 /// A folder name from the configuration (sheets folder, inbox) must be plain too.
@@ -224,9 +245,19 @@ mod tests {
             " x",
             "a*b",
             "a\u{0}b",
+            "$Recycle.Bin",
+            "$x",
+            "System Volume Information",
+            "desktop.ini",
+            "Thumbs.db",
         ] {
             assert!(check_vault(bad, "eingang").is_err(), "{bad:?}");
         }
+        assert!(
+            check_vault("Thumbs.db", "eingang")
+                .unwrap_err()
+                .contains("Windows uses")
+        );
         assert!(check_folder_setting("sheets folder", "akten").is_ok());
         assert!(check_folder_setting("sheets folder", "../x").is_err());
     }
@@ -267,5 +298,12 @@ mod tests {
         assert!(!is_link(&root.join("in")));
         assert!(!is_link(&root.join("missing")));
         assert_eq!(shown(Path::new("a\\b")), "a/b");
+        std::fs::create_dir(root.join("Vertraege")).unwrap();
+        assert_eq!(
+            spelling_on_disk(&root, "vertraege").as_deref(),
+            Some("Vertraege")
+        );
+        assert_eq!(spelling_on_disk(&root, "Vertraege"), None);
+        assert_eq!(spelling_on_disk(&root, "other"), None);
     }
 }

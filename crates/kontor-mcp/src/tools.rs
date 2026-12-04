@@ -397,6 +397,7 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
             .map(|(text, _)| text),
         "sheet_write" => parse(name, args).and_then(|a| crate::intake::sheet_write(ctx, a)),
         "sheet_review" => parse(name, args).and_then(|a| crate::intake::sheet_review(ctx, a)),
+        "intake_recover" => parse(name, args).and_then(|a| crate::intake::intake_recover(ctx, a)),
         other => {
             let names: Vec<&str> = tool_definitions().iter().map(|t| t.name).collect();
             Err(format!(
@@ -1212,7 +1213,8 @@ mod tests {
                 "subject_suggest",
                 "sheet_check",
                 "sheet_write",
-                "sheet_review"
+                "sheet_review",
+                "intake_recover"
             ]
         );
         for d in &defs {
@@ -1239,10 +1241,11 @@ mod tests {
             .iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed.len(), defs.len() - 3);
+        assert_eq!(listed.len(), defs.len() - 4);
+        assert!(!listed.contains(&"intake_recover"));
         assert!(!listed.contains(&"sheet_write") && !listed.contains(&"ack_finding"));
         assert_eq!(listed_tool_definitions(false).len(), defs.len());
-        for name in ["sheet_write", "sheet_review"] {
+        for name in ["sheet_write", "sheet_review", "intake_recover"] {
             let d = defs.iter().find(|d| d.name == name).unwrap();
             assert!(
                 d.description.contains("Change"),

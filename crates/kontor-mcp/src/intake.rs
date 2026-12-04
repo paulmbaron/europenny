@@ -9,8 +9,8 @@ use std::fmt::Write as _;
 
 use kontor_facts::{KeyDef, TypeReading, Vocabulary};
 use kontor_intake::{
-    WriteError, WriteRequest, list_inbox, payee_series, plan_write, review_sheet, suggest_subjects,
-    write_sheet,
+    WriteError, WriteRequest, list_inbox, payee_series, plan_write, recover, review_sheet,
+    suggest_subjects, write_sheet,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -23,12 +23,17 @@ use crate::tools::{Format, ToolDef, format_of, schema, to_json};
 /// Longest `draft` argument.
 pub(crate) const MAX_DRAFT_CHARS: usize = 20_000;
 /// Most entries of a list argument.
-pub(crate) const MAX_LIST_ITEMS: usize = 20;
+pub(crate) const MAX_LIST_ITEMS: usize = kontor_intake::MAX_ORIGINALS;
 /// Longest string argument (as in the other tools).
 const MAX_ARG: usize = 256;
 
 /// The tools that change files and are hidden by `--read-only`.
-pub(crate) const WRITING_TOOLS: [&str; 3] = ["sheet_write", "sheet_review", "ack_finding"];
+pub(crate) const WRITING_TOOLS: [&str; 4] = [
+    "sheet_write",
+    "sheet_review",
+    "ack_finding",
+    "intake_recover",
+];
 
 /// The intake tools' definitions.
 pub(crate) fn definitions() -> Vec<ToolDef> {
@@ -107,6 +112,12 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                 }),
                 &["id"],
             ),
+            read_only: false,
+        },
+        ToolDef {
+            name: "intake_recover",
+            description: "Repair what an interrupted sheet_write left behind. Changes files: clears a staging folder whose files are filed, moves the files of an unfiled one back into the inbox, removes temporary copies and empty reserved names; anything else is left untouched and reported. Every sheet_write runs it first; with nothing to recover it changes nothing.",
+            input_schema: schema(json!({}), &[]),
             read_only: false,
         },
     ]
@@ -567,6 +578,15 @@ pub(crate) fn sheet_write(ctx: &Ctx<'_>, a: WriteArgs) -> Result<String, String>
     }
 }
 
+pub(crate) fn intake_recover(ctx: &Ctx<'_>, a: FormatOnly) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let report = recover(&ctx.settings.intake()).map_err(|e| e.to_string())?;
+    match format {
+        Format::Json => to_json(&report),
+        Format::Text => Ok(report.render_text()),
+    }
+}
+
 pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
     let undo = a.undo.unwrap_or(false);
@@ -581,7 +601,8 @@ pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, Strin
             Some(s) => parse_date(s, "date")?,
         })
     };
-    let out = review_sheet(&ctx.settings.intake(), &a.id, on).map_err(|e| e.to_string())?;
+    let out =
+        review_sheet(&ctx.settings.intake(), &a.id, on, ctx.today).map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&out),
         Format::Text => Ok(out.render_text()),
@@ -983,6 +1004,50 @@ mod tests {
                 json!({"draft": draft("gym-price-letter.md")})
             )
             .is_error
+        );
+    }
+
+    #[test]
+    fn recover_repairs_an_interrupted_write() {
+        let env = IntakeEnv::new();
+        let ctx = env.ctx();
+        let data = &env.settings.data_dir;
+        // Nothing to recover: nothing changes.
+        let out = call(&ctx, "intake_recover", json!({}));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.starts_with("nothing to recover"), "{}", out.text);
+        // A write that stopped after staging: the file is not filed.
+        let st = data.join("eingang/.kontor-staging-2026-11-28-beispiel-fitness-beitrag");
+        std::fs::create_dir(&st).unwrap();
+        std::fs::rename(
+            data.join("eingang/2026-11-28-fitness-brief.jpg"),
+            st.join("1-2026-11-28-fitness-brief.jpg"),
+        )
+        .unwrap();
+        let out = call(&ctx, "inbox", json!({}));
+        assert!(
+            out.text.contains("not filed, will be moved back"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("intake_recover"), "{}", out.text);
+        let out = call(&ctx, "intake_recover", json!({"format": "json"}));
+        assert!(!out.is_error, "{}", out.text);
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v["leftovers"][0]["state"], "not_filed");
+        assert_eq!(v["leftovers"][0]["done"], true);
+        assert!(data.join("eingang/2026-11-28-fitness-brief.jpg").exists());
+        assert!(!st.exists());
+        // A later sheet_review date check: the future is refused.
+        let out = call(
+            &ctx,
+            "sheet_review",
+            json!({"id": "2025-09-20-beispiel-fitness-mitgliedschaft", "date": "2026-12-05"}),
+        );
+        assert!(
+            out.is_error && out.text.contains("in the future"),
+            "{}",
+            out.text
         );
     }
 

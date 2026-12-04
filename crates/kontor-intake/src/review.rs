@@ -224,12 +224,30 @@ fn edit_sheet(
 
 /// Mark a sheet reviewed on `on` (after the person confirmed its facts), or
 /// back to `reviewed: false` with `None`. Only the value of `reviewed`
-/// changes. Marking reviewed is refused while the sheet has structure errors.
+/// changes. Marking reviewed is refused while the sheet has structure
+/// errors, and for a date after `today` or before the sheet's `doc_date`.
 pub fn review_sheet(
     cfg: &IntakeConfig,
     id: &str,
     on: Option<NaiveDate>,
+    today: NaiveDate,
 ) -> Result<EditOutcome, IntakeError> {
+    if let Some(d) = on {
+        if d > today {
+            return Err(IntakeError::Refused(vec![format!(
+                "the review date {d} is in the future (today is {today}); a review is dated the day the person confirmed"
+            )]));
+        }
+        let base = cfg.load_base()?;
+        let sheet = find_sheet(&base, id)?;
+        if let Some(doc) = sheet.doc_date
+            && d < doc
+        {
+            return Err(IntakeError::Refused(vec![format!(
+                "the review date {d} is before the document date {doc}; a sheet cannot be confirmed before its document exists"
+            )]));
+        }
+    }
     let value = match on {
         Some(d) => Reviewed::On(d),
         None => Reviewed::Draft(false),
@@ -308,7 +326,7 @@ mod tests {
         let cfg = IntakeConfig::new(tmp.path());
         let path = tmp.path().join(format!("vertraege/akten/{GYM}.md"));
         let before = std::fs::read_to_string(&path).unwrap();
-        let out = review_sheet(&cfg, GYM, Some(d("2026-12-04"))).unwrap();
+        let out = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap();
         assert!(out.changed);
         let after = std::fs::read_to_string(&path).unwrap();
         assert_eq!(changed_lines(&before, &after).len(), 1);
@@ -318,10 +336,10 @@ mod tests {
             Reviewed::On(d("2026-12-04"))
         );
         // Again: nothing to do.
-        let again = review_sheet(&cfg, GYM, Some(d("2026-12-04"))).unwrap();
+        let again = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap();
         assert!(!again.changed);
         assert!(again.render_text().contains("already"));
-        let back = review_sheet(&cfg, GYM, None).unwrap();
+        let back = review_sheet(&cfg, GYM, None, d("2026-12-04")).unwrap();
         assert!(back.changed);
         let reverted = std::fs::read_to_string(&path).unwrap();
         assert_eq!(
@@ -340,7 +358,7 @@ mod tests {
     fn review_reports_open_conflicts() {
         let tmp = data_copy();
         let cfg = IntakeConfig::new(tmp.path());
-        let out = review_sheet(&cfg, LEASE, Some(d("2026-12-04"))).unwrap();
+        let out = review_sheet(&cfg, LEASE, Some(d("2026-12-04")), d("2026-12-04")).unwrap();
         assert!(
             out.open_conflicts
                 .iter()
@@ -362,21 +380,51 @@ mod tests {
         let cfg = IntakeConfig::new(root);
         let before = tree_digest(root);
         // Unknown id with suggestions.
-        let e =
-            review_sheet(&cfg, "2025-09-20-beispiel-fitness", Some(d("2026-12-04"))).unwrap_err();
+        let e = review_sheet(
+            &cfg,
+            "2025-09-20-beispiel-fitness",
+            Some(d("2026-12-04")),
+            d("2026-12-04"),
+        )
+        .unwrap_err();
         assert!(e.to_string().contains(GYM), "{e}");
         // Structure errors refuse the review, not the reverse.
         let e = review_sheet(
             &cfg,
             "2026-02-07-beispiel-unknown-level",
             Some(d("2026-12-04")),
+            d("2026-12-04"),
         )
         .unwrap_err();
         assert!(e.to_string().contains("structure errors"), "{e}");
         assert!(e.to_string().contains("unknown level"), "{e}");
+        // A future review date, and one before the document date.
+        let e = review_sheet(&cfg, GYM, Some(d("2026-12-05")), d("2026-12-04")).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("in the future (today is 2026-12-04)"),
+            "{e}"
+        );
+        let e = review_sheet(&cfg, GYM, Some(d("2025-09-19")), d("2026-12-04")).unwrap_err();
+        assert!(
+            e.to_string()
+                .contains("before the document date 2025-09-20"),
+            "{e}"
+        );
+        // The document date itself is fine (checked below on a copy).
         assert_eq!(tree_digest(root), before);
-        let r = review_sheet(&cfg, "2026-02-07-beispiel-unknown-level", None).unwrap();
+        let r = review_sheet(
+            &cfg,
+            "2026-02-07-beispiel-unknown-level",
+            None,
+            d("2026-12-04"),
+        )
+        .unwrap();
         assert!(!r.changed);
+        let tmp2 = data_copy();
+        let cfg2 = IntakeConfig::new(tmp2.path());
+        let ok = review_sheet(&cfg2, GYM, Some(d("2025-09-20")), d("2026-12-04")).unwrap();
+        assert!(ok.changed);
         // Deadline: unknown text, ambiguous text, empty text.
         let e =
             mark_deadline_done(&cfg, LEASE, d("2026-12-18"), "nothing like it", true).unwrap_err();
@@ -385,7 +433,13 @@ mod tests {
         assert!(matches!(e, IntakeError::Refused(_)));
         assert_eq!(tree_digest(root), before);
         // Missing data folder.
-        let e = review_sheet(&IntakeConfig::new(root.join("nope")), GYM, None).unwrap_err();
+        let e = review_sheet(
+            &IntakeConfig::new(root.join("nope")),
+            GYM,
+            None,
+            d("2026-12-04"),
+        )
+        .unwrap_err();
         assert!(matches!(e, IntakeError::DataNotFound(_)));
     }
 
@@ -411,6 +465,59 @@ mod tests {
         let base = cfg.load_base().unwrap();
         let s = find_sheet(&base, LEASE).unwrap();
         assert!(s.deadlines.iter().all(|d| d.done));
+    }
+
+    #[test]
+    fn deadline_done_on_a_crlf_sheet() {
+        let tmp = data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        let path = tmp.path().join(format!("auto/akten/{LEASE}.md"));
+        let lf = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("\r\n", "\n");
+        let crlf = lf.replace('\n', "\r\n");
+        std::fs::write(&path, &crlf).unwrap();
+        let out = mark_deadline_done(&cfg, LEASE, d("2026-12-18"), "mileage", true).unwrap();
+        assert!(out.changed);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(changed_lines(&crlf, &after).len(), 1);
+        // Line endings stay CRLF throughout.
+        assert_eq!(after.matches("\r\n").count(), after.matches('\n').count());
+        assert!(after.contains("done: true}\r\n"), "{after}");
+        let base = cfg.load_base().unwrap();
+        let s = find_sheet(&base, LEASE).unwrap();
+        assert!(
+            s.deadlines
+                .iter()
+                .any(|x| x.date == d("2026-12-18") && x.done)
+        );
+        // Block-style entries in a CRLF file: a `done` line is added with CRLF;
+        // a last field that spans lines is refused with the reason.
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("v/akten")).unwrap();
+        let path = tmp.path().join("v/akten/2026-01-01-crlf.md");
+        let text = "---\nid: 2026-01-01-crlf\ntitle: CRLF\nvault: v\ntype: letter\nsubject: crlf\ncounterparty: Beispiel GmbH\ndoc_date: 2026-01-01\nsource: x\nstatus: open\nreviewed: false\nfacts:\n  - {key: a, value: 1, level: document}\ndeadlines:\n  - date: 2026-02-01\n    what: Pay the invoice\n  - date: 2026-03-01\n    what: >\n      Send the form\n      back\n---\nBody.\n"
+            .replace('\n', "\r\n");
+        std::fs::write(&path, &text).unwrap();
+        let cfg = IntakeConfig::new(tmp.path());
+        let out =
+            mark_deadline_done(&cfg, "2026-01-01-crlf", d("2026-02-01"), "invoice", true).unwrap();
+        assert!(out.changed);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            after.contains("    what: Pay the invoice\r\n    done: true\r\n"),
+            "{after:?}"
+        );
+        assert_eq!(after.matches("\r\n").count(), after.matches('\n').count());
+        let e =
+            mark_deadline_done(&cfg, "2026-01-01-crlf", d("2026-03-01"), "form", true).unwrap_err();
+        assert!(
+            e.to_string().contains(
+                "the deadline's last field spans several lines; add `done: true` by hand"
+            ),
+            "{e}"
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), after);
     }
 
     #[test]
@@ -473,15 +580,25 @@ mod tests {
                     let cfg = IntakeConfig::new(tmp.path());
                     if value.is_empty() {
                         // An empty `reviewed` is a structure error: refused, untouched.
-                        let e = review_sheet(&cfg, "2026-01-01-prop", Some(d("2026-12-04")))
-                            .unwrap_err();
+                        let e = review_sheet(
+                            &cfg,
+                            "2026-01-01-prop",
+                            Some(d("2026-12-04")),
+                            d("2026-12-04"),
+                        )
+                        .unwrap_err();
                         assert!(e.to_string().contains("`reviewed`"), "{e}");
                         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
                         cases += 1;
                         continue;
                     }
-                    review_sheet(&cfg, "2026-01-01-prop", Some(d("2026-12-04")))
-                        .unwrap_or_else(|e| panic!("{value:?} {eol:?} {bom:?}: {e}"));
+                    review_sheet(
+                        &cfg,
+                        "2026-01-01-prop",
+                        Some(d("2026-12-04")),
+                        d("2026-12-04"),
+                    )
+                    .unwrap_or_else(|e| panic!("{value:?} {eol:?} {bom:?}: {e}"));
                     let reviewed = std::fs::read_to_string(&path).unwrap();
                     let lines = changed_lines(&text, &reviewed);
                     assert_eq!(lines.len(), 1, "{value:?} {eol:?}:\n{reviewed}");
@@ -498,14 +615,20 @@ mod tests {
                         }
                     }
                     assert!(reviewed.starts_with(bom));
-                    review_sheet(&cfg, "2026-01-01-prop", None).unwrap();
+                    review_sheet(&cfg, "2026-01-01-prop", None, d("2026-12-04")).unwrap();
                     let back = std::fs::read_to_string(&path).unwrap();
                     assert_eq!(
                         changed_lines(&reviewed, &back).len(),
                         1,
                         "{value:?} {eol:?}"
                     );
-                    review_sheet(&cfg, "2026-01-01-prop", Some(d("2026-12-04"))).unwrap();
+                    review_sheet(
+                        &cfg,
+                        "2026-01-01-prop",
+                        Some(d("2026-12-04")),
+                        d("2026-12-04"),
+                    )
+                    .unwrap();
                     assert_eq!(
                         std::fs::read_to_string(&path).unwrap(),
                         reviewed,

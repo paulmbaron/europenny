@@ -78,7 +78,10 @@ fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
             };
             let annotations = ToolAnnotations::new()
                 .read_only(d.read_only)
-                .destructive(matches!(d.name, "sheet_write" | "sheet_review"))
+                .destructive(matches!(
+                    d.name,
+                    "sheet_write" | "sheet_review" | "intake_recover"
+                ))
                 .idempotent(d.name != "sheet_write")
                 .open_world(false);
             Tool::new(d.name, d.description, schema).annotate(annotations)
@@ -169,7 +172,7 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = KontorServer::tools();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -180,9 +183,9 @@ mod tests {
         assert_eq!(a.read_only_hint, Some(false));
         assert_eq!(a.destructive_hint, Some(true));
         assert_eq!(a.idempotent_hint, Some(false));
-        // Read-only servers list 12.
+        // Read-only servers list 12: the four writing tools are hidden.
         let mut settings = Settings::new(fixtures().join("data"));
-        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 15);
+        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 16);
         settings.read_only = true;
         let listed = KontorServer::new(settings).listed_tools();
         assert_eq!(listed.len(), 12);

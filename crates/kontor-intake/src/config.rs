@@ -14,20 +14,34 @@ pub struct IntakeConfig {
     /// Name of the inbox folder inside the data folder; default `eingang`.
     pub inbox_dir: String,
     pub facts: Config,
+    /// Largest original a write files, in bytes; default
+    /// [`DEFAULT_MAX_ORIGINAL_MB`] MB.
+    pub max_original_bytes: u64,
 }
 
+/// The default size limit per original, in megabytes (1024 * 1024 bytes).
+pub const DEFAULT_MAX_ORIGINAL_MB: u64 = 250;
+
 impl IntakeConfig {
-    /// Defaults: inbox `eingang`, sheets in `akten`, no user alias.
+    /// Defaults: inbox `eingang`, sheets in `akten`, no user alias, at most
+    /// 250 MB per original.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         IntakeConfig {
             data_dir: data_dir.into(),
             inbox_dir: "eingang".to_string(),
             facts: Config::default(),
+            max_original_bytes: DEFAULT_MAX_ORIGINAL_MB * 1024 * 1024,
         }
     }
 
     pub fn with_inbox_dir(mut self, name: &str) -> Self {
         self.inbox_dir = name.to_string();
+        self
+    }
+
+    /// The size limit per original in megabytes.
+    pub fn with_max_original_mb(mut self, mb: u64) -> Self {
+        self.max_original_bytes = mb.saturating_mul(1024 * 1024);
         self
     }
 
@@ -74,5 +88,7 @@ mod tests {
         assert_eq!(c.inbox_dir, "eingang");
         assert!(c.require_data().is_ok());
         assert_eq!(c.load_base().unwrap().sheets().len(), 0);
+        assert_eq!(c.max_original_bytes, 250 * 1024 * 1024);
+        assert_eq!(c.with_max_original_mb(1).max_original_bytes, 1024 * 1024);
     }
 }

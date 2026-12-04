@@ -39,9 +39,12 @@ enum Command {
         #[arg(long, default_value = "eingang")]
         inbox: String,
         /// Hide and refuse the tools that change files or the store
-        /// (sheet_write, sheet_review, ack_finding).
+        /// (sheet_write, sheet_review, ack_finding, intake_recover).
         #[arg(long)]
         read_only: bool,
+        /// Largest original sheet_write files, in MB.
+        #[arg(long, value_name = "MB", default_value_t = kontor_intake::DEFAULT_MAX_ORIGINAL_MB)]
+        max_original_mb: u64,
     },
 }
 
@@ -53,6 +56,7 @@ fn settings(cmd: Command) -> Settings {
         user_alias,
         inbox,
         read_only,
+        max_original_mb,
     } = cmd;
     let mut s = Settings::new(data);
     if let Some(db) = db {
@@ -62,6 +66,7 @@ fn settings(cmd: Command) -> Settings {
     s.user_aliases = user_alias;
     s.inbox_dir = inbox;
     s.read_only = read_only;
+    s.max_original_mb = max_original_mb;
     s
 }
 
@@ -126,6 +131,7 @@ mod tests {
         assert_eq!(s.user_aliases, ["Anna", "Ben"]);
         assert_eq!(s.inbox_dir, "eingang");
         assert!(!s.read_only);
+        assert_eq!(s.max_original_mb, kontor_intake::DEFAULT_MAX_ORIGINAL_MB);
         let parsed =
             McpArgs::try_parse_from(["kontor mcp", "serve", "--data", "d", "--db", "x.db"])
                 .unwrap();
@@ -138,11 +144,14 @@ mod tests {
             "--read-only",
             "--inbox",
             "inbox",
+            "--max-original-mb",
+            "600",
         ])
         .unwrap();
         let s = settings(parsed.command);
         assert!(s.read_only);
         assert_eq!(s.inbox_dir, "inbox");
+        assert_eq!(s.max_original_mb, 600);
     }
 
     #[test]

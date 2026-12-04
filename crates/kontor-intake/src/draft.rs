@@ -6,6 +6,7 @@
 //! base. Nothing here re-implements the rules.
 
 use std::fmt::Write as _;
+use std::path::Path;
 
 use chrono::NaiveDate;
 use kontor_facts::matching::{same_party, similar_party};
@@ -16,7 +17,7 @@ use kontor_facts::{
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
-use crate::safety::{check_id, check_vault};
+use crate::safety::{canonical_inside, check_id, check_vault, plain_segments};
 use crate::suggest::{SubjectMatch, suggest_subjects};
 
 /// A problem the intake finds beyond the schema rules.
@@ -25,7 +26,8 @@ pub struct Problem {
     pub severity: Severity,
     /// Stable name: `no_id`, `bad_id`, `id_exists`, `no_vault`, `bad_vault`,
     /// `new_vault`, `originals_given`, `reviewed_given`, `new_subject_similar`,
-    /// `counterparty_differs`, `past_deadline`, `supersedes_other_subject`.
+    /// `counterparty_differs`, `past_deadline`, `supersedes_other_subject`,
+    /// `bad_source`.
     pub code: &'static str,
     pub message: String,
 }
@@ -122,6 +124,46 @@ fn involves(f: &Finding, id: &str) -> bool {
 
 fn same_finding(a: &Finding, b: &Finding) -> bool {
     a.kind == b.kind && a.key == b.key && a.subject == b.subject && a.a == b.a && a.b == b.b
+}
+
+/// A `source` entry that is a path must stay inside the data folder. An
+/// entry with a scheme (`mail:`, `https:`, ...) or a single word passes;
+/// `file:` URLs, absolute paths, drive letters, `..` and links leading out
+/// are refused.
+pub(crate) fn source_inside(data_dir: &Path, source: &str) -> Result<(), String> {
+    let s = source.trim();
+    let scheme = s
+        .split_once(':')
+        .map(|(a, _)| a)
+        .filter(|a| {
+            a.len() >= 2
+                && a.starts_with(|c: char| c.is_ascii_alphabetic())
+                && a.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+        })
+        .map(str::to_ascii_lowercase);
+    match scheme.as_deref() {
+        Some("file") => {
+            return Err(format!(
+                "source `{s}` is a file URL; give the path relative to the data folder"
+            ));
+        }
+        Some(_) => return Ok(()),
+        None => {}
+    }
+    if !s.contains(['/', '\\', ':']) && s != ".." && !s.starts_with('~') {
+        return Ok(());
+    }
+    let segs = plain_segments(s).map_err(|e| {
+        format!("source `{s}` points outside the data folder ({e}); give a path inside it or a reference such as mail:<id>")
+    })?;
+    let abs = segs.iter().fold(data_dir.to_path_buf(), |p, x| p.join(x));
+    if std::fs::symlink_metadata(&abs).is_ok() {
+        let root = std::fs::canonicalize(data_dir).map_err(|e| e.to_string())?;
+        canonical_inside(&root, &abs)
+            .map_err(|_| format!("source `{s}` leads outside the data folder through a link"))?;
+    }
+    Ok(())
 }
 
 /// The draft's `id` and the vault to write to: the argument when given,
@@ -286,6 +328,11 @@ pub(crate) fn check_text(
             "reviewed_given",
             format!("the draft says reviewed: {d}; writing sets reviewed: false - only the person's ok after writing marks it reviewed"),
         ));
+    }
+    for s in &sheet.source {
+        if let Err(e) = source_inside(&cfg.data_dir, s) {
+            check.problems.push(Problem::error("bad_source", e));
+        }
     }
 
     // The draft in the real base.
@@ -860,5 +907,64 @@ mod tests {
             c.render_text()
         );
         assert!(c.render_text().contains("settles existing conflicts"));
+    }
+
+    #[test]
+    fn source_paths_stay_inside_the_data_folder() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        for ok in [
+            "mail:synthetic-1",
+            "https://example.org/x",
+            "paper",
+            "eingang/brief.jpg",
+            "vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md",
+        ] {
+            assert_eq!(source_inside(root, ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "../outside.pdf",
+            "C:\\Users\\someone\\scan.pdf",
+            "/etc/passwd",
+            "\\\\server\\share\\x.pdf",
+            "file:///C:/x.pdf",
+            "eingang/../../x",
+            "..",
+        ] {
+            let e = source_inside(root, bad).unwrap_err();
+            assert!(e.contains(&format!("source `{bad}`")), "{bad}: {e}");
+        }
+        // Through check_draft: an error, and the write is refused.
+        let cfg = IntakeConfig::new(root);
+        let base = cfg.load_base().unwrap();
+        let t = draft("gym-price-letter.md").replace(
+            "pages_seen:",
+            "source: ../../elsewhere/scan.pdf\npages_seen:",
+        );
+        let c = check_draft(&cfg, &base, &t, None, d("2026-12-04"));
+        assert!(
+            c.problems.iter().any(|p| p.code == "bad_source"),
+            "{:?}",
+            c.problems
+        );
+        assert!(!c.can_write());
+    }
+
+    /// A link inside the data folder that leads out is refused too.
+    #[cfg(windows)]
+    #[test]
+    fn source_through_a_junction_is_refused() {
+        let tmp = data_copy();
+        let outside = tempfile::tempdir().unwrap();
+        let link = tmp.path().join("eingang").join("weg");
+        let out = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(outside.path())
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let e = source_inside(tmp.path(), "eingang/weg").unwrap_err();
+        assert!(e.contains("through a link"), "{e}");
     }
 }

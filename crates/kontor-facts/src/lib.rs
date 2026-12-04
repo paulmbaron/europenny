@@ -40,7 +40,7 @@ pub use base::{
     CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
-pub use hash::{sha256_file, sha256_hex};
+pub use hash::{sha256_copy, sha256_file, sha256_hex};
 pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Scope, Sheet, Status, Value};
 pub use parse::{
     Location, Parsed, has_control_chars, is_relative_inside, parse_iso_date, parse_sheet,

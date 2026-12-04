@@ -28,6 +28,8 @@ pub struct Settings {
     pub inbox_dir: String,
     /// Hide and refuse the tools that change files or the store.
     pub read_only: bool,
+    /// Largest original a write files, in MB.
+    pub max_original_mb: u64,
 }
 
 impl Settings {
@@ -42,6 +44,7 @@ impl Settings {
             user_aliases: Vec::new(),
             inbox_dir: "eingang".to_string(),
             read_only: false,
+            max_original_mb: kontor_intake::DEFAULT_MAX_ORIGINAL_MB,
         }
     }
 
@@ -50,6 +53,7 @@ impl Settings {
         kontor_intake::IntakeConfig::new(&self.data_dir)
             .with_inbox_dir(&self.inbox_dir)
             .with_facts(self.config())
+            .with_max_original_mb(self.max_original_mb)
     }
 
     /// The facts crate's parse settings.

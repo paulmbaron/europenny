@@ -3,7 +3,8 @@
 //! files are pages of one document.
 
 use std::collections::{BTreeMap, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::SystemTime;
 
 use kontor_facts::FactBase;
@@ -102,7 +103,12 @@ pub struct InboxListing {
     /// Inbox path relative to the data folder.
     pub inbox: String,
     pub exists: bool,
+    /// The oldest files, at most [`MAX_LISTED`], oldest first. Only these are hashed.
     pub files: Vec<InboxFile>,
+    /// All files waiting, listed or not.
+    pub total_files: usize,
+    /// Files not listed because of the limit (the newest ones).
+    pub not_listed: usize,
     pub groups: Vec<PageGroup>,
     /// What was skipped and why, and leftovers of an interrupted write.
     pub notes: Vec<String>,
@@ -113,6 +119,39 @@ const HEIC_NOTE: &str = "HEIC/HEIF: may need conversion before a model can read 
 const PHOTO_GAP_SECS: u64 = 120;
 /// Prefix of the folder a write stages inbox files in until it is done.
 pub(crate) const STAGING_PREFIX: &str = ".kontor-staging-";
+/// The most files one listing shows (and hashes); the oldest come first.
+pub const MAX_LISTED: usize = 50;
+
+/// Hashes of inbox files keyed by path, size and modification time, kept
+/// for the life of the process: a long-running server hashes each file once.
+type HashKey = (PathBuf, u64, SystemTime);
+
+fn hash_cache() -> &'static Mutex<HashMap<HashKey, String>> {
+    static CACHE: OnceLock<Mutex<HashMap<HashKey, String>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// SHA-256 of a file, from the cache when its size and modification time
+/// are unchanged.
+fn cached_sha256(path: &Path, meta: Option<&std::fs::Metadata>) -> std::io::Result<String> {
+    let key = meta.and_then(|m| Some((path.to_path_buf(), m.len(), m.modified().ok()?)));
+    if let Some(k) = &key
+        && let Ok(c) = hash_cache().lock()
+        && let Some(h) = c.get(k)
+    {
+        return Ok(h.clone());
+    }
+    let h = kontor_facts::sha256_file(path)?;
+    if let Some(k) = key
+        && let Ok(mut c) = hash_cache().lock()
+    {
+        if c.len() > 10_000 {
+            c.clear();
+        }
+        c.insert(k, h.clone());
+    }
+    Ok(h)
+}
 
 fn local_time(t: SystemTime) -> String {
     chrono::DateTime::<chrono::Local>::from(t)
@@ -298,7 +337,7 @@ fn describe(path: &Path, rel: String, filed: &HashMap<String, Vec<String>>) -> I
         .map(|e| e.to_string_lossy().to_ascii_lowercase())
         .unwrap_or_default();
     let note = matches!(ext.as_str(), "heic" | "heif").then(|| HEIC_NOTE.to_string());
-    let (sha256, state) = match kontor_facts::sha256_file(path) {
+    let (sha256, state) = match cached_sha256(path, meta.as_ref().ok()) {
         Ok(h) => {
             let state = match filed.get(&h) {
                 Some(ids) => FileState::Filed {
@@ -337,9 +376,24 @@ pub fn list_inbox(cfg: &IntakeConfig, base: &FactBase) -> Result<InboxListing, I
         inbox: cfg.inbox_dir.clone(),
         exists: inbox.is_dir(),
         files: Vec::new(),
+        total_files: 0,
+        not_listed: 0,
         groups: Vec::new(),
         notes: Vec::new(),
     };
+    // Leftovers of an interrupted write, in the terms recovery uses.
+    if let Ok(r) = crate::recover::run(cfg, base, false) {
+        for l in r.summary_lines() {
+            listing
+                .notes
+                .push(format!("left from a write that did not finish: {l}"));
+        }
+        if !r.is_clean() {
+            listing
+                .notes
+                .push("intake_recover (kontor intake recover) repairs these leftovers; every write runs it first".into());
+        }
+    }
     if !listing.exists {
         return Ok(listing);
     }
@@ -350,14 +404,12 @@ pub fn list_inbox(cfg: &IntakeConfig, base: &FactBase) -> Result<InboxListing, I
             .collect::<Vec<_>>()
             .join("/")
     };
+    // Every file first, unhashed; only the listed ones are hashed.
+    let mut found: Vec<(Option<SystemTime>, String, PathBuf)> = Vec::new();
     for e in sorted_entries(&inbox)? {
         let name = e.file_name().to_string_lossy().into_owned();
         let path = e.path();
         if name.starts_with(STAGING_PREFIX) {
-            listing.notes.push(format!(
-                "{} holds files of a write that did not finish; check them and move them back into the inbox",
-                rel(&[&name])
-            ));
             continue;
         }
         if skipped_name(&name) {
@@ -387,14 +439,21 @@ pub fn list_inbox(cfg: &IntakeConfig, base: &FactBase) -> Result<InboxListing, I
                         rel(&[&name, &sname])
                     ));
                 } else {
-                    listing
-                        .files
-                        .push(describe(&spath, rel(&[&name, &sname]), &filed));
+                    let t = std::fs::metadata(&spath).and_then(|m| m.modified()).ok();
+                    found.push((t, rel(&[&name, &sname]), spath));
                 }
             }
         } else {
-            listing.files.push(describe(&path, rel(&[&name]), &filed));
+            let t = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+            found.push((t, rel(&[&name]), path));
         }
+    }
+    // Oldest first: what waits longest is dealt with first.
+    found.sort();
+    listing.total_files = found.len();
+    listing.not_listed = found.len().saturating_sub(MAX_LISTED);
+    for (_, r, p) in found.into_iter().take(MAX_LISTED) {
+        listing.files.push(describe(&p, r, &filed));
     }
     listing.groups = group_pages(&listing.files);
     Ok(listing)
@@ -429,17 +488,19 @@ impl InboxListing {
             let _ = writeln!(s, "inbox {}/ does not exist; nothing waiting", self.inbox);
             return s;
         }
+        let total = self.total_files.max(self.files.len());
         let _ = writeln!(
             s,
-            "inbox {}/: {} {}, {} new",
+            "inbox {}/: {} {}, {} new{}",
             self.inbox,
-            self.files.len(),
-            if self.files.len() == 1 {
-                "file"
+            total,
+            if total == 1 { "file" } else { "files" },
+            self.new_files(),
+            if self.not_listed > 0 {
+                format!(" among the {} oldest listed", self.files.len())
             } else {
-                "files"
-            },
-            self.new_files()
+                String::new()
+            }
         );
         for f in &self.files {
             let state = match &f.state {
@@ -448,8 +509,7 @@ impl InboxListing {
                 FileState::Unreadable { error } => format!("UNREADABLE: {error}"),
             };
             let short = f.sha256.get(..12).unwrap_or("-");
-            let _ = write!(
-                s,
+            let mut line = format!(
                 "{} | {} | {} | {} | sha256 {short} | {state}",
                 f.path,
                 f.kind.as_str(),
@@ -457,20 +517,27 @@ impl InboxListing {
                 f.modified.as_deref().unwrap_or("?")
             );
             if let Some(n) = &f.note {
-                let _ = write!(s, " | {n}");
+                let _ = write!(line, " | {n}");
             }
-            s.push('\n');
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&line));
         }
-        for g in &self.groups {
+        if self.not_listed > 0 {
             let _ = writeln!(
                 s,
+                "... {} more, newer files; they are listed once the older ones are filed",
+                self.not_listed
+            );
+        }
+        for g in &self.groups {
+            let line = format!(
                 "maybe one document, in likely page order (a guess: {}): {}",
                 g.reasons.join("; "),
                 g.files.join(", ")
             );
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&line));
         }
         for n in &self.notes {
-            let _ = writeln!(s, "note: {n}");
+            let _ = writeln!(s, "note: {}", kontor_facts::one_line(n));
         }
         s
     }
@@ -609,5 +676,73 @@ mod tests {
         assert!(!l.exists && l.files.is_empty());
         assert!(l.render_text().contains("does not exist"));
         assert!(list_inbox(&IntakeConfig::new(root.join("x")), &base).is_err());
+    }
+
+    fn set_mtime(p: &Path, secs: u64) {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    #[test]
+    fn at_most_fifty_listed_oldest_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let inbox = root.join("eingang");
+        std::fs::create_dir_all(&inbox).unwrap();
+        // 55 files; the name order is the reverse of the age order.
+        for i in 0..55u64 {
+            let p = inbox.join(format!("f{:02}.pdf", 99 - i));
+            std::fs::write(&p, format!("page {i}")).unwrap();
+            set_mtime(&p, 1_700_000_000 + i * 60);
+        }
+        let cfg = IntakeConfig::new(root);
+        let base = cfg.load_base().unwrap();
+        let l = list_inbox(&cfg, &base).unwrap();
+        assert_eq!(l.files.len(), MAX_LISTED);
+        assert_eq!(l.total_files, 55);
+        assert_eq!(l.not_listed, 5);
+        assert_eq!(l.files[0].path, "eingang/f99.pdf");
+        assert_eq!(l.files[49].path, "eingang/f50.pdf");
+        let text = l.render_text();
+        assert!(
+            text.starts_with("inbox eingang/: 55 files, 50 new among the 50 oldest listed\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("... 5 more, newer files; they are listed once the older ones are filed"),
+            "{text}"
+        );
+        let json = serde_json::to_value(&l).unwrap();
+        assert_eq!(json["total_files"], 55);
+        assert_eq!(json["not_listed"], 5);
+    }
+
+    #[test]
+    fn hashes_are_cached_by_path_size_and_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = tmp.path().join("a.pdf");
+        std::fs::write(&p, "first").unwrap();
+        set_mtime(&p, 1_700_000_000);
+        let meta = std::fs::metadata(&p).unwrap();
+        let h1 = cached_sha256(&p, Some(&meta)).unwrap();
+        assert_eq!(h1, kontor_facts::sha256_hex(b"first"));
+        // Same size and time: the cached hash (the file is not read again).
+        std::fs::write(&p, "fir5t").unwrap();
+        set_mtime(&p, 1_700_000_000);
+        let meta = std::fs::metadata(&p).unwrap();
+        assert_eq!(cached_sha256(&p, Some(&meta)).unwrap(), h1);
+        // A new time: hashed again.
+        set_mtime(&p, 1_700_000_060);
+        let meta = std::fs::metadata(&p).unwrap();
+        assert_eq!(
+            cached_sha256(&p, Some(&meta)).unwrap(),
+            kontor_facts::sha256_hex(b"fir5t")
+        );
+        // Without metadata: always read.
+        assert_eq!(
+            cached_sha256(&p, None).unwrap(),
+            kontor_facts::sha256_hex(b"fir5t")
+        );
     }
 }
