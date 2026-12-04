@@ -121,15 +121,20 @@ pub(crate) fn append(
     Ok(())
 }
 
-/// Append a line, ignoring a failure (the operation itself has happened;
-/// a missing line must not turn it into an error). The caller holds the lock.
-pub(crate) fn note(held: &WriteLock, data_dir: &Path, entry: &JournalEntry) {
-    if let Err(e) = append(held, data_dir, entry) {
-        eprintln!(
-            "kontor: the journal line for {} was not written: {e}",
-            entry.op
-        );
-    }
+/// Append a line. A failure does not undo the operation (it has happened);
+/// it comes back as a warning line for the result. The caller holds the lock.
+pub(crate) fn note(held: &WriteLock, data_dir: &Path, entry: &JournalEntry) -> Option<String> {
+    let r = crate::write::fault("journal-append").map_err(|e| io_err(&journal_path(data_dir))(e));
+    r.and_then(|()| append(held, data_dir, entry))
+        .err()
+        .map(|e| journal_warning(&entry.op, &e))
+}
+
+/// The warning line of a run log line that was not written.
+pub fn journal_warning(op: &str, e: &IntakeError) -> String {
+    kontor_facts::one_line(&format!(
+        "the run log line for {op} was not written ({e}); the operation itself stands"
+    ))
 }
 
 /// The run log as read: the lines that parse, and how many did not.
@@ -143,13 +148,44 @@ pub struct Journal {
 /// Read the run log. A missing log is empty; unreadable lines (a torn last
 /// line) are skipped and counted.
 pub fn read_journal(data_dir: &Path) -> Result<Journal, IntakeError> {
+    read_journal_since(data_dir, 0).map(|(j, _)| j)
+}
+
+/// Read the run log from byte `from` on (the end position an earlier read
+/// returned), so a long log is not read again from the start; the entries
+/// and the new end position. From the start when `from` is past the end or
+/// not at the start of a line (the log was replaced).
+pub fn read_journal_since(data_dir: &Path, from: u64) -> Result<(Journal, u64), IntakeError> {
     let path = journal_path(data_dir);
-    let bytes = match std::fs::read(&path) {
-        Ok(b) => b,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Journal::default()),
+    let mut f = match std::fs::File::open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Journal::default(), 0)),
         Err(e) => return Err(io_err(&path)(e)),
     };
+    let len = f.metadata().map_err(io_err(&path))?.len();
+    let mut start = from;
+    if start > len {
+        start = 0;
+    } else if start > 0 {
+        let mut b = [0u8; 1];
+        f.seek(SeekFrom::Start(start - 1)).map_err(io_err(&path))?;
+        f.read_exact(&mut b).map_err(io_err(&path))?;
+        if b[0] != b'\n' {
+            start = 0;
+        }
+    }
+    f.seek(SeekFrom::Start(start)).map_err(io_err(&path))?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).map_err(io_err(&path))?;
+    // The end position is after the last whole line: a torn or unfinished
+    // last line is counted as unreadable now and read again next time.
+    let whole = bytes.iter().rposition(|b| *b == b'\n').map_or(0, |i| i + 1);
+    let end = start + whole as u64;
     let text = String::from_utf8_lossy(&bytes);
+    Ok((parse_lines(&text), end))
+}
+
+fn parse_lines(text: &str) -> Journal {
     let mut j = Journal::default();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<JournalEntry>(line) {
@@ -157,7 +193,7 @@ pub fn read_journal(data_dir: &Path) -> Result<Journal, IntakeError> {
             Err(_) => j.unreadable += 1,
         }
     }
-    Ok(j)
+    j
 }
 
 /// The write lock with the run log, for operations outside this crate
@@ -278,6 +314,41 @@ mod tests {
             "empty lists are left out: {text}"
         );
         assert!(now_stamp() > e.time || now_stamp() == e.time);
+    }
+
+    #[test]
+    fn reading_from_a_position_and_a_failed_append_is_a_warning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(
+            read_journal_since(root, 7).unwrap(),
+            (Journal::default(), 0)
+        );
+        let j = JournalLock::acquire(root).unwrap();
+        j.append(&JournalEntry::new("pull", "ok")).unwrap();
+        let (r, end) = read_journal_since(root, 0).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        j.append(&JournalEntry::new("review", "ok")).unwrap();
+        let (r, end2) = read_journal_since(root, end).unwrap();
+        assert_eq!(r.entries.len(), 1);
+        assert_eq!(r.entries[0].op, "review");
+        assert!(end2 > end);
+        assert!(read_journal_since(root, end2).unwrap().0.entries.is_empty());
+        // Past the end or in mid-line (the log was replaced): from the start.
+        assert_eq!(
+            read_journal_since(root, end2 + 10).unwrap().0.entries.len(),
+            2
+        );
+        assert_eq!(read_journal_since(root, 3).unwrap().0.entries.len(), 2);
+        drop(j);
+        let lock = WriteLock::acquire(root, None).unwrap();
+        crate::write::faults::set(Some("journal-append"));
+        let w = note(&lock, root, &JournalEntry::new("pull", "ok"));
+        crate::write::faults::set(None);
+        let w = w.unwrap();
+        assert!(w.contains("run log line for pull was not written"), "{w}");
+        assert!(w.contains("the operation itself stands"), "{w}");
+        assert!(note(&lock, root, &JournalEntry::new("pull", "ok")).is_none());
     }
 
     #[test]

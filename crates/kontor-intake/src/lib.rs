@@ -12,6 +12,7 @@
 mod config;
 mod digest;
 mod draft;
+mod drop;
 mod error;
 mod inbox;
 mod journal;
@@ -28,22 +29,25 @@ mod testutil;
 
 pub use config::{DEFAULT_MAX_ORIGINAL_MB, IntakeConfig};
 pub use digest::{
-    DIGEST_TARGET_CHARS, Digest, DigestOptions, FiledLine, MARKER_FILE, Section, Since, digest,
-    mark_read,
+    DIGEST_TARGET_CHARS, Digest, DigestOptions, FiledLine, MARKER_FILE, MarkRead, Section, Since,
+    digest, mark_read,
 };
 pub use draft::{DraftCheck, Problem, check_draft};
+pub use drop::{
+    CONFIG_FILE, DEFAULT_MAX_FILES, DEFAULT_MAX_PLACEHOLDERS, DROP_MARKER, DropConfig, DropEntry,
+    DropInit, SystemDirs, drop_init, drop_path_refusal, load_drop_config,
+};
 pub use error::IntakeError;
 pub use inbox::{
     FileKind, FileState, InboxFile, InboxListing, MAX_LISTED, PageGroup, human_size, list_inbox,
 };
 pub use journal::{
-    JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, note_inbox_file,
-    read_journal,
+    JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,
+    note_inbox_file, read_journal, read_journal_since,
 };
 pub use pull::{
-    CONFIG_FILE, DEFAULT_MAX_PLACEHOLDERS, DUPLICATES_DIR, DropConfig, PullOptions, PullReport,
-    PullSkip, PulledDuplicate, PulledFile, SETTLE, SkipReason, load_drop_config, pull,
-    pull_configured,
+    DUPLICATES_DIR, PullOptions, PullReport, PullRun, PullSkip, PulledDuplicate, PulledFile,
+    SETTLE, SkipReason, pull, pull_configured,
 };
 pub use recover::{Leftover, LeftoverState, RecoveryReport, recover};
 pub use review::{

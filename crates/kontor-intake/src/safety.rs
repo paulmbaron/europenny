@@ -206,7 +206,17 @@ pub fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
 
 /// A path for messages: forward slashes.
 pub fn shown(p: &Path) -> String {
-    p.display().to_string().replace('\\', "/")
+    let s = p.display().to_string();
+    // A canonical Windows path is shown as typed: `\\?\C:\x` as `C:/x`,
+    // `\\?\UNC\server\x` as `//server/x`.
+    let s = match s.strip_prefix(r"\\?\") {
+        Some(rest) if rest.len() > 4 && rest[..4].eq_ignore_ascii_case("UNC\\") => {
+            format!(r"\\{}", &rest[4..])
+        }
+        Some(rest) => rest.to_string(),
+        None => s,
+    };
+    s.replace('\\', "/")
 }
 
 /// Split a path the session gave into plain segments, refusing anything
@@ -239,6 +249,17 @@ pub fn plain_segments(given: &str) -> Result<Vec<String>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Path strings only, no file system access.
+    #[test]
+    fn shown_drops_the_verbatim_prefix() {
+        assert_eq!(shown(Path::new(r"\\?\C:\Daten\x.pdf")), "C:/Daten/x.pdf");
+        assert_eq!(
+            shown(Path::new(r"\\?\UNC\server\share\x")),
+            "//server/share/x"
+        );
+        assert_eq!(shown(Path::new(r"eingang\a.pdf")), "eingang/a.pdf");
+    }
 
     #[test]
     fn ids() {

@@ -1286,13 +1286,15 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             display(&ctx.settings.db_path)
         )
     })?;
-    if let Err(e) = journal.append(
-        &kontor_intake::JournalEntry::new("bank_ack", "ok")
-            .id(full.clone())
-            .detail(format!("{} - note: {note}", f.message)),
-    ) {
-        eprintln!("kontor: the journal line for bank_ack was not written: {e}");
-    }
+    // A run log line that was not written is a warning; the ack stands.
+    let warning = journal
+        .append(
+            &kontor_intake::JournalEntry::new("bank_ack", "ok")
+                .id(full.clone())
+                .detail(format!("{} - note: {note}", f.message)),
+        )
+        .err()
+        .map(|e| kontor_intake::journal_warning("bank_ack", &e));
     if format == Format::Json {
         return to_json(&json!({
             "acknowledged": full,
@@ -1300,6 +1302,7 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             "note": note,
             "replaced_earlier": again,
             "message": f.message,
+            "warnings": warning.iter().collect::<Vec<_>>(),
         }));
     }
     let mut s = format!("acknowledged {full}: {}", one_line(&f.message));
@@ -1307,6 +1310,9 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         s.push_str(" (it was acknowledged before; the note is replaced)");
     }
     s.push('\n');
+    if let Some(w) = warning {
+        let _ = writeln!(s, "{}", one_line(&format!("warning: {w}")));
+    }
     Ok(s)
 }
 

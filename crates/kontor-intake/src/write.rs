@@ -336,6 +336,32 @@ pub(crate) mod faults {
     pub fn hit(point: &str) -> bool {
         AT.with(|a| a.borrow().as_deref() == Some(point))
     }
+
+    type Hook = (String, Box<dyn FnMut()>);
+
+    thread_local! {
+        static HOOK: RefCell<Option<Hook>> = const { RefCell::new(None) };
+    }
+
+    /// Run `f` when the checkpoint `point` is reached (another program
+    /// acting in the middle of an operation).
+    pub fn hook(point: &str, f: impl FnMut() + 'static) {
+        HOOK.with(|h| *h.borrow_mut() = Some((point.to_string(), Box::new(f))));
+    }
+
+    pub fn clear_hook() {
+        HOOK.with(|h| *h.borrow_mut() = None);
+    }
+
+    pub(crate) fn run_hook(point: &str) {
+        HOOK.with(|h| {
+            if let Some((p, f)) = h.borrow_mut().as_mut()
+                && p == point
+            {
+                f();
+            }
+        });
+    }
 }
 
 pub(crate) fn fault(point: &str) -> std::io::Result<()> {
@@ -827,8 +853,11 @@ fn run_undo(journal: Vec<Undo>) -> Vec<String> {
 /// undoing anything, as a killed process would.
 pub(crate) fn checkpoint(point: &str) {
     #[cfg(test)]
-    if faults::hit(&format!("crash:{point}")) {
-        panic!("injected crash at {point}");
+    {
+        faults::run_hook(point);
+        if faults::hit(&format!("crash:{point}")) {
+            panic!("injected crash at {point}");
+        }
     }
     if std::env::var("KONTOR_TEST_PAUSE_AT").is_ok_and(|p| p == point) {
         eprintln!("kontor: paused at {point} (KONTOR_TEST_PAUSE_AT)");
@@ -1119,8 +1148,9 @@ pub fn write_sheet(
     checkpoint("locked");
     let base = cfg.load_base()?;
     lock.verify("recover").map_err(refused)?;
-    let recovered = crate::recover::run(cfg, &base, true)?;
-    crate::recover::journal_report(&lock, cfg, &recovered);
+    let mut recovered = crate::recover::run(cfg, &base, true)?;
+    let w = crate::recover::journal_report(&lock, cfg, &recovered);
+    recovered.warnings.extend(w);
     let base = cfg.load_base()?;
     let plan = plan_write(cfg, &base, req, today)?;
     if !plan.can_write() {
@@ -1169,8 +1199,11 @@ pub fn write_sheet(
             .id(plan_id)
             .detail(e.to_string().chars().take(400).collect::<String>()),
     };
-    crate::journal::note(&lock, root, &entry);
-    result
+    let warning = crate::journal::note(&lock, root, &entry);
+    result.map(|mut out| {
+        out.warnings.extend(warning);
+        out
+    })
 }
 
 #[cfg(test)]

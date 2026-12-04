@@ -50,10 +50,15 @@ impl Settings {
 
     /// The intake crate's settings.
     pub fn intake(&self) -> kontor_intake::IntakeConfig {
-        kontor_intake::IntakeConfig::new(&self.data_dir)
+        let c = kontor_intake::IntakeConfig::new(&self.data_dir)
             .with_inbox_dir(&self.inbox_dir)
             .with_facts(self.config())
-            .with_max_original_mb(self.max_original_mb)
+            .with_max_original_mb(self.max_original_mb);
+        // Tests put their drop folders in temporary folders, which lie in
+        // AppData; a build for use always applies every system folder.
+        #[cfg(test)]
+        let c = c.with_system_dirs(kontor_intake::SystemDirs::none());
+        c
     }
 
     /// The facts crate's parse settings.

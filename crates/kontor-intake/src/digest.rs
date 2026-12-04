@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::IntakeConfig;
 use crate::error::{IntakeError, io_err};
-use crate::journal::{JournalEntry, now_stamp, read_journal};
+use crate::journal::{JournalEntry, now_stamp, read_journal_since};
 use crate::lock::WriteLock;
 
 /// The marker of the last digest read, relative to the data folder.
@@ -92,13 +92,33 @@ pub struct Digest {
     /// bank findings: only the non-empty ones.
     pub needs_you: Vec<Section>,
     pub filed: Vec<FiledLine>,
+    /// All sheets filed since; `filed` may be cut ([`Digest::capped`]).
+    pub filed_total: usize,
     pub inbox_files: usize,
     pub unreviewed: usize,
     /// The newest run log entry this digest covers; [`mark_read`] records it.
     pub read_until: Option<String>,
     /// Run log lines that could not be read (a torn last line).
     pub journal_unreadable: usize,
+    /// Where the run log ended when it was read; [`mark_read`] keeps it, so
+    /// the next digest reads only what came after.
+    #[serde(skip)]
+    pub(crate) journal_end: u64,
+    /// Inbox notes on files still in the inbox; [`mark_read`] carries them
+    /// over, so they show until the file is filed.
+    #[serde(skip)]
+    pub(crate) open_notes: Vec<NoteLine>,
 }
+
+/// A note on an inbox file, as the marker carries it over.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct NoteLine {
+    pub path: String,
+    pub detail: String,
+}
+
+/// Inbox notes a marker carries over at most.
+const MAX_CARRIED_NOTES: usize = 200;
 
 impl Digest {
     /// True when nothing needs the person and nothing new was filed.
@@ -106,17 +126,31 @@ impl Digest {
         self.needs_you.is_empty() && self.filed.is_empty()
     }
 
+    /// The lines per list that keep the text below [`DIGEST_TARGET_CHARS`]
+    /// where the lists allow.
+    fn cap(&self) -> usize {
+        [5, 3, 2, 1, 0]
+            .into_iter()
+            .find(|c| self.render_with(*c).chars().count() <= DIGEST_TARGET_CHARS)
+            .unwrap_or(0)
+    }
+
     /// The text, cut so it stays below [`DIGEST_TARGET_CHARS`] where the
     /// lists allow: fewer lines per list, each with "N more".
     pub fn render_text(&self) -> String {
-        let mut text = String::new();
-        for cap in [5, 3, 2, 1, 0] {
-            text = self.render_with(cap);
-            if text.chars().count() <= DIGEST_TARGET_CHARS {
-                break;
-            }
+        self.render_with(self.cap())
+    }
+
+    /// The digest with its lists cut as in the text, for JSON: each section
+    /// keeps its `total`, `filed_total` counts every filed sheet.
+    pub fn capped(&self) -> Digest {
+        let cap = self.cap();
+        let mut d = self.clone();
+        for s in &mut d.needs_you {
+            s.lines.truncate(cap);
         }
-        text
+        d.filed.truncate((cap * 2).max(1));
+        d
     }
 
     fn render_with(&self, cap: usize) -> String {
@@ -136,16 +170,16 @@ impl Digest {
                 }
             }
         }
-        if self.filed.is_empty() {
+        if self.filed_total == 0 {
             s.push_str("\nfiled: nothing new\n");
         } else {
-            let _ = writeln!(s, "\nfiled ({}):", self.filed.len());
-            let n = (cap * 2).max(1);
+            let _ = writeln!(s, "\nfiled ({}):", self.filed_total);
+            let n = (cap * 2).max(1).min(self.filed.len());
             for f in self.filed.iter().take(n) {
                 let _ = writeln!(s, "  - {}", f.render());
             }
-            if self.filed.len() > n {
-                let _ = writeln!(s, "  ... {} more", self.filed.len() - n);
+            if self.filed_total > n {
+                let _ = writeln!(s, "  ... {} more", self.filed_total - n);
             }
         }
         let _ = writeln!(
@@ -174,11 +208,45 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 struct Marker {
     read_until: String,
     marked_at: String,
+    /// Where the run log ended at the digest that was read.
+    #[serde(default)]
+    offset: u64,
+    /// Inbox notes that were open then.
+    #[serde(default)]
+    notes: Vec<NoteLine>,
 }
 
 fn marker(data_dir: &Path) -> Option<Marker> {
     let text = std::fs::read_to_string(data_dir.join(MARKER_FILE)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// The sheets the run log shows filed since the last digest that was read
+/// (all it shows when none was read), oldest first, and how that bound
+/// reads in an answer.
+pub(crate) fn filed_since_marker(data_dir: &Path) -> Result<(Vec<String>, String), IntakeError> {
+    let m = marker(data_dir);
+    let (j, _) = read_journal_since(data_dir, m.as_ref().map_or(0, |m| m.offset))?;
+    let mut ids: Vec<String> = Vec::new();
+    for e in j.entries.iter().filter(|e| {
+        e.op == "sheet_write"
+            && e.outcome.starts_with("ok")
+            && m.as_ref().is_none_or(|m| e.time > m.read_until)
+    }) {
+        for id in &e.ids {
+            if !ids.contains(id) {
+                ids.push(id.clone());
+            }
+        }
+    }
+    let label = match &m {
+        Some(m) => format!(
+            "filed since the digest was last read ({})",
+            m.read_until.get(..16).unwrap_or(&m.read_until)
+        ),
+        None => "filed by kontor (no digest read yet)".to_string(),
+    };
+    Ok((ids, label))
 }
 
 /// The facts a filed line shows: by the vocabulary's kind, amounts first,
@@ -234,7 +302,19 @@ pub fn digest(
     let root = cfg.require_data()?;
     let base = cfg.load_base()?;
     let report = base.check();
-    let journal = read_journal(root)?;
+    // Since the last read, the run log is read from where that digest
+    // ended, so a long log costs nothing; a date reads all of it.
+    let m = marker(root);
+    let (journal, journal_end, carried) = match (&opts.since, &m) {
+        (Since::Last, Some(m)) => {
+            let (j, end) = read_journal_since(root, m.offset)?;
+            (j, end, m.notes.clone())
+        }
+        _ => {
+            let (j, end) = read_journal_since(root, 0)?;
+            (j, end, Vec::new())
+        }
+    };
     let sheet_of = |id: &str| base.sheets().iter().find(|s| s.id == id);
 
     // Conflicts: key, both values, both sheets.
@@ -308,19 +388,26 @@ pub fn digest(
         .map(|f| one_line(&format!("{}: {}", f.sheet, f.message)))
         .collect();
     let mut noted: HashSet<String> = HashSet::new();
-    for e in journal
+    let mut open_notes: Vec<NoteLine> = Vec::new();
+    let new_notes = journal
         .entries
         .iter()
         .rev()
         .filter(|e| e.op == "inbox_note")
-    {
-        let Some(p) = e.paths.first() else { continue };
-        let abs = p.split('/').fold(root.to_path_buf(), |a, s| a.join(s));
-        if abs.is_file() && noted.insert(p.clone()) {
-            unread.push(one_line(&format!(
-                "{p}: {}",
-                e.detail.as_deref().unwrap_or("noted")
-            )));
+        .filter_map(|e| {
+            e.paths.first().map(|p| NoteLine {
+                path: p.clone(),
+                detail: e.detail.clone().unwrap_or_else(|| "noted".into()),
+            })
+        });
+    for n in new_notes.chain(carried) {
+        let Ok(segs) = crate::safety::plain_segments(&n.path) else {
+            continue;
+        };
+        let abs = segs.iter().fold(root.to_path_buf(), |a, s| a.join(s));
+        if abs.is_file() && noted.insert(n.path.clone()) {
+            unread.push(one_line(&format!("{}: {}", n.path, n.detail)));
+            open_notes.push(n);
         }
     }
 
@@ -392,13 +479,13 @@ pub fn digest(
     // marker a strict one.
     let (since_label, bound, strict) = match &opts.since {
         Since::Date(d) => (format!("since {d}"), d.to_string(), false),
-        Since::Last => match marker(root) {
+        Since::Last => match &m {
             Some(m) => (
                 format!(
                     "since last read {}",
                     m.read_until.get(..16).unwrap_or(&m.read_until)
                 ),
-                m.read_until,
+                m.read_until.clone(),
                 true,
             ),
             None => (
@@ -441,10 +528,17 @@ pub fn digest(
     let inbox_files = crate::inbox::list_inbox(cfg, &base)
         .map(|l| l.total_files)
         .unwrap_or(0);
+    let read_until = journal
+        .entries
+        .iter()
+        .map(|e| e.time.clone())
+        .max()
+        .or_else(|| m.as_ref().map(|m| m.read_until.clone()));
     Ok(Digest {
         as_of: opts.as_of,
         since: since_label,
         needs_you,
+        filed_total: filed.len(),
         filed,
         inbox_files,
         unreviewed: base
@@ -452,21 +546,40 @@ pub fn digest(
             .iter()
             .filter(|s| !s.reviewed.is_reviewed())
             .count(),
-        read_until: journal.entries.iter().map(|e| e.time.clone()).max(),
+        read_until,
         journal_unreadable: journal.unreadable,
+        journal_end,
+        open_notes,
     })
 }
 
-/// Advance the marker to `read_until` (the digest's
-/// [`Digest::read_until`]; now when the log was empty): the next digest
-/// with [`Since::Last`] lists only what was filed after it.
-pub fn mark_read(cfg: &IntakeConfig, read_until: Option<&str>) -> Result<String, IntakeError> {
+/// What [`mark_read`] recorded.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkRead {
+    pub read_until: String,
+    /// A run log line that was not written; the marker stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+/// Advance the marker to the digest's [`Digest::read_until`] (now when the
+/// log was empty) and where it read the run log to: the next digest with
+/// [`Since::Last`] lists only what was filed after it and reads only the
+/// log written since. The digest's open inbox notes are carried over.
+pub fn mark_read(cfg: &IntakeConfig, digest: &Digest) -> Result<MarkRead, IntakeError> {
     let root = cfg.require_data()?;
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
-    let until = read_until.map_or_else(now_stamp, str::to_string);
+    let until = digest.read_until.clone().unwrap_or_else(now_stamp);
     let m = Marker {
         read_until: until.clone(),
         marked_at: now_stamp(),
+        offset: digest.journal_end,
+        notes: digest
+            .open_notes
+            .iter()
+            .take(MAX_CARRIED_NOTES)
+            .cloned()
+            .collect(),
     };
     let path = root.join(MARKER_FILE);
     if let Some(dir) = path.parent() {
@@ -477,18 +590,23 @@ pub fn mark_read(cfg: &IntakeConfig, read_until: Option<&str>) -> Result<String,
     let tmp = path.with_file_name(".digest-read.json.kontor-tmp");
     std::fs::write(&tmp, text).map_err(io_err(&tmp))?;
     std::fs::rename(&tmp, &path).map_err(io_err(&path))?;
-    crate::journal::note(
+    let warnings = crate::journal::note(
         &lock,
         root,
         &JournalEntry::new("digest_mark_read", "ok").detail(format!("read until {until}")),
-    );
-    Ok(until)
+    )
+    .into_iter()
+    .collect();
+    Ok(MarkRead {
+        read_until: until,
+        warnings,
+    })
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::pull::tests::{configure, fast, put};
+    use crate::pull::tests::{fast, init, put, test_cfg};
     use crate::testutil::{copy_tree, fixtures};
     use crate::write::{WriteRequest, write_sheet};
 
@@ -528,7 +646,8 @@ pub(crate) mod tests {
         );
         std::fs::create_dir_all(root.join("eingang")).unwrap();
         let drop = tempfile::tempdir().unwrap();
-        configure(root, &[drop.path()]);
+        let cfg = test_cfg(root);
+        init(&cfg, drop.path());
         put(
             &drop.path().join("brief-fitness.jpg"),
             b"synthetic gym letter scan",
@@ -541,7 +660,6 @@ pub(crate) mod tests {
             &drop.path().join("bestaetigung-tv.pdf"),
             b"%PDF synthetic tv confirmation",
         );
-        let cfg = IntakeConfig::new(root);
         let r = crate::pull::pull(&cfg, &fast(drop.path())).unwrap();
         assert_eq!(r.moved.len(), 3, "{r:?}");
         let gym = crate::testutil::draft("gym-price-letter.md");
@@ -619,7 +737,7 @@ pub(crate) mod tests {
             "{text}"
         );
         // The person approved: bulk review takes exactly the clean one.
-        let b = crate::review::review_all_clean(&cfg, d(TODAY)).unwrap();
+        let b = crate::review::review_all_clean(&cfg, d(TODAY), false).unwrap();
         assert_eq!(
             b.reviewed,
             vec![(TV.to_string(), format!("vertraege/akten/{TV}.md"))]
@@ -648,7 +766,9 @@ pub(crate) mod tests {
             1
         );
         // Marked read: nothing new is filed; what needs the person stays.
-        mark_read(&cfg, g.read_until.as_deref()).unwrap();
+        let marked = mark_read(&cfg, &g).unwrap();
+        assert_eq!(Some(marked.read_until), g.read_until);
+        assert!(marked.warnings.is_empty());
         let g2 = digest(&cfg, &opts(), &[]).unwrap();
         let text2 = g2.render_text();
         println!(
@@ -721,9 +841,110 @@ pub(crate) mod tests {
         let quiet = Digest {
             needs_you: vec![],
             filed: vec![],
+            filed_total: 0,
             ..g
         };
         assert!(quiet.is_quiet());
         assert!(quiet.render_text().contains("needs you: nothing"));
+    }
+
+    /// Reviewer findings 3 and 4: the bulk review takes only the sheets of
+    /// the last digest and only with their originals unchanged.
+    #[test]
+    fn bulk_review_takes_the_last_digest_and_checks_originals() {
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        let base = cfg.load_base().unwrap();
+        let tv = crate::review::find_sheet(&base, TV).unwrap();
+        let original = root.join(&tv.originals[0].file);
+        let bytes = std::fs::read(&original).unwrap();
+        let review = |older: bool| crate::review::review_all_clean(&cfg, d(TODAY), older).unwrap();
+        let why = |b: &crate::review::BulkReview| {
+            b.skipped
+                .iter()
+                .find(|s| s.id == TV)
+                .map(|s| s.reasons.join("; "))
+                .unwrap_or_default()
+        };
+        std::fs::write(&original, b"changed after filing").unwrap();
+        let b = review(false);
+        assert!(b.reviewed.is_empty(), "{b:?}");
+        assert!(why(&b).contains("changed after filing"), "{}", why(&b));
+        std::fs::remove_file(&original).unwrap();
+        let b = review(false);
+        assert!(b.reviewed.is_empty(), "{b:?}");
+        assert!(why(&b).contains("is missing"), "{}", why(&b));
+        std::fs::write(&original, &bytes).unwrap();
+        // The digest was read: its sheets are older now and left alone.
+        let g = digest(&cfg, &opts(), &[]).unwrap();
+        mark_read(&cfg, &g).unwrap();
+        let b = review(false);
+        assert!(b.reviewed.is_empty() && b.skipped.is_empty(), "{b:?}");
+        assert!(b.older.iter().any(|(id, _)| id == TV), "{b:?}");
+        let text = b.render_text();
+        assert!(text.contains("--include-older"), "{text}");
+        assert!(
+            text.contains("filed since the digest was last read"),
+            "{text}"
+        );
+        // Wider on request (command line only).
+        let b = review(true);
+        assert_eq!(b.reviewed, vec![(TV.to_string(), tv.path.clone())]);
+        assert!(b.older.is_empty());
+    }
+
+    /// Reviewer finding 7: after a read the run log is read from where that
+    /// digest ended; open inbox notes carry over; JSON is cut like the text.
+    #[test]
+    fn the_log_is_read_from_the_marker_and_json_is_cut() {
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        put(&root.join("eingang/unlesbar.pdf"), b"%PDF smudged");
+        crate::journal::note_inbox_file(&cfg, "eingang/unlesbar.pdf", "page 2 is unreadable")
+            .unwrap();
+        let g = digest(&cfg, &opts(), &[]).unwrap();
+        assert!(g.journal_end > 0);
+        mark_read(&cfg, &g).unwrap();
+        // Damage everything before the marker's offset, line by line: a
+        // digest since the last read never reads it.
+        let p = root.join(crate::journal::JOURNAL_FILE);
+        let bytes = std::fs::read(&p).unwrap();
+        let end = usize::try_from(g.journal_end).unwrap();
+        let mut damaged: Vec<u8> = bytes[..end]
+            .iter()
+            .map(|b| if *b == b'\n' { b'\n' } else { b'#' })
+            .collect();
+        damaged.extend_from_slice(&bytes[end..]);
+        std::fs::write(&p, damaged).unwrap();
+        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        assert_eq!(g2.journal_unreadable, 0, "{}", g2.render_text());
+        assert!(g2.filed.is_empty());
+        // The note is still open: the file is still in the inbox.
+        assert!(
+            sec(&g2, "originals not read or filed").unwrap().lines[0].contains("page 2"),
+            "{}",
+            g2.render_text()
+        );
+        // A date reads the whole log, damage included.
+        let all = DigestOptions {
+            since: Since::Date(d("2020-01-01")),
+            as_of: d(TODAY),
+        };
+        assert!(digest(&cfg, &all, &[]).unwrap().journal_unreadable > 0);
+        // JSON gets the caps of the text.
+        let mut big = g2.clone();
+        big.needs_you.push(Section {
+            title: "deadlines".into(),
+            total: 40,
+            lines: (0..10)
+                .map(|i| format!("{i} {}", "x".repeat(150)))
+                .collect(),
+        });
+        let capped = big.capped();
+        let cap = capped.needs_you.last().unwrap().lines.len();
+        assert!(cap < 10, "{cap}");
+        assert_eq!(capped.needs_you.last().unwrap().total, 40);
+        assert_eq!(capped.render_text(), big.render_text());
+        assert_eq!(capped.filed_total, big.filed_total);
     }
 }

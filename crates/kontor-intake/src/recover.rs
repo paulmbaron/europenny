@@ -157,6 +157,9 @@ pub struct RecoveryReport {
     /// Every file recovery removes (or would remove), absolute.
     #[serde(skip)]
     pub(crate) cleared: Vec<PathBuf>,
+    /// A run log line that was not written; the recovery stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl RecoveryReport {
@@ -202,6 +205,9 @@ impl RecoveryReport {
                 ))
             );
         }
+        for w in &self.warnings {
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&format!("warning: {w}")));
+        }
         s
     }
 
@@ -212,6 +218,11 @@ impl RecoveryReport {
             .map(|l| {
                 kontor_facts::one_line(&format!("{}: {}; {}", l.path, l.state.as_str(), l.action))
             })
+            .chain(
+                self.warnings
+                    .iter()
+                    .map(|w| kontor_facts::one_line(&format!("warning: {w}"))),
+            )
             .collect()
     }
 }
@@ -225,16 +236,22 @@ pub fn recover(cfg: &IntakeConfig) -> Result<RecoveryReport, IntakeError> {
     let base = cfg.load_base()?;
     lock.verify("recover")
         .map_err(|e| IntakeError::Refused(vec![e]))?;
-    let report = run(cfg, &base, true)?;
-    journal_report(&lock, cfg, &report);
+    let mut report = run(cfg, &base, true)?;
+    let w = journal_report(&lock, cfg, &report);
+    report.warnings.extend(w);
     Ok(report)
 }
 
 /// One journal line for a recovery that found something (the caller holds
-/// the lock): the leftovers' paths, what was done.
-pub(crate) fn journal_report(lock: &WriteLock, cfg: &IntakeConfig, report: &RecoveryReport) {
+/// the lock): the leftovers' paths, what was done. A warning when the line
+/// was not written.
+pub(crate) fn journal_report(
+    lock: &WriteLock,
+    cfg: &IntakeConfig,
+    report: &RecoveryReport,
+) -> Option<String> {
     if report.is_clean() {
-        return;
+        return None;
     }
     let mut e = crate::journal::JournalEntry::new(
         "recover",
@@ -253,7 +270,7 @@ pub(crate) fn journal_report(lock: &WriteLock, cfg: &IntakeConfig, report: &Reco
         .map(|l| format!("{}: {}", l.state.as_str(), l.action))
         .collect();
     e.hashes.clear();
-    crate::journal::note(lock, &cfg.data_dir, &e.detail(actions.join("; ")));
+    crate::journal::note(lock, &cfg.data_dir, &e.detail(actions.join("; ")))
 }
 
 /// The sheets folders of all vaults: real folders directly in the data
@@ -485,9 +502,8 @@ fn run_with(
                     path: rel(cfg, &inbox.join(&name)),
                     state: LeftoverState::WriteRunning,
                     detail: "the staging folder of a write that is running now".into(),
-                    action:
-                        "none: that write finishes or undoes it; list the inbox again afterwards"
-                            .into(),
+                    action: "left alone: the running write or pull settles it itself; list the inbox again when it has ended"
+                        .into(),
                     done: false,
                 });
             }

@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use kontor_intake::{
-    PullOptions, PullReport, WriteRequest, list_inbox, load_drop_config, mark_deadline_done,
-    note_inbox_file, pull, pull_configured, recover, review_all_clean, review_sheet,
+    PullReport, PullRun, WriteRequest, drop_init, list_inbox, mark_deadline_done, note_inbox_file,
+    pull_configured, recover, review_all_clean, review_sheet,
 };
 use kontor_mcp::{BankCache, Ctx, Settings, ToolOutput, call_sheet_check, call_tool};
 use serde_json::{Map, Value, json};
@@ -114,7 +114,7 @@ enum Cmd {
     /// exit 0 repaired or nothing there, 1 something left that needs a look.
     Recover(#[command(flatten)] Common),
     /// Mark a sheet reviewed (after the person confirmed its facts), or back with --undo;
-    /// --all-clean reviews every clean unreviewed sheet (after the person approved the digest).
+    /// --all-clean reviews the clean sheets of the last digest (after the person approved it).
     Review {
         #[command(flatten)]
         common: Common,
@@ -127,22 +127,45 @@ enum Cmd {
         /// Set reviewed: false instead
         #[arg(long)]
         undo: bool,
-        /// Review, today, every unreviewed sheet without an error, conflict,
-        /// warning or unknown value; list the others with the reason
+        /// Review, today, the unreviewed sheets filed since the digest was
+        /// last read that have no error, conflict, warning or unknown value
+        /// and whose originals are unchanged; list the others with the reason
         #[arg(long, conflicts_with_all = ["id", "date", "undo"])]
         all_clean: bool,
+        /// With --all-clean: every unreviewed sheet, also those filed earlier
+        #[arg(long, requires = "all_clean")]
+        include_older: bool,
     },
-    /// Move new files from a drop folder into the inbox (default: the folders
-    /// configured in <data>/_kontor/kontor.toml); exit 1 when something failed.
+    /// Set a folder up as a drop folder: check it, list what a pull would take
+    /// from it now, write the marker .kontor-drop into it and add it to
+    /// <data>/_kontor/kontor.toml. Only here, never over MCP.
+    DropInit {
+        #[command(flatten)]
+        common: Common,
+        /// The folder (absolute)
+        folder: PathBuf,
+        /// A short name for output and the run log (default: from the folder name)
+        #[arg(long)]
+        label: Option<String>,
+    },
+    /// Move new files from the drop folders set up with drop-init into the inbox;
+    /// exit 1 when something failed or more files would move than the limit.
     Pull {
         #[command(flatten)]
         common: Common,
-        /// A drop folder (absolute); need not be configured on the command line
+        /// One of the drop folders set up with drop-init (default: all)
         #[arg(long)]
         from: Option<PathBuf>,
         /// Leave duplicates in place instead of moving them to _kontor-duplicates
         #[arg(long)]
         keep_duplicates: bool,
+        /// List what would be moved, set aside and skipped; change nothing
+        #[arg(long)]
+        dry_run: bool,
+        /// Move at most N files in this run (default: [intake] max_files, 50);
+        /// more than that, and nothing moves
+        #[arg(long, value_name = "N")]
+        max_files: Option<usize>,
     },
     /// Record why an inbox file could not be read or filed; the digest shows it.
     Note {
@@ -197,6 +220,16 @@ fn read_draft(arg: &str) -> Result<String> {
 
 fn today() -> NaiveDate {
     chrono::Local::now().date_naive()
+}
+
+/// The intake settings for drop folders. Tests put their drop folders in
+/// temporary folders, which lie in AppData; a build for use always applies
+/// every system folder.
+fn intake_cfg(c: &Common) -> kontor_intake::IntakeConfig {
+    let cfg = settings(c).intake();
+    #[cfg(test)]
+    let cfg = cfg.with_system_dirs(kontor_intake::SystemDirs::none());
+    cfg
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
@@ -337,10 +370,11 @@ fn exec(cli: Cli) -> Result<i32> {
             date,
             undo,
             all_clean,
+            include_older,
         } => {
             let cfg = settings(&common).intake();
             if all_clean {
-                let out = review_all_clean(&cfg, today())?;
+                let out = review_all_clean(&cfg, today(), include_older)?;
                 if common.json {
                     print_json(&out)?;
                 } else {
@@ -380,23 +414,37 @@ fn exec(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::DropInit {
+            common,
+            folder,
+            label,
+        } => {
+            let out = drop_init(&intake_cfg(&common), &folder, label.as_deref())?;
+            if common.json {
+                print_json(&out)?;
+            } else {
+                print!("{}", out.render_text());
+            }
+            Ok(i32::from(!out.warnings.is_empty()))
+        }
         Cmd::Pull {
             common,
             from,
             keep_duplicates,
+            dry_run,
+            max_files,
         } => {
-            let cfg = settings(&common).intake();
-            let reports = match from {
-                // The command line may name any folder; the person typed it.
-                Some(f) => {
-                    let conf = load_drop_config(&cfg.data_dir)?;
-                    let mut o = PullOptions::new(f);
-                    o.move_duplicates = !keep_duplicates;
-                    o.max_placeholders = conf.max_placeholders;
-                    vec![pull(&cfg, &o)?]
-                }
-                None => pull_configured(&cfg, None, !keep_duplicates)?,
-            };
+            // `--from` obeys the same rule as the configuration: the folder
+            // must have been set up with drop-init.
+            let reports = pull_configured(
+                &intake_cfg(&common),
+                &PullRun {
+                    from: from.as_deref(),
+                    move_duplicates: !keep_duplicates,
+                    dry_run,
+                    max_files,
+                },
+            )?;
             if common.json {
                 print_json(&reports)?;
             } else {
@@ -703,8 +751,22 @@ mod tests {
             .set_modified(old)
             .unwrap();
         let from = drop.path().to_string_lossy().into_owned();
-        // No configuration: only an explicit --from works.
+        // Not set up: no pull, --from included; nothing moves.
         assert_eq!(run_args(&["pull", "--data", &d]), 2);
+        assert_eq!(run_args(&["pull", "--data", &d, "--from", &from]), 2);
+        assert!(p.exists());
+        // drop-init sets it up; a dry run changes nothing.
+        assert_eq!(
+            run_args(&["drop-init", &from, "--data", &d, "--label", "scanner"]),
+            0
+        );
+        assert!(drop.path().join(kontor_intake::DROP_MARKER).exists());
+        assert_eq!(run_args(&["drop-init", &from, "--data", &d]), 2);
+        assert_eq!(run_args(&["pull", "--data", &d, "--dry-run", "--json"]), 0);
+        assert!(p.exists());
+        // More files than --max-files: nothing moves, exit 1.
+        assert_eq!(run_args(&["pull", "--data", &d, "--max-files", "0"]), 1);
+        assert!(p.exists());
         assert_eq!(run_args(&["pull", "--data", &d, "--from", &from]), 0);
         assert!(!p.exists());
         let date = chrono::DateTime::<chrono::Local>::from(old).date_naive();
@@ -717,6 +779,21 @@ mod tests {
         assert_eq!(run_args(&["note", "--data", &d, "../x", "x"]), 2);
         assert_eq!(run_args(&["review", "--data", &d, "--all-clean"]), 0);
         assert_eq!(run_args(&["review", "--data", &d, "x", "--all-clean"]), 2);
+        assert_eq!(
+            run_args(&["review", "--data", &d, "x", "--include-older"]),
+            2
+        );
+        assert_eq!(
+            run_args(&[
+                "review",
+                "--data",
+                &d,
+                "--all-clean",
+                "--include-older",
+                "--json"
+            ]),
+            0
+        );
         let digest = |extra: &[&str]| {
             let mut a: Vec<String> = ["--data", &d, "--db", &db, "--as-of", "2026-12-04"]
                 .iter()
@@ -733,7 +810,10 @@ mod tests {
         assert!(tmp.path().join(kontor_intake::MARKER_FILE).exists());
         let j = kontor_intake::read_journal(tmp.path()).unwrap();
         let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();
-        assert!(ops.starts_with(&["pull", "inbox_note"]), "{ops:?}");
+        assert!(
+            ops.starts_with(&["drop_init", "pull", "inbox_note"]),
+            "{ops:?}"
+        );
         assert_eq!(ops.last(), Some(&"digest_mark_read"));
     }
 }

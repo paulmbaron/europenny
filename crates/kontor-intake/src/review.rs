@@ -35,6 +35,9 @@ pub struct EditOutcome {
     pub changed: bool,
     /// Conflicts that involve this sheet and remain open.
     pub open_conflicts: Vec<Finding>,
+    /// A run log line that was not written; the edit stands.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl EditOutcome {
@@ -72,6 +75,9 @@ impl EditOutcome {
                     }
                 );
             }
+        }
+        for w in &self.warnings {
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&format!("warning: {w}")));
         }
         s
     }
@@ -209,6 +215,7 @@ fn edit_locked(
         change: label,
         changed: new != old,
         open_conflicts,
+        warnings: Vec::new(),
     };
     if new == old {
         return Ok(outcome);
@@ -245,7 +252,7 @@ fn edit_sheet(
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
     let report = base.check();
-    let out = edit_locked(
+    let mut out = edit_locked(
         cfg,
         &lock,
         &base,
@@ -256,14 +263,19 @@ fn edit_sheet(
         edit,
         change,
     )?;
-    journal_edit(&lock, cfg, op, &out);
+    out.warnings.extend(journal_edit(&lock, cfg, op, &out));
     Ok(out)
 }
 
-/// The journal line of a changed sheet.
-fn journal_edit(lock: &WriteLock, cfg: &IntakeConfig, op: &str, out: &EditOutcome) {
+/// The journal line of a changed sheet; a warning when it was not written.
+fn journal_edit(
+    lock: &WriteLock,
+    cfg: &IntakeConfig,
+    op: &str,
+    out: &EditOutcome,
+) -> Option<String> {
     if !out.changed {
-        return;
+        return None;
     }
     let abs = out
         .path
@@ -277,7 +289,7 @@ fn journal_edit(lock: &WriteLock, cfg: &IntakeConfig, op: &str, out: &EditOutcom
             .id(out.id.clone())
             .path(out.path.clone(), sha)
             .detail(out.change.clone()),
-    );
+    )
 }
 
 /// Mark a sheet reviewed on `on` (after the person confirmed its facts), or
@@ -373,18 +385,31 @@ pub struct SkippedSheet {
 pub struct BulkReview {
     /// The review date set.
     pub on: Option<NaiveDate>,
+    /// Which sheets were considered: those filed since the digest was last
+    /// read, or every unreviewed one.
+    pub scope: String,
     /// Sheets marked reviewed: id and path.
     pub reviewed: Vec<(String, String)>,
-    /// Unreviewed sheets left as they are.
+    /// Sheets in scope left unreviewed, with the reasons.
     pub skipped: Vec<SkippedSheet>,
+    /// Unreviewed sheets outside the scope (filed earlier, or not by
+    /// kontor), left alone: id and path.
+    pub older: Vec<(String, String)>,
+    /// Run log lines that were not written; the reviews stand.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
+
+/// Names listed at most for the sheets outside the scope.
+const OLDER_LISTED: usize = 10;
 
 impl BulkReview {
     pub fn render_text(&self) -> String {
         let mut s = format!(
-            "marked reviewed: {}; left unreviewed: {}\n",
+            "marked reviewed: {}; left unreviewed: {} (of the sheets {})\n",
             self.reviewed.len(),
-            self.skipped.len()
+            self.skipped.len(),
+            self.scope
         );
         for (id, _) in &self.reviewed {
             let _ = writeln!(s, "  reviewed {id}");
@@ -396,8 +421,54 @@ impl BulkReview {
                 kontor_facts::one_line(&format!("  left {}: {}", k.id, k.reasons.join("; ")))
             );
         }
+        if !self.older.is_empty() {
+            let _ = writeln!(
+                s,
+                "left alone, not in the last digest ({}); `kontor intake review --all-clean --include-older` takes them too:",
+                self.older.len()
+            );
+            for (id, _) in self.older.iter().take(OLDER_LISTED) {
+                let _ = writeln!(s, "  {id}");
+            }
+            if self.older.len() > OLDER_LISTED {
+                let _ = writeln!(s, "  ... {} more", self.older.len() - OLDER_LISTED);
+            }
+        }
+        for w in &self.warnings {
+            let _ = writeln!(s, "{}", kontor_facts::one_line(&format!("warning: {w}")));
+        }
         s
     }
+}
+
+/// Reviewer finding 3: why the originals of `sheet` do not stand behind a
+/// review: one missing, not a plain path in the data folder, unreadable or
+/// with another SHA-256 than recorded.
+fn original_problems(root: &Path, sheet: &Sheet) -> Vec<String> {
+    sheet
+        .originals
+        .iter()
+        .filter_map(|o| {
+            let Ok(segs) = crate::safety::plain_segments(&o.file) else {
+                return Some(format!(
+                    "original `{}` is not a plain path in the data folder",
+                    o.file
+                ));
+            };
+            let p = segs.iter().fold(root.to_path_buf(), |a, s| a.join(s));
+            if !p.is_file() || crate::safety::is_link(&p) {
+                return Some(format!("original `{}` is missing", o.file));
+            }
+            match kontor_facts::sha256_file(&p) {
+                Ok(h) if h.eq_ignore_ascii_case(&o.sha256) => None,
+                Ok(_) => Some(format!(
+                    "original `{}` changed after filing (SHA-256 differs)",
+                    o.file
+                )),
+                Err(e) => Some(format!("cannot read original `{}`: {e}", o.file)),
+            }
+        })
+        .collect()
 }
 
 /// Why `sheet` is not clean enough for a bulk review: structure errors and
@@ -434,17 +505,30 @@ fn not_clean(sheet: &Sheet, report: &Report, today: NaiveDate) -> Vec<String> {
     out
 }
 
-/// Mark reviewed, on `today`, every unreviewed sheet without an error,
-/// conflict, warning or `unknown` value, under one lock with one journal
-/// line per sheet; list the others with the reason. Only after the person
-/// approved the digest that lists these sheets.
-pub fn review_all_clean(cfg: &IntakeConfig, today: NaiveDate) -> Result<BulkReview, IntakeError> {
+/// Mark reviewed, on `today`, the unreviewed sheets filed since the digest
+/// was last read (the ones the person just saw; with `include_older` every
+/// unreviewed sheet) that have no error, conflict, warning or `unknown`
+/// value and whose originals are all present with their recorded SHA-256;
+/// under one lock with one journal line per sheet. The answer lists the
+/// others with the reason, and the sheets outside the scope. Only after the
+/// person approved the digest that lists these sheets.
+pub fn review_all_clean(
+    cfg: &IntakeConfig,
+    today: NaiveDate,
+    include_older: bool,
+) -> Result<BulkReview, IntakeError> {
     let root = cfg.require_data()?;
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
     let report = base.check();
+    let (recent, scope) = crate::digest::filed_since_marker(root)?;
     let mut out = BulkReview {
         on: Some(today),
+        scope: if include_older {
+            "unreviewed, older ones included".to_string()
+        } else {
+            scope
+        },
         ..BulkReview::default()
     };
     let mut unreviewed: Vec<&Sheet> = base
@@ -455,7 +539,16 @@ pub fn review_all_clean(cfg: &IntakeConfig, today: NaiveDate) -> Result<BulkRevi
     unreviewed.sort_by(|a, b| a.id.cmp(&b.id));
     let ids: Vec<&str> = unreviewed.iter().map(|s| s.id.as_str()).collect();
     for sheet in unreviewed {
+        if !include_older && !recent.contains(&sheet.id) {
+            out.older.push((sheet.id.clone(), sheet.path.clone()));
+            continue;
+        }
         let mut reasons = not_clean(sheet, &report, today);
+        for p in original_problems(root, sheet) {
+            if !reasons.iter().any(|r| r.contains(&p)) {
+                reasons.push(p);
+            }
+        }
         if ids.iter().filter(|i| **i == sheet.id).count() > 1 {
             reasons.push("another sheet has the same id".into());
         }
@@ -480,7 +573,8 @@ pub fn review_all_clean(cfg: &IntakeConfig, today: NaiveDate) -> Result<BulkRevi
             |s| s.reviewed = value,
         ) {
             Ok(e) => {
-                journal_edit(&lock, cfg, "review_all_clean", &e);
+                out.warnings
+                    .extend(journal_edit(&lock, cfg, "review_all_clean", &e));
                 out.reviewed.push((e.id, e.path));
             }
             Err(e) => out.skipped.push(SkippedSheet {
@@ -555,7 +649,7 @@ mod tests {
         let held = WriteLock::acquire(root, Some("x")).unwrap();
         let before = tree_digest(root);
         // The bulk review too: one lock for all its edits.
-        let e = review_all_clean(&cfg, d("2026-12-04")).unwrap_err();
+        let e = review_all_clean(&cfg, d("2026-12-04"), true).unwrap_err();
         assert!(matches!(e, IntakeError::Busy(_)), "{e}");
         assert_eq!(tree_digest(root), before);
         let e = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap_err();

@@ -213,11 +213,23 @@ fn journal_lock(db: &Path) -> Result<Option<kontor_intake::JournalLock>> {
     }
 }
 
-/// Append a run log line; a failure is reported, the change stands.
-fn journal_line(j: &kontor_intake::JournalLock, e: kontor_intake::JournalEntry) {
-    if let Err(err) = j.append(&e) {
-        eprintln!("kontor bank: the journal line was not written: {err}");
+/// Append a run log line; a failure comes back as a warning line for the
+/// output, the change stands.
+fn journal_line(j: &kontor_intake::JournalLock, e: kontor_intake::JournalEntry) -> Option<String> {
+    j.append(&e)
+        .err()
+        .map(|err| kontor_intake::journal_warning(&e.op, &err))
+}
+
+/// Print a warning after the result: a line of the text, or on stderr when
+/// the output is JSON.
+fn warn_line(w: Option<String>, json: bool, out: &mut dyn Write) -> Result<()> {
+    match w {
+        Some(w) if json => eprintln!("kontor bank: warning: {w}"),
+        Some(w) => writeln!(out, "warning: {w}")?,
+        None => {}
     }
+    Ok(())
 }
 
 fn open_existing(db: &Path) -> Result<Store> {
@@ -295,20 +307,21 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
             let report = store.import(&rows, &name, now)?;
             let remapped = store.apply_kind_mapping(&profile)?;
-            if let Some(j) = &journal {
-                let sha = kontor_facts::sha256_hex(&bytes);
+            // The export by its file name only: it lies outside the data folder.
+            let warning = journal.as_ref().and_then(|j| {
                 journal_line(
                     j,
                     kontor_intake::JournalEntry::new("bank_import", "ok")
                         .id(name.clone())
-                        .path(csv.display().to_string().replace('\\', "/"), sha)
+                        .path(name.clone(), kontor_facts::sha256_hex(&bytes))
                         .detail(format!(
                             "{} rows read, {} new, {} already there",
                             report.rows_read, report.imported, report.skipped_duplicates
                         )),
-                );
-            }
+                )
+            });
             print_import(&report, &profile.name, remapped, json, out)?;
+            warn_line(warning, json, out)?;
             Ok(0)
         }
         Command::Recurring { db, json } => {
@@ -360,15 +373,16 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             // An older acknowledgement of the same finding is replaced.
             let journal = journal_lock(&db)?;
             store.acknowledge_finding(f, note.as_deref(), now)?;
-            if let Some(j) = &journal {
+            let warning = journal.as_ref().and_then(|j| {
                 journal_line(
                     j,
                     kontor_intake::JournalEntry::new("bank_ack", "ok")
                         .id(full.clone())
                         .detail(f.message.clone()),
-                );
-            }
+                )
+            });
             writeln!(out, "acknowledged {full}: {}", f.message)?;
+            warn_line(warning, false, out)?;
             Ok(0)
         }
         Command::Unack { id, db } => {

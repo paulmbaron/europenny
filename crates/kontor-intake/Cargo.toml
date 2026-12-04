@@ -14,5 +14,8 @@ serde_json = "1"
 thiserror = "2"
 toml = "1.2"
 
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+
 [dev-dependencies]
 tempfile = "3"

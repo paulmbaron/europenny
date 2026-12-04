@@ -1,31 +1,32 @@
 //! Pull new files from a drop folder (a scanner's or a download folder)
 //! into the inbox.
 //!
-//! The drop folders are configured in `<data>/_kontor/kontor.toml`:
+//! A drop folder must be set up with `kontor intake drop-init`, which
+//! writes a marker into it and adds it to `<data>/_kontor/kontor.toml`
+//! ([`crate::drop`]). Every pull checks the folder against the drop folder
+//! rules and its marker against the configuration again; no marker, no pull.
 //!
-//! ```toml
-//! [intake]
-//! drop_folders = ["D:/Scans"]
-//! max_placeholders = 25
-//! ```
+//! Only regular files directly in the drop folder are taken; subfolders
+//! are never entered. Links and junctions, hidden and system files, names
+//! of downloads and temporary files in progress, empty files and files that
+//! changed in the last 20 seconds or between two looks a second apart are
+//! skipped. Unsupported kinds stay where they are. A file whose SHA-256 is
+//! already in the inbox or among the originals of a sheet is not copied: it
+//! is moved to `<drop>/_kontor-duplicates/` (or left, on request).
 //!
-//! Only regular files directly in a drop folder or one folder below are
-//! taken; links and junctions are skipped, so are names of downloads and
-//! temporary files in progress, empty files and files that changed in the
-//! last 20 seconds or between two looks a second apart. Unsupported kinds
-//! stay where they are. A file whose SHA-256 is already in the inbox or
-//! among the originals of a sheet is not copied: it is moved to
-//! `<drop>/_kontor-duplicates/` (or left, on request).
+//! Every other file is opened so that no other program can write to it
+//! while kontor holds it, copied into a staging folder in the inbox while
+//! it is hashed, its hash checked, linked into `<inbox>/<yyyy-mm-dd>-<name>`
+//! (never over an existing file) and checked again; only then is the
+//! source removed, and only when its name still names the file that was
+//! copied, with the same size and time. A file that changes during the pull
+//! stays and is taken by the next one. A manifest written before the first
+//! copy names every file, so [`crate::recover`] can finish or roll back a
+//! pull that was interrupted.
 //!
-//! Every other file is copied into a staging folder in the inbox while it
-//! is hashed, its hash checked, linked into `<inbox>/<yyyy-mm-dd>-<name>`
-//! (never over an existing file) and checked again; only then is the source
-//! removed. A manifest written before the first copy names every file, so
-//! [`crate::recover`] can finish or roll back a pull that was interrupted:
-//! at every moment each file is present with its hash in the drop folder,
-//! the inbox or the staging folder. Nothing is deleted in a drop folder but
-//! a source whose verified copy is in the inbox, and nothing is touched
-//! outside the drop folder and the data folder.
+//! A pull that would move more files than the limit (50 unless configured)
+//! moves nothing and says so; a dry run lists what a pull would do and
+//! changes nothing.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
@@ -36,6 +37,10 @@ use std::time::{Duration, SystemTime};
 use serde::{Deserialize, Serialize};
 
 use crate::config::IntakeConfig;
+use crate::drop::{
+    DEFAULT_MAX_FILES, DEFAULT_MAX_PLACEHOLDERS, DROP_MARKER, DropEntry, identity,
+    identity_of_file, load_drop_config, validate_drop,
+};
 use crate::error::{IntakeError, io_err};
 use crate::inbox::{FileKind, STAGING_PREFIX};
 use crate::journal::JournalEntry;
@@ -47,111 +52,16 @@ use crate::recover::{
 use crate::safety::{is_link, shown};
 use crate::write::{checkpoint, fault};
 
-/// The configuration file, relative to the data folder.
-pub const CONFIG_FILE: &str = "_kontor/kontor.toml";
 /// Where duplicates go, inside the drop folder.
 pub const DUPLICATES_DIR: &str = "_kontor-duplicates";
 /// The staging folder of a pull, in the inbox.
 pub(crate) const PULL_PREFIX: &str = ".kontor-pull-";
-/// Cloud placeholders downloaded per run unless configured otherwise.
-pub const DEFAULT_MAX_PLACEHOLDERS: usize = 25;
 /// A file modified more recently than this is left for the next run.
 pub const SETTLE: Duration = Duration::from_secs(20);
 const MANIFEST_VERSION: u32 = 1;
-
-/// The `[intake]` table of `kontor.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct IntakeTable {
-    #[serde(default)]
-    drop_folders: Vec<String>,
-    #[serde(default)]
-    max_placeholders: Option<usize>,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ConfigFile {
-    #[serde(default)]
-    intake: Option<IntakeTable>,
-}
-
-/// The drop folder settings from `kontor.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct DropConfig {
-    /// Absolute paths, as configured.
-    pub drop_folders: Vec<PathBuf>,
-    pub max_placeholders: usize,
-}
-
-impl Default for DropConfig {
-    fn default() -> Self {
-        DropConfig {
-            drop_folders: Vec::new(),
-            max_placeholders: DEFAULT_MAX_PLACEHOLDERS,
-        }
-    }
-}
-
-impl DropConfig {
-    /// The configured folder that is `given` (compared after resolving
-    /// both), or a refusal naming the configured ones.
-    pub fn configured(&self, given: &Path) -> Result<PathBuf, IntakeError> {
-        let want = std::fs::canonicalize(given).ok();
-        self.drop_folders
-            .iter()
-            .find(|d| {
-                *d == given
-                    || want
-                        .as_ref()
-                        .is_some_and(|w| std::fs::canonicalize(d).ok().as_ref() == Some(w))
-            })
-            .cloned()
-            .ok_or_else(|| {
-                IntakeError::Refused(vec![format!(
-                    "{} is not a drop folder configured in {CONFIG_FILE}; configured: {}",
-                    shown(given),
-                    if self.drop_folders.is_empty() {
-                        "none".to_string()
-                    } else {
-                        self.drop_folders
-                            .iter()
-                            .map(|d| shown(d))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    }
-                )])
-            })
-    }
-}
-
-/// Read `<data>/_kontor/kontor.toml`; a missing file means no drop folder.
-pub fn load_drop_config(data_dir: &Path) -> Result<DropConfig, IntakeError> {
-    let path = data_dir.join("_kontor").join("kontor.toml");
-    let text = match std::fs::read_to_string(&path) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(DropConfig::default()),
-        Err(e) => return Err(io_err(&path)(e)),
-    };
-    let bad = |m: String| IntakeError::Refused(vec![format!("{CONFIG_FILE}: {m}")]);
-    let file: ConfigFile = toml::from_str(&text).map_err(|e| bad(one(&e.to_string())))?;
-    let Some(t) = file.intake else {
-        return Ok(DropConfig::default());
-    };
-    let mut out = DropConfig {
-        drop_folders: Vec::new(),
-        max_placeholders: t.max_placeholders.unwrap_or(DEFAULT_MAX_PLACEHOLDERS),
-    };
-    for d in t.drop_folders {
-        let p = PathBuf::from(&d);
-        if !p.is_absolute() {
-            return Err(bad(format!(
-                "the drop folder `{d}` is not an absolute path"
-            )));
-        }
-        out.drop_folders.push(p);
-    }
-    Ok(out)
-}
+/// Names listed at most by [`DropInit`](crate::drop::DropInit) and a held
+/// back pull.
+const PREVIEW_NAMES: usize = 10;
 
 fn one(s: &str) -> String {
     kontor_facts::one_line(s.trim())
@@ -160,12 +70,16 @@ fn one(s: &str) -> String {
 /// How a pull runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PullOptions {
-    /// The drop folder: absolute.
+    /// The drop folder, as configured or given; it must be set up.
     pub from: PathBuf,
     /// Move duplicates to `<drop>/_kontor-duplicates/` (default) or leave them.
     pub move_duplicates: bool,
     /// Cloud placeholders downloaded at most in this run.
     pub max_placeholders: usize,
+    /// More files to move than this, and nothing moves ([`DEFAULT_MAX_FILES`]).
+    pub max_files: usize,
+    /// List what a pull would do; change nothing.
+    pub dry_run: bool,
     /// A file modified more recently is left for the next run ([`SETTLE`]).
     pub settle: Duration,
     /// The pause between the two looks at size and time (a second).
@@ -178,6 +92,8 @@ impl PullOptions {
             from: from.into(),
             move_duplicates: true,
             max_placeholders: DEFAULT_MAX_PLACEHOLDERS,
+            max_files: DEFAULT_MAX_FILES,
+            dry_run: false,
             settle: SETTLE,
             recheck: Duration::from_secs(1),
         }
@@ -191,9 +107,11 @@ impl PullOptions {
 pub enum SkipReason {
     /// `~$*`, `.*`, `*.tmp`, `*.part`, `*.crdownload`, `*.partial`.
     Temporary,
+    /// A file with the hidden or system attribute.
+    Hidden,
     Empty,
-    /// Modified in the last 20 s, or size or time changed between two looks
-    /// or during the copy.
+    /// Modified in the last 20 s, size or time changed between two looks,
+    /// it changed during the copy or another program has it open.
     Changing,
     /// A link or junction.
     Link,
@@ -211,6 +129,7 @@ impl SkipReason {
     pub fn as_str(self) -> &'static str {
         match self {
             SkipReason::Temporary => "temporary or incomplete download",
+            SkipReason::Hidden => "hidden or system file",
             SkipReason::Empty => "empty",
             SkipReason::Changing => "still changing",
             SkipReason::Link => "a link",
@@ -222,10 +141,10 @@ impl SkipReason {
     }
 }
 
-/// A file moved into the inbox.
+/// A file moved (or, in a dry run, to be moved) into the inbox.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PulledFile {
-    /// The source, absolute, forward slashes.
+    /// The source in the drop folder as configured, forward slashes.
     pub from: String,
     /// The inbox file, relative to the data folder.
     pub to: String,
@@ -239,7 +158,7 @@ pub struct PulledDuplicate {
     pub from: String,
     /// What it duplicates: an inbox file or a sheet's original.
     pub duplicate_of: String,
-    /// Where it was moved; `None` when it was left in place.
+    /// Where it was moved; `None` when it was left in place (or in a dry run).
     pub moved_to: Option<String>,
 }
 
@@ -251,18 +170,33 @@ pub struct PullSkip {
     pub detail: Option<String>,
 }
 
-/// What a pull did.
+/// What a pull did, or in a dry run would do.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct PullReport {
+    /// The drop folder as configured.
     pub from: String,
+    /// Its label in the configuration.
+    pub label: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
     pub moved: Vec<PulledFile>,
+    /// What would be moved: in a dry run, or when the pull was held back.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub would_move: Vec<PulledFile>,
     pub duplicates: Vec<PulledDuplicate>,
+    /// Duplicates stay in place instead of going to `_kontor-duplicates`.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub keeps_duplicates: bool,
     pub skipped: Vec<PullSkip>,
     /// Cloud files left for the next run.
     pub placeholders_left: usize,
     /// Cloud files downloaded (read) in this run.
     pub placeholders_taken: usize,
-    /// Problems that did not undo a move (a source that could not be removed).
+    /// Set when more files would move than the limit: nothing was moved.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<String>,
+    /// Problems that did not undo a move (a source that was kept, a run log
+    /// line that was not written).
     pub warnings: Vec<String>,
     /// What the recovery before the pull repaired or left for a person.
     #[serde(skip_serializing_if = "RecoveryReport::is_clean")]
@@ -279,67 +213,139 @@ impl PullReport {
         m.into_iter().collect()
     }
 
-    /// 1 when something failed or needs a look, else 0.
+    /// 1 when something failed, was held back or needs a look, else 0.
     pub fn exit_code(&self) -> i32 {
         i32::from(
             !self.warnings.is_empty()
+                || (self.held_back.is_some() && !self.dry_run)
                 || self.skipped.iter().any(|s| s.reason == SkipReason::Failed)
                 || !self.recovered.needs_look().is_empty(),
         )
     }
 
-    /// Counts, then one line per file moved.
-    pub fn render_text(&self) -> String {
-        use std::fmt::Write as _;
-        let mut s = format!(
-            "pulled from {}: {} moved, {} duplicate{}, {} skipped",
-            self.from,
-            self.moved.len(),
-            self.duplicates.len(),
-            if self.duplicates.len() == 1 { "" } else { "s" },
-            self.skipped.len()
-        );
+    fn counts_line(&self) -> String {
+        let dups = self.duplicates.len();
+        let mut s = if self.dry_run {
+            format!(
+                "dry run, nothing changed: `{}` ({}): {} would be moved, {dups} duplicate{} would be {}, {} skipped",
+                self.label,
+                self.from,
+                self.would_move.len(),
+                if dups == 1 { "" } else { "s" },
+                if self.keeps_duplicates {
+                    "left in place"
+                } else {
+                    "set aside"
+                },
+                self.skipped.len()
+            )
+        } else {
+            format!(
+                "pulled from `{}` ({}): {} moved, {dups} duplicate{}, {} skipped",
+                self.label,
+                self.from,
+                self.moved.len(),
+                if dups == 1 { "" } else { "s" },
+                self.skipped.len()
+            )
+        };
         let counts = self.skip_counts();
         if !counts.is_empty() {
             let parts: Vec<String> = counts
                 .iter()
                 .map(|(r, n)| format!("{n} {}", r.as_str()))
                 .collect();
-            let _ = write!(s, " ({})", parts.join(", "));
+            s.push_str(&format!(" ({})", parts.join(", ")));
         }
+        s
+    }
+
+    /// Counts, then one line per file moved. A dry run lists every file:
+    /// what would be moved, set aside and skipped.
+    pub fn render_text(&self) -> String {
+        self.render(None)
+    }
+
+    /// Counts and the first `n` names of each list (drop-init's preview).
+    pub fn render_preview(&self, n: usize) -> String {
+        self.render(Some(n))
+    }
+
+    fn render(&self, cap: Option<usize>) -> String {
+        use std::fmt::Write as _;
+        let mut s = self.counts_line();
         s.push('\n');
-        for m in &self.moved {
-            let _ = writeln!(s, "{}", one(&format!("  moved {} -> {}", m.from, m.to)));
+        let list = |s: &mut String, lines: Vec<String>| {
+            let total = lines.len();
+            let n = cap.unwrap_or(total);
+            for l in lines.into_iter().take(n) {
+                let _ = writeln!(s, "{}", one(&l));
+            }
+            if total > n {
+                let _ = writeln!(s, "  ... and {} more", total - n);
+            }
+        };
+        if let Some(h) = &self.held_back {
+            let _ = writeln!(s, "{}", one(&format!("held back: {h}")));
         }
-        for d in &self.duplicates {
-            let _ = writeln!(
-                s,
-                "{}",
-                one(&format!(
-                    "  duplicate {} of {}: {}",
-                    d.from,
-                    d.duplicate_of,
-                    d.moved_to
-                        .as_deref()
-                        .map_or_else(|| "left in place".to_string(), |t| format!("moved to {t}"))
-                ))
-            );
-        }
-        for k in self
-            .skipped
+        list(
+            &mut s,
+            self.moved
+                .iter()
+                .map(|m| format!("  moved {} -> {}", m.from, m.to))
+                .collect(),
+        );
+        let wm = if cap.is_none() && self.held_back.is_some() && !self.dry_run {
+            Some(PREVIEW_NAMES)
+        } else {
+            cap
+        };
+        let lines: Vec<String> = self
+            .would_move
             .iter()
-            .filter(|k| k.reason == SkipReason::Failed)
-        {
-            let _ = writeln!(
-                s,
-                "{}",
-                one(&format!(
-                    "  failed {}: {}",
-                    k.path,
-                    k.detail.as_deref().unwrap_or("")
-                ))
-            );
+            .map(|m| format!("  would move {} -> {}", m.from, m.to))
+            .collect();
+        let total = lines.len();
+        for l in lines.iter().take(wm.unwrap_or(total)) {
+            let _ = writeln!(s, "{}", one(l));
         }
+        if total > wm.unwrap_or(total) {
+            let _ = writeln!(s, "  ... and {} more", total - wm.unwrap_or(total));
+        }
+        list(
+            &mut s,
+            self.duplicates
+                .iter()
+                .map(|d| {
+                    let what = match (&d.moved_to, self.dry_run, self.keeps_duplicates) {
+                        (Some(t), _, _) => format!("moved to {t}"),
+                        (None, true, false) => format!("would be set aside in {DUPLICATES_DIR}"),
+                        (None, true, true) => "would be left in place".to_string(),
+                        (None, false, _) => "left in place".to_string(),
+                    };
+                    format!("  duplicate {} of {}: {what}", d.from, d.duplicate_of)
+                })
+                .collect(),
+        );
+        list(
+            &mut s,
+            self.skipped
+                .iter()
+                .filter(|k| self.dry_run || k.reason == SkipReason::Failed)
+                .map(|k| {
+                    format!(
+                        "  {} {}: {}{}",
+                        if self.dry_run { "skipped" } else { "failed" },
+                        k.path,
+                        k.reason.as_str(),
+                        k.detail
+                            .as_deref()
+                            .map(|d| format!(" ({d})"))
+                            .unwrap_or_default()
+                    )
+                })
+                .collect(),
+        );
         if self.placeholders_left > 0 {
             let _ = writeln!(
                 s,
@@ -380,7 +386,7 @@ pub(crate) struct PullEntry {
     pub size: u64,
 }
 
-/// Names of downloads and temporary files in progress.
+/// Names of downloads and temporary files in progress, and hidden names.
 fn temporary_name(name: &str) -> bool {
     let lower = name.to_lowercase();
     name.starts_with("~$")
@@ -388,6 +394,31 @@ fn temporary_name(name: &str) -> bool {
         || [".tmp", ".part", ".crdownload", ".partial"]
             .iter()
             .any(|e| lower.ends_with(e))
+}
+
+/// The name rules of a pull: `None` when a file of that name may be taken.
+fn name_skip(name: &str) -> Option<SkipReason> {
+    if temporary_name(name) || name == DROP_MARKER {
+        Some(SkipReason::Temporary)
+    } else if FileKind::of(name) == FileKind::Other {
+        Some(SkipReason::Unsupported)
+    } else {
+        None
+    }
+}
+
+/// The hidden or system attribute (Windows).
+fn hidden_or_system(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & (0x2 | 0x4) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
 }
 
 /// A cloud file whose content is not on the disk yet (OneDrive and the
@@ -447,6 +478,17 @@ fn starts_with_date(name: &str) -> bool {
         .is_some_and(|d| kontor_facts::parse_iso_date(d).is_some())
 }
 
+/// The date of a file's name prefix: the day it was modified, or today when
+/// that time is implausible (before 2000, or more than a day ahead).
+pub(crate) fn prefix_date(mtime: Option<SystemTime>, now: SystemTime) -> chrono::NaiveDate {
+    let local = |t: SystemTime| chrono::DateTime::<chrono::Local>::from(t).date_naive();
+    let floor = chrono::NaiveDate::from_ymd_opt(2000, 1, 1).unwrap_or_default();
+    match mtime {
+        Some(t) if now + Duration::from_secs(86_400) >= t && local(t) >= floor => local(t),
+        _ => local(now),
+    }
+}
+
 /// `<inbox>/<date>-<safe name>` with a counter (`-2`, `-3`, ...) when the
 /// name is taken on disk or in this run. A name that starts with a date
 /// keeps it and gets none added.
@@ -482,8 +524,9 @@ fn modified(meta: &std::fs::Metadata) -> Option<SystemTime> {
     meta.modified().ok()
 }
 
-/// What a drop folder holds after the name and kind rules.
+/// A file in the drop folder that passed the name and kind rules.
 struct Candidate {
+    /// Canonical: the checked drop folder joined with the name.
     path: PathBuf,
     name: String,
     placeholder: bool,
@@ -491,56 +534,58 @@ struct Candidate {
     mtime: Option<SystemTime>,
 }
 
-/// Regular files directly in `drop` or one folder below, with the skips.
+/// The drop folder as the person configured it, for output.
+struct DropDir<'a> {
+    entry: &'a DropEntry,
+    /// Canonical, checked.
+    canon: PathBuf,
+}
+
+impl DropDir<'_> {
+    fn show(&self, name: &str) -> String {
+        shown(&self.entry.path.join(name))
+    }
+
+    /// `<label>:<name>`, for the run log.
+    fn logged(&self, name: &str) -> String {
+        format!("{}:{name}", self.entry.label)
+    }
+}
+
+/// Regular files directly in the drop folder, with the skips. Subfolders are
+/// never entered; links among the entries are reported.
 fn scan(
-    drop: &Path,
+    drop: &DropDir<'_>,
     opts: &PullOptions,
     max_bytes: u64,
     report: &mut PullReport,
 ) -> Vec<Candidate> {
-    let mut files: Vec<PathBuf> = Vec::new();
-    for n in names_in(drop) {
-        let p = drop.join(&n);
+    let mut files: Vec<(PathBuf, String)> = Vec::new();
+    for n in names_in(&drop.canon) {
+        let p = drop.canon.join(&n);
         let Ok(m) = std::fs::symlink_metadata(&p) else {
             continue;
         };
         if m.file_type().is_symlink() || is_link(&p) {
-            report.skipped.push(skip(&p, SkipReason::Link, None));
-        } else if m.is_dir() {
-            if n == DUPLICATES_DIR || n.starts_with('.') || n.starts_with("_kontor") {
-                continue;
-            }
-            for s in names_in(&p) {
-                let sp = p.join(&s);
-                match std::fs::symlink_metadata(&sp) {
-                    Ok(sm) if sm.file_type().is_symlink() || is_link(&sp) => {
-                        report.skipped.push(skip(&sp, SkipReason::Link, None));
-                    }
-                    Ok(sm) if sm.is_file() => files.push(sp),
-                    // Deeper folders are not read.
-                    _ => {}
-                }
-            }
-        } else if m.is_file() {
-            files.push(p);
+            report
+                .skipped
+                .push(skip(drop.show(&n), SkipReason::Link, None));
+        } else if m.is_file() && n != DROP_MARKER {
+            files.push((p, n));
         }
     }
     let now = SystemTime::now();
     let mut out = Vec::new();
     let mut placeholders = 0usize;
-    for p in files {
-        let name = p
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default();
+    for (p, name) in files {
         let Ok(m) = std::fs::symlink_metadata(&p) else {
             continue;
         };
         let placeholder = is_placeholder(&m, &name);
-        let reason = if temporary_name(&name) {
-            Some(SkipReason::Temporary)
-        } else if FileKind::of(&name) == FileKind::Other {
-            Some(SkipReason::Unsupported)
+        let reason = if let Some(r) = name_skip(&name) {
+            Some(r)
+        } else if hidden_or_system(&m) {
+            Some(SkipReason::Hidden)
         } else if m.len() == 0 && !placeholder {
             Some(SkipReason::Empty)
         } else if m.len() > max_bytes {
@@ -554,7 +599,7 @@ fn scan(
             None
         };
         if let Some(r) = reason {
-            report.skipped.push(skip(&p, r, None));
+            report.skipped.push(skip(drop.show(&name), r, None));
             continue;
         }
         if placeholder {
@@ -562,7 +607,7 @@ fn scan(
                 report.placeholders_left += 1;
                 report
                     .skipped
-                    .push(skip(&p, SkipReason::PlaceholderLater, None));
+                    .push(skip(drop.show(&name), SkipReason::PlaceholderLater, None));
                 continue;
             }
             placeholders += 1;
@@ -587,16 +632,16 @@ fn scan(
         if !same {
             report
                 .skipped
-                .push(skip(&c.path, SkipReason::Changing, None));
+                .push(skip(drop.show(&c.name), SkipReason::Changing, None));
         }
         same
     });
     out
 }
 
-fn skip(p: &Path, reason: SkipReason, detail: Option<String>) -> PullSkip {
+fn skip(path: String, reason: SkipReason, detail: Option<String>) -> PullSkip {
     PullSkip {
-        path: shown(p),
+        path,
         reason,
         detail,
     }
@@ -630,38 +675,6 @@ fn inbox_hashes(cfg: &IntakeConfig) -> HashMap<String, String> {
         }
     }
     out
-}
-
-/// Check the drop folder: absolute, a real folder, apart from the data folder.
-fn check_drop(cfg: &IntakeConfig, drop: &Path) -> Result<PathBuf, IntakeError> {
-    let refuse = |m: String| IntakeError::Refused(vec![m]);
-    if !drop.is_absolute() {
-        return Err(refuse(format!(
-            "the drop folder {} is not an absolute path",
-            shown(drop)
-        )));
-    }
-    if is_link(drop) {
-        return Err(refuse(format!(
-            "the drop folder {} is a link or junction; give the folder it points to",
-            shown(drop)
-        )));
-    }
-    if !drop.is_dir() {
-        return Err(refuse(format!(
-            "the drop folder {} does not exist or is not a folder",
-            shown(drop)
-        )));
-    }
-    let d = std::fs::canonicalize(drop).map_err(io_err(drop))?;
-    let data = std::fs::canonicalize(&cfg.data_dir).map_err(io_err(&cfg.data_dir))?;
-    if d.starts_with(&data) || data.starts_with(&d) {
-        return Err(refuse(format!(
-            "the drop folder {} and the data folder contain one another; a drop folder lies outside the data folder",
-            shown(drop)
-        )));
-    }
-    Ok(d)
 }
 
 /// Create the inbox when missing; it must be a real folder.
@@ -699,14 +712,93 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
-/// Copy `from` to the new file `to`, hashing; the hash and size.
-fn copy_hashed(from: &Path, to: &Path) -> std::io::Result<(String, u64)> {
+/// Open a file of a drop folder for reading so that no other program can
+/// write to it while it is open. On Windows others may still read it (and
+/// delete or rename it, which [`remove_guarded`] notices); a link is opened
+/// as itself, never followed. Elsewhere it is a plain read.
+fn open_guarded(p: &Path) -> std::io::Result<std::fs::File> {
+    let mut o = OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_DELETE; FILE_FLAG_OPEN_REPARSE_POINT.
+        o.share_mode(0x1 | 0x4).custom_flags(0x0020_0000);
+    }
+    let f = o.open(p)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(f)
+}
+
+/// Another program has the file open for writing (a sharing violation).
+fn in_use(e: &std::io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(32 | 33))
+}
+
+/// Copy from the guarded `from` to the new file `to`, hashing; hash and size.
+fn copy_hashed(mut from: &std::fs::File, to: &Path) -> std::io::Result<(String, u64)> {
     fault("pull-copy")?;
-    let mut src = std::fs::File::open(from)?;
     let mut dst = OpenOptions::new().write(true).create_new(true).open(to)?;
-    let r = kontor_facts::sha256_copy(&mut src, &mut dst)?;
+    let r = kontor_facts::sha256_copy(&mut from, &mut dst)?;
     dst.sync_all()?;
     Ok(r)
+}
+
+/// Delete the source that `guard` holds, after checking that its name
+/// still names that very file (volume and file index) with the size and
+/// modified time that were copied. On Windows nobody could write to it
+/// while the guard was open; elsewhere its content is hashed again. Any
+/// difference keeps the source.
+fn remove_guarded(
+    guard: std::fs::File,
+    p: &Path,
+    size: u64,
+    mtime: Option<SystemTime>,
+    sha: &str,
+) -> Result<(), String> {
+    fault("pull-remove-source").map_err(|e| e.to_string())?;
+    let held = identity_of_file(&guard).ok_or("its identity cannot be read")?;
+    if identity(p) != Some(held) {
+        return Err("its name now names another file".into());
+    }
+    let gm = guard.metadata().map_err(|e| e.to_string())?;
+    let pm = std::fs::symlink_metadata(p).map_err(|e| e.to_string())?;
+    if !pm.is_file()
+        || gm.len() != size
+        || pm.len() != size
+        || modified(&gm) != mtime
+        || modified(&pm) != mtime
+    {
+        return Err("it changed after it was copied".into());
+    }
+    #[cfg(not(windows))]
+    if kontor_facts::sha256_file(p).ok().as_deref() != Some(sha) {
+        return Err("it changed after it was copied".into());
+    }
+    let _ = sha;
+    std::fs::remove_file(p).map_err(|e| e.to_string())?;
+    drop(guard);
+    Ok(())
+}
+
+/// Hash the source through a guard and delete it when it has `sha`.
+fn remove_source_verified(p: &Path, sha: &str) -> Result<(), String> {
+    let g = open_guarded(p).map_err(|e| {
+        if in_use(&e) {
+            "another program has it open".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    let (h, len) =
+        kontor_facts::sha256_copy(&mut &g, &mut std::io::sink()).map_err(|e| e.to_string())?;
+    if !h.eq_ignore_ascii_case(sha) {
+        return Err("its content differs from the copy".into());
+    }
+    let mtime = g.metadata().ok().as_ref().and_then(modified);
+    remove_guarded(g, p, len, mtime, sha)
 }
 
 /// Put the complete staged copy at `target`, never over an existing file:
@@ -726,14 +818,15 @@ fn place(staged: &Path, target: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Move a duplicate into `<drop>/_kontor-duplicates/`, never over a file.
-fn move_duplicate(drop: &Path, p: &Path) -> Result<PathBuf, String> {
+/// Move a duplicate into `<drop>/_kontor-duplicates/`, never over a file;
+/// the new name inside that folder.
+fn move_duplicate(drop: &Path, p: &Path) -> Result<String, String> {
     let dir = drop.join(DUPLICATES_DIR);
     if is_link(&dir) {
-        return Err(format!("{} is a link", shown(&dir)));
+        return Err(format!("{DUPLICATES_DIR} is a link"));
     }
     if !dir.exists() {
-        std::fs::create_dir(&dir).map_err(|e| format!("{}: {e}", shown(&dir)))?;
+        std::fs::create_dir(&dir).map_err(|e| format!("{DUPLICATES_DIR}: {e}"))?;
     }
     let name = p
         .file_name()
@@ -744,45 +837,51 @@ fn move_duplicate(drop: &Path, p: &Path) -> Result<PathBuf, String> {
         _ => (name.clone(), String::new()),
     };
     for n in 1..1000 {
-        let cand = if n == 1 {
-            dir.join(&name)
+        let new = if n == 1 {
+            name.clone()
         } else {
-            dir.join(format!("{stem}-{n}{ext}"))
+            format!("{stem}-{n}{ext}")
         };
+        let cand = dir.join(&new);
         if std::fs::symlink_metadata(&cand).is_ok() {
             continue;
         }
         return match std::fs::hard_link(p, &cand) {
             Ok(()) => std::fs::remove_file(p)
-                .map(|()| cand.clone())
-                .map_err(|e| format!("{}: {e}", shown(p))),
+                .map(|()| new.clone())
+                .map_err(|e| format!("{name}: {e}")),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(_) => std::fs::rename(p, &cand)
-                .map(|()| cand.clone())
-                .map_err(|e| format!("{}: {e}", shown(p))),
+                .map(|()| new.clone())
+                .map_err(|e| format!("{name}: {e}")),
         };
     }
-    Err(format!("no free name in {}", shown(&dir)))
+    Err(format!("no free name in {DUPLICATES_DIR}"))
 }
 
-/// Pull new files from one drop folder into the inbox.
-pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, IntakeError> {
-    let root = cfg.require_data()?;
-    let drop = check_drop(cfg, &opts.from)?;
-    let lock = WriteLock::acquire(root, Some("pull")).map_err(IntakeError::from_lock)?;
-    let base = cfg.load_base()?;
-    lock.verify("recover")
-        .map_err(|e| IntakeError::Refused(vec![e]))?;
-    let mut report = PullReport {
-        from: shown(&opts.from),
-        recovered: crate::recover::run(cfg, &base, true)?,
-        ..PullReport::default()
-    };
-    crate::recover::journal_report(&lock, cfg, &report.recovered);
-    let inbox = ensure_inbox(cfg)?;
-    let base = cfg.load_base()?;
-    let candidates = scan(&drop, opts, cfg.max_original_bytes, &mut report);
+/// What a pull will do: the files to move with their manifest entries, and
+/// the duplicates with what they duplicate.
+struct Plan {
+    moves: Vec<(Candidate, PullEntry)>,
+    dups: Vec<(Candidate, String)>,
+}
 
+impl Plan {
+    /// Files that would leave their place.
+    fn count(&self, move_duplicates: bool) -> usize {
+        self.moves.len() + if move_duplicates { self.dups.len() } else { 0 }
+    }
+}
+
+fn plan_pull(
+    cfg: &IntakeConfig,
+    drop: &DropDir<'_>,
+    opts: &PullOptions,
+    base: &kontor_facts::FactBase,
+    report: &mut PullReport,
+) -> Plan {
+    let inbox = cfg.inbox_path();
+    let candidates = scan(drop, opts, cfg.max_original_bytes, report);
     // Known content: the inbox and every sheet's originals.
     let mut known: HashMap<String, String> = inbox_hashes(cfg);
     for s in base.sheets() {
@@ -792,33 +891,36 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
                 .or_insert_with(|| format!("{} (original of {})", o.file, s.id));
         }
     }
+    let now = SystemTime::now();
     let mut taken: HashSet<String> = HashSet::new();
-    let mut plan: Vec<(Candidate, PullEntry)> = Vec::new();
-    let mut dups: Vec<(PathBuf, String)> = Vec::new();
+    let mut plan = Plan {
+        moves: Vec::new(),
+        dups: Vec::new(),
+    };
     let mut planned_hashes: HashMap<String, String> = HashMap::new();
     for c in candidates {
         let sha = match kontor_facts::sha256_file(&c.path) {
             Ok(h) => h,
             Err(e) => {
                 report.skipped.push(skip(
-                    &c.path,
-                    SkipReason::Failed,
+                    drop.show(&c.name),
+                    if in_use(&e) {
+                        SkipReason::Changing
+                    } else {
+                        SkipReason::Failed
+                    },
                     Some(format!("cannot read: {e}")),
                 ));
                 continue;
             }
         };
         if let Some(of) = known.get(&sha).or_else(|| planned_hashes.get(&sha)) {
-            dups.push((c.path, of.clone()));
+            plan.dups.push((c, of.clone()));
             continue;
         }
-        let date = c
-            .mtime
-            .map(|t| chrono::DateTime::<chrono::Local>::from(t).date_naive())
-            .unwrap_or_else(|| chrono::Local::now().date_naive());
-        let Some(name) = target_name(&inbox, &c.name, date, &taken) else {
+        let Some(name) = target_name(&inbox, &c.name, prefix_date(c.mtime, now), &taken) else {
             report.skipped.push(skip(
-                &c.path,
+                drop.show(&c.name),
                 SkipReason::Failed,
                 Some("no free name in the inbox".into()),
             ));
@@ -827,10 +929,10 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         taken.insert(name.to_lowercase());
         let target = format!("{}/{name}", cfg.inbox_dir);
         planned_hashes.insert(sha.clone(), target.clone());
-        let size = std::fs::metadata(&c.path).map(|m| m.len()).unwrap_or(c.len);
-        // The manifest names the source as found (absolute).
+        // The manifest names the source as found (absolute, canonical).
         let source = c.path.to_string_lossy().into_owned();
-        plan.push((
+        let size = c.len;
+        plan.moves.push((
             c,
             PullEntry {
                 source,
@@ -840,9 +942,125 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
             },
         ));
     }
+    plan
+}
+
+/// Fill the lists of a dry run or a held back pull from the plan.
+fn fill_would(report: &mut PullReport, drop: &DropDir<'_>, plan: &Plan) {
+    report.would_move = plan
+        .moves
+        .iter()
+        .map(|(c, e)| PulledFile {
+            from: drop.show(&c.name),
+            to: e.target.clone(),
+            sha256: e.sha256.clone(),
+            size: e.size,
+        })
+        .collect();
+    report.duplicates = plan
+        .dups
+        .iter()
+        .map(|(c, of)| PulledDuplicate {
+            from: drop.show(&c.name),
+            duplicate_of: of.clone(),
+            moved_to: None,
+        })
+        .collect();
+}
+
+/// The refusal when the plan moves more files than the limit.
+fn over_limit(plan: &Plan, opts: &PullOptions, label: &str) -> Option<String> {
+    let n = plan.count(opts.move_duplicates);
+    (n > opts.max_files).then(|| {
+        format!(
+            "{n} files would be moved from `{label}`, more than the limit of {} per run, so {} moved; check the list with `kontor intake pull --dry-run`, then run `kontor intake pull --max-files {n}` or raise [intake] max_files in {}",
+            opts.max_files,
+            if opts.dry_run {
+                "a pull would leave everything where it is: nothing would be"
+            } else {
+                "nothing was"
+            },
+            crate::drop::CONFIG_FILE
+        )
+    })
+}
+
+/// What a pull from a folder not set up yet would take (`drop-init`).
+pub(crate) fn preview(
+    cfg: &IntakeConfig,
+    entry: &DropEntry,
+    canon: &Path,
+    max_placeholders: usize,
+) -> Result<PullReport, IntakeError> {
+    let drop = DropDir {
+        entry,
+        canon: canon.to_path_buf(),
+    };
+    let mut opts = PullOptions::new(&entry.path);
+    opts.dry_run = true;
+    opts.max_placeholders = max_placeholders;
+    opts.recheck = Duration::ZERO;
+    let mut report = PullReport {
+        from: shown(&entry.path),
+        label: entry.label.clone(),
+        dry_run: true,
+        ..PullReport::default()
+    };
+    let base = cfg.load_base()?;
+    let plan = plan_pull(cfg, &drop, &opts, &base, &mut report);
+    fill_would(&mut report, &drop, &plan);
+    report.held_back = over_limit(&plan, &opts, &entry.label);
+    Ok(report)
+}
+
+/// Pull new files from one drop folder into the inbox (or, with
+/// `dry_run`, list what a pull would do and change nothing).
+pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, IntakeError> {
+    let root = cfg.require_data()?;
+    let conf = load_drop_config(root)?;
+    let entry = conf.find(&opts.from)?;
+    let canon = validate_drop(cfg, entry)?;
+    let mut report = PullReport {
+        from: shown(&entry.path),
+        label: entry.label.clone(),
+        dry_run: opts.dry_run,
+        keeps_duplicates: !opts.move_duplicates,
+        ..PullReport::default()
+    };
+    if opts.dry_run {
+        let drop = DropDir { entry, canon };
+        let base = cfg.load_base()?;
+        let plan = plan_pull(cfg, &drop, opts, &base, &mut report);
+        fill_would(&mut report, &drop, &plan);
+        report.held_back = over_limit(&plan, opts, &entry.label);
+        return Ok(report);
+    }
+    let lock = WriteLock::acquire(root, Some("pull")).map_err(IntakeError::from_lock)?;
+    let base = cfg.load_base()?;
+    lock.verify("recover")
+        .map_err(|e| IntakeError::Refused(vec![e]))?;
+    report.recovered = crate::recover::run(cfg, &base, true)?;
+    report.warnings.extend(crate::recover::journal_report(
+        &lock,
+        cfg,
+        &report.recovered,
+    ));
+    // Checked again under the lock: the marker may have gone meanwhile.
+    let drop = DropDir {
+        entry,
+        canon: validate_drop(cfg, entry)?,
+    };
+    let inbox = ensure_inbox(cfg)?;
+    let base = cfg.load_base()?;
+    let plan = plan_pull(cfg, &drop, opts, &base, &mut report);
+    if let Some(h) = over_limit(&plan, opts, &entry.label) {
+        fill_would(&mut report, &drop, &plan);
+        report.held_back = Some(h);
+        return Ok(report);
+    }
 
     let mut journal = JournalEntry::new("pull", "ok");
-    if !plan.is_empty() {
+    if !plan.moves.is_empty() {
         let staging = inbox.join(format!(
             "{PULL_PREFIX}{}-{}",
             chrono::Utc::now().format("%Y%m%dT%H%M%S%6f"),
@@ -852,7 +1070,7 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         let manifest = PullManifest {
             version: MANIFEST_VERSION,
             kind: "pull".into(),
-            entries: plan.iter().map(|(_, e)| e.clone()).collect(),
+            entries: plan.moves.iter().map(|(_, e)| e.clone()).collect(),
         };
         let text = serde_json::to_string_pretty(&manifest).map_err(|e| {
             IntakeError::Refused(vec![format!("the pull manifest could not be made: {e}")])
@@ -860,25 +1078,27 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         write_new(&staging.join(MANIFEST), text.as_bytes())
             .map_err(io_err(&staging.join(MANIFEST)))?;
         checkpoint("pull-planned");
-        for (i, (c, e)) in plan.iter().enumerate() {
-            let n = i + 1;
-            match move_one(cfg, &lock, &staging, n, &c.path, e) {
+        for (i, (c, e)) in plan.moves.iter().enumerate() {
+            match move_one(cfg, &lock, &staging, i + 1, c, e) {
                 Ok(warning) => {
-                    journal =
-                        journal.path(format!("{} -> {}", shown(&c.path), e.target), &e.sha256);
+                    journal = journal.path(
+                        format!("{} -> {}", drop.logged(&c.name), e.target),
+                        &e.sha256,
+                    );
                     report.moved.push(PulledFile {
-                        from: shown(&c.path),
+                        from: drop.show(&c.name),
                         to: e.target.clone(),
                         sha256: e.sha256.clone(),
                         size: e.size,
                     });
-                    known.insert(e.sha256.clone(), e.target.clone());
                     if let Some(w) = warning {
                         report.warnings.push(w);
                     }
                 }
                 Err((reason, detail)) => {
-                    report.skipped.push(skip(&c.path, reason, Some(detail)));
+                    report
+                        .skipped
+                        .push(skip(drop.show(&c.name), reason, Some(detail)));
                 }
             }
         }
@@ -900,14 +1120,15 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         }
     }
     // Duplicates last: what they duplicate is now in place.
-    for (p, of) in dups {
+    for (c, of) in &plan.dups {
         let moved_to = if opts.move_duplicates {
-            match move_duplicate(&opts.from, &p) {
-                Ok(t) => Some(shown(&t)),
+            match move_duplicate(&drop.canon, &c.path) {
+                Ok(t) => Some(format!("{DUPLICATES_DIR}/{t}")),
                 Err(e) => {
-                    report
-                        .warnings
-                        .push(format!("the duplicate {} was not moved: {e}", shown(&p)));
+                    report.warnings.push(format!(
+                        "the duplicate {} was not moved: {e}",
+                        drop.show(&c.name)
+                    ));
                     None
                 }
             }
@@ -915,12 +1136,15 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
             None
         };
         if let Some(t) = &moved_to {
-            journal = journal.path(format!("{} -> {t}", shown(&p)), "");
+            journal = journal.path(
+                format!("{} -> {}", drop.logged(&c.name), drop.logged(t)),
+                "",
+            );
         }
         report.duplicates.push(PulledDuplicate {
-            from: shown(&p),
-            duplicate_of: of,
-            moved_to,
+            from: drop.show(&c.name),
+            duplicate_of: of.clone(),
+            moved_to: moved_to.map(|t| drop.show(&t)),
         });
     }
     if !report.moved.is_empty() || report.duplicates.iter().any(|d| d.moved_to.is_some()) {
@@ -933,8 +1157,8 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
             .map(|(r, n)| format!("{n} {}", r.as_str()))
             .collect();
         journal = journal.detail(format!(
-            "from {}: {} moved, {} duplicates, skipped: {}",
-            report.from,
+            "from `{}`: {} moved, {} duplicates, skipped: {}",
+            report.label,
             report.moved.len(),
             report.duplicates.len(),
             if counts.is_empty() {
@@ -943,19 +1167,22 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
                 counts.join(", ")
             }
         ));
-        crate::journal::note(&lock, root, &journal);
+        report
+            .warnings
+            .extend(crate::journal::note(&lock, root, &journal));
     }
     Ok(report)
 }
 
-/// Copy, check, link, check, remove the source, unstage. An error leaves the
-/// source in place and removes what this file left in staging.
+/// Open the source so that nobody can write to it, copy, check, link,
+/// check, remove the source (only when it is unchanged), unstage. An error
+/// leaves the source in place and removes what this file left in staging.
 fn move_one(
     cfg: &IntakeConfig,
     lock: &WriteLock,
     staging: &Path,
     n: usize,
-    source: &Path,
+    c: &Candidate,
     e: &PullEntry,
 ) -> Result<Option<String>, (SkipReason, String)> {
     let part = staging.join(format!("{n}.part"));
@@ -969,7 +1196,17 @@ fn move_one(
         let _ = std::fs::remove_file(&staged);
         (reason, d)
     };
-    let (sha, _) = copy_hashed(source, &part)
+    let guard = open_guarded(&c.path).map_err(|err| {
+        if in_use(&err) {
+            failed(
+                SkipReason::Changing,
+                "another program has it open; left for the next run".into(),
+            )
+        } else {
+            failed(SkipReason::Failed, format!("cannot open: {err}"))
+        }
+    })?;
+    let (sha, _) = copy_hashed(&guard, &part)
         .map_err(|err| failed(SkipReason::Failed, format!("copy failed: {err}")))?;
     if sha != e.sha256 {
         return Err(failed(
@@ -994,16 +1231,14 @@ fn move_one(
     if hash_of(&target).as_deref() != Some(e.sha256.as_str()) {
         return Ok(Some(format!(
             "{} does not read back with the hash of {}; the source was kept, check both",
-            e.target,
-            shown(source)
+            e.target, c.name
         )));
     }
-    let warning = match fault("pull-remove-source").and_then(|()| std::fs::remove_file(source)) {
+    let warning = match remove_guarded(guard, &c.path, c.len, c.mtime, &e.sha256) {
         Ok(()) => None,
-        Err(err) => Some(format!(
-            "{} is in the inbox as {}, but the source could not be removed ({err}); the next pull treats it as a duplicate",
-            shown(source),
-            e.target
+        Err(why) => Some(format!(
+            "{} is in the inbox as {}, but the source was kept: {why}; the next pull takes it again if it changed, or sets it aside as a duplicate",
+            c.name, e.target
         )),
     };
     checkpoint("pull-source-removed");
@@ -1014,32 +1249,57 @@ fn move_one(
     Ok(warning)
 }
 
-/// Pull from every configured drop folder (or the one named, which must be
-/// configured), under the configured placeholder limit.
+/// A pull of the configured drop folders.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PullRun<'a> {
+    /// One drop folder (it must be set up), or all of them.
+    pub from: Option<&'a Path>,
+    pub move_duplicates: bool,
+    pub dry_run: bool,
+    /// The most files moved in this run; `None`: `[intake] max_files` (50
+    /// unless configured). Only the command line sets it.
+    pub max_files: Option<usize>,
+}
+
+/// Pull from every set up drop folder (or the one named), under the
+/// configured placeholder limit and one file limit for the whole run.
 pub fn pull_configured(
     cfg: &IntakeConfig,
-    from: Option<&Path>,
-    move_duplicates: bool,
+    run: &PullRun<'_>,
 ) -> Result<Vec<PullReport>, IntakeError> {
     cfg.require_data()?;
     let conf = load_drop_config(&cfg.data_dir)?;
-    let folders = match from {
-        Some(f) => vec![conf.configured(f)?],
-        None if conf.drop_folders.is_empty() => {
-            return Err(IntakeError::Refused(vec![format!(
-                "no drop folder is configured; add [intake] drop_folders = [\"<absolute path>\"] to {CONFIG_FILE}"
-            )]));
+    let entries: Vec<DropEntry> = match run.from {
+        Some(f) => vec![conf.find(f)?.clone()],
+        None if conf.drops.is_empty() => {
+            return Err(IntakeError::Refused(vec![
+                "no drop folder is set up; set one up with `kontor intake drop-init <folder> --data <dir>`".into(),
+            ]));
         }
-        None => conf.drop_folders.clone(),
+        None => conf.drops.clone(),
     };
-    let mut left = conf.max_placeholders;
+    let mut placeholders = conf.max_placeholders;
+    let mut files = run.max_files.unwrap_or(conf.max_files);
     let mut out = Vec::new();
-    for f in folders {
-        let mut o = PullOptions::new(f);
-        o.move_duplicates = move_duplicates;
-        o.max_placeholders = left;
+    for e in entries {
+        let mut o = PullOptions::new(&e.path);
+        o.move_duplicates = run.move_duplicates;
+        o.dry_run = run.dry_run;
+        o.max_placeholders = placeholders;
+        o.max_files = files;
         let r = pull(cfg, &o)?;
-        left = left.saturating_sub(r.placeholders_taken);
+        placeholders = placeholders.saturating_sub(r.placeholders_taken);
+        let used = if r.dry_run {
+            r.would_move.len()
+                + if r.keeps_duplicates {
+                    0
+                } else {
+                    r.duplicates.len()
+                }
+        } else {
+            r.moved.len() + r.duplicates.iter().filter(|d| d.moved_to.is_some()).count()
+        };
+        files = files.saturating_sub(used);
         out.push(r);
     }
     Ok(out)
@@ -1047,42 +1307,60 @@ pub fn pull_configured(
 
 // ------------------------------------------------------------- recovery
 
-/// The configured drop folders, resolved; a source is deleted by recovery
-/// only inside one of them.
-fn configured_drops(cfg: &IntakeConfig) -> Vec<PathBuf> {
+/// The drop folders whose marker matches the configuration, canonical; a
+/// source is deleted by recovery only directly inside one of them.
+fn checked_drops(cfg: &IntakeConfig) -> Vec<PathBuf> {
     load_drop_config(&cfg.data_dir)
         .map(|c| {
-            c.drop_folders
+            c.drops
                 .iter()
-                .filter(|d| !is_link(d))
-                .filter_map(|d| std::fs::canonicalize(d).ok())
+                .filter_map(|d| validate_drop(cfg, d).ok())
                 .collect()
         })
         .unwrap_or_default()
 }
 
-/// True when `source` is a plain file name directly in a configured drop
-/// folder or one real folder below.
-fn in_configured_drop(source: &Path, drops: &[PathBuf]) -> bool {
-    let Some(parent) = source.parent() else {
-        return false;
+/// Why recovery may not delete `source`: it must be a regular file
+/// directly in a drop folder whose marker matches the configuration (by
+/// file identity, so no spelling can pass for another folder), and one that
+/// a pull would take: no hidden, temporary or unsupported file, no link,
+/// not the marker, nothing in a subfolder.
+fn source_refusal(source: &Path, drops: &[PathBuf]) -> Option<String> {
+    let plain = source.is_absolute()
+        && !source.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir | std::path::Component::CurDir
+            )
+        });
+    let (Some(name), Some(parent), true) = (source.file_name(), source.parent(), plain) else {
+        return Some("not a plain absolute path".into());
     };
-    if source.components().any(|c| {
-        matches!(
-            c,
-            std::path::Component::ParentDir | std::path::Component::CurDir
-        )
-    }) || is_link(parent)
-        || is_link(source)
-    {
-        return false;
+    let name = name.to_string_lossy();
+    // Never opened: a network or device path (the manifest names the
+    // canonical local path, `\\?\C:\...` on Windows).
+    if crate::drop::is_remote_text(&source.to_string_lossy()) {
+        return Some("a network or device path".into());
     }
-    let Ok(p) = std::fs::canonicalize(parent) else {
-        return false;
-    };
-    drops
-        .iter()
-        .any(|d| p == *d || (p.parent() == Some(d.as_path()) && !p.ends_with(DUPLICATES_DIR)))
+    if is_link(parent) || is_link(source) {
+        return Some("a link".into());
+    }
+    let pid = identity(parent);
+    if pid.is_none() || !drops.iter().any(|d| identity(d) == pid) {
+        return Some("not directly in a drop folder whose marker matches the configuration".into());
+    }
+    if let Some(r) = name_skip(&name) {
+        return Some(format!("a pull would not take it ({})", r.as_str()));
+    }
+    match std::fs::symlink_metadata(source) {
+        Ok(m) if !m.is_file() => Some("not a regular file".into()),
+        Ok(m) if hidden_or_system(&m) => Some(format!(
+            "a pull would not take it ({})",
+            SkipReason::Hidden.as_str()
+        )),
+        Ok(_) => None,
+        Err(e) => Some(e.to_string()),
+    }
 }
 
 /// Settle a pull's staging folder: each file is finished (its verified
@@ -1166,7 +1444,7 @@ pub(crate) fn recover_pull(
         return;
     };
     let inbox = cfg.inbox_path();
-    let drops = configured_drops(cfg);
+    let drops = checked_drops(cfg);
     // Validate every entry before acting on any.
     let mut planned = Vec::new();
     let mut expected: HashSet<String> = HashSet::from([MANIFEST.to_string(), manifest_tmp]);
@@ -1216,7 +1494,9 @@ pub(crate) fn recover_pull(
         let part = path.join(format!("{n}.part"));
         let staged = path.join(n.to_string());
         let want = Some(e.sha256.to_lowercase());
-        let src_ok = hash_of(&source).map(|h| h.to_lowercase()) == want;
+        // A source is only looked at where recovery may delete it.
+        let refusal = source_refusal(&source, &drops);
+        let src_ok = refusal.is_none() && hash_of(&source).map(|h| h.to_lowercase()) == want;
         let tgt_hash = hash_of(&target).map(|h| h.to_lowercase());
         let tgt_ok = tgt_hash == want;
         let stg_ok = hash_of(&staged).map(|h| h.to_lowercase()) == want;
@@ -1228,17 +1508,22 @@ pub(crate) fn recover_pull(
                 kept.push(format!("{} ({err})", rel(cfg, p)));
             }
         };
+        let name = source
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if tgt_ok {
             // Finished: the inbox copy is verified.
-            if src_ok {
-                if in_configured_drop(&source, &drops) {
-                    rm(&source, &mut kept);
-                } else {
-                    notes.push(format!(
-                        "{} stays: not in a configured drop folder; the next pull there treats it as a duplicate",
-                        shown(&source)
-                    ));
-                }
+            if let Some(why) = &refusal {
+                notes.push(format!(
+                    "{} stays ({why}); a pull there treats it as a duplicate",
+                    one(&name)
+                ));
+            } else if src_ok
+                && act
+                && let Err(why) = remove_source_verified(&source, &e.sha256)
+            {
+                notes.push(format!("{} stays ({why})", one(&name)));
             }
             rm(&staged, &mut kept);
             rm(&part, &mut kept);
@@ -1272,11 +1557,14 @@ pub(crate) fn recover_pull(
                 Err(err) => kept.push(format!("{} ({err})", rel(cfg, &staged))),
             }
         } else {
-            // No verified copy anywhere: keep whatever is there.
+            // No verified copy anywhere kontor may look: keep whatever is there.
             kept.push(format!(
-                "{}: no copy with sha256 {} found in the drop folder, the inbox or staging",
-                one(&e.source),
-                short(&e.sha256)
+                "{}: no copy with sha256 {} found in the inbox or staging{}",
+                one(&name),
+                short(&e.sha256),
+                refusal
+                    .map(|w| format!("; the source is not looked at ({w})"))
+                    .unwrap_or_else(|| ", nor in the drop folder".into())
             ));
         }
     }
@@ -1320,521 +1608,5 @@ pub(crate) fn is_staging_name(name: &str) -> bool {
 }
 
 #[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
-    use crate::testutil::{data_copy, tree_digest_all};
-    use crate::write::faults;
-    use std::collections::BTreeMap;
-    use std::panic::{AssertUnwindSafe, catch_unwind};
-
-    /// A data copy and a drop folder configured in its `kontor.toml`.
-    pub(crate) fn setup() -> (tempfile::TempDir, tempfile::TempDir, IntakeConfig) {
-        let data = data_copy();
-        let drop = tempfile::tempdir().unwrap();
-        configure(data.path(), &[drop.path()]);
-        let cfg = IntakeConfig::new(data.path());
-        (data, drop, cfg)
-    }
-
-    pub(crate) fn configure(root: &Path, drops: &[&Path]) {
-        let list: Vec<String> = drops.iter().map(|d| format!("\"{}\"", shown(d))).collect();
-        std::fs::create_dir_all(root.join("_kontor")).unwrap();
-        std::fs::write(
-            root.join(CONFIG_FILE),
-            format!("[intake]\ndrop_folders = [{}]\n", list.join(", ")),
-        )
-        .unwrap();
-    }
-
-    /// A file with content and a fixed modified time (2026-11-28 noon).
-    pub(crate) fn put(p: &Path, content: &[u8]) {
-        if let Some(d) = p.parent() {
-            std::fs::create_dir_all(d).unwrap();
-        }
-        std::fs::write(p, content).unwrap();
-        let t: SystemTime =
-            chrono::TimeZone::with_ymd_and_hms(&chrono::Local, 2026, 11, 28, 12, 0, 0)
-                .single()
-                .unwrap()
-                .into();
-        std::fs::File::options()
-            .write(true)
-            .open(p)
-            .unwrap()
-            .set_modified(t)
-            .unwrap();
-    }
-
-    pub(crate) fn fast(drop: &Path) -> PullOptions {
-        PullOptions {
-            settle: Duration::ZERO,
-            recheck: Duration::from_millis(50),
-            ..PullOptions::new(drop)
-        }
-    }
-
-    fn sha(b: &[u8]) -> String {
-        kontor_facts::sha256_hex(b)
-    }
-
-    /// How often each hash is present in the drop folder and the data folder.
-    fn copies(root: &Path, drop: &Path, h: &str) -> (usize, usize, usize) {
-        let data = tree_digest_all(root);
-        let in_staging = data
-            .iter()
-            .filter(|(k, v)| k.contains(PULL_PREFIX) && v.as_str() == h)
-            .count();
-        let in_inbox = data
-            .iter()
-            .filter(|(k, v)| {
-                k.starts_with("eingang/") && !k.contains(PULL_PREFIX) && v.as_str() == h
-            })
-            .count();
-        let in_drop = tree_digest_all(drop)
-            .values()
-            .filter(|v| v.as_str() == h)
-            .count();
-        (in_drop, in_inbox, in_staging)
-    }
-
-    #[test]
-    fn every_skip_rule_and_one_line_per_move() {
-        let (data, drop, cfg) = setup();
-        let d = drop.path();
-        for n in [
-            "~$brief.pdf",
-            ".hidden.pdf",
-            "a.pdf.tmp",
-            "b.pdf.part",
-            "c.pdf.crdownload",
-            "d.partial",
-        ] {
-            put(&d.join(n), b"x");
-        }
-        put(&d.join("leer.pdf"), b"");
-        put(&d.join("tabelle.xlsx"), b"unsupported");
-        put(&d.join("scan 1.pdf"), b"%PDF scan one");
-        put(&d.join("sub/seite.jpg"), b"jpeg page");
-        put(&d.join("sub/tiefer/x.pdf"), b"too deep");
-        put(&d.join("big.pdf"), &vec![b'x'; 2 * 1024 * 1024]);
-        let cfg = cfg.with_max_original_mb(1);
-        let r = pull(&cfg, &fast(d)).unwrap();
-        let counts: BTreeMap<SkipReason, usize> = r.skip_counts().into_iter().collect();
-        assert_eq!(counts.get(&SkipReason::Temporary), Some(&6), "{r:?}");
-        assert_eq!(counts.get(&SkipReason::Empty), Some(&1));
-        assert_eq!(counts.get(&SkipReason::Unsupported), Some(&1));
-        assert_eq!(counts.get(&SkipReason::TooLarge), Some(&1));
-        assert_eq!(r.moved.len(), 2);
-        let to: Vec<&str> = r.moved.iter().map(|m| m.to.as_str()).collect();
-        assert_eq!(
-            to,
-            [
-                "eingang/2026-11-28-scan 1.pdf",
-                "eingang/2026-11-28-seite.jpg"
-            ]
-        );
-        let root = data.path();
-        assert_eq!(std::fs::read(root.join(to[0])).unwrap(), b"%PDF scan one");
-        assert_eq!(r.moved[0].sha256, sha(b"%PDF scan one"));
-        assert!(!d.join("scan 1.pdf").exists() && !d.join("sub/seite.jpg").exists());
-        // Everything skipped is still there; deeper folders are not read.
-        for n in [
-            "~$brief.pdf",
-            "leer.pdf",
-            "tabelle.xlsx",
-            "sub/tiefer/x.pdf",
-            "big.pdf",
-            "d.partial",
-        ] {
-            assert!(d.join(n).exists(), "{n}");
-        }
-        let text = r.render_text();
-        assert!(text.contains("2 moved, 0 duplicates, 9 skipped"), "{text}");
-        assert!(text.contains("1 unsupported"), "{text}");
-        assert!(
-            text.contains("moved ") && text.contains("-> eingang/2026-11-28-seite.jpg"),
-            "{text}"
-        );
-        assert_eq!(r.exit_code(), 0);
-        // No staging folder is left; the run log has one line.
-        assert!(
-            !names_in(&root.join("eingang"))
-                .iter()
-                .any(|n| n.starts_with(PULL_PREFIX))
-        );
-        let j = crate::journal::read_journal(root).unwrap();
-        assert_eq!(j.entries.len(), 1);
-        assert_eq!(j.entries[0].op, "pull");
-        assert_eq!(j.entries[0].hashes[0], sha(b"%PDF scan one"));
-        assert!(j.entries[0].paths[0].ends_with("-> eingang/2026-11-28-scan 1.pdf"));
-        // A file modified just now waits for the next run (20 s).
-        std::fs::write(d.join("neu.pdf"), b"fresh").unwrap();
-        let r = pull(&cfg, &PullOptions::new(d)).unwrap();
-        assert!(r.moved.is_empty());
-        assert!(
-            r.skipped
-                .iter()
-                .any(|s| s.path.ends_with("neu.pdf") && s.reason == SkipReason::Changing)
-        );
-        assert!(d.join("neu.pdf").exists());
-    }
-
-    #[test]
-    fn duplicates_are_moved_aside_or_left() {
-        let (data, drop, cfg) = setup();
-        let root = data.path();
-        let d = drop.path();
-        let inbox_file = std::fs::read(root.join("eingang/2026-11-30-newsletter.eml")).unwrap();
-        put(&d.join("newsletter kopie.eml"), &inbox_file);
-        put(&d.join("a.pdf"), b"same twice");
-        put(&d.join("sub/a.pdf"), b"same twice");
-        // A sheet's original.
-        let o = vec!["eingang/2026-11-28-fitness-brief.jpg".to_string()];
-        let page = std::fs::read(root.join(&o[0])).unwrap();
-        crate::write::write_sheet(
-            &cfg,
-            &crate::write::WriteRequest {
-                draft: &crate::testutil::draft("gym-price-letter.md"),
-                vault: None,
-                originals: &o,
-                create_vault: false,
-            },
-            kontor_facts::parse_iso_date("2026-12-04").unwrap(),
-        )
-        .unwrap();
-        put(&d.join("brief.jpg"), &page);
-        let mut keep = fast(d);
-        keep.move_duplicates = false;
-        let r = pull(&cfg, &keep).unwrap();
-        assert_eq!(r.moved.len(), 1, "{r:?}");
-        assert_eq!(r.duplicates.len(), 3, "{r:?}");
-        assert!(r.duplicates.iter().all(|x| x.moved_to.is_none()));
-        assert!(r.duplicates.iter().any(|x| {
-            x.duplicate_of
-                .contains("original of 2026-11-28-beispiel-fitness-beitrag")
-        }));
-        assert!(
-            r.duplicates
-                .iter()
-                .any(|x| x.duplicate_of == "eingang/2026-11-30-newsletter.eml")
-        );
-        assert!(
-            r.duplicates
-                .iter()
-                .any(|x| x.duplicate_of == "eingang/2026-11-28-a.pdf")
-        );
-        assert!(d.join("brief.jpg").exists() && d.join("newsletter kopie.eml").exists());
-        // By default they go to _kontor-duplicates, never over a file there.
-        put(
-            &d.join(DUPLICATES_DIR).join("brief.jpg"),
-            b"an older duplicate",
-        );
-        let r = pull(&cfg, &fast(d)).unwrap();
-        assert_eq!(r.moved.len(), 0);
-        assert_eq!(r.duplicates.len(), 3);
-        assert!(r.duplicates.iter().all(|x| x.moved_to.is_some()), "{r:?}");
-        let dd = d.join(DUPLICATES_DIR);
-        assert_eq!(
-            std::fs::read(dd.join("brief.jpg")).unwrap(),
-            b"an older duplicate"
-        );
-        assert_eq!(std::fs::read(dd.join("brief-2.jpg")).unwrap(), page);
-        assert!(dd.join("newsletter kopie.eml").exists() && dd.join("a.pdf").exists());
-        assert!(!d.join("brief.jpg").exists());
-        // The duplicates folder itself is never pulled from.
-        let r = pull(&cfg, &fast(d)).unwrap();
-        assert!(
-            r.moved.is_empty() && r.duplicates.is_empty() && r.skipped.is_empty(),
-            "{r:?}"
-        );
-    }
-
-    #[test]
-    fn a_growing_file_is_left_for_the_next_run() {
-        let (_data, drop, cfg) = setup();
-        let d = drop.path().to_path_buf();
-        put(&d.join("wachsend.pdf"), b"start");
-        let p = d.join("wachsend.pdf");
-        let writer = std::thread::spawn(move || {
-            for _ in 0..40 {
-                let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-                f.write_all(b"more").unwrap();
-                std::thread::sleep(Duration::from_millis(20));
-            }
-        });
-        std::thread::sleep(Duration::from_millis(30));
-        let mut o = fast(&d);
-        o.recheck = Duration::from_millis(300);
-        let r = pull(&cfg, &o).unwrap();
-        writer.join().unwrap();
-        assert!(r.moved.is_empty(), "{r:?}");
-        assert_eq!(r.skipped[0].reason, SkipReason::Changing);
-        assert!(d.join("wachsend.pdf").exists());
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn junctions_are_never_followed() {
-        let (data, drop, cfg) = setup();
-        let d = drop.path();
-        let elsewhere = tempfile::tempdir().unwrap();
-        put(
-            &elsewhere.path().join("fremd.pdf"),
-            b"not in the drop folder",
-        );
-        crate::testutil::junction(&d.join("verlinkt"), elsewhere.path());
-        put(&d.join("echt.pdf"), b"real");
-        let r = pull(&cfg, &fast(d)).unwrap();
-        assert_eq!(r.moved.len(), 1);
-        assert!(
-            r.skipped
-                .iter()
-                .any(|s| s.reason == SkipReason::Link && s.path.ends_with("verlinkt"))
-        );
-        assert!(elsewhere.path().join("fremd.pdf").exists());
-        // A drop folder that is a junction is refused, nothing moves.
-        let link = data
-            .path()
-            .parent()
-            .unwrap()
-            .join(format!("kontor-drop-link-{}", std::process::id()));
-        crate::testutil::junction(&link, elsewhere.path());
-        let e = pull(&cfg, &fast(&link)).unwrap_err();
-        std::fs::remove_dir(&link).unwrap();
-        assert!(e.to_string().contains("is a link or junction"), "{e}");
-        assert!(elsewhere.path().join("fremd.pdf").exists());
-        // The data folder is never a drop folder.
-        let e = pull(&cfg, &fast(&data.path().join("eingang"))).unwrap_err();
-        assert!(e.to_string().contains("contain one another"), "{e}");
-    }
-
-    #[test]
-    fn names_are_made_safe_and_counted_on_collision() {
-        let (data, drop, cfg) = setup();
-        let root = data.path();
-        let d = drop.path();
-        put(&d.join("Prüfung Ärger.PDF"), b"umlauts");
-        put(&d.join("scan  mit   leer.jpg"), b"spaces");
-        put(&d.join("\u{1F4C4} brief.pdf"), b"emoji");
-        put(&d.join("scan.pdf"), b"one");
-        put(&d.join("sub/scan.pdf"), b"two");
-        put(&root.join("eingang/2026-11-28-scan.pdf"), b"already there");
-        put(&d.join("2026-10-01 bescheid.pdf"), b"dated");
-        let r = pull(&cfg, &fast(d)).unwrap();
-        let mut to: Vec<&str> = r.moved.iter().map(|m| m.to.as_str()).collect();
-        to.sort_unstable();
-        assert_eq!(
-            to,
-            [
-                "eingang/2026-10-01 bescheid.pdf",
-                "eingang/2026-11-28-Prüfung Ärger.pdf",
-                "eingang/2026-11-28-scan  mit   leer.jpg",
-                "eingang/2026-11-28-scan-2.pdf",
-                "eingang/2026-11-28-scan-3.pdf",
-                "eingang/2026-11-28-\u{1F4C4} brief.pdf",
-            ]
-        );
-        assert_eq!(
-            std::fs::read(root.join("eingang/2026-11-28-scan.pdf")).unwrap(),
-            b"already there"
-        );
-        // Reserved and odd names.
-        for (given, want) in [
-            ("con.pdf", "con.pdf"),
-            ("a:b?c.pdf", "a_b_c.pdf"),
-            ("x. .pdf", "x.pdf"),
-            ("ende. ", "ende"),
-            (".pdf", ".pdf"),
-            ("nul", "nul"),
-            ("a\u{7}b.JPG", "a_b.jpg"),
-        ] {
-            assert_eq!(safe_name(given), want, "{given:?}");
-        }
-        let date = kontor_facts::parse_iso_date("2026-11-28").unwrap();
-        for n in ["con.pdf", "NUL", "aux.txt", "com1.pdf"] {
-            let t = target_name(&root.join("eingang"), n, date, &HashSet::new()).unwrap();
-            assert!(crate::safety::check_folder_setting("x", &t).is_ok(), "{t}");
-        }
-    }
-
-    const POINTS: [&str; 7] = [
-        "pull-planned",
-        "pull-copied",
-        "pull-staged",
-        "pull-linked",
-        "pull-source-removed",
-        "pull-unstaged",
-        "pull-done",
-    ];
-
-    #[test]
-    fn an_interrupted_pull_loses_nothing_and_recover_settles_it() {
-        let files: [(&str, &[u8]); 3] = [
-            ("eins.pdf", b"first document"),
-            ("zwei.jpg", b"second document"),
-            ("sub/drei.pdf", b"third document"),
-        ];
-        for point in POINTS {
-            let (data, drop, cfg) = setup();
-            let root = data.path();
-            let d = drop.path();
-            for (n, c) in files {
-                put(&d.join(n), c);
-            }
-            faults::set(Some(&format!("crash:{point}")));
-            let crashed = catch_unwind(AssertUnwindSafe(|| pull(&cfg, &fast(d))));
-            faults::set(None);
-            assert!(crashed.is_err(), "{point}: no crash");
-            for (n, c) in files {
-                let (dr, inb, st) = copies(root, d, &sha(c));
-                assert!(dr + inb + st >= 1, "{point}: {n} lost");
-            }
-            // The listing names it; recovery settles it.
-            let r = crate::recover::recover(&cfg).unwrap();
-            assert!(
-                r.leftovers
-                    .iter()
-                    .all(|l| l.state == LeftoverState::Pull && l.done),
-                "{point}: {r:?}"
-            );
-            assert!(
-                !names_in(&root.join("eingang"))
-                    .iter()
-                    .any(|n| n.starts_with(PULL_PREFIX)),
-                "{point}"
-            );
-            for (n, c) in files {
-                let (dr, inb, st) = copies(root, d, &sha(c));
-                assert_eq!(
-                    (dr + inb, st),
-                    (1, 0),
-                    "{point}: {n} in drop {dr}, inbox {inb}"
-                );
-            }
-            // The next pull finishes the rest; each file once, in the inbox.
-            pull(&cfg, &fast(d)).unwrap();
-            for (n, c) in files {
-                assert_eq!(copies(root, d, &sha(c)), (0, 1, 0), "{point}: {n}");
-            }
-        }
-    }
-
-    #[test]
-    fn failures_leave_the_source_and_a_kept_source_becomes_a_duplicate() {
-        let (data, drop, cfg) = setup();
-        let root = data.path();
-        let d = drop.path();
-        put(&d.join("eins.pdf"), b"first");
-        faults::set(Some("pull-copy"));
-        let r = pull(&cfg, &fast(d)).unwrap();
-        faults::set(None);
-        assert_eq!(r.skipped[0].reason, SkipReason::Failed);
-        assert_eq!(r.exit_code(), 1);
-        assert!(r.render_text().contains("failed "), "{}", r.render_text());
-        assert_eq!(copies(root, d, &sha(b"first")), (1, 0, 0));
-        faults::set(Some("pull-remove-source"));
-        let r = pull(&cfg, &fast(d)).unwrap();
-        faults::set(None);
-        assert_eq!(r.moved.len(), 1);
-        assert!(r.warnings[0].contains("could not be removed"), "{r:?}");
-        assert_eq!(copies(root, d, &sha(b"first")), (1, 1, 0));
-        let r = pull(&cfg, &fast(d)).unwrap();
-        assert_eq!(r.duplicates.len(), 1);
-        assert!(d.join(DUPLICATES_DIR).join("eins.pdf").exists());
-    }
-
-    #[test]
-    fn recovery_never_deletes_outside_a_configured_drop_folder() {
-        let (data, drop, cfg) = setup();
-        let root = data.path();
-        let d = drop.path();
-        put(&d.join("eins.pdf"), b"first");
-        faults::set(Some("crash:pull-linked"));
-        let _ = catch_unwind(AssertUnwindSafe(|| pull(&cfg, &fast(d))));
-        faults::set(None);
-        // The configuration no longer names the folder.
-        configure(root, &[]);
-        let r = crate::recover::recover(&cfg).unwrap();
-        assert!(
-            r.leftovers[0]
-                .detail
-                .contains("not in a configured drop folder"),
-            "{r:?}"
-        );
-        assert_eq!(copies(root, d, &sha(b"first")), (1, 1, 0));
-        // A forged manifest with an odd target is not acted on.
-        let st = root.join("eingang").join(format!("{PULL_PREFIX}x"));
-        std::fs::create_dir(&st).unwrap();
-        let m = PullManifest {
-            version: MANIFEST_VERSION,
-            kind: "pull".into(),
-            entries: vec![PullEntry {
-                source: shown(&d.join("eins.pdf")),
-                target: "eingang/../vertraege/x.pdf".into(),
-                sha256: sha(b"first"),
-                size: 5,
-            }],
-        };
-        std::fs::write(st.join(MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
-        let r = crate::recover::recover(&cfg).unwrap();
-        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook, "{r:?}");
-        assert!(st.join(MANIFEST).exists());
-        // Too large a manifest is not read.
-        std::fs::write(st.join(MANIFEST), vec![b' '; 1024 * 1024 + 1]).unwrap();
-        let r = crate::recover::recover(&cfg).unwrap();
-        assert!(r.leftovers[0].detail.contains("larger than"), "{r:?}");
-    }
-
-    #[test]
-    fn the_configuration_and_configured_pulls() {
-        let (data, drop, cfg) = setup();
-        let root = data.path();
-        let c = load_drop_config(root).unwrap();
-        assert_eq!(c.drop_folders.len(), 1);
-        assert_eq!(c.max_placeholders, DEFAULT_MAX_PLACEHOLDERS);
-        assert!(c.configured(drop.path()).is_ok());
-        let other = tempfile::tempdir().unwrap();
-        let e = pull_configured(&cfg, Some(other.path()), true).unwrap_err();
-        assert!(
-            e.to_string().contains("is not a drop folder configured"),
-            "{e}"
-        );
-        for bad in [
-            "[intake]\ndrop_folders = [\"relativ/scans\"]\n",
-            "[intake]\ndrop_folder = []\n",
-            "[intake\n",
-        ] {
-            std::fs::write(root.join(CONFIG_FILE), bad).unwrap();
-            assert!(load_drop_config(root).is_err(), "{bad}");
-        }
-        std::fs::write(root.join(CONFIG_FILE), "[other]\nx = 1\n").unwrap();
-        assert_eq!(load_drop_config(root).unwrap(), DropConfig::default());
-        let e = pull_configured(&cfg, None, true).unwrap_err();
-        assert!(
-            e.to_string().contains("no drop folder is configured"),
-            "{e}"
-        );
-        std::fs::remove_file(root.join(CONFIG_FILE)).unwrap();
-        assert_eq!(load_drop_config(root).unwrap(), DropConfig::default());
-        // Cloud placeholders: at most the configured number per run.
-        std::fs::write(
-            root.join(CONFIG_FILE),
-            format!(
-                "[intake]\ndrop_folders = [\"{}\"]\nmax_placeholders = 2\n",
-                shown(drop.path())
-            ),
-        )
-        .unwrap();
-        for i in 0..5 {
-            put(
-                &drop.path().join(format!("cloudonly-{i}.pdf")),
-                format!("cloud {i}").as_bytes(),
-            );
-        }
-        // pull_configured uses the real settle time: the files are old.
-        let r = pull_configured(&cfg, None, true).unwrap();
-        assert_eq!(r[0].moved.len(), 2, "{:?}", r[0]);
-        assert_eq!(r[0].placeholders_left, 3);
-        assert!(r[0].render_text().contains("3 left for the next run"));
-    }
-}
+#[path = "pull_tests.rs"]
+pub(crate) mod tests;

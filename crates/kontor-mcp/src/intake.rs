@@ -9,9 +9,9 @@ use std::fmt::Write as _;
 
 use kontor_facts::{KeyDef, TypeReading, Vocabulary};
 use kontor_intake::{
-    DigestOptions, PullReport, Since, WriteError, WriteRequest, digest, list_inbox, mark_read,
-    note_inbox_file, payee_series, plan_write, pull_configured, recover, review_all_clean,
-    review_sheet, suggest_subjects, write_sheet,
+    DigestOptions, PullReport, PullRun, Since, WriteError, WriteRequest, digest, list_inbox,
+    mark_read, note_inbox_file, payee_series, plan_write, pull_configured, recover,
+    review_all_clean, review_sheet, suggest_subjects, write_sheet,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -107,13 +107,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_review",
-            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true and no id: marks reviewed (today) every unreviewed sheet without an error, conflict, warning or unknown value and lists the others with the reason; call it only after the person approved the digest that lists these sheets.",
+            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true and no id: marks reviewed (today) the unreviewed sheets filed since the digest was last read (the ones the person just saw) that have no error, conflict, warning or unknown value and whose originals are present unchanged; lists the others with the reason and the older sheets it left alone; call it only after the person approved the digest that lists these sheets, and before marking that digest read.",
             input_schema: schema(
                 json!({
                     "id": {"type": "string", "maxLength": MAX_ARG, "description": "Sheet id; leave out with all_clean."},
                     "date": {"type": "string", "format": "date", "description": "Review date (YYYY-MM-DD); default today."},
                     "undo": {"type": "boolean", "description": "Set reviewed: false instead."},
-                    "all_clean": {"type": "boolean", "description": "Review every clean unreviewed sheet; only after the person approved the digest."},
+                    "all_clean": {"type": "boolean", "description": "Review the clean sheets filed since the digest was last read; only after the person approved that digest."},
                 }),
                 &[],
             ),
@@ -121,11 +121,12 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "inbox_pull",
-            description: "Move new files from the drop folders configured in _kontor/kontor.toml ([intake] drop_folders) into the inbox. Changes files: each new file is copied, SHA-256 verified, placed as <inbox>/<yyyy-mm-dd>-<name> without overwriting, then removed from the drop folder; a duplicate of an inbox file or a filed original goes to <drop>/_kontor-duplicates/ instead. Temporary, empty, still-changing and unsupported files and links stay. Gives counts and one line per file moved.",
+            description: "Move new files from the drop folders the person set up (kontor intake drop-init, on the command line only) into the inbox. Changes files: each new file directly in a drop folder is copied, SHA-256 verified, placed as <inbox>/<yyyy-mm-dd>-<name> without overwriting, then removed from the drop folder; a duplicate of an inbox file or a filed original goes to <drop>/_kontor-duplicates/ instead. Subfolders, hidden, temporary, empty, still-changing and unsupported files and links stay. A folder without its marker is refused. When more files would move than the configured limit (50 by default), nothing moves and the answer says so. With dry_run: true it lists what would be moved, set aside and skipped, and changes nothing.",
             input_schema: schema(
                 json!({
-                    "from": {"type": "string", "maxLength": 1024, "description": "One of the configured drop folders; default all. Any other folder is refused."},
+                    "from": {"type": "string", "maxLength": 1024, "description": "One of the set up drop folders; default all. Any other folder is refused."},
                     "keep_duplicates": {"type": "boolean", "description": "Leave duplicates where they are instead of moving them aside."},
+                    "dry_run": {"type": "boolean", "description": "Only list what a pull would do; change nothing."},
                 }),
                 &[],
             ),
@@ -301,6 +302,7 @@ pub(crate) struct ReviewArgs {
 pub(crate) struct PullArgs {
     from: Option<String>,
     keep_duplicates: Option<bool>,
+    dry_run: Option<bool>,
     format: Option<String>,
 }
 
@@ -664,11 +666,14 @@ pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, Strin
     if a.all_clean.unwrap_or(false) {
         if a.id.is_some() || undo || a.date.is_some() {
             return Err(
-                "all_clean reviews every clean sheet today; give it without id, date or undo"
+                "all_clean reviews the clean sheets of the last digest today; give it without id, date or undo"
                     .to_string(),
             );
         }
-        let out = review_all_clean(&ctx.settings.intake(), ctx.today).map_err(|e| e.to_string())?;
+        // Only the sheets filed since the digest was last read: older ones
+        // are left to the command line (--include-older).
+        let out = review_all_clean(&ctx.settings.intake(), ctx.today, false)
+            .map_err(|e| e.to_string())?;
         return match format {
             Format::Json => to_json(&out),
             Format::Text => Ok(out.render_text()),
@@ -702,10 +707,15 @@ pub(crate) fn inbox_pull(ctx: &Ctx<'_>, a: PullArgs) -> Result<String, String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(std::path::PathBuf::from);
+    // The file limit comes only from the configuration here.
     let reports = pull_configured(
         &ctx.settings.intake(),
-        from.as_deref(),
-        !a.keep_duplicates.unwrap_or(false),
+        &PullRun {
+            from: from.as_deref(),
+            move_duplicates: !a.keep_duplicates.unwrap_or(false),
+            dry_run: a.dry_run.unwrap_or(false),
+            max_files: None,
+        },
     )
     .map_err(|e| e.to_string())?;
     match format {
@@ -747,18 +757,30 @@ pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String
     let cfg = ctx.settings.intake();
     let g = digest(&cfg, &DigestOptions { since, as_of }, &bank).map_err(|e| e.to_string())?;
     let marked = if mark {
-        Some(mark_read(&cfg, g.read_until.as_deref()).map_err(|e| e.to_string())?)
+        Some(mark_read(&cfg, &g).map_err(|e| e.to_string())?)
     } else {
         None
     };
+    let warnings: Vec<String> = marked
+        .as_ref()
+        .map(|m| m.warnings.clone())
+        .unwrap_or_default();
     match format {
-        Format::Json => to_json(&json!({"digest": g, "marked_read_until": marked})),
+        Format::Json => to_json(&json!({
+            "digest": g.capped(),
+            "marked_read_until": marked.map(|m| m.read_until),
+            "warnings": warnings,
+        })),
         Format::Text => {
             let mut s = g.render_text();
             if marked.is_some() {
                 s.push_str(
                     "marked read: the next digest lists only what is filed after this one\n",
                 );
+            }
+            for w in &warnings {
+                s.push_str(&one_line(&format!("warning: {w}")));
+                s.push('\n');
             }
             Ok(s)
         }
@@ -1184,19 +1206,11 @@ mod tests {
         assert!(d.input_schema["properties"].get("mark_read").is_some());
     }
 
-    /// A drop folder configured in kontor.toml, with three synthetic files.
+    /// A drop folder set up for the data folder (as `kontor intake
+    /// drop-init` does; never over MCP), with two synthetic files.
     fn with_drop(env: &IntakeEnv) -> tempfile::TempDir {
         let drop = tempfile::tempdir().unwrap();
-        let k = env.settings.data_dir.join("_kontor");
-        std::fs::create_dir_all(&k).unwrap();
-        std::fs::write(
-            k.join("kontor.toml"),
-            format!(
-                "[intake]\ndrop_folders = [\"{}\"]\n",
-                drop.path().display().to_string().replace('\\', "/")
-            ),
-        )
-        .unwrap();
+        kontor_intake::drop_init(&env.settings.intake(), drop.path(), None).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for (n, c) in [("scan-a.pdf", "%PDF a"), ("scan-b.jpg", "jpeg b")] {
             let p = drop.path().join(n);
@@ -1227,11 +1241,21 @@ mod tests {
         );
         assert!(out.is_error, "{}", out.text);
         assert!(
-            out.text.contains("is not a drop folder configured"),
+            out.text.contains("is not a drop folder set up"),
             "{}",
             out.text
         );
         assert!(other.path().join("x.pdf").exists());
+        // A dry run lists and changes nothing.
+        let out = call(&ctx, "inbox_pull", json!({"dry_run": true}));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.starts_with("dry run, nothing changed"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.contains("2 would be moved"), "{}", out.text);
+        assert!(drop.path().join("scan-a.pdf").exists());
         // The configured one: by default and by name.
         let out = call(
             &ctx,
