@@ -16,6 +16,7 @@ toml = "1.2"
 
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
+file-id = "0.2.3"
 
 [dev-dependencies]
 tempfile = "3"

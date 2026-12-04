@@ -14,8 +14,8 @@ use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use kontor_intake::{
-    PullReport, PullRun, WriteRequest, drop_init, list_inbox, mark_deadline_done, note_inbox_file,
-    pull_configured, recover, review_all_clean, review_sheet,
+    DropInitOptions, PullReport, PullRun, WriteRequest, drop_init, list_inbox, mark_deadline_done,
+    note_inbox_file, pull_configured, recover, review_all_clean, review_sheet,
 };
 use kontor_mcp::{BankCache, Ctx, ServerRun, Settings, ToolOutput, call_sheet_check, call_tool};
 use serde_json::{Map, Value, json};
@@ -153,6 +153,14 @@ enum Cmd {
         /// A short name for output and the run log (default: from the folder name)
         #[arg(long)]
         label: Option<String>,
+        /// Create the folder when it is missing (its parent must exist);
+        /// a new, empty folder is the intended drop folder
+        #[arg(long)]
+        create: bool,
+        /// Set the folder up although it holds files or folders a pull
+        /// would not take (they stay where they are)
+        #[arg(long)]
+        adopt_existing: bool,
     },
     /// Move new files from the drop folders set up with drop-init into the inbox;
     /// exit 1 when something failed or more files would move than the limit.
@@ -432,8 +440,18 @@ fn exec(cli: Cli) -> Result<i32> {
             common,
             folder,
             label,
+            create,
+            adopt_existing,
         } => {
-            let out = drop_init(&intake_cfg(&common), &folder, label.as_deref())?;
+            let out = drop_init(
+                &intake_cfg(&common),
+                &folder,
+                &DropInitOptions {
+                    label: label.as_deref(),
+                    adopt_existing,
+                    create,
+                },
+            )?;
             if common.json {
                 print_json(&out)?;
             } else {

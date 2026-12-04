@@ -35,7 +35,7 @@ pub use digest::{
 pub use draft::{DraftCheck, Problem, check_draft};
 pub use drop::{
     CONFIG_FILE, DEFAULT_MAX_FILES, DEFAULT_MAX_PLACEHOLDERS, DROP_MARKER, DropConfig, DropEntry,
-    DropInit, SystemDirs, drop_init, drop_path_refusal, load_drop_config,
+    DropInit, DropInitOptions, SystemDirs, drop_init, drop_path_refusal, load_drop_config,
 };
 pub use error::IntakeError;
 pub use inbox::{

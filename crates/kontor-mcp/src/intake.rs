@@ -1327,7 +1327,7 @@ mod tests {
     /// drop-init` does; never over MCP), with two synthetic files.
     fn with_drop(env: &IntakeEnv) -> tempfile::TempDir {
         let drop = tempfile::tempdir().unwrap();
-        kontor_intake::drop_init(&env.settings.intake(), drop.path(), None).unwrap();
+        kontor_intake::drop_init(&env.settings.intake(), drop.path(), &Default::default()).unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         for (n, c) in [("scan-a.pdf", "%PDF a"), ("scan-b.jpg", "jpeg b")] {
             let p = drop.path().join(n);

@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::IntakeConfig;
 use crate::drop::{
-    DEFAULT_MAX_FILES, DEFAULT_MAX_PLACEHOLDERS, DROP_MARKER, DropEntry, identity,
+    DEFAULT_MAX_FILES, DEFAULT_MAX_PLACEHOLDERS, DROP_MARKER, DropEntry, handle_identity, identity,
     identity_of_file, load_drop_config, validate_drop,
 };
 use crate::error::{IntakeError, io_err};
@@ -539,9 +539,22 @@ struct DropDir<'a> {
     entry: &'a DropEntry,
     /// Canonical, checked.
     canon: PathBuf,
+    /// Its identity when it was validated at the start of the run.
+    id: Option<(u64, u128)>,
 }
 
 impl DropDir<'_> {
+    /// Why nothing more may be deleted from it: its path no longer names
+    /// the folder validated at the start (renamed, replaced, remounted).
+    fn changed(&self) -> Option<String> {
+        (self.id.is_none() || identity(&self.canon) != self.id).then(|| {
+            format!(
+                "the drop folder `{}` is no longer the folder that was checked at the start (its identity changed), so the pull stopped without deleting anything more",
+                self.entry.label
+            )
+        })
+    }
+
     fn show(&self, name: &str) -> String {
         shown(&self.entry.path.join(name))
     }
@@ -712,11 +725,30 @@ fn write_new(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&tmp, path)
 }
 
+/// A file of a drop folder held open so that no other program can write to
+/// it, with the identities it had when opened.
+struct Guard {
+    file: std::fs::File,
+    /// The handle's identity (64-bit file index on Windows).
+    held: (u64, u64),
+    /// The name's full identity (128-bit file id where there is one), taken
+    /// right after opening.
+    full: Option<(u64, u128)>,
+}
+
+impl Guard {
+    /// True when `p` still names the file this guard holds: by the handle's
+    /// identity and, where it was read, by the full 128-bit identity.
+    fn named_by(&self, p: &Path) -> bool {
+        handle_identity(p) == Some(self.held) && (self.full.is_none() || identity(p) == self.full)
+    }
+}
+
 /// Open a file of a drop folder for reading so that no other program can
 /// write to it while it is open. On Windows others may still read it (and
-/// delete or rename it, which [`remove_guarded`] notices); a link is opened
-/// as itself, never followed. Elsewhere it is a plain read.
-fn open_guarded(p: &Path) -> std::io::Result<std::fs::File> {
+/// delete or rename it, which [`Guard::named_by`] notices); a link is
+/// opened as itself, never followed. Elsewhere it is a plain read.
+fn open_guarded(p: &Path) -> std::io::Result<Guard> {
     let mut o = OpenOptions::new();
     o.read(true);
     #[cfg(windows)]
@@ -725,11 +757,20 @@ fn open_guarded(p: &Path) -> std::io::Result<std::fs::File> {
         // FILE_SHARE_READ | FILE_SHARE_DELETE; FILE_FLAG_OPEN_REPARSE_POINT.
         o.share_mode(0x1 | 0x4).custom_flags(0x0020_0000);
     }
-    let f = o.open(p)?;
-    if !f.metadata()?.is_file() {
+    let file = o.open(p)?;
+    if !file.metadata()?.is_file() {
         return Err(std::io::Error::other("not a regular file"));
     }
-    Ok(f)
+    let held = identity_of_file(&file)
+        .ok_or_else(|| std::io::Error::other("its identity cannot be read"))?;
+    let full = identity(p);
+    let g = Guard { file, held, full };
+    if !g.named_by(p) {
+        return Err(std::io::Error::other(
+            "its name named another file meanwhile",
+        ));
+    }
+    Ok(g)
 }
 
 /// Another program has the file open for writing (a sharing violation).
@@ -752,18 +793,17 @@ fn copy_hashed(mut from: &std::fs::File, to: &Path) -> std::io::Result<(String, 
 /// while the guard was open; elsewhere its content is hashed again. Any
 /// difference keeps the source.
 fn remove_guarded(
-    guard: std::fs::File,
+    guard: Guard,
     p: &Path,
     size: u64,
     mtime: Option<SystemTime>,
     sha: &str,
 ) -> Result<(), String> {
     fault("pull-remove-source").map_err(|e| e.to_string())?;
-    let held = identity_of_file(&guard).ok_or("its identity cannot be read")?;
-    if identity(p) != Some(held) {
+    if !guard.named_by(p) {
         return Err("its name now names another file".into());
     }
-    let gm = guard.metadata().map_err(|e| e.to_string())?;
+    let gm = guard.file.metadata().map_err(|e| e.to_string())?;
     let pm = std::fs::symlink_metadata(p).map_err(|e| e.to_string())?;
     if !pm.is_file()
         || gm.len() != size
@@ -793,11 +833,11 @@ fn remove_source_verified(p: &Path, sha: &str) -> Result<(), String> {
         }
     })?;
     let (h, len) =
-        kontor_facts::sha256_copy(&mut &g, &mut std::io::sink()).map_err(|e| e.to_string())?;
+        kontor_facts::sha256_copy(&mut &g.file, &mut std::io::sink()).map_err(|e| e.to_string())?;
     if !h.eq_ignore_ascii_case(sha) {
         return Err("its content differs from the copy".into());
     }
-    let mtime = g.metadata().ok().as_ref().and_then(modified);
+    let mtime = g.file.metadata().ok().as_ref().and_then(modified);
     remove_guarded(g, p, len, mtime, sha)
 }
 
@@ -844,16 +884,14 @@ fn move_duplicate(drop: &Path, c: &Candidate, sha: &str) -> Result<String, DupLe
             DupLeft::Failed(format!("cannot open: {e}"))
         }
     })?;
-    let (h, _) = kontor_facts::sha256_copy(&mut &guard, &mut std::io::sink())
+    let (h, _) = kontor_facts::sha256_copy(&mut &guard.file, &mut std::io::sink())
         .map_err(|e| DupLeft::Failed(format!("cannot read: {e}")))?;
     if !h.eq_ignore_ascii_case(sha) {
         return Err(changed(
             "it changed after the pull planned it, so it is no longer the duplicate it was",
         ));
     }
-    let held = identity_of_file(&guard)
-        .ok_or_else(|| DupLeft::Failed("its identity cannot be read".into()))?;
-    if identity(p) != Some(held) {
+    if !guard.named_by(p) {
         return Err(changed("its name now names another file"));
     }
     checkpoint("pull-dup-checked");
@@ -890,7 +928,7 @@ fn move_duplicate(drop: &Path, c: &Candidate, sha: &str) -> Result<String, DupLe
                     Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
                     Err(e) => return Err(failed(e)),
                 }
-                if identity(p) != Some(held) {
+                if !guard.named_by(p) {
                     let _ = std::fs::remove_file(&cand);
                     return Err(changed("its name now names another file"));
                 }
@@ -905,10 +943,10 @@ fn move_duplicate(drop: &Path, c: &Candidate, sha: &str) -> Result<String, DupLe
         }
         // Linked: the new name must name the file that was checked, and
         // (off Windows, where writers are not kept out) still hold it.
-        let same = identity(&cand) == Some(held);
+        let same = guard.named_by(&cand);
         #[cfg(not(windows))]
         let same = same && kontor_facts::sha256_file(&cand).ok().as_deref() == Some(sha);
-        if !same || identity(p) != Some(held) {
+        if !same || !guard.named_by(p) {
             let _ = std::fs::remove_file(&cand);
             return Err(changed("it changed while it was set aside"));
         }
@@ -945,12 +983,17 @@ impl Plan {
     }
 }
 
+/// Hashes of drop folder files by path, with the size and modified time
+/// they were taken at.
+type HashCache = HashMap<PathBuf, (u64, Option<SystemTime>, String)>;
+
 fn plan_pull(
     cfg: &IntakeConfig,
     drop: &DropDir<'_>,
     opts: &PullOptions,
     base: &kontor_facts::FactBase,
     report: &mut PullReport,
+    hashes: &mut HashCache,
 ) -> Plan {
     let inbox = cfg.inbox_path();
     let candidates = scan(drop, opts, cfg.max_original_bytes, report);
@@ -971,8 +1014,18 @@ fn plan_pull(
     };
     let mut planned_hashes: HashMap<String, String> = HashMap::new();
     for c in candidates {
-        let sha = match kontor_facts::sha256_file(&c.path) {
-            Ok(h) => h,
+        // A hash from the plan before the lock is reused while size and
+        // modified time are the same; the move and the duplicate guard
+        // check every hash again through the guarded handle.
+        let cached = hashes
+            .get(&c.path)
+            .filter(|(len, mtime, _)| *len == c.len && *mtime == c.mtime && c.mtime.is_some())
+            .map(|(_, _, h)| h.clone());
+        let sha = match cached.map_or_else(|| kontor_facts::sha256_file(&c.path), Ok) {
+            Ok(h) => {
+                hashes.insert(c.path.clone(), (c.len, c.mtime, h.clone()));
+                h
+            }
             Err(e) => {
                 report.skipped.push(skip(
                     drop.show(&c.name),
@@ -1071,6 +1124,7 @@ pub(crate) fn preview(
     let drop = DropDir {
         entry,
         canon: canon.to_path_buf(),
+        id: identity(canon),
     };
     let mut opts = PullOptions::new(&entry.path);
     opts.dry_run = true;
@@ -1083,7 +1137,7 @@ pub(crate) fn preview(
         ..PullReport::default()
     };
     let base = cfg.load_base()?;
-    let plan = plan_pull(cfg, &drop, &opts, &base, &mut report);
+    let plan = plan_pull(cfg, &drop, &opts, &base, &mut report, &mut HashCache::new());
     fill_would(&mut report, &drop, &plan);
     report.held_back = over_limit(&plan, &opts, &entry.label);
     Ok(report)
@@ -1096,6 +1150,8 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
     let conf = load_drop_config(root)?;
     let entry = conf.find(&opts.from)?;
     let canon = validate_drop(cfg, entry)?;
+    // The folder as validated now: every delete later checks it is still it.
+    let id = identity(&canon);
     let mut report = PullReport {
         from: shown(&entry.path),
         label: entry.label.clone(),
@@ -1103,13 +1159,26 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         keeps_duplicates: !opts.move_duplicates,
         ..PullReport::default()
     };
-    if opts.dry_run {
-        let drop = DropDir { entry, canon };
+    report.warnings.extend(cfg.system_dirs.unset_warning());
+    let first = DropDir { entry, canon, id };
+    // Planned first without the lock: a dry run, and a pull over the file
+    // limit, end here without creating the inbox or the lock files. The
+    // second look for files still being written comes with the real plan.
+    let mut hashes = HashCache::new();
+    {
         let base = cfg.load_base()?;
-        let plan = plan_pull(cfg, &drop, opts, &base, &mut report);
-        fill_would(&mut report, &drop, &plan);
-        report.held_back = over_limit(&plan, opts, &entry.label);
-        return Ok(report);
+        let mut probe = report.clone();
+        let mut o = opts.clone();
+        if !opts.dry_run {
+            o.recheck = Duration::ZERO;
+        }
+        let plan = plan_pull(cfg, &first, &o, &base, &mut probe, &mut hashes);
+        let held = over_limit(&plan, opts, &entry.label);
+        if opts.dry_run || held.is_some() {
+            fill_would(&mut probe, &first, &plan);
+            probe.held_back = held;
+            return Ok(probe);
+        }
     }
     let lock = WriteLock::acquire(root, Some("pull")).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
@@ -1121,21 +1190,32 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
         cfg,
         &report.recovered,
     ));
-    // Checked again under the lock: the marker may have gone meanwhile.
+    // Checked again under the lock: the marker may have gone meanwhile, and
+    // the folder must still be the one validated at the start.
     let drop = DropDir {
         entry,
         canon: validate_drop(cfg, entry)?,
+        id,
     };
-    let inbox = ensure_inbox(cfg)?;
+    if id.is_none() || identity(&drop.canon) != id {
+        return Err(IntakeError::Refused(vec![format!(
+            "the drop folder `{}` is not the folder that was checked at the start of the pull (its identity changed); nothing was moved",
+            entry.label
+        )]));
+    }
     let base = cfg.load_base()?;
-    let plan = plan_pull(cfg, &drop, opts, &base, &mut report);
+    let plan = plan_pull(cfg, &drop, opts, &base, &mut report, &mut hashes);
     if let Some(h) = over_limit(&plan, opts, &entry.label) {
         fill_would(&mut report, &drop, &plan);
         report.held_back = Some(h);
         return Ok(report);
     }
+    let inbox = ensure_inbox(cfg)?;
 
     let mut journal = JournalEntry::new("pull", "ok");
+    // Set when the drop folder stops being the one validated at the start:
+    // from then on nothing more is deleted or moved out of it.
+    let mut stopped: Option<String> = None;
     if !plan.moves.is_empty() {
         let staging = inbox.join(format!(
             "{PULL_PREFIX}{}-{}",
@@ -1155,7 +1235,18 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
             .map_err(io_err(&staging.join(MANIFEST)))?;
         checkpoint("pull-planned");
         for (i, (c, e)) in plan.moves.iter().enumerate() {
-            match move_one(cfg, &lock, &staging, i + 1, c, e) {
+            if stopped.is_none() {
+                stopped = drop.changed();
+            }
+            if stopped.is_some() {
+                report.skipped.push(skip(
+                    drop.show(&c.name),
+                    SkipReason::Failed,
+                    Some("not moved: the pull stopped".into()),
+                ));
+                continue;
+            }
+            match move_one(cfg, &lock, &staging, i + 1, c, e, &drop) {
                 Ok(warning) => {
                     journal = journal.path(
                         format!("{} -> {}", drop.logged(&c.name), e.target),
@@ -1197,8 +1288,11 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
     }
     // Duplicates last: what they duplicate is now in place.
     checkpoint("pull-dups");
+    if stopped.is_none() && !plan.dups.is_empty() && opts.move_duplicates {
+        stopped = drop.changed();
+    }
     for PlannedDup { c, of, sha } in &plan.dups {
-        let moved_to = if opts.move_duplicates {
+        let moved_to = if opts.move_duplicates && stopped.is_none() {
             match move_duplicate(&drop.canon, c, sha) {
                 Ok(t) => Some(format!("{DUPLICATES_DIR}/{t}")),
                 Err(DupLeft::Changed(why)) => {
@@ -1231,6 +1325,7 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
             moved_to: moved_to.map(|t| drop.show(&t)),
         });
     }
+    report.warnings.extend(stopped);
     if !report.moved.is_empty() || report.duplicates.iter().any(|d| d.moved_to.is_some()) {
         if report.exit_code() > 0 {
             journal.outcome = "partial".into();
@@ -1268,6 +1363,7 @@ fn move_one(
     n: usize,
     c: &Candidate,
     e: &PullEntry,
+    drop: &DropDir<'_>,
 ) -> Result<Option<String>, (SkipReason, String)> {
     let part = staging.join(format!("{n}.part"));
     let staged = staging.join(n.to_string());
@@ -1290,7 +1386,7 @@ fn move_one(
             failed(SkipReason::Failed, format!("cannot open: {err}"))
         }
     })?;
-    let (sha, _) = copy_hashed(&guard, &part)
+    let (sha, _) = copy_hashed(&guard.file, &part)
         .map_err(|err| failed(SkipReason::Failed, format!("copy failed: {err}")))?;
     if sha != e.sha256 {
         return Err(failed(
@@ -1318,7 +1414,12 @@ fn move_one(
             e.target, c.name
         )));
     }
-    let warning = match remove_guarded(guard, &c.path, c.len, c.mtime, &e.sha256) {
+    checkpoint("pull-before-remove");
+    let removed = match drop.changed() {
+        Some(why) => Err(why),
+        None => remove_guarded(guard, &c.path, c.len, c.mtime, &e.sha256),
+    };
+    let warning = match removed {
         Ok(()) => None,
         Err(why) => Some(format!(
             "{} is in the inbox as {}, but the source was kept: {why}; the next pull takes it again if it changed, or sets it aside as a duplicate",
@@ -1393,15 +1494,31 @@ pub fn pull_configured(
 
 /// The drop folders whose marker matches the configuration, canonical; a
 /// source is deleted by recovery only directly inside one of them.
-fn checked_drops(cfg: &IntakeConfig) -> Vec<PathBuf> {
+/// Each with its identity as validated now; a delete later checks that the
+/// folder still has it.
+fn checked_drops(cfg: &IntakeConfig) -> Vec<(PathBuf, (u64, u128))> {
     load_drop_config(&cfg.data_dir)
         .map(|c| {
             c.drops
                 .iter()
                 .filter_map(|d| validate_drop(cfg, d).ok())
+                .filter_map(|p| identity(&p).map(|id| (p, id)))
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Why recovery may not delete from the drop folder holding `real` now:
+/// that folder or the source's parent no longer has the identity it was
+/// validated with.
+fn drop_changed(real: &Path, drops: &[(PathBuf, (u64, u128))]) -> Option<String> {
+    let pid = real.parent().and_then(identity);
+    let still = drops
+        .iter()
+        .any(|(d, id)| Some(*id) == pid && identity(d) == Some(*id));
+    (!still).then(|| {
+        "its drop folder is no longer the folder recovery checked (its identity changed); nothing was deleted".to_string()
+    })
 }
 
 /// Why a manifest's name for a file is not the name a pull writes: the
@@ -1441,7 +1558,7 @@ fn take_refusal(name: &str, meta: &std::fs::Metadata) -> Option<String> {
 /// pass for another folder), and one that a pull would take: no hidden,
 /// temporary or unsupported file, no link, not the marker, nothing in a
 /// subfolder.
-fn checked_source(source: &Path, drops: &[PathBuf]) -> Result<PathBuf, String> {
+fn checked_source(source: &Path, drops: &[(PathBuf, (u64, u128))]) -> Result<PathBuf, String> {
     let plain = source.is_absolute()
         && !source.components().any(|c| {
             matches!(
@@ -1471,7 +1588,7 @@ fn checked_source(source: &Path, drops: &[PathBuf]) -> Result<PathBuf, String> {
         return Err("a link".into());
     }
     let pid = identity(real_parent);
-    if pid.is_none() || !drops.iter().any(|d| identity(d) == pid) {
+    if pid.is_none() || !drops.iter().any(|(_, id)| Some(*id) == pid) {
         return Err("not directly in a drop folder whose marker matches the configuration".into());
     }
     let meta = std::fs::symlink_metadata(&real).map_err(|e| e.to_string())?;
@@ -1646,7 +1763,13 @@ pub(crate) fn recover_pull(
             } else if src_ok
                 && act
                 && let Some(real) = &real
-                && let Err(why) = remove_source_verified(real, &e.sha256)
+                && let Err(why) = {
+                    checkpoint("recover-before-remove");
+                    match drop_changed(real, &drops) {
+                        Some(why) => Err(why),
+                        None => remove_source_verified(real, &e.sha256),
+                    }
+                }
             {
                 notes.push(format!("{} stays ({why})", one(&name)));
             }

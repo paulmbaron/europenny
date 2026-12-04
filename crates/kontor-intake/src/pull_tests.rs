@@ -3,7 +3,7 @@
 //! in `drop.rs`.
 
 use super::*;
-use crate::drop::{SystemDirs, drop_init};
+use crate::drop::{DropInitOptions, SystemDirs, drop_init};
 use crate::testutil::{copy_tree, data_copy, tree_digest_all};
 use crate::write::faults;
 use std::collections::BTreeMap;
@@ -26,7 +26,17 @@ pub(crate) fn setup() -> (tempfile::TempDir, tempfile::TempDir, IntakeConfig) {
 
 /// Set `folder` up as a drop folder; its label.
 pub(crate) fn init(cfg: &IntakeConfig, folder: &Path) -> String {
-    drop_init(cfg, folder, None).unwrap().label
+    drop_init(cfg, folder, &DropInitOptions::default())
+        .unwrap()
+        .label
+}
+
+/// Setup options with a label.
+fn labelled(label: &str) -> DropInitOptions<'_> {
+    DropInitOptions {
+        label: Some(label),
+        ..DropInitOptions::default()
+    }
 }
 
 /// A file with content and a fixed modified time (2026-11-28 noon).
@@ -935,7 +945,9 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
     let root = data.path();
     let cfg = test_cfg(root);
     let refused = |folder: &Path, want: &str| {
-        let e = drop_init(&cfg, folder, None).unwrap_err().to_string();
+        let e = drop_init(&cfg, folder, &DropInitOptions::default())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains(want), "{}: {e}", folder.display());
         assert!(!folder.join(DROP_MARKER).exists());
     };
@@ -947,7 +959,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
     let outer = tempfile::tempdir().unwrap();
     copy_tree(root, &outer.path().join("daten"));
     let inner_cfg = test_cfg(&outer.path().join("daten"));
-    let e = drop_init(&inner_cfg, outer.path(), None).unwrap_err();
+    let e = drop_init(&inner_cfg, outer.path(), &DropInitOptions::default()).unwrap_err();
     assert!(e.to_string().contains("contain one another"), "{e}");
     // Relative, missing, a file.
     refused(Path::new("relativ/scans"), "not an absolute path");
@@ -963,7 +975,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
     // Set up twice, or with a marker the configuration does not name.
     let drop = tempfile::tempdir().unwrap();
     put(&drop.path().join("a.pdf"), b"a");
-    let i = drop_init(&cfg, drop.path(), Some("scanner")).unwrap();
+    let i = drop_init(&cfg, drop.path(), &labelled("scanner")).unwrap();
     assert_eq!(i.label, "scanner");
     assert_eq!(i.preview.would_move.len(), 1);
     assert!(
@@ -971,7 +983,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
         "{}",
         i.render_text()
     );
-    let e = drop_init(&cfg, drop.path(), None).unwrap_err();
+    let e = drop_init(&cfg, drop.path(), &DropInitOptions::default()).unwrap_err();
     assert!(
         e.to_string().contains("already the drop folder `scanner`"),
         "{e}"
@@ -982,12 +994,12 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
         other.path().join(DROP_MARKER),
     )
     .unwrap();
-    let e = drop_init(&cfg, other.path(), None).unwrap_err();
+    let e = drop_init(&cfg, other.path(), &DropInitOptions::default()).unwrap_err();
     assert!(e.to_string().contains("already has a .kontor-drop"), "{e}");
     let fresh = tempfile::tempdir().unwrap();
-    let e = drop_init(&cfg, fresh.path(), Some("scanner")).unwrap_err();
+    let e = drop_init(&cfg, fresh.path(), &labelled("scanner")).unwrap_err();
     assert!(e.to_string().contains("is taken"), "{e}");
-    let e = drop_init(&cfg, fresh.path(), Some("Bad Label")).unwrap_err();
+    let e = drop_init(&cfg, fresh.path(), &labelled("Bad Label")).unwrap_err();
     assert!(e.to_string().contains("lowercase letters"), "{e}");
     assert!(!fresh.path().join(DROP_MARKER).exists());
     // A drop_init line in the run log, with the label only.
@@ -1012,7 +1024,9 @@ fn junctions_are_never_drop_folders_and_never_followed() {
     let link = outer.path().join("verlinkt");
     crate::testutil::junction(&link, &real);
     for f in [link.clone(), link.join("innen")] {
-        let e = drop_init(&cfg, &f, None).unwrap_err().to_string();
+        let e = drop_init(&cfg, &f, &DropInitOptions::default())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("link or junction"), "{e}");
     }
     // A junction inside a drop folder is reported, never followed.
@@ -1059,7 +1073,9 @@ fn a_network_alias_of_a_drop_folder_is_refused_unopened() {
         drive.trim_end_matches(':'),
         rest.trim_start_matches('\\')
     ));
-    let e = drop_init(&cfg, &alias, None).unwrap_err().to_string();
+    let e = drop_init(&cfg, &alias, &DropInitOptions::default())
+        .unwrap_err()
+        .to_string();
     assert!(e.contains("network (UNC) or device path"), "{e}");
     // The alias configured by hand, with the folder's own token.
     let conf = std::fs::read_to_string(root.join(crate::drop::CONFIG_FILE)).unwrap();
@@ -1234,4 +1250,222 @@ fn the_configuration_and_configured_pulls() {
     assert_eq!(r[0].moved.len(), 2, "{:?}", r[0]);
     assert_eq!(r[0].placeholders_left, 3);
     assert!(r[0].render_text().contains("3 left for the next run"));
+}
+
+/// Round 8, item 5: drop-init wants a dedicated folder. One holding what a
+/// pull would not take is refused with the list unless adopted; a missing
+/// one is created only on request, and removed again when refused.
+#[test]
+fn drop_init_wants_an_empty_dedicated_folder() {
+    let data = data_copy();
+    let cfg = test_cfg(data.path());
+    let outer = tempfile::tempdir().unwrap();
+    let busy = outer.path().join("voll");
+    std::fs::create_dir(&busy).unwrap();
+    std::fs::create_dir(busy.join("unterordner")).unwrap();
+    put(&busy.join("tabelle.xlsx"), b"unsupported");
+    put(&busy.join("scan.pdf"), b"a scan");
+    let toml = data.path().join(crate::drop::CONFIG_FILE);
+    let e = drop_init(&cfg, &busy, &DropInitOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("is not empty"), "{e}");
+    assert!(
+        e.contains("tabelle.xlsx (unsupported)") && e.contains("unterordner/ (a folder)"),
+        "{e}"
+    );
+    assert!(!e.contains("scan.pdf"), "{e}");
+    assert!(
+        e.contains("--adopt-existing") && e.contains("--create"),
+        "{e}"
+    );
+    assert!(!busy.join(DROP_MARKER).exists() && !toml.exists());
+    // Adopted on request: what is there stays.
+    let adopt = DropInitOptions {
+        adopt_existing: true,
+        ..DropInitOptions::default()
+    };
+    let i = drop_init(&cfg, &busy, &adopt).unwrap();
+    assert_eq!(i.left_in_place.len(), 2, "{i:?}");
+    assert!(i.render_text().contains("adopted with what is in it"));
+    assert!(busy.join("tabelle.xlsx").exists() && busy.join("unterordner").exists());
+    // Only files a pull takes and the duplicates folder: fine as it is.
+    let ok = outer.path().join("fast-leer");
+    std::fs::create_dir_all(ok.join(DUPLICATES_DIR)).unwrap();
+    put(&ok.join("brief.pdf"), b"a letter");
+    let i = drop_init(&cfg, &ok, &DropInitOptions::default()).unwrap();
+    assert!(i.left_in_place.is_empty() && !i.created);
+    assert_eq!(i.preview.would_move.len(), 1);
+    // Missing: refused with the hint, created with --create.
+    let new = outer.path().join("neu");
+    let e = drop_init(&cfg, &new, &DropInitOptions::default())
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("--create"), "{e}");
+    assert!(!new.exists());
+    let create = DropInitOptions {
+        create: true,
+        ..DropInitOptions::default()
+    };
+    let i = drop_init(&cfg, &new, &create).unwrap();
+    assert!(i.created && new.join(DROP_MARKER).exists());
+    assert!(
+        i.render_text().contains("created, marker"),
+        "{}",
+        i.render_text()
+    );
+    // Only the last folder is created.
+    let deep = outer.path().join("a").join("b");
+    let e = drop_init(&cfg, &deep, &create).unwrap_err().to_string();
+    assert!(e.contains("its parent folder does not exist"), "{e}");
+    assert!(!outer.path().join("a").exists());
+    // Created, then refused by a later rule: removed again.
+    let repo = outer.path().join("repo");
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let e = drop_init(&cfg, &repo.join("ablage"), &create)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("repository working tree"), "{e}");
+    assert!(!repo.join("ablage").exists());
+}
+
+/// Round 8, item 5: a pull held back by the file limit creates neither the
+/// inbox nor the lock files.
+#[test]
+fn a_held_back_pull_creates_no_inbox_and_no_lock() {
+    let data = tempfile::tempdir().unwrap();
+    let root = data.path();
+    let cfg = test_cfg(root);
+    let drop = tempfile::tempdir().unwrap();
+    init(&cfg, drop.path());
+    // drop-init took the lock; start from a data folder without its files.
+    for f in [crate::lock::LOCK_FILE, crate::lock::HOLDER_FILE] {
+        let _ = std::fs::remove_file(root.join(f));
+    }
+    for i in 0..3 {
+        put(
+            &drop.path().join(format!("scan-{i}.pdf")),
+            format!("page {i}").as_bytes(),
+        );
+    }
+    let before = tree_digest_all(root);
+    let mut o = fast(drop.path());
+    o.max_files = 2;
+    let r = pull(&cfg, &o).unwrap();
+    assert!(r.held_back.is_some(), "{r:?}");
+    assert_eq!(r.would_move.len(), 3);
+    assert!(!root.join("eingang").exists());
+    assert!(!root.join(crate::lock::LOCK_FILE).exists());
+    assert!(!root.join(crate::lock::HOLDER_FILE).exists());
+    assert_eq!(tree_digest_all(root), before);
+    // Within the limit the pull creates the inbox and moves.
+    o.max_files = 3;
+    assert_eq!(pull(&cfg, &o).unwrap().moved.len(), 3);
+    assert!(root.join("eingang").is_dir());
+}
+
+/// Round 8, item 5: when the drop folder's path stops naming the folder
+/// validated at the start, the pull and recovery delete nothing more.
+#[test]
+fn a_replaced_drop_folder_stops_every_delete() {
+    // The pull: the folder is renamed away and replaced after planning.
+    let data = data_copy();
+    let root = data.path();
+    let cfg = test_cfg(root);
+    let outer = tempfile::tempdir().unwrap();
+    let d = outer.path().join("ablage");
+    std::fs::create_dir(&d).unwrap();
+    init(&cfg, &d);
+    put(&d.join("eins.pdf"), b"first");
+    put(&d.join("zwei.pdf"), b"second");
+    let (from, aside) = (d.clone(), outer.path().join("weg"));
+    faults::hook("pull-planned", move || {
+        std::fs::rename(&from, &aside).unwrap();
+        std::fs::create_dir(&from).unwrap();
+        put(&from.join("eins.pdf"), b"first");
+    });
+    let r = pull(&cfg, &fast(&d)).unwrap();
+    faults::clear_hook();
+    assert!(r.moved.is_empty(), "{r:?}");
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("no longer the folder that was checked at the start")),
+        "{r:?}"
+    );
+    let weg = outer.path().join("weg");
+    assert!(weg.join("eins.pdf").exists() && weg.join("zwei.pdf").exists());
+    assert!(d.join("eins.pdf").exists());
+
+    // Recovery: an interrupted pull, then the folder is replaced before
+    // recovery deletes the source.
+    let data = data_copy();
+    let root = data.path();
+    let cfg = test_cfg(root);
+    let outer = tempfile::tempdir().unwrap();
+    let d = outer.path().join("ablage");
+    std::fs::create_dir(&d).unwrap();
+    init(&cfg, &d);
+    put(&d.join("eins.pdf"), b"first");
+    faults::set(Some("crash:pull-linked"));
+    let _ = catch_unwind(AssertUnwindSafe(|| pull(&cfg, &fast(&d))));
+    faults::set(None);
+    let (from, aside) = (d.clone(), outer.path().join("weg"));
+    faults::hook("recover-before-remove", move || {
+        std::fs::rename(&from, &aside).unwrap();
+        std::fs::create_dir(&from).unwrap();
+        put(&from.join("eins.pdf"), b"first");
+    });
+    let r = crate::recover::recover(&cfg).unwrap();
+    faults::clear_hook();
+    assert!(
+        r.leftovers[0]
+            .detail
+            .contains("no longer the folder recovery checked"),
+        "{r:?}"
+    );
+    assert!(outer.path().join("weg").join("eins.pdf").exists());
+    assert!(d.join("eins.pdf").exists());
+    assert_eq!(copies(root, &d, &sha(b"first")).1, 1);
+}
+
+/// Round 8, item 5: a pull says when profile checks could not be applied.
+#[test]
+fn a_pull_warns_when_profile_checks_are_missing() {
+    let (_data, drop, cfg) = setup();
+    let cfg = cfg.with_system_dirs(SystemDirs {
+        unset: vec!["USERPROFILE".into()],
+        ..SystemDirs::none()
+    });
+    let mut o = fast(drop.path());
+    o.dry_run = true;
+    let r = pull(&cfg, &o).unwrap();
+    assert!(
+        r.warnings
+            .iter()
+            .any(|w| w.contains("could not be applied: USERPROFILE not set")),
+        "{r:?}"
+    );
+}
+
+/// The identity of a folder: the same for two spellings, another for a
+/// replacement (all inside the test's temp folder).
+#[test]
+fn folder_identity_is_full_and_spelling_independent() {
+    let outer = tempfile::tempdir().unwrap();
+    let a = outer.path().join("ordner");
+    std::fs::create_dir(&a).unwrap();
+    let id = crate::drop::identity(&a).unwrap();
+    assert_eq!(crate::drop::identity(&a.join(".")), Some(id));
+    assert_eq!(
+        crate::drop::identity(&std::fs::canonicalize(&a).unwrap()),
+        Some(id)
+    );
+    std::fs::rename(&a, outer.path().join("alt")).unwrap();
+    std::fs::create_dir(&a).unwrap();
+    assert_ne!(crate::drop::identity(&a), Some(id));
+    let f = a.join("x.pdf");
+    put(&f, b"x");
+    let held = crate::drop::identity_of_file(&std::fs::File::open(&f).unwrap());
+    assert_eq!(crate::drop::handle_identity(&f), held);
 }
