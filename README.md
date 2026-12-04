@@ -24,17 +24,17 @@ kontor intake check <draft.md|-> --data <data-dir> [--original eingang/<file> ..
 kontor intake write <draft.md|-> --data <data-dir> --original eingang/<file> ... [--max-original-mb 250]
 kontor intake recover --data <data-dir>
 kontor intake review <id> --data <data-dir> [--date YYYY-MM-DD | --undo]
-kontor intake review --all-clean --data <data-dir> [--include-older]
+kontor intake review --all-clean --data <data-dir> --until <cut-off> [--include-older]
 kontor intake done <id> --data <data-dir> --date YYYY-MM-DD --what "<text>"
-kontor intake drop-init <folder> --data <data-dir> [--label <name>]
+kontor intake drop-init <folder> --data <data-dir> [--label <name>] [--create] [--adopt-existing]
 kontor intake pull --data <data-dir> [--from <drop-folder>] [--keep-duplicates] [--dry-run] [--max-files N]
 kontor intake note eingang/<file> "<why it could not be filed>" --data <data-dir>
 
-kontor digest --data <data-dir> [--since last|YYYY-MM-DD] [--mark-read] [--db <store.db>]
+kontor digest --data <data-dir> [--since last|YYYY-MM-DD] [--mark-read --until <cut-off>] [--db <store.db>]
 
-kontor mcp serve --data <data-dir> [--db <store.db>] [--read-only] [--max-original-mb 250]
+kontor mcp serve --data <data-dir> [--db <store.db>] [--profile full|read-only|unattended] [--run-limit 20] [--max-original-mb 250]
 ```
-Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_kontor/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`. A drop folder for `pull` is set up only with `kontor intake drop-init`, which refuses system, profile, network and repository folders, writes a marker into the folder and adds it to `<data-dir>/_kontor/kontor.toml`; a pull refuses any folder without that marker; every writing command appends a line to `<data-dir>/_kontor/journal.jsonl`. The unattended inbox run (pull, file, digest, review only what the person approved) is described in `docs/UNATTENDED.md`.
+Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_kontor/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`. A drop folder for `pull` is set up only with `kontor intake drop-init`, which refuses system, profile, network and repository folders, writes a marker into the folder and adds it to `<data-dir>/_kontor/kontor.toml`; a pull refuses any folder without that marker; every writing command appends a line to `<data-dir>/_kontor/journal.jsonl`. The unattended inbox run (pull, file, digest, review only what the person approved, up to the cut-off of the digest they saw) runs against a server started with `--profile unattended` and is described in `docs/UNATTENDED.md`.
 
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 
