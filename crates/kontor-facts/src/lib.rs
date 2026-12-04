@@ -32,6 +32,8 @@ pub mod matching;
 mod model;
 mod parse;
 mod report;
+pub mod vocab;
+mod vocab_check;
 mod yaml;
 
 pub use base::{
@@ -39,10 +41,11 @@ pub use base::{
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
 pub use hash::{sha256_file, sha256_hex};
-pub use model::{
-    Config, Deadline, Fact, Level, Original, Reviewed, Sheet, SheetType, Status, Value,
-};
+pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Sheet, Status, Value};
 pub use parse::{
     Location, Parsed, is_relative_inside, parse_iso_date, parse_sheet, split_frontmatter, valid_key,
 };
 pub use report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet};
+pub use vocab::{
+    Cadence, KeyDef, KeyKind, KeyReading, TypeDef, TypeReading, VocabError, Vocabulary,
+};

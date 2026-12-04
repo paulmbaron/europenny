@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::NaiveDate;
 
-use crate::model::{Config, Deadline, Fact, Level, Reviewed, Sheet, SheetType, Status, Value};
+use crate::model::{Config, Deadline, Fact, Level, Reviewed, Sheet, Status, Value};
 use crate::report::{Finding, Severity};
 use crate::yaml::{Node, Resolved, duplicate_keys, parse_yaml};
 
@@ -17,6 +17,7 @@ const HEADER_FIELDS: &[&str] = &[
     "vault",
     "type",
     "subject",
+    "subject_type",
     "counterparty",
     "doc_date",
     "received",
@@ -482,10 +483,23 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
     let counterparty = req_text(&mut cx, &map, "counterparty");
 
     let type_s = req_text(&mut cx, &map, "type");
-    let doc_type = SheetType::parse(&type_s);
-    if doc_type.is_none() && !type_s.is_empty() {
-        cx.err(None, format!("unknown type `{type_s}`"));
-    }
+    let doc_type = Some(type_s.trim().to_lowercase()).filter(|t| !t.is_empty());
+    let subject_type = match get(&map, "subject_type") {
+        None => None,
+        Some(n) => match text_of(n) {
+            Some(s) => Some(s.trim().to_lowercase()).filter(|t| !t.is_empty()),
+            None => {
+                cx.warn(
+                    None,
+                    format!(
+                        "field `subject_type` must be a string, found {}; ignored",
+                        describe(n)
+                    ),
+                );
+                None
+            }
+        },
+    };
     let status_s = req_text(&mut cx, &map, "status");
     let status = Status::parse(&status_s);
     if status.is_none() && !status_s.is_empty() {
@@ -604,6 +618,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         title,
         vault,
         doc_type,
+        subject_type,
         subject,
         counterparty,
         doc_date,
@@ -944,7 +959,8 @@ mod tests {
         assert_eq!(s.source, ["a.pdf", "mail:1"]);
         assert_eq!(s.facts[0].note.as_deref(), Some("folded note"));
         assert!(s.deadlines[0].done);
-        assert_eq!(s.doc_type, Some(SheetType::Contract));
+        assert_eq!(s.doc_type.as_deref(), Some("contract"));
+        assert_eq!(s.subject_type, None);
         assert_eq!(s.status, Some(Status::Open));
         assert!(!s.reviewed.is_reviewed());
     }
@@ -1041,6 +1057,27 @@ mod tests {
             .replace("type: contract", "type: CONTRACT");
         let p = parse_sheet(&t, &loc(), &cfg());
         assert!(p.issues.is_empty(), "{:?}", p.issues);
+    }
+
+    #[test]
+    fn type_and_subject_type_are_free_text() {
+        let t = GOOD
+            .replace("type: contract", "type: Kontoauszug Sparkasse")
+            .replace(
+                "subject: s1\n",
+                "subject: s1\nsubject_type: \" Leasing \"\n",
+            );
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let s = p.sheet.unwrap();
+        assert_eq!(s.doc_type.as_deref(), Some("kontoauszug sparkasse"));
+        assert_eq!(s.subject_type.as_deref(), Some("leasing"));
+        // A subject_type that is not a string is ignored with a warning.
+        let t = GOOD.replace("subject: s1\n", "subject: s1\nsubject_type: [a]\n");
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert_eq!(p.issues.len(), 1, "{:?}", p.issues);
+        assert_eq!(p.issues[0].severity, Severity::Warning);
+        assert_eq!(p.sheet.unwrap().subject_type, None);
     }
 
     #[test]

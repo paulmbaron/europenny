@@ -336,9 +336,14 @@ fn draft_payments(
 ) -> Option<(String, Value)> {
     let sheet = check.sheet.as_ref()?;
     let resolved = card::resolve(&check.base, &sheet.subject).ok()?;
-    let mine: Vec<&str> = sheet.facts.iter().map(|f| f.key.as_str()).collect();
-    let pays = payment_facts(&resolved.card.facts);
-    if !pays.iter().any(|p| mine.contains(&p.key.as_str())) {
+    // The card names facts by their canonical key; the draft may write aliases.
+    let mine: Vec<String> = sheet
+        .facts
+        .iter()
+        .map(|f| check.base.canonical_key(&sheet.subject, &f.key))
+        .collect();
+    let pays = payment_facts(&resolved.card.facts, &resolved.vocab);
+    if !pays.iter().any(|p| mine.contains(&p.key)) {
         return None;
     }
     let view = card::assemble(resolved, as_of, &card::bank_input(ctx));

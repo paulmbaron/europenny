@@ -11,8 +11,29 @@ use crate::model::{Level, Value};
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum Severity {
+    /// Information only: never changes an exit code or blocks a write.
+    Info,
     Warning,
     Error,
+}
+
+impl Severity {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Error => "error",
+        }
+    }
+
+    /// Errors first, then warnings, then information.
+    fn order(self) -> u8 {
+        match self {
+            Severity::Error => 0,
+            Severity::Warning => 1,
+            Severity::Info => 2,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -32,26 +53,34 @@ pub enum FindingKind {
     UnitMissing,
     /// An original listed under `originals` is missing or its content changed.
     Original,
+    /// A key written as an alias of a vocabulary key (warning), or two names
+    /// for one key on the same sheet (warning).
+    Alias,
+    /// Keys outside the vocabulary, one line per sheet (info).
+    UnknownKey,
+    /// Two current facts under different keys with the same kind and unit and
+    /// values equal or within 1 percent (info).
+    PossibleDuplicate,
+    /// A known key whose value does not fit its kind (warning).
+    KindMismatch,
+    /// The sheets of a subject give different subject types (warning).
+    SubjectType,
+    /// A subject type or document type outside the standard list, or written
+    /// as an alias of one (info).
+    TypeName,
 }
 
-/// The order of findings in a report: errors first, then by subject, key,
-/// sheet and message.
+/// The order of findings in a report: errors first, then warnings, then
+/// information; within each by subject, key, sheet and message.
 pub(crate) fn sort_findings(findings: &mut [Finding]) {
     findings.sort_by(|a, b| {
-        (
-            a.severity == Severity::Warning,
-            &a.subject,
-            &a.key,
-            &a.sheet,
-            &a.message,
-        )
-            .cmp(&(
-                b.severity == Severity::Warning,
-                &b.subject,
-                &b.key,
-                &b.sheet,
-                &b.message,
-            ))
+        (a.severity.order(), &a.subject, &a.key, &a.sheet, &a.message).cmp(&(
+            b.severity.order(),
+            &b.subject,
+            &b.key,
+            &b.sheet,
+            &b.message,
+        ))
     });
 }
 
@@ -126,11 +155,7 @@ impl Finding {
     }
 
     pub fn render(&self) -> String {
-        let sev = match self.severity {
-            Severity::Warning => "warning",
-            Severity::Error => "error",
-        };
-        let mut s = format!("{sev}: ");
+        let mut s = format!("{}: ", self.severity.as_str());
         if let Some(subj) = &self.subject {
             let _ = write!(s, "[{subj}] ");
         }
@@ -182,6 +207,14 @@ impl Report {
             .count()
     }
 
+    /// Information lines; they never change the exit code.
+    pub fn infos(&self) -> usize {
+        self.findings
+            .iter()
+            .filter(|f| f.severity == Severity::Info)
+            .count()
+    }
+
     /// Add findings (for example from [`crate::FactBase::check_originals`]) and
     /// keep the report's order.
     pub fn add_findings(&mut self, more: Vec<Finding>) {
@@ -189,7 +222,7 @@ impl Report {
         sort_findings(&mut self.findings);
     }
 
-    /// 0 clean, 1 warnings only, 2 errors.
+    /// 0 clean, 1 warnings only, 2 errors. Information does not count.
     pub fn exit_code(&self) -> i32 {
         if self.errors() > 0 {
             2
@@ -212,7 +245,7 @@ impl Report {
                 let _ = writeln!(s, "  {} [{}] {}", u.id, u.subject, date);
             }
         }
-        let _ = writeln!(
+        let _ = write!(
             s,
             "{} sheets checked: {} errors, {} warnings, {} unreviewed",
             self.sheets_checked,
@@ -220,6 +253,11 @@ impl Report {
             self.warnings(),
             self.unreviewed.len()
         );
+        let infos = self.infos();
+        if infos > 0 {
+            let _ = write!(s, ", {infos} info");
+        }
+        s.push('\n');
         s
     }
 }

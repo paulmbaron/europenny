@@ -8,12 +8,14 @@ use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
 use crate::check::{Supersession, group_by_key, resolve_key, side, subject_findings};
-use crate::model::{Config, Level, Sheet, SheetType, Status, Value};
+use crate::model::{Config, Level, Sheet, Status, Value};
 use crate::parse::Parsed;
 use crate::parse::{Location, parse_sheet};
 use crate::report::{
     Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line, sort_findings,
 };
+use crate::vocab::{USER_VOCAB_FILE, Vocabulary};
+use crate::vocab_check::{key_names, vocab_findings};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -45,7 +47,10 @@ fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> FactsError {
 /// A winning fact on a subject card.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct CardFact {
+    /// The key it is compared under: the canonical key for an alias.
     pub key: String,
+    /// The key as written on the winning sheet, when that is an alias of `key`.
+    pub written_as: Option<String>,
     #[serde(flatten)]
     pub value: Value,
     pub unit: Option<String>,
@@ -168,7 +173,7 @@ pub struct SheetRef {
     pub id: String,
     pub title: String,
     #[serde(rename = "type")]
-    pub doc_type: Option<SheetType>,
+    pub doc_type: Option<String>,
     pub doc_date: Option<NaiveDate>,
     pub status: Option<Status>,
     pub reviewed: bool,
@@ -198,6 +203,9 @@ pub struct SubjectSummary {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubjectCard {
     pub subject: String,
+    /// The subject type its sheets give (canonical for a standard type or
+    /// alias, as written for a freeform one); `None` when no sheet gives one.
+    pub subject_type: Option<String>,
     pub counterparties: Vec<String>,
     pub facts: Vec<CardFact>,
     pub refs: Vec<CardRef>,
@@ -212,7 +220,17 @@ pub struct SubjectCard {
 impl SubjectCard {
     pub fn render_text(&self) -> String {
         let mut s = String::new();
-        let _ = writeln!(s, "{} ({})", self.subject, self.counterparties.join(", "));
+        let stype = self
+            .subject_type
+            .as_deref()
+            .map(|t| format!(" type {t}"))
+            .unwrap_or_default();
+        let _ = writeln!(
+            s,
+            "{} ({}){stype}",
+            self.subject,
+            self.counterparties.join(", ")
+        );
         let _ = writeln!(s, "facts:");
         for f in &self.facts {
             let unit = f
@@ -227,6 +245,9 @@ impl SubjectCard {
             }
             if !f.reviewed {
                 flags.push_str("; unreviewed");
+            }
+            if let Some(w) = &f.written_as {
+                let _ = write!(flags, "; written as {w}");
             }
             let _ = writeln!(
                 s,
@@ -345,6 +366,33 @@ pub struct FactBase {
     deadline_risks: Vec<DeadlineRisk>,
     sheets_dir: String,
     data_dir: Option<PathBuf>,
+    vocab: Vocabulary,
+    /// Why the data folder's vocabulary file could not be used (an error finding).
+    vocab_issue: Option<Finding>,
+}
+
+/// The standard vocabulary, or an empty one if the embedded packs were broken
+/// (a test guards against that).
+fn standard_vocab() -> Vocabulary {
+    Vocabulary::standard().unwrap_or_else(|_| Vocabulary::empty())
+}
+
+/// The data folder's vocabulary; on error the standard one and an error finding.
+fn load_vocab(data_dir: &Path) -> (Vocabulary, Option<Finding>) {
+    match Vocabulary::load(data_dir) {
+        Ok(v) => (v, None),
+        Err(e) => {
+            let f = Finding::structure(
+                Severity::Error,
+                "",
+                USER_VOCAB_FILE,
+                None,
+                None,
+                format!("{e}; the standard vocabulary is used until it is fixed"),
+            );
+            (standard_vocab(), Some(f))
+        }
+    }
 }
 
 impl FactBase {
@@ -433,16 +481,20 @@ impl FactBase {
                 sheets.extend(parsed.sheet);
             }
         }
+        let (vocab, vocab_issue) = load_vocab(data_dir);
         Ok(FactBase {
             sheets,
             load_issues: issues,
             deadline_risks: risks,
             sheets_dir: cfg.sheets_dir().to_string(),
             data_dir: Some(data_dir.to_path_buf()),
+            vocab,
+            vocab_issue,
         })
     }
 
     /// Build from already parsed sheets (tests and callers with their own source).
+    /// The vocabulary is the standard one; see [`FactBase::with_vocabulary`].
     pub fn from_sheets(sheets: Vec<Sheet>, load_issues: Vec<Finding>) -> Self {
         FactBase {
             sheets,
@@ -450,7 +502,40 @@ impl FactBase {
             deadline_risks: Vec::new(),
             sheets_dir: Config::default().sheets_dir().to_string(),
             data_dir: None,
+            vocab: standard_vocab(),
+            vocab_issue: None,
         }
+    }
+
+    /// Use another vocabulary (for example [`Vocabulary::empty`]).
+    pub fn with_vocabulary(mut self, vocab: Vocabulary) -> Self {
+        self.vocab = vocab;
+        self
+    }
+
+    /// The vocabulary the check and the cards read keys with.
+    pub fn vocabulary(&self) -> &Vocabulary {
+        &self.vocab
+    }
+
+    /// The subject type of `subject`: the one its sheets agree on, else the
+    /// latest sheet's. `None` when no sheet gives one.
+    pub fn subject_type(&self, subject: &str) -> Option<String> {
+        let sheets = self.subject_sheets(subject);
+        key_names(&sheets, &self.vocab).0.name
+    }
+
+    /// How `key` reads on a sheet of `subject`: standard, alias, ambiguous or unknown.
+    pub fn read_key(&self, subject: &str, key: &str) -> crate::vocab::KeyReading {
+        self.vocab
+            .read_key(key, self.subject_type(subject).as_deref())
+    }
+
+    /// The name `key` on a sheet of `subject` is compared and shown under:
+    /// the canonical key for an alias, else `key` itself.
+    pub fn canonical_key(&self, subject: &str, key: &str) -> String {
+        self.vocab
+            .canonical_key(key, self.subject_type(subject).as_deref())
     }
 
     /// Attach deadline risks to a base built with `from_sheets`.
@@ -600,6 +685,7 @@ impl FactBase {
     /// supersedes targets, self-supersession and supersession loops.
     pub fn structure_findings(&self) -> Vec<Finding> {
         let mut findings = self.load_issues.clone();
+        findings.extend(self.vocab_issue.clone());
         let mut ids: HashSet<&str> = HashSet::new();
         for s in &self.sheets {
             if !ids.insert(s.id.as_str()) {
@@ -670,11 +756,10 @@ impl FactBase {
         }
         let sup = Supersession::new(&self.sheets);
         for subject in self.subject_keys() {
-            findings.extend(subject_findings(
-                subject,
-                &self.subject_sheets(subject),
-                &sup,
-            ));
+            let sheets = self.subject_sheets(subject);
+            let (_, names) = key_names(&sheets, &self.vocab);
+            findings.extend(subject_findings(subject, &sheets, &sup, &names));
+            findings.extend(vocab_findings(&sheets, &self.vocab, &sup));
         }
         sort_findings(&mut findings);
         let mut unreviewed: Vec<UnreviewedSheet> = self
@@ -704,7 +789,8 @@ impl FactBase {
             .into_iter()
             .map(|subject| {
                 let sheets = self.subject_sheets(subject);
-                let conflicts = subject_findings(subject, &sheets, &sup)
+                let (_, names) = key_names(&sheets, &self.vocab);
+                let conflicts = subject_findings(subject, &sheets, &sup, &names)
                     .iter()
                     .filter(|f| f.kind == FindingKind::Conflict)
                     .count();
@@ -747,13 +833,15 @@ impl FactBase {
             });
         }
         let sup = Supersession::new(&self.sheets);
-        let facts = group_by_key(&sheets)
+        let (stype, names) = key_names(&sheets, &self.vocab);
+        let facts = group_by_key(&sheets, &names)
             .into_iter()
             .filter_map(|(key, cands)| {
                 let res = resolve_key(&cands, &sup);
                 let (sheet, fact) = res.winner?;
                 Some(CardFact {
-                    key: key.to_string(),
+                    written_as: (fact.key != key).then(|| fact.key.clone()),
+                    key,
                     value: fact.value.clone(),
                     unit: fact.unit.clone(),
                     level: fact.level,
@@ -775,19 +863,20 @@ impl FactBase {
             .map(|s| SheetRef {
                 id: s.id.clone(),
                 title: s.title.clone(),
-                doc_type: s.doc_type,
+                doc_type: s.doc_type.clone(),
                 doc_date: s.doc_date,
                 status: s.status,
                 reviewed: s.reviewed.is_reviewed(),
             })
             .collect();
         refs.sort_by(|a, b| (a.doc_date, &a.id).cmp(&(b.doc_date, &b.id)));
-        let conflicts = subject_findings(subject, &sheets, &sup)
+        let conflicts = subject_findings(subject, &sheets, &sup, &names)
             .into_iter()
             .filter(|f| f.kind == FindingKind::Conflict)
             .collect();
         Ok(SubjectCard {
             subject: subject.to_string(),
+            subject_type: stype.name,
             counterparties: counterparties(&sheets),
             facts,
             refs: merged_refs(&sheets),
@@ -1113,7 +1202,8 @@ mod tests {
         let fb = FactBase::from_sheets(vec![a, b], vec![]);
         let card = fb.card("s").unwrap();
         assert_eq!(card.facts.len(), 2);
-        let rate = card.facts.iter().find(|f| f.key == "rate").unwrap();
+        let rate = card.facts.iter().find(|f| f.key == "monthly_rate").unwrap();
+        assert_eq!(rate.written_as.as_deref(), Some("rate"));
         assert_eq!(rate.sheet, "2026-02-01-b-x");
         assert_eq!(rate.value.to_string(), "635.10");
         assert_eq!(rate.note.as_deref(), Some("page 2"));
@@ -1122,7 +1212,8 @@ mod tests {
         assert_eq!(card.open_deadlines.len(), 1);
         assert_eq!(card.sheets.len(), 2);
         assert!(card.conflicts.is_empty() && card.issues.is_empty());
-        assert!(card.render_text().contains("rate = 635.10 EUR"));
+        assert!(card.render_text().contains("monthly_rate = 635.10 EUR"));
+        assert!(card.render_text().contains("; written as rate]"));
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
         assert_eq!(json["facts"][1]["value"], "635.10");
@@ -1246,7 +1337,7 @@ mod tests {
 
     fn sheet_text(id: &str, subject: &str, rate: &str) -> String {
         format!(
-            "---\nid: {id}\ntitle: T\nvault: V\ntype: letter\nsubject: {subject}\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: rate, value: {rate}, level: document}}\n---\n",
+            "---\nid: {id}\ntitle: T\nvault: V\ntype: letter\nsubject: {subject}\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: score, value: {rate}, level: document}}\n---\n",
             &id[..10]
         )
     }
@@ -1395,5 +1486,91 @@ mod tests {
         let card = fb.card("s1").unwrap();
         assert_eq!(card.issues.len(), 1);
         assert_eq!(fb.subjects()[0].issues, 1);
+    }
+
+    #[test]
+    fn data_folder_vocabulary_is_used_and_errors_are_findings() {
+        use crate::vocab::KeyReading;
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let sheet = |id: &str, key: &str, value: &str| {
+            format!(
+                "---\nid: {id}\ntitle: T\nvault: a\ntype: letter\nsubject: s1\nsubject_type: lease\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: {key}, value: {value}, unit: EUR, level: document}}\n---\n",
+                &id[..10]
+            )
+        };
+        write(
+            root,
+            "a/akten/2026-01-01-x-one.md",
+            &sheet("2026-01-01-x-one", "rate_pm", "635.11"),
+        );
+        write(
+            root,
+            "a/akten/2026-02-01-x-two.md",
+            &sheet("2026-02-01-x-two", "monthly_rate", "635.10"),
+        );
+        // Standard vocabulary: `rate_pm` is unknown, so nothing conflicts.
+        let fb = FactBase::load(root, &Config::default()).unwrap();
+        assert_eq!(fb.subject_type("s1").as_deref(), Some("lease"));
+        assert_eq!(fb.read_key("s1", "rate_pm"), KeyReading::Unknown);
+        assert_eq!(fb.canonical_key("s1", "rate_pm"), "rate_pm");
+        assert_eq!(fb.canonical_key("s1", "leasingrate"), "monthly_rate");
+        assert_eq!(fb.subject_type("nope"), None);
+        assert_eq!(fb.check().exit_code(), 0);
+        // The data folder adds the alias: now the two sheets conflict.
+        write(
+            root,
+            "_kontor/vocab.toml",
+            "[keys]\nmonthly_rate = { aliases = [\"rate_pm\"] }\n",
+        );
+        let fb = FactBase::load(root, &Config::default()).unwrap();
+        assert!(
+            fb.vocabulary()
+                .sources()
+                .iter()
+                .any(|s| s == USER_VOCAB_FILE)
+        );
+        let r = fb.check();
+        assert_eq!(r.exit_code(), 2);
+        assert!(
+            r.findings.iter().any(
+                |f| f.kind == FindingKind::Conflict && f.key.as_deref() == Some("monthly_rate")
+            )
+        );
+        assert_eq!(fb.card("s1").unwrap().facts.len(), 1);
+        // With an empty vocabulary nothing is read as an alias.
+        let plain = fb.clone().with_vocabulary(Vocabulary::empty());
+        assert_eq!(plain.card("s1").unwrap().facts.len(), 2);
+        // A malformed file: an error finding naming file and line; the standard set still applies.
+        write(
+            root,
+            "_kontor/vocab.toml",
+            "[keys]\nmonthly_rate = { aliases = [\"rate_pm\"\n",
+        );
+        let fb = FactBase::load(root, &Config::default()).unwrap();
+        let r = fb.check();
+        let e = r
+            .findings
+            .iter()
+            .find(|f| f.path.as_deref() == Some(USER_VOCAB_FILE))
+            .expect("vocab error");
+        assert_eq!(e.severity, Severity::Error);
+        assert!(
+            e.message
+                .starts_with("vocabulary file _kontor/vocab.toml, line 2: "),
+            "{}",
+            e.message
+        );
+        assert!(
+            e.message
+                .ends_with("the standard vocabulary is used until it is fixed")
+        );
+        assert_eq!(
+            fb.read_key("s1", "leasingrate"),
+            KeyReading::Alias {
+                canonical: "monthly_rate".into()
+            }
+        );
+        assert_eq!(fb.load_state(), LoadState::Ok);
     }
 }

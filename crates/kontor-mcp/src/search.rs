@@ -126,17 +126,29 @@ fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
         .iter()
         .map(|s| (s.id.as_str(), (s.doc_date, s.id.as_str())))
         .collect();
+    // Cards and findings name a fact by its canonical key; a sheet may write
+    // an alias. The result is keyed by the key as written.
+    let mut types: HashMap<&str, Option<String>> = HashMap::new();
     for s in fb.sheets() {
+        types
+            .entry(s.subject.as_str())
+            .or_insert_with(|| fb.subject_type(&s.subject));
+    }
+    let mut out: HashMap<(String, String), FactState> = HashMap::new();
+    for s in fb.sheets() {
+        let stype = types.get(s.subject.as_str()).cloned().flatten();
         for f in &s.facts {
-            let k = (s.id.clone(), f.key.clone());
-            if states.contains_key(&k) {
+            let canonical = fb.vocabulary().canonical_key(&f.key, stype.as_deref());
+            let k = (s.id.clone(), canonical.clone());
+            if let Some(st) = states.get(&k) {
+                out.insert((s.id.clone(), f.key.clone()), st.clone());
                 continue;
             }
             let mut now = false;
             let tag = if s.status == Some(Status::Superseded) {
                 " [superseded]".to_string()
             } else {
-                match current.get(&(s.subject.clone(), f.key.clone())) {
+                match current.get(&(s.subject.clone(), canonical)) {
                     Some((other, _)) if other == &s.id => " (not current)".to_string(),
                     // The same value on another sheet: still the value.
                     Some((other, value))
@@ -157,10 +169,12 @@ fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
                     None => " (not current)".to_string(),
                 }
             };
-            states.insert(k, FactState { current: now, tag });
+            let state = FactState { current: now, tag };
+            states.insert(k, state.clone());
+            out.insert((s.id.clone(), f.key.clone()), state);
         }
     }
-    states
+    out
 }
 
 /// One searchable line of a sheet.

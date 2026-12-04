@@ -148,7 +148,8 @@ use kontor_bank::{
 };
 use kontor_facts::matching::ref_tokens;
 use kontor_facts::{
-    CardFact, FactBase, FactsError, FindingKind, Level, Side, Status, SubjectCard, Value,
+    Cadence as VocabCadence, CardFact, FactBase, FactsError, FindingKind, KeyKind, Level, Side,
+    Status, SubjectCard, Value, Vocabulary,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -462,6 +463,9 @@ pub(crate) struct CardView {
     /// Values a higher-level fact beat (a user note the letter contradicts).
     pub overridden: Vec<Overridden>,
     pub bank: BankSection,
+    /// The vocabulary the card was read with; it decides which facts are payments.
+    #[serde(skip)]
+    pub vocab: Vocabulary,
 }
 
 /// A lower-level value that lost to a higher-level fact on the same key.
@@ -498,6 +502,7 @@ pub(crate) struct Resolved {
     pub overridden: Vec<Overridden>,
     pub other_refs: Vec<OtherRef>,
     pub others: Vec<OtherSubject>,
+    pub vocab: Vocabulary,
 }
 
 /// The bank as a card needs it.
@@ -593,6 +598,7 @@ pub(crate) fn resolve(fb: &FactBase, subject: &str) -> Result<Resolved, String> 
         overridden,
         other_refs,
         others,
+        vocab: fb.vocabulary().clone(),
     })
 }
 
@@ -626,7 +632,7 @@ fn other_subjects(fb: &FactBase, key: &str, other_refs: &[OtherRef]) -> Vec<Othe
             continue;
         }
         if let Ok(card) = fb.card(&o.subject) {
-            o.payments = payment_facts(&card.facts)
+            o.payments = payment_facts(&card.facts, fb.vocabulary())
                 .into_iter()
                 .filter_map(|p| p.minor.ok().map(|m| (m, p.currency)))
                 .collect();
@@ -642,6 +648,7 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         overridden,
         other_refs,
         others,
+        vocab,
     } = resolved;
     let deadlines = card
         .open_deadlines
@@ -664,7 +671,7 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         BankInput::Unavailable(error) => BankSection::Unavailable {
             error: error.clone(),
         },
-        BankInput::Open(data) => cross_check(&card, &other_refs, &others, data, as_of),
+        BankInput::Open(data) => cross_check(&card, &other_refs, &others, data, as_of, &vocab),
     };
     CardView {
         as_of,
@@ -672,6 +679,7 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         deadlines,
         overridden,
         bank,
+        vocab,
     }
 }
 
@@ -1062,8 +1070,25 @@ fn fact_flags(f: &CardFact) -> Vec<String> {
     flags
 }
 
+/// How the vocabulary classifies a key for the cross-check: `Some(cadence)`
+/// for a money key with a recurring cadence, `None` for any other known key,
+/// and no answer (outer `None`) for a key it does not know.
+fn vocab_payment(vocab: &Vocabulary, key: &str) -> Option<Option<(Cadence, bool)>> {
+    let canonical = vocab.canonical_key(key, None);
+    let def = vocab.key(&canonical)?;
+    let cadence = match (def.kind, def.cadence) {
+        (KeyKind::Money, Some(VocabCadence::Monthly)) => Cadence::Monthly,
+        (KeyKind::Money, Some(VocabCadence::Quarterly)) => Cadence::Quarterly,
+        (KeyKind::Money, Some(VocabCadence::Yearly)) => Cadence::Yearly,
+        _ => return Some(None),
+    };
+    Some(Some((cadence, canonical.ends_with("_net"))))
+}
+
 /// The card's facts that look like regular payments (see the module docs).
-pub(crate) fn payment_facts(facts: &[CardFact]) -> Vec<PaymentFact> {
+/// A key the vocabulary knows counts when it is money with a monthly,
+/// quarterly or yearly cadence; other keys go by the word rules.
+pub(crate) fn payment_facts(facts: &[CardFact], vocab: &Vocabulary) -> Vec<PaymentFact> {
     facts
         .iter()
         .filter_map(|f| {
@@ -1072,18 +1097,25 @@ pub(crate) fn payment_facts(facts: &[CardFact]) -> Vec<PaymentFact> {
             };
             let currency = currency_of(f.unit.as_deref()?)?;
             let key_words = word_tokens(&f.key);
-            if key_has_date(&f.key)
-                || key_words
-                    .iter()
-                    .any(|t| ONE_OFF_WORDS.contains(&t.as_str()))
-            {
-                return None;
-            }
             let note_words = f.note.as_deref().map(word_tokens).unwrap_or_default();
-            let key_cadence = cadence_hint(&key_words);
-            if !key_words.iter().any(|t| is_payment_word(t)) && key_cadence.is_none() {
-                return None;
-            }
+            let (key_cadence, key_net) = match vocab_payment(vocab, &f.key) {
+                Some(None) => return None,
+                Some(Some((c, net))) => (Some(c), net),
+                None => {
+                    if key_has_date(&f.key)
+                        || key_words
+                            .iter()
+                            .any(|t| ONE_OFF_WORDS.contains(&t.as_str()))
+                    {
+                        return None;
+                    }
+                    let c = cadence_hint(&key_words);
+                    if !key_words.iter().any(|t| is_payment_word(t)) && c.is_none() {
+                        return None;
+                    }
+                    (c, says_net(&key_words))
+                }
+            };
             let minor = match to_minor(d) {
                 None => Err("has more than two decimals"),
                 Some(0) => Err("is zero"),
@@ -1102,7 +1134,7 @@ pub(crate) fn payment_facts(facts: &[CardFact]) -> Vec<PaymentFact> {
                 minor,
                 currency,
                 cadence: key_cadence.or_else(|| cadence_hint(&note_words)),
-                net: says_net(&key_words) || says_net(&note_words),
+                net: key_net || says_net(&note_words),
                 competing,
                 flags: fact_flags(f),
             })
@@ -1234,10 +1266,11 @@ fn cross_check(
     others: &[OtherSubject],
     data: &BankData,
     as_of: NaiveDate,
+    vocab: &Vocabulary,
 ) -> BankSection {
     let detection = data.detection();
     let Linking { links, elsewhere } = link_series(card, other_refs, &detection.series, &data.txns);
-    let facts = payment_facts(&card.facts);
+    let facts = payment_facts(&card.facts, vocab);
     let as_of_date = Date::parse_iso(&as_of.to_string()).ok();
     let closed = subject_closed(card);
     let latest_booking = data.latest_booking().map(|d| d.to_string());
@@ -1740,7 +1773,7 @@ impl CardView {
     /// cross-check, dates, then the rest; each group by key. Indices into
     /// `card.facts`.
     fn fact_priority(&self) -> Vec<usize> {
-        let payment_keys: BTreeSet<String> = payment_facts(&self.card.facts)
+        let payment_keys: BTreeSet<String> = payment_facts(&self.card.facts, &self.vocab)
             .into_iter()
             .map(|f| f.key)
             .collect();
@@ -2134,6 +2167,7 @@ mod tests {
                 overridden: vec![],
                 other_refs: others,
                 others: c.subjects,
+                vocab: Vocabulary::standard().unwrap(),
             },
             c.as_of,
             &bank,
@@ -2182,7 +2216,8 @@ mod tests {
             text.contains("  start_date = 2025-10-01 [user]\n"),
             "{text}"
         );
-        assert!(text.contains("  sign_up_fee = unknown\n"), "{text}");
+        // The sheet writes `sign_up_fee`, an alias: the card shows the canonical key.
+        assert!(text.contains("  setup_fee = unknown\n"), "{text}");
     }
 
     #[test]
@@ -2852,7 +2887,8 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("  utilities_advance = 195.00 EUR (beats user 180.00 EUR)\n"),
+            // The sheets write `utilities_advance`, an alias of this key.
+            text.contains("  nebenkosten_vorauszahlung = 195.00 EUR (beats user 180.00 EUR)\n"),
             "{text}"
         );
         let text = view("liability-88").render_text();
@@ -2971,6 +3007,28 @@ mod tests {
     }
 
     #[test]
+    fn payment_facts_use_the_vocabulary_first() {
+        let facts = vec![
+            fact("kfz_steuer", "120", Some("EUR")),
+            fact("coverage", "100", Some("EUR")),
+            fact("monthly_rate_net", "500", Some("EUR")),
+            fact("selbstbeteiligung", "150", Some("EUR")),
+            fact("custom_rate", "10", Some("EUR")),
+        ];
+        let p = payment_facts(&facts, &Vocabulary::standard().unwrap());
+        let keys: Vec<&str> = p.iter().map(|f| f.key.as_str()).collect();
+        // Known keys: money with a recurring cadence only; unknown keys: word rules.
+        assert_eq!(keys, ["kfz_steuer", "monthly_rate_net", "custom_rate"]);
+        assert_eq!(p[0].cadence, Some(Cadence::Yearly));
+        assert!(p[1].net && !p[0].net);
+        assert_eq!(p[2].cadence, None);
+        // Without a vocabulary the word rules decide everything.
+        let p = payment_facts(&facts, &Vocabulary::empty());
+        let keys: Vec<&str> = p.iter().map(|f| f.key.as_str()).collect();
+        assert_eq!(keys, ["monthly_rate_net", "custom_rate"]);
+    }
+
+    #[test]
     fn payment_fact_heuristic() {
         let mut yearly_note = fact("premium", "160.80", Some("EUR"));
         yearly_note.note = Some("pro Jahr".into());
@@ -3006,7 +3064,7 @@ mod tests {
             fact("fee", "5.00", Some("EUR")),
             fact("jahresgebuehr", "60.00", Some("EUR")),
         ];
-        let p = payment_facts(&facts);
+        let p = payment_facts(&facts, &Vocabulary::standard().unwrap());
         let keys: Vec<&str> = p.iter().map(|f| f.key.as_str()).collect();
         assert_eq!(
             keys,
@@ -3030,7 +3088,9 @@ mod tests {
         assert_eq!(p[0].cadence, Some(Cadence::Monthly));
         assert_eq!(p[1].currency, "EUR");
         assert_eq!(p[1].cadence, Some(Cadence::Yearly));
-        assert_eq!(p[2].cadence, None);
+        // `rent_cold` is an alias of `kaltmiete`, money with a monthly cadence
+        // in the vocabulary (the word rules found no cadence in it).
+        assert_eq!(p[2].cadence, Some(Cadence::Monthly));
         assert_eq!(p[3].minor, Err("has more than two decimals"));
         assert_eq!(p[4].minor, Err("is zero"));
         assert_eq!(p[5].cadence, Some(Cadence::Monthly));
@@ -3109,9 +3169,14 @@ mod tests {
     }
 
     fn checks(card: &SubjectCard, data: &BankData) -> Vec<String> {
-        let BankSection::Checked { series, .. } =
-            cross_check(card, &[], &[], data, d("2026-12-04"))
-        else {
+        let BankSection::Checked { series, .. } = cross_check(
+            card,
+            &[],
+            &[],
+            data,
+            d("2026-12-04"),
+            &Vocabulary::standard().unwrap(),
+        ) else {
             panic!("checked expected");
         };
         series

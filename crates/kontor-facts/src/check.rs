@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::model::{Fact, Sheet};
 use crate::report::{Finding, FindingKind, Severity, Side};
+use crate::vocab::{KeyReading, Vocabulary};
 
 /// Transitive supersession over sheet ids. Sheets that sit in a supersession loop are
 /// never counted as replaced: a loop is an error, and nothing disappears because of it.
@@ -106,15 +107,58 @@ impl<'a> Supersession<'a> {
 
 pub(crate) type Candidate<'a> = (&'a Sheet, &'a Fact);
 
-/// All facts of the given sheets grouped by key.
-pub(crate) fn group_by_key<'a>(sheets: &[&'a Sheet]) -> BTreeMap<&'a str, Vec<Candidate<'a>>> {
-    let mut by_key: BTreeMap<&str, Vec<Candidate<'_>>> = BTreeMap::new();
+/// The name each written key of one subject is compared under: the canonical
+/// key for an alias of the vocabulary, else the key as written.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KeyNames {
+    renamed: HashMap<String, String>,
+}
+
+impl KeyNames {
+    /// Read every key of `sheets` with `vocab` for `subject_type`.
+    pub(crate) fn new(sheets: &[&Sheet], vocab: &Vocabulary, subject_type: Option<&str>) -> Self {
+        let mut renamed = HashMap::new();
+        for s in sheets {
+            for f in &s.facts {
+                if let KeyReading::Alias { canonical } = vocab.read_key(&f.key, subject_type) {
+                    renamed.insert(f.key.clone(), canonical);
+                }
+            }
+        }
+        KeyNames { renamed }
+    }
+
+    pub(crate) fn canonical<'a>(&'a self, key: &'a str) -> &'a str {
+        self.renamed.get(key).map_or(key, String::as_str)
+    }
+}
+
+/// All facts of the given sheets grouped by the name they are compared under.
+pub(crate) fn group_by_key<'a>(
+    sheets: &[&'a Sheet],
+    names: &KeyNames,
+) -> BTreeMap<String, Vec<Candidate<'a>>> {
+    let mut by_key: BTreeMap<String, Vec<Candidate<'_>>> = BTreeMap::new();
     for s in sheets {
         for f in &s.facts {
-            by_key.entry(f.key.as_str()).or_default().push((s, f));
+            by_key
+                .entry(names.canonical(&f.key).to_string())
+                .or_default()
+                .push((s, f));
         }
     }
     by_key
+}
+
+/// `; written as `a` and `b`` when the sides used other names than `key`.
+fn written_as(key: &str, sides: &[&Candidate<'_>]) -> String {
+    let mut names: Vec<&str> = sides.iter().map(|c| c.1.key.as_str()).collect();
+    if names.iter().all(|n| *n == key) {
+        return String::new();
+    }
+    names.dedup();
+    let quoted: Vec<String> = names.iter().map(|n| format!("`{n}`")).collect();
+    format!("; written as {}", quoted.join(" and "))
 }
 
 pub(crate) fn side(c: &Candidate<'_>) -> Side {
@@ -233,9 +277,11 @@ pub(crate) fn subject_findings(
     subject: &str,
     sheets: &[&Sheet],
     sup: &Supersession<'_>,
+    names: &KeyNames,
 ) -> Vec<Finding> {
     let mut out = Vec::new();
-    for (key, cands) in group_by_key(sheets) {
+    for (key, cands) in group_by_key(sheets, names) {
+        let key = key.as_str();
         let res = resolve_key(&cands, sup);
         let alive = &res.alive_known;
         for i in 0..alive.len() {
@@ -255,7 +301,10 @@ pub(crate) fn subject_findings(
                         key: Some(key.to_string()),
                         a: Some(side(a)),
                         b: Some(side(b)),
-                        message: "same value, but only one sheet gives a unit".to_string(),
+                        message: format!(
+                            "same value, but only one sheet gives a unit{}",
+                            written_as(key, &[a, b])
+                        ),
                     });
                     continue;
                 }
@@ -281,8 +330,9 @@ pub(crate) fn subject_findings(
                         a: Some(side(a)),
                         b: Some(side(b)),
                         message: format!(
-                            "{why}; same level ({}), no supersession; needs a decision",
-                            a.1.level
+                            "{why}; same level ({}), no supersession; needs a decision{}",
+                            a.1.level,
+                            written_as(key, &[a, b])
                         ),
                     });
                 } else {
@@ -297,8 +347,10 @@ pub(crate) fn subject_findings(
                         a: Some(side(w)),
                         b: Some(side(l)),
                         message: format!(
-                            "{why}; resolved in favour of the {} fact over the {} fact",
-                            w.1.level, l.1.level
+                            "{why}; resolved in favour of the {} fact over the {} fact{}",
+                            w.1.level,
+                            l.1.level,
+                            written_as(key, &[w, l])
                         ),
                     });
                 }
@@ -314,7 +366,10 @@ pub(crate) fn subject_findings(
                 key: Some(key.to_string()),
                 a: Some(side(u)),
                 b: Some(side(k)),
-                message: "a newer sheet says unknown; the last known value is kept".to_string(),
+                message: format!(
+                    "a newer sheet says unknown; the last known value is kept{}",
+                    written_as(key, &[u, k])
+                ),
             });
         }
     }
@@ -359,7 +414,7 @@ pub(crate) mod tests {
     fn run(sheets: &[Sheet]) -> Vec<Finding> {
         let sup = Supersession::new(sheets);
         let refs: Vec<&Sheet> = sheets.iter().collect();
-        subject_findings("s", &refs, &sup)
+        subject_findings("s", &refs, &sup, &KeyNames::default())
     }
 
     const A: &str = "2026-01-01-a-x";
@@ -490,7 +545,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         let r = resolve_key(&g["rate"], &sup);
         let w = r.winner.unwrap();
         assert_eq!(w.0.id, B);
@@ -533,7 +588,7 @@ pub(crate) mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f[0].kind, FindingKind::Conflict);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         assert_eq!(resolve_key(&g["rate"], &sup).alive_known.len(), 2);
         // Longer loop plus an outside sheet that replaces one of its members.
         let s = [
@@ -583,7 +638,7 @@ pub(crate) mod tests {
         assert_eq!(f[0].severity, Severity::Warning);
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         let r = resolve_key(&g["rate"], &sup);
         assert_eq!(r.winner.unwrap().0.id, A);
         assert_eq!(r.newer_unknown.unwrap().0.id, B);
@@ -598,7 +653,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
         let s2 = [
             sheet(A, &[], &["{key: k, value: 1, level: document}"]),
@@ -606,7 +661,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s2);
         let refs: Vec<&Sheet> = s2.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
         // Equal-level disagreement: latest wins and the other is competing.
         let s3 = [
@@ -615,7 +670,7 @@ pub(crate) mod tests {
         ];
         let sup = Supersession::new(&s3);
         let refs: Vec<&Sheet> = s3.iter().collect();
-        let g = group_by_key(&refs);
+        let g = group_by_key(&refs, &KeyNames::default());
         let r = resolve_key(&g["k"], &sup);
         assert_eq!(r.winner.unwrap().0.id, B);
         assert_eq!(r.competing.len(), 1);

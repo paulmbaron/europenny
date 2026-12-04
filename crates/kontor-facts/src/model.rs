@@ -98,43 +98,6 @@ pub struct Deadline {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
-pub enum SheetType {
-    Contract,
-    Confirmation,
-    Invoice,
-    Settlement,
-    Notice,
-    Policy,
-    Tariff,
-    Payslip,
-    Statement,
-    Tax,
-    Letter,
-}
-
-impl SheetType {
-    /// Case-insensitive.
-    pub fn parse(s: &str) -> Option<Self> {
-        Some(match s.trim().to_ascii_lowercase().as_str() {
-            "contract" => Self::Contract,
-            "confirmation" => Self::Confirmation,
-            "invoice" => Self::Invoice,
-            "settlement" => Self::Settlement,
-            "notice" => Self::Notice,
-            "policy" => Self::Policy,
-            "tariff" => Self::Tariff,
-            "payslip" => Self::Payslip,
-            "statement" => Self::Statement,
-            "tax" => Self::Tax,
-            "letter" => Self::Letter,
-            _ => return None,
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-#[non_exhaustive]
 pub enum Status {
     Open,
     Closed,
@@ -197,9 +160,15 @@ pub struct Sheet {
     pub id: String,
     pub title: String,
     pub vault: String,
+    /// The document type as written, trimmed and lowercased. Any value is
+    /// allowed; the vocabulary reads aliases and reports values outside the
+    /// standard list as information.
     #[serde(rename = "type")]
-    pub doc_type: Option<SheetType>,
+    pub doc_type: Option<String>,
     pub subject: String,
+    /// The kind of matter (`lease`, `rent`, ...), trimmed and lowercased; optional.
+    /// Decides which keys and aliases of the vocabulary apply.
+    pub subject_type: Option<String>,
     pub counterparty: String,
     pub doc_date: Option<NaiveDate>,
     pub received: Option<NaiveDate>,
