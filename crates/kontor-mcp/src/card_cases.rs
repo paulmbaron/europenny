@@ -6,6 +6,8 @@ use chrono::NaiveDate;
 use kontor_bank::{Date, Transaction, TxKind, normalize_payee};
 use kontor_facts::{CardFact, CardRef, Level, SheetRef, Side, Status, SubjectCard, Value};
 
+use crate::card::OtherSubject;
+
 /// One case.
 pub struct Case {
     pub name: &'static str,
@@ -13,6 +15,8 @@ pub struct Case {
     pub txns: Vec<Transaction>,
     /// Refs of other subjects: `(subject, key, value)`.
     pub others: Vec<(String, String, String)>,
+    /// Other subjects with their counterparties and payment facts.
+    pub subjects: Vec<OtherSubject>,
     pub as_of: NaiveDate,
 }
 
@@ -142,6 +146,7 @@ fn case(
             .iter()
             .map(|(s, k, v)| ((*s).into(), (*k).into(), (*v).into()))
             .collect(),
+        subjects: Vec::new(),
         as_of: as_of(),
     }
 }
@@ -617,6 +622,192 @@ pub fn old_change(fact_value: &str) -> Case {
     )
 }
 
+/// Another subject for a case.
+fn other(subject: &str, counterparty: &str, payments: &[i64]) -> OtherSubject {
+    OtherSubject {
+        subject: subject.into(),
+        counterparties: vec![counterparty.into()],
+        ibans: vec![],
+        payments: payments.iter().map(|m| (*m, "EUR".to_string())).collect(),
+    }
+}
+
+/// R4 A: two subjects at one payee, no refs, one series at 30.00. The card
+/// of the subject with `fee`.
+pub fn two_subjects_one_payee(subject: &str, fee: &str) -> Case {
+    let txns = monthly(
+        "2026-03",
+        9,
+        5,
+        -3_000,
+        "Gamma Telekom GmbH",
+        "DE00400000000000000040",
+        "Mobilfunk Rechnung",
+    );
+    let other_key = if subject == "phone-a" {
+        "phone-b"
+    } else {
+        "phone-a"
+    };
+    let mut c = case(
+        "R4 A two subjects at one payee",
+        card(
+            subject,
+            "Gamma Telekom GmbH",
+            &[],
+            vec![fact("monthly_fee", fee, "EUR")],
+        ),
+        txns,
+        &[],
+    );
+    c.subjects = vec![other(other_key, "Gamma Telekom GmbH", &[])];
+    c
+}
+
+/// R4 B: a bank loan whose two refs a related insurer quotes for its
+/// separate payment protection product. The bank's own instalments are
+/// booked too.
+pub fn loan_and_insurer_product() -> Case {
+    let mut txns = monthly(
+        "2026-03",
+        9,
+        30,
+        -35_000,
+        "Beispielbank AG",
+        "DE00410000000000000041",
+        "Darlehen 8800112233 Rate",
+    );
+    txns.extend(monthly(
+        "2026-03",
+        9,
+        1,
+        -1_990,
+        "Beispiel Kreditschutz Versicherung",
+        "DE00420000000000000042",
+        "Restschuldversicherung Darlehen 8800112233 Kunde 4455667",
+    ));
+    case(
+        "R4 B loan and insurer product",
+        card(
+            "loan-8800112233",
+            "Beispielbank AG",
+            &[("loan_no", "8800112233"), ("customer_no", "4455667")],
+            vec![fact("monthly_rate", "350.00", "EUR")],
+        ),
+        txns,
+        &[],
+    )
+}
+
+/// R4 B: a debt collector quoting both refs of the lease from R1.
+pub fn collector_with_both_refs() -> Case {
+    let mut c = ref_linked_lease();
+    c.txns.extend(monthly(
+        "2026-08",
+        4,
+        15,
+        -8_500,
+        "Inkasso Nord GmbH",
+        "DE00430000000000000043",
+        "Forderung Vertrag 7654321 Kennz. XX-A 1234",
+    ));
+    c.name = "R4 B collector quoting both refs";
+    c
+}
+
+/// R4 C: one booking of 110.00 that carries the refs of two policies at
+/// one insurer (80.00 and 30.00). The card of `subject`.
+pub fn combined_booking(subject: &str) -> Case {
+    let txns = monthly(
+        "2026-03",
+        9,
+        1,
+        -11_000,
+        "Beispiel Versicherung AG",
+        VERS_IBAN,
+        "Beitraege HV-1001 HP-2002",
+    );
+    let (refs, fee, other_key, other_ref, other_fee): (&[(&str, &str)], &str, &str, &str, i64) =
+        if subject == "household" {
+            (
+                &[("policy_no", "HV-1001")],
+                "80.00",
+                "liability",
+                "HP-2002",
+                3_000,
+            )
+        } else {
+            (
+                &[("policy_no", "HP-2002")],
+                "30.00",
+                "household",
+                "HV-1001",
+                8_000,
+            )
+        };
+    let mut c = case(
+        "R4 C one booking for two subjects",
+        card(
+            subject,
+            "Beispiel Versicherung AG",
+            refs,
+            vec![fact("monthly_premium", fee, "EUR")],
+        ),
+        txns,
+        &[(other_key, "policy_no", other_ref)],
+    );
+    c.subjects = vec![other(other_key, "Beispiel Versicherung AG", &[other_fee])];
+    c
+}
+
+/// R4 E: the only series at the payee carries another subject's ref.
+pub fn series_of_another_subject() -> Case {
+    let txns = monthly(
+        "2026-03",
+        9,
+        1,
+        -3_800,
+        "Beispiel Versicherung AG",
+        VERS_IBAN,
+        "Beitrag KFZ-2002",
+    );
+    case(
+        "R4 E series of another subject",
+        card(
+            "household-hv1001",
+            "Beispiel Versicherung AG",
+            &[("policy_no", "HV-1001")],
+            vec![fact("monthly_premium", "12.50", "EUR")],
+        ),
+        txns,
+        &[("car", "policy_no", "KFZ-2002")],
+    )
+}
+
+/// R4 B: a ref followed by a hyphenated suffix names another number.
+pub fn hyphen_suffix() -> Case {
+    let txns = monthly(
+        "2026-03",
+        9,
+        2,
+        -75_000,
+        "MUELLERHAUS HV",
+        "DE00310000000000000031",
+        "Miete W-0815-02",
+    );
+    case(
+        "R4 B hyphen suffix",
+        card(
+            "flat-w0815",
+            "Muellerhaus Immobilien GmbH",
+            &[("object_no", "W-0815")],
+            vec![fact("monthly_rent", "750.00", "EUR")],
+        ),
+        txns,
+        &[],
+    )
+}
+
 /// Every case, in report order.
 pub fn all() -> Vec<Case> {
     vec![
@@ -644,5 +835,13 @@ pub fn all() -> Vec<Case> {
         short_ref("MUELLERHAUS HV", true),
         old_change("1040.73"),
         old_change("874.13"),
+        two_subjects_one_payee("phone-a", "30.00"),
+        two_subjects_one_payee("phone-b", "45.00"),
+        loan_and_insurer_product(),
+        collector_with_both_refs(),
+        combined_booking("household"),
+        combined_booking("liability"),
+        series_of_another_subject(),
+        hyphen_suffix(),
     ]
 }

@@ -9,7 +9,11 @@
 //! whether the value is current, in the card's notation: the level when it
 //! is not `document` (`[user]`, `[est]`), `DISPUTED`, or why it is not the
 //! current value (`[superseded]`, `(beaten by document 195.00 EUR)`,
-//! `(replaced by <sheet>)`). Hits on values that are not current, and hits
+//! `DISPUTED (the card shows <sheet>)`, `(replaced by <newer sheet>)`,
+//! `(the card keeps the value from <sheet>)` for an `unknown` that does not
+//! erase a known value). A value equal to the card's says
+//! `(same value as <sheet>)` and counts as current. Hits on values that are
+//! not current, and hits
 //! on superseded sheets, rank below all others; then by score, recency (the
 //! sheet's document date, the payee's latest booking) and name.
 //! A later milestone replaces this with an index.
@@ -65,7 +69,8 @@ struct FactState {
 fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
     let mut states: HashMap<(String, String), FactState> = HashMap::new();
     // The current fact per (subject, key): its sheet.
-    let mut current: HashMap<(String, String), String> = HashMap::new();
+    // The current fact per (subject, key): its sheet and its value text.
+    let mut current: HashMap<(String, String), (String, String)> = HashMap::new();
     for summary in fb.subjects() {
         let Ok(card) = fb.card(&summary.subject) else {
             continue;
@@ -74,12 +79,27 @@ fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
             let mut tag = level_note_tag(f.level, None);
             if f.disputed {
                 tag.push_str(" DISPUTED");
+                // The competing values are open too, not replaced.
+                for c in &f.competing {
+                    states
+                        .entry((c.sheet.clone(), f.key.clone()))
+                        .or_insert(FactState {
+                            current: false,
+                            tag: format!(" DISPUTED (the card shows {})", f.sheet),
+                        });
+                }
             }
             states.insert(
                 (f.sheet.clone(), f.key.clone()),
                 FactState { current: true, tag },
             );
-            current.insert((card.subject.clone(), f.key.clone()), f.sheet.clone());
+            current.insert(
+                (card.subject.clone(), f.key.clone()),
+                (
+                    f.sheet.clone(),
+                    value_with_unit(&f.value, f.unit.as_deref()),
+                ),
+            );
         }
     }
     // Values a higher level beat: the loser in `b`, the winner in `a`.
@@ -100,27 +120,44 @@ fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
             ),
         });
     }
+    // Sheets in time order: document date, then id.
+    let order: HashMap<&str, (Option<chrono::NaiveDate>, &str)> = fb
+        .sheets()
+        .iter()
+        .map(|s| (s.id.as_str(), (s.doc_date, s.id.as_str())))
+        .collect();
     for s in fb.sheets() {
         for f in &s.facts {
             let k = (s.id.clone(), f.key.clone());
             if states.contains_key(&k) {
                 continue;
             }
+            let mut now = false;
             let tag = if s.status == Some(Status::Superseded) {
                 " [superseded]".to_string()
             } else {
                 match current.get(&(s.subject.clone(), f.key.clone())) {
-                    Some(other) => format!(" (replaced by {other})"),
+                    Some((other, _)) if other == &s.id => " (not current)".to_string(),
+                    // The same value on another sheet: still the value.
+                    Some((other, value))
+                        if *value == value_with_unit(&f.value, f.unit.as_deref()) =>
+                    {
+                        now = true;
+                        format!(" (same value as {other})")
+                    }
+                    // Only a newer sheet replaces a value.
+                    Some((other, _)) if order.get(other.as_str()) > order.get(s.id.as_str()) => {
+                        format!(" (replaced by {other})")
+                    }
+                    // A newer `unknown` does not erase an older known value.
+                    Some((other, _)) if f.value.is_unknown() => {
+                        format!(" (the card keeps the value from {other})")
+                    }
+                    Some((other, _)) => format!(" (not current; the card shows {other})"),
                     None => " (not current)".to_string(),
                 }
             };
-            states.insert(
-                k,
-                FactState {
-                    current: false,
-                    tag,
-                },
-            );
+            states.insert(k, FactState { current: now, tag });
         }
     }
     states
@@ -425,6 +462,78 @@ mod tests {
         s.body = body.into();
         s.facts.clear();
         s
+    }
+
+    /// A sheet of subject `water` dated `date` with one fact `fee`.
+    fn dated_sheet(date: &str, value: kontor_facts::Value) -> Sheet {
+        let mut s = sheet_with("", "Water");
+        s.id = format!("{date}-water");
+        s.subject = "water".into();
+        s.doc_date = kontor_facts::parse_iso_date(date);
+        s.status = Some(Status::Open);
+        s.facts = vec![kontor_facts::Fact {
+            key: "fee".into(),
+            unit: (!value.is_unknown()).then(|| "EUR".to_string()),
+            value,
+            level: kontor_facts::Level::Document,
+            note: None,
+        }];
+        s
+    }
+
+    #[test]
+    fn replaced_by_names_the_newer_sheet() {
+        use kontor_facts::Value;
+        let num = |v: &str| Value::Number(v.parse().unwrap());
+        // A newer sheet that supersedes the older one replaces its value:
+        // the older hit names the newer sheet.
+        let mut newer = dated_sheet("2026-06-10", num("12"));
+        newer.supersedes = vec!["2026-01-10-water".into()];
+        let fb = FactBase::from_sheets(vec![dated_sheet("2026-01-10", num("10")), newer], vec![]);
+        let (hits, _) = search(&fb, &[], &query_words("fee"), 8);
+        let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
+        assert_eq!(
+            lines,
+            [
+                "sheet [water] 2026-06-10-water: fee = 12 EUR",
+                "sheet [water] 2026-01-10-water: fee = 10 EUR (replaced by 2026-06-10-water)",
+            ],
+            "{lines:#?}"
+        );
+        // Without supersession the two values are disputed, not replaced.
+        let fb = FactBase::from_sheets(
+            vec![
+                dated_sheet("2026-01-10", num("10")),
+                dated_sheet("2026-06-10", num("12")),
+            ],
+            vec![],
+        );
+        let (hits, _) = search(&fb, &[], &query_words("fee"), 8);
+        let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
+        assert!(
+            lines.contains(&"sheet [water] 2026-01-10-water: fee = 10 EUR DISPUTED (the card shows 2026-06-10-water)".to_string()),
+            "{lines:#?}"
+        );
+        // A newer `unknown` does not replace the older value; the card keeps
+        // it, and the newer hit says so instead of claiming a replacement.
+        let fb = FactBase::from_sheets(
+            vec![
+                dated_sheet("2026-01-10", num("10")),
+                dated_sheet("2026-06-10", Value::Text("unknown".into())),
+            ],
+            vec![],
+        );
+        let (hits, _) = search(&fb, &[], &query_words("fee"), 8);
+        let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
+        eprintln!("{lines:#?}");
+        assert!(
+            lines.iter().any(|l| l.starts_with("sheet [water] 2026-06-10-water: fee = unknown (the card keeps the value from 2026-01-10-water)")),
+            "{lines:#?}"
+        );
+        assert!(
+            !lines.iter().any(|l| l.contains("replaced by")),
+            "{lines:#?}"
+        );
     }
 
     #[test]

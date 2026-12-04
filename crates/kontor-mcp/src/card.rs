@@ -22,8 +22,9 @@
 //! when it is not `document`. `beats` names a lower-level value on the same
 //! key that this fact overrides (a note the letter contradicts). All facts
 //! are shown while the card stays within [`CARD_BUDGET`] characters. Above
-//! it facts are kept in this order until the budget is used: disputed
-//! facts, facts at user or estimate level and facts that beat one, payment
+//! it facts are kept in this order until the budget is used: open questions
+//! (disputed facts and `unknown` values, always kept), facts at user or
+//! estimate level and facts that beat one, payment
 //! facts, dates, then the rest, each group by key; one line counts the
 //! facts left out. The JSON card always has all of them.
 //!
@@ -37,6 +38,12 @@
 //! and the comparison is like for like; every other case says what was found
 //! and why it was not compared.
 //!
+//! An equal amount is evidence for a link; an unequal amount is a claim only
+//! when the link is unambiguous. So `agrees` may stand on a weaker link when
+//! fact and latest booking are equal to the cent, while `MISMATCH` needs a
+//! link by equal name or IBAN with this subject the only candidate subject.
+//! Every other unequal case is `differs` or `not compared`, with the reason.
+//!
 //! ## Linking
 //! A series is linked to the subject by identity, strongly, when
 //! * `name`: its counterparty names the same party as a counterparty of the
@@ -47,14 +54,24 @@
 //!
 //! A ref of the subject (at least five letters or digits, one a digit, not
 //! an IBAN) that appears as whole tokens in the purpose of the series'
-//! latest booking decides between several series at one payee:
+//! latest booking ([`ref_in_text`]: not joined by a hyphen to more letters
+//! or digits) decides between several series at one payee:
 //! * a series linked by identity whose purpose carries a ref of this subject
 //!   belongs to it (`name, ref <key> in purpose`); when there is one, the
 //!   other series at the payee are listed but not compared;
 //! * a series whose purpose carries only another subject's ref is left out;
+//!   with no series left, the card names that subject;
+//! * a purpose that carries refs of this and other subjects is one booking
+//!   for several subjects: not compared per subject (the sum of their
+//!   payment facts is named when it is equal);
 //! * when refs do not decide, a series is compared only if it is the one
 //!   candidate left (same currency and cadence as a payment fact); with
 //!   several, none is compared.
+//!
+//! Without a deciding ref, the other subjects that are not superseded and
+//! name the same party (or carry the series IBAN) are candidates too. With
+//! several candidate subjects only an equal amount assigns the series
+//! (`agrees ... (2 subjects at this payee; assigned by equal amount)`).
 //!
 //! A series at a payee with another name (banks abbreviate and truncate
 //! payee names) is linked by refs in its purpose, strongly when a ref of
@@ -69,7 +86,8 @@
 //! compared. One long ref at an unrelated payee name is no more than that:
 //! a debt collector quotes the customer number too. The series line says
 //! how a strong ref link was made
-//! (`linked by refs contract_no, plate in purpose`).
+//! (`linked by refs contract_no, plate in purpose`). On such a link an
+//! unequal amount `differs`, never a `MISMATCH`.
 //!
 //! ## Payment facts
 //! A fact counts as a payment when its value is a number with a currency
@@ -102,9 +120,12 @@
 //!   when that change is inside the 90-day window above;
 //! * `earlier_amount`: a fact equals an older amount booked inside that
 //!   window (an amount booked only before it is a plain mismatch);
-//! * `mismatch`: none of the above; both numbers are given;
+//! * `mismatch`: none of the above, on a sole link by name or IBAN; both
+//!   numbers are given;
+//! * `differs`: none of the above, on a link by refs only; with the reason;
 //! * `not_compared`: with the reason (variable amount, possible match,
-//!   several series, no payment fact, like-for-like failure).
+//!   several series or subjects, one booking for several subjects, no
+//!   payment fact, like-for-like failure).
 //!
 //! A check on a fact that is an estimate, stated by the person, DISPUTED or
 //! on an unreviewed sheet carries that tag. A series whose next booking is
@@ -134,7 +155,7 @@ use serde::Serialize;
 
 use crate::context::{BankData, BankState, Ctx, display};
 use crate::text::{
-    contains_tokens, edit_distance, fold, money, one_line, same_party, shared_name_token, short,
+    edit_distance, fold, money, one_line, ref_in_text, same_party, shared_name_token, short,
     similar_party, timing, tokens,
 };
 
@@ -352,6 +373,11 @@ pub(crate) enum Check {
         booked_minor: i64,
         /// Why the agreeing fact is not settled: level, dispute, review.
         fact_flags: Vec<String>,
+        /// Set when the link alone would not assign the series to this
+        /// subject and the equal amount did, for example
+        /// `2 subjects at this payee; assigned by equal amount`.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        basis: Option<String>,
     },
     /// Only a competing value of a disputed fact equals it.
     AgreesWithCompeting {
@@ -377,11 +403,20 @@ pub(crate) enum Check {
         booked_minor: i64,
         fact_flags: Vec<String>,
     },
-    /// No fact equals the latest booking.
+    /// No fact equals the latest booking, and the link is unambiguous: by
+    /// equal name or IBAN, with this subject the only candidate.
     Mismatch {
         facts: Vec<FactAmount>,
         booked_minor: i64,
         fact_flags: Vec<String>,
+    },
+    /// No fact equals the latest booking, but the link is not firm enough
+    /// for a mismatch; `reason` says why. A lead to check, not a claim.
+    Differs {
+        facts: Vec<FactAmount>,
+        booked_minor: i64,
+        fact_flags: Vec<String>,
+        reason: String,
     },
     /// Nothing compared, and why.
     NotCompared { reason: String },
@@ -411,6 +446,9 @@ pub(crate) enum BankSection {
         /// Payees of series not linked whose names share most words with a
         /// counterparty of the subject (only when no series is linked).
         similar_payees: Vec<String>,
+        /// Subjects that series at this subject's payee belong to instead,
+        /// by their refs (only when no series is linked).
+        belongs_to: Vec<String>,
     },
 }
 
@@ -440,12 +478,25 @@ pub(crate) struct OtherRef {
     pub tokens: Vec<String>,
 }
 
-/// A subject's card from the facts crate, the values its facts beat and the
-/// refs of the other subjects.
+/// Another subject as the cross-check needs it: its counterparties and IBAN
+/// refs from sheets that are not superseded, and, when it has refs that can
+/// appear in a purpose, its comparable payment facts.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) struct OtherSubject {
+    pub subject: String,
+    pub counterparties: Vec<String>,
+    pub ibans: Vec<String>,
+    /// Payment facts in minor units with their currency.
+    pub payments: Vec<(i64, String)>,
+}
+
+/// A subject's card from the facts crate, the values its facts beat and
+/// what the cross-check needs to know about the other subjects.
 pub(crate) struct Resolved {
     pub card: SubjectCard,
     pub overridden: Vec<Overridden>,
     pub other_refs: Vec<OtherRef>,
+    pub others: Vec<OtherSubject>,
 }
 
 /// The bank as a card needs it.
@@ -522,7 +573,7 @@ pub(crate) fn resolve(fb: &FactBase, subject: &str) -> Result<Resolved, String> 
             })
         })
         .collect();
-    let other_refs = fb
+    let other_refs: Vec<OtherRef> = fb
         .sheets()
         .iter()
         .filter(|s| s.subject != key)
@@ -535,11 +586,52 @@ pub(crate) fn resolve(fb: &FactBase, subject: &str) -> Result<Resolved, String> 
             })
         })
         .collect();
+    let others = other_subjects(fb, &key, &other_refs);
     Ok(Resolved {
         card,
         overridden,
         other_refs,
+        others,
     })
+}
+
+/// The subjects other than `key` that have a sheet that is not superseded.
+fn other_subjects(fb: &FactBase, key: &str, other_refs: &[OtherRef]) -> Vec<OtherSubject> {
+    let mut by_subject: BTreeMap<&str, OtherSubject> = BTreeMap::new();
+    for s in fb.sheets() {
+        if s.subject == key || s.status == Some(Status::Superseded) {
+            continue;
+        }
+        let o = by_subject
+            .entry(s.subject.as_str())
+            .or_insert_with(|| OtherSubject {
+                subject: s.subject.clone(),
+                ..OtherSubject::default()
+            });
+        if !s.counterparty.trim().is_empty() && !o.counterparties.contains(&s.counterparty) {
+            o.counterparties.push(s.counterparty.clone());
+        }
+        for v in s.refs.values() {
+            if let Some(i) = iban_like(v)
+                && !o.ibans.contains(&i)
+            {
+                o.ibans.push(i);
+            }
+        }
+    }
+    // Payment facts only where a purpose may carry the subject's refs.
+    for o in by_subject.values_mut() {
+        if !other_refs.iter().any(|r| r.subject == o.subject) {
+            continue;
+        }
+        if let Ok(card) = fb.card(&o.subject) {
+            o.payments = payment_facts(&card.facts)
+                .into_iter()
+                .filter_map(|p| p.minor.ok().map(|m| (m, p.currency)))
+                .collect();
+        }
+    }
+    by_subject.into_values().collect()
 }
 
 /// Add timing to the deadlines and the bank cross-check to a card.
@@ -548,6 +640,7 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         card,
         overridden,
         other_refs,
+        others,
     } = resolved;
     let deadlines = card
         .open_deadlines
@@ -570,7 +663,7 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         BankInput::Unavailable(error) => BankSection::Unavailable {
             error: error.clone(),
         },
-        BankInput::Open(data) => cross_check(&card, &other_refs, data, as_of),
+        BankInput::Open(data) => cross_check(&card, &other_refs, &others, data, as_of),
     };
     CardView {
         as_of,
@@ -640,6 +733,17 @@ pub(crate) struct Link<'a> {
     pub strength: LinkStrength,
     /// The purpose carries a ref of this subject.
     pub own_ref: bool,
+    /// Linked by refs in the purpose only; the payee name differs.
+    pub by_refs: bool,
+    /// Other subjects whose refs the latest purpose carries as well.
+    pub ref_subjects: Vec<String>,
+}
+
+/// The links of a subject and the subjects that series at its payee
+/// belong to instead (their purpose carries only the other subject's ref).
+pub(crate) struct Linking<'a> {
+    pub links: Vec<Link<'a>>,
+    pub elsewhere: BTreeSet<String>,
 }
 
 /// Bookings whose purposes must all carry a ref for a consistent ref link:
@@ -652,22 +756,35 @@ struct PurposeRef<'a> {
     tokens: Vec<String>,
 }
 
-/// Purpose tokens of a series' bookings, latest last.
-fn purposes(s: &Series, by_id: &HashMap<&str, &Transaction>) -> Vec<Vec<String>> {
+/// Purpose texts of a series' bookings, latest last.
+fn purposes<'t>(s: &Series, by_id: &HashMap<&str, &'t Transaction>) -> Vec<&'t str> {
     s.primaries()
         .filter_map(|o| by_id.get(o.transaction_id.as_str()))
-        .map(|t| t.purpose.as_deref().map(tokens).unwrap_or_default())
+        .map(|t| t.purpose.as_deref().unwrap_or_default())
         .collect()
 }
 
+/// The other subjects whose refs `purpose` carries, leaving out refs equal
+/// to one of this subject's.
+fn ref_subjects(purpose: &str, own: &[PurposeRef<'_>], other_refs: &[OtherRef]) -> Vec<String> {
+    let found: BTreeSet<String> = other_refs
+        .iter()
+        .filter(|o| !own.iter().any(|p| p.tokens == o.tokens))
+        .filter(|o| ref_in_text(purpose, &o.tokens))
+        .map(|o| o.subject.clone())
+        .collect();
+    found.into_iter().collect()
+}
+
 /// The series that belong to the subject, with how they matched (see the
-/// module docs). Series that carry only another subject's ref are left out.
+/// module docs). Series that carry only another subject's ref are left out
+/// and their subjects named.
 pub(crate) fn link_series<'a>(
     card: &SubjectCard,
     other_refs: &[OtherRef],
     series: &'a [Series],
     txns: &[Transaction],
-) -> Vec<Link<'a>> {
+) -> Linking<'a> {
     let ibans: Vec<(&str, String)> = card
         .refs
         .iter()
@@ -689,7 +806,8 @@ pub(crate) fn link_series<'a>(
     }
     let by_id: HashMap<&str, &Transaction> = txns.iter().map(|t| (t.id.as_str(), t)).collect();
     let mut out = Vec::new();
-    let mut ref_only: Vec<(&'a Series, Vec<Vec<String>>)> = Vec::new();
+    let mut elsewhere = BTreeSet::new();
+    let mut ref_only: Vec<(&'a Series, Vec<&str>)> = Vec::new();
     for s in series {
         let identity = if card
             .counterparties
@@ -704,10 +822,10 @@ pub(crate) fn link_series<'a>(
                 .map(|(k, _)| format!("ref {k} = IBAN"))
         };
         let all = purposes(s, &by_id);
-        let latest = all.last().cloned().unwrap_or_default();
+        let latest = all.last().copied().unwrap_or_default();
         let own = in_purpose
             .iter()
-            .find(|p| contains_tokens(&latest, &p.tokens))
+            .find(|p| ref_in_text(latest, &p.tokens))
             .map(|p| p.key);
         let Some(id) = identity else {
             if own.is_some() {
@@ -715,12 +833,13 @@ pub(crate) fn link_series<'a>(
             }
             continue;
         };
-        let foreign = other_refs.iter().any(|o| {
-            contains_tokens(&latest, &o.tokens) && !in_purpose.iter().any(|p| p.tokens == o.tokens)
-        });
+        let foreign = ref_subjects(latest, &in_purpose, other_refs);
         let (how, own_ref) = match own {
             Some(k) => (format!("{id}, ref {k} in purpose"), true),
-            None if foreign => continue,
+            None if !foreign.is_empty() => {
+                elsewhere.extend(foreign);
+                continue;
+            }
             None => (id, false),
         };
         out.push(Link {
@@ -728,6 +847,8 @@ pub(crate) fn link_series<'a>(
             how,
             strength: LinkStrength::Strong,
             own_ref,
+            by_refs: false,
+            ref_subjects: if own_ref { foreign } else { Vec::new() },
         });
     }
     // Series at a payee with another name, linked only by refs in the
@@ -737,15 +858,15 @@ pub(crate) fn link_series<'a>(
         let recent = &all[all.len().saturating_sub(RECENT_PURPOSES)..];
         let consistent: Vec<&PurposeRef<'_>> = in_purpose
             .iter()
-            .filter(|p| {
-                !recent.is_empty() && recent.iter().all(|pt| contains_tokens(pt, &p.tokens))
-            })
+            .filter(|p| !recent.is_empty() && recent.iter().all(|pt| ref_in_text(pt, &p.tokens)))
             .collect();
         let shared_name = card
             .counterparties
             .iter()
             .any(|c| shared_name_token(c, &s.counterparty).is_some());
         let strong = !consistent.is_empty() && (consistent.len() >= 2 || shared_name);
+        let latest = all.last().copied().unwrap_or_default();
+        let foreign = ref_subjects(latest, &in_purpose, other_refs);
         let link = if strong {
             let keys: Vec<&str> = consistent.iter().map(|p| p.key).collect();
             let word = if keys.len() > 1 { "refs" } else { "ref" };
@@ -754,25 +875,31 @@ pub(crate) fn link_series<'a>(
                 how: format!("{word} {} in purpose", keys.join(", ")),
                 strength: LinkStrength::Strong,
                 own_ref: true,
+                by_refs: true,
+                ref_subjects: foreign,
             }
         } else {
-            let latest = all.last().cloned().unwrap_or_default();
             let key = in_purpose
                 .iter()
-                .find(|p| contains_tokens(&latest, &p.tokens))
+                .find(|p| ref_in_text(latest, &p.tokens))
                 .map_or("?", |p| p.key);
             Link {
                 series: s,
                 how: format!("ref {key} in purpose"),
                 strength: LinkStrength::Possible,
                 own_ref: true,
+                by_refs: true,
+                ref_subjects: foreign,
             }
         };
         out.push(link);
     }
     // Keep the detection's order.
     out.sort_by_key(|l| series.iter().position(|s| std::ptr::eq(s, l.series)));
-    out
+    Linking {
+        links: out,
+        elsewhere,
+    }
 }
 
 /// Words that name a recurring payment on their own.
@@ -1009,25 +1136,132 @@ fn unlike(f: &PaymentFact, s: &Series) -> Option<String> {
     }
 }
 
+/// How firmly a compared series belongs to this subject: what an unequal
+/// amount may be called.
+enum Firmness {
+    /// By equal name or IBAN, the only candidate subject: `MISMATCH`.
+    Sole,
+    /// By equal name or IBAN, but other subjects at the payee too (their
+    /// keys): only an equal amount assigns it.
+    Shared(Vec<String>),
+    /// By refs in the purpose of a payee with another name: `differs`.
+    RefsOnly,
+}
+
 /// How one linked series is treated.
 enum Plan {
-    Compare,
+    Compare(Firmness),
+    /// The purpose carries refs of these other subjects too.
+    Combined(Vec<String>),
     Skip(String),
+}
+
+/// Why a ref-only link cannot carry a mismatch.
+const REFS_ONLY_REASON: &str =
+    "linked by refs only, payee name differs - check whether this series is this contract";
+
+/// Keys of subjects, at most three, then `...`.
+fn subject_list(keys: &[String]) -> String {
+    let mut shown: Vec<&str> = keys.iter().take(3).map(String::as_str).collect();
+    if keys.len() > 3 {
+        shown.push("...");
+    }
+    shown.join(", ")
+}
+
+/// The other subjects that could own a series linked by name or IBAN: not
+/// superseded, with the same party as counterparty or the series IBAN as a
+/// ref.
+fn candidate_subjects(s: &Series, others: &[OtherSubject]) -> Vec<String> {
+    others
+        .iter()
+        .filter(|o| {
+            o.counterparties
+                .iter()
+                .any(|c| same_party(c, &s.counterparty))
+                || s.iban
+                    .as_deref()
+                    .is_some_and(|i| o.ibans.iter().any(|x| x == i))
+        })
+        .map(|o| o.subject.clone())
+        .collect()
+}
+
+/// The text for one booking that carries refs of several subjects, with the
+/// sum note when each subject has exactly one payment fact and they add up.
+fn combined_text(
+    subject: &str,
+    own: &[PaymentFact],
+    subs: &[String],
+    others: &[OtherSubject],
+    view: &SeriesView,
+) -> String {
+    let mut keys: Vec<String> = subs.to_vec();
+    keys.push(subject.to_string());
+    keys.sort();
+    let booked = view.amount_minor.saturating_abs();
+    let mut s = format!(
+        "this series carries refs of {} subjects ({}), not compared individually; booked {}",
+        keys.len(),
+        subject_list(&keys),
+        amount_text(booked, &view.currency)
+    );
+    let one = |p: &[(i64, String)]| match p {
+        [(m, c)] if *c == view.currency => Some(*m),
+        _ => None,
+    };
+    let own: Vec<(i64, String)> = own
+        .iter()
+        .filter_map(|f| f.minor.ok().map(|m| (m, f.currency.clone())))
+        .collect();
+    let mut sum = one(&own);
+    for k in subs {
+        let part = others
+            .iter()
+            .find(|o| &o.subject == k)
+            .and_then(|o| one(&o.payments));
+        sum = sum.zip(part).map(|(a, b)| a.saturating_add(b));
+    }
+    if sum == Some(booked) {
+        s.push_str("; equals the sum of their payment facts");
+    }
+    s
 }
 
 /// Link, plan and compare: the bank section of a card.
 fn cross_check(
     card: &SubjectCard,
     other_refs: &[OtherRef],
+    others: &[OtherSubject],
     data: &BankData,
     as_of: NaiveDate,
 ) -> BankSection {
     let detection = data.detection();
-    let links = link_series(card, other_refs, &detection.series, &data.txns);
+    let Linking { links, elsewhere } = link_series(card, other_refs, &detection.series, &data.txns);
     let facts = payment_facts(&card.facts);
     let as_of_date = Date::parse_iso(&as_of.to_string()).ok();
     let closed = subject_closed(card);
     let latest_booking = data.latest_booking().map(|d| d.to_string());
+    if links.is_empty() && !elsewhere.is_empty() {
+        let owners: Vec<String> = elsewhere.into_iter().collect();
+        let reason = format!(
+            "the series at this payee belongs to {}",
+            subject_list(&owners)
+        );
+        return BankSection::Checked {
+            latest_booking,
+            series: Vec::new(),
+            unchecked_facts: facts
+                .iter()
+                .map(|f| UncheckedFact {
+                    key: f.key.clone(),
+                    reason: reason.clone(),
+                })
+                .collect(),
+            similar_payees: Vec::new(),
+            belongs_to: owners,
+        };
+    }
     if links.is_empty() {
         let similar: BTreeSet<String> = detection
             .series
@@ -1050,6 +1284,7 @@ fn cross_check(
                 })
                 .collect(),
             similar_payees: similar.into_iter().take(MAX_SIMILAR).collect(),
+            belongs_to: Vec::new(),
         };
     }
 
@@ -1081,6 +1316,9 @@ fn cross_check(
             LinkStrength::Possible => {
                 Plan::Skip(format!("possible match by {}, not compared", l.how))
             }
+            LinkStrength::Strong if !l.ref_subjects.is_empty() => {
+                Plan::Combined(l.ref_subjects.clone())
+            }
             LinkStrength::Strong if decided && !l.own_ref => {
                 Plan::Skip("no ref of this subject in the purpose, not compared".to_string())
             }
@@ -1095,9 +1333,60 @@ fn cross_check(
                 };
                 Plan::Skip(format!("{} series {at}, not compared", candidates.len()))
             }
-            LinkStrength::Strong => Plan::Compare,
+            LinkStrength::Strong if l.by_refs => Plan::Compare(Firmness::RefsOnly),
+            LinkStrength::Strong => {
+                let subs = if l.own_ref {
+                    Vec::new()
+                } else {
+                    candidate_subjects(s, others)
+                };
+                if subs.is_empty() {
+                    Plan::Compare(Firmness::Sole)
+                } else {
+                    Plan::Compare(Firmness::Shared(subs))
+                }
+            }
         };
         let check = match plan {
+            Plan::Combined(subs) => {
+                let reason = combined_text(&card.subject, &facts, &subs, others, &view);
+                for f in &facts {
+                    reasons
+                        .entry(f.key.clone())
+                        .or_insert_with(|| "one booking carries refs of several subjects".into());
+                }
+                Check::NotCompared { reason }
+            }
+            Plan::Compare(firm) => {
+                let mut tried_reasons = BTreeMap::new();
+                let mut tried = BTreeSet::new();
+                let check = evaluate(
+                    s,
+                    &view,
+                    &facts,
+                    change_window_start(as_of_date),
+                    &mut tried_reasons,
+                    &mut tried,
+                );
+                let (check, keep) = settle(check, &firm, &card.subject, &view);
+                for (k, v) in tried_reasons {
+                    reasons.entry(k).or_insert(v);
+                }
+                if keep {
+                    compared.extend(tried);
+                } else if let Check::NotCompared { reason } = &check {
+                    for f in &facts {
+                        // The series line names the subjects; the fact
+                        // line keeps the reason short.
+                        let why = reason.split(", not compared").next().unwrap_or(reason);
+                        let why = why.split(" (").next().unwrap_or(why);
+                        reasons
+                            .entry(f.key.clone())
+                            .or_insert_with(|| why.to_string());
+                    }
+                }
+                check
+            }
             Plan::Skip(reason) => {
                 for f in &facts {
                     let mut why = reason.trim_end_matches(", not compared").to_string();
@@ -1115,14 +1404,6 @@ fn cross_check(
                 }
                 Check::NotCompared { reason }
             }
-            Plan::Compare => evaluate(
-                s,
-                &view,
-                &facts,
-                change_window_start(as_of_date),
-                &mut reasons,
-                &mut compared,
-            ),
         };
         let note = closed_note(closed, l.strength, &view);
         series.push(LinkedSeries {
@@ -1149,6 +1430,87 @@ fn cross_check(
         series,
         unchecked_facts,
         similar_payees: Vec::new(),
+        belongs_to: Vec::new(),
+    }
+}
+
+/// What a comparison may say given how firmly the series belongs to the
+/// subject: an equal amount stands on any link; an unequal one is a
+/// mismatch only on a sole link by name or IBAN. Returns the check and
+/// whether the facts count as compared.
+fn settle(check: Check, firm: &Firmness, subject: &str, view: &SeriesView) -> (Check, bool) {
+    let booked = view.amount_minor.saturating_abs();
+    match (firm, check) {
+        (_, c @ Check::NotCompared { .. }) => (c, false),
+        (Firmness::Sole, c) => (c, true),
+        (
+            Firmness::Shared(subs),
+            Check::Agrees {
+                keys,
+                booked_minor,
+                fact_flags,
+                ..
+            },
+        ) => (
+            Check::Agrees {
+                keys,
+                booked_minor,
+                fact_flags,
+                basis: Some(format!(
+                    "{} subjects at this payee; assigned by equal amount",
+                    subs.len() + 1
+                )),
+            },
+            true,
+        ),
+        (Firmness::Shared(subs), _) => {
+            let mut keys = subs.clone();
+            keys.push(subject.to_string());
+            keys.sort();
+            (
+                Check::NotCompared {
+                    reason: format!(
+                        "{} subjects at this payee ({}), not compared; booked {}",
+                        keys.len(),
+                        subject_list(&keys),
+                        amount_text(booked, &view.currency)
+                    ),
+                },
+                false,
+            )
+        }
+        (Firmness::RefsOnly, c @ (Check::Agrees { .. } | Check::AgreesWithCompeting { .. })) => {
+            (c, true)
+        }
+        (Firmness::RefsOnly, c) => {
+            let (facts, fact_flags) = match c {
+                Check::Mismatch {
+                    facts, fact_flags, ..
+                } => (facts, fact_flags),
+                Check::BeforeChange {
+                    key,
+                    value_minor,
+                    fact_flags,
+                    ..
+                }
+                | Check::EarlierAmount {
+                    key,
+                    value_minor,
+                    fact_flags,
+                    ..
+                } => (vec![FactAmount { key, value_minor }], fact_flags),
+                _ => (Vec::new(), Vec::new()),
+            };
+            (
+                Check::Differs {
+                    facts,
+                    booked_minor: booked,
+                    fact_flags,
+                    reason: REFS_ONLY_REASON.to_string(),
+                },
+                true,
+            )
+        }
     }
 }
 
@@ -1212,6 +1574,7 @@ fn compare(
             keys: vec![f.key.clone()],
             booked_minor: booked,
             fact_flags: f.flags.clone(),
+            basis: None,
         };
     }
     for (f, m) in facts {
@@ -1237,6 +1600,7 @@ fn compare(
                 .iter()
                 .flat_map(|(f, _)| f.flags.iter().map(|x| format!("{} {x}", f.key)))
                 .collect(),
+            basis: None,
         };
     }
     if let Some(c) = &view.change
@@ -1365,18 +1729,24 @@ fn amount_text(minor: i64, currency: &str) -> String {
     format!("{} {currency}", money(minor))
 }
 
+/// A fact that is an open question: disputed, or `unknown`.
+fn open_question(f: &CardFact) -> bool {
+    f.disputed || f.value.is_unknown() || f.newer_unknown.is_some()
+}
+
 impl CardView {
     /// The order in which facts are kept when the card is over its budget:
-    /// disputed facts, facts at user or estimate level (and facts that beat
-    /// one), payment facts of the cross-check, dates, then the rest; each
-    /// group by key. Indices into `card.facts`.
+    /// open questions (disputed facts and `unknown` values), facts at user
+    /// or estimate level (and facts that beat one), payment facts of the
+    /// cross-check, dates, then the rest; each group by key. Indices into
+    /// `card.facts`.
     fn fact_priority(&self) -> Vec<usize> {
         let payment_keys: BTreeSet<String> = payment_facts(&self.card.facts)
             .into_iter()
             .map(|f| f.key)
             .collect();
         let rank = |f: &CardFact| -> u8 {
-            if f.disputed {
+            if open_question(f) {
                 0
             } else if f.level != Level::Document || self.overridden.iter().any(|o| o.key == f.key) {
                 1
@@ -1402,7 +1772,7 @@ impl CardView {
     /// The compact text card (see the module docs for the format). All
     /// facts are shown while the card stays within [`CARD_BUDGET`]
     /// characters; above it facts are kept in [`Self::fact_priority`] order
-    /// until the budget is reached (disputed facts always), and a line says
+    /// until the budget is reached (open questions always), and a line says
     /// how many were left out.
     pub(crate) fn render_text(&self) -> String {
         let all: Vec<bool> = vec![true; self.card.facts.len()];
@@ -1415,7 +1785,7 @@ impl CardView {
         for i in self.fact_priority() {
             keep[i] = true;
             let text = self.render_with(&keep);
-            if text.chars().count() > CARD_BUDGET && !self.card.facts[i].disputed {
+            if text.chars().count() > CARD_BUDGET && !open_question(&self.card.facts[i]) {
                 break;
             }
             best = text;
@@ -1527,9 +1897,18 @@ impl CardView {
                 series,
                 unchecked_facts,
                 similar_payees,
+                belongs_to,
             } => {
                 if series.is_empty() {
-                    let _ = write!(s, "bank: no recurring series matches {cps} or the refs");
+                    if belongs_to.is_empty() {
+                        let _ = write!(s, "bank: no recurring series matches {cps} or the refs");
+                    } else {
+                        let _ = write!(
+                            s,
+                            "bank: a series at this payee belongs to {}",
+                            subject_list(belongs_to)
+                        );
+                    }
                     if !similar_payees.is_empty() {
                         let _ = write!(
                             s,
@@ -1610,8 +1989,12 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
             keys,
             booked_minor,
             fact_flags,
+            basis,
         } => {
-            let flags = flags_text(fact_flags);
+            let mut flags = flags_text(fact_flags);
+            if let Some(b) = basis {
+                let _ = write!(flags, " ({b})");
+            }
             if view.lapsed {
                 format!(
                     "agreed with the last booking on {}: {} = {}; nothing booked since{flags}",
@@ -1626,6 +2009,26 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
                     amount_text(*booked_minor, cur)
                 )
             }
+        }
+        Check::Differs {
+            facts,
+            booked_minor,
+            fact_flags,
+            reason,
+        } => {
+            let f: Vec<String> = facts
+                .iter()
+                .map(|f| format!("{} {}", f.key, money(f.value_minor)))
+                .collect();
+            let mut s = format!(
+                "differs: {} on the card, booked {}",
+                f.join(", "),
+                amount_text(*booked_minor, cur)
+            );
+            since(&mut s);
+            let _ = write!(s, "; {reason}");
+            s.push_str(&flags_text(fact_flags));
+            s
         }
         Check::AgreesWithCompeting {
             key,
@@ -1731,6 +2134,7 @@ mod tests {
                 card: c.card,
                 overridden: vec![],
                 other_refs: others,
+                others: c.subjects,
             },
             c.as_of,
             &bank,
@@ -2149,6 +2553,126 @@ mod tests {
     }
 
     #[test]
+    fn r4a_several_subjects_at_one_payee_only_an_equal_amount_assigns() {
+        let text = case_text(card_cases::two_subjects_one_payee("phone-a", "30.00"));
+        eprintln!("R4 A, 30.00:\n{text}");
+        assert!(text.contains(
+            "    agrees: monthly_fee = booked 30.00 EUR (2 subjects at this payee; assigned by equal amount)\n"
+        ), "{text}");
+        let text = case_text(card_cases::two_subjects_one_payee("phone-b", "45.00"));
+        eprintln!("R4 A, 45.00:\n{text}");
+        assert!(
+            text.contains(
+                "    2 subjects at this payee (phone-a, phone-b), not compared; booked 30.00 EUR\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("MISMATCH") && !text.contains("agrees"),
+            "{text}"
+        );
+        assert!(
+            text.ends_with("  facts not compared: monthly_fee (2 subjects at this payee)\n"),
+            "{text}"
+        );
+        // With no other subject at the payee the mismatch is a firm claim.
+        let mut c = card_cases::two_subjects_one_payee("phone-b", "45.00");
+        c.subjects.clear();
+        assert!(case_text(c).contains("MISMATCH: monthly_fee 45.00 on the card, booked 30.00 EUR"));
+    }
+
+    #[test]
+    fn r4b_ref_only_links_say_differs_never_mismatch() {
+        let text = case_text(card_cases::loan_and_insurer_product());
+        eprintln!("R4 B loan and insurer:\n{text}");
+        assert!(
+            text.contains("    agrees: monthly_rate = booked 350.00 EUR\n"),
+            "{text}"
+        );
+        assert!(text.contains(
+            "  Beispiel Kreditschutz Versicherung: monthly -19.90 EUR, collected by the payee, last 2026-11-01, next 2026-12-01 (linked by refs loan_no, customer_no in purpose)\n    differs: monthly_rate 350.00 on the card, booked 19.90 EUR; linked by refs only, payee name differs - check whether this series is this contract\n"
+        ), "{text}");
+        assert!(!text.contains("MISMATCH"), "{text}");
+        let text = case_text(card_cases::collector_with_both_refs());
+        eprintln!("R4 B collector:\n{text}");
+        assert!(
+            text.contains("    agrees: monthly_rate = booked 500.00 EUR\n"),
+            "{text}"
+        );
+        assert!(text.contains(
+            "    differs: monthly_rate 500.00 on the card, booked 85.00 EUR; linked by refs only, payee name differs - check whether this series is this contract\n"
+        ), "{text}");
+        assert!(!text.contains("MISMATCH"), "{text}");
+        // The real shape still agrees.
+        assert!(
+            case_text(card_cases::ref_linked_lease())
+                .contains("    agrees: monthly_rate = booked 500.00 EUR\n")
+        );
+        // A ref with a hyphenated suffix in the purpose is another number.
+        let text = case_text(card_cases::hyphen_suffix());
+        eprintln!("R4 B hyphen:\n{text}");
+        assert!(
+            text.contains(
+                "bank: no recurring series matches Muellerhaus Immobilien GmbH or the refs"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn r4c_one_booking_with_refs_of_two_subjects() {
+        for (subject, fee) in [("household", "80.00"), ("liability", "30.00")] {
+            let text = case_text(card_cases::combined_booking(subject));
+            eprintln!("R4 C {subject}:\n{text}");
+            assert!(
+                text.contains(&format!("  monthly_premium = {fee} EUR\n")),
+                "{text}"
+            );
+            assert!(text.contains(
+                "    this series carries refs of 2 subjects (household, liability), not compared individually; booked 110.00 EUR; equals the sum of their payment facts\n"
+            ), "{text}");
+            assert!(
+                !text.contains("MISMATCH") && !text.contains("agrees"),
+                "{text}"
+            );
+        }
+        // Without a single payment fact on the other side: no sum claim.
+        let mut c = card_cases::combined_booking("household");
+        c.subjects[0].payments.push((500, "EUR".into()));
+        let text = case_text(c);
+        assert!(
+            text.contains("not compared individually; booked 110.00 EUR\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn r4e_a_series_of_another_subject_is_named() {
+        let text = case_text(card_cases::series_of_another_subject());
+        eprintln!("R4 E:\n{text}");
+        assert!(
+            text.ends_with(
+                "bank: a series at this payee belongs to car; not compared: monthly_premium\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn r4d_unknown_values_rank_with_disputed_facts() {
+        let long = "a long free-text value that fills the line ".repeat(2);
+        let mut c = card_with_sheets(&[12, 8, 5, 3, 2], long.trim());
+        let mut unknown = card_cases::fact("zz_end_date", "1", "EUR");
+        unknown.value = Value::Text("unknown".into());
+        unknown.unit = None;
+        unknown.sheet = "2026-05-01-case-sheet-4".into();
+        c.card.facts.push(unknown);
+        let text = case_text(c);
+        assert!(text.contains("  zz_end_date = unknown\n"), "{text}");
+        assert!(text.contains("more facts (format json for all)"), "{text}");
+    }
+
+    #[test]
     fn closed_subject_with_a_payee_still_collecting_gets_a_note() {
         // The A4 card with its sheet closed: the payee still collects.
         let mut c = card_cases::debt_collector();
@@ -2547,6 +3071,7 @@ mod tests {
 
     fn links(card: &SubjectCard, data: &BankData) -> Vec<(String, String, LinkStrength)> {
         link_series(card, &[], &data.detection().series, &data.txns)
+            .links
             .into_iter()
             .map(|l| (l.series.counterparty.clone(), l.how, l.strength))
             .collect()
@@ -2585,7 +3110,8 @@ mod tests {
     }
 
     fn checks(card: &SubjectCard, data: &BankData) -> Vec<String> {
-        let BankSection::Checked { series, .. } = cross_check(card, &[], data, d("2026-12-04"))
+        let BankSection::Checked { series, .. } =
+            cross_check(card, &[], &[], data, d("2026-12-04"))
         else {
             panic!("checked expected");
         };

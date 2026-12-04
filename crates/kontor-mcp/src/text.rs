@@ -64,9 +64,41 @@ pub(crate) fn tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
-/// True when the tokens of `needle` appear next to each other, in order, in `hay`.
-pub(crate) fn contains_tokens(hay: &[String], needle: &[String]) -> bool {
-    !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
+/// True when the tokens of a ref appear next to each other in `text` as a
+/// whole: not joined by a hyphen to a letter or digit before or after it.
+/// `1234567` is in `Vertrag 1234567/02` but not in `Vertrag 1234567-02`,
+/// which names another number.
+pub(crate) fn ref_in_text(text: &str, needle: &[String]) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let chars: Vec<char> = text.to_lowercase().chars().collect();
+    // Alphanumeric runs with their char spans, as `tokens` splits them.
+    let mut spans: Vec<(String, usize, usize)> = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i].is_alphanumeric() {
+            let start = i;
+            while i < chars.len() && chars[i].is_alphanumeric() {
+                i += 1;
+            }
+            spans.push((chars[start..i].iter().collect(), start, i));
+        } else {
+            i += 1;
+        }
+    }
+    let joined = |hyphen: usize, other: usize| {
+        chars.get(hyphen) == Some(&'-') && chars.get(other).is_some_and(|c| c.is_alphanumeric())
+    };
+    spans.windows(needle.len()).any(|w| {
+        let equal = w.iter().zip(needle).all(|((t, _, _), n)| t == n);
+        let (Some(first), Some(last)) = (w.first(), w.last()) else {
+            return false;
+        };
+        let before = first.1 >= 2 && joined(first.1 - 1, first.1 - 2);
+        let after = joined(last.2, last.2 + 1);
+        equal && !before && !after
+    })
 }
 
 /// Lowercase with umlauts and sharp s spelled out: `ä` and `ae` compare equal.
@@ -235,10 +267,9 @@ mod tests {
         assert_eq!(edit_distance("", "abc"), 3);
         assert_eq!(edit_distance("kitten", "sitting"), 3);
         assert_eq!(tokens("LV-4711/0815 x"), ["lv", "4711", "0815", "x"]);
-        let hay = tokens("Leasingrate Vertrag LV-4711/0815 11/2026");
-        assert!(contains_tokens(&hay, &tokens("lv 4711")));
-        assert!(!contains_tokens(&hay, &tokens("BL-4711")));
-        assert!(!contains_tokens(&hay, &[]));
+        let hay = "Leasingrate Vertrag LV-4711/0815 11/2026";
+        assert!(ref_in_text(hay, &tokens("lv 4711")));
+        assert!(!ref_in_text(hay, &tokens("BL-4711")));
     }
 
     #[test]
@@ -284,6 +315,22 @@ mod tests {
             "Beispiel Versicherung AG"
         ));
         assert!(!similar_party("Beispiel Fitness GmbH", "Beispiel Fitness"));
+    }
+
+    #[test]
+    fn refs_in_purpose_text_are_whole() {
+        let r = tokens("1234567");
+        assert!(ref_in_text("Vertrag 1234567", &r));
+        assert!(ref_in_text("Ref. 5550001111/1234567 RATE", &r));
+        assert!(ref_in_text("Vertrag 1234567 - Rate 02", &r));
+        assert!(!ref_in_text("Vertrag 1234567-02", &r));
+        assert!(!ref_in_text("Vertrag 02-1234567", &r));
+        assert!(!ref_in_text("Vertrag 12345678", &r));
+        // A ref with its own hyphen still matches as a whole.
+        let plate = tokens("XX-A 1234");
+        assert!(ref_in_text("RATE XX-A 1234:01.12.2026", &plate));
+        assert!(!ref_in_text("RATE XX-A 1234-B", &plate));
+        assert!(!ref_in_text("anything", &[]));
     }
 
     #[test]
