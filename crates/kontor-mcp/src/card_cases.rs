@@ -520,6 +520,103 @@ pub fn unreviewed_agrees() -> Case {
     )
 }
 
+/// R1: the bank books the lessor under a shortened name; every purpose
+/// carries the contract number and the plate.
+pub fn ref_linked_lease() -> Case {
+    let txns = monthly(
+        "2026-04",
+        8,
+        1,
+        -50_000,
+        "BW Mitarbeiter Fahrzeuge",
+        "DE00300000000000000030",
+        "Ref. 5550001111/7654321 RATE XX-A 1234:01.12.2026:500,00",
+    );
+    case(
+        "R1 refs at a shortened payee name",
+        card(
+            "car-xxa1234",
+            "Beispiel-Werke Mitarbeiter-Fahrzeuge Leasing GmbH",
+            &[
+                ("lastschrift_vertrag", "7654321"),
+                ("kennzeichen", "XX-A 1234"),
+            ],
+            vec![fact("monthly_rate", "500.00", "EUR")],
+        ),
+        txns,
+        &[],
+    )
+}
+
+/// R1: one short ref at a payee that shares a distinctive name word. With
+/// `only_last`, only the latest of the bookings carries the ref; with
+/// another `payee`, no name word is shared.
+pub fn short_ref(payee: &str, only_last: bool) -> Case {
+    let mut txns = monthly(
+        "2026-03",
+        9,
+        2,
+        -75_000,
+        payee,
+        "DE00310000000000000031",
+        if only_last { "Miete" } else { "Miete W-0815" },
+    );
+    if only_last {
+        txns.push(booking(
+            "2026-12-02",
+            -75_000,
+            payee,
+            Some("DE00310000000000000031"),
+            "Miete W-0815",
+            TxKind::DirectDebit,
+        ));
+    }
+    case(
+        "R1 one short ref",
+        card(
+            "flat-w0815",
+            "Muellerhaus Immobilien GmbH",
+            &[("object_no", "W-0815")],
+            vec![fact("monthly_rent", "750.00", "EUR")],
+        ),
+        txns,
+        &[],
+    )
+}
+
+/// R3: the amount changed thirteen months ago. `fact_value` is the card's.
+pub fn old_change(fact_value: &str) -> Case {
+    let mut txns = monthly(
+        "2025-01",
+        10,
+        3,
+        -104_073,
+        "Beispiel Wasser GmbH",
+        "DE00320000000000000032",
+        "Abschlag",
+    );
+    txns.extend(monthly(
+        "2025-11",
+        13,
+        3,
+        -87_413,
+        "Beispiel Wasser GmbH",
+        "DE00320000000000000032",
+        "Abschlag",
+    ));
+    case(
+        "R3 old change",
+        card(
+            "water",
+            "Beispiel Wasser GmbH",
+            &[],
+            vec![fact("monthly_advance", fact_value, "EUR")],
+        ),
+        txns,
+        &[],
+    )
+}
+
 /// Every case, in report order.
 pub fn all() -> Vec<Case> {
     vec![
@@ -541,5 +638,11 @@ pub fn all() -> Vec<Case> {
         estimate_agrees(),
         disputed_agrees(),
         unreviewed_agrees(),
+        ref_linked_lease(),
+        short_ref("MUELLERHAUS HV", false),
+        short_ref("Hausverwaltung Nord", false),
+        short_ref("MUELLERHAUS HV", true),
+        old_change("1040.73"),
+        old_change("874.13"),
     ]
 }

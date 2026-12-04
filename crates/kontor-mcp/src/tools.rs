@@ -1402,11 +1402,14 @@ mod tests {
         assert!(!one.contains_key("occurrences"), "{one:?}");
         assert!(!json.to_string().contains("transaction_id"));
         // The latest amount and its change; a stopped series has lapsed.
-        let text = ok(&ctx, "recurring", json!({"filter": "stadtwerke"}));
+        // A change inside the 90-day window shows; an older one does not.
+        let text = ok(&ctx, "recurring", json!({"filter": "streamflix"}));
         assert!(
-            text.contains("monthly -86.00 EUR (changed from 78.00 to 86.00 EUR on 2026-"),
+            text.contains("monthly -34.99 EUR (changed from 1.00 to 34.99 EUR on 2026-10-12)"),
             "{text}"
         );
+        let text = ok(&ctx, "recurring", json!({"filter": "stadtwerke"}));
+        assert!(text.contains("monthly -86.00 EUR, obligation"), "{text}");
         let text = ok(&ctx, "recurring", json!({"filter": "Beispielblatt"}));
         assert!(text.contains(", no booking since 2026-05-"), "{text}");
         assert!(err(&ctx, "recurring", json!({"class": "bill"})).contains("class must be"));

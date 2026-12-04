@@ -158,6 +158,46 @@ pub(crate) fn same_party(a: &str, b: &str) -> bool {
     !na.is_empty() && na == nb && (la.is_empty() || lb.is_empty() || la == lb)
 }
 
+/// Words too common in payee names to tie a payee to a party on their own,
+/// folded. Short on purpose: business-type and country words only.
+const GENERIC_NAME_WORDS: &[&str] = &[
+    "leasing",
+    "bank",
+    "sparkasse",
+    "versicherung",
+    "versicherungen",
+    "service",
+    "services",
+    "deutschland",
+    "germany",
+    "europe",
+    "international",
+    "holding",
+    "gruppe",
+    "group",
+    "finance",
+    "financial",
+    "inkasso",
+];
+
+/// A distinctive name token both names share: at least five letters, not
+/// a legal form, not a [`GENERIC_NAME_WORDS`] word. Banks abbreviate and
+/// truncate payee names, so one shared distinctive word is a fair hint
+/// ("BW Mitarbeiter Fahrzeuge" and "Beispiel-Werke Mitarbeiter-Fahrzeuge
+/// Leasing GmbH" share "mitarbeiter").
+pub(crate) fn shared_name_token(a: &str, b: &str) -> Option<String> {
+    let distinctive = |name: &str| -> Vec<String> {
+        name_parts(name)
+            .0
+            .into_iter()
+            .filter(|t| t.chars().filter(|c| c.is_alphabetic()).count() >= 5)
+            .filter(|t| !GENERIC_NAME_WORDS.contains(&t.as_str()))
+            .collect()
+    };
+    let tb = distinctive(b);
+    distinctive(a).into_iter().find(|t| tb.contains(t))
+}
+
 /// True when two different party names share most of their name tokens:
 /// more than half of the longer one's.
 pub(crate) fn similar_party(a: &str, b: &str) -> bool {
@@ -244,5 +284,31 @@ mod tests {
             "Beispiel Versicherung AG"
         ));
         assert!(!similar_party("Beispiel Fitness GmbH", "Beispiel Fitness"));
+    }
+
+    #[test]
+    fn distinctive_shared_name_tokens() {
+        assert_eq!(
+            shared_name_token(
+                "BW Mitarbeiter Fahrzeuge",
+                "Beispiel-Werke Mitarbeiter-Fahrzeuge Leasing GmbH"
+            )
+            .as_deref(),
+            Some("mitarbeiter")
+        );
+        // Generic words, legal forms and short words do not count.
+        assert_eq!(
+            shared_name_token("Muster Leasing GmbH", "Other Leasing GmbH"),
+            None
+        );
+        assert_eq!(shared_name_token("ABC Bank AG", "ABC Haus AG"), None);
+        assert_eq!(
+            shared_name_token("Inkasso Nord GmbH", "Funkbeispiel GmbH"),
+            None
+        );
+        assert_eq!(
+            shared_name_token("MÜLLERHAUS HV", "Muellerhaus Verwaltung").as_deref(),
+            Some("muellerhaus")
+        );
     }
 }
