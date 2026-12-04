@@ -1520,6 +1520,74 @@ mod tests {
     }
 
     #[test]
+    fn messy_card_subscription_reports_its_current_run() {
+        let txns = crate::testutil::messy_card_subscription();
+        // 2026-10-14 is due; the grace of 7 days ends on 2026-10-21.
+        assert!(visible(&run(&txns, "2026-10-20")).is_empty());
+        let late = run(&txns, "2026-10-22");
+        assert_eq!(
+            visible(&late),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert!(late[0].message.starts_with("Streamwelt has not collected"));
+        assert_eq!(late[0].expected_date, Some(date("2026-10-14")));
+        // The late booking on 2026-10-26 pays October at the new price.
+        for as_of in ["2026-11-12", "2026-12-04"] {
+            let list = run(&txns, as_of);
+            assert_eq!(
+                visible(&list),
+                [(FindingKind::AmountChange, Severity::Warning)],
+                "{as_of}: {list:#?}"
+            );
+            assert!(
+                list[0]
+                    .message
+                    .contains("from 13.99 EUR to 15.99 EUR on 2026-10-26"),
+                "{}",
+                list[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_card_subscription_reports_a_price_change_and_a_missed_collection() {
+        let dates = monthly(2025, 12, 9, 10);
+        let txns: Vec<Transaction> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let amount = if i < 8 { -1_299 } else { -1_499 };
+                tx(d, amount, "Musikdienst", None, "")
+            })
+            .collect();
+        // Last booking 2026-09-09; October is due 2026-10-09.
+        let list = run(&txns, "2026-10-20");
+        let mut kinds = visible(&list);
+        kinds.sort();
+        let mut expected = vec![
+            (FindingKind::MissingPayment, Severity::Warning),
+            (FindingKind::AmountChange, Severity::Warning),
+        ];
+        expected.sort();
+        assert_eq!(kinds, expected, "{list:#?}");
+        let missing = list
+            .iter()
+            .find(|f| f.kind == FindingKind::MissingPayment)
+            .unwrap();
+        assert_eq!(missing.initiator, Some(Initiator::Creditor));
+        assert!(missing.message.contains("Musikdienst has not collected"));
+        let change = list
+            .iter()
+            .find(|f| f.kind == FindingKind::AmountChange)
+            .unwrap();
+        assert!(
+            change.message.contains("from 12.99 EUR to 14.99 EUR"),
+            "{}",
+            change.message
+        );
+    }
+
+    #[test]
     fn stopped_quarterly_series_stays_visible_for_three_intervals() {
         let dates = [
             "2025-01-15",

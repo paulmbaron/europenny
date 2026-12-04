@@ -75,6 +75,41 @@ pub(crate) fn monthly(year: i32, month: u8, day: u8, n: usize) -> Vec<String> {
         .collect()
 }
 
+/// A card subscription with a messy past: an old run at 17.99 and 19.99, a
+/// pause, a run at 13.99, another pause, two bookings at 18.98, a skipped
+/// month, then the current run at 13.99 from 2026-05-15 that goes up to
+/// 15.99 on 2026-10-26. No IBAN, empty purpose.
+pub(crate) fn messy_card_subscription() -> Vec<Transaction> {
+    [
+        ("2024-03-29", -1_799),
+        ("2024-04-28", -1_799),
+        ("2024-05-30", -1_999),
+        ("2024-06-29", -1_999),
+        ("2024-07-29", -1_999),
+        ("2025-02-02", -1_399),
+        ("2025-03-01", -1_399),
+        ("2025-04-01", -1_399),
+        ("2025-06-01", -1_399),
+        ("2025-06-30", -1_399),
+        ("2025-07-31", -1_399),
+        ("2025-08-31", -1_399),
+        ("2025-09-30", -1_399),
+        ("2026-02-02", -1_399),
+        ("2026-02-23", -1_898),
+        ("2026-03-23", -1_898),
+        ("2026-05-15", -1_399),
+        ("2026-06-14", -1_399),
+        ("2026-07-14", -1_399),
+        ("2026-08-14", -1_399),
+        ("2026-09-14", -1_399),
+        ("2026-10-26", -1_599),
+        ("2026-11-25", -1_599),
+    ]
+    .iter()
+    .map(|(d, a)| tx(d, *a, "Streamwelt", None, ""))
+    .collect()
+}
+
 pub(crate) fn refs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }

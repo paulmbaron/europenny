@@ -76,29 +76,37 @@
 //! that fits on its own becomes a series with a stream key (`shape:...` or
 //! `amount:...`); the rest is left alone. An amount stream needs at least 4
 //! bookings and a weekly or monthly cadence (so three equal amounts half a
-//! year apart at a busy merchant are not a series), and an amount stream of
-//! card payments is always a habit. A price change does not split a series,
+//! year apart at a busy merchant are not a series). A price change does not split a series,
 //! because the old and the new amount follow each other in time and fit one
 //! schedule together.
 //!
 //! # When the whole history does not fit
-//! When no day-based schedule fits the whole history, these are tried in
-//! order and the first that works is used:
-//! 1. split into streams (above);
-//! 2. unless most bookings are card payments, a regular core followed by
-//!    zero, one or two bookings paid off the schedule (see below). The core
-//!    is the whole history before those bookings, or a confirmed change of
-//!    payment day: the longest recent suffix (searched within the last 36
-//!    bookings) that fits a day-based schedule with at least 3 occupied
-//!    slots, starting with a booking within the cadence's median deviation
-//!    of its expected date, where the three bookings before it fit on their
-//!    own (all within tolerance) on another day: more than 3 days away for
-//!    month-based cadences, another weekday for weekly ones. That series is
-//!    the suffix and carries a confirmed [`ScheduleChange`]. A second move is
-//!    found the same way;
-//! 3. the within-month schedule over the whole history;
-//! 4. the same recent suffix without the condition on earlier bookings, so a
-//!    series that became regular lately stays alive.
+//! When no day-based schedule fits the whole history, the current run comes
+//! first and the split only after it. These are tried in order and the
+//! first that works is used:
+//! 1. a regular core followed by zero, one or two bookings paid off the
+//!    schedule (see below). The core is the whole history before those
+//!    bookings, or a confirmed change of payment day: the longest recent
+//!    suffix (searched within the last 36 bookings) that fits a day-based
+//!    schedule with at least 3 occupied slots, starting with a booking
+//!    within the cadence's median deviation of its expected date, where the
+//!    three bookings before it fit on their own (all within tolerance) on
+//!    another day: more than 3 days away for month-based cadences, another
+//!    weekday for weekly ones. That series is the suffix and carries a
+//!    confirmed [`ScheduleChange`]. A second move is found the same way;
+//! 2. unless the whole history fits the within-month schedule, the same
+//!    recent suffix without the condition on earlier bookings, so a series
+//!    that became regular lately stays alive. Amount changes inside the run
+//!    are allowed;
+//! 3. split into streams (above);
+//! 4. the within-month schedule over the whole history.
+//!
+//! Older runs are history and do not block the current one: the suffix
+//! search moves on to a shorter suffix whenever a longer one, reaching back
+//! over a pause or an earlier price regime, does not fit. When most of a
+//! group's bookings are card payments, a run in steps 1 and 2 counts only
+//! when its amounts are fixed, so random shopping at one merchant never
+//! forms a run.
 //!
 //! # Paid off the schedule
 //! For month-based day schedules, a booking outside the tolerance still pays
@@ -125,9 +133,15 @@
 //! # Obligations and habits
 //! A series is an `obligation` when most of its bookings are direct debits,
 //! transfers, standing orders or unmapped kinds, or when it is a card series
-//! with a fixed amount at a monthly or longer cadence. Everything else (card
-//! or cash spending with variable amounts, weekly card payments) is a
-//! `habit`. Habits are listed but never produce series findings.
+//! with a fixed amount at a monthly or longer cadence. A card stream found
+//! by splitting on the amount (its amount is exact by construction) is an
+//! obligation only when it is monthly and has at least 4 consecutive slots
+//! paid on the schedule with a median deviation within the cadence's limit:
+//! two subscriptions at one streaming service, or a fixed monthly charge at
+//! a marketplace among one-off purchases. Everything else (card or cash
+//! spending with variable amounts, weekly card payments, an amount stream
+//! with gaps) is a `habit`. Habits are listed but never produce series
+//! findings.
 //!
 //! # Initiator
 //! Who starts a payment: `incoming` for credits; for debits `user` when most
@@ -1170,6 +1184,16 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
         return;
     }
 
+    // A recent run that fits a schedule comes before any split: older runs
+    // are history and must not hide the current one. For card groups the
+    // run's amounts must be fixed, so random shopping stays quiet.
+    let card_like = members.iter().filter(|t| is_card_like(t)).count();
+    let fixed_only = card_like * 2 > members.len();
+    if let Some(series) = recent_run(key, members, fixed_only) {
+        out.series.push(series);
+        return;
+    }
+
     // Split into distinct streams: purpose shape first, then exact amount.
     let before = out.series.len();
     let mut taken: HashSet<&str> = HashSet::new();
@@ -1203,68 +1227,86 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
         return;
     }
 
-    let card_like = members.iter().filter(|t| is_card_like(t)).count();
-    let mostly_card = card_like * 2 > members.len();
-
-    // A regular core (the whole history, or a confirmed new payment day),
-    // possibly followed by one or two bookings off the schedule that still
-    // pay their slot.
-    if !mostly_card {
-        let n = members.len();
-        for k in 0..MIN_OCCURRENCES {
-            let Some(head) = members.get(..n - k).filter(|h| h.len() >= MIN_OCCURRENCES) else {
-                break;
-            };
-            let Some((start, fit, change)) = core_fit(head) else {
-                continue;
-            };
-            let all = members.get(start..).unwrap_or_default();
-            let fit_all = Fit::with(&dates_of(all), fit.schedule);
-            let series = build_series(key, all, &fit_all, None, change);
-            // Each trailing booking must pay its slot off the schedule; one
-            // that fits the schedule would have to pass the whole-history fit.
-            let tail_paid = members.get(n - k..).unwrap_or_default().iter().all(|t| {
-                series
-                    .occurrences
-                    .iter()
-                    .any(|o| o.transaction_id == t.id && o.off_schedule)
-            });
-            if tail_paid {
-                out.series.push(series);
-                return;
-            }
-        }
-    }
-
     // A payer who wanders within the month.
     if let Some(fit) = Fit::best_within_month(&dates).filter(accepted) {
         out.series
             .push(build_series(key, members, &fit, None, None));
-        return;
-    }
-
-    // Irregular in the past, regular lately: keep the recent part alive.
-    if !mostly_card && let Some((start, fit)) = recent_suffix(members) {
-        let suffix = members.get(start..).unwrap_or_default();
-        out.series.push(build_series(key, suffix, &fit, None, None));
     }
 }
 
+/// The current run of a group whose whole history fits no day-based
+/// schedule, tried in this order:
+/// 1. a regular core (the whole history, or a confirmed new payment day)
+///    followed by zero, one or two bookings off the schedule that still pay
+///    their slot;
+/// 2. the longest recent suffix that fits on its own, unless the whole
+///    history fits a within-month schedule (that one is used instead, after
+///    the split).
+///
+/// With `fixed_only` (card groups) a run counts only when its amounts are
+/// fixed.
+fn recent_run(key: &GroupKey, members: &[&Transaction], fixed_only: bool) -> Option<Series> {
+    let n = members.len();
+    for k in 0..MIN_OCCURRENCES {
+        let Some(head) = members.get(..n - k).filter(|h| h.len() >= MIN_OCCURRENCES) else {
+            break;
+        };
+        let Some((start, fit, change)) = core_fit(head, fixed_only) else {
+            continue;
+        };
+        let all = members.get(start..).unwrap_or_default();
+        let fit_all = Fit::with(&dates_of(all), fit.schedule);
+        let series = build_series(key, all, &fit_all, None, change);
+        // Each trailing booking must pay its slot off the schedule; one that
+        // fits the schedule would have to pass the whole-history fit.
+        let tail_paid = members.get(n - k..).unwrap_or_default().iter().all(|t| {
+            series
+                .occurrences
+                .iter()
+                .any(|o| o.transaction_id == t.id && o.off_schedule)
+        });
+        if tail_paid {
+            return Some(series);
+        }
+    }
+    if Fit::best_within_month(&dates_of(members))
+        .filter(accepted)
+        .is_some()
+    {
+        return None;
+    }
+    let (start, fit) = recent_suffix(members, fixed_only)?;
+    let suffix = members.get(start..).unwrap_or_default();
+    Some(build_series(key, suffix, &fit, None, None))
+}
+
+/// Whether the amounts of the bookings a fit assigns are fixed.
+fn fixed_amounts(members: &[&Transaction], fit: &Fit) -> bool {
+    let amounts: Vec<i64> = members
+        .iter()
+        .zip(&fit.assign)
+        .filter(|(_, a)| a.is_some())
+        .map(|(t, _)| t.amount_minor)
+        .collect();
+    classify(&amounts) == AmountKind::Fixed
+}
+
 /// The longest recent run of bookings that fits a day-based schedule on its
-/// own, starting with a booking close to its expected date.
-fn recent_suffix(members: &[&Transaction]) -> Option<(usize, Fit)> {
+/// own, starting with a booking close to its expected date (and with fixed
+/// amounts when `fixed_only`). Runs before it are not in the way: a shorter
+/// suffix is tried when a longer one does not fit.
+fn recent_suffix(members: &[&Transaction], fixed_only: bool) -> Option<(usize, Fit)> {
     let n = members.len();
     let lo = n.saturating_sub(SUFFIX_MAX).max(1);
     for start in lo..=n.saturating_sub(MIN_OCCURRENCES) {
-        let Some((fit, _)) = members
-            .get(start..)
-            .map(dates_of)
-            .and_then(|d| choose_regular(&d))
-        else {
+        let suffix = members.get(start..).unwrap_or_default();
+        let Some((fit, _)) = choose_regular(&dates_of(suffix)) else {
             continue;
         };
         let max_dev = fit.schedule.cadence.max_median_deviation();
-        if matches!(fit.assign.first(), Some(Some((_, dev))) if dev.abs() <= max_dev) {
+        let close_start =
+            matches!(fit.assign.first(), Some(Some((_, dev))) if dev.abs() <= max_dev);
+        if close_start && (!fixed_only || fixed_amounts(suffix, &fit)) {
             return Some((start, fit));
         }
     }
@@ -1273,11 +1315,16 @@ fn recent_suffix(members: &[&Transaction]) -> Option<(usize, Fit)> {
 
 /// A regular schedule for the whole of `members`, or for a recent suffix
 /// after a confirmed move of the payment day: `(start, fit, change)`.
-fn core_fit(members: &[&Transaction]) -> Option<(usize, Fit, Option<ScheduleChange>)> {
-    if let Some((fit, _)) = choose_regular(&dates_of(members)) {
+fn core_fit(
+    members: &[&Transaction],
+    fixed_only: bool,
+) -> Option<(usize, Fit, Option<ScheduleChange>)> {
+    if let Some((fit, _)) = choose_regular(&dates_of(members))
+        && (!fixed_only || fixed_amounts(members, &fit))
+    {
         return Some((0, fit, None));
     }
-    let (start, fit) = recent_suffix(members)?;
+    let (start, fit) = recent_suffix(members, fixed_only)?;
     let (prefix, suffix) = members.split_at(start);
     let change = schedule_change(prefix, suffix, &fit)?;
     Some((start, fit, Some(change)))
@@ -1434,6 +1481,34 @@ fn series_id(key: &GroupKey, stream: Option<&str>) -> String {
     }
 }
 
+/// The longest run of consecutive slots paid on the schedule whose median
+/// deviation is within the cadence's limit.
+fn regular_run(occurrences: &[Occurrence], cadence: Cadence) -> usize {
+    let mut paid: Vec<(i64, i64)> = occurrences
+        .iter()
+        .filter(|o| o.primary && !o.off_schedule)
+        .map(|o| (o.slot, o.deviation_days.abs()))
+        .collect();
+    paid.sort_unstable();
+    let regular = |run: &[(i64, i64)]| {
+        let mut devs: Vec<i64> = run.iter().map(|p| p.1).collect();
+        median(&mut devs) <= cadence.max_median_deviation()
+    };
+    let mut best = 0;
+    let mut start = 0;
+    for i in 1..=paid.len() {
+        let ends = paid.get(i).is_none_or(|p| p.0 != paid[i - 1].0 + 1);
+        if ends {
+            let run = &paid[start..i];
+            if run.len() > best && regular(run) {
+                best = run.len();
+            }
+            start = i;
+        }
+    }
+    best
+}
+
 /// 75th percentile of lateness (deviation, negative counted as 0).
 fn lateness_p75(devs: &[i64]) -> i64 {
     let mut late: Vec<i64> = devs.iter().map(|d| (*d).max(0)).collect();
@@ -1573,9 +1648,12 @@ fn build_series(
     let card_like = inliers.iter().filter(|(t, _, _)| is_card_like(t)).count();
     let mostly_card = card_like * 2 > inliers.len();
     let amount_stream = stream.as_deref().is_some_and(|s| s.starts_with("amount:"));
-    let class = if !mostly_card
-        || (!amount_stream && amount_kind == AmountKind::Fixed && cadence >= Cadence::Monthly)
-    {
+    let subscription = if amount_stream {
+        cadence == Cadence::Monthly && regular_run(&occurrences, cadence) >= MIN_AMOUNT_STREAM
+    } else {
+        amount_kind == AmountKind::Fixed && cadence >= Cadence::Monthly
+    };
+    let class = if !mostly_card || subscription {
         SeriesClass::Obligation
     } else {
         SeriesClass::Habit
@@ -2252,15 +2330,117 @@ mod tests {
             day = day.add_days(3 + i % 5);
         }
         assert!(detect_series(&txns).series.is_empty());
-        // Four monthly 9.99 card bookings inside the noise form a stream,
-        // but found only by amount it is a habit, never an obligation.
+        // Four monthly 9.99 card bookings with a skipped month inside the
+        // noise form a stream, but without four consecutive slots it is a
+        // habit.
+        let mut gapped = txns.clone();
+        for d in ["2025-03-14", "2025-04-14", "2025-06-16", "2025-07-14"] {
+            gapped.push(tx(d, -999, "Beispielmarkt", None, ""));
+        }
+        let d = detect_series(&gapped);
+        assert_eq!(d.series.len(), 1, "{:#?}", d.series);
+        assert_eq!(d.series[0].stream.as_deref(), Some("amount:-999"));
+        assert_eq!(d.series[0].class, SeriesClass::Habit);
+        // Four consecutive months on a regular day: a subscription.
         for d in monthly(2025, 3, 14, 4) {
             txns.push(tx(&d, -999, "Beispielmarkt", None, ""));
         }
         let d = detect_series(&txns);
         assert_eq!(d.series.len(), 1, "{:#?}", d.series);
         assert_eq!(d.series[0].stream.as_deref(), Some("amount:-999"));
-        assert_eq!(d.series[0].class, SeriesClass::Habit);
+        assert_eq!(d.series[0].class, SeriesClass::Obligation);
+    }
+
+    #[test]
+    fn regular_run_needs_consecutive_slots_on_a_regular_day() {
+        let occ = |slot: i64, dev: i64| Occurrence {
+            transaction_id: String::new(),
+            date: date("2026-01-01"),
+            amount_minor: -999,
+            expected_date: date("2026-01-01"),
+            deviation_days: dev,
+            primary: true,
+            off_schedule: false,
+            slot,
+        };
+        let m = Cadence::Monthly;
+        assert_eq!(regular_run(&[], m), 0);
+        let gapped = [occ(1, 0), occ(2, 1), occ(4, 0), occ(5, 0), occ(6, 2)];
+        assert_eq!(regular_run(&gapped, m), 3);
+        let wobbly = [occ(1, 9), occ(2, -8), occ(3, 10), occ(4, 0)];
+        assert_eq!(regular_run(&wobbly, m), 0);
+        let mut off = [occ(1, 0), occ(2, 0), occ(3, 0), occ(4, 0)];
+        off[2].off_schedule = true;
+        assert_eq!(regular_run(&off, m), 2);
+    }
+
+    #[test]
+    fn concurrent_card_subscriptions_at_one_payee_are_obligations() {
+        let mut txns: Vec<Transaction> = monthly(2025, 12, 3, 12)
+            .iter()
+            .map(|d| tx(d, -299, "Streamwelt", None, ""))
+            .collect();
+        txns.extend(
+            monthly(2026, 2, 19, 9)
+                .iter()
+                .map(|d| tx(d, -500, "Streamwelt", None, "")),
+        );
+        let d = detect_series(&txns);
+        assert_eq!(d.series.len(), 2, "{:#?}", d.series);
+        for s in &d.series {
+            assert_eq!(s.class, SeriesClass::Obligation, "{s:#?}");
+            assert!(
+                s.stream
+                    .as_deref()
+                    .is_some_and(|x| x.starts_with("amount:"))
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_card_charge_amid_one_off_purchases_is_an_obligation() {
+        let mut txns: Vec<Transaction> = monthly(2025, 11, 7, 13)
+            .iter()
+            .map(|d| tx(d, -4_833, "Marktplatz", None, ""))
+            .collect();
+        let mut day = date("2025-11-01");
+        for i in 0..200 {
+            txns.push(tx(&day.to_string(), -500 - 61 * i, "Marktplatz", None, ""));
+            day = day.add_days(1 + i % 3);
+        }
+        let d = detect_series(&txns);
+        assert_eq!(d.series.len(), 1, "{:#?}", d.series);
+        let s = &d.series[0];
+        assert_eq!(s.stream.as_deref(), Some("amount:-4833"));
+        assert_eq!(s.class, SeriesClass::Obligation);
+        assert_eq!(s.count, 13);
+    }
+
+    #[test]
+    fn card_subscription_with_a_messy_past_keeps_its_current_run() {
+        let all = crate::testutil::messy_card_subscription();
+        let upto = |as_of: &str| -> Vec<Transaction> {
+            all.iter()
+                .filter(|t| t.booking_date <= date(as_of))
+                .cloned()
+                .collect()
+        };
+        for as_of in ["2026-10-20", "2026-11-12", "2026-12-04"] {
+            let s = only_series(&upto(as_of));
+            assert_eq!(s.first_date, date("2026-05-15"), "{as_of}");
+            assert_eq!(s.cadence, Cadence::Monthly);
+            assert_eq!(s.class, SeriesClass::Obligation);
+            assert_eq!(s.initiator, Initiator::Creditor);
+            assert_eq!(s.amount_kind, AmountKind::Fixed);
+            assert_eq!(s.schedule_day, Some(14));
+        }
+        let s = only_series(&upto("2026-12-04"));
+        assert_eq!(s.count, 7);
+        assert_eq!(s.typical_amount_minor, -1_599);
+        assert_eq!(s.expected_next, date("2026-12-14"));
+        // The same history without the current run: nothing current fits.
+        let old: Vec<Transaction> = upto("2026-03-31");
+        assert!(detect_series(&old).series.is_empty());
     }
 
     #[test]
