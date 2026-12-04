@@ -1184,7 +1184,7 @@ mod tests {
             "2026-01-01-a-x",
             &[],
             &[
-                "{key: rate, value: 635.11, unit: EUR, level: document}",
+                "{key: leasingrate, value: 635.11, unit: EUR, level: document}",
                 "{key: ends, value: 2027-01-16, level: user}",
             ],
         );
@@ -1193,7 +1193,7 @@ mod tests {
                 "2026-02-01-b-x",
                 &["2026-01-01-a-x"],
                 &[
-                    "{key: rate, value: 635.10, unit: EUR, level: document, note: \"page 2\"}",
+                    "{key: leasingrate, value: 635.10, unit: EUR, level: document, note: \"page 2\"}",
                     "{key: ends, value: 2027-01-17, level: document}",
                 ],
             ),
@@ -1203,7 +1203,7 @@ mod tests {
         let card = fb.card("s").unwrap();
         assert_eq!(card.facts.len(), 2);
         let rate = card.facts.iter().find(|f| f.key == "monthly_rate").unwrap();
-        assert_eq!(rate.written_as.as_deref(), Some("rate"));
+        assert_eq!(rate.written_as.as_deref(), Some("leasingrate"));
         assert_eq!(rate.sheet, "2026-02-01-b-x");
         assert_eq!(rate.value.to_string(), "635.10");
         assert_eq!(rate.note.as_deref(), Some("page 2"));
@@ -1213,7 +1213,7 @@ mod tests {
         assert_eq!(card.sheets.len(), 2);
         assert!(card.conflicts.is_empty() && card.issues.is_empty());
         assert!(card.render_text().contains("monthly_rate = 635.10 EUR"));
-        assert!(card.render_text().contains("; written as rate]"));
+        assert!(card.render_text().contains("; written as leasingrate]"));
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
         assert_eq!(json["facts"][1]["value"], "635.10");

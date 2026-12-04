@@ -438,7 +438,7 @@ mod tests {
             sheet(
                 A,
                 "subject_type: insurance\n",
-                &["{key: beitrag, value: 12.90, unit: EUR, level: document}"],
+                &["{key: monatsbeitrag, value: 12.90, unit: EUR, level: document}"],
             ),
             sheet(
                 B,
@@ -455,7 +455,7 @@ mod tests {
             sheet(
                 A,
                 "subject_type: Mitgliedschaft\n",
-                &["{key: beitrag, value: 44.90, unit: EUR, level: document}"],
+                &["{key: monatsbeitrag, value: 44.90, unit: EUR, level: document}"],
             ),
             sheet(
                 B,
@@ -479,7 +479,7 @@ mod tests {
             sheet(
                 A,
                 "",
-                &["{key: beitrag, value: 44.90, unit: EUR, level: document}"],
+                &["{key: monatsbeitrag, value: 44.90, unit: EUR, level: document}"],
             ),
             sheet(
                 B,
@@ -492,8 +492,9 @@ mod tests {
         let u = of_kind(&f, FindingKind::UnknownKey);
         assert_eq!(u.len(), 1);
         assert!(
-            u[0].message
-                .contains("beitrag (could be monthly_fee or monthly_premium; set subject_type)"),
+            u[0].message.contains(
+                "monatsbeitrag (could be monthly_fee or monthly_premium; set subject_type)"
+            ),
             "{}",
             u[0].message
         );
@@ -537,7 +538,7 @@ mod tests {
             "subject_type: lease\n",
             &[
                 "{key: monthly_rate, value: 635.10, unit: EUR, level: document}",
-                "{key: finanzrate, value: 635.10, unit: EUR, level: document}",
+                "{key: contract_rate_eur, value: 635.10, unit: EUR, level: document}",
             ],
         )];
         let f = all(&s);
@@ -546,7 +547,7 @@ mod tests {
         assert_eq!(d[0].severity, Severity::Info);
         assert_eq!(
             d[0].message,
-            "possibly the same fact under two names: `finanzrate` and `monthly_rate`; if so, keep one key"
+            "possibly the same fact under two names: `contract_rate_eur` and `monthly_rate`; if so, keep one key"
         );
         // Within 1 percent, across sheets.
         let s = [

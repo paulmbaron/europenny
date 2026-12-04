@@ -776,7 +776,7 @@ mod tests {
         assert_eq!(v.subject_types().len(), 14);
         assert_eq!(v.document_types().len(), 11);
         let n = v.keys().len();
-        assert!((120..=180).contains(&n), "{n} keys");
+        assert!((120..=190).contains(&n), "{n} keys");
         // No key is fully defined in both packs: de.toml only adds aliases to core keys.
         let core: RawDoc = toml::from_str(CORE_PACK).unwrap();
         let de: RawDoc = toml::from_str(DE_PACK).unwrap();
@@ -818,6 +818,97 @@ mod tests {
         assert!(v.validate("packs/de.toml", DE_PACK).is_ok());
     }
 
+    /// The alias rule (top of both packs): no single generic word as an alias
+    /// of a fact key. A single word (no `_`) shorter than six letters must be
+    /// an established abbreviation on the allow list; longer single words
+    /// must not be on the stop list of generic words that were wrong before.
+    #[test]
+    fn fact_key_aliases_are_not_generic_words() {
+        const ABBREVIATIONS: &[&str] = &[
+            "apr", "ez", "fin", "fsa", "hkp", "hu", "idnr", "kest", "kvnr", "malo", "ote", "rsv",
+            "sf", "stkl", "tuev", "vl", "vsnr", "vwl", "zve",
+        ];
+        const STOP: &[&str] = &[
+            "amount",
+            "appointment",
+            "balance",
+            "benefit",
+            "beitrag",
+            "betriebskosten",
+            "brutto",
+            "commodity",
+            "consumption",
+            "download",
+            "downstream",
+            "einkommensteuer",
+            "erstattung",
+            "excess",
+            "fahrleistung",
+            "fahrzeug",
+            "flaeche",
+            "gehalt",
+            "gesamtbetrag",
+            "grundpreis",
+            "gutschrift",
+            "heizkosten",
+            "included",
+            "indemnity",
+            "inspektion",
+            "instalment",
+            "kontonummer",
+            "kreditrate",
+            "maturity",
+            "medium",
+            "mileage",
+            "mitgliedsbeitrag",
+            "multiplier",
+            "nebenkosten",
+            "netto",
+            "overdraft",
+            "payment",
+            "position",
+            "powertrain",
+            "prepayment",
+            "principal",
+            "probation",
+            "reading",
+            "reimbursed",
+            "salary",
+            "services",
+            "stellplatz",
+            "tariff",
+            "termin",
+            "verbrauch",
+            "vorauszahlung",
+            "zulassung",
+        ];
+        let v = std_vocab();
+        for k in v.keys() {
+            for a in &k.aliases {
+                if a.contains('_') {
+                    continue;
+                }
+                assert!(
+                    a.chars().count() >= 6 || ABBREVIATIONS.contains(&a.as_str()),
+                    "alias `{a}` of {} is a short single word; add it to the abbreviations only if it is established as a key",
+                    k.key
+                );
+                assert!(
+                    !STOP.contains(&a.as_str()),
+                    "alias `{a}` of {} is a generic word",
+                    k.key
+                );
+            }
+        }
+        // Every abbreviation on the list is in use, so the list cannot grow stale.
+        for a in ABBREVIATIONS {
+            assert!(
+                v.keys().iter().any(|k| k.aliases.iter().any(|x| x == a)),
+                "{a} is no longer an alias"
+            );
+        }
+    }
+
     #[test]
     fn kinds_and_cadences_have_names() {
         assert_eq!(KeyKind::Money.as_str(), "money");
@@ -843,7 +934,7 @@ mod tests {
             v.read_key("monthly_rate", Some("lease")),
             KeyReading::Standard
         );
-        for a in ["leasingrate", "rate", "monatsrate"] {
+        for a in ["leasingrate", "monatsrate", "monthly_payment"] {
             assert_eq!(
                 v.read_key(a, Some("lease")),
                 KeyReading::Alias {
@@ -853,6 +944,27 @@ mod tests {
             );
             assert_eq!(v.canonical_key(a, None), "monthly_rate");
         }
+        // Words that would add a cadence, net or gross, or merge a part with
+        // the whole are not aliases (the alias rule in the packs).
+        for (a, t) in [
+            ("rate", "lease"),
+            ("finanzrate", "loan"),
+            ("beitrag", "insurance"),
+            ("beitrag", "membership"),
+            ("gehalt", "employment"),
+            ("salary", "employment"),
+            ("nebenkosten", "rent"),
+            ("total", "utility"),
+            ("kontonummer", "bank_account"),
+            ("mileage", "vehicle"),
+        ] {
+            assert_eq!(v.read_key(a, Some(t)), KeyReading::Unknown, "{a} in {t}");
+        }
+        // The financing component is its own key, not the monthly rate.
+        assert_eq!(
+            v.canonical_key("finanzrate", Some("lease")),
+            "finance_rate_net"
+        );
         // A canonical key is standard in any subject type.
         assert_eq!(v.read_key("kaltmiete", Some("lease")), KeyReading::Standard);
         assert_eq!(v.read_key("no_such_key", None), KeyReading::Unknown);
@@ -866,21 +978,24 @@ mod tests {
             canonical: c.to_string(),
         };
         assert_eq!(
-            v.read_key("beitrag", Some("insurance")),
+            v.read_key("monatsbeitrag", Some("insurance")),
             alias("monthly_premium")
         );
         assert_eq!(
             v.read_key("monatsbeitrag", Some("membership")),
             alias("monthly_fee")
         );
-        match v.read_key("beitrag", None) {
+        match v.read_key("monatsbeitrag", None) {
             KeyReading::Ambiguous { candidates } => {
                 assert_eq!(candidates, ["monthly_fee", "monthly_premium"]);
             }
             other => panic!("{other:?}"),
         }
         // A freeform subject type has only the generic keys.
-        assert_eq!(v.read_key("beitrag", Some("pension")), KeyReading::Unknown);
+        assert_eq!(
+            v.read_key("monatsbeitrag", Some("pension")),
+            KeyReading::Unknown
+        );
         assert_eq!(
             v.read_key("kuendigungsfrist", Some("pension")),
             alias("notice_period")
