@@ -29,7 +29,7 @@ Dates are ISO `YYYY-MM-DD`. Amounts use a decimal point and a `unit` such as `EU
 ### Fact
 | Field | Required | Meaning |
 |---|---|---|
-| `key` | yes | Name of the fact, snake_case, unique within the sheet |
+| `key` | yes | Name of the fact, unique within the sheet. Lowercase letters, digits, `_`, `-` and `.` |
 | `value` | yes | Scalar: number, string, date or boolean |
 | `unit` | no | `EUR`, `km`, `days`, `ct/km` and so on |
 | `level` | yes | `document`, `user` or `estimate` |
