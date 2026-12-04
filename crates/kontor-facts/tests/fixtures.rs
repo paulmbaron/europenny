@@ -112,6 +112,7 @@ fn case6_overdue_and_upcoming_deadlines() {
         got,
         [
             ("2026-11-20".to_string(), true),
+            ("2026-12-08".to_string(), false),
             ("2026-12-10".to_string(), false),
             ("2026-12-15".to_string(), false),
             ("2026-12-18".to_string(), false),
@@ -156,7 +157,7 @@ fn one_sheet_per_structure_error() {
             f.kind == FindingKind::Structure
                 && f.severity == Severity::Error
                 && f.message.contains(needle)
-                && f.sheet.contains("defekt/")
+                && f.path.as_deref().is_some_and(|p| p.contains("defekt/"))
         })
     };
     assert!(structure("missing required field `counterparty`"));

@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
-use kontor_facts::{Config, FactBase};
+use kontor_facts::{Config, FactBase, FactsError};
 
 #[derive(Parser)]
 #[command(
@@ -89,12 +89,13 @@ fn exec(cli: Cli) -> Result<i32> {
             } else {
                 for s in &subjects {
                     println!(
-                        "{}  {}  sheets={} open_deadlines={} conflicts={}",
+                        "{}  {}  sheets={} open_deadlines={} conflicts={} issues={}",
                         s.subject,
                         s.counterparties.join(", "),
                         s.sheets,
                         s.open_deadlines,
-                        s.unresolved_conflicts
+                        s.unresolved_conflicts,
+                        s.issues
                     );
                 }
             }
@@ -115,35 +116,53 @@ fn exec(cli: Cli) -> Result<i32> {
             as_of,
         } => {
             let as_of = as_of.unwrap_or_else(|| chrono::Local::now().date_naive());
-            let list = load(&common)?.deadlines(as_of, within);
+            let report = load(&common)?.deadline_report(as_of, within);
             if common.json {
-                print_json(&list)?;
-            } else if list.is_empty() {
-                println!("nothing overdue or due within {within} days of {as_of}");
+                print_json(&report)?;
             } else {
-                for d in &list {
-                    println!("{}", d.render_line());
-                }
+                print!("{}", report.render_text());
             }
-            Ok(0)
+            // Unreadable sheets mean the list may be incomplete: never exit 0 on that.
+            Ok(if report.unreadable_sheets > 0 { 2 } else { 0 })
+        }
+    }
+}
+
+/// Print an error, as a JSON object when `--json` was given.
+fn report_error(json: bool, e: &anyhow::Error) {
+    let issues = match e.downcast_ref::<FactsError>() {
+        Some(FactsError::SubjectUnreadable { issues, .. }) => issues.clone(),
+        _ => Vec::new(),
+    };
+    if json {
+        let v = serde_json::json!({ "error": format!("{e:#}"), "issues": issues });
+        println!("{v}");
+    } else {
+        eprintln!("kontor facts: {e:#}");
+        for i in &issues {
+            eprintln!("  {}", i.render());
         }
     }
 }
 
 pub fn run(args: &[String]) -> i32 {
+    let json = args.iter().any(|a| a == "--json");
     let argv = std::iter::once("kontor facts".to_string()).chain(args.iter().cloned());
     let cli = match Cli::try_parse_from(argv) {
         Ok(c) => c,
+        Err(e) if e.use_stderr() => {
+            report_error(json, &anyhow::anyhow!("{}", e.render()));
+            return 2;
+        }
         Err(e) => {
-            let code = if e.use_stderr() { 2 } else { 0 };
             let _ = e.print();
-            return code;
+            return 0;
         }
     };
     match exec(cli) {
         Ok(code) => code,
         Err(e) => {
-            eprintln!("kontor facts: {e:#}");
+            report_error(json, &e);
             2
         }
     }
@@ -161,34 +180,64 @@ mod tests {
         v.iter().map(|s| s.to_string()).collect()
     }
 
+    const SHEET: &str = "---\nid: 2026-01-01-x-one\ntitle: T\nvault: a\ntype: letter\nsubject: s1\ncounterparty: C\ndoc_date: 2026-01-01\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts: []\ndeadlines:\n  - {date: 2026-12-10, what: Pay}\n---\n";
+
+    fn folder(text: &str) -> tempfile::TempDir {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let dir = tmp.path().join("a/akten");
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        std::fs::write(dir.join("2026-01-01-x-one.md"), text).expect("write");
+        tmp
+    }
+
     #[test]
     fn check_on_fixtures_exits_2() {
         assert_eq!(run(&args(&["check", &fixtures(), "--json"])), 2);
     }
 
     #[test]
-    fn subjects_card_deadlines_exit_0() {
+    fn clean_folder_exits_0_everywhere() {
+        let tmp = folder(SHEET);
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(run(&args(&["check", &p])), 0);
+        assert_eq!(run(&args(&["subjects", &p])), 0);
+        assert_eq!(run(&args(&["card", &p, "s1", "--json"])), 0);
+        assert_eq!(run(&args(&["deadlines", &p, "--as-of", "2026-12-04"])), 0);
+    }
+
+    #[test]
+    fn deadlines_exit_nonzero_when_sheets_are_unreadable() {
+        let tmp = folder(&SHEET.replace("status: open", "status: Gone"));
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(run(&args(&["deadlines", &p, "--as-of", "2026-12-04"])), 2);
+        assert_eq!(
+            run(&args(&["deadlines", &p, "--as-of", "2026-12-04", "--json"])),
+            2
+        );
+        assert_eq!(run(&args(&["check", &p])), 2);
+    }
+
+    #[test]
+    fn empty_folder_check_exits_1() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let p = tmp.path().to_string_lossy().into_owned();
+        assert_eq!(run(&args(&["check", &p])), 1);
+    }
+
+    #[test]
+    fn fixtures_subjects_and_card() {
         let f = fixtures();
         assert_eq!(run(&args(&["subjects", &f])), 0);
         assert_eq!(run(&args(&["card", &f, "lease-4711"])), 0);
-        assert_eq!(
-            run(&args(&[
-                "deadlines",
-                &f,
-                "--as-of",
-                "2026-12-04",
-                "--within",
-                "14"
-            ])),
-            0
-        );
     }
 
     #[test]
     fn bad_usage_and_unknown_subject_exit_2() {
         let f = fixtures();
         assert_eq!(run(&args(&["card", &f, "nope"])), 2);
+        assert_eq!(run(&args(&["card", &f, "nope", "--json"])), 2);
         assert_eq!(run(&args(&["bogus"])), 2);
+        assert_eq!(run(&args(&["bogus", "--json"])), 2);
         assert_eq!(run(&args(&["check", "no/such/dir"])), 2);
         assert_eq!(run(&args(&["--help"])), 0);
     }

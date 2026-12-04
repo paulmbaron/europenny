@@ -10,6 +10,7 @@ use serde::Serialize;
 /// Where a fact comes from. A higher rank beats a lower one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Level {
     Document,
     User,
@@ -41,9 +42,11 @@ impl fmt::Display for Level {
     }
 }
 
-/// A scalar fact value. Numbers are exact decimals; `635.1` equals `635.10`.
+/// A scalar fact value. Numbers are exact decimals built from the text as written;
+/// `635.1` equals `635.10`. Serialised as `{"kind": "...", "value": "..."}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Value {
     Number(Decimal),
     Text(String),
@@ -89,6 +92,7 @@ pub struct Deadline {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum SheetType {
     Contract,
     Confirmation,
@@ -104,8 +108,9 @@ pub enum SheetType {
 }
 
 impl SheetType {
+    /// Case-insensitive.
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
             "contract" => Self::Contract,
             "confirmation" => Self::Confirmation,
             "invoice" => Self::Invoice,
@@ -124,6 +129,7 @@ impl SheetType {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Status {
     Open,
     Closed,
@@ -131,19 +137,35 @@ pub enum Status {
 }
 
 impl Status {
+    /// Case-insensitive.
     pub fn parse(s: &str) -> Option<Self> {
-        Some(match s {
+        Some(match s.trim().to_ascii_lowercase().as_str() {
             "open" => Self::Open,
             "closed" => Self::Closed,
             "superseded" => Self::Superseded,
             _ => return None,
         })
     }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Status::Open => "open",
+            Status::Closed => "closed",
+            Status::Superseded => "superseded",
+        }
+    }
+}
+
+impl fmt::Display for Status {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
 }
 
 /// The person's approval: `false` (draft) or the date of review.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(untagged)]
+#[non_exhaustive]
 pub enum Reviewed {
     Draft(bool),
     On(NaiveDate),
@@ -155,21 +177,24 @@ impl Reviewed {
     }
 }
 
+/// One sheet. Sheets load leniently: a bad header field is reported as an issue and
+/// left empty (`None`, empty string or empty list); the facts and deadlines stay.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Sheet {
     pub id: String,
     pub title: String,
     pub vault: String,
     #[serde(rename = "type")]
-    pub doc_type: SheetType,
+    pub doc_type: Option<SheetType>,
     pub subject: String,
     pub counterparty: String,
-    pub doc_date: NaiveDate,
+    pub doc_date: Option<NaiveDate>,
     pub received: Option<NaiveDate>,
     pub source: Vec<String>,
     pub pages_seen: Option<String>,
+    /// Identifiers are always text, never numbers.
     pub refs: BTreeMap<String, String>,
-    pub status: Status,
+    pub status: Option<Status>,
     pub supersedes: Vec<String>,
     pub reviewed: Reviewed,
     pub generated_by: Option<String>,
@@ -185,8 +210,8 @@ pub struct Sheet {
 /// Parse settings: where sheets live and which names stand for the `user` level.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
-    pub sheets_dir: String,
-    pub user_aliases: Vec<String>,
+    sheets_dir: String,
+    user_aliases: Vec<String>,
 }
 
 impl Default for Config {
@@ -207,5 +232,13 @@ impl Config {
     pub fn with_user_alias(mut self, alias: &str) -> Self {
         self.user_aliases.push(alias.to_string());
         self
+    }
+
+    pub fn sheets_dir(&self) -> &str {
+        &self.sheets_dir
+    }
+
+    pub fn user_aliases(&self) -> &[String] {
+        &self.user_aliases
     }
 }

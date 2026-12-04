@@ -9,6 +9,7 @@ use crate::model::{Level, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
+#[non_exhaustive]
 pub enum Severity {
     Warning,
     Error,
@@ -16,13 +17,17 @@ pub enum Severity {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum FindingKind {
-    /// Missing field, id or vault mismatch, bad supersedes, duplicate key, estimate without note.
+    /// Structure problem: missing or bad field, id or vault mismatch, bad or looping
+    /// supersedes, duplicate key, estimate without note, unknown field name, nothing found.
     Structure,
-    /// Equal-level disagreement that needs a decision.
+    /// Equal-level disagreement (values or units) that needs a decision.
     Conflict,
     /// Different-level disagreement, resolved for the higher level.
     LevelResolved,
+    /// A newer sheet says `unknown` where an older one had a value.
+    UnknownReplaces,
 }
 
 /// One side of a conflict.
@@ -50,8 +55,10 @@ impl Side {
 pub struct Finding {
     pub severity: Severity,
     pub kind: FindingKind,
-    /// For structure findings the sheet path (or id if known); for conflicts the winning/first sheet id.
+    /// Sheet id (the file name stem when the id is unreadable). For conflicts, the first side.
     pub sheet: String,
+    /// Path of that sheet relative to the data folder.
+    pub path: Option<String>,
     pub subject: Option<String>,
     pub key: Option<String>,
     /// For level-resolved findings this is the winning side.
@@ -62,15 +69,18 @@ pub struct Finding {
 
 impl Finding {
     pub(crate) fn structure(
+        severity: Severity,
         sheet: &str,
+        path: &str,
         subject: Option<&str>,
         key: Option<&str>,
         msg: String,
     ) -> Self {
         Finding {
-            severity: Severity::Error,
+            severity,
             kind: FindingKind::Structure,
             sheet: sheet.to_string(),
+            path: Some(path.to_string()),
             subject: subject.map(str::to_string),
             key: key.map(str::to_string),
             a: None,
@@ -96,7 +106,11 @@ impl Finding {
                 let _ = write!(s, "{} vs {} - {}", a.render(), b.render(), self.message);
             }
             _ => {
-                let _ = write!(s, "{} - {}", self.sheet, self.message);
+                let _ = write!(s, "{}", self.sheet);
+                if let Some(p) = &self.path {
+                    let _ = write!(s, " ({p})");
+                }
+                let _ = write!(s, " - {}", self.message);
             }
         }
         s
@@ -107,7 +121,7 @@ impl Finding {
 pub struct UnreviewedSheet {
     pub id: String,
     pub subject: String,
-    pub doc_date: NaiveDate,
+    pub doc_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -151,7 +165,8 @@ impl Report {
         if !self.unreviewed.is_empty() {
             let _ = writeln!(s, "unreviewed sheets ({}):", self.unreviewed.len());
             for u in &self.unreviewed {
-                let _ = writeln!(s, "  {} [{}] {}", u.id, u.subject, u.doc_date);
+                let date = u.doc_date.map(|d| d.to_string()).unwrap_or_default();
+                let _ = writeln!(s, "  {} [{}] {}", u.id, u.subject, date);
             }
         }
         let _ = writeln!(

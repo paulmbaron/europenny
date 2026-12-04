@@ -5,9 +5,11 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use crate::model::{Fact, Sheet};
 use crate::report::{Finding, FindingKind, Severity, Side};
 
-/// Transitive supersession over sheet ids.
+/// Transitive supersession over sheet ids. Sheets that sit in a supersession loop are
+/// never counted as replaced: a loop is an error, and nothing disappears because of it.
 pub(crate) struct Supersession<'a> {
     direct: HashMap<&'a str, Vec<&'a str>>,
+    looped: HashSet<&'a str>,
 }
 
 impl<'a> Supersession<'a> {
@@ -19,11 +21,67 @@ impl<'a> Supersession<'a> {
                 .or_default()
                 .extend(s.supersedes.iter().map(String::as_str));
         }
-        Supersession { direct }
+        let mut sup = Supersession {
+            direct,
+            looped: HashSet::new(),
+        };
+        let ids: Vec<&str> = sup.direct.keys().copied().collect();
+        sup.looped = ids
+            .into_iter()
+            .filter(|id| sup.reach(id).contains(id))
+            .collect();
+        sup
     }
 
-    /// True if sheet `a` replaces sheet `b`, directly or through a chain.
+    /// Everything reachable from `a` through one or more edges.
+    fn reach(&self, a: &'a str) -> HashSet<&'a str> {
+        let mut seen: HashSet<&str> = HashSet::new();
+        let mut stack: Vec<&str> = self.direct.get(a).cloned().unwrap_or_default();
+        while let Some(cur) = stack.pop() {
+            if seen.insert(cur)
+                && let Some(next) = self.direct.get(cur)
+            {
+                stack.extend(next.iter().copied());
+            }
+        }
+        seen
+    }
+
+    /// The loops (strongly connected sets of two or more sheets), each sorted.
+    /// A sheet that supersedes only itself is reported separately.
+    pub(crate) fn loops(&self) -> Vec<Vec<String>> {
+        let mut out: Vec<Vec<String>> = Vec::new();
+        let mut done: HashSet<&str> = HashSet::new();
+        let mut ids: Vec<&str> = self.looped.iter().copied().collect();
+        ids.sort_unstable();
+        for x in ids {
+            if done.contains(x) {
+                continue;
+            }
+            let rx = self.reach(x);
+            let mut comp: Vec<&str> = rx
+                .iter()
+                .copied()
+                .filter(|y| self.looped.contains(y) && self.reach(y).contains(x))
+                .collect();
+            if !comp.contains(&x) {
+                comp.push(x);
+            }
+            comp.sort_unstable();
+            done.extend(comp.iter().copied());
+            if comp.len() > 1 {
+                out.push(comp.into_iter().map(str::to_string).collect());
+            }
+        }
+        out
+    }
+
+    /// True if sheet `a` replaces sheet `b`, directly or through a chain. The chain
+    /// never runs through a sheet that is part of a loop, and a looped sheet is never replaced.
     pub(crate) fn supersedes(&self, a: &str, b: &str) -> bool {
+        if self.looped.contains(b) {
+            return false;
+        }
         let mut seen: HashSet<&str> = HashSet::new();
         let mut stack = vec![a];
         while let Some(cur) = stack.pop() {
@@ -32,6 +90,9 @@ impl<'a> Supersession<'a> {
             }
             if let Some(next) = self.direct.get(cur) {
                 for n in next {
+                    if self.looped.contains(n) {
+                        continue;
+                    }
                     if *n == b {
                         return true;
                     }
@@ -56,7 +117,7 @@ pub(crate) fn group_by_key<'a>(sheets: &[&'a Sheet]) -> BTreeMap<&'a str, Vec<Ca
     by_key
 }
 
-fn side(c: &Candidate<'_>) -> Side {
+pub(crate) fn side(c: &Candidate<'_>) -> Side {
     Side {
         sheet: c.0.id.clone(),
         value: c.1.value.clone(),
@@ -65,67 +126,38 @@ fn side(c: &Candidate<'_>) -> Side {
     }
 }
 
-/// Conflict and level findings for the sheets of one subject.
-pub(crate) fn subject_findings(
-    subject: &str,
-    sheets: &[&Sheet],
-    sup: &Supersession<'_>,
-) -> Vec<Finding> {
-    let mut out = Vec::new();
-    for (key, cands) in group_by_key(sheets) {
-        for i in 0..cands.len() {
-            for j in (i + 1)..cands.len() {
-                let (x, y) = (&cands[i], &cands[j]);
-                if std::ptr::eq(x.0, y.0) || x.1.value == y.1.value {
-                    continue;
-                }
-                if x.1.value.is_unknown() || y.1.value.is_unknown() {
-                    continue;
-                }
-                if sup.supersedes(&x.0.id, &y.0.id) || sup.supersedes(&y.0.id, &x.0.id) {
-                    continue;
-                }
-                let (rx, ry) = (x.1.level.rank(), y.1.level.rank());
-                if rx == ry {
-                    let (a, b) = if x.0.id <= y.0.id { (x, y) } else { (y, x) };
-                    out.push(Finding {
-                        severity: Severity::Error,
-                        kind: FindingKind::Conflict,
-                        sheet: a.0.id.clone(),
-                        subject: Some(subject.to_string()),
-                        key: Some(key.to_string()),
-                        a: Some(side(a)),
-                        b: Some(side(b)),
-                        message: format!(
-                            "same level ({}), no supersession; needs a decision",
-                            a.1.level
-                        ),
-                    });
-                } else {
-                    let (w, l) = if rx > ry { (x, y) } else { (y, x) };
-                    out.push(Finding {
-                        severity: Severity::Warning,
-                        kind: FindingKind::LevelResolved,
-                        sheet: w.0.id.clone(),
-                        subject: Some(subject.to_string()),
-                        key: Some(key.to_string()),
-                        a: Some(side(w)),
-                        b: Some(side(l)),
-                        message: format!(
-                            "resolved in favour of the {} fact over the {} fact",
-                            w.1.level, l.1.level
-                        ),
-                    });
-                }
-            }
+/// Two facts agree when the values are equal and the units do not contradict. A fact
+/// without unit does not contradict one with a unit.
+fn agree(x: &Fact, y: &Fact) -> bool {
+    x.value == y.value
+        && match (&x.unit, &y.unit) {
+            (Some(a), Some(b)) => a == b,
+            _ => true,
         }
-    }
-    out
 }
 
-/// The winning fact for one key: drop facts from superseded sheets, ignore
-/// `unknown` while a known value exists, then highest level, then latest document date.
-pub(crate) fn winner<'a>(cands: &[Candidate<'a>], sup: &Supersession<'_>) -> Option<Candidate<'a>> {
+type Rank = (u8, Option<chrono::NaiveDate>, String);
+
+fn rank_of(c: &Candidate<'_>) -> Rank {
+    (c.1.level.rank(), c.0.doc_date, c.0.id.clone())
+}
+
+/// What the rules say about one key of one subject.
+pub(crate) struct KeyResolution<'a> {
+    /// The winning fact: highest level, then latest document date.
+    pub winner: Option<Candidate<'a>>,
+    /// Known facts still current for the key (not replaced by another sheet that holds the key).
+    pub alive_known: Vec<Candidate<'a>>,
+    /// Equal-level facts that disagree with the winner.
+    pub competing: Vec<Candidate<'a>>,
+    /// Set when only an `unknown` is current and the winner is the last known value.
+    pub newer_unknown: Option<Candidate<'a>>,
+}
+
+pub(crate) fn resolve_key<'a>(
+    cands: &[Candidate<'a>],
+    sup: &Supersession<'_>,
+) -> KeyResolution<'a> {
     let alive: Vec<Candidate<'a>> = cands
         .iter()
         .filter(|c| {
@@ -135,17 +167,127 @@ pub(crate) fn winner<'a>(cands: &[Candidate<'a>], sup: &Supersession<'_>) -> Opt
         })
         .copied()
         .collect();
-    let pool: Vec<Candidate<'a>> = if alive.iter().any(|c| !c.1.value.is_unknown()) {
-        alive
-            .into_iter()
-            .filter(|c| !c.1.value.is_unknown())
-            .collect()
-    } else {
-        alive
-    };
-    pool.into_iter().max_by(|a, b| {
-        (a.1.level.rank(), a.0.doc_date, &a.0.id).cmp(&(b.1.level.rank(), b.0.doc_date, &b.0.id))
-    })
+    let alive_known: Vec<Candidate<'a>> = alive
+        .iter()
+        .filter(|c| !c.1.value.is_unknown())
+        .copied()
+        .collect();
+    if let Some(w) = alive_known.iter().max_by_key(|c| rank_of(c)).copied() {
+        let competing = alive_known
+            .iter()
+            .filter(|c| {
+                !std::ptr::eq(c.0, w.0) && c.1.level.rank() == w.1.level.rank() && !agree(c.1, w.1)
+            })
+            .copied()
+            .collect();
+        return KeyResolution {
+            winner: Some(w),
+            alive_known,
+            competing,
+            newer_unknown: None,
+        };
+    }
+    let newest_unknown = alive.iter().max_by_key(|c| rank_of(c)).copied();
+    let last_known = cands
+        .iter()
+        .filter(|c| !c.1.value.is_unknown())
+        .max_by_key(|c| rank_of(c))
+        .copied();
+    match (last_known, newest_unknown) {
+        (Some(k), Some(u)) => KeyResolution {
+            winner: Some(k),
+            alive_known,
+            competing: Vec::new(),
+            newer_unknown: Some(u),
+        },
+        (None, u) => KeyResolution {
+            winner: u,
+            alive_known,
+            competing: Vec::new(),
+            newer_unknown: None,
+        },
+        (Some(k), None) => KeyResolution {
+            winner: Some(k),
+            alive_known,
+            competing: Vec::new(),
+            newer_unknown: None,
+        },
+    }
+}
+
+/// Conflict, level and unknown-replacement findings for the sheets of one subject.
+pub(crate) fn subject_findings(
+    subject: &str,
+    sheets: &[&Sheet],
+    sup: &Supersession<'_>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (key, cands) in group_by_key(sheets) {
+        let res = resolve_key(&cands, sup);
+        let alive = &res.alive_known;
+        for i in 0..alive.len() {
+            for j in (i + 1)..alive.len() {
+                let (x, y) = (&alive[i], &alive[j]);
+                if std::ptr::eq(x.0, y.0) || agree(x.1, y.1) {
+                    continue;
+                }
+                let unit_only = x.1.value == y.1.value;
+                let why = if unit_only {
+                    "same value, different units"
+                } else {
+                    "different values"
+                };
+                let (rx, ry) = (x.1.level.rank(), y.1.level.rank());
+                if rx == ry {
+                    let (a, b) = if x.0.id <= y.0.id { (x, y) } else { (y, x) };
+                    out.push(Finding {
+                        severity: Severity::Error,
+                        kind: FindingKind::Conflict,
+                        sheet: a.0.id.clone(),
+                        path: Some(a.0.path.clone()),
+                        subject: Some(subject.to_string()),
+                        key: Some(key.to_string()),
+                        a: Some(side(a)),
+                        b: Some(side(b)),
+                        message: format!(
+                            "{why}; same level ({}), no supersession; needs a decision",
+                            a.1.level
+                        ),
+                    });
+                } else {
+                    let (w, l) = if rx > ry { (x, y) } else { (y, x) };
+                    out.push(Finding {
+                        severity: Severity::Warning,
+                        kind: FindingKind::LevelResolved,
+                        sheet: w.0.id.clone(),
+                        path: Some(w.0.path.clone()),
+                        subject: Some(subject.to_string()),
+                        key: Some(key.to_string()),
+                        a: Some(side(w)),
+                        b: Some(side(l)),
+                        message: format!(
+                            "{why}; resolved in favour of the {} fact over the {} fact",
+                            w.1.level, l.1.level
+                        ),
+                    });
+                }
+            }
+        }
+        if let (Some(u), Some(k)) = (&res.newer_unknown, &res.winner) {
+            out.push(Finding {
+                severity: Severity::Warning,
+                kind: FindingKind::UnknownReplaces,
+                sheet: u.0.id.clone(),
+                path: Some(u.0.path.clone()),
+                subject: Some(subject.to_string()),
+                key: Some(key.to_string()),
+                a: Some(side(u)),
+                b: Some(side(k)),
+                message: "a newer sheet says unknown; the last known value is kept".to_string(),
+            });
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -192,20 +334,17 @@ pub(crate) mod tests {
     const A: &str = "2026-01-01-a-x";
     const B: &str = "2026-02-01-b-x";
     const C: &str = "2026-03-01-c-x";
+    const D: &str = "2026-04-01-d-x";
+
+    fn rate(v: &str) -> String {
+        format!("{{key: rate, value: {v}, unit: EUR, level: document}}")
+    }
 
     #[test]
     fn equal_levels_conflict_is_error() {
         let s = [
-            sheet(
-                A,
-                &[],
-                &["{key: rate, value: 635.11, unit: EUR, level: document}"],
-            ),
-            sheet(
-                B,
-                &[],
-                &["{key: rate, value: 635.10, unit: EUR, level: document}"],
-            ),
+            sheet(A, &[], &[&rate("635.11")]),
+            sheet(B, &[], &[&rate("635.10")]),
         ];
         let f = run(&s);
         assert_eq!(f.len(), 1);
@@ -214,21 +353,15 @@ pub(crate) mod tests {
         assert_eq!(f[0].key.as_deref(), Some("rate"));
         assert_eq!(f[0].a.as_ref().unwrap().sheet, A);
         assert_eq!(f[0].b.as_ref().unwrap().sheet, B);
+        assert_eq!(f[0].sheet, A);
+        assert_eq!(f[0].path.as_deref(), Some("v/akten/x.md"));
     }
 
     #[test]
     fn numeric_equality_is_no_conflict() {
         let s = [
-            sheet(
-                A,
-                &[],
-                &["{key: rate, value: 635.1, unit: EUR, level: document}"],
-            ),
-            sheet(
-                B,
-                &[],
-                &["{key: rate, value: 635.10, unit: EUR, level: document}"],
-            ),
+            sheet(A, &[], &[&rate("635.1")]),
+            sheet(B, &[], &[&rate("\"635.10\"")]),
         ];
         assert!(run(&s).is_empty());
     }
@@ -252,16 +385,12 @@ pub(crate) mod tests {
 
     #[test]
     fn supersession_is_silent_and_transitive() {
-        let facts = |v: &str| [format!("{{key: rate, value: {v}, level: document}}")];
-        let f1 = facts("1");
-        let f2 = facts("2");
-        let f3 = facts("3");
-        let direct = [sheet(A, &[], &[&f1[0]]), sheet(B, &[A], &[&f2[0]])];
+        let direct = [sheet(A, &[], &[&rate("1")]), sheet(B, &[A], &[&rate("2")])];
         assert!(run(&direct).is_empty());
         let chain = [
-            sheet(A, &[], &[&f1[0]]),
+            sheet(A, &[], &[&rate("1")]),
             sheet(B, &[A], &["{key: other, value: 1, level: document}"]),
-            sheet(C, &[B], &[&f3[0]]),
+            sheet(C, &[B], &[&rate("3")]),
         ];
         assert!(run(&chain).is_empty());
         let sup = Supersession::new(&chain);
@@ -279,11 +408,109 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn supersession_cycle_terminates() {
-        let s = [sheet(A, &[B], &[]), sheet(B, &[A], &[])];
+    fn units_conflict() {
+        let s = [
+            sheet(
+                A,
+                &[],
+                &["{key: k, value: 100, unit: EUR, level: document}"],
+            ),
+            sheet(
+                B,
+                &[],
+                &["{key: k, value: 100, unit: CHF, level: document}"],
+            ),
+        ];
+        let f = run(&s);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FindingKind::Conflict);
+        assert!(f[0].message.contains("different units"));
+        let s = [
+            sheet(
+                A,
+                &[],
+                &["{key: k, value: 12, unit: months, level: document}"],
+            ),
+            sheet(B, &[], &["{key: k, value: 12, unit: years, level: user}"]),
+        ];
+        assert_eq!(run(&s)[0].kind, FindingKind::LevelResolved);
+        // A missing unit does not contradict a unit.
+        let s = [
+            sheet(A, &[], &["{key: k, value: 12, level: document}"]),
+            sheet(
+                B,
+                &[],
+                &["{key: k, value: 12, unit: months, level: document}"],
+            ),
+        ];
+        assert!(run(&s).is_empty());
+    }
+
+    #[test]
+    fn supersession_loops_are_detected_and_replace_nothing() {
+        let s = [sheet(A, &[B], &[&rate("1")]), sheet(B, &[A], &[&rate("2")])];
         let sup = Supersession::new(&s);
-        assert!(sup.supersedes(A, B));
-        assert!(!sup.supersedes(A, C));
+        assert!(!sup.supersedes(A, B) && !sup.supersedes(B, A));
+        assert_eq!(sup.loops(), vec![vec![A.to_string(), B.to_string()]]);
+        // Both values stay current, so the disagreement is reported, not hidden.
+        let f = run(&s);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FindingKind::Conflict);
+        let refs: Vec<&Sheet> = s.iter().collect();
+        let g = group_by_key(&refs);
+        assert_eq!(resolve_key(&g["rate"], &sup).alive_known.len(), 2);
+        // Longer loop plus an outside sheet that replaces one of its members.
+        let s = [
+            sheet(A, &[C], &[&rate("1")]),
+            sheet(B, &[A], &[&rate("2")]),
+            sheet(C, &[B], &[&rate("3")]),
+            sheet(D, &[A], &[&rate("4")]),
+        ];
+        let sup = Supersession::new(&s);
+        assert_eq!(sup.loops().len(), 1);
+        assert_eq!(sup.loops()[0].len(), 3);
+        assert!(!sup.supersedes(D, A));
+        // A sheet that supersedes only itself is a loop of one: replaces nothing.
+        let s = [sheet(A, &[A], &[&rate("1")])];
+        let sup = Supersession::new(&s);
+        assert!(sup.loops().is_empty());
+        assert!(!sup.supersedes(A, A));
+    }
+
+    #[test]
+    fn replaced_values_are_not_compared() {
+        // A and B disagree but C replaces both.
+        let s = [
+            sheet(A, &[], &[&rate("1")]),
+            sheet(B, &[], &[&rate("2")]),
+            sheet(C, &[A, B], &[&rate("3")]),
+        ];
+        assert!(run(&s).is_empty());
+        // A replaced value is not reported against a current one.
+        let s = [
+            sheet(A, &[], &[&rate("1")]),
+            sheet(B, &[], &[&rate("3")]),
+            sheet(C, &[A], &[&rate("3")]),
+        ];
+        assert!(run(&s).is_empty());
+    }
+
+    #[test]
+    fn newer_unknown_keeps_last_known_and_warns() {
+        let s = [
+            sheet(A, &[], &[&rate("5")]),
+            sheet(B, &[A], &["{key: rate, value: unknown, level: document}"]),
+        ];
+        let f = run(&s);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0].kind, FindingKind::UnknownReplaces);
+        assert_eq!(f[0].severity, Severity::Warning);
+        let sup = Supersession::new(&s);
+        let refs: Vec<&Sheet> = s.iter().collect();
+        let g = group_by_key(&refs);
+        let r = resolve_key(&g["rate"], &sup);
+        assert_eq!(r.winner.unwrap().0.id, A);
+        assert_eq!(r.newer_unknown.unwrap().0.id, B);
     }
 
     #[test]
@@ -296,9 +523,7 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
         let g = group_by_key(&refs);
-        let w = winner(&g["k"], &sup).unwrap();
-        assert_eq!(w.0.id, B);
-        // Superseding sheet wins even at a lower level.
+        assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
         let s2 = [
             sheet(A, &[], &["{key: k, value: 1, level: document}"]),
             sheet(B, &[A], &["{key: k, value: 2, level: user}"]),
@@ -306,6 +531,18 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s2);
         let refs: Vec<&Sheet> = s2.iter().collect();
         let g = group_by_key(&refs);
-        assert_eq!(winner(&g["k"], &sup).unwrap().0.id, B);
+        assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
+        // Equal-level disagreement: latest wins and the other is competing.
+        let s3 = [
+            sheet(A, &[], &["{key: k, value: 1, level: document}"]),
+            sheet(B, &[], &["{key: k, value: 2, level: document}"]),
+        ];
+        let sup = Supersession::new(&s3);
+        let refs: Vec<&Sheet> = s3.iter().collect();
+        let g = group_by_key(&refs);
+        let r = resolve_key(&g["k"], &sup);
+        assert_eq!(r.winner.unwrap().0.id, B);
+        assert_eq!(r.competing.len(), 1);
+        assert_eq!(r.competing[0].0.id, A);
     }
 }

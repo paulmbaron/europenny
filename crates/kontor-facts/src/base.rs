@@ -7,12 +7,13 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
-use crate::check::{Supersession, group_by_key, subject_findings, winner};
+use crate::check::{Supersession, group_by_key, resolve_key, side, subject_findings};
 use crate::model::{Config, Level, Sheet, SheetType, Status, Value};
 use crate::parse::{Location, parse_sheet};
-use crate::report::{Finding, FindingKind, Report, Severity, UnreviewedSheet};
+use crate::report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet};
 
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum FactsError {
     #[error("cannot read {path}: {source}")]
     Io {
@@ -22,8 +23,15 @@ pub enum FactsError {
     },
     #[error("data folder not found: {0}")]
     NotFound(PathBuf),
+    /// No sheet and no load problem mentions this subject.
     #[error("unknown subject `{0}`")]
     UnknownSubject(String),
+    /// Sheets of this subject exist but none could be loaded; `issues` says why.
+    #[error("subject `{subject}` has no readable sheet ({} load problems)", issues.len())]
+    SubjectUnreadable {
+        subject: String,
+        issues: Vec<Finding>,
+    },
 }
 
 fn io_err(path: &Path) -> impl FnOnce(std::io::Error) -> FactsError {
@@ -39,8 +47,19 @@ pub struct CardFact {
     pub value: Value,
     pub unit: Option<String>,
     pub level: Level,
+    pub note: Option<String>,
+    /// Id of the source sheet.
     pub sheet: String,
-    pub doc_date: NaiveDate,
+    pub doc_date: Option<NaiveDate>,
+    /// Whether the source sheet has been reviewed by the person.
+    pub reviewed: bool,
+    pub status: Option<Status>,
+    /// True when equal-level sheets disagree and nothing resolves it.
+    pub disputed: bool,
+    /// The competing values (only when `disputed`), each with its sheet.
+    pub competing: Vec<Side>,
+    /// Set when a newer sheet says `unknown`: the id of that sheet. The value shown is the last known one.
+    pub newer_unknown: Option<String>,
 }
 
 /// An open deadline with its origin.
@@ -51,6 +70,8 @@ pub struct DeadlineEntry {
     pub action: Option<String>,
     pub sheet: String,
     pub subject: String,
+    /// Status of the sheet the deadline sits on; check it for `superseded` or `closed`.
+    pub sheet_status: Option<Status>,
 }
 
 /// A deadline relative to an `as_of` date.
@@ -63,15 +84,57 @@ pub struct DueDeadline {
     pub days_until: i64,
 }
 
+/// Output of `deadlines`: the list plus how much of the data could not be read.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct DeadlineReport {
+    pub as_of: NaiveDate,
+    pub within_days: i64,
+    /// Number of sheet files with load errors. Their deadlines may be missing or wrong.
+    pub unreadable_sheets: usize,
+    pub items: Vec<DueDeadline>,
+}
+
+impl DeadlineReport {
+    pub fn render_text(&self) -> String {
+        let mut s = String::new();
+        if self.items.is_empty() {
+            let _ = writeln!(
+                s,
+                "nothing overdue or due within {} days of {}",
+                self.within_days, self.as_of
+            );
+        }
+        for d in &self.items {
+            let _ = writeln!(s, "{}", d.render_line());
+        }
+        if self.unreadable_sheets > 0 {
+            let _ = writeln!(
+                s,
+                "warning: {} sheet(s) had load errors, deadlines may be missing; run `kontor facts check`",
+                self.unreadable_sheets
+            );
+        }
+        s
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SheetRef {
     pub id: String,
     pub title: String,
     #[serde(rename = "type")]
-    pub doc_type: SheetType,
-    pub doc_date: NaiveDate,
-    pub status: Status,
+    pub doc_type: Option<SheetType>,
+    pub doc_date: Option<NaiveDate>,
+    pub status: Option<Status>,
     pub reviewed: bool,
+}
+
+/// An identifier (contract number, plate) with the sheet it comes from. Always text.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CardRef {
+    pub key: String,
+    pub value: String,
+    pub sheet: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -81,18 +144,24 @@ pub struct SubjectSummary {
     pub sheets: usize,
     pub open_deadlines: usize,
     pub unresolved_conflicts: usize,
+    /// Structure findings (errors and warnings) that name this subject.
+    pub issues: usize,
 }
 
-/// What an advising session reads: winning facts, open deadlines, sheets, unresolved conflicts.
+/// What an advising session reads: winning facts, open deadlines, sheets, unresolved
+/// conflicts and structure issues.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SubjectCard {
     pub subject: String,
     pub counterparties: Vec<String>,
     pub facts: Vec<CardFact>,
+    pub refs: Vec<CardRef>,
     /// All open (not done) deadlines of the subject, oldest first.
     pub open_deadlines: Vec<DeadlineEntry>,
     pub sheets: Vec<SheetRef>,
     pub conflicts: Vec<Finding>,
+    /// Load and structure findings that name this subject. Read them before trusting the card.
+    pub issues: Vec<Finding>,
 }
 
 impl SubjectCard {
@@ -106,11 +175,38 @@ impl SubjectCard {
                 .as_deref()
                 .map(|u| format!(" {u}"))
                 .unwrap_or_default();
+            let date = f.doc_date.map(|d| d.to_string()).unwrap_or_default();
+            let mut flags = String::new();
+            if f.disputed {
+                flags.push_str("; DISPUTED");
+            }
+            if !f.reviewed {
+                flags.push_str("; unreviewed");
+            }
             let _ = writeln!(
                 s,
-                "  {} = {}{} [{}; {}; {}]",
-                f.key, f.value, unit, f.level, f.sheet, f.doc_date
+                "  {} = {}{} [{}; {}; {}{flags}]",
+                f.key, f.value, unit, f.level, f.sheet, date
             );
+            for c in &f.competing {
+                let _ = writeln!(
+                    s,
+                    "      competing: {} = {} [{}; {}]",
+                    f.key, c.value, c.level, c.sheet
+                );
+            }
+            if let Some(u) = &f.newer_unknown {
+                let _ = writeln!(
+                    s,
+                    "      note: newer sheet {u} says unknown; last known value shown"
+                );
+            }
+        }
+        if !self.refs.is_empty() {
+            let _ = writeln!(s, "refs:");
+            for r in &self.refs {
+                let _ = writeln!(s, "  {} = {} [{}]", r.key, r.value, r.sheet);
+            }
         }
         if !self.open_deadlines.is_empty() {
             let _ = writeln!(s, "open deadlines:");
@@ -121,6 +217,12 @@ impl SubjectCard {
         if !self.conflicts.is_empty() {
             let _ = writeln!(s, "unresolved conflicts:");
             for c in &self.conflicts {
+                let _ = writeln!(s, "  {}", c.render());
+            }
+        }
+        if !self.issues.is_empty() {
+            let _ = writeln!(s, "issues:");
+            for c in &self.issues {
                 let _ = writeln!(s, "  {}", c.render());
             }
         }
@@ -151,8 +253,12 @@ impl DeadlineEntry {
             .as_deref()
             .map(|a| format!(" - {a}"))
             .unwrap_or_default();
+        let status = match self.sheet_status {
+            Some(Status::Open) | None => String::new(),
+            Some(s) => format!(" [sheet {s}]"),
+        };
         format!(
-            "{}{when} {subj}{}{action} ({})",
+            "{}{when} {subj}{}{action} ({}){status}",
             self.date, self.what, self.sheet
         )
     }
@@ -177,11 +283,14 @@ impl DueDeadline {
 pub struct FactBase {
     sheets: Vec<Sheet>,
     load_issues: Vec<Finding>,
+    sheets_dir: String,
+    data_dir: Option<PathBuf>,
 }
 
 impl FactBase {
-    /// Walk `<data>/<vault>/<sheets_dir>/*.md`. Folders starting with `_` or `.` and
-    /// files that are not `.md` (or start with `_` or `.`) are ignored.
+    /// Walk `<data>/<vault>/<sheets_dir>/**/*.md`. Folders and files starting with `_`
+    /// or `.` and files that are not `.md` (any case) are ignored; sub-folders of the
+    /// sheets folder are searched too.
     pub fn load(data_dir: &Path, cfg: &Config) -> Result<Self, FactsError> {
         if !data_dir.is_dir() {
             return Err(FactsError::NotFound(data_dir.to_path_buf()));
@@ -190,25 +299,22 @@ impl FactBase {
         let mut issues = Vec::new();
         for vault_dir in sorted_entries(data_dir)? {
             let vault = file_name(&vault_dir);
-            if !vault_dir.is_dir() || vault.starts_with('_') || vault.starts_with('.') {
+            if !vault_dir.is_dir() || is_hidden(&vault) {
                 continue;
             }
-            let sheets_path = vault_dir.join(&cfg.sheets_dir);
+            let sheets_path = vault_dir.join(cfg.sheets_dir());
             if !sheets_path.is_dir() {
                 continue;
             }
-            for file in sorted_entries(&sheets_path)? {
+            let mut files = Vec::new();
+            collect_md(&sheets_path, &mut files)?;
+            for file in files {
                 let name = file_name(&file);
-                if !file.is_file() || name.starts_with('_') || name.starts_with('.') {
-                    continue;
-                }
-                let Some(stem) = name.strip_suffix(".md") else {
-                    continue;
-                };
-                let rel = format!("{vault}/{}/{name}", cfg.sheets_dir);
+                let stem = name[..name.len() - 3].to_string();
+                let rel = rel_path(data_dir, &file);
                 let loc = Location {
                     vault: &vault,
-                    file_stem: stem,
+                    file_stem: &stem,
                     rel_path: &rel,
                 };
                 match std::fs::read_to_string(&file) {
@@ -218,6 +324,8 @@ impl FactBase {
                         sheets.extend(parsed.sheet);
                     }
                     Err(e) => issues.push(Finding::structure(
+                        Severity::Error,
+                        &stem,
                         &rel,
                         None,
                         None,
@@ -229,6 +337,8 @@ impl FactBase {
         Ok(FactBase {
             sheets,
             load_issues: issues,
+            sheets_dir: cfg.sheets_dir().to_string(),
+            data_dir: Some(data_dir.to_path_buf()),
         })
     }
 
@@ -237,11 +347,28 @@ impl FactBase {
         FactBase {
             sheets,
             load_issues,
+            sheets_dir: Config::default().sheets_dir().to_string(),
+            data_dir: None,
         }
     }
 
     pub fn sheets(&self) -> &[Sheet] {
         &self.sheets
+    }
+
+    /// Problems found while loading files (unreadable YAML, bad fields, unknown fields).
+    pub fn load_issues(&self) -> &[Finding] {
+        &self.load_issues
+    }
+
+    /// Number of sheet files with at least one load error.
+    pub fn unreadable_sheets(&self) -> usize {
+        self.load_issues
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .filter_map(|f| f.path.as_deref())
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     fn subject_sheets(&self, subject: &str) -> Vec<&Sheet> {
@@ -252,17 +379,21 @@ impl FactBase {
     }
 
     fn subject_keys(&self) -> BTreeSet<&str> {
-        self.sheets.iter().map(|s| s.subject.as_str()).collect()
+        let mut keys: BTreeSet<&str> = self.sheets.iter().map(|s| s.subject.as_str()).collect();
+        keys.extend(self.load_issues.iter().filter_map(|f| f.subject.as_deref()));
+        keys
     }
 
-    /// Run all integrity rules. Findings are sorted for stable output.
-    pub fn check(&self) -> Report {
+    /// Load issues plus cross-sheet structure problems: duplicate ids, missing
+    /// supersedes targets, self-supersession and supersession loops.
+    pub fn structure_findings(&self) -> Vec<Finding> {
         let mut findings = self.load_issues.clone();
-        // Cross-sheet structure: duplicate ids, supersedes targets.
         let mut ids: HashSet<&str> = HashSet::new();
         for s in &self.sheets {
             if !ids.insert(s.id.as_str()) {
                 findings.push(Finding::structure(
+                    Severity::Error,
+                    &s.id,
                     &s.path,
                     Some(&s.subject),
                     None,
@@ -280,9 +411,58 @@ impl FactBase {
                     None
                 };
                 if let Some(m) = msg {
-                    findings.push(Finding::structure(&s.path, Some(&s.subject), None, m));
+                    findings.push(Finding::structure(
+                        Severity::Error,
+                        &s.id,
+                        &s.path,
+                        Some(&s.subject),
+                        None,
+                        m,
+                    ));
                 }
             }
+        }
+        for comp in Supersession::new(&self.sheets).loops() {
+            if let Some(first) = self.sheets.iter().find(|s| s.id == comp[0]) {
+                findings.push(Finding::structure(
+                    Severity::Error,
+                    &first.id,
+                    &first.path,
+                    Some(&first.subject),
+                    None,
+                    format!(
+                        "supersession loop between {}; none of them counts as replaced",
+                        comp.join(", ")
+                    ),
+                ));
+            }
+        }
+        findings
+    }
+
+    /// Run all integrity rules. Findings are sorted for stable output.
+    pub fn check(&self) -> Report {
+        let mut findings = self.structure_findings();
+        if self.sheets.is_empty() {
+            let place = self
+                .data_dir
+                .as_ref()
+                .map(|d| d.display().to_string().replace('\\', "/"))
+                .unwrap_or_else(|| "<data>".to_string());
+            findings.push(Finding {
+                severity: Severity::Warning,
+                kind: FindingKind::Structure,
+                sheet: String::new(),
+                path: None,
+                subject: None,
+                key: None,
+                a: None,
+                b: None,
+                message: format!(
+                    "no sheets found; searched {place}/<vault>/{}/**/*.md (any case of .md; folders starting with _ or . are skipped)",
+                    self.sheets_dir
+                ),
+            });
         }
         let sup = Supersession::new(&self.sheets);
         for subject in self.subject_keys() {
@@ -298,12 +478,14 @@ impl FactBase {
                 &a.subject,
                 &a.key,
                 &a.sheet,
+                &a.message,
             )
                 .cmp(&(
                     b.severity == Severity::Warning,
                     &b.subject,
                     &b.key,
                     &b.sheet,
+                    &b.message,
                 ))
         });
         let mut unreviewed: Vec<UnreviewedSheet> = self
@@ -324,9 +506,11 @@ impl FactBase {
         }
     }
 
-    /// All subjects with counts, sorted by key.
+    /// All subjects with counts, sorted by key. A subject whose sheets all failed to
+    /// load still appears, with `sheets: 0` and its issue count.
     pub fn subjects(&self) -> Vec<SubjectSummary> {
         let sup = Supersession::new(&self.sheets);
+        let structure = self.structure_findings();
         self.subject_keys()
             .into_iter()
             .map(|subject| {
@@ -345,29 +529,53 @@ impl FactBase {
                         .filter(|d| !d.done)
                         .count(),
                     unresolved_conflicts: conflicts,
+                    issues: structure
+                        .iter()
+                        .filter(|f| f.subject.as_deref() == Some(subject))
+                        .count(),
                 }
             })
             .collect()
     }
 
-    /// The subject card: winning fact per key, open deadlines, sheets, unresolved conflicts.
+    /// The subject card: winning fact per key, open deadlines, sheets, unresolved
+    /// conflicts and the subject's structure issues.
     pub fn card(&self, subject: &str) -> Result<SubjectCard, FactsError> {
         let sheets = self.subject_sheets(subject);
+        let issues: Vec<Finding> = self
+            .structure_findings()
+            .into_iter()
+            .filter(|f| f.subject.as_deref() == Some(subject))
+            .collect();
         if sheets.is_empty() {
-            return Err(FactsError::UnknownSubject(subject.to_string()));
+            return Err(if issues.is_empty() {
+                FactsError::UnknownSubject(subject.to_string())
+            } else {
+                FactsError::SubjectUnreadable {
+                    subject: subject.to_string(),
+                    issues,
+                }
+            });
         }
         let sup = Supersession::new(&self.sheets);
         let facts = group_by_key(&sheets)
             .into_iter()
             .filter_map(|(key, cands)| {
-                let (sheet, fact) = winner(&cands, &sup)?;
+                let res = resolve_key(&cands, &sup);
+                let (sheet, fact) = res.winner?;
                 Some(CardFact {
                     key: key.to_string(),
                     value: fact.value.clone(),
                     unit: fact.unit.clone(),
                     level: fact.level,
+                    note: fact.note.clone(),
                     sheet: sheet.id.clone(),
                     doc_date: sheet.doc_date,
+                    reviewed: sheet.reviewed.is_reviewed(),
+                    status: sheet.status,
+                    disputed: !res.competing.is_empty(),
+                    competing: res.competing.iter().map(side).collect(),
+                    newer_unknown: res.newer_unknown.map(|u| u.0.id.clone()),
                 })
             })
             .collect();
@@ -393,9 +601,11 @@ impl FactBase {
             subject: subject.to_string(),
             counterparties: counterparties(&sheets),
             facts,
+            refs: merged_refs(&sheets),
             open_deadlines: open,
             sheets: refs,
             conflicts,
+            issues,
         })
     }
 
@@ -422,6 +632,31 @@ impl FactBase {
         });
         out
     }
+
+    /// `deadlines` wrapped with the window and the count of unreadable sheets.
+    pub fn deadline_report(&self, as_of: NaiveDate, within_days: i64) -> DeadlineReport {
+        DeadlineReport {
+            as_of,
+            within_days,
+            unreadable_sheets: self.unreadable_sheets(),
+            items: self.deadlines(as_of, within_days),
+        }
+    }
+}
+
+fn merged_refs(sheets: &[&Sheet]) -> Vec<CardRef> {
+    let mut ordered: Vec<&&Sheet> = sheets.iter().collect();
+    ordered.sort_by(|a, b| (a.doc_date, &a.id).cmp(&(b.doc_date, &b.id)));
+    // Later sheets overwrite earlier ones for the same (key, value).
+    let mut map: BTreeMap<(String, String), String> = BTreeMap::new();
+    for s in ordered {
+        for (k, v) in &s.refs {
+            map.insert((k.clone(), v.clone()), s.id.clone());
+        }
+    }
+    map.into_iter()
+        .map(|((key, value), sheet)| CardRef { key, value, sheet })
+        .collect()
 }
 
 fn open_entries(s: &Sheet) -> Vec<DeadlineEntry> {
@@ -434,22 +669,36 @@ fn open_entries(s: &Sheet) -> Vec<DeadlineEntry> {
             action: d.action.clone(),
             sheet: s.id.clone(),
             subject: s.subject.clone(),
+            sheet_status: s.status,
         })
         .collect()
 }
 
 fn counterparties(sheets: &[&Sheet]) -> Vec<String> {
-    let set: BTreeMap<&str, ()> = sheets
+    let set: BTreeSet<&str> = sheets
         .iter()
-        .map(|s| (s.counterparty.as_str(), ()))
+        .map(|s| s.counterparty.as_str())
+        .filter(|c| !c.is_empty())
         .collect();
-    set.into_keys().map(str::to_string).collect()
+    set.into_iter().map(str::to_string).collect()
+}
+
+fn is_hidden(name: &str) -> bool {
+    name.starts_with('_') || name.starts_with('.')
 }
 
 fn file_name(p: &Path) -> String {
     p.file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default()
+}
+
+fn rel_path(base: &Path, p: &Path) -> String {
+    let rel = p.strip_prefix(base).unwrap_or(p);
+    rel.components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join("/")
 }
 
 fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, FactsError> {
@@ -459,6 +708,25 @@ fn sorted_entries(dir: &Path) -> Result<Vec<PathBuf>, FactsError> {
         .collect();
     v.sort();
     Ok(v)
+}
+
+/// All `.md` files (any case) below `dir`, skipping names that start with `_` or `.`.
+fn collect_md(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), FactsError> {
+    for p in sorted_entries(dir)? {
+        let name = file_name(&p);
+        if is_hidden(&name) {
+            continue;
+        }
+        if p.is_dir() {
+            collect_md(&p, out)?;
+        } else if p.is_file()
+            && name.len() > 3
+            && name[name.len() - 3..].eq_ignore_ascii_case(".md")
+        {
+            out.push(p);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -510,6 +778,30 @@ mod tests {
     }
 
     #[test]
+    fn deadline_report_json_and_status() {
+        let mut a = with_deadlines(sheet("2026-01-01-a-x", &[], &[]), &[("2026-12-05", false)]);
+        a.status = Some(Status::Superseded);
+        let bad = Finding::structure(
+            Severity::Error,
+            "z",
+            "v/akten/z.md",
+            Some("s"),
+            None,
+            "bad".into(),
+        );
+        let fb = FactBase::from_sheets(vec![a], vec![bad]);
+        let r = fb.deadline_report(d("2026-12-04"), 30);
+        assert_eq!(r.unreadable_sheets, 1);
+        let json = serde_json::to_value(&r).unwrap();
+        assert_eq!(json["as_of"], "2026-12-04");
+        assert_eq!(json["within_days"], 30);
+        assert_eq!(json["unreadable_sheets"], 1);
+        assert_eq!(json["items"][0]["sheet_status"], "superseded");
+        assert!(r.items[0].render_line().contains("[sheet superseded]"));
+        assert!(r.render_text().contains("1 sheet(s) had load errors"));
+    }
+
+    #[test]
     fn check_rules_and_exit_codes() {
         let a = sheet(
             "2026-01-01-a-x",
@@ -529,7 +821,6 @@ mod tests {
         let r = FactBase::from_sheets(vec![a.clone(), c], vec![]).check();
         assert_eq!((r.warnings(), r.exit_code()), (1, 1));
         assert!(r.render_text().contains("warning"));
-        // Dangling supersedes and self-supersession.
         let bad = sheet(
             "2026-04-01-d-x",
             &["2020-01-01-none-x", "2026-04-01-d-x"],
@@ -537,13 +828,41 @@ mod tests {
         );
         let r = FactBase::from_sheets(vec![bad], vec![]).check();
         assert_eq!(r.errors(), 2);
-        // Duplicate ids.
         let r = FactBase::from_sheets(vec![a.clone(), a], vec![]).check();
         assert!(
             r.findings
                 .iter()
                 .any(|f| f.message.contains("duplicate sheet id"))
         );
+    }
+
+    #[test]
+    fn loop_is_a_structure_error_and_visible_on_the_card() {
+        let a = sheet(
+            "2026-01-01-a-x",
+            &["2026-02-01-b-x"],
+            &["{key: k, value: 1, level: document}"],
+        );
+        let b = sheet(
+            "2026-02-01-b-x",
+            &["2026-01-01-a-x"],
+            &["{key: k, value: 2, level: document}"],
+        );
+        let fb = FactBase::from_sheets(vec![a, b], vec![]);
+        let r = fb.check();
+        assert_eq!(r.exit_code(), 2);
+        assert!(
+            r.findings
+                .iter()
+                .any(|f| f.message.contains("supersession loop")
+                    && f.message.contains("2026-01-01-a-x")
+                    && f.message.contains("2026-02-01-b-x"))
+        );
+        assert!(r.findings.iter().any(|f| f.kind == FindingKind::Conflict));
+        let card = fb.card("s").unwrap();
+        assert_eq!(card.facts.len(), 1);
+        assert!(card.facts[0].disputed);
+        assert!(card.issues.iter().any(|f| f.message.contains("loop")));
     }
 
     #[test]
@@ -554,6 +873,13 @@ mod tests {
         assert_eq!(r.unreviewed.len(), 1);
         assert_eq!(r.exit_code(), 0);
         assert!(r.render_text().contains("unreviewed sheets (1)"));
+    }
+
+    #[test]
+    fn zero_sheets_is_a_warning() {
+        let r = FactBase::from_sheets(vec![], vec![]).check();
+        assert_eq!(r.exit_code(), 1);
+        assert!(r.findings[0].message.contains("<vault>/akten/**/*.md"));
     }
 
     #[test]
@@ -571,7 +897,7 @@ mod tests {
                 "2026-02-01-b-x",
                 &["2026-01-01-a-x"],
                 &[
-                    "{key: rate, value: 635.10, unit: EUR, level: document}",
+                    "{key: rate, value: 635.10, unit: EUR, level: document, note: \"page 2\"}",
                     "{key: ends, value: 2027-01-17, level: document}",
                 ],
             ),
@@ -583,12 +909,16 @@ mod tests {
         let rate = card.facts.iter().find(|f| f.key == "rate").unwrap();
         assert_eq!(rate.sheet, "2026-02-01-b-x");
         assert_eq!(rate.value.to_string(), "635.10");
+        assert_eq!(rate.note.as_deref(), Some("page 2"));
+        assert!(rate.reviewed && !rate.disputed);
+        assert_eq!(rate.status, Some(Status::Open));
         assert_eq!(card.open_deadlines.len(), 1);
         assert_eq!(card.sheets.len(), 2);
-        assert!(card.conflicts.is_empty());
+        assert!(card.conflicts.is_empty() && card.issues.is_empty());
         assert!(card.render_text().contains("rate = 635.10 EUR"));
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
+        assert_eq!(json["facts"][1]["value"], "635.10");
         assert!(matches!(
             fb.card("nope"),
             Err(FactsError::UnknownSubject(_))
@@ -599,14 +929,15 @@ mod tests {
             (
                 subs[0].sheets,
                 subs[0].open_deadlines,
-                subs[0].unresolved_conflicts
+                subs[0].unresolved_conflicts,
+                subs[0].issues
             ),
-            (2, 1, 0)
+            (2, 1, 0, 0)
         );
     }
 
     #[test]
-    fn card_lists_unresolved_conflict() {
+    fn card_disputed_fact_carries_competing_values() {
         let a = sheet(
             "2026-01-01-a-x",
             &[],
@@ -620,14 +951,164 @@ mod tests {
         let fb = FactBase::from_sheets(vec![a, b], vec![]);
         let card = fb.card("s").unwrap();
         assert_eq!(card.conflicts.len(), 1);
-        // Latest document date wins the tie.
-        assert_eq!(card.facts[0].sheet, "2026-02-01-b-x");
+        let f = &card.facts[0];
+        assert_eq!(f.sheet, "2026-02-01-b-x");
+        assert!(f.disputed);
+        assert_eq!(f.competing.len(), 1);
+        assert_eq!(f.competing[0].sheet, "2026-01-01-a-x");
+        let json = serde_json::to_value(&card).unwrap();
+        assert_eq!(json["facts"][0]["disputed"], true);
+        assert_eq!(json["facts"][0]["competing"][0]["value"], "1");
         assert_eq!(fb.subjects()[0].unresolved_conflicts, 1);
+        assert!(card.render_text().contains("DISPUTED"));
+    }
+
+    #[test]
+    fn card_newer_unknown_and_refs() {
+        let mut a = sheet(
+            "2026-01-01-a-x",
+            &[],
+            &["{key: k, value: 5, level: document}"],
+        );
+        a.refs.insert("contract_no".into(), "004711".into());
+        let mut b = sheet(
+            "2026-02-01-b-x",
+            &["2026-01-01-a-x"],
+            &["{key: k, value: unknown, level: document}"],
+        );
+        b.refs.insert("plate".into(), "XX-AB 1".into());
+        let fb = FactBase::from_sheets(vec![a, b], vec![]);
+        let card = fb.card("s").unwrap();
+        assert_eq!(card.facts[0].value, Value::Number(5.into()));
+        assert_eq!(
+            card.facts[0].newer_unknown.as_deref(),
+            Some("2026-02-01-b-x")
+        );
+        assert_eq!(card.refs.len(), 2);
+        assert_eq!(card.refs[0].key, "contract_no");
+        assert_eq!(card.refs[0].value, "004711");
+        assert_eq!(card.refs[0].sheet, "2026-01-01-a-x");
+        assert!(
+            fb.check()
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::UnknownReplaces)
+        );
+    }
+
+    #[test]
+    fn unreadable_subject_is_distinct_from_unknown() {
+        let issue = Finding::structure(
+            Severity::Error,
+            "z",
+            "v/akten/z.md",
+            Some("lost"),
+            None,
+            "bad yaml".into(),
+        );
+        let fb = FactBase::from_sheets(vec![], vec![issue]);
+        match fb.card("lost") {
+            Err(FactsError::SubjectUnreadable { subject, issues }) => {
+                assert_eq!(subject, "lost");
+                assert_eq!(issues.len(), 1);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(matches!(
+            fb.card("other"),
+            Err(FactsError::UnknownSubject(_))
+        ));
+        let subs = fb.subjects();
+        assert_eq!(
+            (subs[0].subject.as_str(), subs[0].sheets, subs[0].issues),
+            ("lost", 0, 1)
+        );
     }
 
     #[test]
     fn load_missing_folder_errors() {
         let r = FactBase::load(Path::new("definitely/not/here"), &Config::default());
         assert!(matches!(r, Err(FactsError::NotFound(_))));
+    }
+
+    fn write(dir: &Path, rel: &str, text: &str) {
+        let p = dir.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    fn sheet_text(id: &str, subject: &str, rate: &str) -> String {
+        format!(
+            "---\nid: {id}\ntitle: T\nvault: V\ntype: letter\nsubject: {subject}\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: 2026-01-01\nfacts:\n  - {{key: rate, value: {rate}, level: document}}\n---\n",
+            &id[..10]
+        )
+    }
+
+    #[test]
+    fn custom_sheets_dir_case_insensitive_ext_and_subfolders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        write(
+            root,
+            "a/papiere/2026-01-01-x-one.MD",
+            &sheet_text("2026-01-01-x-one", "s1", "1").replace("vault: V", "vault: a"),
+        );
+        write(
+            root,
+            "a/papiere/2026/2026-02-01-x-two.md",
+            &sheet_text("2026-02-01-x-two", "s1", "2").replace("vault: V", "vault: a"),
+        );
+        write(root, "a/papiere/_draft/2026-03-01-x-skip.md", "garbage");
+        write(root, "a/papiere/notes.txt", "garbage");
+        write(root, "a/akten/2026-04-01-x-wrong.md", "garbage");
+        write(root, "_kontor/x.md", "garbage");
+        // A second vault with the same subject: one subject over two vaults.
+        write(
+            root,
+            "b/papiere/2026-05-01-x-three.md",
+            &sheet_text("2026-05-01-x-three", "s1", "3").replace("vault: V", "vault: b"),
+        );
+        let cfg = Config::default().with_sheets_dir("papiere");
+        let fb = FactBase::load(root, &cfg).unwrap();
+        let mut ids: Vec<&str> = fb.sheets().iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            ["2026-01-01-x-one", "2026-02-01-x-two", "2026-05-01-x-three"]
+        );
+        assert!(fb.load_issues().is_empty(), "{:?}", fb.load_issues());
+        assert!(
+            fb.sheets()
+                .iter()
+                .any(|s| s.path == "a/papiere/2026/2026-02-01-x-two.md")
+        );
+        let card = fb.card("s1").unwrap();
+        assert_eq!(card.sheets.len(), 3);
+        assert_eq!(card.conflicts.len(), 3);
+        assert_eq!(fb.subjects().len(), 1);
+        // Default folder name finds nothing here: warning, not all clear.
+        let empty = FactBase::load(root, &Config::default()).unwrap();
+        // a/akten holds one garbage file, so there is an error as well; the tree must not claim "clean".
+        assert_eq!(empty.check().exit_code(), 2);
+        let empty_dir = tempfile::tempdir().unwrap();
+        let r = FactBase::load(empty_dir.path(), &Config::default())
+            .unwrap()
+            .check();
+        assert_eq!(r.exit_code(), 1);
+        assert!(r.render_text().contains("no sheets found"));
+    }
+
+    #[test]
+    fn lenient_load_keeps_deadlines_of_a_sheet_with_a_bad_header() {
+        let tmp = tempfile::tempdir().unwrap();
+        let text = "---\nid: 2026-01-01-x-one\ntitle: T\nvault: a\ntype: letter\nsubject: s1\ncounterparty: C\ndoc_date: 2026-01-01\nsource: x\nstatus: Gone\nreviewed: 2026-01-01\nfacts: []\ndeadlines:\n  - {date: 2026-12-10, what: Pay}\n---\n";
+        write(tmp.path(), "a/akten/2026-01-01-x-one.md", text);
+        let fb = FactBase::load(tmp.path(), &Config::default()).unwrap();
+        let r = fb.deadline_report(d("2026-12-04"), 30);
+        assert_eq!(r.items.len(), 1);
+        assert_eq!(r.unreadable_sheets, 1);
+        let card = fb.card("s1").unwrap();
+        assert_eq!(card.issues.len(), 1);
+        assert_eq!(fb.subjects()[0].issues, 1);
     }
 }
