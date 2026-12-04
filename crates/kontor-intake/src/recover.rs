@@ -1,45 +1,105 @@
 //! Repair or explain what an interrupted write left behind, so the next run
 //! starts from a clean state without a person having to look.
 //!
-//! A write (see `write.rs`) moves the inbox files into a hidden staging
-//! folder `<inbox>/.kontor-staging-<id>/` first, then copies them through a
-//! hidden `.<name>.kontor-tmp` file onto a reserved target in the sheets
-//! folder, writes the sheet the same way and finally deletes the staging
-//! folder. After a crash, recovery decides per leftover:
+//! A write (see `write.rs`) first creates its staging folder
+//! `<inbox>/.kontor-staging-<id>/` and writes a manifest into it
+//! ([`MANIFEST`]): the id, each inbox source with its path and SHA-256, the
+//! name it is staged under, its target and temporary file, and the sheet
+//! with its temporary file and SHA-256. Only then does it move or create
+//! anything. Recovery reads the manifest and touches only the paths it
+//! lists, matched exactly; nothing is inferred from names.
 //!
-//! - **Staging folder, sheet written**: when every staged file has the hash
-//!   of an original the sheet lists (and that original is on disk with that
-//!   hash), the folder is cleared ("already filed, safe to clear").
-//! - **Staging folder, no sheet**: the staged files are moved back into the
-//!   inbox under their names, and partial targets of that id (empty
-//!   reservations, temporary files, copies with a staged file's hash) are
-//!   removed ("not filed, will be moved back").
-//! - **Anything else** (a staged file that is not among the sheet's
-//!   originals, a name already taken in the inbox, a target with other
-//!   content) is left untouched and reported exactly ("needs a look").
-//! - **Temporary files** `.<name>.kontor-tmp` in a sheets folder are removed
-//!   when they are not the only copy: empty, equal to their target, or with
-//!   the hash of a file in the inbox or a staging folder.
-//! - **Empty reserved targets** (a zero-byte file named like an original of
-//!   an id no sheet has) are removed.
+//! - **Sheet written** (it exists and is not an empty reservation): each
+//!   staged file whose hash equals the manifest's and whose filed copy
+//!   has that hash too is deleted ("already filed, safe to clear").
+//! - **No sheet**: each staged file goes back to exactly the inbox path the
+//!   manifest records (a subfolder included). A listed target or temporary
+//!   file is removed only when it is empty or when the source with the
+//!   listed hash is back in the inbox, so it is never the only copy ("not
+//!   filed, will be moved back").
+//! - Anything else (a file in the staging folder the manifest does not
+//!   list, a source path taken again, a target with other content) is left
+//!   untouched and reported ("needs a look"); so is a staging folder
+//!   without a readable manifest, apart from one that is empty or holds only
+//!   the manifest's own temporary file (the write stopped before it moved
+//!   anything), which is removed.
+//! - Hidden `.kontor-tmp` files and empty files in a sheets folder that no
+//!   manifest names, and staging folders spelled differently or lying in an
+//!   inbox subfolder, are reported and never touched.
 //!
 //! Recovery runs at the start of every write and as `kontor intake recover`
 //! / the MCP tool `intake_recover`. With nothing to recover it changes nothing.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use kontor_facts::{FactBase, sha256_file};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::config::IntakeConfig;
 use crate::error::IntakeError;
 use crate::inbox::STAGING_PREFIX;
 use crate::lock::WriteLock;
-use crate::safety::{is_link, shown};
+use crate::safety::{check_id, check_vault, is_link, plain_segments, shown};
 
 /// Suffix of the temporary file a write copies through.
 pub(crate) const TMP_SUFFIX: &str = ".kontor-tmp";
+/// The manifest's name inside a staging folder.
+pub(crate) const MANIFEST: &str = "kontor-manifest.json";
+/// The manifest format version.
+const MANIFEST_VERSION: u32 = 1;
+
+/// What a write is about to create, written into its staging folder before
+/// it moves or creates anything. Paths are relative to the data folder with
+/// forward slashes; `staged` is a file name inside the staging folder.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Manifest {
+    pub kontor_manifest: u32,
+    pub id: String,
+    pub sheet: String,
+    pub sheet_tmp: String,
+    pub sheet_sha256: String,
+    pub originals: Vec<ManifestOriginal>,
+}
+
+/// One original in a [`Manifest`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ManifestOriginal {
+    pub source: String,
+    pub staged: String,
+    pub sha256: String,
+    pub size: u64,
+    pub target: String,
+    pub tmp: String,
+}
+
+impl Manifest {
+    pub(crate) fn new(id: &str, sheet: &str, sheet_sha256: &str) -> Manifest {
+        Manifest {
+            kontor_manifest: MANIFEST_VERSION,
+            id: id.to_string(),
+            sheet: sheet.to_string(),
+            sheet_tmp: tmp_of(sheet),
+            sheet_sha256: sheet_sha256.to_string(),
+            originals: Vec::new(),
+        }
+    }
+
+    pub(crate) fn to_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+}
+
+/// The temporary file kontor writes `target` through: `.<name>.kontor-tmp`
+/// in the same folder.
+pub(crate) fn tmp_of(target: &str) -> String {
+    match target.rsplit_once('/') {
+        Some((dir, name)) => format!("{dir}/.{name}{TMP_SUFFIX}"),
+        None => format!(".{target}{TMP_SUFFIX}"),
+    }
+}
 
 /// What a leftover is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,12 +108,8 @@ pub(crate) const TMP_SUFFIX: &str = ".kontor-tmp";
 pub enum LeftoverState {
     /// A staging folder whose files are all filed with the sheet.
     AlreadyFiled,
-    /// A staging folder of an id without a sheet: its files go back to the inbox.
+    /// A staging folder of a write without a sheet: its files go back to the inbox.
     NotFiled,
-    /// A temporary copy that is not the only copy.
-    Temporary,
-    /// An empty file reserving a target name of an id without a sheet.
-    Reserved,
     /// Left untouched; `detail` says exactly what is there.
     NeedsLook,
 }
@@ -64,10 +120,6 @@ impl LeftoverState {
         match self {
             LeftoverState::AlreadyFiled => "already filed, safe to clear",
             LeftoverState::NotFiled => "not filed, will be moved back",
-            LeftoverState::Temporary => "temporary copy of an interrupted write, safe to remove",
-            LeftoverState::Reserved => {
-                "empty reserved name of an interrupted write, safe to remove"
-            }
             LeftoverState::NeedsLook => "needs a look",
         }
     }
@@ -187,60 +239,17 @@ fn sheets_dirs(cfg: &IntakeConfig) -> Vec<PathBuf> {
     out
 }
 
-/// Plain files directly in `dir`, sorted by name.
-fn files_in(dir: &Path) -> Vec<(String, PathBuf, u64)> {
-    let Ok(rd) = std::fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut v: Vec<(String, PathBuf, u64)> = rd
-        .filter_map(Result::ok)
-        .filter_map(|e| {
-            let m = std::fs::symlink_metadata(e.path()).ok()?;
-            m.is_file().then(|| {
-                (
-                    e.file_name().to_string_lossy().into_owned(),
-                    e.path(),
-                    m.len(),
-                )
-            })
+/// Names of the entries directly in `dir`, sorted.
+fn names_in(dir: &Path) -> Vec<String> {
+    let mut v: Vec<String> = std::fs::read_dir(dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
         })
-        .collect();
+        .unwrap_or_default();
     v.sort();
     v
-}
-
-/// The original name of a staged file `<n>-<name>`.
-fn unstaged_name(staged: &str) -> &str {
-    match staged.split_once('-') {
-        Some((n, rest))
-            if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) && !rest.is_empty() =>
-        {
-            rest
-        }
-        _ => staged,
-    }
-}
-
-/// True for a file name a write of `id` creates as an original or the sheet:
-/// `<id>.<ext>`, `<id>-<n>.<ext>`, or their temporary file.
-fn belongs_to(name: &str, id: &str) -> bool {
-    let plain = name
-        .strip_prefix('.')
-        .and_then(|n| n.strip_suffix(TMP_SUFFIX))
-        .unwrap_or(name);
-    let Some(rest) = plain.strip_prefix(id) else {
-        return false;
-    };
-    if rest.starts_with('.') {
-        return true;
-    }
-    match rest.strip_prefix('-') {
-        Some(r) => {
-            let digits = r.bytes().take_while(u8::is_ascii_digit).count();
-            digits > 0 && (r.len() == digits || r[digits..].starts_with('.'))
-        }
-        None => false,
-    }
 }
 
 fn rel(cfg: &IntakeConfig, p: &Path) -> String {
@@ -251,29 +260,149 @@ fn short(h: &str) -> &str {
     h.get(..12).unwrap_or(h)
 }
 
-/// Hashes of the files in the inbox (one level of subfolders) and in every
-/// staging folder, with their sizes, to tell whether a temporary file is the
-/// only copy of something.
-fn copies_elsewhere(cfg: &IntakeConfig) -> HashSet<(u64, String)> {
-    let mut out = HashSet::new();
-    let inbox = cfg.inbox_path();
-    let mut dirs = vec![inbox.clone()];
-    if let Ok(rd) = std::fs::read_dir(&inbox) {
-        for e in rd.filter_map(Result::ok) {
-            let p = e.path();
-            if p.is_dir() && !is_link(&p) {
-                dirs.push(p);
-            }
-        }
+/// A regular file (not a link), with its size.
+fn file_len(p: &Path) -> Option<u64> {
+    let m = std::fs::symlink_metadata(p).ok()?;
+    (m.is_file() && !is_link(p)).then_some(m.len())
+}
+
+fn hash_of(p: &Path) -> Option<String> {
+    file_len(p)?;
+    sha256_file(p).ok()
+}
+
+fn is_sha(h: &str) -> bool {
+    h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// A manifest path as an absolute path, when it is a plain relative path
+/// of exactly the expected shape.
+fn resolve(cfg: &IntakeConfig, relp: &str) -> Option<(PathBuf, Vec<String>)> {
+    let segs = plain_segments(relp).ok()?;
+    if relp.contains('\\') {
+        return None;
     }
-    for d in dirs {
-        for (_, p, size) in files_in(&d) {
-            if let Ok(h) = sha256_file(&p) {
-                out.insert((size, h));
-            }
-        }
+    let abs = segs.iter().fold(cfg.data_dir.clone(), |p, s| p.join(s));
+    Some((abs, segs))
+}
+
+/// The manifest's paths, checked to be exactly what a write of its id
+/// creates; any other shape makes the manifest unusable.
+struct Resolved {
+    sheet: PathBuf,
+    sheet_tmp: PathBuf,
+    originals: Vec<ResolvedOriginal>,
+}
+
+struct ResolvedOriginal {
+    source: PathBuf,
+    staged: PathBuf,
+    target: PathBuf,
+    tmp: PathBuf,
+}
+
+fn validate(
+    cfg: &IntakeConfig,
+    m: &Manifest,
+    folder_id: &str,
+    staging: &Path,
+) -> Result<Resolved, String> {
+    if m.kontor_manifest != MANIFEST_VERSION {
+        return Err(format!(
+            "manifest version {} is not known",
+            m.kontor_manifest
+        ));
     }
-    out
+    if m.id != folder_id {
+        return Err(format!(
+            "the manifest is for `{}`, the folder for `{folder_id}`",
+            m.id
+        ));
+    }
+    check_id(&m.id)?;
+    let sheets = cfg.facts.sheets_dir();
+    let in_sheets = |relp: &str, name: &str| -> Result<(PathBuf, String), String> {
+        let (abs, segs) =
+            resolve(cfg, relp).ok_or_else(|| format!("`{relp}` is not a plain path"))?;
+        match segs.as_slice() {
+            [v, s, n] if s == sheets && n == name => {
+                check_vault(v, &cfg.inbox_dir)?;
+                Ok((abs, v.clone()))
+            }
+            _ => Err(format!("`{relp}` is not {name} in a sheets folder")),
+        }
+    };
+    let (sheet, vault) = in_sheets(&m.sheet, &format!("{}.md", m.id))?;
+    if m.sheet_tmp != tmp_of(&m.sheet) {
+        return Err(format!(
+            "`{}` is not the sheet's temporary file",
+            m.sheet_tmp
+        ));
+    }
+    let (sheet_tmp, _) = in_sheets(&m.sheet_tmp, &format!(".{}.md{TMP_SUFFIX}", m.id))?;
+    if !is_sha(&m.sheet_sha256) {
+        return Err("the sheet's SHA-256 is malformed".into());
+    }
+    let mut originals = Vec::new();
+    for (k, o) in m.originals.iter().enumerate() {
+        let name = o.target.rsplit('/').next().unwrap_or_default();
+        let rest = name.strip_prefix(m.id.as_str()).unwrap_or("/");
+        let numbered = rest
+            .strip_prefix('-')
+            .map(|r| {
+                let d = r.bytes().take_while(u8::is_ascii_digit).count();
+                d > 0 && r[d..].starts_with('.')
+            })
+            .unwrap_or(false);
+        if !(rest.starts_with('.') || numbered) || name.ends_with(".md") {
+            return Err(format!(
+                "`{}` is not an original's name for `{}`",
+                o.target, m.id
+            ));
+        }
+        let (target, v) = in_sheets(&o.target, name)?;
+        if v != vault {
+            return Err(format!("`{}` is in another vault than the sheet", o.target));
+        }
+        if o.tmp != tmp_of(&o.target) {
+            return Err(format!(
+                "`{}` is not the temporary file of `{}`",
+                o.tmp, o.target
+            ));
+        }
+        let (tmp, _) = in_sheets(&o.tmp, &format!(".{name}{TMP_SUFFIX}"))?;
+        let (source, segs) =
+            resolve(cfg, &o.source).ok_or_else(|| format!("`{}` is not a plain path", o.source))?;
+        if !(2..=3).contains(&segs.len())
+            || segs[0] != cfg.inbox_dir
+            || segs[1..]
+                .iter()
+                .any(|s| s.to_ascii_lowercase().starts_with(STAGING_PREFIX))
+        {
+            return Err(format!("`{}` is not a file of the inbox", o.source));
+        }
+        let file = segs.last().cloned().unwrap_or_default();
+        if o.staged != format!("{}-{file}", k + 1) {
+            return Err(format!(
+                "`{}` is not the staged name of `{}`",
+                o.staged, o.source
+            ));
+        }
+        if !is_sha(&o.sha256) {
+            return Err(format!("the SHA-256 of `{}` is malformed", o.source));
+        }
+        originals.push(ResolvedOriginal {
+            source,
+            staged: staging.join(&o.staged),
+            target,
+            tmp,
+        });
+    }
+    Ok(Resolved {
+        sheet,
+        sheet_tmp,
+        originals,
+    })
 }
 
 /// Assess (`act` false) or recover (`act` true) every leftover. The caller
@@ -284,256 +413,372 @@ pub(crate) fn run(
     act: bool,
 ) -> Result<RecoveryReport, IntakeError> {
     cfg.require_data()?;
-    let dirs = sheets_dirs(cfg);
     let mut report = RecoveryReport::default();
-    let mut handled: HashSet<PathBuf> = HashSet::new();
+    // Every path some manifest names, so loose files are not reported twice.
+    let mut named: HashSet<PathBuf> = HashSet::new();
+    // Originals of loaded sheets, never removed by a rollback of another id.
+    let sheet_files: HashSet<String> = base
+        .sheets()
+        .iter()
+        .flat_map(|s| s.originals.iter().map(|o| o.file.to_lowercase()))
+        .collect();
     let inbox = cfg.inbox_path();
     if inbox.is_dir() && !is_link(&inbox) {
-        let mut stagings: Vec<(String, PathBuf)> = std::fs::read_dir(&inbox)
-            .map(|rd| {
-                rd.filter_map(Result::ok)
-                    .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
-                    .filter(|(n, _)| n.starts_with(STAGING_PREFIX))
-                    .collect()
-            })
-            .unwrap_or_default();
-        stagings.sort();
-        for (name, path) in stagings {
-            let id = name[STAGING_PREFIX.len()..].to_string();
-            staging(cfg, base, &dirs, &path, &id, act, &mut report, &mut handled);
+        for name in names_in(&inbox) {
+            let path = inbox.join(&name);
+            let lower = name.to_ascii_lowercase();
+            if let Some(id) = name.strip_prefix(STAGING_PREFIX) {
+                staging(cfg, &path, id, act, &sheet_files, &mut report, &mut named);
+            } else if lower.starts_with(STAGING_PREFIX) {
+                odd_staging(
+                    cfg,
+                    &path,
+                    "spelled differently from kontor's staging folders",
+                    &mut report,
+                );
+            } else if path.is_dir() && !is_link(&path) {
+                for sub in names_in(&path) {
+                    if sub.to_ascii_lowercase().starts_with(STAGING_PREFIX) {
+                        odd_staging(
+                            cfg,
+                            &path.join(&sub),
+                            "in an inbox subfolder, where kontor never stages",
+                            &mut report,
+                        );
+                    }
+                }
+            }
         }
     }
-    temporaries(cfg, &dirs, act, &mut report, &handled);
-    reservations(cfg, base, &dirs, act, &mut report, &handled);
+    loose(cfg, &named, &mut report);
     Ok(report)
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The entries of a folder for a report: name, size and short hash; at
+/// most 20 named.
+fn listing(path: &Path) -> String {
+    let names = names_in(path);
+    if names.is_empty() {
+        return "empty".to_string();
+    }
+    let mut parts: Vec<String> = names
+        .iter()
+        .take(20)
+        .map(|n| {
+            let p = path.join(n);
+            match file_len(&p) {
+                Some(len) => format!(
+                    "{n} ({len} bytes, sha256 {})",
+                    hash_of(&p).as_deref().map(short).unwrap_or("unreadable")
+                ),
+                None => format!("{n} (not a plain file)"),
+            }
+        })
+        .collect();
+    if names.len() > 20 {
+        parts.push(format!("... {} more", names.len() - 20));
+    }
+    parts.join(", ")
+}
+
+fn odd_staging(cfg: &IntakeConfig, path: &Path, why: &str, report: &mut RecoveryReport) {
+    let what = if path.is_dir() && !is_link(path) {
+        format!("{why}; contents: {}", listing(path))
+    } else {
+        format!("{why}; not a folder")
+    };
+    report.leftovers.push(Leftover {
+        path: rel(cfg, path),
+        state: LeftoverState::NeedsLook,
+        detail: what,
+        action: "left untouched: move its files back into the inbox, then delete it".into(),
+        done: false,
+    });
+}
+
+/// Remove `p` (when acting) and record it; an error goes into `kept`.
+fn remove(
+    cfg: &IntakeConfig,
+    p: &Path,
+    act: bool,
+    report: &mut RecoveryReport,
+    removed: &mut Vec<String>,
+    kept: &mut Vec<String>,
+) {
+    report.cleared.push(p.to_path_buf());
+    if act && let Err(e) = std::fs::remove_file(p) {
+        kept.push(format!("{} (could not remove: {e})", rel(cfg, p)));
+        return;
+    }
+    removed.push(rel(cfg, p));
+}
+
 fn staging(
     cfg: &IntakeConfig,
-    base: &FactBase,
-    dirs: &[PathBuf],
     path: &Path,
     id: &str,
     act: bool,
+    sheet_files: &HashSet<String>,
     report: &mut RecoveryReport,
-    handled: &mut HashSet<PathBuf>,
+    named: &mut HashSet<PathBuf>,
 ) {
     let shown_p = rel(cfg, path);
-    if is_link(path) || !path.is_dir() {
+    let needs_look = |detail: String, report: &mut RecoveryReport| {
         report.leftovers.push(Leftover {
-            path: shown_p,
+            path: shown_p.clone(),
             state: LeftoverState::NeedsLook,
-            detail: "named like a staging folder but not a folder".into(),
-            action: "left untouched; remove or rename it".into(),
+            detail,
+            action: format!(
+                "left untouched; a write of `{id}` is refused until a person has moved each file back into the inbox or deleted it, and removed the folder"
+            ),
             done: false,
         });
+    };
+    if is_link(path) || !path.is_dir() {
+        needs_look(
+            "named like a staging folder but not a folder".into(),
+            report,
+        );
         return;
     }
-    let files = files_in(path);
-    let odd: Vec<String> = std::fs::read_dir(path)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter(|e| std::fs::symlink_metadata(e.path()).is_ok_and(|m| !m.is_file()))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut staged: Vec<(String, PathBuf, String)> = Vec::new();
-    let mut unreadable: Vec<String> = Vec::new();
-    for (n, p, _) in &files {
-        match sha256_file(p) {
-            Ok(h) => staged.push((n.clone(), p.clone(), h)),
-            Err(e) => unreadable.push(format!("{n} ({e})")),
-        }
-    }
-    let sheet_file = dirs
-        .iter()
-        .map(|d| d.join(format!("{id}.md")))
-        .find(|p| std::fs::symlink_metadata(p).is_ok());
-    if let Some(sheet_path) = sheet_file {
-        // The sheet was written: the staged files must all be its originals.
-        let mut filed: HashMap<String, String> = HashMap::new();
-        if let Some(s) = base.sheets().iter().find(|s| s.id == id) {
-            for o in &s.originals {
-                let on_disk = sha256_file(&cfg.data_dir.join(&o.file)).ok();
-                if on_disk.as_deref() == Some(o.sha256.as_str()) {
-                    filed.insert(o.sha256.clone(), o.file.clone());
-                }
-            }
-        }
-        let all_filed = odd.is_empty()
-            && unreadable.is_empty()
-            && staged.iter().all(|(_, _, h)| filed.contains_key(h));
-        if all_filed {
-            let mut problems = Vec::new();
+    let entries = names_in(path);
+    let manifest_tmp = format!(".{MANIFEST}{TMP_SUFFIX}");
+    let manifest_path = path.join(MANIFEST);
+    let text = match file_len(&manifest_path) {
+        Some(n) if n > 0 => std::fs::read_to_string(&manifest_path).ok(),
+        _ => None,
+    };
+    let Some(text) = text else {
+        // The write stopped before it moved anything: the folder is empty
+        // or holds only the manifest's temporary file and its empty
+        // reservation (files are moved only after the manifest is in place).
+        let only_ours = entries
+            .iter()
+            .all(|n| *n == manifest_tmp || (n == MANIFEST && file_len(&manifest_path) == Some(0)))
+            && entries.iter().all(|n| file_len(&path.join(n)).is_some());
+        if only_ours {
+            let mut done = true;
             if act {
-                for (n, p, _) in &staged {
-                    if let Err(e) = std::fs::remove_file(p) {
-                        problems.push(format!("could not delete {n}: {e}"));
-                    }
+                for n in &entries {
+                    done &= std::fs::remove_file(path.join(n)).is_ok();
                 }
-                if problems.is_empty()
-                    && let Err(e) = std::fs::remove_dir(path)
-                {
-                    problems.push(format!("could not remove the folder: {e}"));
-                }
+                done &= std::fs::remove_dir(path).is_ok();
             }
-            let names: Vec<&str> = staged.iter().map(|(n, _, _)| n.as_str()).collect();
             report.leftovers.push(Leftover {
-                path: shown_p,
-                state: LeftoverState::AlreadyFiled,
-                detail: if names.is_empty() {
-                    format!("empty; sheet {} is written", rel(cfg, &sheet_path))
-                } else {
-                    format!(
-                        "{} filed with sheet {}",
-                        names.join(", "),
-                        rel(cfg, &sheet_path)
-                    )
+                path: shown_p.clone(),
+                state: LeftoverState::NotFiled,
+                detail: "the write stopped before it moved anything".into(),
+                action: match (act, done) {
+                    (false, _) => "intake_recover removes the folder".into(),
+                    (true, true) => "removed the folder".into(),
+                    (true, false) => "NOT removed: the folder could not be deleted".into(),
                 },
-                action: match (act, problems.is_empty()) {
-                    (false, _) => "intake_recover clears it".into(),
-                    (true, true) => "cleared".into(),
-                    (true, false) => format!("NOT cleared: {}", problems.join("; ")),
-                },
-                done: act && problems.is_empty(),
+                done: act && done,
             });
         } else {
-            let mut parts: Vec<String> = staged
-                .iter()
-                .map(|(n, _, h)| match filed.get(h) {
-                    Some(f) => format!("{n} (sha256 {}, filed as {f})", short(h)),
-                    None => format!("{n} (sha256 {}, NOT among the sheet's originals)", short(h)),
-                })
-                .collect();
-            parts.extend(unreadable.iter().map(|u| format!("{u}: unreadable")));
-            parts.extend(odd.iter().map(|o| format!("{o}: not a plain file")));
-            report.leftovers.push(Leftover {
-                path: shown_p,
-                state: LeftoverState::NeedsLook,
-                detail: format!(
-                    "sheet {} exists; in the folder: {}",
-                    rel(cfg, &sheet_path),
-                    parts.join(", ")
+            needs_look(
+                format!(
+                    "no readable manifest ({MANIFEST}); contents: {}",
+                    listing(path)
                 ),
-                action: "left untouched: compare with the sheet's originals, then move each file back into the inbox or delete it".into(),
-                done: false,
-            });
+                report,
+            );
         }
         return;
-    }
-
-    // No sheet: the write did not finish. Partial targets of this id first.
-    let staged_hashes: HashSet<&str> = staged.iter().map(|(_, _, h)| h.as_str()).collect();
-    let mut removed: Vec<String> = Vec::new();
-    let mut kept: Vec<String> = Vec::new();
-    for d in dirs {
-        for (n, p, size) in files_in(d) {
-            if !belongs_to(&n, id) {
-                continue;
-            }
-            let is_tmp = n.starts_with('.') && n.ends_with(TMP_SUFFIX);
-            let hash = sha256_file(&p).ok();
-            let partial = size == 0
-                || (is_tmp && !staged.is_empty())
-                || is_tmp && n.ends_with(&format!(".md{TMP_SUFFIX}"))
-                || hash.as_deref().is_some_and(|h| staged_hashes.contains(h));
-            handled.insert(p.clone());
-            if partial {
-                report.cleared.push(p.clone());
-                if act {
-                    match std::fs::remove_file(&p) {
-                        Ok(()) => removed.push(rel(cfg, &p)),
-                        Err(e) => kept.push(format!("{} (could not remove: {e})", rel(cfg, &p))),
-                    }
-                } else {
-                    removed.push(rel(cfg, &p));
-                }
-            } else {
-                kept.push(format!(
-                    "{} (sha256 {}, not a copy of a staged file)",
-                    rel(cfg, &p),
-                    hash.as_deref().map(short).unwrap_or("unreadable")
-                ));
-            }
-        }
-    }
-    // Then the staged files go back to the inbox.
-    let inbox = cfg.inbox_path();
-    let mut moved: Vec<String> = Vec::new();
-    for (n, p, h) in &staged {
-        let back = inbox.join(unstaged_name(n));
-        if std::fs::symlink_metadata(&back).is_ok() {
-            kept.push(format!(
-                "{n} (sha256 {}): {} already exists in the inbox",
-                short(h),
-                rel(cfg, &back)
-            ));
-            continue;
-        }
-        if act && let Err(e) = std::fs::rename(p, &back) {
-            kept.push(format!("{n}: could not move it back ({e})"));
-            continue;
-        }
-        moved.push(rel(cfg, &back));
-    }
-    kept.extend(unreadable.iter().map(|u| format!("{u}: unreadable")));
-    kept.extend(odd.iter().map(|o| format!("{o}: not a plain file")));
-    let mut folder_removed = false;
-    if act && kept.is_empty() {
-        folder_removed = std::fs::remove_dir(path).is_ok();
-    }
-    let mut detail = format!("no sheet `{id}`");
-    if !staged.is_empty() {
-        detail.push_str(&format!(
-            "; {} staged file(s): {}",
-            staged.len(),
-            staged
-                .iter()
-                .map(|(n, _, _)| n.as_str())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    }
-    let mut action = Vec::new();
-    let verb = |done: &str, todo: &str| {
-        if act {
-            done.to_string()
-        } else {
-            todo.to_string()
+    };
+    let manifest: Manifest = match serde_json::from_str(&text) {
+        Ok(m) => m,
+        Err(e) => {
+            needs_look(
+                format!(
+                    "the manifest cannot be read ({e}); contents: {}",
+                    listing(path)
+                ),
+                report,
+            );
+            return;
         }
     };
+    let r = match validate(cfg, &manifest, id, path) {
+        Ok(r) => r,
+        Err(e) => {
+            needs_look(
+                format!(
+                    "the manifest is not usable: {e}; contents: {}",
+                    listing(path)
+                ),
+                report,
+            );
+            return;
+        }
+    };
+    named.insert(r.sheet.clone());
+    named.insert(r.sheet_tmp.clone());
+    for o in &r.originals {
+        named.insert(o.target.clone());
+        named.insert(o.tmp.clone());
+    }
+    // Files in the folder the manifest does not list stay where they are.
+    let listed: HashSet<&str> = manifest
+        .originals
+        .iter()
+        .map(|o| o.staged.as_str())
+        .chain([MANIFEST, manifest_tmp.as_str()])
+        .collect();
+    let mut kept: Vec<String> = entries
+        .iter()
+        .filter(|n| !listed.contains(n.as_str()))
+        .map(|n| format!("{n}: not listed in the manifest, not touched"))
+        .collect();
+    let mut removed: Vec<String> = Vec::new();
+    let mut moved: Vec<String> = Vec::new();
+    let empty_sha = kontor_facts::sha256_hex(b"");
+    let sheet_len = file_len(&r.sheet);
+    let filed = sheet_len.is_some_and(|l| l > 0 || manifest.sheet_sha256 == empty_sha);
+    if filed {
+        for (o, p) in manifest.originals.iter().zip(&r.originals) {
+            if file_len(&p.staged).is_none() {
+                continue;
+            }
+            let staged_hash = hash_of(&p.staged);
+            let target_hash = hash_of(&p.target);
+            if staged_hash.as_deref() == Some(o.sha256.as_str())
+                && target_hash.as_deref() == Some(o.sha256.as_str())
+            {
+                remove(cfg, &p.staged, act, report, &mut removed, &mut kept);
+            } else {
+                kept.push(format!(
+                    "{} (sha256 {}): its filed copy {} is {}; not touched",
+                    o.staged,
+                    staged_hash.as_deref().map(short).unwrap_or("unreadable"),
+                    o.target,
+                    if target_hash.is_some() {
+                        "different"
+                    } else {
+                        "missing"
+                    }
+                ));
+            }
+            // A temporary file left next to a filed copy.
+            if file_len(&p.tmp).is_some() {
+                let h = hash_of(&p.tmp);
+                if file_len(&p.tmp) == Some(0) || h.as_deref() == Some(o.sha256.as_str()) {
+                    remove(cfg, &p.tmp, act, report, &mut removed, &mut kept);
+                } else {
+                    kept.push(format!("{}: other content, not touched", o.tmp));
+                }
+            }
+        }
+        sheet_tmp(cfg, &manifest, &r, act, report, &mut removed, &mut kept);
+    } else {
+        for (o, p) in manifest.originals.iter().zip(&r.originals) {
+            // The source with the listed hash in the inbox after this step.
+            let mut source_safe = hash_of(&p.source).as_deref() == Some(o.sha256.as_str());
+            if file_len(&p.staged).is_some() {
+                if std::fs::symlink_metadata(&p.source).is_ok() {
+                    kept.push(format!(
+                        "{}: {} exists in the inbox again; not touched",
+                        o.staged, o.source
+                    ));
+                } else {
+                    let staged_hash = hash_of(&p.staged);
+                    let res = if act {
+                        p.source
+                            .parent()
+                            .map_or(Ok(()), std::fs::create_dir_all)
+                            .and_then(|()| std::fs::rename(&p.staged, &p.source))
+                    } else {
+                        Ok(())
+                    };
+                    match res {
+                        Ok(()) => {
+                            moved.push(o.source.clone());
+                            source_safe = staged_hash.as_deref() == Some(o.sha256.as_str());
+                        }
+                        Err(e) => kept.push(format!("{}: could not move it back ({e})", o.staged)),
+                    }
+                }
+            }
+            for (t, what) in [(&p.target, &o.target), (&p.tmp, &o.tmp)] {
+                let Some(len) = file_len(t) else {
+                    if std::fs::symlink_metadata(t).is_ok() {
+                        kept.push(format!("{what}: not a plain file, not touched"));
+                    }
+                    continue;
+                };
+                if sheet_files.contains(&what.to_lowercase()) {
+                    kept.push(format!("{what}: an original of a filed sheet; not touched"));
+                    continue;
+                }
+                let reservation = len == 0 && o.sha256 != empty_sha;
+                // A copy or a partial copy, never the only one.
+                let copy = source_safe
+                    && (t == &p.tmp || hash_of(t).as_deref() == Some(o.sha256.as_str()));
+                if reservation || copy {
+                    remove(cfg, t, act, report, &mut removed, &mut kept);
+                } else {
+                    kept.push(format!(
+                        "{what} ({len} bytes): not a copy of a source that is safe in the inbox; not touched"
+                    ));
+                }
+            }
+        }
+        // The sheet's empty reservation and its temporary file.
+        if sheet_len == Some(0) {
+            remove(cfg, &r.sheet, act, report, &mut removed, &mut kept);
+        }
+        sheet_tmp(cfg, &manifest, &r, act, report, &mut removed, &mut kept);
+    }
+    // The manifest and the folder go last, only when nothing is left.
+    let mut done = act && kept.is_empty();
+    if act && kept.is_empty() {
+        for n in [MANIFEST, manifest_tmp.as_str()] {
+            let p = path.join(n);
+            if file_len(&p).is_some() && std::fs::remove_file(&p).is_err() {
+                done = false;
+            }
+        }
+        if done && std::fs::remove_dir(path).is_err() {
+            done = false;
+            kept.push("the folder could not be removed".into());
+        }
+    }
+    let verb = |did: &str, will: &str| {
+        if act {
+            did.to_string()
+        } else {
+            will.to_string()
+        }
+    };
+    let mut action: Vec<String> = Vec::new();
     if !moved.is_empty() {
         action.push(format!(
             "{} {}",
-            verb("moved back to", "intake_recover moves them back to"),
+            verb("moved back to", "intake_recover moves back to"),
             moved.join(", ")
         ));
     }
     if !removed.is_empty() {
         action.push(format!(
             "{} {}",
-            verb(
-                "removed the partial copies",
-                "and removes the partial copies"
-            ),
+            verb("removed", "removes"),
             removed.join(", ")
         ));
     }
-    if action.is_empty() {
-        action.push(verb(
-            "removed the empty folder",
-            "intake_recover removes the empty folder",
-        ));
+    if kept.is_empty() {
+        action.push(verb("removed the staging folder", "and the staging folder"));
     }
-    let done = act && kept.is_empty() && folder_removed;
+    let detail = format!(
+        "{} of `{id}`; {} original(s) in the manifest",
+        if filed { "sheet written" } else { "no sheet" },
+        manifest.originals.len()
+    );
     report.leftovers.push(Leftover {
         path: shown_p.clone(),
-        state: if kept.is_empty() {
-            LeftoverState::NotFiled
-        } else {
-            LeftoverState::NeedsLook
+        state: match (kept.is_empty(), filed) {
+            (false, _) => LeftoverState::NeedsLook,
+            (true, true) => LeftoverState::AlreadyFiled,
+            (true, false) => LeftoverState::NotFiled,
         },
         detail: if kept.is_empty() {
             detail
@@ -543,134 +788,69 @@ fn staging(
         action: if kept.is_empty() {
             action.join("; ")
         } else {
+            let did = if action.is_empty() {
+                String::new()
+            } else {
+                format!("{}; ", action.join("; "))
+            };
             format!(
-                "{}; the rest needs a person: move or delete it, then run intake_recover again",
-                action.join("; ")
+                "{did}the rest needs a person; a write of `{id}` is refused until the folder is gone - move or delete what is listed, then run intake_recover again"
             )
         },
-        done,
+        done: done && kept.is_empty(),
     });
 }
 
-/// Temporary files in the sheets folders not handled with a staging folder.
-fn temporaries(
+/// The sheet's temporary file: removed when empty or equal to the sheet
+/// text the manifest names.
+fn sheet_tmp(
     cfg: &IntakeConfig,
-    dirs: &[PathBuf],
+    m: &Manifest,
+    r: &Resolved,
     act: bool,
     report: &mut RecoveryReport,
-    handled: &HashSet<PathBuf>,
+    removed: &mut Vec<String>,
+    kept: &mut Vec<String>,
 ) {
-    let mut elsewhere: Option<HashSet<(u64, String)>> = None;
-    for d in dirs {
-        for (n, p, size) in files_in(d) {
-            if handled.contains(&p) || !n.starts_with('.') || !n.ends_with(TMP_SUFFIX) {
-                continue;
-            }
-            let target_name = &n[1..n.len() - TMP_SUFFIX.len()];
-            let target = d.join(target_name);
-            let hash = sha256_file(&p).ok();
-            let target_hash = sha256_file(&target).ok();
-            let sheet_written =
-                target_name.to_ascii_lowercase().ends_with(".md") && target.is_file();
-            let copy_elsewhere = hash.as_ref().is_some_and(|h| {
-                elsewhere
-                    .get_or_insert_with(|| copies_elsewhere(cfg))
-                    .contains(&(size, h.clone()))
-            });
-            let (safe, why) = if size == 0 {
-                (true, "empty".to_string())
-            } else if hash.is_some() && hash == target_hash {
-                (true, format!("equal to {}", rel(cfg, &target)))
-            } else if sheet_written {
-                (true, format!("the sheet {} is written", rel(cfg, &target)))
-            } else if copy_elsewhere {
-                (
-                    true,
-                    "a file with the same content is in the inbox".to_string(),
-                )
-            } else {
-                (false, String::new())
-            };
-            if safe {
-                report.cleared.push(p.clone());
-                let res = if act {
-                    std::fs::remove_file(&p).map_err(|e| e.to_string())
-                } else {
-                    Ok(())
-                };
-                report.leftovers.push(Leftover {
-                    path: rel(cfg, &p),
-                    state: LeftoverState::Temporary,
-                    detail: why,
-                    action: match (act, &res) {
-                        (false, _) => "intake_recover removes it".into(),
-                        (true, Ok(())) => "removed".into(),
-                        (true, Err(e)) => format!("NOT removed: {e}"),
-                    },
-                    done: act && res.is_ok(),
-                });
-            } else {
-                report.leftovers.push(Leftover {
-                    path: rel(cfg, &p),
-                    state: LeftoverState::NeedsLook,
-                    detail: format!(
-                        "temporary copy, {} bytes, sha256 {}; no other copy found in the inbox or a staging folder",
-                        size,
-                        hash.as_deref().map(short).unwrap_or("unreadable")
-                    ),
-                    action: "kept, it may be the only copy: open it; if it is a document, put it into the inbox, then delete it".into(),
-                    done: false,
-                });
-            }
-        }
+    let Some(len) = file_len(&r.sheet_tmp) else {
+        return;
+    };
+    if len == 0 || hash_of(&r.sheet_tmp).as_deref() == Some(m.sheet_sha256.as_str()) {
+        remove(cfg, &r.sheet_tmp, act, report, removed, kept);
+    } else {
+        kept.push(format!("{}: other content, not touched", m.sheet_tmp));
     }
 }
 
-/// Empty files that reserve a target name of an id no sheet has.
-fn reservations(
-    cfg: &IntakeConfig,
-    base: &FactBase,
-    dirs: &[PathBuf],
-    act: bool,
-    report: &mut RecoveryReport,
-    handled: &HashSet<PathBuf>,
-) {
-    let listed: HashSet<&str> = base
-        .sheets()
-        .iter()
-        .flat_map(|s| s.originals.iter().map(|o| o.file.as_str()))
-        .collect();
-    for d in dirs {
-        for (n, p, size) in files_in(d) {
-            if size != 0
-                || handled.contains(&p)
-                || n.starts_with('.')
-                || n.to_ascii_lowercase().ends_with(".md")
-                || kontor_facts::parse_iso_date(n.get(..10).unwrap_or_default()).is_none()
-                || n.as_bytes().get(10) != Some(&b'-')
-            {
+/// Hidden temporary files and empty files in the sheets folders that no
+/// manifest names: reported, never touched.
+fn loose(cfg: &IntakeConfig, named: &HashSet<PathBuf>, report: &mut RecoveryReport) {
+    for d in sheets_dirs(cfg) {
+        for n in names_in(&d) {
+            let p = d.join(&n);
+            if named.contains(&p) {
                 continue;
             }
-            let r = rel(cfg, &p);
-            if listed.contains(r.as_str()) || base.sheets().iter().any(|s| belongs_to(&n, &s.id)) {
+            let Some(len) = file_len(&p) else {
                 continue;
-            }
-            report.cleared.push(p.clone());
-            let res = if act {
-                std::fs::remove_file(&p).map_err(|e| e.to_string())
-            } else {
-                Ok(())
             };
+            let tmp = n.starts_with('.') && n.ends_with(TMP_SUFFIX);
+            if !tmp && len != 0 {
+                continue;
+            }
             report.leftovers.push(Leftover {
-                path: r,
-                state: LeftoverState::Reserved,
-                detail: "empty, and no sheet has this name's id".into(),
-                action: match (act, &res) {
-                    (false, _) => "intake_recover removes it".into(),
-                    (true, Ok(())) => "removed".into(),
-                    (true, Err(e)) => format!("NOT removed: {e}"),
+                path: rel(cfg, &p),
+                state: LeftoverState::NeedsLook,
+                detail: if tmp {
+                    format!(
+                        "a temporary file no write's manifest names, {len} bytes, sha256 {}",
+                        hash_of(&p).as_deref().map(short).unwrap_or("unreadable")
+                    )
+                } else {
+                    "an empty file no write's manifest names".into()
                 },
-                done: act && res.is_ok(),
+                action: "not touched: kontor removes only what a manifest says it created; open it, keep what is a document, delete the rest".into(),
+                done: false,
             });
         }
     }
@@ -679,19 +859,48 @@ fn reservations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::testutil::{data_copy, tree_digest};
+    use crate::testutil::{data_copy, draft, tree_digest};
+    use crate::write::{WriteRequest, faults, write_sheet};
+    use std::panic::{AssertUnwindSafe, catch_unwind};
 
     const ID: &str = "2026-11-28-beispiel-fitness-beitrag";
-    const FILED: &str = "2025-09-20-beispiel-fitness-mitgliedschaft";
+    const P1: &str = "eingang/2026-11-28-fitness-brief.jpg";
+    const P2: &str = "eingang/2026-11-28-fitness-brief-2.jpg";
 
-    fn staging_dir(root: &Path, id: &str) -> PathBuf {
-        let p = root.join("eingang").join(format!("{STAGING_PREFIX}{id}"));
-        std::fs::create_dir_all(&p).unwrap();
-        p
+    fn today() -> chrono::NaiveDate {
+        kontor_facts::parse_iso_date("2026-12-04").unwrap()
     }
 
     fn rec(root: &Path) -> RecoveryReport {
         recover(&IntakeConfig::new(root)).unwrap()
+    }
+
+    fn write(root: &Path, text: &str, originals: &[&str]) -> Result<(), String> {
+        let o: Vec<String> = originals.iter().map(|s| s.to_string()).collect();
+        write_sheet(
+            &IntakeConfig::new(root),
+            &WriteRequest {
+                draft: text,
+                vault: None,
+                originals: &o,
+                create_vault: false,
+            },
+            today(),
+        )
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+    }
+
+    /// A write that dies at `point`: nothing is undone, as with a kill.
+    fn crashed_write(root: &Path, text: &str, originals: &[&str], point: &str) {
+        faults::set(Some(&format!("crash:{point}")));
+        let r = catch_unwind(AssertUnwindSafe(|| write(root, text, originals)));
+        faults::set(None);
+        assert!(r.is_err(), "{point}: the write did not stop there");
+    }
+
+    fn gym() -> String {
+        draft("gym-price-letter.md")
     }
 
     #[test]
@@ -708,187 +917,333 @@ mod tests {
         assert_eq!(tree_digest(tmp.path()), before);
     }
 
+    /// Every crash point: after recovery the folder is byte-identical either
+    /// to before the write or to a completed write, and clean.
     #[test]
-    fn staging_without_sheet_moves_back_and_removes_partials() {
+    fn every_crash_point_recovers_to_before_or_after() {
+        let before = tree_digest(data_copy().path());
+        let done = data_copy();
+        write(done.path(), &gym(), &[P1, P2]).unwrap();
+        let after = tree_digest(done.path());
+        for (point, filed) in [
+            ("locked", false),
+            ("staging", false),
+            ("reserved:manifest", false),
+            ("manifest", false),
+            ("staged", false),
+            ("reserved:0", false),
+            ("copied:0", false),
+            ("reserved:1", false),
+            ("copied:1", false),
+            ("reserved:sheet", false),
+            ("written", true),
+            ("committed:0", true),
+            ("committed:1", true),
+        ] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            crashed_write(root, &gym(), &[P1, P2], point);
+            let r = rec(root);
+            assert_eq!(r.exit_code(), 0, "{point}: {r:?}");
+            let now = tree_digest(root);
+            if filed {
+                assert_eq!(now, after, "{point}: {r:?}");
+            } else {
+                assert_eq!(now, before, "{point}: {r:?}");
+            }
+            assert!(rec(root).is_clean(), "{point}");
+            // The write goes through afterwards.
+            if !filed {
+                write(root, &gym(), &[P1, P2]).unwrap();
+                assert_eq!(tree_digest(root), after, "{point}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_recovers_first() {
         let tmp = data_copy();
         let root = tmp.path();
-        let akten = root.join("vertraege/akten");
-        let page = std::fs::read(root.join("eingang/2026-11-28-fitness-brief.jpg")).unwrap();
-        let st = staging_dir(root, ID);
-        std::fs::rename(
-            root.join("eingang/2026-11-28-fitness-brief.jpg"),
-            st.join("1-2026-11-28-fitness-brief.jpg"),
-        )
-        .unwrap();
-        // A finished copy, a reservation, a half-written temporary file and the sheet's temporary file.
-        std::fs::write(akten.join(format!("{ID}-1.jpg")), &page).unwrap();
-        std::fs::write(akten.join(format!("{ID}-2.jpg")), "").unwrap();
-        std::fs::write(akten.join(format!(".{ID}-2.jpg{TMP_SUFFIX}")), "half").unwrap();
-        std::fs::write(akten.join(format!(".{ID}.md{TMP_SUFFIX}")), "---\n").unwrap();
-        // Assessment first: nothing changes.
+        crashed_write(root, &gym(), &[P1, P2], "copied:0");
+        let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+        assert!(st.join(MANIFEST).exists());
+        // The inbox listing names it, without changing anything.
         let cfg = IntakeConfig::new(root);
         let before = tree_digest(root);
         let a = run(&cfg, &cfg.load_base().unwrap(), false).unwrap();
         assert_eq!(tree_digest(root), before);
         assert_eq!(a.leftovers.len(), 1, "{a:?}");
         assert_eq!(a.leftovers[0].state, LeftoverState::NotFiled);
-        assert!(!a.leftovers[0].done);
-        // Recovery.
-        let r = rec(root);
-        assert_eq!(r.leftovers.len(), 1, "{r:?}");
-        let l = &r.leftovers[0];
-        assert_eq!(l.state, LeftoverState::NotFiled);
-        assert!(l.done, "{l:?}");
         assert!(
-            l.action
-                .contains("moved back to eingang/2026-11-28-fitness-brief.jpg"),
-            "{}",
-            l.action
+            a.leftovers[0]
+                .action
+                .contains("intake_recover moves back to"),
+            "{a:?}"
         );
-        assert_eq!(
-            std::fs::read(root.join("eingang/2026-11-28-fitness-brief.jpg")).unwrap(),
-            page
-        );
+        write(root, &gym(), &[P1, P2]).unwrap();
         assert!(!st.exists());
-        for n in [
-            format!("{ID}-1.jpg"),
-            format!("{ID}-2.jpg"),
-            format!(".{ID}-2.jpg{TMP_SUFFIX}"),
-            format!(".{ID}.md{TMP_SUFFIX}"),
-        ] {
-            assert!(!akten.join(&n).exists(), "{n}");
-        }
-        assert_eq!(r.exit_code(), 0);
-        assert!(rec(root).is_clean());
     }
 
+    /// The reviewer's case: a staging folder of id `A` and filed sheets
+    /// `A-1` (an original equal to one of A's sources) and `A-2` (an empty
+    /// original), whose files are named like A's targets.
     #[test]
-    fn staging_with_sheet_is_cleared_when_all_filed() {
-        let tmp = data_copy();
-        let root = tmp.path();
-        let cfg = IntakeConfig::new(root);
-        // File a sheet normally, then put a copy of its original back into a staging folder.
-        let text = crate::testutil::draft("gym-price-letter.md");
-        let o = vec!["eingang/2026-11-28-fitness-brief.jpg".to_string()];
-        let page = std::fs::read(root.join(&o[0])).unwrap();
-        crate::write::write_sheet(
-            &cfg,
-            &crate::write::WriteRequest {
-                draft: &text,
-                vault: None,
-                originals: &o,
-                create_vault: false,
-            },
-            kontor_facts::parse_iso_date("2026-12-04").unwrap(),
-        )
-        .unwrap();
-        let st = staging_dir(root, ID);
-        std::fs::write(st.join("1-2026-11-28-fitness-brief.jpg"), &page).unwrap();
-        let r = rec(root);
-        assert_eq!(r.leftovers.len(), 1, "{r:?}");
-        assert_eq!(r.leftovers[0].state, LeftoverState::AlreadyFiled);
-        assert_eq!(r.leftovers[0].action, "cleared");
-        assert!(!st.exists());
-        // A staged file that is not among the sheet's originals: untouched and reported.
-        let st = staging_dir(root, ID);
-        std::fs::write(st.join("1-other.jpg"), "something else").unwrap();
-        let before = tree_digest(root);
-        let r = rec(root);
-        assert_eq!(tree_digest(root), before);
-        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook);
-        assert!(
-            r.leftovers[0].detail.contains("1-other.jpg (sha256 "),
-            "{:?}",
-            r.leftovers
-        );
-        assert!(
-            r.leftovers[0]
-                .detail
-                .contains("NOT among the sheet's originals")
-        );
-        assert_eq!(r.exit_code(), 1);
-    }
-
-    #[test]
-    fn staging_without_sheet_but_taken_name_needs_a_look() {
-        let tmp = data_copy();
-        let root = tmp.path();
-        let st = staging_dir(root, ID);
-        // The inbox already has a file of that name: nothing is overwritten.
-        std::fs::write(st.join("1-2026-11-28-fitness-brief.jpg"), "staged copy").unwrap();
-        let before = tree_digest(root);
-        let r = rec(root);
-        assert_eq!(tree_digest(root), before);
-        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook);
-        assert!(
-            r.leftovers[0]
-                .detail
-                .contains("already exists in the inbox"),
-            "{:?}",
-            r.leftovers
-        );
-        // An empty staging folder of an id without a sheet is removed.
-        let st2 = staging_dir(root, "2026-01-01-x-y");
-        let r = rec(root);
-        assert!(!st2.exists());
-        assert!(
-            r.leftovers
-                .iter()
-                .any(|l| l.state == LeftoverState::NotFiled
-                    && l.action == "removed the empty folder")
-        );
-    }
-
-    #[test]
-    fn temporaries_and_reservations() {
+    fn id_a_never_touches_the_originals_of_sheet_a_2() {
         let tmp = data_copy();
         let root = tmp.path();
         let akten = root.join("vertraege/akten");
-        let inbox_page = std::fs::read(root.join("eingang/2026-11-28-fitness-brief.jpg")).unwrap();
-        // A temporary copy of an inbox file: not the only copy.
-        let t1 = akten.join(format!(".2026-12-01-a-b.jpg{TMP_SUFFIX}"));
-        std::fs::write(&t1, &inbox_page).unwrap();
-        // An empty temporary file.
-        let t2 = akten.join(format!(".2026-12-01-a-c.pdf{TMP_SUFFIX}"));
-        std::fs::write(&t2, "").unwrap();
-        // A temporary file that may be the only copy: kept.
-        let t3 = akten.join(format!(".2026-12-01-a-d.pdf{TMP_SUFFIX}"));
-        std::fs::write(&t3, "only copy").unwrap();
-        // An empty reservation of an id without a sheet, and an empty file of a filed sheet.
-        let r1 = akten.join("2026-12-01-a-e-1.jpg");
-        std::fs::write(&r1, "").unwrap();
-        let keep = akten.join(format!("{FILED}-9.jpg"));
-        std::fs::write(&keep, "").unwrap();
+        let page1 = std::fs::read(root.join(P1)).unwrap();
+        // A-1 files a copy of page 1; A-2 files an empty original.
+        std::fs::write(root.join("eingang/kopie.jpg"), &page1).unwrap();
+        std::fs::write(root.join("eingang/leer.jpg"), "").unwrap();
+        let a1 = gym().replace(ID, &format!("{ID}-1"));
+        let a2 = gym().replace(ID, &format!("{ID}-2"));
+        write(root, &a1, &["eingang/kopie.jpg"]).unwrap();
+        write(root, &a2, &["eingang/leer.jpg"]).unwrap();
+        assert!(akten.join(format!("{ID}-1.jpg")).exists());
+        assert_eq!(
+            std::fs::metadata(akten.join(format!("{ID}-2.jpg")))
+                .unwrap()
+                .len(),
+            0
+        );
+        // A's write was stopped after staging; its manifest names A-1.jpg and A-2.jpg.
+        let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+        std::fs::create_dir(&st).unwrap();
+        let mut m = Manifest::new(ID, &format!("vertraege/akten/{ID}.md"), &"0".repeat(64));
+        for (k, p) in [P1, P2].iter().enumerate() {
+            let name = p.rsplit('/').next().unwrap();
+            let bytes = std::fs::read(root.join(p)).unwrap();
+            std::fs::rename(root.join(p), st.join(format!("{}-{name}", k + 1))).unwrap();
+            let target = format!("vertraege/akten/{ID}-{}.jpg", k + 1);
+            m.originals.push(ManifestOriginal {
+                source: p.to_string(),
+                staged: format!("{}-{name}", k + 1),
+                sha256: kontor_facts::sha256_hex(&bytes),
+                size: bytes.len() as u64,
+                tmp: tmp_of(&target),
+                target,
+            });
+        }
+        std::fs::write(st.join(MANIFEST), m.to_json()).unwrap();
         let r = rec(root);
-        assert!(!t1.exists() && !t2.exists() && !r1.exists());
-        assert!(t3.exists() && keep.exists());
-        let by_path = |p: &Path| {
-            let rp = rel(&IntakeConfig::new(root), p);
-            r.leftovers.iter().find(|l| l.path == rp).cloned().unwrap()
-        };
-        assert_eq!(by_path(&t1).state, LeftoverState::Temporary);
-        assert_eq!(by_path(&t2).state, LeftoverState::Temporary);
-        assert_eq!(by_path(&t3).state, LeftoverState::NeedsLook);
-        assert!(by_path(&t3).action.contains("may be the only copy"));
-        assert_eq!(by_path(&r1).state, LeftoverState::Reserved);
-        assert_eq!(r.leftovers.len(), 4, "{r:?}");
-        assert!(r.render_text().contains("needs a look"));
-        assert_eq!(r.summary_lines().len(), 4);
+        // Both sources are back; both filed originals of A-1 and A-2 are untouched.
+        assert_eq!(std::fs::read(root.join(P1)).unwrap(), page1);
+        assert!(root.join(P2).exists());
+        assert_eq!(
+            std::fs::read(akten.join(format!("{ID}-1.jpg"))).unwrap(),
+            page1
+        );
+        assert!(akten.join(format!("{ID}-2.jpg")).exists());
+        let l = &r.leftovers[0];
+        assert_eq!(l.state, LeftoverState::NeedsLook, "{r:?}");
+        assert!(
+            l.detail
+                .contains("an original of a filed sheet; not touched"),
+            "{l:?}"
+        );
+        assert!(rec(root).leftovers.len() == 1);
+        // The check still sees both sheets with their originals.
+        let base = IntakeConfig::new(root).load_base().unwrap();
+        assert_eq!(
+            base.sheets()
+                .iter()
+                .filter(|s| s.id.starts_with(ID))
+                .count(),
+            2
+        );
     }
 
     #[test]
-    fn helpers() {
-        assert_eq!(unstaged_name("1-brief.jpg"), "brief.jpg");
-        assert_eq!(unstaged_name("12-a-b.jpg"), "a-b.jpg");
-        assert_eq!(unstaged_name("brief.jpg"), "brief.jpg");
-        assert_eq!(unstaged_name("x-1.jpg"), "x-1.jpg");
-        assert!(belongs_to("2026-01-01-a.jpg", "2026-01-01-a"));
-        assert!(belongs_to("2026-01-01-a-2.jpg", "2026-01-01-a"));
-        assert!(belongs_to("2026-01-01-a-1.md.txt", "2026-01-01-a"));
-        assert!(belongs_to(".2026-01-01-a-2.jpg.kontor-tmp", "2026-01-01-a"));
-        assert!(belongs_to("2026-01-01-a.md", "2026-01-01-a"));
-        assert!(!belongs_to("2026-01-01-ab.jpg", "2026-01-01-a"));
-        assert!(!belongs_to("2026-01-01-a-b.jpg", "2026-01-01-a"));
+    fn a_persons_file_in_staging_is_never_moved_or_renamed() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        crashed_write(root, &gym(), &[P1, P2], "staged");
+        let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+        std::fs::write(st.join("2024-invoice.pdf"), "the person's own").unwrap();
+        let r = rec(root);
+        // The listed files went back; the person's file stays exactly where it is.
+        assert!(root.join(P1).exists() && root.join(P2).exists());
+        assert_eq!(
+            std::fs::read(st.join("2024-invoice.pdf")).unwrap(),
+            b"the person's own"
+        );
+        assert!(!root.join("eingang/invoice.pdf").exists());
+        assert!(!root.join("eingang/2024-invoice.pdf").exists());
+        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook);
+        assert!(
+            r.leftovers[0]
+                .detail
+                .contains("2024-invoice.pdf: not listed in the manifest, not touched"),
+            "{r:?}"
+        );
+        // A write of that id is refused until a person has looked.
+        let e = write(root, &gym(), &[P1, P2]).unwrap_err();
+        assert!(e.contains("needs a look"), "{e}");
+        // After the person moved it out, recovery finishes and the write goes through.
+        std::fs::rename(
+            st.join("2024-invoice.pdf"),
+            root.join("eingang/2024-invoice.pdf"),
+        )
+        .unwrap();
+        let r = rec(root);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
+        assert!(!st.exists());
+        write(root, &gym(), &[P1, P2]).unwrap();
+    }
+
+    #[test]
+    fn without_a_manifest_nothing_is_touched() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+        std::fs::create_dir(&st).unwrap();
+        std::fs::write(st.join("1-2026-11-28-fitness-brief.jpg"), "a staged file").unwrap();
+        let before = tree_digest(root);
+        let r = rec(root);
+        assert_eq!(tree_digest(root), before);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook);
+        assert!(
+            r.leftovers[0].detail.contains("no readable manifest"),
+            "{r:?}"
+        );
+        assert!(
+            r.leftovers[0]
+                .detail
+                .contains("1-2026-11-28-fitness-brief.jpg (13 bytes"),
+            "{r:?}"
+        );
+        assert_eq!(r.exit_code(), 1);
+        // A broken manifest: the same.
+        std::fs::write(st.join(MANIFEST), "{not json").unwrap();
+        let before = tree_digest(root);
+        let r = rec(root);
+        assert_eq!(tree_digest(root), before);
+        assert!(
+            r.leftovers[0]
+                .detail
+                .contains("the manifest cannot be read"),
+            "{r:?}"
+        );
+        // A manifest pointing outside: not usable.
+        let mut m = Manifest::new(ID, &format!("vertraege/akten/{ID}.md"), &"0".repeat(64));
+        m.originals.push(ManifestOriginal {
+            source: "../outside.jpg".into(),
+            staged: "1-outside.jpg".into(),
+            sha256: "0".repeat(64),
+            size: 1,
+            target: format!("vertraege/akten/{ID}.jpg"),
+            tmp: tmp_of(&format!("vertraege/akten/{ID}.jpg")),
+        });
+        std::fs::write(st.join(MANIFEST), m.to_json()).unwrap();
+        let before = tree_digest(root);
+        let r = rec(root);
+        assert_eq!(tree_digest(root), before);
+        assert!(
+            r.leftovers[0].detail.contains("the manifest is not usable"),
+            "{r:?}"
+        );
+        // An empty staging folder: the write stopped before it moved anything.
+        std::fs::remove_dir_all(&st).unwrap();
+        std::fs::create_dir(&st).unwrap();
+        let r = rec(root);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
+        assert!(!st.exists());
+    }
+
+    #[test]
+    fn loose_and_odd_things_are_reported_never_touched() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let akten = root.join("vertraege/akten");
+        // A person's empty file, a temporary file no manifest names, a
+        // staging folder spelled differently and one in a subfolder.
+        std::fs::write(akten.join("notiz.txt"), "").unwrap();
+        std::fs::write(
+            akten.join(format!(".{ID}.jpg{TMP_SUFFIX}")),
+            "maybe the only copy",
+        )
+        .unwrap();
+        std::fs::write(akten.join(format!("{ID}-1.jpg")), "").unwrap();
+        let odd = root.join("eingang").join(format!(".Kontor-Staging-{ID}"));
+        std::fs::create_dir(&odd).unwrap();
+        std::fs::write(odd.join("1-x.jpg"), "x").unwrap();
+        let sub = root
+            .join("eingang/scan")
+            .join(format!("{STAGING_PREFIX}{ID}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        let before = tree_digest(root);
+        let r = rec(root);
+        assert_eq!(tree_digest(root), before);
+        assert_eq!(r.leftovers.len(), 5, "{r:?}");
+        assert!(
+            r.leftovers
+                .iter()
+                .all(|l| l.state == LeftoverState::NeedsLook && !l.done)
+        );
+        let find = |p: &str| {
+            r.leftovers
+                .iter()
+                .find(|l| l.path == p)
+                .unwrap_or_else(|| panic!("{p}: {r:?}"))
+        };
+        assert!(
+            find("vertraege/akten/notiz.txt")
+                .detail
+                .contains("an empty file no write's manifest names")
+        );
+        assert!(
+            find(&format!("vertraege/akten/.{ID}.jpg{TMP_SUFFIX}"))
+                .detail
+                .contains("a temporary file no write's manifest names")
+        );
+        assert!(
+            find(&format!("eingang/.Kontor-Staging-{ID}"))
+                .detail
+                .contains("spelled differently")
+        );
+        assert!(
+            find(&format!("eingang/scan/{STAGING_PREFIX}{ID}"))
+                .detail
+                .contains("in an inbox subfolder")
+        );
+        assert_eq!(r.exit_code(), 1);
+        // The inbox names them too.
+        let cfg = IntakeConfig::new(root);
+        let l = crate::inbox::list_inbox(&cfg, &cfg.load_base().unwrap()).unwrap();
+        assert!(
+            l.notes
+                .iter()
+                .any(|n| n.contains(".Kontor-Staging-") && n.contains("needs a look")),
+            "{:?}",
+            l.notes
+        );
+    }
+
+    #[test]
+    fn a_source_in_a_subfolder_returns_there() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        std::fs::create_dir(root.join("eingang/scan")).unwrap();
+        std::fs::rename(root.join(P1), root.join("eingang/scan/seite.jpg")).unwrap();
+        let page = std::fs::read(root.join("eingang/scan/seite.jpg")).unwrap();
+        let before = tree_digest(root);
+        crashed_write(root, &gym(), &["eingang/scan/seite.jpg"], "copied:0");
+        // The person removed the now empty subfolder meanwhile.
+        std::fs::remove_dir(root.join("eingang/scan")).unwrap();
+        let r = rec(root);
+        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
+        assert_eq!(
+            std::fs::read(root.join("eingang/scan/seite.jpg")).unwrap(),
+            page
+        );
+        assert_eq!(tree_digest(root), before);
+    }
+
+    #[test]
+    fn tmp_names() {
+        assert_eq!(tmp_of("v/akten/x.jpg"), "v/akten/.x.jpg.kontor-tmp");
+        assert_eq!(tmp_of("x.jpg"), ".x.jpg.kontor-tmp");
         assert_eq!(
             LeftoverState::NotFiled.as_str(),
             "not filed, will be moved back"

@@ -1017,13 +1017,41 @@ mod tests {
         assert!(!out.is_error, "{}", out.text);
         assert!(out.text.starts_with("nothing to recover"), "{}", out.text);
         // A write that stopped after staging: the file is not filed.
-        let st = data.join("eingang/.kontor-staging-2026-11-28-beispiel-fitness-beitrag");
+        let id = "2026-11-28-beispiel-fitness-beitrag";
+        let st = data.join(format!("eingang/.kontor-staging-{id}"));
         std::fs::create_dir(&st).unwrap();
+        let page = std::fs::read(data.join("eingang/2026-11-28-fitness-brief.jpg")).unwrap();
+        // Without a manifest the folder is left for a person.
+        std::fs::write(st.join("note.txt"), "x").unwrap();
+        let out = call(&ctx, "intake_recover", json!({}));
+        assert!(
+            out.text.contains("needs a look") && out.text.contains("no readable manifest"),
+            "{}",
+            out.text
+        );
+        std::fs::remove_file(st.join("note.txt")).unwrap();
         std::fs::rename(
             data.join("eingang/2026-11-28-fitness-brief.jpg"),
             st.join("1-2026-11-28-fitness-brief.jpg"),
         )
         .unwrap();
+        let target = format!("vertraege/akten/{id}.jpg");
+        let manifest = json!({
+            "kontor_manifest": 1,
+            "id": id,
+            "sheet": format!("vertraege/akten/{id}.md"),
+            "sheet_tmp": format!("vertraege/akten/.{id}.md.kontor-tmp"),
+            "sheet_sha256": "0".repeat(64),
+            "originals": [{
+                "source": "eingang/2026-11-28-fitness-brief.jpg",
+                "staged": "1-2026-11-28-fitness-brief.jpg",
+                "sha256": kontor_facts::sha256_hex(&page),
+                "size": page.len(),
+                "target": target,
+                "tmp": format!("vertraege/akten/.{id}.jpg.kontor-tmp"),
+            }],
+        });
+        std::fs::write(st.join("kontor-manifest.json"), manifest.to_string()).unwrap();
         let out = call(&ctx, "inbox", json!({}));
         assert!(
             out.text.contains("not filed, will be moved back"),

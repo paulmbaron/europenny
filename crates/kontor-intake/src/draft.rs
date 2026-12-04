@@ -345,7 +345,10 @@ pub(crate) fn check_text(
         if f.kind == FindingKind::Structure {
             let mine = f.path.as_deref() == Some(rel.as_str())
                 || (f.message.contains("supersession loop") && f.message.contains(me));
-            if mine {
+            // A taken id is said once, by the `id_exists` problem.
+            let said = f.message.starts_with("duplicate sheet id")
+                && check.problems.iter().any(|p| p.code == "id_exists");
+            if mine && !said {
                 check.structure.push(f.clone());
             }
         } else if is_vocabulary(f.kind) {

@@ -41,8 +41,18 @@ pub fn draft(name: &str) -> String {
 }
 
 /// Every path under `root` (folders too) with the SHA-256 of each file's
-/// content: equal digests mean a byte-identical tree.
+/// content: equal digests mean a byte-identical tree. The write lock and
+/// its holder file at the root are kontor's own and hold no data; they are
+/// left out.
 pub fn tree_digest(root: &Path) -> BTreeMap<String, String> {
+    let mut out = tree_digest_all(root);
+    out.remove(crate::lock::LOCK_FILE);
+    out.remove(crate::lock::HOLDER_FILE);
+    out
+}
+
+/// [`tree_digest`] including everything.
+pub fn tree_digest_all(root: &Path) -> BTreeMap<String, String> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<String, String>) {
         let mut entries: Vec<_> = std::fs::read_dir(dir)
             .unwrap()

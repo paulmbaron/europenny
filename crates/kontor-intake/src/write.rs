@@ -2,16 +2,21 @@
 //! sheet, all or nothing.
 //!
 //! # Order of steps
-//! 0. Take the write lock of the data folder (one write at a time) and
-//!    recover what an earlier interrupted write left behind (see `recover.rs`).
+//! 0. Take the OS-held write lock of the data folder (one write at a time;
+//!    see `lock.rs`) and recover what an earlier interrupted write left
+//!    behind (see `recover.rs`).
 //! 1. Plan, reading only: resolve every original inside the inbox, check its
 //!    size, hash it in chunks, choose the target names, prepare the sheet
 //!    text (`reviewed: false`, `originals`, `source`), check it on the real
 //!    base, and check the vault and sheets folders. Any problem refuses the
-//!    write; nothing has been touched.
-//! 2. Create the vault folder (only when asked) and the sheets folder.
-//! 3. Move the inbox files into a hidden staging folder in the inbox by
-//!    rename. A locked file fails here, while everything can still be undone.
+//!    write; nothing has been touched. The plan includes the manifest.
+//! 2. Create the staging folder `<inbox>/.kontor-staging-<id>/` with
+//!    create-new and write the manifest into it (temporary file, then
+//!    rename): every source, staged name, target and temporary file the
+//!    write will create. Recovery acts only on what it lists. Then create
+//!    the vault folder (only when asked) and the sheets folder.
+//! 3. Move the inbox files into the staging folder by rename. A locked
+//!    file fails here, while everything can still be undone.
 //! 4. Copy each original from the staging folder to its target, in chunks:
 //!    a hidden temporary file is written while the bytes are hashed, flushed
 //!    and read back. Both hashes must equal the one the plan recorded, so a
@@ -19,9 +24,13 @@
 //!    The target name is then reserved with create-new (it never overwrites
 //!    a file) and the temporary file is renamed onto that reservation.
 //! 5. Write the sheet the same way.
-//! 6. Delete the staged files, each only after hashing it once more. A
-//!    failure here leaves the filed originals and the sheet in place and is
-//!    reported as a warning; recovery clears the staging folder later.
+//! 6. Delete the staged files, each only after hashing it once more, then
+//!    the manifest and the staging folder. A failure here leaves the filed
+//!    originals and the sheet in place and is reported as a warning;
+//!    recovery clears the staging folder later.
+//!
+//! For the tests that kill a real write, `KONTOR_TEST_PAUSE_AT=<point>`
+//! makes the write stop at a named point and wait (see `checkpoint`).
 //!
 //! When a step from 2 to 5 fails, the steps done so far are undone in
 //! reverse order: written files and created folders are removed, inbox
@@ -40,7 +49,9 @@ use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section}
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, human_size};
 use crate::lock::WriteLock;
-use crate::recover::{LeftoverState, RecoveryReport, TMP_SUFFIX};
+use crate::recover::{
+    LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
+};
 use crate::safety::{
     canonical_inside, check_folder_setting, check_id, check_vault, is_link, plain_segments, shown,
     spelling_on_disk,
@@ -98,6 +109,8 @@ pub struct WritePlan {
     sheet_abs: Option<PathBuf>,
     #[serde(skip)]
     staging: Option<PathBuf>,
+    #[serde(skip)]
+    manifest: Option<Manifest>,
 }
 
 impl WritePlan {
@@ -469,6 +482,8 @@ pub fn plan_write(
     // The inbox and the originals in it.
     let inbox = cfg.inbox_path();
     let mut planned: Vec<PlannedOriginal> = Vec::new();
+    // Targets that exist already; left out when the check says the id is taken.
+    let mut taken: Vec<String> = Vec::new();
     if req.originals.len() > MAX_ORIGINALS {
         refusals.push(format!(
             "{} originals given; one sheet files at most {MAX_ORIGINALS} - split the document or merge pages into one PDF",
@@ -549,7 +564,7 @@ pub fn plan_write(
                 && std::fs::symlink_metadata(&to_abs).is_ok()
                 && !pending.cleared.contains(&to_abs)
             {
-                refusals.push(format!(
+                taken.push(format!(
                     "{to} already exists; nothing is overwritten - choose another id"
                 ));
             }
@@ -580,9 +595,10 @@ pub fn plan_write(
     let check = check_text(cfg, base, &text, vault.as_deref(), today, true);
     for b in check.blocking() {
         let no_source = b.starts_with("missing required field `source`");
-        if no_source && !req.originals.is_empty() {
+        if no_source && (!req.originals.is_empty() || !id_ok) {
             // kontor sets `source` from the originals; when it could not,
-            // another refusal names why.
+            // another refusal names why. With an unusable id that reason
+            // comes first: the id is fixed before anything else.
             continue;
         }
         let b = if planned.is_empty() && no_source {
@@ -608,6 +624,7 @@ pub fn plan_write(
         sheets_dir: None,
         sheet_abs: None,
         staging: None,
+        manifest: None,
     };
     if let (Some(i), Some(v), true) = (&id, &vault, id_ok && vault_ok && sheets_ok) {
         let vault_dir = root.join(v);
@@ -656,36 +673,68 @@ pub fn plan_write(
             }
         }
         let sheet_abs = sheets_dir.join(format!("{i}.md"));
-        if std::fs::symlink_metadata(&sheet_abs).is_ok() {
-            let msg = format!(
+        if std::fs::symlink_metadata(&sheet_abs).is_ok() && !pending.cleared.contains(&sheet_abs) {
+            taken.push(format!(
                 "{v}/{}/{i}.md already exists; nothing is overwritten - choose another id",
                 cfg.facts.sheets_dir()
-            );
-            if !refusals.iter().any(|r| r.contains("already exists")) {
-                refusals.push(msg);
+            ));
+        }
+        // The staging folder holds the manifest, so the inbox must be a real folder.
+        match std::fs::symlink_metadata(&inbox) {
+            Ok(m) if m.file_type().is_symlink() || is_link(&inbox) || !m.is_dir() => {
+                refusals.push(format!(
+                    "the inbox {}/ is a link or a file; it must be a folder",
+                    cfg.inbox_dir
+                ));
+            }
+            _ => {}
+        }
+        let staging = inbox.join(format!("{STAGING_PREFIX}{i}"));
+        if std::fs::symlink_metadata(&staging).is_ok() {
+            // A write recovers this first; only what recovery leaves for a
+            // person stops it.
+            let shown_st = format!("{}/{STAGING_PREFIX}{i}", cfg.inbox_dir);
+            let left = pending
+                .leftovers
+                .iter()
+                .any(|l| l.path == shown_st && l.state == LeftoverState::NeedsLook);
+            if left {
+                refusals.push(format!(
+                    "{shown_st} is left from an earlier write that did not finish and needs a look; run intake_recover and follow what it says"
+                ));
             }
         }
-        if !plan.originals.is_empty() {
-            let staging = inbox.join(format!("{STAGING_PREFIX}{i}"));
-            if std::fs::symlink_metadata(&staging).is_ok() {
-                // A write recovers this first; only what recovery leaves
-                // for a person stops it.
-                let left = pending.leftovers.iter().any(|l| {
-                    l.path.ends_with(&format!("{STAGING_PREFIX}{i}"))
-                        && l.state == LeftoverState::NeedsLook
-                });
-                if left {
-                    refusals.push(format!(
-                        "{}/{STAGING_PREFIX}{i} is left from an earlier write that did not finish and needs a look; run intake_recover and follow what it says",
-                        cfg.inbox_dir
-                    ));
-                }
-            }
-            plan.staging = Some(staging);
+        let sheet_rel = format!("{v}/{}/{i}.md", cfg.facts.sheets_dir());
+        let mut manifest = Manifest::new(
+            i,
+            &sheet_rel,
+            &kontor_facts::sha256_hex(plan.text.as_bytes()),
+        );
+        for (k, o) in plan.originals.iter().enumerate() {
+            let file = o.from.rsplit('/').next().unwrap_or_default();
+            manifest.originals.push(ManifestOriginal {
+                source: o.from.clone(),
+                staged: format!("{}-{file}", k + 1),
+                sha256: o.sha256.clone(),
+                size: o.size,
+                target: o.to.clone(),
+                tmp: tmp_of(&o.to),
+            });
         }
+        plan.manifest = Some(manifest);
+        plan.staging = Some(staging);
         plan.vault_dir = Some(vault_dir);
         plan.sheets_dir = Some(sheets_dir);
         plan.sheet_abs = Some(sheet_abs);
+    }
+    // A taken id is said once: the check's reason covers its files.
+    let id_taken = plan.check.problems.iter().any(|p| p.code == "id_exists");
+    if !id_taken {
+        for t in taken {
+            if !refusals.contains(&t) {
+                refusals.push(t);
+            }
+        }
     }
     plan.refusals = refusals;
     Ok(plan)
@@ -720,6 +769,22 @@ fn run_undo(journal: Vec<Undo>) -> Vec<String> {
         }
     }
     problems
+}
+
+/// A point where a write can be stopped from outside, for the tests that
+/// kill a real write: with `KONTOR_TEST_PAUSE_AT=<point>` in the
+/// environment the write reports on stderr and waits there for five
+/// minutes. In unit tests, `crash:<point>` makes it panic there without
+/// undoing anything, as a killed process would.
+fn checkpoint(point: &str) {
+    #[cfg(test)]
+    if faults::hit(&format!("crash:{point}")) {
+        panic!("injected crash at {point}");
+    }
+    if std::env::var("KONTOR_TEST_PAUSE_AT").is_ok_and(|p| p == point) {
+        eprintln!("kontor: paused at {point} (KONTOR_TEST_PAUSE_AT)");
+        std::thread::sleep(std::time::Duration::from_secs(300));
+    }
 }
 
 /// What `place_file` copies: bytes in memory (the sheet) or a file, which is
@@ -796,6 +861,7 @@ fn place_file(
             format!("cannot create {shown_t}: {e}")
         });
     }
+    checkpoint(&format!("reserved:{label}"));
     if let Err(e) = std::fs::rename(&tmp, target) {
         let _ = std::fs::remove_file(target);
         let _ = std::fs::remove_file(&tmp);
@@ -809,9 +875,13 @@ fn execute(
     cfg: &IntakeConfig,
     recovered: RecoveryReport,
 ) -> Result<WriteOutcome, WriteError> {
-    let (Some(vault_dir), Some(sheets_dir), Some(sheet_abs)) =
-        (&plan.vault_dir, &plan.sheets_dir, &plan.sheet_abs)
-    else {
+    let (Some(vault_dir), Some(sheets_dir), Some(sheet_abs), Some(staging), Some(manifest)) = (
+        &plan.vault_dir,
+        &plan.sheets_dir,
+        &plan.sheet_abs,
+        &plan.staging,
+        &plan.manifest,
+    ) else {
         return Err(WriteError::Refused {
             reasons: vec!["the target folder could not be worked out".into()],
             plan: Some(Box::new(plan)),
@@ -824,6 +894,45 @@ fn execute(
         error,
         undo_problems: run_undo(journal),
     };
+    // The staging folder and its manifest come before anything else is
+    // created or moved: recovery acts only on what the manifest lists.
+    let inbox = cfg.inbox_path();
+    if !inbox.exists() {
+        if let Err(e) = fault("inbox").and_then(|()| std::fs::create_dir(&inbox)) {
+            return Err(fail(
+                journal,
+                "preparing the inbox",
+                format!("{}: {e}", shown(&inbox)),
+            ));
+        }
+        journal.push(Undo::RemoveDir(inbox.clone()));
+    }
+    if let Err(e) = fault("staging").and_then(|()| std::fs::create_dir(staging)) {
+        let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
+            format!(
+                "{} exists: another write of this id is in progress or completed",
+                shown(staging.strip_prefix(&cfg.data_dir).unwrap_or(staging))
+            )
+        } else {
+            format!("{}: {e}", shown(staging))
+        };
+        return Err(fail(journal, "preparing the inbox", msg));
+    }
+    journal.push(Undo::RemoveDir(staging.clone()));
+    checkpoint("staging");
+    let manifest_abs = staging.join(MANIFEST);
+    let json = manifest.to_json();
+    if let Err(e) = place_file(
+        Source::Bytes(json.as_bytes()),
+        &kontor_facts::sha256_hex(json.as_bytes()),
+        &manifest_abs,
+        "manifest",
+        "the manifest changed while it was written",
+    ) {
+        return Err(fail(journal, "writing the manifest", e));
+    }
+    journal.push(Undo::RemoveFile(manifest_abs.clone()));
+    checkpoint("manifest");
     // Folders.
     for dir in [vault_dir, sheets_dir] {
         if dir.exists() {
@@ -838,51 +947,33 @@ fn execute(
         }
         journal.push(Undo::RemoveDir(dir.clone()));
     }
-    // Move the inbox files aside first: from here on nobody can change what
-    // is filed, and a locked file fails while everything can be undone.
+    // Move the inbox files aside: from here on nobody can change what is
+    // filed, and a locked file fails while everything can be undone.
     let mut staged: Vec<PathBuf> = Vec::new();
-    if let Some(staging) = &plan.staging {
-        if let Err(e) = fault("staging").and_then(|()| std::fs::create_dir(staging)) {
-            let msg = if e.kind() == std::io::ErrorKind::AlreadyExists {
-                format!(
-                    "{} exists: another write of this id is in progress or completed",
-                    shown(staging.strip_prefix(&cfg.data_dir).unwrap_or(staging))
-                )
-            } else {
-                format!("{}: {e}", shown(staging))
-            };
-            return Err(fail(journal, "preparing the inbox", msg));
+    for (k, (o, m)) in plan.originals.iter().zip(&manifest.originals).enumerate() {
+        let target = staging.join(&m.staged);
+        if let Err(e) =
+            fault(&format!("stage:{k}")).and_then(|()| std::fs::rename(&o.from_abs, &target))
+        {
+            return Err(fail(
+                journal,
+                "moving the original out of the inbox",
+                format!("{}: {e} (is it open in another program?)", o.from),
+            ));
         }
-        journal.push(Undo::RemoveDir(staging.clone()));
-        for (k, o) in plan.originals.iter().enumerate() {
-            let name = o
-                .from_abs
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            let target = staging.join(format!("{}-{name}", k + 1));
-            if let Err(e) =
-                fault(&format!("stage:{k}")).and_then(|()| std::fs::rename(&o.from_abs, &target))
-            {
-                return Err(fail(
-                    journal,
-                    "moving the original out of the inbox",
-                    format!("{}: {e} (is it open in another program?)", o.from),
-                ));
-            }
-            journal.push(Undo::Unstage {
-                staged: target.clone(),
-                back: o.from_abs.clone(),
-            });
-            staged.push(target);
-        }
+        journal.push(Undo::Unstage {
+            staged: target.clone(),
+            back: o.from_abs.clone(),
+        });
+        staged.push(target);
     }
+    checkpoint("staged");
     // Originals from the staging folder, then the sheet.
     for (k, (o, from)) in plan.originals.iter().zip(&staged).enumerate() {
         let changed = format!(
             "{} changed after it was read (its SHA-256 is no longer {}); nothing was filed - check the file and write again",
             o.from,
-            &o.sha256[..12]
+            o.sha256.get(..12).unwrap_or(&o.sha256)
         );
         if let Err(e) = place_file(
             Source::File(from),
@@ -894,11 +985,11 @@ fn execute(
             return Err(fail(journal, "copying an original", e));
         }
         journal.push(Undo::RemoveFile(o.to_abs.clone()));
+        checkpoint(&format!("copied:{k}"));
     }
-    let sheet_hash = kontor_facts::sha256_hex(plan.text.as_bytes());
     if let Err(e) = place_file(
         Source::Bytes(plan.text.as_bytes()),
-        &sheet_hash,
+        &manifest.sheet_sha256,
         sheet_abs,
         "sheet",
         "the sheet text changed while it was written",
@@ -906,34 +997,39 @@ fn execute(
         return Err(fail(journal, "writing the sheet", e));
     }
     journal.push(Undo::RemoveFile(sheet_abs.clone()));
+    checkpoint("written");
     // Done: nothing below undoes the write. A staged file is deleted only
     // when it still has the hash of its filed copy.
     let mut warnings = Vec::new();
-    if let Some(staging) = &plan.staging {
-        for (o, p) in plan.originals.iter().zip(&staged) {
-            let shown_p = shown(p.strip_prefix(&cfg.data_dir).unwrap_or(p));
-            let now = fault("rehash").and_then(|()| sha256_file(p));
-            match now {
-                Ok(h) if h == o.sha256 => {
-                    if let Err(e) = fault("commit").and_then(|()| std::fs::remove_file(p)) {
-                        warnings.push(format!(
-                            "the filed original's inbox copy {shown_p} could not be deleted ({e}); intake_recover clears it later"
-                        ));
-                    }
+    for (k, (o, p)) in plan.originals.iter().zip(&staged).enumerate() {
+        let shown_p = shown(p.strip_prefix(&cfg.data_dir).unwrap_or(p));
+        let now = fault("rehash").and_then(|()| sha256_file(p));
+        match now {
+            Ok(h) if h == o.sha256 => {
+                if let Err(e) = fault("commit").and_then(|()| std::fs::remove_file(p)) {
+                    warnings.push(format!(
+                        "the filed original's inbox copy {shown_p} could not be deleted ({e}); intake_recover clears it later"
+                    ));
                 }
-                Ok(_) => warnings.push(format!(
-                    "{shown_p} changed after it was filed as {}; it is kept, intake_recover reports it",
-                    o.to
-                )),
-                Err(e) => warnings.push(format!(
-                    "{shown_p} could not be read again ({e}); it is kept, intake_recover reports it"
-                )),
             }
+            Ok(_) => warnings.push(format!(
+                "{shown_p} changed after it was filed as {}; it is kept, intake_recover reports it",
+                o.to
+            )),
+            Err(e) => warnings.push(format!(
+                "{shown_p} could not be read again ({e}); it is kept, intake_recover reports it"
+            )),
         }
-        if warnings.is_empty()
-            && let Err(e) = std::fs::remove_dir(staging)
-        {
-            warnings.push(format!("could not remove {}: {e}", shown(staging)));
+        checkpoint(&format!("committed:{k}"));
+    }
+    if warnings.is_empty() {
+        let removed =
+            std::fs::remove_file(&manifest_abs).and_then(|()| std::fs::remove_dir(staging));
+        if let Err(e) = removed {
+            warnings.push(format!(
+                "could not remove {}: {e}; intake_recover clears it later",
+                shown(staging.strip_prefix(&cfg.data_dir).unwrap_or(staging))
+            ));
         }
     }
     let sheet = plan.check.path.clone().unwrap_or_default();
@@ -964,6 +1060,7 @@ pub fn write_sheet(
         plan: None,
         recovered: RecoveryReport::default(),
     })?;
+    checkpoint("locked");
     let recovered = crate::recover::run(cfg, &cfg.load_base()?, true)?;
     let base = cfg.load_base()?;
     let plan = plan_write(cfg, &base, req, today)?;
@@ -1267,7 +1364,33 @@ mod tests {
             };
             assert_eq!(reasons.len(), 1, "{bad}: {reasons:?}");
             assert!(reasons[0].contains("the id"), "{bad}: {reasons:?}");
+            // Without originals the missing source is not listed as well.
+            let WriteError::Refused { reasons, .. } = refused_untouched(root, &req(&t, &[])) else {
+                panic!("{bad}");
+            };
+            assert_eq!(reasons.len(), 1, "{bad} without originals: {reasons:?}");
         }
+    }
+
+    #[test]
+    fn a_taken_id_is_said_once() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let cfg = IntakeConfig::new(root);
+        let good = draft("gym-price-letter.md");
+        write_sheet(&cfg, &req(&good, &originals(&[P1])), d(TODAY)).unwrap();
+        std::fs::copy(
+            root.join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.jpg"),
+            root.join("eingang/neu.jpg"),
+        )
+        .unwrap();
+        let WriteError::Refused { reasons, .. } =
+            refused_untouched(root, &req(&good, &originals(&["eingang/neu.jpg"])))
+        else {
+            panic!("must refuse");
+        };
+        assert_eq!(reasons.len(), 1, "{reasons:?}");
+        assert!(reasons[0].contains("is already used by"), "{reasons:?}");
     }
 
     #[test]
