@@ -115,6 +115,9 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 /// The line every guide answer carries: the lists are a default, not a fence.
 const FREEFORM_LINE: &str = "Keys and types outside these lists are fine when nothing fits, but first reuse a key the subject already has.";
 
+/// The guide's one line on document-scoped facts.
+const SCOPE_LINE: &str = "Totals, due dates, readings and payslip amounts hold for one document only and never conflict across sheets; add scope: document to a fact the vocabulary does not know as such.";
+
 /// The guide, with the configured name of the `user` level and the subject
 /// types of the vocabulary (comma-separated).
 pub(crate) fn guide_text(user_level: &str, subject_types: &str) -> String {
@@ -158,6 +161,7 @@ Vocabulary
 subject_type: {subject_types}.
 Call intake_guide with subject_type for its standard keys and use those names.
 {FREEFORM_LINE}
+{SCOPE_LINE}
 
 Example
 ---
@@ -665,6 +669,7 @@ mod tests {
         assert!(types.contains("lease") && types.contains("insurance"));
         for needle in [
             FREEFORM_LINE,
+            SCOPE_LINE,
             "inbox",
             "subject_suggest",
             "sheet_check",

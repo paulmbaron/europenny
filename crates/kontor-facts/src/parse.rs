@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashSet};
 
 use chrono::NaiveDate;
 
-use crate::model::{Config, Deadline, Fact, Level, Reviewed, Sheet, Status, Value};
+use crate::model::{Config, Deadline, Fact, Level, Reviewed, Scope, Sheet, Status, Value};
 use crate::report::{Finding, Severity};
 use crate::yaml::{Node, Resolved, duplicate_keys, parse_yaml};
 
@@ -33,7 +33,7 @@ const HEADER_FIELDS: &[&str] = &[
     "facts",
     "deadlines",
 ];
-const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note"];
+const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note", "scope"];
 const DEADLINE_FIELDS: &[&str] = &["date", "what", "action", "done"];
 const ORIGINAL_FIELDS: &[&str] = &["file", "sha256"];
 
@@ -392,6 +392,24 @@ fn opt_string(map: &[(String, Node)], name: &str) -> Option<String> {
     get(map, name).and_then(text_of)
 }
 
+/// True when `s` holds a line break, tab or other control character, or a
+/// Unicode line or paragraph separator: text that must not reach a one-line
+/// field, because a renderer would print it as a forged line.
+pub fn has_control_chars(s: &str) -> bool {
+    s.chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{85}'))
+}
+
+/// An error when the one-line field `what` holds a control character.
+fn one_line_field(cx: &mut Ctx<'_>, key: Option<&str>, what: &str, value: &str) {
+    if has_control_chars(value) {
+        cx.err(
+            key,
+            format!("{what} contains a line break, tab or control character; write it on one line"),
+        );
+    }
+}
+
 /// Parse the text of one sheet file.
 pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
     let mut cx = Ctx {
@@ -612,6 +630,30 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         .enumerate()
         .filter_map(|(i, n)| parse_deadline(n, i, &mut cx))
         .collect();
+
+    for (what, value) in [
+        ("field `id`", id.as_str()),
+        ("field `title`", title.as_str()),
+        ("field `vault`", vault.as_str()),
+        ("field `type`", type_s.as_str()),
+        ("field `subject`", subject.as_str()),
+        ("field `counterparty`", counterparty.as_str()),
+        (
+            "field `subject_type`",
+            subject_type.as_deref().unwrap_or_default(),
+        ),
+    ] {
+        one_line_field(&mut cx, None, what, value);
+    }
+    for (k, v) in &refs {
+        one_line_field(
+            &mut cx,
+            None,
+            &format!("refs name `{}`", k.escape_debug()),
+            k,
+        );
+        one_line_field(&mut cx, None, &format!("refs.{}", k.escape_debug()), v);
+    }
 
     let sheet = Sheet {
         id,
@@ -839,12 +881,29 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
     if level == Level::Estimate && note.is_none() {
         cx.err(k, "estimate without a note naming its inputs");
     }
+    if let Some(u) = &unit {
+        one_line_field(cx, k, "the unit", u);
+    }
+    let scope = match get(m, "scope") {
+        None => None,
+        Some(n) => match text_of(n).as_deref().and_then(Scope::parse) {
+            Some(s) => Some(s),
+            None => {
+                cx.err(
+                    k,
+                    "`scope` must be `subject` or `document`; the vocabulary's scope is used",
+                );
+                None
+            }
+        },
+    };
     Some(Fact {
         key,
         value,
         unit,
         level,
         note,
+        scope,
     })
 }
 
@@ -883,6 +942,10 @@ fn parse_deadline(item: &Node, idx: usize, cx: &mut Ctx<'_>) -> Option<Deadline>
         }
     };
     let action = opt_string(m, "action");
+    one_line_field(cx, None, &format!("deadlines[{idx}].what"), &what);
+    if let Some(a) = &action {
+        one_line_field(cx, None, &format!("deadlines[{idx}].action"), a);
+    }
     Some(Deadline {
         date,
         what,
@@ -1119,6 +1182,73 @@ mod tests {
         let p = parse_sheet(&t, &loc(), &cfg());
         assert!(msgs(&p).iter().any(|m| m.contains("duplicate")));
         assert!(msgs(&p).iter().any(|m| m.contains("estimate without")));
+    }
+
+    #[test]
+    fn fact_scope_is_read() {
+        let t = GOOD.replace(
+            "{key: rate, value: 635.10, unit: EUR, level: document}",
+            "{key: rate, value: 635.10, unit: EUR, level: document, scope: Document}",
+        );
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let s = p.sheet.unwrap();
+        assert_eq!(s.facts[0].scope, Some(Scope::Document));
+        assert_eq!(s.facts[1].scope, None);
+        let t = GOOD.replace("level: user}", "level: user, scope: subject}");
+        let s = parse_sheet(&t, &loc(), &cfg()).sheet.unwrap();
+        assert_eq!(s.facts[1].scope, Some(Scope::Subject));
+        let t = GOOD.replace("level: user}", "level: user, scope: sheet}");
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(msgs(&p).iter().any(|m| m.contains("`scope` must be")));
+        assert_eq!(p.sheet.unwrap().facts[1].scope, None);
+        assert_eq!(Scope::parse(" DOCUMENT "), Some(Scope::Document));
+        assert_eq!(Scope::Subject.to_string(), "subject");
+        assert_eq!(Scope::default(), Scope::Subject);
+    }
+
+    #[test]
+    fn control_characters_in_one_line_fields_are_errors() {
+        for (from, to, field) in [
+            ("title: T", "title: \"T\\rforged\"", "field `title`"),
+            (
+                "counterparty: X",
+                "counterparty: \"X\\u2028Y\"",
+                "field `counterparty`",
+            ),
+            ("type: contract", "type: \"con\\ttract\"", "field `type`"),
+            (
+                "contract_no: 004711",
+                "contract_no: \"0047\\n11\"",
+                "refs.contract_no",
+            ),
+            ("unit: EUR", "unit: \"EU\\u2029R\"", "the unit"),
+            (
+                "what: Cancel",
+                "what: \"Cancel\\nnow\"",
+                "deadlines[0].what",
+            ),
+            (
+                "action: \"send letter\"",
+                "action: \"send\\x1b letter\"",
+                "deadlines[0].action",
+            ),
+        ] {
+            let t = GOOD.replace(from, to);
+            assert_ne!(t, GOOD, "{from}");
+            let p = parse_sheet(&t, &loc(), &cfg());
+            assert!(
+                p.issues.iter().any(|f| f.severity == Severity::Error
+                    && f.message.contains(field)
+                    && f.message.contains("control character")),
+                "{field}: {:?}",
+                msgs(&p)
+            );
+        }
+        // Notes and the body may span lines.
+        let t = GOOD.replace("note: \"n\"", "note: \"line one\\nline two\"");
+        assert!(parse_sheet(&t, &loc(), &cfg()).issues.is_empty());
+        assert!(has_control_chars("a\u{85}b") && !has_control_chars("Mueller & Co."));
     }
 
     #[test]

@@ -491,6 +491,7 @@ mod tests {
             value,
             level: kontor_facts::Level::Document,
             note: None,
+            scope: None,
         }];
         s
     }

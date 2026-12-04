@@ -75,7 +75,7 @@ fn case3_under_two_key_names_is_a_conflict() {
             .message
             .ends_with("written as `leasingrate` and `monthly_rate`")
     );
-    // The alias is a warning naming the canonical key; `laufzeit` reads as term_months.
+    // The alias is a warning naming the canonical key; `laufzeit_monate` reads as term_months.
     let aliases: Vec<&str> = f
         .iter()
         .filter(|f| f.kind == FindingKind::Alias)
@@ -85,7 +85,7 @@ fn case3_under_two_key_names_is_a_conflict() {
         aliases,
         [
             "`leasingrate` is read as `monthly_rate`; write `monthly_rate`",
-            "`laufzeit` is read as `term_months`; write `term_months`"
+            "`laufzeit_monate` is read as `term_months`; write `term_months`"
         ]
     );
     // `type: angebot` and `subject_type: leasing` are information only.

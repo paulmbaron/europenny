@@ -6,45 +6,62 @@ use std::collections::BTreeMap;
 
 use rust_decimal::Decimal;
 
-use crate::check::{Candidate, KeyNames, Supersession, group_by_key, resolve_key, side};
-use crate::model::{Sheet, Value};
+use crate::check::{Candidate, KeyNames, Supersession, group_by_key, resolve_scoped, side};
+use crate::model::{Fact, Sheet, Value};
 use crate::report::{Finding, FindingKind, Severity};
 use crate::vocab::{KeyKind, KeyReading, TypeReading, Vocabulary};
 
 /// How many nearest names a suggestion lists.
 const SUGGESTIONS: usize = 3;
 
-/// The subject type of one subject: the one its sheets agree on, else the one
-/// of the latest sheet that gives one (by document date, then id).
+/// The subject type of one subject: the latest standard type any of its
+/// sheets gives (by document date, then id). A freeform type never overrides
+/// a standard one; only when no sheet gives a standard type is the latest
+/// freeform type used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SubjectType {
     /// Canonical name for a standard type or alias, the written value for a freeform one.
     pub name: Option<String>,
-    /// Each sheet that gives a type, with the name it reads as, oldest first.
-    pub given: Vec<(String, String)>,
+    /// Each sheet that gives a type, with the name it reads as and whether
+    /// that is a standard type, oldest first.
+    pub given: Vec<(String, String, bool)>,
 }
 
 impl SubjectType {
     pub(crate) fn of(sheets: &[&Sheet], vocab: &Vocabulary) -> Self {
         let mut dated: Vec<&&Sheet> = sheets.iter().filter(|s| s.subject_type.is_some()).collect();
         dated.sort_by(|a, b| (a.doc_date, &a.id).cmp(&(b.doc_date, &b.id)));
-        let given: Vec<(String, String)> = dated
+        let given: Vec<(String, String, bool)> = dated
             .iter()
             .filter_map(|s| {
                 let w = s.subject_type.as_deref()?;
-                Some((s.id.clone(), vocab.read_subject_type(w).name(w)))
+                let name = vocab.read_subject_type(w).name(w);
+                let standard = vocab.is_subject_type(&name);
+                Some((s.id.clone(), name, standard))
             })
             .collect();
-        SubjectType {
-            name: given.last().map(|(_, n)| n.clone()),
-            given,
-        }
+        let name = given
+            .iter()
+            .rev()
+            .find(|g| g.2)
+            .or_else(|| given.last())
+            .map(|g| g.1.clone());
+        SubjectType { name, given }
     }
 
+    /// True when the sheets give different standard types, or, with no
+    /// standard type at all, different freeform ones.
     fn disagree(&self) -> bool {
+        let any_standard = self.given.iter().any(|g| g.2);
         self.given
             .iter()
-            .any(|(_, n)| Some(n) != self.name.as_ref())
+            .filter(|g| g.2 == any_standard)
+            .any(|g| Some(&g.1) != self.name.as_ref())
+    }
+
+    /// True when the subject reads as a standard type.
+    fn is_standard(&self) -> bool {
+        self.given.iter().any(|g| g.2)
     }
 }
 
@@ -101,6 +118,10 @@ pub(crate) fn is_currency_unit(unit: &str) -> bool {
                 || matches!(lower.as_str(), "eur" | "chf" | "usd" | "gbp")))
 }
 
+/// Text values that are legitimate for a date key: there is no such date
+/// (an open-ended contract) or it is not known.
+const OPEN_DATE_WORDS: &[&str] = &["", "none", "n/a", "open", "unbefristet", "unknown"];
+
 /// Why `f`'s value does not fit `kind`, if it does not.
 fn kind_problem(key: &str, kind: KeyKind, value: &Value, unit: Option<&str>) -> Option<String> {
     match kind {
@@ -121,8 +142,10 @@ fn kind_problem(key: &str, kind: KeyKind, value: &Value, unit: Option<&str>) -> 
         KeyKind::Date => match value {
             Value::Date(_) => None,
             v if v.is_unknown() => None,
+            // An open-ended contract has no end date.
+            Value::Text(t) if OPEN_DATE_WORDS.contains(&t.trim().to_lowercase().as_str()) => None,
             v => Some(format!(
-                "`{key}` is a date; `{v}` is not an ISO date (YYYY-MM-DD) or unknown"
+                "`{key}` is a date; `{v}` is not an ISO date (YYYY-MM-DD), unknown or none"
             )),
         },
         _ => None,
@@ -141,13 +164,16 @@ pub(crate) fn vocab_findings(
 
     // Subject type: agreement and type names.
     if st.disagree()
-        && let Some((last_id, last)) = st.given.last()
+        && let Some(name) = &st.name
+        && let Some((last_id, _, _)) = st.given.iter().rev().find(|g| &g.1 == name)
         && let Some(s) = sheets.iter().find(|s| &s.id == last_id)
     {
+        let standard = st.is_standard();
         let list: Vec<String> = st
             .given
             .iter()
-            .map(|(id, n)| format!("{n} ({id})"))
+            .filter(|g| g.2 == standard)
+            .map(|(id, n, _)| format!("{n} ({id})"))
             .collect();
         out.push(finding(
             Severity::Warning,
@@ -155,7 +181,7 @@ pub(crate) fn vocab_findings(
             s,
             None,
             format!(
-                "the sheets of this subject give different subject types: {}; keys are read as `{last}`, from the latest sheet",
+                "the sheets of this subject give different subject types: {}; keys are read as `{name}`, from the latest sheet",
                 list.join(", ")
             ),
         ));
@@ -169,6 +195,16 @@ pub(crate) fn vocab_findings(
                     s,
                     None,
                     format!("subject type `{w}` is read as `{canonical}`"),
+                )),
+                TypeReading::Freeform if st.is_standard() => out.push(finding(
+                    Severity::Info,
+                    FindingKind::TypeName,
+                    s,
+                    None,
+                    format!(
+                        "freeform type `{w}`; the subject is read as {}",
+                        stype.unwrap_or_default()
+                    ),
                 )),
                 TypeReading::Freeform => out.push(finding(
                     Severity::Info,
@@ -210,10 +246,10 @@ pub(crate) fn vocab_findings(
     // Keys, sheet by sheet.
     for s in sheets {
         let mut unknown: Vec<String> = Vec::new();
-        let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        let mut by_name: BTreeMap<&str, Vec<&Fact>> = BTreeMap::new();
         for f in &s.facts {
             let canonical = names.canonical(&f.key);
-            by_name.entry(canonical).or_default().push(&f.key);
+            by_name.entry(canonical).or_default().push(f);
             match vocab.read_key(&f.key, stype) {
                 KeyReading::Alias { canonical } => out.push(finding(
                     Severity::Warning,
@@ -247,8 +283,44 @@ pub(crate) fn vocab_findings(
             }
         }
         for (canonical, written) in &by_name {
-            if written.len() > 1 {
-                let quoted: Vec<String> = written.iter().map(|w| format!("`{w}`")).collect();
+            if written.len() < 2 {
+                continue;
+            }
+            let first = written[0];
+            let differ = written.iter().any(|f| {
+                f.value != first.value
+                    || matches!((&f.unit, &first.unit), (Some(a), Some(b)) if a != b)
+            });
+            if differ {
+                // Two names for one key with different values: a conflict like
+                // any other, inside one sheet.
+                let quoted: Vec<String> = written
+                    .iter()
+                    .map(|f| {
+                        let unit = f
+                            .unit
+                            .as_deref()
+                            .map(|u| format!(" {u}"))
+                            .unwrap_or_default();
+                        format!("`{}` ({}{unit})", f.key, f.value)
+                    })
+                    .collect();
+                out.push(Finding {
+                    severity: Severity::Error,
+                    kind: FindingKind::Conflict,
+                    sheet: s.id.clone(),
+                    path: Some(s.path.clone()),
+                    subject: Some(s.subject.clone()),
+                    key: Some(canonical.to_string()),
+                    a: Some(side(&(*s, written[0]))),
+                    b: Some(side(&(*s, written[1]))),
+                    message: format!(
+                        "`{canonical}` is given twice on this sheet with different values, as {}; needs a decision",
+                        quoted.join(" and ")
+                    ),
+                });
+            } else {
+                let quoted: Vec<String> = written.iter().map(|f| format!("`{}`", f.key)).collect();
                 out.push(finding(
                     Severity::Warning,
                     FindingKind::Alias,
@@ -313,11 +385,19 @@ fn possible_duplicates(
     let current: Vec<(String, Candidate<'_>)> = group_by_key(sheets, names)
         .into_iter()
         .filter_map(|(key, cands)| {
-            let w = resolve_key(&cands, sup).winner?;
+            let w = resolve_scoped(&cands, sup, names).winner?;
             (!w.1.value.is_unknown()).then_some((key, w))
         })
         .collect();
-    let mut out = Vec::new();
+    // Union-find over the pairs that may be one fact: one line per group.
+    let mut parent: Vec<usize> = (0..current.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
     for i in 0..current.len() {
         for j in (i + 1)..current.len() {
             let ((ka, a), (kb, b)) = (&current[i], &current[j]);
@@ -332,29 +412,85 @@ fn possible_duplicates(
             if !same || known_different(vocab, ka, kb, &a.1.value) {
                 continue;
             }
-            out.push(Finding {
-                severity: Severity::Info,
-                kind: FindingKind::PossibleDuplicate,
-                sheet: a.0.id.clone(),
-                path: Some(a.0.path.clone()),
-                subject: Some(a.0.subject.clone()),
-                key: None,
-                a: Some(side(a)),
-                b: Some(side(b)),
-                message: format!(
-                    "possibly the same fact under two names: `{ka}` and `{kb}`; if so, keep one key"
+            let (ri, rj) = (root(&mut parent, i), root(&mut parent, j));
+            if ri != rj {
+                parent[rj] = ri;
+            }
+        }
+    }
+    let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in 0..current.len() {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut out = Vec::new();
+    let mut per_sheet: BTreeMap<String, usize> = BTreeMap::new();
+    for members in groups.values().filter(|m| m.len() > 1) {
+        let (_, first) = &current[members[0]];
+        let (_, second) = &current[members[1]];
+        let shown = per_sheet.entry(first.0.id.clone()).or_default();
+        *shown += 1;
+        if *shown > MAX_DUPLICATE_GROUPS {
+            continue;
+        }
+        let mut list: Vec<String> = members
+            .iter()
+            .take(MAX_DUPLICATE_NAMES)
+            .map(|&i| format!("`{}`", current[i].0))
+            .collect();
+        if members.len() > MAX_DUPLICATE_NAMES {
+            list.push(format!("{} more", members.len() - MAX_DUPLICATE_NAMES));
+        }
+        let names_text = match list.split_last() {
+            Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
+            _ => list.join(""),
+        };
+        out.push(Finding {
+            severity: Severity::Info,
+            kind: FindingKind::PossibleDuplicate,
+            sheet: first.0.id.clone(),
+            path: Some(first.0.path.clone()),
+            subject: Some(first.0.subject.clone()),
+            key: None,
+            a: Some(side(first)),
+            b: Some(side(second)),
+            message: format!(
+                "possibly the same fact under {} names: {names_text} (about {}); if so, keep one key",
+                members.len(),
+                first.1.value
+            ),
+        });
+    }
+    for (id, n) in per_sheet {
+        if n <= MAX_DUPLICATE_GROUPS {
+            continue;
+        }
+        if let Some(s) = sheets.iter().find(|s| s.id == id) {
+            out.push(finding(
+                Severity::Info,
+                FindingKind::PossibleDuplicate,
+                s,
+                None,
+                format!(
+                    "{} more groups of possibly duplicated keys on this sheet are not listed",
+                    n - MAX_DUPLICATE_GROUPS
                 ),
-            });
+            ));
         }
     }
     out
 }
 
+/// At most this many groups of possible duplicates are listed per sheet.
+const MAX_DUPLICATE_GROUPS: usize = 5;
+/// At most this many key names are listed per group.
+const MAX_DUPLICATE_NAMES: usize = 5;
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::check::subject_findings;
-    use crate::model::Config;
+    use crate::model::{Config, Scope};
     use crate::parse::{Location, parse_sheet};
 
     fn sheet(id: &str, extra: &str, facts: &[&str]) -> Sheet {
@@ -547,7 +683,7 @@ mod tests {
         assert_eq!(d[0].severity, Severity::Info);
         assert_eq!(
             d[0].message,
-            "possibly the same fact under two names: `contract_rate_eur` and `monthly_rate`; if so, keep one key"
+            "possibly the same fact under 2 names: `contract_rate_eur` and `monthly_rate` (about 635.10); if so, keep one key"
         );
         // Within 1 percent, across sheets.
         let s = [
@@ -638,10 +774,29 @@ mod tests {
                 "`monthly_rate` is an amount of money; give a currency unit such as EUR",
                 "`residual_value` is an amount of money; give a currency unit such as EUR (unit is `km`)",
                 "`down_payment` is an amount of money, but the value is a date",
-                "`end_date` is a date; `soon` is not an ISO date (YYYY-MM-DD) or unknown",
+                "`end_date` is a date; `soon` is not an ISO date (YYYY-MM-DD), unknown or none",
             ]
         );
         assert!(k.iter().all(|x| x.severity == Severity::Warning));
+        // An open-ended contract: no end date is legitimate for a date key.
+        assert_eq!(
+            kind_problem("end_date", KeyKind::Date, &Value::Text(" ".into()), None),
+            None
+        );
+        for word in ["none", "n/a", "open", "Unbefristet", "unknown"] {
+            let s = [sheet(
+                A,
+                "subject_type: lease\n",
+                &[&format!(
+                    "{{key: end_date, value: {word}, level: document}}"
+                )],
+            )];
+            let f = all(&s);
+            assert!(
+                of_kind(&f, FindingKind::KindMismatch).is_empty(),
+                "{word}: {f:?}"
+            );
+        }
         // Alias keys are checked under their canonical kind.
         let s = [sheet(
             A,
@@ -676,6 +831,236 @@ mod tests {
         let a = of_kind(&f, FindingKind::Alias);
         assert_eq!(a.len(), 2, "{f:?}");
         assert!(a.iter().any(|x| x.message == "`monthly_rate` is given twice on this sheet, as `leasingrate` and `monthly_rate`; keep one"));
+        assert!(of_kind(&f, FindingKind::Conflict).is_empty());
+        // Different values under the two names: an error, like any conflict.
+        let s = [sheet(
+            A,
+            "subject_type: lease\n",
+            &[
+                "{key: leasingrate, value: 635.10, unit: EUR, level: document}",
+                "{key: monthly_rate, value: 599.00, unit: EUR, level: document}",
+            ],
+        )];
+        let f = all(&s);
+        let c = of_kind(&f, FindingKind::Conflict);
+        assert_eq!(c.len(), 1, "{f:?}");
+        assert_eq!(c[0].severity, Severity::Error);
+        assert_eq!(c[0].key.as_deref(), Some("monthly_rate"));
+        assert_eq!(
+            c[0].message,
+            "`monthly_rate` is given twice on this sheet with different values, as `leasingrate` (635.10 EUR) and `monthly_rate` (599.00 EUR); needs a decision"
+        );
+        assert!(c[0].a.is_some() && c[0].b.is_some());
+        assert!(
+            !of_kind(&f, FindingKind::Alias)
+                .iter()
+                .any(|x| x.message.contains("given twice"))
+        );
+    }
+
+    #[test]
+    fn freeform_type_never_overrides_a_standard_one() {
+        let s = [
+            sheet(
+                A,
+                "subject_type: lease\n",
+                &["{key: monthly_rate, value: 635.10, unit: EUR, level: document}"],
+            ),
+            sheet(B, "subject_type: leasing\n", &[]),
+            sheet(
+                "2026-03-01-c-x",
+                "subject_type: car-lease\n",
+                &["{key: leasingrate, value: 599.00, unit: EUR, level: document}"],
+            ),
+        ];
+        let refs: Vec<&Sheet> = s.iter().collect();
+        let v = Vocabulary::standard().unwrap();
+        assert_eq!(SubjectType::of(&refs, &v).name.as_deref(), Some("lease"));
+        let f = all(&s);
+        let c = of_kind(&f, FindingKind::Conflict);
+        assert_eq!(c.len(), 1, "{f:?}");
+        assert_eq!(c[0].key.as_deref(), Some("monthly_rate"));
+        assert!(of_kind(&f, FindingKind::SubjectType).is_empty(), "{f:?}");
+        let t: Vec<&str> = of_kind(&f, FindingKind::TypeName)
+            .iter()
+            .map(|x| x.message.as_str())
+            .collect();
+        assert!(
+            t.contains(&"freeform type `car-lease`; the subject is read as lease"),
+            "{t:?}"
+        );
+        // Only freeform types: the latest one is used; two different ones warn.
+        let s = [
+            sheet(A, "subject_type: pension\n", &[]),
+            sheet(B, "subject_type: annuity\n", &[]),
+        ];
+        let refs: Vec<&Sheet> = s.iter().collect();
+        assert_eq!(SubjectType::of(&refs, &v).name.as_deref(), Some("annuity"));
+        assert_eq!(of_kind(&all(&s), FindingKind::SubjectType).len(), 1);
+    }
+
+    #[test]
+    fn duplicates_are_grouped_and_capped() {
+        // Seven unknown keys with one value: one line, five names and "2 more".
+        let facts: Vec<String> = (1..=7)
+            .map(|i| format!("{{key: amount_{i}, value: 42.00, unit: EUR, level: document}}"))
+            .collect();
+        let refs: Vec<&str> = facts.iter().map(String::as_str).collect();
+        let s = [sheet(A, "", &refs)];
+        let d: Vec<String> = of_kind(&all(&s), FindingKind::PossibleDuplicate)
+            .iter()
+            .map(|x| x.message.clone())
+            .collect();
+        assert_eq!(
+            d,
+            [
+                "possibly the same fact under 7 names: `amount_1`, `amount_2`, `amount_3`, `amount_4`, `amount_5` and 2 more (about 42.00); if so, keep one key"
+            ]
+        );
+        // Seven groups of two on one sheet: five listed, then a count.
+        let facts: Vec<String> = (1..=7)
+            .flat_map(|i| {
+                [
+                    format!("{{key: g{i}_a, value: {i}00, unit: EUR, level: document}}"),
+                    format!("{{key: g{i}_b, value: {i}00, unit: EUR, level: document}}"),
+                ]
+            })
+            .collect();
+        let refs: Vec<&str> = facts.iter().map(String::as_str).collect();
+        let s = [sheet(A, "", &refs)];
+        let f = all(&s);
+        let d = of_kind(&f, FindingKind::PossibleDuplicate);
+        assert_eq!(d.len(), 6, "{f:?}");
+        assert_eq!(
+            d[5].message,
+            "2 more groups of possibly duplicated keys on this sheet are not listed"
+        );
+    }
+
+    fn typed(id: &str, doc_type: &str, facts: &[&str]) -> Sheet {
+        let mut s = sheet(id, "subject_type: utility\n", facts);
+        s.doc_type = Some(doc_type.into());
+        s
+    }
+
+    #[test]
+    fn document_scoped_facts_never_conflict_across_sheets() {
+        // Twelve monthly invoices with different totals: no conflict.
+        let s: Vec<Sheet> = (1..=12)
+            .map(|m| {
+                typed(
+                    &format!("2026-{m:02}-01-inv-x"),
+                    "invoice",
+                    &[&format!(
+                        "{{key: invoice_total, value: {}.50, unit: EUR, level: document}}",
+                        40 + m
+                    )],
+                )
+            })
+            .collect();
+        let f = all(&s);
+        assert!(of_kind(&f, FindingKind::Conflict).is_empty(), "{f:?}");
+        assert!(f.iter().all(|x| x.severity == Severity::Info), "{f:?}");
+        // A standing key still conflicts.
+        let s = [
+            typed(
+                A,
+                "contract",
+                &["{key: monthly_advance, value: 80, unit: EUR, level: document}"],
+            ),
+            typed(
+                B,
+                "contract",
+                &["{key: monthly_advance, value: 85, unit: EUR, level: document}"],
+            ),
+        ];
+        assert_eq!(of_kind(&all(&s), FindingKind::Conflict).len(), 1);
+        // Within one sheet, duplicates of a document-scoped key are still checked.
+        let s = [typed(
+            A,
+            "invoice",
+            &[
+                "{key: invoice_total, value: 40, unit: EUR, level: document}",
+                "{key: rechnungsbetrag, value: 41, unit: EUR, level: document}",
+            ],
+        )];
+        assert_eq!(of_kind(&all(&s), FindingKind::Conflict).len(), 1);
+    }
+
+    #[test]
+    fn scope_override_and_unknown_key_default() {
+        // A fact says `document`: the standing key no longer conflicts.
+        let s = [
+            typed(
+                A,
+                "contract",
+                &["{key: monthly_advance, value: 80, unit: EUR, level: document, scope: document}"],
+            ),
+            typed(
+                B,
+                "contract",
+                &["{key: monthly_advance, value: 85, unit: EUR, level: document, scope: document}"],
+            ),
+        ];
+        assert!(of_kind(&all(&s), FindingKind::Conflict).is_empty());
+        // A fact says `subject`: the document-scoped key conflicts again.
+        let s = [
+            typed(
+                A,
+                "invoice",
+                &["{key: invoice_total, value: 40, unit: EUR, level: document, scope: subject}"],
+            ),
+            typed(
+                B,
+                "invoice",
+                &["{key: invoice_total, value: 41, unit: EUR, level: document, scope: subject}"],
+            ),
+        ];
+        assert_eq!(of_kind(&all(&s), FindingKind::Conflict).len(), 1);
+        // An unknown key: document on an invoice (also via an alias such as
+        // `rechnung`), subject on a letter.
+        for (t, conflicts) in [
+            ("invoice", 0),
+            ("Rechnung", 0),
+            ("payslip", 0),
+            ("statement", 0),
+            ("settlement", 0),
+            ("letter", 1),
+            ("contract", 1),
+        ] {
+            let s = [
+                typed(
+                    A,
+                    t,
+                    &["{key: zwischensumme, value: 40, unit: EUR, level: document}"],
+                ),
+                typed(
+                    B,
+                    t,
+                    &["{key: zwischensumme, value: 41, unit: EUR, level: document}"],
+                ),
+            ];
+            assert_eq!(
+                of_kind(&all(&s), FindingKind::Conflict).len(),
+                conflicts,
+                "{t}"
+            );
+        }
+        let v = Vocabulary::standard().unwrap();
+        assert_eq!(
+            v.scope_of("invoice_total", None, Some("letter")),
+            Scope::Document
+        );
+        assert_eq!(
+            v.scope_of("monthly_rate", None, Some("invoice")),
+            Scope::Subject
+        );
+        assert_eq!(v.scope_of("x_y", None, Some("Rechnung")), Scope::Document);
+        assert_eq!(v.scope_of("x_y", None, None), Scope::Subject);
+        assert_eq!(
+            v.scope_of("invoice_total", Some(Scope::Subject), None),
+            Scope::Subject
+        );
     }
 
     #[test]

@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::model::{Fact, Sheet};
+use crate::model::{Fact, Scope, Sheet};
 use crate::report::{Finding, FindingKind, Severity, Side};
 use crate::vocab::{KeyReading, Vocabulary};
 
@@ -109,27 +109,43 @@ pub(crate) type Candidate<'a> = (&'a Sheet, &'a Fact);
 
 /// The name each written key of one subject is compared under: the canonical
 /// key for an alias of the vocabulary, else the key as written.
+/// Also records which facts are document-scoped (see [`Vocabulary::scope_of`]).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct KeyNames {
     renamed: HashMap<String, String>,
+    /// (sheet id, written key) of every document-scoped fact.
+    document: HashSet<(String, String)>,
 }
 
 impl KeyNames {
     /// Read every key of `sheets` with `vocab` for `subject_type`.
     pub(crate) fn new(sheets: &[&Sheet], vocab: &Vocabulary, subject_type: Option<&str>) -> Self {
         let mut renamed = HashMap::new();
+        let mut document = HashSet::new();
         for s in sheets {
             for f in &s.facts {
-                if let KeyReading::Alias { canonical } = vocab.read_key(&f.key, subject_type) {
-                    renamed.insert(f.key.clone(), canonical);
+                let canonical = match vocab.read_key(&f.key, subject_type) {
+                    KeyReading::Alias { canonical } => {
+                        renamed.insert(f.key.clone(), canonical.clone());
+                        canonical
+                    }
+                    _ => f.key.clone(),
+                };
+                if vocab.scope_of(&canonical, f.scope, s.doc_type.as_deref()) == Scope::Document {
+                    document.insert((s.id.clone(), f.key.clone()));
                 }
             }
         }
-        KeyNames { renamed }
+        KeyNames { renamed, document }
     }
 
     pub(crate) fn canonical<'a>(&'a self, key: &'a str) -> &'a str {
         self.renamed.get(key).map_or(key, String::as_str)
+    }
+
+    /// True for a fact that is true only for its own document.
+    pub(crate) fn is_document(&self, c: &Candidate<'_>) -> bool {
+        !self.document.is_empty() && self.document.contains(&(c.0.id.clone(), c.1.key.clone()))
     }
 }
 
@@ -196,6 +212,40 @@ pub(crate) struct KeyResolution<'a> {
     pub competing: Vec<Candidate<'a>>,
     /// Set when only an `unknown` is current and the winner is the last known value.
     pub newer_unknown: Option<Candidate<'a>>,
+    /// For a document-scoped key: the values of older documents, newest first.
+    pub earlier: Vec<Candidate<'a>>,
+}
+
+/// [`resolve_key`] with scopes: the standing (subject-scoped) facts of a key
+/// resolve as always; when the key has only document-scoped facts, the
+/// newest document (by `doc_date`, then id) wins and the older ones are
+/// `earlier`, never compared.
+pub(crate) fn resolve_scoped<'a>(
+    cands: &[Candidate<'a>],
+    sup: &Supersession<'_>,
+    names: &KeyNames,
+) -> KeyResolution<'a> {
+    let standing: Vec<Candidate<'a>> = cands
+        .iter()
+        .filter(|c| !names.is_document(c))
+        .copied()
+        .collect();
+    if !standing.is_empty() {
+        return resolve_key(&standing, sup);
+    }
+    let mut docs: Vec<Candidate<'a>> = cands.to_vec();
+    docs.sort_by(|a, b| (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id)));
+    let winner = docs.first().copied();
+    KeyResolution {
+        winner,
+        alive_known: winner
+            .filter(|w| !w.1.value.is_unknown())
+            .into_iter()
+            .collect(),
+        competing: Vec::new(),
+        newer_unknown: None,
+        earlier: docs.into_iter().skip(1).collect(),
+    }
 }
 
 pub(crate) fn resolve_key<'a>(
@@ -229,6 +279,7 @@ pub(crate) fn resolve_key<'a>(
             alive_known,
             competing,
             newer_unknown: None,
+            earlier: Vec::new(),
         };
     }
     // Only unknown values are current. For each, walk back along the supersession chain
@@ -262,12 +313,14 @@ pub(crate) fn resolve_key<'a>(
             alive_known,
             competing: Vec::new(),
             newer_unknown: Some(u),
+            earlier: Vec::new(),
         },
         None => KeyResolution {
             winner: alive.iter().max_by_key(|c| rank_of(c)).copied(),
             alive_known,
             competing: Vec::new(),
             newer_unknown: None,
+            earlier: Vec::new(),
         },
     }
 }
@@ -282,6 +335,15 @@ pub(crate) fn subject_findings(
     let mut out = Vec::new();
     for (key, cands) in group_by_key(sheets, names) {
         let key = key.as_str();
+        // Document-scoped facts are true for their own document only: never
+        // compared across sheets, never beat or beaten.
+        let cands: Vec<Candidate<'_>> = cands
+            .into_iter()
+            .filter(|c| !names.is_document(c))
+            .collect();
+        if cands.is_empty() {
+            continue;
+        }
         let res = resolve_key(&cands, sup);
         let alive = &res.alive_known;
         for i in 0..alive.len() {

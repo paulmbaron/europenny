@@ -28,6 +28,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+pub use crate::model::Scope;
+
 /// The generic pack, English names.
 pub const CORE_PACK: &str = include_str!("../packs/core.toml");
 /// German instruments and German aliases.
@@ -137,6 +139,8 @@ pub struct KeyDef {
     /// The subject types the key belongs to; empty means every type.
     pub types: Vec<String>,
     pub aliases: Vec<String>,
+    /// `subject` for a standing term, `document` for a value true only for one document.
+    pub scope: Scope,
 }
 
 impl KeyDef {
@@ -228,6 +232,7 @@ struct KeyEntry {
     cadence: Option<Cadence>,
     meaning: Option<String>,
     types: Option<Vec<String>>,
+    scope: Option<Scope>,
     #[serde(default)]
     aliases: Vec<String>,
 }
@@ -356,6 +361,9 @@ fn merge_keys(
                 if let Some(mn) = meaning {
                     k.meaning = mn;
                 }
+                if let Some(s) = e.scope {
+                    k.scope = s;
+                }
                 if let Some(t) = e.types {
                     k.types = t;
                 }
@@ -380,6 +388,7 @@ fn merge_keys(
                     cadence: e.cadence,
                     meaning,
                     types: e.types.unwrap_or_default(),
+                    scope: e.scope.unwrap_or_default(),
                     aliases,
                 });
             }
@@ -414,6 +423,15 @@ impl Vocabulary {
         let path = USER_VOCAB_FILE
             .split('/')
             .fold(data_dir.to_path_buf(), |p, s| p.join(s));
+        if path.exists() && !path.is_file() {
+            return Err(VocabError {
+                file: USER_VOCAB_FILE.to_string(),
+                line: None,
+                message:
+                    "is not a file (a folder or something else has that name); remove or rename it"
+                        .to_string(),
+            });
+        }
         if path.is_file() {
             let text = std::fs::read_to_string(&path).map_err(|e| VocabError {
                 file: USER_VOCAB_FILE.to_string(),
@@ -509,6 +527,12 @@ impl Vocabulary {
         let type_names: BTreeSet<&str> =
             self.subject_types.iter().map(|t| t.name.as_str()).collect();
         let key_names: BTreeSet<&str> = self.keys.iter().map(|k| k.key.as_str()).collect();
+        let all_type_names: BTreeSet<&str> = self
+            .subject_types
+            .iter()
+            .chain(&self.document_types)
+            .map(|t| t.name.as_str())
+            .collect();
         for k in &self.keys {
             if k.meaning.contains('\n') {
                 return Err(m.err(
@@ -539,6 +563,16 @@ impl Vocabulary {
                         "keys",
                         &k.key,
                         format!("alias `{a}` of `{}` is itself a key", k.key),
+                    ));
+                }
+                if all_type_names.contains(a.as_str()) {
+                    return Err(m.err(
+                        "keys",
+                        &k.key,
+                        format!(
+                            "alias `{a}` of `{}` is the name of a subject or document type",
+                            k.key
+                        ),
                     ));
                 }
             }
@@ -643,6 +677,31 @@ impl Vocabulary {
                 canonical: t.name.clone(),
             },
             None => TypeReading::Freeform,
+        }
+    }
+
+    /// The scope of a fact: the fact's own `scope` when given, else the
+    /// vocabulary key's (`canonical` is the name the fact is compared under),
+    /// else `document` for a key outside the vocabulary on an invoice,
+    /// payslip, statement or settlement, and `subject` otherwise.
+    pub fn scope_of(&self, canonical: &str, given: Option<Scope>, doc_type: Option<&str>) -> Scope {
+        if let Some(s) = given {
+            return s;
+        }
+        if let Some(k) = self.key(canonical) {
+            return k.scope;
+        }
+        let per_document = doc_type.is_some_and(|t| {
+            let name = self.read_document_type(t).name(&t.trim().to_lowercase());
+            matches!(
+                name.as_str(),
+                "invoice" | "payslip" | "statement" | "settlement"
+            )
+        });
+        if per_document {
+            Scope::Document
+        } else {
+            Scope::Subject
         }
     }
 
@@ -776,7 +835,7 @@ mod tests {
         assert_eq!(v.subject_types().len(), 14);
         assert_eq!(v.document_types().len(), 11);
         let n = v.keys().len();
-        assert!((120..=190).contains(&n), "{n} keys");
+        assert!((120..=210).contains(&n), "{n} keys");
         // No key is fully defined in both packs: de.toml only adds aliases to core keys.
         let core: RawDoc = toml::from_str(CORE_PACK).unwrap();
         let de: RawDoc = toml::from_str(DE_PACK).unwrap();
@@ -813,7 +872,7 @@ mod tests {
                 .iter()
                 .filter(|k| k.types.contains(&t.name))
                 .count();
-            assert!(own <= 20, "{} has {own} own keys", t.name);
+            assert!(own <= 25, "{} has {own} own keys", t.name);
         }
         assert!(v.validate("packs/de.toml", DE_PACK).is_ok());
     }
@@ -825,8 +884,8 @@ mod tests {
     #[test]
     fn fact_key_aliases_are_not_generic_words() {
         const ABBREVIATIONS: &[&str] = &[
-            "apr", "ez", "fin", "fsa", "hkp", "hu", "idnr", "kest", "kvnr", "malo", "ote", "rsv",
-            "sf", "stkl", "tuev", "vl", "vsnr", "vwl", "zve",
+            "apr", "ez", "fin", "fsa", "hu", "idnr", "kest", "kvnr", "malo", "ote", "sf", "stkl",
+            "vl", "vsnr", "vwl", "zve",
         ];
         const STOP: &[&str] = &[
             "amount",
@@ -1165,6 +1224,77 @@ mod tests {
         assert!(e.message.contains("one line"), "{e}");
         let e = user_error("[stuff]\n");
         assert_eq!(e.line, Some(1), "{e}");
+        // A key alias equal to a subject or document type name.
+        let e = user_error(
+            "[keys]\n\nx_key = { kind = \"money\", meaning = \"m\", aliases = [\"invoice\"] }\n",
+        );
+        assert_eq!(e.file, USER_VOCAB_FILE);
+        assert_eq!(e.line, Some(3), "{e}");
+        assert!(
+            e.message.contains("name of a subject or document type"),
+            "{e}"
+        );
+        let e = user_error("[keys]\nmonthly_rate = { aliases = [\"lease\"] }\n");
+        assert_eq!(e.line, Some(2), "{e}");
+        // A scope that is neither subject nor document.
+        let e = user_error("[keys]\nmonthly_rate = { scope = \"sheet\" }\n");
+        assert_eq!(e.line, Some(2), "{e}");
+    }
+
+    #[test]
+    fn vocab_file_that_is_a_folder_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("_kontor/vocab.toml")).unwrap();
+        let e = Vocabulary::load(tmp.path()).unwrap_err();
+        assert_eq!(e.file, USER_VOCAB_FILE);
+        assert!(e.message.contains("is not a file"), "{e}");
+        // The check reports it as an error finding and keeps the standard set.
+        let r = crate::FactBase::load(tmp.path(), &crate::Config::default())
+            .unwrap()
+            .check();
+        let f = r
+            .findings
+            .iter()
+            .find(|f| f.path.as_deref() == Some(USER_VOCAB_FILE))
+            .unwrap();
+        assert_eq!(f.severity, crate::Severity::Error);
+        assert!(f.message.contains("is not a file"), "{}", f.message);
+    }
+
+    #[test]
+    fn scopes_come_from_the_packs_and_can_be_overridden() {
+        let v = std_vocab();
+        for k in [
+            "invoice_total",
+            "meter_reading",
+            "lohnsteuer",
+            "kirchensteuer",
+            "payslip_gross",
+            "odometer",
+        ] {
+            assert_eq!(v.key(k).unwrap().scope, Scope::Document, "{k}");
+        }
+        for k in [
+            "monthly_rate",
+            "end_date",
+            "notice_period",
+            "kaltmiete",
+            "net_loan_amount",
+        ] {
+            assert_eq!(v.key(k).unwrap().scope, Scope::Subject, "{k}");
+        }
+        assert_eq!(v.key("lohnsteuer").unwrap().cadence, None);
+        assert_eq!(v.key("kirchensteuer").unwrap().cadence, None);
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("_kontor")).unwrap();
+        std::fs::write(
+            tmp.path().join("_kontor/vocab.toml"),
+            "[keys]\nmonthly_advance = { scope = \"document\" }\ninvoice_total = { scope = \"subject\" }\n",
+        )
+        .unwrap();
+        let v = Vocabulary::load(tmp.path()).unwrap();
+        assert_eq!(v.key("monthly_advance").unwrap().scope, Scope::Document);
+        assert_eq!(v.key("invoice_total").unwrap().scope, Scope::Subject);
     }
 
     #[test]

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
-use crate::check::{Supersession, group_by_key, resolve_key, side, subject_findings};
-use crate::model::{Config, Level, Sheet, Status, Value};
+use crate::check::{Supersession, group_by_key, resolve_scoped, side, subject_findings};
+use crate::model::{Config, Level, Scope, Sheet, Status, Value};
 use crate::parse::Parsed;
 use crate::parse::{Location, parse_sheet};
 use crate::report::{
@@ -68,6 +68,13 @@ pub struct CardFact {
     pub competing: Vec<Side>,
     /// Set when a newer sheet says `unknown`: the id of that sheet. The value shown is the last known one.
     pub newer_unknown: Option<String>,
+    /// `document` when the value is true only for its own document (an
+    /// invoice total, a reading): the card shows the newest document's value.
+    pub scope: Scope,
+    /// For a document-scoped key: the values of older documents, newest
+    /// first. Left out of the text card.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Side>,
 }
 
 /// An open deadline with its origin.
@@ -161,7 +168,11 @@ impl DeadlineReport {
                 self.sheets_with_deadline_risk.len()
             );
             for r in &self.sheets_with_deadline_risk {
-                let _ = writeln!(s, "  {} ({})", r.sheet, r.reasons.join("; "));
+                let _ = writeln!(
+                    s,
+                    "{}",
+                    one_line(&format!("  {} ({})", r.sheet, r.reasons.join("; ")))
+                );
             }
         }
         s
@@ -225,12 +236,12 @@ impl SubjectCard {
             .as_deref()
             .map(|t| format!(" type {t}"))
             .unwrap_or_default();
-        let _ = writeln!(
-            s,
+        let head = format!(
             "{} ({}){stype}",
             self.subject,
             self.counterparties.join(", ")
         );
+        let _ = writeln!(s, "{}", one_line(&head));
         let _ = writeln!(s, "facts:");
         for f in &self.facts {
             let unit = f
@@ -247,16 +258,19 @@ impl SubjectCard {
                 flags.push_str("; unreviewed");
             }
             if let Some(w) = &f.written_as {
-                let _ = write!(flags, "; written as {w}");
+                let _ = write!(flags, "; written as {}", one_line(w));
+            }
+            if !f.earlier.is_empty() {
+                let _ = write!(flags, "; latest of {} documents", f.earlier.len() + 1);
             }
             let _ = writeln!(
                 s,
                 "  {} = {}{} [{}; {}; {}{flags}]",
-                f.key,
+                one_line(&f.key),
                 one_line(&f.value.to_string()),
-                unit,
+                one_line(&unit),
                 f.level,
-                f.sheet,
+                one_line(&f.sheet),
                 date
             );
             for c in &f.competing {
@@ -265,27 +279,28 @@ impl SubjectCard {
                     .as_deref()
                     .map(|u| format!(" {u}"))
                     .unwrap_or_default();
-                let _ = writeln!(
-                    s,
+                let line = format!(
                     "      competing: {} = {}{} [{}; {}]",
-                    f.key,
-                    one_line(&c.value.to_string()),
-                    cunit,
-                    c.level,
-                    c.sheet
+                    f.key, c.value, cunit, c.level, c.sheet
                 );
+                let _ = writeln!(s, "{}", one_line(&line));
             }
             if let Some(u) = &f.newer_unknown {
                 let _ = writeln!(
                     s,
-                    "      note: newer sheet {u} says unknown; last known value shown"
+                    "      note: newer sheet {} says unknown; last known value shown",
+                    one_line(u)
                 );
             }
         }
         if !self.refs.is_empty() {
             let _ = writeln!(s, "refs:");
             for r in &self.refs {
-                let _ = writeln!(s, "  {} = {} [{}]", r.key, one_line(&r.value), r.sheet);
+                let _ = writeln!(
+                    s,
+                    "{}",
+                    one_line(&format!("  {} = {} [{}]", r.key, r.value, r.sheet))
+                );
             }
         }
         if !self.open_deadlines.is_empty() {
@@ -309,7 +324,11 @@ impl SubjectCard {
         let _ = writeln!(s, "sheets:");
         for r in &self.sheets {
             let rev = if r.reviewed { "" } else { " (unreviewed)" };
-            let _ = writeln!(s, "  {} - {}{}", r.id, r.title, rev);
+            let _ = writeln!(
+                s,
+                "{}",
+                one_line(&format!("  {} - {}{}", r.id, r.title, rev))
+            );
         }
         s
     }
@@ -337,10 +356,10 @@ impl DeadlineEntry {
             Some(Status::Open) | None => String::new(),
             Some(s) => format!(" [sheet {s}]"),
         };
-        format!(
+        one_line(&format!(
             "{}{when} {subj}{}{action} ({}){status}",
             self.date, self.what, self.sheet
-        )
+        ))
     }
 }
 
@@ -837,9 +856,16 @@ impl FactBase {
         let facts = group_by_key(&sheets, &names)
             .into_iter()
             .filter_map(|(key, cands)| {
-                let res = resolve_key(&cands, &sup);
+                let res = resolve_scoped(&cands, &sup, &names);
                 let (sheet, fact) = res.winner?;
+                let scope = if names.is_document(&(sheet, fact)) {
+                    Scope::Document
+                } else {
+                    Scope::Subject
+                };
                 Some(CardFact {
+                    scope,
+                    earlier: res.earlier.iter().map(side).collect(),
                     written_as: (fact.key != key).then(|| fact.key.clone()),
                     key,
                     value: fact.value.clone(),
@@ -1232,6 +1258,72 @@ mod tests {
             ),
             (2, 1, 0, 0)
         );
+    }
+
+    #[test]
+    fn twelve_invoices_give_one_total_and_no_conflict() {
+        let mut sheets = vec![sheet(
+            "2026-01-01-contract-x",
+            &[],
+            &["{key: monthly_cost, value: 49.99, unit: EUR, level: document}"],
+        )];
+        for m in 1..=12 {
+            let mut s = sheet(
+                &format!("2026-{m:02}-15-invoice-x"),
+                &[],
+                &[
+                    &format!(
+                        "{{key: invoice_total, value: {}.{m:02}, unit: EUR, level: document}}",
+                        48 + m % 3
+                    ),
+                    &format!("{{key: due_date, value: 2026-{m:02}-28, level: document}}"),
+                ],
+            );
+            s.doc_type = Some("invoice".into());
+            sheets.push(s);
+        }
+        let fb = FactBase::from_sheets(sheets, vec![]);
+        let r = fb.check();
+        assert!(
+            r.findings.iter().all(|f| f.kind != FindingKind::Conflict),
+            "{:?}",
+            r.findings
+        );
+        assert_eq!(fb.subjects()[0].unresolved_conflicts, 0);
+        let card = fb.card("s").unwrap();
+        assert!(card.conflicts.is_empty());
+        let total = card
+            .facts
+            .iter()
+            .find(|f| f.key == "invoice_total")
+            .unwrap();
+        assert_eq!(total.sheet, "2026-12-15-invoice-x");
+        assert_eq!(total.value.to_string(), "48.12");
+        assert_eq!(total.scope, Scope::Document);
+        assert!(!total.disputed && total.competing.is_empty());
+        assert_eq!(total.earlier.len(), 11);
+        assert_eq!(total.earlier[0].sheet, "2026-11-15-invoice-x");
+        let text = card.render_text();
+        assert_eq!(text.matches("invoice_total = ").count(), 1, "{text}");
+        assert!(text.contains("invoice_total = 48.12 EUR"), "{text}");
+        assert!(!text.contains("50.11"), "{text}");
+        let json = serde_json::to_value(&card).unwrap();
+        let jt = json["facts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["key"] == "invoice_total")
+            .unwrap();
+        assert_eq!(jt["scope"], "document");
+        assert_eq!(jt["earlier"].as_array().unwrap().len(), 11);
+        assert_eq!(jt["earlier"][0]["value"], "50.11");
+        assert_eq!(jt["earlier"][0]["sheet"], "2026-11-15-invoice-x");
+        // A standing key keeps its card entry unchanged.
+        let cost = card.facts.iter().find(|f| f.key == "monthly_cost").unwrap();
+        assert_eq!(cost.scope, Scope::Subject);
+        assert!(cost.earlier.is_empty());
+        assert!(serde_json::to_value(cost).unwrap().get("earlier").is_none());
+        println!("{text}");
     }
 
     #[test]

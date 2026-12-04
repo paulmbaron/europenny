@@ -10,8 +10,8 @@
 # practically uniform (Leasingrate, Kaltmiete, Warmmiete, Abschlag and
 # Grundgebuehr are monthly). No single generic word as an alias of a fact key
 # (Beitrag, Gehalt, Rate, Ende, Zins, Termin), unless it is an established
-# abbreviation used as a key in practice (fin, malo, bav, vwl, kest, rsv, hkp,
-# sf, hu, tuev). When in doubt, leave the alias out: an unknown key costs one
+# abbreviation used as a key in practice (fin, malo, bav, vwl, kest, sf, hu).
+# When in doubt, leave the alias out: an unknown key costs one
 # information line, a wrong alias silently corrupts the comparison.
 
 [subject_types]
@@ -25,7 +25,7 @@ employment = { aliases = ["arbeit", "arbeitsverhaeltnis", "arbeitgeber", "gehalt
 loan = { aliases = ["kredit", "darlehen", "finanzierung", "baufinanzierung"] }
 bank_account = { aliases = ["konto", "bankkonto", "girokonto", "tagesgeld", "festgeld", "depot"] }
 membership = { aliases = ["mitgliedschaft", "verein", "fitnessstudio"] }
-vehicle = { aliases = ["fahrzeug", "auto", "kfz"] }
+vehicle = { aliases = ["fahrzeug"] }
 tax = { aliases = ["steuer", "steuern"] }
 health = { aliases = ["gesundheit", "arzt", "zahnarzt"] }
 other = { aliases = ["sonstiges"] }
@@ -40,7 +40,7 @@ policy = { aliases = ["police", "versicherungsschein", "nachtrag"] }
 tariff = { aliases = ["tarif", "preisblatt", "preisliste", "preisuebersicht"] }
 payslip = { aliases = ["gehaltsabrechnung", "lohnabrechnung", "entgeltabrechnung", "verdienstabrechnung"] }
 statement = { aliases = ["kontoauszug", "depotauszug", "auszug", "jahreskontoauszug"] }
-tax = { aliases = ["steuerbescheid", "bescheid", "steuererklaerung", "einkommensteuerbescheid"] }
+tax = { aliases = ["steuerbescheid", "steuererklaerung", "einkommensteuerbescheid"] }
 letter = { aliases = ["brief", "schreiben", "anschreiben"] }
 
 [keys]
@@ -49,6 +49,7 @@ sonderkuendigungsrecht_bis = { kind = "date", meaning = "Last day to use a speci
 
 # German instruments: rent.
 kaltmiete = { kind = "money", cadence = "monthly", types = ["rent"], meaning = "Rent per month without running costs", aliases = ["rent_cold", "cold_rent", "nettokaltmiete", "grundmiete", "miete_kalt"] }
+bruttokaltmiete = { kind = "money", cadence = "monthly", types = ["rent"], meaning = "Rent per month with running costs but without heating", aliases = ["gross_cold_rent"] }
 warmmiete = { kind = "money", cadence = "monthly", types = ["rent"], meaning = "Rent per month including running cost prepayments", aliases = ["warm_rent", "bruttowarmmiete", "miete_warm"] }
 nebenkosten_vorauszahlung = { kind = "money", cadence = "monthly", types = ["rent"], meaning = "Running cost prepayment per month (Betriebskosten)", aliases = ["utilities_advance", "service_charge_advance", "betriebskosten_vorauszahlung", "nk_vorauszahlung"] }
 heizkosten_vorauszahlung = { kind = "money", cadence = "monthly", types = ["rent"], meaning = "Heating prepayment per month, when listed separately", aliases = ["heating_advance", "hk_vorauszahlung"] }
@@ -60,17 +61,19 @@ selbstbeteiligung = { kind = "money", types = ["insurance"], meaning = "Deductib
 selbstbeteiligung_teilkasko = { kind = "money", types = ["insurance"], meaning = "Deductible under partial car cover (Teilkasko)", aliases = ["sb_teilkasko", "tk_sb", "partial_cover_deductible"] }
 selbstbeteiligung_vollkasko = { kind = "money", types = ["insurance"], meaning = "Deductible under comprehensive car cover (Vollkasko)", aliases = ["sb_vollkasko", "vk_sb", "comprehensive_deductible"] }
 sf_klasse = { kind = "text", types = ["insurance"], meaning = "No-claims class of a car insurance, e.g. SF 12", aliases = ["sf", "schadenfreiheitsklasse", "sf_class", "no_claims_class"] }
+sf_klasse_haftpflicht = { kind = "text", types = ["insurance"], meaning = "No-claims class of the liability cover (Haftpflicht)", aliases = ["sf_haftpflicht", "sf_kh"] }
+sf_klasse_vollkasko = { kind = "text", types = ["insurance"], meaning = "No-claims class of the comprehensive cover (Vollkasko)", aliases = ["sf_vollkasko", "sf_vk"] }
 typklasse = { kind = "count", types = ["insurance"], meaning = "Type class of the car model", aliases = ["type_class"] }
 regionalklasse = { kind = "count", types = ["insurance"], meaning = "Regional class of the registration district", aliases = ["regional_class"] }
 hauptfaelligkeit = { kind = "date", types = ["insurance"], meaning = "Day the insurance year starts and the premium falls due", aliases = ["main_due_date"] }
 zusatzbeitrag = { kind = "percent", types = ["insurance", "health"], meaning = "Additional contribution rate of a statutory health insurer", aliases = ["additional_contribution_rate", "zusatzbeitragssatz"] }
 versichertennummer = { kind = "identifier", types = ["insurance", "health"], meaning = "Health insurance member number", aliases = ["krankenversichertennummer", "kvnr"] }
-steigerungsfaktor = { kind = "count", types = ["health"], meaning = "GOAE or GOZ multiplier on a private bill", aliases = ["goae_factor", "goae_faktor"] }
-festzuschuss = { kind = "money", cadence = "one_off", types = ["health"], meaning = "Fixed subsidy of the statutory insurer for dentures", aliases = ["fixed_subsidy", "kassenzuschuss"] }
+steigerungsfaktor = { kind = "count", scope = "document", types = ["health"], meaning = "GOAE or GOZ multiplier on a private bill", aliases = ["goae_factor", "goae_faktor"] }
+festzuschuss = { kind = "money", scope = "document", cadence = "one_off", types = ["health"], meaning = "Fixed subsidy of the statutory insurer for dentures", aliases = ["fixed_subsidy", "kassenzuschuss"] }
 
 # German instruments: vehicle.
 kfz_steuer = { kind = "money", cadence = "yearly", types = ["vehicle", "tax"], meaning = "Vehicle tax per year", aliases = ["vehicle_tax", "kraftfahrzeugsteuer", "kfzsteuer"] }
-hu_bis = { kind = "date", types = ["vehicle"], meaning = "Next general inspection (HU, TUEV) due", aliases = ["hu", "hu_due", "tuev", "tuev_bis", "naechste_hu"] }
+hu_bis = { kind = "date", scope = "document", types = ["vehicle"], meaning = "Next general inspection (HU, TUEV) due", aliases = ["hu", "hu_due", "tuev_bis", "naechste_hu"] }
 
 # German instruments: utility.
 marktlokation = { kind = "identifier", types = ["utility"], meaning = "Market location id (MaLo) of the supply point", aliases = ["malo", "malo_id", "market_location"] }
@@ -80,19 +83,20 @@ marktlokation = { kind = "identifier", types = ["utility"], meaning = "Market lo
 weihnachtsgeld = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Christmas bonus per year", aliases = ["christmas_bonus"] }
 urlaubsgeld = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Holiday bonus per year (not pay during leave)", aliases = ["vacation_bonus"] }
 vermoegenswirksame_leistungen = { kind = "money", cadence = "monthly", types = ["employment"], meaning = "Capital-forming benefits per month (VL)", aliases = ["vl", "vwl", "capital_forming_benefits"] }
-lohnsteuer = { kind = "money", types = ["employment"], meaning = "Wage tax withheld, per payslip", aliases = ["wage_tax"] }
+lohnsteuer = { kind = "money", scope = "document", types = ["employment"], meaning = "Wage tax withheld, per payslip", aliases = ["wage_tax"] }
 steuerklasse = { kind = "text", types = ["employment", "tax"], meaning = "Tax class I to VI", aliases = ["tax_class", "stkl"] }
-kirchensteuer = { kind = "money", types = ["employment", "tax"], meaning = "Church tax, per payslip or assessment", aliases = ["church_tax"] }
-steuer_id = { kind = "identifier", types = ["tax"], meaning = "Personal tax identification number", aliases = ["tax_id", "idnr", "steuerliche_id"] }
+kirchensteuer = { kind = "money", scope = "document", types = ["employment", "tax"], meaning = "Church tax, per payslip or assessment", aliases = ["church_tax"] }
+solidaritaetszuschlag = { kind = "money", scope = "document", types = ["employment", "tax"], meaning = "Solidarity surcharge withheld or assessed", aliases = ["solidarity_surcharge", "solizuschlag"] }
+steuer_id = { kind = "identifier", types = ["tax"], meaning = "Personal tax identification number", aliases = ["idnr", "steuerliche_id"] }
 steuernummer = { kind = "identifier", types = ["tax"], meaning = "Tax number at the tax office", aliases = ["tax_number", "st_nr"] }
-werbungskosten = { kind = "money", types = ["tax"], meaning = "Work-related expenses of the tax year", aliases = ["work_related_expenses", "income_related_expenses"] }
-sonderausgaben = { kind = "money", types = ["tax"], meaning = "Special expenses of the tax year", aliases = ["special_expenses"] }
-kapitalertragsteuer = { kind = "money", types = ["bank_account", "tax"], meaning = "Withholding tax on capital income", aliases = ["abgeltungsteuer", "abgeltungssteuer", "kest"] }
+werbungskosten = { kind = "money", scope = "document", types = ["tax"], meaning = "Work-related expenses of the tax year", aliases = ["work_related_expenses", "income_related_expenses"] }
+sonderausgaben = { kind = "money", scope = "document", types = ["tax"], meaning = "Special expenses of the tax year", aliases = ["special_expenses"] }
+kapitalertragsteuer = { kind = "money", scope = "document", types = ["bank_account", "tax"], meaning = "Withholding tax on capital income", aliases = ["abgeltungsteuer", "abgeltungssteuer", "kest"] }
 freistellungsauftrag = { kind = "money", types = ["bank_account", "tax"], meaning = "Amount of the tax exemption order at this bank", aliases = ["exemption_order", "fsa"] }
 
 # German instruments: loan.
 sondertilgung = { kind = "text", types = ["loan"], meaning = "Allowed extra repayment per year, as written", aliases = ["sondertilgungsrecht"] }
-restschuldversicherung = { kind = "flag", types = ["loan"], meaning = "Payment protection insurance included", aliases = ["payment_protection", "rsv"] }
+restschuldversicherung = { kind = "flag", types = ["loan"], meaning = "Payment protection insurance included", aliases = ["payment_protection"] }
 
 # German aliases for keys of core.toml.
 start_date = { aliases = ["vertragsbeginn", "startdatum"] }
@@ -100,7 +104,7 @@ end_date = { aliases = ["vertragsende", "enddatum", "laufzeitende"] }
 signing_date = { aliases = ["abschlussdatum", "unterschrieben_am"] }
 effective_date = { aliases = ["gueltig_ab", "wirksam_ab"] }
 price_change_date = { aliases = ["preisaenderung_ab", "neuer_preis_ab", "preiserhoehung_ab"] }
-term_months = { aliases = ["laufzeit", "vertragslaufzeit", "laufzeit_monate"] }
+term_months = { aliases = ["vertragslaufzeit", "laufzeit_monate"] }
 minimum_term = { aliases = ["mindestlaufzeit", "mindestvertragslaufzeit"] }
 notice_period = { aliases = ["kuendigungsfrist"] }
 notice_deadline = { aliases = ["kuendigung_bis", "kuendigen_bis"] }
@@ -112,7 +116,7 @@ payment_day = { aliases = ["faelligkeitstag", "abbuchungstag", "zahltag"] }
 payment_frequency = { aliases = ["zahlweise", "zahlungsweise", "zahlungsrhythmus"] }
 monthly_cost = { aliases = ["monatliche_kosten", "kosten_monatlich"] }
 yearly_cost = { aliases = ["jahreskosten", "kosten_jaehrlich"] }
-setup_fee = { aliases = ["anschlussgebuehr", "aufnahmegebuehr", "einrichtungsgebuehr", "bereitstellungsentgelt"] }
+setup_fee = { aliases = ["anschlussgebuehr", "aufnahmegebuehr", "einrichtungsgebuehr"] }
 cancellation_fee = { aliases = ["kuendigungsgebuehr"] }
 late_fee = { aliases = ["mahngebuehr", "mahnkosten"] }
 invoice_total = { aliases = ["rechnungsbetrag"] }
@@ -125,10 +129,13 @@ billing_period_end = { aliases = ["abrechnungszeitraum_bis", "abrechnung_bis"] }
 settlement_date = { aliases = ["abrechnungsdatum"] }
 total_claimed = { aliases = ["forderungen_gesamt"] }
 total_paid = { aliases = ["zahlungen_gesamt"] }
-credit_balance = { aliases = ["guthaben"] }
+credit_balance = { aliases = ["abrechnungsguthaben"] }
 back_payment = { aliases = ["nachzahlung"] }
 customer_number = { aliases = ["kundennummer", "kundennr"] }
 contract_number = { aliases = ["vertragsnummer", "vertragsnr"] }
+counterparty_iban = { aliases = ["iban_empfaenger", "zahlungsempfaenger_iban"] }
+sepa_mandate = { aliases = ["mandatsreferenz", "sepa_mandatsreferenz"] }
+creditor_id = { aliases = ["glaeubiger_id", "glaeubiger_identifikationsnummer"] }
 monthly_rate = { aliases = ["leasingrate", "monatsrate", "monatliche_rate"] }
 monthly_rate_net = { aliases = ["leasingrate_netto", "monatsrate_netto"] }
 monthly_rate_gross = { aliases = ["leasingrate_brutto", "monatsrate_brutto"] }
@@ -158,7 +165,7 @@ co2_emissions = { aliases = ["co2_ausstoss", "co2_emission"] }
 purchase_price = { aliases = ["kaufpreis"] }
 service_due = { aliases = ["naechste_inspektion", "inspektion_faellig"] }
 repair_cost = { aliases = ["reparaturkosten", "werkstattkosten"] }
-cost_estimate = { aliases = ["kostenvoranschlag", "heil_und_kostenplan", "hkp"] }
+cost_estimate = { aliases = ["kostenvoranschlag", "heil_und_kostenplan"] }
 parking_rent = { aliases = ["stellplatzmiete", "garagenmiete"] }
 living_space = { aliases = ["wohnflaeche"] }
 settlement_balance = { aliases = ["abrechnungssaldo", "abrechnungsergebnis"] }
@@ -172,6 +179,7 @@ insurance_line = { aliases = ["sparte", "versicherungsart"] }
 insured_object = { aliases = ["versichertes_objekt", "versicherte_person", "versichertes_risiko"] }
 claim_amount = { aliases = ["schadenhoehe", "schadensumme"] }
 payout = { aliases = ["entschaedigung"] }
+claim_number = { aliases = ["schadennummer", "schadennr"] }
 reimbursed_amount = { aliases = ["erstattungsbetrag"] }
 monthly_fee = { aliases = ["grundgebuehr", "monatsgebuehr", "monatspreis", "monatsbeitrag", "mitgliedsbeitrag_monatlich"] }
 yearly_fee = { aliases = ["jahresgebuehr", "jahresbeitrag", "jahrespreis"] }
@@ -181,6 +189,7 @@ tariff_name = { aliases = ["tarifname"] }
 included_services = { aliases = ["leistungsumfang", "inklusivleistungen"] }
 next_billing_date = { aliases = ["naechste_abbuchung_am"] }
 data_volume = { aliases = ["datenvolumen", "inklusivvolumen"] }
+phone_number = { aliases = ["rufnummer", "handynummer"] }
 bandwidth_down = { aliases = ["download_geschwindigkeit"] }
 device_rate = { aliases = ["geraeterate", "handyrate"] }
 device_price = { aliases = ["geraetepreis", "zuzahlung_geraet"] }
@@ -191,7 +200,7 @@ trial_end = { aliases = ["probemonat_bis", "testphase_bis"] }
 pause_until = { aliases = ["ruhezeit_bis", "pausiert_bis", "ruhend_bis"] }
 membership_number = { aliases = ["mitgliedsnummer", "mitgliedsnr"] }
 card_fee = { aliases = ["transpondergebuehr", "chipgebuehr"] }
-service_fee = { aliases = ["servicepauschale", "verwaltungsgebuehr", "trainingspauschale"] }
+service_fee = { aliases = ["servicepauschale", "trainingspauschale"] }
 monthly_advance = { aliases = ["abschlag", "monatsabschlag", "abschlagszahlung", "monatlicher_abschlag"] }
 unit_price = { aliases = ["arbeitspreis", "verbrauchspreis", "kwh_preis"] }
 monthly_base_price = { aliases = ["grundpreis_monatlich"] }
@@ -201,9 +210,9 @@ meter_reading = { aliases = ["zaehlerstand"] }
 meter_reading_date = { aliases = ["ablesedatum", "ablesung_am"] }
 meter_number = { aliases = ["zaehlernummer", "zaehler_nr"] }
 energy_type = { aliases = ["energieart"] }
-yearly_salary_gross = { aliases = ["bruttojahresgehalt", "jahresbrutto"] }
-monthly_salary_gross = { aliases = ["bruttomonatsgehalt", "monatsbrutto"] }
-monthly_salary_net = { aliases = ["nettomonatsgehalt", "monatsnetto"] }
+yearly_salary_gross = { aliases = ["bruttojahresgehalt"] }
+monthly_salary_gross = { aliases = ["bruttomonatsgehalt"] }
+monthly_salary_net = { aliases = ["nettomonatsgehalt"] }
 on_target_earnings = { aliases = ["ote", "zielgehalt"] }
 bonus_target = { aliases = ["zielbonus"] }
 bonus_paid = { aliases = ["bonuszahlung", "bonusauszahlung"] }
@@ -214,7 +223,11 @@ probation_period = { aliases = ["probezeit"] }
 probation_end = { aliases = ["probezeit_ende", "probezeit_bis"] }
 job_title = { aliases = ["stellenbezeichnung"] }
 monthly_pension_contribution = { aliases = ["bav_beitrag_monatlich"] }
-loan_amount = { aliases = ["kreditbetrag", "darlehensbetrag", "nettodarlehensbetrag"] }
+payslip_gross = { aliases = ["gesamtbrutto"] }
+payslip_net_payout = { aliases = ["auszahlungsbetrag"] }
+ytd_gross = { aliases = ["jahresbrutto_kumuliert", "brutto_kumuliert"] }
+loan_amount = { aliases = ["darlehensnennbetrag", "nennbetrag_darlehen"] }
+net_loan_amount = { aliases = ["nettodarlehensbetrag", "auszahlungsbetrag_darlehen"] }
 total_payable = { aliases = ["zu_zahlender_gesamtbetrag", "gesamtbetrag_aller_raten"] }
 nominal_rate = { aliases = ["sollzins", "gebundener_sollzins", "sollzinssatz"] }
 effective_rate = { aliases = ["effektivzins", "effektiver_jahreszins"] }
@@ -228,18 +241,18 @@ monthly_account_fee = { aliases = ["kontofuehrungsgebuehr_monatlich"] }
 yearly_card_fee = { aliases = ["jahresgebuehr_karte"] }
 interest_rate = { aliases = ["habenzins", "tagesgeldzins"] }
 overdraft_rate = { aliases = ["dispozins", "ueberziehungszins"] }
-overdraft_limit = { aliases = ["dispolimit", "dispositionskredit", "kreditrahmen"] }
+overdraft_limit = { aliases = ["dispolimit", "dispositionskredit"] }
 balance = { aliases = ["kontostand"] }
 interest_paid = { aliases = ["zinsertrag", "zinsgutschrift"] }
 fixed_term_end = { aliases = ["festgeld_bis", "festgeld_ende"] }
 tax_year = { aliases = ["steuerjahr", "veranlagungsjahr", "veranlagungszeitraum"] }
 taxable_income = { aliases = ["zu_versteuerndes_einkommen", "zve"] }
-income_tax_assessed = { aliases = ["festgesetzte_einkommensteuer", "festgesetzte_steuer"] }
+income_tax_assessed = { aliases = ["festgesetzte_einkommensteuer"] }
 tax_refund = { aliases = ["steuererstattung"] }
 tax_back_payment = { aliases = ["steuernachzahlung"] }
 quarterly_tax_prepayment = { aliases = ["einkommensteuer_vorauszahlung", "est_vorauszahlung"] }
 assessment_date = { aliases = ["bescheiddatum", "bescheid_vom"] }
-objection_deadline = { aliases = ["einspruchsfrist", "einspruch_bis", "einspruchsfrist_bis"] }
+objection_deadline = { aliases = ["einspruch_bis", "einspruchsfrist_bis"] }
 co_payment = { aliases = ["eigenanteil", "zuzahlung"] }
 treatment_date = { aliases = ["behandlungsdatum", "behandlung_am"] }
 next_appointment = { aliases = ["naechster_termin", "folgetermin"] }

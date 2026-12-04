@@ -77,6 +77,46 @@ impl fmt::Display for Value {
     }
 }
 
+/// Whether a fact is a standing term of the relationship or true only for
+/// one document. See "Integrity rules" in docs/SCHEMA.md.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum Scope {
+    /// A standing term (rate, end date, notice period): compared across sheets.
+    #[default]
+    Subject,
+    /// True only for this document or its period (an invoice total, a meter
+    /// reading, a payslip amount): never compared across sheets.
+    Document,
+}
+
+impl Scope {
+    /// Case-insensitive.
+    pub fn parse(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "subject" => Some(Scope::Subject),
+            "document" => Some(Scope::Document),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Scope::Subject => "subject",
+            Scope::Document => "document",
+        }
+    }
+}
+
+impl fmt::Display for Scope {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Fact {
     pub key: String,
@@ -85,6 +125,9 @@ pub struct Fact {
     pub unit: Option<String>,
     pub level: Level,
     pub note: Option<String>,
+    /// The scope the sheet gives this fact; `None` means: as the vocabulary says.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<Scope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]

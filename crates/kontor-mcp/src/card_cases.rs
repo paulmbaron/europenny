@@ -98,6 +98,8 @@ pub fn fact(key: &str, value: &str, unit: &str) -> CardFact {
         disputed: false,
         competing: vec![],
         newer_unknown: None,
+        scope: kontor_facts::Scope::Subject,
+        earlier: vec![],
     }
 }
 
