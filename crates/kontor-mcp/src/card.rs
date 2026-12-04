@@ -146,6 +146,7 @@ use chrono::NaiveDate;
 use kontor_bank::{
     AmountKind, Cadence, Date, FindingsConfig, Initiator, Series, Transaction, normalize_iban,
 };
+use kontor_facts::matching::ref_tokens;
 use kontor_facts::{
     CardFact, FactBase, FactsError, FindingKind, Level, Side, Status, SubjectCard, Value,
 };
@@ -156,7 +157,7 @@ use serde::Serialize;
 use crate::context::{BankData, BankState, Ctx, display};
 use crate::text::{
     edit_distance, fold, money, one_line, ref_in_text, same_party, shared_name_token, short,
-    similar_party, timing, tokens,
+    similar_party, timing,
 };
 
 /// Longest value shown in full on a fact line.
@@ -721,9 +722,7 @@ fn iban_like(s: &str) -> Option<String> {
 /// A ref worth looking for in purpose texts: at least five letters or digits,
 /// at least one digit, and not an IBAN.
 fn purpose_ref(s: &str) -> Option<Vec<String>> {
-    let alnum = s.chars().filter(|c| c.is_alphanumeric()).count();
-    let digit = s.chars().any(|c| c.is_ascii_digit());
-    (alnum >= 5 && digit && iban_like(s).is_none()).then(|| tokens(s))
+    ref_tokens(s).filter(|_| iban_like(s).is_none())
 }
 
 /// A series linked to the subject.

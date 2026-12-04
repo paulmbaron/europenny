@@ -9,8 +9,11 @@ use serde::Serialize;
 
 use crate::check::{Supersession, group_by_key, resolve_key, side, subject_findings};
 use crate::model::{Config, Level, Sheet, SheetType, Status, Value};
+use crate::parse::Parsed;
 use crate::parse::{Location, parse_sheet};
-use crate::report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line};
+use crate::report::{
+    Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line, sort_findings,
+};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -505,6 +508,81 @@ impl FactBase {
         &self.load_issues
     }
 
+    /// The data folder the base was loaded from; `None` for [`FactBase::from_sheets`].
+    pub fn data_dir(&self) -> Option<&Path> {
+        self.data_dir.as_deref()
+    }
+
+    /// Add one parsed sheet (its issues and deadline risks too) as if it had been
+    /// loaded from `rel_path`. The intake uses this to check a draft against the
+    /// real base without writing it.
+    pub fn insert_parsed(&mut self, parsed: Parsed, rel_path: &str) {
+        if !parsed.deadline_risks.is_empty() {
+            let (sheet, subject) = match &parsed.sheet {
+                Some(s) => (s.id.clone(), Some(s.subject.clone())),
+                None => (
+                    rel_path.to_string(),
+                    parsed.issues.iter().find_map(|f| f.subject.clone()),
+                ),
+            };
+            self.deadline_risks.push(DeadlineRisk {
+                sheet,
+                path: rel_path.to_string(),
+                subject,
+                reasons: parsed.deadline_risks,
+            });
+        }
+        self.load_issues.extend(parsed.issues);
+        self.sheets.extend(parsed.sheet);
+    }
+
+    /// Warnings for originals listed under `originals`: one when the file is
+    /// missing, and with `verify_hashes` one when its SHA-256 differs from the
+    /// recorded one ("original changed after filing"). Hashing reads every
+    /// original, so it is opt-in. A base without a data folder gives nothing.
+    pub fn check_originals(&self, verify_hashes: bool) -> Vec<Finding> {
+        let Some(root) = &self.data_dir else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for s in &self.sheets {
+            for o in &s.originals {
+                if !crate::parse::is_relative_inside(&o.file) {
+                    continue;
+                }
+                let path = o.file.split('/').fold(root.clone(), |p, seg| p.join(seg));
+                let message = if !path.is_file() {
+                    Some(format!("original `{}` is missing", o.file))
+                } else if verify_hashes {
+                    match crate::hash::sha256_file(&path) {
+                        Ok(h) if h == o.sha256 => None,
+                        Ok(_) => Some(format!(
+                            "original `{}` changed after filing (SHA-256 differs)",
+                            o.file
+                        )),
+                        Err(e) => Some(format!("cannot read original `{}`: {e}", o.file)),
+                    }
+                } else {
+                    None
+                };
+                if let Some(message) = message {
+                    out.push(Finding {
+                        severity: Severity::Warning,
+                        kind: FindingKind::Original,
+                        sheet: s.id.clone(),
+                        path: Some(s.path.clone()),
+                        subject: Some(s.subject.clone()),
+                        key: None,
+                        a: None,
+                        b: None,
+                        message,
+                    });
+                }
+            }
+        }
+        out
+    }
+
     fn subject_sheets(&self, subject: &str) -> Vec<&Sheet> {
         self.sheets
             .iter()
@@ -598,22 +676,7 @@ impl FactBase {
                 &sup,
             ));
         }
-        findings.sort_by(|a, b| {
-            (
-                a.severity == Severity::Warning,
-                &a.subject,
-                &a.key,
-                &a.sheet,
-                &a.message,
-            )
-                .cmp(&(
-                    b.severity == Severity::Warning,
-                    &b.subject,
-                    &b.key,
-                    &b.sheet,
-                    &b.message,
-                ))
-        });
+        sort_findings(&mut findings);
         let mut unreviewed: Vec<UnreviewedSheet> = self
             .sheets
             .iter()
@@ -1240,6 +1303,84 @@ mod tests {
             .check();
         assert_eq!(r.exit_code(), 1);
         assert!(r.render_text().contains("no sheets found"));
+    }
+
+    #[test]
+    fn originals_missing_and_changed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let content = b"synthetic letter";
+        write(
+            tmp.path(),
+            "a/akten/2026-01-01-x-one.jpg",
+            "synthetic letter",
+        );
+        let good = crate::hash::sha256_hex(content);
+        let text = sheet_text("2026-01-01-x-one", "s1", "1")
+            .replace("vault: V", "vault: a")
+            .replace(
+                "status: open\n",
+                &format!(
+                    "status: open\noriginals:\n  - {{file: a/akten/2026-01-01-x-one.jpg, sha256: {good}}}\n  - {{file: a/akten/gone.pdf, sha256: {good}}}\n"
+                ),
+            );
+        write(tmp.path(), "a/akten/2026-01-01-x-one.md", &text);
+        let fb = FactBase::load(tmp.path(), &Config::default()).unwrap();
+        assert_eq!(fb.data_dir(), Some(tmp.path()));
+        let quick = fb.check_originals(false);
+        assert_eq!(quick.len(), 1);
+        assert!(quick[0].message.contains("`a/akten/gone.pdf` is missing"));
+        assert_eq!(quick[0].kind, FindingKind::Original);
+        assert!(fb.check_originals(true).len() == 1);
+        write(tmp.path(), "a/akten/2026-01-01-x-one.jpg", "changed");
+        let full = fb.check_originals(true);
+        assert!(
+            full.iter()
+                .any(|f| f.message.contains("changed after filing")),
+            "{full:?}"
+        );
+        let mut r = fb.check();
+        assert_eq!(r.exit_code(), 0);
+        r.add_findings(full);
+        assert_eq!(r.exit_code(), 1);
+        assert!(
+            FactBase::from_sheets(vec![], vec![])
+                .check_originals(true)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn insert_parsed_adds_sheet_issues_and_risks() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            tmp.path(),
+            "a/akten/2026-01-01-x-one.md",
+            &sheet_text("2026-01-01-x-one", "s1", "1").replace("vault: V", "vault: a"),
+        );
+        let mut fb = FactBase::load(tmp.path(), &Config::default()).unwrap();
+        let draft = sheet_text("2026-02-01-x-two", "s1", "2")
+            .replace("vault: V", "vault: a")
+            .replace("facts:", "deadline: x\nfacts:");
+        let loc = Location {
+            vault: "a",
+            file_stem: "2026-02-01-x-two",
+            rel_path: "a/akten/2026-02-01-x-two.md",
+        };
+        fb.insert_parsed(parse_sheet(&draft, &loc, &Config::default()), loc.rel_path);
+        assert_eq!(fb.sheets().len(), 2);
+        assert_eq!(fb.deadline_risks().len(), 1);
+        assert!(
+            fb.check()
+                .findings
+                .iter()
+                .any(|f| f.kind == FindingKind::Conflict)
+        );
+        fb.insert_parsed(
+            parse_sheet("garbage", &loc, &Config::default()),
+            loc.rel_path,
+        );
+        assert_eq!(fb.sheets().len(), 2);
+        assert_eq!(fb.deadline_risks().len(), 2);
     }
 
     #[test]

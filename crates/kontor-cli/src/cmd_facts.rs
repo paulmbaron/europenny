@@ -34,8 +34,16 @@ struct Common {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// Validate all sheets and look for contradictions (exit 0 clean, 1 warnings, 2 errors)
-    Check(#[command(flatten)] Common),
+    /// Validate all sheets and look for contradictions (exit 0 clean, 1 warnings, 2 errors).
+    /// Originals listed in a sheet are checked for existence; with --verify-originals
+    /// also for an unchanged SHA-256 (reads every original, so it is opt-in).
+    Check {
+        #[command(flatten)]
+        common: Common,
+        /// Also hash every listed original and warn when it changed after filing
+        #[arg(long)]
+        verify_originals: bool,
+    },
     /// List subjects
     Subjects(#[command(flatten)] Common),
     /// Show the card of one subject
@@ -73,8 +81,13 @@ fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
 
 fn exec(cli: Cli) -> Result<i32> {
     match cli.cmd {
-        Cmd::Check(c) => {
-            let report = load(&c)?.check();
+        Cmd::Check {
+            common: c,
+            verify_originals,
+        } => {
+            let base = load(&c)?;
+            let mut report = base.check();
+            report.add_findings(base.check_originals(verify_originals));
             if c.json {
                 print_json(&report)?;
             } else {
@@ -293,6 +306,25 @@ mod tests {
         assert_eq!(run(&args(&["check", &p])), 2);
         assert_eq!(run(&args(&["subjects", &p])), 0);
         assert_eq!(run(&args(&["deadlines", &p, "--as-of", "2026-12-04"])), 2);
+    }
+
+    #[test]
+    fn check_reports_missing_and_changed_originals() {
+        let hash = kontor_facts::sha256_hex(b"letter");
+        let text = SHEET.replace(
+            "status: open\n",
+            &format!("status: open\noriginals:\n  - {{file: a/akten/2026-01-01-x-one.jpg, sha256: {hash}}}\n"),
+        );
+        let tmp = folder(&text);
+        let p = tmp.path().to_string_lossy().into_owned();
+        // Missing: a warning even without hashing.
+        assert_eq!(run(&args(&["check", &p])), 1);
+        std::fs::write(tmp.path().join("a/akten/2026-01-01-x-one.jpg"), "letter").expect("write");
+        assert_eq!(run(&args(&["check", &p])), 0);
+        assert_eq!(run(&args(&["check", &p, "--verify-originals"])), 0);
+        std::fs::write(tmp.path().join("a/akten/2026-01-01-x-one.jpg"), "edited").expect("write");
+        assert_eq!(run(&args(&["check", &p])), 0);
+        assert_eq!(run(&args(&["check", &p, "--verify-originals"])), 1);
     }
 
     #[test]

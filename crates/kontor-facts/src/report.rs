@@ -30,6 +30,29 @@ pub enum FindingKind {
     UnknownReplaces,
     /// Equal values where one side has a unit and the other has none.
     UnitMissing,
+    /// An original listed under `originals` is missing or its content changed.
+    Original,
+}
+
+/// The order of findings in a report: errors first, then by subject, key,
+/// sheet and message.
+pub(crate) fn sort_findings(findings: &mut [Finding]) {
+    findings.sort_by(|a, b| {
+        (
+            a.severity == Severity::Warning,
+            &a.subject,
+            &a.key,
+            &a.sheet,
+            &a.message,
+        )
+            .cmp(&(
+                b.severity == Severity::Warning,
+                &b.subject,
+                &b.key,
+                &b.sheet,
+                &b.message,
+            ))
+    });
 }
 
 /// Render a value on one line: line breaks are shown as ` / `.
@@ -157,6 +180,13 @@ impl Report {
             .iter()
             .filter(|f| f.severity == Severity::Warning)
             .count()
+    }
+
+    /// Add findings (for example from [`crate::FactBase::check_originals`]) and
+    /// keep the report's order.
+    pub fn add_findings(&mut self, more: Vec<Finding>) {
+        self.findings.extend(more);
+        sort_findings(&mut self.findings);
     }
 
     /// 0 clean, 1 warnings only, 2 errors.

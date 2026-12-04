@@ -182,6 +182,14 @@ impl Reviewed {
     }
 }
 
+/// An original filed with a sheet: its path relative to the data folder (forward
+/// slashes) and the SHA-256 of its content at filing time, 64 lowercase hex digits.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Original {
+    pub file: String,
+    pub sha256: String,
+}
+
 /// One sheet. Sheets load leniently: a bad header field is reported as an issue and
 /// left empty (`None`, empty string or empty list); the facts and deadlines stay.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -196,6 +204,8 @@ pub struct Sheet {
     pub doc_date: Option<NaiveDate>,
     pub received: Option<NaiveDate>,
     pub source: Vec<String>,
+    /// Originals filed with the sheet, with their hashes. Empty when none are listed.
+    pub originals: Vec<Original>,
     pub pages_seen: Option<String>,
     /// Identifiers are always text, never numbers.
     pub refs: BTreeMap<String, String>,

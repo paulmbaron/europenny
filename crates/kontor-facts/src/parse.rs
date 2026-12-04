@@ -21,6 +21,7 @@ const HEADER_FIELDS: &[&str] = &[
     "doc_date",
     "received",
     "source",
+    "originals",
     "pages_seen",
     "refs",
     "status",
@@ -33,6 +34,7 @@ const HEADER_FIELDS: &[&str] = &[
 ];
 const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note"];
 const DEADLINE_FIELDS: &[&str] = &["date", "what", "action", "done"];
+const ORIGINAL_FIELDS: &[&str] = &["file", "sha256"];
 
 fn get<'a>(map: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
     map.iter().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -527,6 +529,8 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         );
     }
 
+    let originals = parse_originals(&mut cx, &map);
+
     let reviewed = match get(&map, "reviewed").and_then(Node::resolve) {
         Some(Resolved::Bool(false)) => Reviewed::Draft(false),
         Some(Resolved::Date(d)) => Reviewed::On(d),
@@ -605,6 +609,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         doc_date,
         received,
         source,
+        originals,
         pages_seen: opt_string(&map, "pages_seen"),
         refs,
         status,
@@ -618,6 +623,78 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         path: loc.rel_path.to_string(),
     };
     cx.done(Some(sheet))
+}
+
+/// True for a path that stays inside the folder it is relative to: not empty,
+/// no root, drive letter or UNC prefix, no `..` or `.` segment, no backslash, no
+/// empty segment. Forward slashes separate folders.
+pub fn is_relative_inside(path: &str) -> bool {
+    let p = path.trim();
+    !p.is_empty()
+        && !p.contains('\\')
+        && !p.contains(':')
+        && !p.starts_with('/')
+        && p.split('/')
+            .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
+}
+
+/// True for 64 hex digits (either case).
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// The optional `originals` list: `{file, sha256}` entries. A bad entry is an
+/// error and left out; nothing else of the sheet is affected.
+fn parse_originals(cx: &mut Ctx<'_>, map: &[(String, Node)]) -> Vec<crate::model::Original> {
+    let items = match get(map, "originals") {
+        None => return Vec::new(),
+        Some(Node::Seq(items)) => items.clone(),
+        Some(n) if matches!(n.resolve(), Some(Resolved::Null)) => return Vec::new(),
+        Some(_) => {
+            cx.err(
+                None,
+                "field `originals` must be a list of `{file: .., sha256: ..}`",
+            );
+            return Vec::new();
+        }
+    };
+    let mut out = Vec::new();
+    for (i, item) in items.iter().enumerate() {
+        let Node::Map(m) = item else {
+            cx.err(
+                None,
+                format!("originals[{i}] is not a map; use `{{file: .., sha256: ..}}`"),
+            );
+            continue;
+        };
+        cx.unknown_fields(m, ORIGINAL_FIELDS, &format!("originals[{i}]"), false);
+        cx.duplicates(m, &format!("originals[{i}]"));
+        let file = get(m, "file").and_then(text_of);
+        let sha = get(m, "sha256").and_then(text_of);
+        match (file, sha) {
+            (Some(f), Some(h)) if is_relative_inside(&f) && is_sha256(&h) => {
+                out.push(crate::model::Original {
+                    file: f,
+                    sha256: h.to_ascii_lowercase(),
+                });
+            }
+            (Some(f), _) if !is_relative_inside(&f) => cx.err(
+                None,
+                format!(
+                    "originals[{i}].file must be a path inside the data folder with forward slashes, got `{f}`"
+                ),
+            ),
+            (Some(_), Some(_)) => cx.err(
+                None,
+                format!("originals[{i}].sha256 must be 64 hex digits"),
+            ),
+            _ => cx.err(
+                None,
+                format!("originals[{i}] needs `file` and `sha256`; the entry is ignored"),
+            ),
+        }
+    }
+    out
 }
 
 /// The entries of every occurrence of a list field. `None` when the field is absent.
@@ -1122,6 +1199,64 @@ mod tests {
                     .any(|i| i.message.contains(&format!("`{hint}`"))),
                 "{typo}"
             );
+        }
+    }
+
+    #[test]
+    fn originals_parse_and_validate() {
+        let h = "ab".repeat(32);
+        let t = GOOD.replace(
+            "status: open\n",
+            &format!(
+                "status: open\noriginals:\n  - {{file: auto/akten/2026-01-01-x-y.jpg, sha256: {}}}\n  - file: \"auto/akten/2026-01-01-x-y-2.pdf\"\n    sha256: {h}\n",
+                h.to_uppercase()
+            ),
+        );
+        let p = parse_sheet(&t, &loc(), &cfg());
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let s = p.sheet.unwrap();
+        assert_eq!(s.originals.len(), 2);
+        assert_eq!(s.originals[0].file, "auto/akten/2026-01-01-x-y.jpg");
+        assert_eq!(s.originals[0].sha256, h);
+        for bad in [
+            "originals: x",
+            "originals:\n  - {file: ../x.jpg, sha256: 00}",
+            "originals:\n  - {file: C:/x.jpg, sha256: 00}",
+            "originals:\n  - {file: a.jpg, sha256: 00}",
+            "originals:\n  - {file: a.jpg}",
+            "originals:\n  - a.jpg",
+        ] {
+            let t = GOOD.replace("status: open\n", &format!("status: open\n{bad}\n"));
+            let p = parse_sheet(&t, &loc(), &cfg());
+            assert!(
+                p.issues
+                    .iter()
+                    .any(|i| i.severity == Severity::Error && i.message.contains("originals")),
+                "{bad}: {:?}",
+                p.issues
+            );
+            assert!(p.sheet.unwrap().originals.is_empty(), "{bad}");
+        }
+        let t = GOOD.replace("status: open\n", "status: open\noriginals:\n");
+        assert!(parse_sheet(&t, &loc(), &cfg()).issues.is_empty());
+    }
+
+    #[test]
+    fn relative_paths_inside() {
+        assert!(is_relative_inside("auto/akten/a.jpg"));
+        for bad in [
+            "",
+            "/a",
+            "a/../b",
+            "..",
+            "./a",
+            "a//b",
+            "C:/a",
+            "a\\b",
+            "\\\\srv\\x",
+            "a/",
+        ] {
+            assert!(!is_relative_inside(bad), "{bad}");
         }
     }
 
