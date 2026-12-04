@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/kontor-facts", "crates/kontor-bank", "crates/kontor-cli"]
+members = ["crates/kontor-facts", "crates/kontor-bank", "crates/kontor-mcp", "crates/kontor-cli"]
 
 [workspace.package]
 version = "0.1.0"

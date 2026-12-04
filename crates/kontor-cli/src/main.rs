@@ -3,14 +3,16 @@
 
 mod cmd_bank;
 mod cmd_facts;
+mod cmd_mcp;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(String::as_str) {
         Some("facts") => cmd_facts::run(&args[1..]),
         Some("bank") => cmd_bank::run(&args[1..]),
+        Some("mcp") => cmd_mcp::run(&args[1..]),
         _ => {
-            eprintln!("usage: kontor <facts|bank> ...");
+            eprintln!("usage: kontor <facts|bank|mcp> ...");
             2
         }
     };

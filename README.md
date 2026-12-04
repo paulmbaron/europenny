@@ -16,8 +16,10 @@ kontor bank recurring --db <store.db>
 kontor bank findings --db <store.db>
 kontor bank counterparty <text> --db <store.db>
 kontor bank ack <finding-id> --db <store.db> --note "dealt with"
+
+kontor mcp serve --data <data-dir> [--db <store.db>]
 ```
-Every reporting command takes `--json`.
+Every reporting command takes `--json`. The MCP server and its tools are described in `crates/kontor-mcp/README.md`.
 
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 
