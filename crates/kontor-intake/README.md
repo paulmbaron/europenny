@@ -18,11 +18,13 @@ From the CLI (`kontor intake ...` and `kontor digest`, see the root README) or t
 | `write_sheet` | The write |
 | `recover` | Repair or report what an interrupted write left behind |
 | `review_sheet` | `reviewed` to a date or back to `false` |
-| `review_all_clean` | `reviewed` (today) on every unreviewed sheet without an error, conflict, warning or `unknown` value; the others listed with the reason |
+| `review_all_clean` | `reviewed` (today) on the clean sheets filed since the digest was last read (or every unreviewed one); the others listed with the reason |
 | `mark_deadline_done` | `done: true` (or `false`) on one deadline |
-| `pull`, `pull_configured` | Move new files from a drop folder into the inbox |
+| `drop_init` | Set a folder up as a drop folder: check, preview, marker, configuration |
+| `drop_path_refusal` | The text rules for drop folders, on path strings only |
+| `pull`, `pull_configured` | Move new files from a set up drop folder into the inbox, or list what would move (dry run) |
 | `load_drop_config` | The `[intake]` table of `<data>/_kontor/kontor.toml` |
-| `read_journal`, `JournalLock` | The run log: read it; append under the write lock (for the bank side) |
+| `read_journal`, `read_journal_since`, `JournalLock` | The run log: read it (from a position); append under the write lock (for the bank side) |
 | `note_inbox_file` | A run log note on an inbox file that could not be read or filed |
 | `digest`, `mark_read` | The digest; advance its "last read" marker |
 
@@ -99,36 +101,93 @@ A file moved back goes only into a real folder: every folder from the inbox down
 
 ## Pull
 
-`pull` (CLI `kontor intake pull`, MCP `inbox_pull`, a writing tool hidden by `--read-only`) moves new files from a drop folder into the inbox. The drop folders are configured in `<data>/_kontor/kontor.toml`, absolute paths:
+`pull` (CLI `kontor intake pull`, MCP `inbox_pull`, a writing tool hidden by `--read-only`) moves new files from a drop folder into the inbox.
+
+### Setting a drop folder up
+
+A folder is a drop folder only when it holds the marker `.kontor-drop` that kontor wrote and the configuration names it with the marker's token. `kontor intake drop-init <folder> --data <dir> [--label <name>]` (command line only; there is no MCP tool) checks the folder against the rules below, lists what a pull would take from it now (counts and the first ten names), writes the marker and appends the entry to `<data>/_kontor/kontor.toml`; if the configuration cannot take it, the marker goes again. It refuses a folder that is already set up, a folder with a marker the configuration does not name (copied, or left from an earlier setup) and a taken label.
+
+The marker (JSON, at most 4 KB):
+
+```json
+{
+  "kontor_drop": 1,
+  "created": "2026-12-04T21:29:41.512345Z",
+  "data_dir": "D:/Daten/kontor",
+  "folder": "D:/Scans",
+  "token": "<32 hex>"
+}
+```
+
+`data_dir` and `folder` are canonical, shown without `\\?\`; the token is 128 bits from the standard library's randomly seeded hasher (it marks an opt-in, it is no secret). The configuration:
 
 ```toml
 [intake]
-drop_folders = ["D:/Scans", "C:/Users/me/Downloads/kontor"]
 max_placeholders = 25
+max_files = 50
+
+[[intake.drop]]
+path = "D:/Scans"
+label = "scans"
+token = "<32 hex>"
 ```
 
-The MCP tool takes only configured folders (`from` picks one, anything else is refused); the CLI also takes `--from <folder>`. A drop folder that is a link or junction, is not absolute, or contains the data folder or lies in it is refused.
+The old `drop_folders = [...]` list is refused with the hint to run `drop-init`.
 
-- Read: regular files directly in the drop folder or one folder below. Links and junctions are skipped at both levels, deeper folders and `_kontor-duplicates` are not read.
-- Skipped and left in place: `~$*`, `.*`, `*.tmp`, `*.part`, `*.crdownload`, `*.partial`; empty files; unsupported kinds (by extension, as `inbox` classifies them); files larger than the original limit; files modified in the last 20 seconds or whose size or modification time changed between two looks a second apart (or during the copy). Cloud placeholders (OneDrive "online only": offline or recall attributes) are downloaded at most `max_placeholders` per run; the rest are counted for the next run.
+Every pull (the CLI's `--from` included, which must name a set up folder) and every recovery that would delete a source checks again: the folder against the rules, then the marker: present, a regular file, not a link, parsable, version 1, the token equal to the configuration's, `data_dir` this data folder, `folder` this folder. Any difference refuses the pull with the reason; nothing moves.
+
+### What can never be a drop folder
+
+Refused at `drop-init` and at every pull:
+
+- a network or device path: anything given starting with `\\` or `//` (`\\server\share`, `\\localhost\c$\...`, `\\?\...`, `\\.\...`), and any folder whose canonical form is one (a mapped network drive);
+- a drive root (`C:\`, `D:`);
+- the folder of all profiles (`<drive>:\Users`, `Documents and Settings`, `/home`, `/Users`) and every profile root below it, and `%USERPROFILE%` and `%PUBLIC%` wherever they lie;
+- `Windows`, `Program Files`, `Program Files (x86)` and `ProgramData` on any drive, the folders `%SystemRoot%`, `%ProgramFiles%`, `%ProgramData%` and the like name, `%APPDATA%`, `%LOCALAPPDATA%`, `%USERPROFILE%\AppData` and `<drive>:\Users\<name>\AppData` of every profile, with everything below them;
+- the data folder, anything inside it and anything containing it;
+- a repository working tree: a `.git` in the folder or any parent;
+- a folder that is, or lies under, a link or junction;
+- a relative path, a path with `..`, a missing folder, a file.
+
+The text rules (`drop_path_refusal`) are a pure function of the path as given, its canonical form and the data folder, with no file system access; a network path is refused on its spelling before anything is opened, and a configured one is compared with others as text only. The rules that need the disk follow: links among the parents, then containment again by file identity (volume serial number and file index on Windows, device and inode elsewhere): the folder and each of its parents is compared with the data folder and the system folders, and the data folder and its parents with the folder, so two spellings of one folder can never be judged different.
+
+### What a pull takes
+
+- Read: regular files directly in the drop folder. Subfolders are never entered; `_kontor-duplicates` is the only folder kontor creates there. Links and junctions are listed as skipped, never followed. The marker is never listed.
+- Skipped and left in place: `~$*`, `.*`, `*.tmp`, `*.part`, `*.crdownload`, `*.partial`; files with the hidden or system attribute; empty files; unsupported kinds (by extension, as `inbox` classifies them); files larger than the original limit; files modified in the last 20 seconds, whose size or modification time changed between two looks a second apart, that changed during the copy or that another program holds open for writing. Cloud placeholders (OneDrive "online only": offline or recall attributes) are downloaded at most `max_placeholders` per run; the rest are counted for the next run.
 - Duplicates: a file whose SHA-256 equals an inbox file, a sheet's original or a file moved earlier in the same run is not copied. It is moved to `<drop>/_kontor-duplicates/` (a counter on a taken name, never over a file), or left with `keep_duplicates`.
-- Every other file goes to `<inbox>/<yyyy-mm-dd>-<name>`: the date is the file's modification date (local), not added when the name already starts with a date; characters Windows refuses become `_`, leading spaces and trailing dots and spaces go, the stem is cut at 100 characters, the extension lowercased; `-2`, `-3` on a taken name; umlauts, spaces and emoji stay. The date prefix also keeps a device name (`con.pdf`) from being one.
+- Every other file goes to `<inbox>/<yyyy-mm-dd>-<name>`: the date is the file's modification date (local), today's date when that time is before 2000 or more than a day ahead, and none is added when the name already starts with a date; characters Windows refuses become `_`, leading spaces and trailing dots and spaces go, the stem is cut at 100 characters, the extension lowercased; `-2`, `-3` on a taken name; umlauts, spaces and emoji stay. The date prefix also keeps a device name (`con.pdf`) from being one.
+- Only the file's main content is copied: alternate data streams (NTFS), extended attributes and the file's own permissions are not carried over.
 
-Under the write lock, after recovery, the pull writes the manifest `kontor-manifest.json` into a new `<inbox>/.kontor-pull-<time>-<pid>/` before it copies anything: per file the absolute source, the target, SHA-256 and size. Per file: copy into `<n>.part` while hashing (the hash must equal the one read before), rename to `<n>`, check the lock, place it at the target with a hard link (never over a file; where the file system has no links, a reserved empty file that the staged copy replaces), read the target back and compare the hash, then delete the source, then the staged name. At every moment each file is present with its hash in the drop folder, the inbox or the staging folder; tests crash the pull at each of the seven points and check exactly that, then that recovery leaves each file once, in the drop folder or the inbox, and that the next pull finishes.
+**Dry run.** `--dry-run` (MCP `dry_run: true`) plans exactly as a pull does, hashing included, and lists every file that would be moved (with its inbox name), set aside as a duplicate and skipped (with the reason). It takes no lock, runs no recovery and changes nothing.
 
-Recovery settles a pull's folder file by file: a target with the manifest's hash means finished (the source is deleted when it still has that hash, the staged copies go); otherwise a source with the hash means rolled back (the staged copies go); otherwise a complete staged copy is placed at the target. A copy is removed only while another copy with the hash exists. A source is deleted only inside a configured drop folder (or one folder below it): after an interrupted `--from` pull of an unconfigured folder both copies stay and the next pull there treats the source as a duplicate. A manifest with a target that is not a plain inbox name, a hash that is not 64 hex digits, a relative source, or a staging folder holding files it does not name is left untouched ("needs a look").
+**File limit.** When a pull would move more files than the limit (moves into the inbox plus duplicates set aside; 50, or `[intake] max_files`), it moves nothing, lists the first ten and says how to go on; exit code 1. Only the command line raises the limit for one run (`--max-files N`); over MCP the limit comes from the configuration alone. With several drop folders the limit counts for the whole run.
 
-Output: counts per reason and one line per file moved, per duplicate and per failure; JSON has every skipped path. Exit code 1 when a copy failed, a source could not be removed or recovery left something.
+### How a file is moved
+
+Under the write lock, after recovery, the folder and marker are checked again and the pull writes the manifest `kontor-manifest.json` into a new `<inbox>/.kontor-pull-<time>-<pid>/` before it copies anything: per file the absolute source, the target, SHA-256 and size. Per file:
+
+1. open the source so that no other program can write to it while kontor holds it (Windows: sharing for read and delete only; a link is opened as itself); a file another program has open for writing is left for the next run;
+2. copy from that handle into `<n>.part` while hashing (the hash must equal the one read before), rename to `<n>`, check the lock;
+3. place it at the target with a hard link (never over a file; where the file system has no links, a reserved empty file that the staged copy replaces), read the target back and compare the hash;
+4. delete the source only when its name still names the very file that was copied (same volume and file index as the open handle) with the same size and modification time; elsewhere than on Windows its content is hashed again too. Any difference keeps the source with a warning, and the next pull takes it again (or sets it aside as a duplicate);
+5. remove the staged name.
+
+At every moment each file is present with its hash in the drop folder, the inbox or the staging folder; tests crash the pull at each of the seven points and check exactly that, then that recovery leaves each file once, in the drop folder or the inbox, and that the next pull finishes. Tests also write to the source after the copy, and rename it away and put a new file in its place: nothing is lost either way.
+
+Recovery settles a pull's folder file by file: a target with the manifest's hash means finished (the source is deleted when it still has that hash, the staged copies go); otherwise a source with the hash means rolled back (the staged copies go); otherwise a complete staged copy is placed at the target. A copy is removed only while another copy with the hash exists. A source is looked at and deleted only when it is a regular file directly in a drop folder whose marker matches the configuration (by file identity), that a pull would take: never a hidden, system, temporary or unsupported file, a link, the marker or anything in a subfolder, and never a network path. Before it deletes, recovery opens the source as the pull does, hashes it through that handle and applies the same check as step 4. A source it may not touch stays, with the reason in the report. A manifest with a target that is not a plain inbox name, a hash that is not 64 hex digits, a relative source, or a staging folder holding files it does not name is left untouched ("needs a look").
+
+Output: counts per reason and one line per file moved, per duplicate and per failure (a dry run: every file); paths as configured, never with `\\?\`; JSON has every skipped path. Exit code 1 when a copy failed, a source was kept, the pull was held back, a run log line was not written or recovery left something.
 
 ## Run log
 
-Every writing operation appends one JSON line to `<data>/_kontor/journal.jsonl` while it holds the lock: `pull`, `sheet_write` (outcome `ok`, `ok_with_warnings` or `failed`), `review`, `review_all_clean` (one line per sheet), `deadline_done`, `recover` (when it found something), `bank_import` and `bank_ack` (for a store at `<data>/_kontor/`; a store elsewhere has no data folder to log into), `inbox_note`, `digest_mark_read`. A refusal before anything changed writes no line.
+Every writing operation appends one JSON line to `<data>/_kontor/journal.jsonl` while it holds the lock: `drop_init`, `pull`, `sheet_write` (outcome `ok`, `ok_with_warnings` or `failed`), `review`, `review_all_clean` (one line per sheet), `deadline_done`, `recover` (when it found something), `bank_import` and `bank_ack` (for a store at `<data>/_kontor/`; a store elsewhere has no data folder to log into), `inbox_note`, `digest_mark_read`. A refusal, a dry run or a held back pull writes no line. When a line cannot be written, the operation stands and its answer carries a `warning:` line (text and JSON, over MCP too).
 
 ```json
 {"time":"2026-12-04T21:29:41.512345Z","op":"sheet_write","ids":["2026-11-26-beispiel-tv-bestaetigung"],"paths":["vertraege/akten/2026-11-26-beispiel-tv-bestaetigung.md","eingang/2026-11-28-bestaetigung-tv.pdf -> vertraege/akten/2026-11-26-beispiel-tv-bestaetigung.pdf"],"hashes":["<64 hex>","<64 hex>"],"outcome":"ok","detail":"subject streaming-beispiel-tv; 0 conflicts, 0 warnings"}
 ```
 
-`time` is UTC with microseconds and sorts as text; `ids`, `paths` and `hashes` are left out when empty; `paths` are relative to the data folder (absolute for a drop folder), `hashes` in the same order. The file is only appended to, one write call per line; a torn last line (a crash in mid-append) is skipped and counted when read, and the next append starts on a new line.
+`time` is UTC with microseconds and sorts as text; `ids`, `paths` and `hashes` are left out when empty; `paths` are relative to the data folder, a drop folder's file as `<label>:<file name>` (`scans:brief.pdf -> eingang/2026-11-28-brief.pdf`, a duplicate `scans:x.pdf -> scans:_kontor-duplicates/x.pdf`), a bank export by its file name; no absolute path is written. `hashes` are in the same order. The file is only appended to, one write call per line; a torn last line (a crash in mid-append) is skipped and counted when read, and the next append starts on a new line.
 
 ## Digest
 
@@ -138,11 +197,11 @@ Every writing operation appends one JSON line to `<data>/_kontor/journal.jsonl` 
 - **Filed**: one line per sheet the run log shows written since the marker: date, counterparty, subject, title and up to three facts, amounts first, then dates, by the vocabulary's kind; `unknown` values are left out.
 - **Waiting**: files in the inbox, unreviewed sheets.
 
-`--since last` (the default) uses `<data>/_kontor/digest-read.json`, which only `--mark-read` (MCP `mark_read: true`, hidden and refused by `--read-only`) advances, to the newest run log entry the digest covered; `--since <date>` lists what was written from that date on.
+`--since last` (the default) uses `<data>/_kontor/digest-read.json`, which only `--mark-read` (MCP `mark_read: true`, hidden and refused by `--read-only`) advances: to the newest run log entry the digest covered, the byte position where it stopped reading the run log, and the inbox notes still open then. The next digest reads the run log from that position on, so a long log costs nothing (a position past the end or in mid-line, after the log was replaced, reads it from the start); the carried notes show until their file leaves the inbox. `--since <date>` reads the whole log and lists what was written from that date on. JSON (`--json`, MCP `format: json`) is cut like the text: each section keeps `total` and at most as many `lines` as the text shows, `filed` likewise with `filed_total`.
 
 ## Bulk review
 
-`review_all_clean` (CLI `kontor intake review --all-clean`, MCP `sheet_review` with `all_clean: true`) takes the lock once, loads and checks the base once, and marks reviewed (today) every unreviewed sheet without a structure error, warning, conflict, `unknown` value or a document date after today; information findings do not count. Each sheet is edited as `review_sheet` edits it, with one run log line. The others are listed with every reason. Call it only after the person approved the digest that lists these sheets.
+`review_all_clean` (CLI `kontor intake review --all-clean`, MCP `sheet_review` with `all_clean: true`) takes the lock once, loads and checks the base once, and considers only the unreviewed sheets the run log shows filed since the digest was last read (all that kontor filed when none was read yet): the ones the person just saw. `--include-older` (command line only) considers every unreviewed sheet. Of those it marks reviewed (today) each sheet without a structure error, warning, conflict, `unknown` value or a document date after today, and whose originals are all present with the SHA-256 the sheet records; information findings do not count. Each sheet is edited as `review_sheet` edits it, with one run log line. The answer lists the sheets in scope it left with every reason, and the unreviewed sheets outside the scope (the first ten names and the count). Call it only after the person approved the digest that lists these sheets, and before marking that digest read.
 
 ## Inbox limits
 
