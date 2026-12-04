@@ -1,0 +1,14 @@
+[package]
+name = "kontor-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "kontor"
+path = "src/main.rs"
+
+[dependencies]
+kontor-facts = { path = "../kontor-facts" }
+kontor-bank = { path = "../kontor-bank" }

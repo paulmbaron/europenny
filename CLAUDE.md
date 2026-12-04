@@ -1,0 +1,17 @@
+# kontor: rules for anyone coding here
+
+- Read `docs/ARCHITECTURE.md` and `docs/SCHEMA.md` before changing code. The acceptance cases in the architecture file are the yardstick: would this have helped the first user?
+- **No personal data in this repository, ever.** Fixtures and tests are synthetic: invented names, banks, amounts, IBANs. Never read from, copy from or reference a real data folder, mailbox or bank export. Real-data runs happen outside the repo and their output is never committed.
+- **Rust only.** No Python, no Node at build or run time. Stable toolchain, edition 2024.
+- **Offline by default.** Nothing in M1 or M2 makes a network call. Model and mail access arrive later behind traits and explicit configuration.
+- Libraries return typed errors (`thiserror`); the CLI uses `anyhow`. No `unwrap` or `expect` outside tests. No `unsafe`.
+- Money is integer minor units (`i64` cents) plus a currency code. Never floats for money.
+- Every public function has a test. Before handing work over: `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, all clean.
+- Check a crate's current version and maintenance status on crates.io before adding it. Prefer few, well-maintained dependencies. `serde_yaml` is deprecated: do not use it.
+- Human-readable output is plain text; every command that reports also takes `--json`.
+- No en or em dashes in docs, comments or output. Use " - " or rephrase.
+
+## Working method
+- Work runs as coder, then reviewer, then the supervising session. A coder works only in the crates named in its brief, on its own branch, and commits there. A reviewer reads and reports; it does not edit.
+- Agents do not start other agents.
+- On Windows the toolchain is at `%USERPROFILE%\.cargo\bin`. In Git Bash: `export PATH="$HOME/.cargo/bin:$PATH"`.
