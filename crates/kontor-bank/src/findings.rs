@@ -1,0 +1,2075 @@
+//! Findings: what a person should act on or confirm about money.
+//!
+//! Findings are computed as of a date the caller passes; the library never
+//! reads the clock. Only bookings on or before that date are considered, so
+//! running the same data "as of" an earlier date reproduces what the tool
+//! would have said then.
+//!
+//! Only `obligation` series produce series findings; habits (variable card
+//! spending) and interest series never do. Who initiates a payment decides
+//! how loud a missing one is: a payment the person sends (transfer, standing
+//! order) or money that should come in is an alert; a payment the creditor
+//! collects (direct debit, card) that stops is a warning to confirm the
+//! cancellation or check for a failed collection. Series of bookings whose
+//! bank label the profile does not map (initiator `unknown`) never produce
+//! more than a warning. Findings past their reporting window are still
+//! returned, marked `historic`; the default output leaves them out.
+//!
+//! | Kind | When | Severity | Historic after |
+//! |---|---|---|---|
+//! | `returned_debit` | A direct debit was returned (bank label for a bounced collection); linked to the matching series when there is one | alert | 60 days after the return |
+//! | `missing_payment` | The next due date (expected date moved off a weekend; month end for within-month series) plus grace has passed with no booking, and the one after has not | alert (user or incoming), warning (creditor) | never (becomes a gap once paid again) |
+//! | `stopped_series` | Two or more due dates plus grace have passed. User and incoming: says how many payments are outstanding and their total. Creditor: "has not collected ... since" | user and incoming: alert while the last booking is within 3 intervals, then warning; creditor: warning | the later of 120 days and 3 intervals plus grace after the last paid expected date; not returned at all 365 days after that |
+//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty | warning, or info when a later slot holds a catch-up double booking | 60 days after payments resumed |
+//! | `duplicate_payment` | A slot holds two or more bookings with equal amounts (within 30 percent for variable series) | warning, or info when an earlier slot is empty (a catch-up) | 60 days after the later booking |
+//! | `amount_change` | A booking differs from the typical amount before it (fixed: any difference; variable: more than 30 percent). Reported once per change; a one-off that the next booking reverses is reported with that note. Two or more changes inside the 90-day window are one finding that lists every move of the amount since the first. Never for a variable series the person pays by own choice (user-initiated) | warning for a higher debit or a lower credit, else info; always info below 2.00; a list takes its highest part | 90 days after the booking |
+//! | `schedule_changed` | The payment day moved: confirmed by 3 bookings, or a candidate when one or two bookings were paid outside the tolerance but inside their slot's month | info | 90 days after the first booking on the new day |
+//! | `new_series` | The series' first booking is less than 120 days old (not after a schedule change) | info | 60 days after the third booking |
+//! | `unusual_charge` | A card payment or direct debit at least 3 times the median of the counterparty's earlier debits outside obligation series (at least 3 of them) and at least 10.00 above it | warning | 60 days after the booking |
+//!
+//! The typical amount before booking `i` is, for fixed series, the most
+//! common of the up to six primary bookings before it (at least one); for
+//! variable series, their median (at least three).
+//!
+//! `unusual_charge` only looks at charges the creditor takes (card payments
+//! and direct debits), never at transfers the person sends. It skips
+//! bookings that belong to an obligation series (their amount changes are
+//! that series' findings) and compares with the counterparty's other
+//! bookings only. Refunds, cash and returned debits are never among them.
+//! When those earlier bookings are widely spread (no single amount makes up
+//! half of them), a charge must also be more than twice the highest of them.
+//!
+//! Nothing older than the history window (365 days) is returned at all,
+//! except stopped series, whose window counts from the end of their current
+//! window (above), so half-yearly and yearly series stay reachable.
+//!
+//! Every finding has a stable id: the first 16 hex digits of a SHA-256 over
+//! the series id (the counterparty group for `unusual_charge`), the kind and
+//! an anchor: the expected date for missing payments and gaps, the first
+//! missed date for stopped series, the slot's expected date for duplicates
+//! (for within-month series all of these are the calendar month,
+//! `YYYY-MM`), the booking date for amount changes, the first booking on the
+//! new day for schedule changes, the first booking for new series, the
+//! booking date and amount for unusual charges and returned debits. A missing
+//! payment and the gap it later becomes share an id, so an acknowledgement
+//! carries over. A list of amount changes keeps the id of its first change.
+//!
+//! An acknowledgement is stored under the finding's `ack_key`: the id, or for
+//! amount changes the id plus the date of the latest change. Acknowledging a
+//! change therefore covers the changes up to then; a further change shows
+//! the finding again.
+
+use std::collections::HashSet;
+
+use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+use crate::amount::format_minor;
+use crate::date::Date;
+use crate::model::{Direction, Transaction, TxKind};
+use crate::recurring::{
+    AmountKind, Cadence, Detection, Groups, Initiator, Occurrence, Series, SeriesClass,
+    detect_groups, group_id, group_refs, median, mode_latest,
+};
+
+/// Windows and thresholds for findings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FindingsConfig {
+    /// Nothing older than this is returned.
+    pub history_days: i64,
+    /// A series whose first booking is this recent is new.
+    pub new_series_days: i64,
+    /// A new series stays current this long after its third booking.
+    pub new_series_current_days: i64,
+    /// Amount and schedule changes stay current this long.
+    pub change_days: i64,
+    /// A gap stays current this long after payments resumed.
+    pub gap_current_days: i64,
+    /// A duplicate stays current this long after the later booking.
+    pub duplicate_current_days: i64,
+    /// A stopped series stays current at least this long after its last paid
+    /// expected date.
+    pub stopped_current_days: i64,
+    /// A stopped series stays current at least this many intervals (plus
+    /// grace) after its last paid expected date, and a user-initiated one
+    /// keeps alert severity while its last booking is this many intervals old.
+    pub stopped_alert_intervals: i64,
+    /// Amount changes below this absolute difference (minor units) are info.
+    pub material_minor: i64,
+    /// An unusual charge is at least this many times the usual amount.
+    pub unusual_factor: i64,
+    /// ... and at least this much above it (minor units).
+    pub unusual_min_excess_minor: i64,
+    /// An unusual charge stays current this long.
+    pub unusual_current_days: i64,
+    /// A returned direct debit stays current this long.
+    pub returned_current_days: i64,
+}
+
+impl Default for FindingsConfig {
+    fn default() -> Self {
+        FindingsConfig {
+            history_days: 365,
+            new_series_days: 120,
+            new_series_current_days: 60,
+            change_days: 90,
+            gap_current_days: 60,
+            duplicate_current_days: 60,
+            stopped_current_days: 120,
+            stopped_alert_intervals: 3,
+            material_minor: 200,
+            unusual_factor: 3,
+            unusual_min_excess_minor: 1_000,
+            unusual_current_days: 60,
+            returned_current_days: 60,
+        }
+    }
+}
+
+/// What a finding is about.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    /// An expected booking did not happen.
+    MissingPayment,
+    /// A series ended or has several payments outstanding.
+    StoppedSeries,
+    /// The amount of a series changed.
+    AmountChange,
+    /// A charge far above what the counterparty usually takes.
+    UnusualCharge,
+    /// The payment day moved.
+    ScheduleChanged,
+    /// A series started recently.
+    NewSeries,
+    /// Two bookings of one series inside one interval.
+    DuplicatePayment,
+    /// A direct debit bounced.
+    ReturnedDebit,
+}
+
+impl FindingKind {
+    /// All kinds, in report order.
+    pub const ALL: [FindingKind; 8] = [
+        FindingKind::ReturnedDebit,
+        FindingKind::MissingPayment,
+        FindingKind::StoppedSeries,
+        FindingKind::AmountChange,
+        FindingKind::UnusualCharge,
+        FindingKind::ScheduleChanged,
+        FindingKind::NewSeries,
+        FindingKind::DuplicatePayment,
+    ];
+
+    /// snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            FindingKind::MissingPayment => "missing_payment",
+            FindingKind::StoppedSeries => "stopped_series",
+            FindingKind::AmountChange => "amount_change",
+            FindingKind::UnusualCharge => "unusual_charge",
+            FindingKind::ScheduleChanged => "schedule_changed",
+            FindingKind::NewSeries => "new_series",
+            FindingKind::DuplicatePayment => "duplicate_payment",
+            FindingKind::ReturnedDebit => "returned_debit",
+        }
+    }
+}
+
+/// How urgent a finding is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Severity {
+    /// Worth knowing.
+    Info,
+    /// Worth checking.
+    Warning,
+    /// Act now.
+    Alert,
+}
+
+impl Severity {
+    /// snake_case name.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Severity::Info => "info",
+            Severity::Warning => "warning",
+            Severity::Alert => "alert",
+        }
+    }
+
+    /// Inverse of [`Severity::as_str`].
+    pub fn parse(s: &str) -> Option<Severity> {
+        match s {
+            "info" => Some(Severity::Info),
+            "warning" => Some(Severity::Warning),
+            "alert" => Some(Severity::Alert),
+            _ => None,
+        }
+    }
+}
+
+/// A person's acknowledgement of a finding.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Acknowledgement {
+    /// The finding's id.
+    pub finding_id: String,
+    /// Optional note.
+    pub note: Option<String>,
+    /// When, as given by the caller.
+    pub acknowledged_at: String,
+}
+
+/// One finding about one series or counterparty.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    /// Stable id (16 hex digits).
+    pub id: String,
+    /// What an acknowledgement is stored under: the id, or for amount
+    /// changes the id plus the date of the latest change, so a further
+    /// change surfaces again.
+    pub ack_key: String,
+    /// What kind of finding.
+    pub kind: FindingKind,
+    /// How urgent.
+    pub severity: Severity,
+    /// Past its reporting window; left out of the default output.
+    pub historic: bool,
+    /// Set when the person acknowledged it.
+    pub acknowledged: Option<Acknowledgement>,
+    /// The series it is about (the counterparty group for unusual charges).
+    pub series_id: String,
+    /// Counterparty name.
+    pub counterparty: String,
+    /// Debit or credit.
+    pub direction: Direction,
+    /// Cadence of the series; none for unusual charges.
+    pub cadence: Option<Cadence>,
+    /// Who initiates the payments; none for unusual charges.
+    pub initiator: Option<Initiator>,
+    /// Currency of the amounts.
+    pub currency: String,
+    /// Booking dates involved.
+    pub dates: Vec<Date>,
+    /// Signed amounts involved, in minor units.
+    pub amounts_minor: Vec<i64>,
+    /// The expected date, for missing payments, gaps, stopped series and
+    /// duplicates (the month's last day for within-month series).
+    pub expected_date: Option<Date>,
+    /// Payments missed, for missing payments and stopped series.
+    pub outstanding_count: Option<usize>,
+    /// Their signed total in minor units; only for payments the person sends
+    /// or receives, not for collections a creditor stopped.
+    pub outstanding_total_minor: Option<i64>,
+    /// Previous (or usual) amount, for amount changes and unusual charges.
+    pub old_amount_minor: Option<i64>,
+    /// New amount, for amount changes and unusual charges.
+    pub new_amount_minor: Option<i64>,
+    /// For a one-off amount change: the next booking was back at the old amount.
+    pub returned_to_usual: Option<bool>,
+    /// Previous payment day, for schedule changes.
+    pub old_day: Option<u8>,
+    /// New payment day, for schedule changes.
+    pub new_day: Option<u8>,
+    /// One line in plain English.
+    pub message: String,
+}
+
+impl Finding {
+    /// True when the default output shows it: current and not acknowledged.
+    pub fn is_default_visible(&self) -> bool {
+        !self.historic && self.acknowledged.is_none()
+    }
+}
+
+/// The stable id of a finding: 16 hex digits of SHA-256 over series id,
+/// kind and anchor.
+pub fn finding_id(series_id: &str, kind: FindingKind, anchor: &str) -> String {
+    let digest = Sha256::digest(format!("v1|{series_id}|{}|{anchor}", kind.as_str()).as_bytes());
+    digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
+}
+
+/// Detect series in the bookings up to `as_of` and report findings: current
+/// ones first, most severe first. Historic findings are included and marked.
+pub fn findings(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> Vec<Finding> {
+    let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
+    let groups = group_refs(&upto);
+    let detection = detect_groups(&groups);
+    let mut out: Vec<Finding> = detection
+        .series
+        .iter()
+        .flat_map(|s| series_findings(s, as_of, cfg))
+        .collect();
+    unusual_charges(&groups, &detection, as_of, cfg, &mut out);
+    returned_debits(&upto, &detection, as_of, cfg, &mut out);
+    out.sort_by(|a, b| {
+        a.historic
+            .cmp(&b.historic)
+            .then_with(|| b.severity.cmp(&a.severity))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| b.dates.last().cmp(&a.dates.last()))
+            .then_with(|| a.counterparty.cmp(&b.counterparty))
+    });
+    out
+}
+
+/// Mark findings the person acknowledged.
+pub fn apply_acknowledgements(findings: &mut [Finding], acks: &[Acknowledgement]) {
+    for f in findings.iter_mut() {
+        f.acknowledged = acks.iter().find(|a| a.finding_id == f.ack_key).cloned();
+    }
+}
+
+fn money(minor: i64, currency: &str) -> String {
+    format!("{} {currency}", format_minor(minor.saturating_abs(), 2))
+}
+
+fn noun(s: &Series) -> &'static str {
+    match s.direction {
+        Direction::Debit => "payment",
+        Direction::Credit => "incoming payment",
+    }
+}
+
+fn what(s: &Series) -> String {
+    format!("{} {}", s.cadence.as_str(), noun(s))
+}
+
+fn weekday_name(d: u8) -> &'static str {
+    match d {
+        0 => "Monday",
+        1 => "Tuesday",
+        2 => "Wednesday",
+        3 => "Thursday",
+        4 => "Friday",
+        5 => "Saturday",
+        _ => "Sunday",
+    }
+}
+
+/// "1st", "2nd", "15th", "22nd".
+fn ordinal(d: u8) -> String {
+    let suffix = match (d % 10, d % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{d}{suffix}")
+}
+
+/// Stable anchor of slot `k`: the calendar month for within-month series.
+fn slot_anchor(s: &Series, k: i64) -> String {
+    if s.within_month {
+        s.slot_month(k)
+    } else {
+        s.slot_date(k).to_string()
+    }
+}
+
+/// "on 2026-09-02", or "in 2026-09" for within-month series.
+fn slot_words(s: &Series, k: i64) -> String {
+    if s.within_month {
+        format!("in {}", s.slot_month(k))
+    } else {
+        format!("on {}", s.slot_date(k))
+    }
+}
+
+/// The expected date reported for slot `k`: the month's last day for
+/// within-month series.
+fn slot_expected(s: &Series, k: i64) -> Date {
+    if s.within_month {
+        s.due_date(k)
+    } else {
+        s.slot_date(k)
+    }
+}
+
+struct Draft {
+    series_id: String,
+    counterparty: String,
+    direction: Direction,
+    cadence: Option<Cadence>,
+    initiator: Option<Initiator>,
+    currency: String,
+    kind: FindingKind,
+    anchor: String,
+    severity: Severity,
+    historic: bool,
+    message: String,
+}
+
+impl Draft {
+    fn of(
+        s: &Series,
+        kind: FindingKind,
+        anchor: String,
+        severity: Severity,
+        historic: bool,
+        message: String,
+    ) -> Draft {
+        Draft {
+            series_id: s.id.clone(),
+            counterparty: s.counterparty.clone(),
+            direction: s.direction,
+            cadence: Some(s.cadence),
+            initiator: Some(s.initiator),
+            currency: s.currency.clone(),
+            kind,
+            anchor,
+            severity,
+            historic,
+            message,
+        }
+    }
+
+    fn finish(self) -> Finding {
+        let id = finding_id(&self.series_id, self.kind, &self.anchor);
+        Finding {
+            ack_key: id.clone(),
+            id,
+            kind: self.kind,
+            severity: self.severity,
+            historic: self.historic,
+            acknowledged: None,
+            series_id: self.series_id,
+            counterparty: self.counterparty,
+            direction: self.direction,
+            cadence: self.cadence,
+            initiator: self.initiator,
+            currency: self.currency,
+            dates: Vec::new(),
+            amounts_minor: Vec::new(),
+            expected_date: None,
+            outstanding_count: None,
+            outstanding_total_minor: None,
+            old_amount_minor: None,
+            new_amount_minor: None,
+            returned_to_usual: None,
+            old_day: None,
+            new_day: None,
+            message: self.message,
+        }
+    }
+}
+
+/// Findings for one series, given that it was detected from bookings up to
+/// `as_of`. Habits produce none.
+pub fn series_findings(s: &Series, as_of: Date, cfg: &FindingsConfig) -> Vec<Finding> {
+    if s.class == SeriesClass::Habit || s.kind == TxKind::Interest {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let history_start = as_of.add_days(-cfg.history_days);
+    missing_and_stopped(s, as_of, cfg, &mut out);
+    gaps(s, as_of, cfg, history_start, &mut out);
+    duplicates(s, as_of, cfg, history_start, &mut out);
+    amount_changes(s, as_of, cfg, history_start, &mut out);
+    schedule_changed(s, as_of, cfg, history_start, &mut out);
+    new_series(s, as_of, cfg, &mut out);
+    // Bookings with labels the profile does not know never raise an alert.
+    if s.initiator == Initiator::Unknown {
+        for f in &mut out {
+            f.severity = f.severity.min(Severity::Warning);
+        }
+    }
+    out
+}
+
+fn schedule_changed(
+    s: &Series,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    history_start: Date,
+    out: &mut Vec<Finding>,
+) {
+    let Some(c) = &s.schedule_change else {
+        return;
+    };
+    if c.since < history_start {
+        return;
+    }
+    let message = if c.confirmed {
+        let (old, new) = if s.cadence == Cadence::Weekly {
+            (
+                weekday_name(c.previous_day).to_string(),
+                weekday_name(c.new_day).to_string(),
+            )
+        } else {
+            (
+                format!("day {}", c.previous_day),
+                format!("day {}", c.new_day),
+            )
+        };
+        format!(
+            "{}: the {} moved from {old} to {new} since {}.",
+            s.counterparty,
+            what(s),
+            c.since
+        )
+    } else {
+        format!(
+            "{}: the {} on {} was paid on the {} instead of around the {}; the next one is expected on the {}.",
+            s.counterparty,
+            what(s),
+            c.since,
+            ordinal(c.new_day),
+            ordinal(c.previous_day),
+            ordinal(c.new_day)
+        )
+    };
+    let mut f = Draft::of(
+        s,
+        FindingKind::ScheduleChanged,
+        c.since.to_string(),
+        Severity::Info,
+        c.since < as_of.add_days(-cfg.change_days),
+        message,
+    )
+    .finish();
+    f.dates = vec![c.since];
+    f.old_day = Some(c.previous_day);
+    f.new_day = Some(c.new_day);
+    out.push(f);
+}
+
+fn new_series(s: &Series, as_of: Date, cfg: &FindingsConfig, out: &mut Vec<Finding>) {
+    if s.schedule_change.is_some() || s.first_date < as_of.add_days(-cfg.new_series_days) {
+        return;
+    }
+    let trigger = s.primaries().nth(2).map_or(s.last_date, |o| o.date);
+    let mut f = Draft::of(
+        s,
+        FindingKind::NewSeries,
+        s.first_date.to_string(),
+        Severity::Info,
+        as_of > trigger.add_days(cfg.new_series_current_days),
+        format!(
+            "{}: new {} of {} since {}, {} bookings so far.",
+            s.counterparty,
+            what(s),
+            money(s.typical_amount_minor, &s.currency),
+            s.first_date,
+            s.count
+        ),
+    )
+    .finish();
+    f.dates = vec![s.first_date];
+    f.amounts_minor = vec![s.typical_amount_minor];
+    out.push(f);
+}
+
+fn in_slot(s: &Series, k: i64) -> Vec<&Occurrence> {
+    s.occurrences.iter().filter(|o| o.slot == k).collect()
+}
+
+fn has_double(s: &Series, k: i64) -> bool {
+    let occ = in_slot(s, k);
+    let Some(p) = occ.iter().find(|o| o.primary) else {
+        return false;
+    };
+    occ.iter().any(|o| {
+        !o.primary
+            && !s
+                .amount_kind
+                .differs(o.amount_minor, p.amount_minor, p.amount_minor)
+    })
+}
+
+fn missing_and_stopped(s: &Series, as_of: Date, cfg: &FindingsConfig, out: &mut Vec<Finding>) {
+    let last_slot = s.last_slot();
+    let mut missed: Vec<i64> = Vec::new();
+    let mut k = last_slot + 1;
+    while missed.len() < 1000 && s.due_date(k).add_days(s.grace_days) < as_of {
+        missed.push(k);
+        k += 1;
+    }
+    let Some(first_k) = missed.first().copied() else {
+        return;
+    };
+    let n = missed.len();
+    let interval = s.cadence.nominal_days();
+    // Current for the stopped window, then in the history for the history
+    // window, both counted from the last paid expected date: a yearly series
+    // stays reachable for years, not 365 days from its last booking.
+    let stopped_window = cfg
+        .stopped_current_days
+        .max(cfg.stopped_alert_intervals * interval + s.grace_days);
+    let last_paid = s.slot_date(last_slot);
+    if n >= 2 && as_of > last_paid.add_days(stopped_window + cfg.history_days) {
+        return;
+    }
+    let first = slot_expected(s, first_k);
+    let total = s
+        .typical_amount_minor
+        .saturating_mul(i64::try_from(n).unwrap_or(i64::MAX));
+    let recent = as_of.days_since(s.last_date) <= cfg.stopped_alert_intervals * interval;
+    let creditor = s.initiator == Initiator::Creditor;
+    let kind = if n == 1 {
+        FindingKind::MissingPayment
+    } else {
+        FindingKind::StoppedSeries
+    };
+    let severity = match (creditor, n, recent) {
+        (true, _, _) => Severity::Warning,
+        (false, 1, _) | (false, _, true) => Severity::Alert,
+        (false, _, false) => Severity::Warning,
+    };
+    let historic = n >= 2 && as_of > last_paid.add_days(stopped_window);
+    let message = if creditor {
+        format!(
+            "{} has not collected the {} {} since {}; confirm it was cancelled or check for a failed payment.",
+            s.counterparty,
+            s.cadence.as_str(),
+            money(s.typical_amount_minor, &s.currency),
+            s.last_date
+        )
+    } else if n == 1 {
+        format!(
+            "{}: the {} of {} expected {} has not been booked ({} days ago); the last one was on {}.",
+            s.counterparty,
+            what(s),
+            money(s.typical_amount_minor, &s.currency),
+            slot_words(s, first_k),
+            as_of.days_since(first),
+            s.last_date
+        )
+    } else if recent {
+        format!(
+            "{}: {n} {} {}s of {} have not been booked since {}; {} outstanding, the first expected {}.",
+            s.counterparty,
+            s.cadence.as_str(),
+            noun(s),
+            money(s.typical_amount_minor, &s.currency),
+            s.last_date,
+            money(total, &s.currency),
+            slot_words(s, first_k)
+        )
+    } else {
+        format!(
+            "{}: the {} of {} has stopped; the last one was on {} and {n} expected dates have passed since.",
+            s.counterparty,
+            what(s),
+            money(s.typical_amount_minor, &s.currency),
+            s.last_date
+        )
+    };
+    let mut f = Draft::of(
+        s,
+        kind,
+        slot_anchor(s, first_k),
+        severity,
+        historic,
+        message,
+    )
+    .finish();
+    f.dates = vec![s.last_date];
+    f.amounts_minor = vec![s.typical_amount_minor];
+    f.expected_date = Some(first);
+    f.outstanding_count = Some(n);
+    f.outstanding_total_minor = (!creditor).then_some(total);
+    out.push(f);
+}
+
+fn gaps(
+    s: &Series,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    history_start: Date,
+    out: &mut Vec<Finding>,
+) {
+    for k in (s.first_slot() + 1)..s.last_slot() {
+        let expected = slot_expected(s, k);
+        if expected < history_start || !in_slot(s, k).is_empty() {
+            continue;
+        }
+        let catch_up = has_double(s, k + 1) || has_double(s, k + 2);
+        let resumed = s.occurrences.iter().find(|o| o.slot > k).map(|o| o.date);
+        let around = if s.within_month {
+            slot_words(s, k)
+        } else {
+            format!("around {}", s.slot_date(k))
+        };
+        let mut message = format!(
+            "{}: the {} expected {around} was never booked",
+            s.counterparty,
+            what(s)
+        );
+        if let Some(r) = resumed {
+            message.push_str(&format!("; payments resumed on {r}"));
+        }
+        message.push_str(if catch_up {
+            ", where a double booking may be the catch-up."
+        } else {
+            "."
+        });
+        let mut f = Draft::of(
+            s,
+            FindingKind::MissingPayment,
+            slot_anchor(s, k),
+            if catch_up {
+                Severity::Info
+            } else {
+                Severity::Warning
+            },
+            resumed.is_some_and(|r| as_of > r.add_days(cfg.gap_current_days)),
+            message,
+        )
+        .finish();
+        f.dates = resumed.map(|r| vec![r]).unwrap_or_default();
+        f.amounts_minor = vec![s.typical_amount_minor];
+        f.expected_date = Some(expected);
+        out.push(f);
+    }
+}
+
+fn duplicates(
+    s: &Series,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    history_start: Date,
+    out: &mut Vec<Finding>,
+) {
+    let first_slot = s.first_slot();
+    for k in first_slot..=s.last_slot() {
+        let occ = in_slot(s, k);
+        let Some(p) = occ.iter().find(|o| o.primary) else {
+            continue;
+        };
+        let doubles: Vec<&&Occurrence> = occ
+            .iter()
+            .filter(|o| {
+                o.primary
+                    || !s
+                        .amount_kind
+                        .differs(o.amount_minor, p.amount_minor, p.amount_minor)
+            })
+            .collect();
+        let Some(latest) = doubles.iter().map(|o| o.date).max() else {
+            continue;
+        };
+        if doubles.len() < 2 || latest < history_start {
+            continue;
+        }
+        let catch_up = (k - 2..k).any(|j| j >= first_slot && in_slot(s, j).is_empty());
+        let dates: Vec<Date> = doubles.iter().map(|o| o.date).collect();
+        let listed: Vec<String> = dates.iter().map(Date::to_string).collect();
+        let mut message = format!(
+            "{}: {} bookings of {} within one {} interval ({})",
+            s.counterparty,
+            doubles.len(),
+            money(p.amount_minor, &s.currency),
+            s.cadence.as_str(),
+            listed.join(", ")
+        );
+        message.push_str(if catch_up {
+            "; an earlier interval is empty, so this may be a catch-up."
+        } else {
+            "."
+        });
+        let mut f = Draft::of(
+            s,
+            FindingKind::DuplicatePayment,
+            slot_anchor(s, k),
+            if catch_up {
+                Severity::Info
+            } else {
+                Severity::Warning
+            },
+            as_of > latest.add_days(cfg.duplicate_current_days),
+            message,
+        )
+        .finish();
+        f.dates = dates;
+        f.amounts_minor = doubles.iter().map(|o| o.amount_minor).collect();
+        f.expected_date = Some(slot_expected(s, k));
+        out.push(f);
+    }
+}
+
+/// The typical amount before primary `i`: mode of up to six before (fixed,
+/// at least one), median of up to six before (variable, at least three).
+fn typical_before(kind: AmountKind, amounts: &[i64], i: usize) -> Option<i64> {
+    let before = amounts.get(i.saturating_sub(6)..i)?;
+    match kind {
+        AmountKind::Fixed => mode_latest(before),
+        AmountKind::Variable if before.len() >= 3 => Some(median(&mut before.to_vec())),
+        AmountKind::Variable => None,
+    }
+}
+
+fn amount_changes(
+    s: &Series,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    history_start: Date,
+    out: &mut Vec<Finding>,
+) {
+    // A variable amount the person sends by choice is not a price change.
+    if s.initiator == Initiator::User && s.amount_kind == AmountKind::Variable {
+        return;
+    }
+    let prims: Vec<&Occurrence> = s.primaries().collect();
+    let amounts: Vec<i64> = prims.iter().map(|o| o.amount_minor).collect();
+    let kind = s.amount_kind;
+    let deviant = |i: usize| -> Option<i64> {
+        let tb = typical_before(kind, &amounts, i)?;
+        kind.differs(*amounts.get(i)?, tb, tb).then_some(tb)
+    };
+    let severity_of = |old: i64, new: i64| -> Severity {
+        let diff = (new.saturating_abs() - old.saturating_abs()).saturating_abs();
+        let up = new.abs() > old.abs();
+        match (s.direction, up) {
+            _ if diff < cfg.material_minor => Severity::Info,
+            (Direction::Debit, true) | (Direction::Credit, false) => Severity::Warning,
+            _ => Severity::Info,
+        }
+    };
+    let window_start = as_of.add_days(-cfg.change_days);
+    // (index, usual amount before) of every change event.
+    let mut events: Vec<(usize, i64)> = Vec::new();
+    for (i, o) in prims.iter().enumerate() {
+        let Some(old) = deviant(i) else {
+            continue;
+        };
+        // Not a new change when it continues the previous booking's new level.
+        if i >= 1
+            && deviant(i - 1).is_some()
+            && !kind.differs(o.amount_minor, amounts[i - 1], amounts[i - 1])
+        {
+            continue;
+        }
+        if o.date >= history_start {
+            events.push((i, old));
+        }
+    }
+    let current: Vec<(usize, i64)> = events
+        .iter()
+        .copied()
+        .filter(|(i, _)| prims.get(*i).is_some_and(|o| o.date >= window_start))
+        .collect();
+    if let [(first, usual), _, ..] = current.as_slice() {
+        // Several changes in the window: one finding that lists every move
+        // of the amount from the first change on.
+        let moves: Vec<&Occurrence> = (*first..prims.len())
+            .filter(|&j| j == *first || kind.differs(amounts[j], amounts[j - 1], amounts[j - 1]))
+            .filter_map(|j| prims.get(j).copied())
+            .collect();
+        let mut severity = Severity::Info;
+        let mut before = *usual;
+        for m in &moves {
+            severity = severity.max(severity_of(before, m.amount_minor));
+            before = m.amount_minor;
+        }
+        let since = prims.get(*first).map_or(as_of, |o| o.date);
+        let listed: Vec<String> = moves
+            .iter()
+            .map(|m| format!("{} on {}", money(m.amount_minor, &s.currency), m.date))
+            .collect();
+        let latest = moves.last().map_or(since, |m| m.date);
+        let mut f = Draft::of(
+            s,
+            FindingKind::AmountChange,
+            since.to_string(),
+            severity,
+            false,
+            format!(
+                "{}: {} amount changes since {since}: {}; the earlier usual amount was {}.",
+                s.counterparty,
+                moves.len(),
+                listed.join(", "),
+                money(*usual, &s.currency)
+            ),
+        )
+        .finish();
+        f.ack_key = format!("{}@{latest}", f.id);
+        f.dates = moves.iter().map(|m| m.date).collect();
+        f.amounts_minor = moves.iter().map(|m| m.amount_minor).collect();
+        f.old_amount_minor = Some(*usual);
+        f.new_amount_minor = moves.last().map(|m| m.amount_minor);
+        out.push(f);
+    }
+    let collapsed = current.len() >= 2;
+    for (i, old) in events {
+        let Some(o) = prims.get(i).copied() else {
+            continue;
+        };
+        if collapsed && o.date >= window_start {
+            continue;
+        }
+        let returned = amounts
+            .get(i + 1)
+            .map(|next| !kind.differs(*next, old, old));
+        let severity = severity_of(old, o.amount_minor);
+        let message = if returned == Some(true) {
+            format!(
+                "{}: the {} on {} was {} instead of the usual {}; the next booking returned to the usual amount.",
+                s.counterparty,
+                what(s),
+                o.date,
+                money(o.amount_minor, &s.currency),
+                money(old, &s.currency)
+            )
+        } else {
+            format!(
+                "{}: the {} changed from {} to {} on {}.",
+                s.counterparty,
+                what(s),
+                money(old, &s.currency),
+                money(o.amount_minor, &s.currency),
+                o.date
+            )
+        };
+        let mut f = Draft::of(
+            s,
+            FindingKind::AmountChange,
+            o.date.to_string(),
+            severity,
+            o.date < window_start,
+            message,
+        )
+        .finish();
+        f.ack_key = format!("{}@{}", f.id, o.date);
+        f.dates = vec![o.date];
+        f.amounts_minor = vec![old, o.amount_minor];
+        f.old_amount_minor = Some(old);
+        f.new_amount_minor = Some(o.amount_minor);
+        f.returned_to_usual = returned;
+        out.push(f);
+    }
+}
+
+/// Debits far above what a counterparty usually takes, whether or not its
+/// bookings form a series.
+fn unusual_charges(
+    groups: &Groups<'_>,
+    detection: &Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    out: &mut Vec<Finding>,
+) {
+    let history_start = as_of.add_days(-cfg.history_days);
+    let obligation: HashSet<&str> = detection
+        .series
+        .iter()
+        .filter(|s| s.class == SeriesClass::Obligation)
+        .flat_map(|s| s.occurrences.iter().map(|o| o.transaction_id.as_str()))
+        .collect();
+    for (key, members) in groups {
+        if key.1 != Direction::Debit {
+            continue;
+        }
+        // Bookings outside obligation series: the counterparty's spending.
+        let loose: Vec<&Transaction> = members
+            .iter()
+            .copied()
+            .filter(|t| !obligation.contains(t.id.as_str()))
+            .collect();
+        for (i, t) in loose.iter().enumerate().skip(3) {
+            // Only charges the creditor takes: card payments and direct debits.
+            if t.booking_date < history_start
+                || !matches!(t.kind, TxKind::Card | TxKind::DirectDebit)
+            {
+                continue;
+            }
+            let earlier: Vec<i64> = loose
+                .get(..i)
+                .unwrap_or_default()
+                .iter()
+                .map(|e| e.amount_minor.saturating_abs())
+                .collect();
+            let usual = median(&mut earlier.clone());
+            let amount = t.amount_minor.saturating_abs();
+            if amount < usual.saturating_mul(cfg.unusual_factor)
+                || amount - usual < cfg.unusual_min_excess_minor
+            {
+                continue;
+            }
+            // Widely spread spending: only more than twice the highest counts.
+            let top =
+                mode_latest(&earlier).map_or(0, |m| earlier.iter().filter(|a| **a == m).count());
+            let max = earlier.iter().copied().max().unwrap_or(0);
+            if top * 2 < earlier.len() && max.saturating_mul(2) >= amount {
+                continue;
+            }
+            let mut f = Draft {
+                series_id: group_id(key),
+                counterparty: t.payee.clone(),
+                direction: Direction::Debit,
+                cadence: None,
+                initiator: None,
+                currency: key.2.clone(),
+                kind: FindingKind::UnusualCharge,
+                anchor: format!("{}|{}", t.booking_date, t.amount_minor),
+                severity: Severity::Warning,
+                historic: as_of > t.booking_date.add_days(cfg.unusual_current_days),
+                message: format!(
+                    "{} charged {} on {}; the usual amount is {} ({} earlier bookings).",
+                    t.payee,
+                    money(t.amount_minor, &key.2),
+                    t.booking_date,
+                    money(usual, &key.2),
+                    earlier.len()
+                ),
+            }
+            .finish();
+            f.dates = vec![t.booking_date];
+            f.amounts_minor = vec![t.amount_minor];
+            f.old_amount_minor = Some(-usual);
+            f.new_amount_minor = Some(t.amount_minor);
+            out.push(f);
+        }
+    }
+}
+
+/// Returned direct debits, linked to the series they belong to when one
+/// matches: same IBAN (or counterparty name), preferring the same amount.
+fn returned_debits(
+    txns: &[&Transaction],
+    detection: &Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    out: &mut Vec<Finding>,
+) {
+    let history_start = as_of.add_days(-cfg.history_days);
+    for t in txns.iter().filter(|t| t.kind == TxKind::ReturnedDebit) {
+        if t.booking_date < history_start {
+            continue;
+        }
+        let amount = t.amount_minor.saturating_abs();
+        let same_party = |s: &&Series| {
+            s.direction == Direction::Debit
+                && s.currency == t.currency
+                && match (&s.iban, &t.iban) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => s.matches_counterparty(&t.payee),
+                }
+        };
+        let series =
+            detection.series.iter().filter(same_party).min_by_key(|s| {
+                (s.typical_amount_minor.saturating_abs() - amount).saturating_abs()
+            });
+        let counterparty = series.map_or_else(|| t.payee.clone(), |s| s.counterparty.clone());
+        let series_id = series.map_or_else(
+            || {
+                let key = t.iban.as_ref().map_or_else(
+                    || format!("payee:{}", t.payee_norm),
+                    |i| format!("iban:{i}"),
+                );
+                format!("{key}/debit/{}", t.currency)
+            },
+            |s| s.id.clone(),
+        );
+        let mut f = Draft {
+            series_id,
+            counterparty: counterparty.clone(),
+            direction: Direction::Debit,
+            cadence: series.map(|s| s.cadence),
+            initiator: Some(Initiator::Creditor),
+            currency: t.currency.clone(),
+            kind: FindingKind::ReturnedDebit,
+            anchor: format!("{}|{}", t.booking_date, t.amount_minor),
+            severity: Severity::Alert,
+            historic: as_of > t.booking_date.add_days(cfg.returned_current_days),
+            message: format!(
+                "A direct debit of {} by {counterparty} was returned on {}; check whether the payment must be repeated.",
+                money(t.amount_minor, &t.currency),
+                t.booking_date
+            ),
+        }
+        .finish();
+        f.dates = vec![t.booking_date];
+        f.amounts_minor = vec![t.amount_minor];
+        out.push(f);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::TxKind;
+    use crate::testutil::{date, monthly, refs, series, tx, with_kind};
+
+    const IBAN: &str = "DE00123400000000000001";
+
+    fn run(txns: &[Transaction], as_of: &str) -> Vec<Finding> {
+        findings(txns, date(as_of), &FindingsConfig::default())
+    }
+
+    /// Kind and severity of the findings the default output shows.
+    fn visible(list: &[Finding]) -> Vec<(FindingKind, Severity)> {
+        list.iter()
+            .filter(|f| f.is_default_visible())
+            .map(|f| (f.kind, f.severity))
+            .collect()
+    }
+
+    fn transfers(dates: &[&str], amount: i64, payee: &str) -> Vec<Transaction> {
+        with_kind(series(dates, amount, payee, IBAN), TxKind::Transfer)
+    }
+
+    fn amounts_series(dates: &[String], amounts: &[i64]) -> Vec<Transaction> {
+        dates
+            .iter()
+            .zip(amounts)
+            .map(|(d, a)| tx(d, *a, "Beispiel Abo", Some(IBAN), "Beitrag"))
+            .collect()
+    }
+
+    const RENT: [&str; 13] = [
+        "2025-10-01",
+        "2025-10-31",
+        "2025-12-02",
+        "2026-01-08",
+        "2026-02-02",
+        "2026-03-02",
+        "2026-04-01",
+        "2026-05-04",
+        "2026-06-01",
+        "2026-07-09",
+        "2026-08-03",
+        "2026-10-02",
+        "2026-11-02",
+    ];
+
+    #[test]
+    fn skipped_manual_rent_is_missing_now_and_a_gap_later() {
+        let txns = transfers(&RENT, -115_000, "Vermietung Lindenhof GbR");
+        assert!(run(&txns, "2026-09-08").is_empty());
+        let now = run(&txns, "2026-09-29");
+        assert_eq!(
+            visible(&now),
+            [(FindingKind::MissingPayment, Severity::Alert)]
+        );
+        assert_eq!(now[0].expected_date, Some(date("2026-09-02")));
+        assert_eq!(now[0].outstanding_count, Some(1));
+        assert_eq!(now[0].outstanding_total_minor, Some(-115_000));
+        assert_eq!(now[0].initiator, Some(Initiator::User));
+        // Paid again on 2026-10-02: a warning gap for 60 days, then history.
+        let nov = run(&txns, "2026-11-20");
+        assert_eq!(
+            visible(&nov),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        let dec = run(&txns, "2026-12-04");
+        assert!(visible(&dec).is_empty());
+        assert_eq!(dec.len(), 1);
+        assert!(dec[0].historic);
+        // The alert and the later gap share an id, so an acknowledgement carries over.
+        assert_eq!(now[0].id, dec[0].id);
+    }
+
+    #[test]
+    fn weekend_slip_extends_the_due_date() {
+        let dates = monthly(2025, 10, 1, 10);
+        let txns = series(&refs(&dates), -4_990, "Beispiel Fitness GmbH", IBAN);
+        assert!(run(&txns, "2026-08-10").is_empty());
+        assert_eq!(
+            visible(&run(&txns, "2026-08-11")),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        let mut on_monday = txns.clone();
+        on_monday.extend(series(
+            &["2026-08-03"],
+            -4_990,
+            "Beispiel Fitness GmbH",
+            IBAN,
+        ));
+        assert!(run(&on_monday, "2026-08-20").is_empty());
+    }
+
+    #[test]
+    fn february_to_march_is_not_a_missed_payment() {
+        let dates = [
+            "2025-10-31",
+            "2025-11-28",
+            "2025-12-31",
+            "2026-01-30",
+            "2026-02-27",
+        ];
+        let txns = series(&dates, -1_000, "Ultimo AG", IBAN);
+        assert!(run(&txns, "2026-04-05").is_empty());
+        assert_eq!(
+            run(&txns, "2026-04-08")[0].expected_date,
+            Some(date("2026-03-31"))
+        );
+    }
+
+    fn salary(pay: &[i64]) -> Vec<Transaction> {
+        let txns = monthly(2025, 10, 28, pay.len())
+            .iter()
+            .zip(pay)
+            .map(|(d, p)| tx(d, *p, "Musterwerk Technik GmbH", Some(IBAN), "Gehalt"))
+            .collect();
+        with_kind(txns, TxKind::Transfer)
+    }
+
+    const PAY: [i64; 12] = [
+        318_412, 331_077, 342_950, 309_833, 314_260, 326_118, 311_904, 329_475, 335_210, 316_688,
+        322_041, 308_755,
+    ];
+
+    #[test]
+    fn variable_salary_raises_no_false_alarm() {
+        let txns = salary(&PAY);
+        for as_of in ["2026-03-31", "2026-07-30", "2026-09-29", "2026-10-02"] {
+            assert!(run(&txns, as_of).is_empty(), "as of {as_of}");
+        }
+        let mut cut = PAY;
+        cut[11] = 160_000;
+        let list = run(&salary(&cut), "2026-10-02");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+        assert_eq!(list[0].new_amount_minor, Some(160_000));
+    }
+
+    #[test]
+    fn missing_salary_is_an_alert() {
+        let list = run(&salary(&PAY), "2026-11-10");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::MissingPayment, Severity::Alert)]
+        );
+        assert_eq!(list[0].initiator, Some(Initiator::Incoming));
+    }
+
+    #[test]
+    fn unpaid_obligation_stays_an_alert_while_recent() {
+        let dates = monthly(2025, 10, 25, 8);
+        let txns = transfers(&refs(&dates), -990, "Beispielblatt Verlag");
+        // One payment missed.
+        assert_eq!(
+            visible(&run(&txns, "2026-07-30")),
+            [(FindingKind::MissingPayment, Severity::Alert)]
+        );
+        // Two missed, last booking 77 days ago: still an alert, with the total.
+        let two = run(&txns, "2026-08-10");
+        assert_eq!(
+            visible(&two),
+            [(FindingKind::StoppedSeries, Severity::Alert)]
+        );
+        assert_eq!(two[0].outstanding_count, Some(2));
+        assert_eq!(two[0].outstanding_total_minor, Some(-1_980));
+        assert!(
+            two[0].message.contains("19.80 EUR outstanding"),
+            "{}",
+            two[0].message
+        );
+        // Beyond three intervals: a warning, same id.
+        let later = run(&txns, "2026-09-10");
+        assert_eq!(
+            visible(&later),
+            [(FindingKind::StoppedSeries, Severity::Warning)]
+        );
+        assert_eq!(later[0].id, two[0].id);
+        // 120 days after the last paid expected date (2026-05-25): history.
+        let old = run(&txns, "2026-10-01");
+        assert!(visible(&old).is_empty());
+        assert!(old[0].historic);
+        // 365 days of history after that (2027-09-22), then nothing.
+        assert!(run(&txns, "2027-09-22")[0].historic);
+        assert!(run(&txns, "2027-09-23").is_empty());
+    }
+
+    /// Stopped-series findings for `txns` as of `day`: (historic) or none.
+    fn stopped_at(txns: &[Transaction], day: Date) -> Option<bool> {
+        findings(txns, day, &FindingsConfig::default())
+            .iter()
+            .find(|f| f.kind == FindingKind::StoppedSeries)
+            .map(|f| f.historic)
+    }
+
+    #[test]
+    fn half_yearly_and_yearly_stopped_series_stay_reachable() {
+        let half = ["2023-03-01", "2023-09-01", "2024-03-01", "2024-09-02"];
+        let yearly = ["2020-06-15", "2021-06-15", "2022-06-15"];
+        for (dates, interval) in [(&half[..], 182), (&yearly[..], 365)] {
+            let txns = transfers(dates, -20_000, "Versicherung");
+            let s = crate::recurring::detect_series(&txns).series.remove(0);
+            let last_paid = s.occurrences.last().unwrap().expected_date;
+            let window = (3 * interval + s.grace_days).max(120);
+            let current_end = last_paid.add_days(window);
+            assert_eq!(stopped_at(&txns, current_end), Some(false), "{interval}");
+            assert_eq!(
+                stopped_at(&txns, current_end.add_days(1)),
+                Some(true),
+                "{interval}"
+            );
+            let history_end = current_end.add_days(365);
+            assert_eq!(stopped_at(&txns, history_end), Some(true), "{interval}");
+            assert_eq!(
+                stopped_at(&txns, history_end.add_days(1)),
+                None,
+                "{interval}"
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_labels_never_alert_and_interest_never_reports() {
+        let dates = monthly(2025, 10, 25, 8);
+        let txns = with_kind(
+            series(&refs(&dates), -990, "Unbekannt", IBAN),
+            TxKind::Other,
+        );
+        let list = run(&txns, "2026-07-30");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert_eq!(list[0].initiator, Some(Initiator::Unknown));
+        let two = run(&txns, "2026-08-10");
+        assert_eq!(
+            visible(&two),
+            [(FindingKind::StoppedSeries, Severity::Warning)]
+        );
+        // Quarterly interest that stops and changes: nothing.
+        let q = ["2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31"];
+        let interest: Vec<Transaction> = q
+            .iter()
+            .zip([310, 295, 980, 305])
+            .map(|(d, a)| tx(d, a, "Beispielbank", Some(IBAN), "Zinsen"))
+            .collect();
+        let interest = with_kind(interest, TxKind::Interest);
+        assert_eq!(crate::recurring::detect_series(&interest).series.len(), 1);
+        assert!(run(&interest, "2026-09-01").is_empty());
+    }
+
+    #[test]
+    fn returned_direct_debit_is_an_alert_linked_to_its_series() {
+        let dates = monthly(2026, 1, 1, 6);
+        let mut txns = series(&refs(&dates), -4_990, "Beispiel Fitness GmbH", IBAN);
+        let mut ret = tx(
+            "2026-06-04",
+            4_990,
+            "Beispiel Fitness GmbH",
+            Some(IBAN),
+            "Rueckgabe",
+        );
+        ret.kind = TxKind::ReturnedDebit;
+        txns.push(ret);
+        let list = run(&txns, "2026-06-10");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::ReturnedDebit, Severity::Alert)]
+        );
+        let f = &list[0];
+        assert_eq!(
+            f.message,
+            "A direct debit of 49.90 EUR by Beispiel Fitness GmbH was returned on 2026-06-04; \
+             check whether the payment must be repeated."
+        );
+        assert_eq!(f.series_id, format!("iban:{IBAN}/debit/EUR"));
+        assert_eq!(f.cadence, Some(Cadence::Monthly));
+        // The return never joins the series as a credit.
+        assert_eq!(crate::recurring::detect_series(&txns).series.len(), 1);
+        // Acknowledgeable, and history after 60 days.
+        let mut acked = list.clone();
+        apply_acknowledgements(
+            &mut acked,
+            &[Acknowledgement {
+                finding_id: f.ack_key.clone(),
+                note: None,
+                acknowledged_at: "t".into(),
+            }],
+        );
+        assert!(!acked[0].is_default_visible());
+        let mut more = txns.clone();
+        more.extend(series(
+            &refs(&monthly(2026, 7, 1, 2)),
+            -4_990,
+            "Beispiel Fitness GmbH",
+            IBAN,
+        ));
+        let later = run(&more, "2026-08-04");
+        assert!(visible(&later).is_empty(), "{later:#?}");
+        assert!(
+            later
+                .iter()
+                .any(|f| f.kind == FindingKind::ReturnedDebit && f.historic)
+        );
+        // Without a matching series it still reports.
+        let mut lone = tx(
+            "2026-06-04",
+            1_999,
+            "Unbekannter Glaeubiger",
+            Some("DE00999"),
+            "",
+        );
+        lone.kind = TxKind::ReturnedDebit;
+        let list = run(&[lone], "2026-06-10");
+        assert_eq!(list[0].series_id, "iban:DE00999/debit/EUR");
+        assert_eq!(list[0].cadence, None);
+    }
+
+    #[test]
+    fn several_amount_changes_are_one_finding() {
+        let dates = monthly(2026, 6, 1, 7);
+        let amounts = [-100, -100, -100, -100, -3_499, -100, -3_499];
+        let txns = amounts_series(&dates, &amounts);
+        // One change that returned: a single finding with its note.
+        let first = run(&txns[..6], "2026-11-20");
+        assert_eq!(
+            visible(&first),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+        assert_eq!(first[0].returned_to_usual, Some(true));
+        // A second change: one finding listing every move.
+        let list = run(&txns, "2026-12-10");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+        let f = &list[0];
+        assert_eq!(
+            f.message,
+            "Beispiel Abo: 3 amount changes since 2026-10-01: 34.99 EUR on 2026-10-01, \
+             1.00 EUR on 2026-11-02, 34.99 EUR on 2026-12-01; the earlier usual amount was 1.00 EUR."
+        );
+        assert_eq!(f.id, first[0].id);
+        // The acknowledgement of the single change does not cover the new one.
+        let ack = |key: &str| Acknowledgement {
+            finding_id: key.to_string(),
+            note: None,
+            acknowledged_at: "t".into(),
+        };
+        let mut again = list.clone();
+        apply_acknowledgements(&mut again, &[ack(&first[0].ack_key)]);
+        assert!(again[0].is_default_visible());
+        // Acknowledged now, it stays acknowledged until the amount moves again.
+        let mut later = run(&txns, "2026-12-20");
+        apply_acknowledgements(&mut later, &[ack(&f.ack_key)]);
+        assert!(!later[0].is_default_visible());
+    }
+
+    #[test]
+    fn unusual_charge_ignores_spread_shopping_and_own_transfers() {
+        // A marketplace with spread purchases and a card subscription.
+        let spread: [i64; 12] = [
+            1_299, 2_099, 1_599, 2_499, 899, 8_999, 1_749, 2_199, 3_350, 1_050, 2_650, 4_100,
+        ];
+        let mut txns: Vec<Transaction> = spread
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let d = date("2026-01-03").add_days(11 * i as i64).to_string();
+                tx(&d, -a, "Marktplatz Beispiel", None, "")
+            })
+            .collect();
+        for d in monthly(2026, 1, 20, 6) {
+            txns.push(tx(&d, -899, "Marktplatz Beispiel", None, "Abo"));
+        }
+        txns.push(tx("2026-06-25", -6_599, "Marktplatz Beispiel", None, ""));
+        // 65.99 is over 3 times the median, but not over twice the highest
+        // earlier purchase (89.99): no unusual charge.
+        assert!(
+            run(&txns, "2026-06-30")
+                .iter()
+                .all(|f| !(f.kind == FindingKind::UnusualCharge
+                    && f.dates == [date("2026-06-25")])),
+        );
+        // 189.99 is: reported.
+        txns.push(tx("2026-06-27", -18_999, "Marktplatz Beispiel", None, ""));
+        assert!(
+            run(&txns, "2026-06-30")
+                .iter()
+                .any(|f| f.kind == FindingKind::UnusualCharge && f.dates == [date("2026-06-27")])
+        );
+        // Transfers to the own credit card are the person's choice.
+        let mut own: Vec<Transaction> = monthly(2026, 1, 5, 6)
+            .iter()
+            .zip([14_733, 13_910, 15_020, 14_733, 16_100, 150_000])
+            .map(|(d, a)| tx(d, -a, "Kreditkarte", Some(IBAN), "Ausgleich"))
+            .collect();
+        own = with_kind(own, TxKind::Transfer);
+        assert!(
+            run(&own, "2026-06-10")
+                .iter()
+                .all(|f| f.kind != FindingKind::UnusualCharge),
+        );
+    }
+
+    #[test]
+    fn creditor_that_stops_collecting_is_a_warning() {
+        let dates = monthly(2025, 10, 10, 8);
+        let txns = series(&refs(&dates), -7_799, "Softwarehaus Beispiel", IBAN);
+        let one = run(&txns, "2026-06-25");
+        assert_eq!(
+            visible(&one),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert_eq!(one[0].initiator, Some(Initiator::Creditor));
+        let two = run(&txns, "2026-07-25");
+        assert_eq!(
+            visible(&two),
+            [(FindingKind::StoppedSeries, Severity::Warning)]
+        );
+        let f = &two[0];
+        assert_eq!(f.outstanding_total_minor, None);
+        assert_eq!(f.outstanding_count, Some(2));
+        assert_eq!(
+            f.message,
+            "Softwarehaus Beispiel has not collected the monthly 77.99 EUR since 2026-05-11; \
+             confirm it was cancelled or check for a failed payment."
+        );
+        assert!(!f.message.contains("outstanding"));
+    }
+
+    #[test]
+    fn messy_card_subscription_reports_its_current_run() {
+        let txns = crate::testutil::messy_card_subscription();
+        // 2026-10-14 is due; the grace of 7 days ends on 2026-10-21.
+        assert!(visible(&run(&txns, "2026-10-20")).is_empty());
+        let late = run(&txns, "2026-10-22");
+        assert_eq!(
+            visible(&late),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert!(late[0].message.starts_with("Streamwelt has not collected"));
+        assert_eq!(late[0].expected_date, Some(date("2026-10-14")));
+        // The late booking on 2026-10-26 pays October at the new price.
+        for as_of in ["2026-11-12", "2026-12-04"] {
+            let list = run(&txns, as_of);
+            assert_eq!(
+                visible(&list),
+                [(FindingKind::AmountChange, Severity::Warning)],
+                "{as_of}: {list:#?}"
+            );
+            assert!(
+                list[0]
+                    .message
+                    .contains("from 13.99 EUR to 15.99 EUR on 2026-10-26"),
+                "{}",
+                list[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn fixed_card_subscription_reports_a_price_change_and_a_missed_collection() {
+        let dates = monthly(2025, 12, 9, 10);
+        let txns: Vec<Transaction> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| {
+                let amount = if i < 8 { -1_299 } else { -1_499 };
+                tx(d, amount, "Musikdienst", None, "")
+            })
+            .collect();
+        // Last booking 2026-09-09; October is due 2026-10-09.
+        let list = run(&txns, "2026-10-20");
+        let mut kinds = visible(&list);
+        kinds.sort();
+        let mut expected = vec![
+            (FindingKind::MissingPayment, Severity::Warning),
+            (FindingKind::AmountChange, Severity::Warning),
+        ];
+        expected.sort();
+        assert_eq!(kinds, expected, "{list:#?}");
+        let missing = list
+            .iter()
+            .find(|f| f.kind == FindingKind::MissingPayment)
+            .unwrap();
+        assert_eq!(missing.initiator, Some(Initiator::Creditor));
+        assert!(missing.message.contains("Musikdienst has not collected"));
+        let change = list
+            .iter()
+            .find(|f| f.kind == FindingKind::AmountChange)
+            .unwrap();
+        assert!(
+            change.message.contains("from 12.99 EUR to 14.99 EUR"),
+            "{}",
+            change.message
+        );
+    }
+
+    #[test]
+    fn stopped_quarterly_series_stays_visible_for_three_intervals() {
+        let dates = [
+            "2025-01-15",
+            "2025-04-15",
+            "2025-07-15",
+            "2025-10-15",
+            "2026-01-15",
+        ];
+        let txns = transfers(&dates, -9_000, "Quartal");
+        // Two quarters missed, the last paid expected date 2026-01-15 is
+        // 198 days ago: past 120 days, still inside 3 intervals plus grace.
+        let list = run(&txns, "2026-08-01");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::StoppedSeries, Severity::Alert)]
+        );
+        // More than 3 intervals after the last booking: a warning.
+        let late = run(&txns, "2026-10-20");
+        assert_eq!(
+            visible(&late),
+            [(FindingKind::StoppedSeries, Severity::Warning)]
+        );
+        // 3 x 91 days plus grace after 2026-01-15 it moves to the history.
+        let gone = run(&txns, "2026-11-15");
+        assert!(visible(&gone).is_empty());
+        assert!(gone[0].historic);
+        // Monthly series keep the 120-day floor.
+        let m = monthly(2025, 10, 25, 8);
+        let monthly_list = run(&transfers(&refs(&m), -990, "M"), "2026-09-20");
+        assert!(!monthly_list[0].historic);
+    }
+
+    #[test]
+    fn fixed_amounts_are_exact() {
+        let dates = monthly(2025, 10, 15, 8);
+        for (old, new) in [(-63_510, -63_560), (-1_000, -1_001), (-63_511, -63_510)] {
+            let mut amounts = vec![old; 7];
+            amounts.push(new);
+            let list = run(&amounts_series(&dates, &amounts), "2026-05-20");
+            assert_eq!(
+                visible(&list),
+                [(FindingKind::AmountChange, Severity::Info)],
+                "{old} to {new}"
+            );
+            assert_eq!(list[0].old_amount_minor, Some(old));
+            assert_eq!(list[0].new_amount_minor, Some(new));
+        }
+    }
+
+    #[test]
+    fn trial_price_rolling_over_is_an_amount_change() {
+        let dates = monthly(2026, 7, 12, 5);
+        let txns = amounts_series(&dates, &[-100, -100, -100, -3_499, -3_499]);
+        let list = run(&txns, "2026-11-20");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+        let f = &list[0];
+        assert_eq!(f.old_amount_minor, Some(-100));
+        assert_eq!(f.new_amount_minor, Some(-3_499));
+        assert_eq!(f.dates, [date("2026-10-12")]);
+        assert_eq!(f.returned_to_usual, Some(false));
+        assert!(
+            f.message.contains("from 1.00 EUR to 34.99 EUR"),
+            "{}",
+            f.message
+        );
+        // Reported from the first 34.99 booking on, then history after 90 days.
+        assert!(
+            visible(&run(&txns[..4], "2026-10-15"))
+                .contains(&(FindingKind::AmountChange, Severity::Warning))
+        );
+        let mut longer = txns.clone();
+        let more = monthly(2026, 12, 12, 3);
+        longer.extend(amounts_series(&more, &[-3_499; 3]));
+        let late = run(&longer, "2027-02-20");
+        assert!(visible(&late).is_empty());
+        assert!(late.iter().all(|f| f.historic));
+    }
+
+    #[test]
+    fn one_off_that_returns_is_reported_with_a_note() {
+        let dates = monthly(2025, 10, 15, 7);
+        let amounts = [-1_000, -1_000, -1_000, -1_000, -1_000, -1_500, -1_000];
+        let list = run(&amounts_series(&dates, &amounts), "2026-04-20");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+        let f = &list[0];
+        assert_eq!(f.returned_to_usual, Some(true));
+        assert_eq!(f.new_amount_minor, Some(-1_500));
+        assert!(
+            f.message.contains("returned to the usual amount"),
+            "{}",
+            f.message
+        );
+    }
+
+    #[test]
+    fn small_variable_changes_are_info() {
+        // Quarterly interest of a few euros.
+        let dates: Vec<String> = [
+            "2025-03-31",
+            "2025-06-30",
+            "2025-09-30",
+            "2025-12-31",
+            "2026-03-31",
+        ]
+        .iter()
+        .map(|d| d.to_string())
+        .collect();
+        let txns = amounts_series(&dates, &[310, 295, 320, 305, 490]);
+        let list = run(&txns, "2026-04-02");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::AmountChange, Severity::Info)]
+        );
+        // Within 30 percent: nothing.
+        let calm = amounts_series(&dates, &[310, 295, 320, 305, 330]);
+        assert!(run(&calm, "2026-04-02").is_empty());
+    }
+
+    #[test]
+    fn amounts_the_person_chooses_are_not_price_changes() {
+        // Repaying the own credit card by manual transfer.
+        let dates = monthly(2025, 10, 3, 8);
+        let amounts = [
+            -13_024, -400_000, -52_310, -8_870, -250_000, -19_999, -61_500, -300_000,
+        ];
+        let txns: Vec<Transaction> = dates
+            .iter()
+            .zip(amounts)
+            .map(|(d, a)| tx(d, a, "Kreditkarte Beispielbank", Some(IBAN), "Ausgleich"))
+            .collect();
+        let txns = with_kind(txns, TxKind::Transfer);
+        assert!(run(&txns, "2026-05-10").is_empty());
+        // A fixed rent by transfer still reports its change.
+        let rent_dates = monthly(2025, 10, 1, 8);
+        let mut rent = vec![-115_000; 7];
+        rent.push(-120_000);
+        let txns = with_kind(amounts_series(&rent_dates, &rent), TxKind::Transfer);
+        assert_eq!(
+            visible(&run(&txns, "2026-05-10")),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+    }
+
+    #[test]
+    fn habits_never_produce_series_findings() {
+        let dates: Vec<String> = (0..12)
+            .map(|i| date("2026-01-03").add_days(7 * i).to_string())
+            .collect();
+        let txns: Vec<Transaction> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| tx(d, -4_000 - 517 * i as i64, "Beispielmarkt", None, ""))
+            .collect();
+        let d = crate::recurring::detect_series(&txns);
+        assert_eq!(d.series[0].class, SeriesClass::Habit);
+        // Weeks without shopping: no missing payment.
+        assert!(run(&txns, "2026-06-01").is_empty());
+    }
+
+    #[test]
+    fn unusual_charge_without_a_series() {
+        // A newspaper trial billed by card at irregular dates.
+        let bookings = [
+            ("2026-01-07", -100),
+            ("2026-02-19", -100),
+            ("2026-03-03", -5_299),
+            ("2026-05-26", -100),
+            ("2026-06-08", -100),
+            ("2026-07-29", -3_499),
+            ("2026-08-04", -100),
+            ("2026-10-15", -3_499),
+        ];
+        let txns: Vec<Transaction> = bookings
+            .iter()
+            .map(|(d, a)| tx(d, *a, "Beispielzeitung Digital", None, ""))
+            .collect();
+        let list = run(&txns, "2026-10-20");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::UnusualCharge, Severity::Warning)]
+        );
+        let f = &list[0];
+        assert_eq!(
+            f.message,
+            "Beispielzeitung Digital charged 34.99 EUR on 2026-10-15; the usual amount is 1.00 EUR (7 earlier bookings)."
+        );
+        assert_eq!(f.cadence, None);
+        // The July charge is in the history by now (60 days).
+        let old: Vec<&Finding> = list.iter().filter(|f| f.historic).collect();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].dates, [date("2026-07-29")]);
+        // The March charge had only two earlier bookings.
+        assert!(list.iter().all(|f| f.dates != [date("2026-03-03")]));
+    }
+
+    #[test]
+    fn widely_spread_shopping_has_no_unusual_charge() {
+        let amounts: [i64; 10] = [
+            800, 9_500, 2_310, 6_120, 4_450, 1_275, 7_730, 3_390, 5_060, 9_990,
+        ];
+        let mut txns: Vec<Transaction> = amounts
+            .iter()
+            .enumerate()
+            .map(|(i, a)| {
+                let d = date("2026-01-02").add_days(9 * i as i64).to_string();
+                tx(&d, -a, "Beispielmarkt", None, "")
+            })
+            .collect();
+        txns.push(tx("2026-05-02", -16_000, "Beispielmarkt", None, ""));
+        assert!(run(&txns, "2026-05-10").is_empty());
+        // A charge far above everything earlier still shows.
+        txns.push(tx("2026-05-06", -60_000, "Beispielmarkt", None, ""));
+        assert_eq!(
+            visible(&run(&txns, "2026-05-10")),
+            [(FindingKind::UnusualCharge, Severity::Warning)]
+        );
+    }
+
+    #[test]
+    fn unusual_charge_is_not_reported_twice() {
+        // The series reports the price change; no unusual charge on top.
+        let dates = monthly(2026, 6, 12, 6);
+        let txns = amounts_series(&dates, &[-100, -100, -100, -100, -3_499, -3_499]);
+        let list = run(&txns, "2026-11-20");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::AmountChange, Severity::Warning)]
+        );
+        assert!(list.iter().all(|f| f.kind != FindingKind::UnusualCharge));
+    }
+
+    #[test]
+    fn wandering_payer_gets_no_gap_or_duplicate() {
+        let dates = [
+            "2026-01-01",
+            "2026-02-05",
+            "2026-03-10",
+            "2026-04-28",
+            "2026-05-30",
+            "2026-06-02",
+            "2026-07-19",
+            "2026-08-27",
+            "2026-09-03",
+        ];
+        let txns = transfers(&dates, -20_000, "Sparplan");
+        for as_of in ["2026-09-30", "2026-10-31", "2026-11-07"] {
+            assert!(run(&txns, as_of).is_empty(), "as of {as_of}");
+        }
+        // Nothing in October by the month end plus grace: missing.
+        let missing = run(&txns, "2026-11-08");
+        assert_eq!(
+            visible(&missing),
+            [(FindingKind::MissingPayment, Severity::Alert)]
+        );
+        assert!(
+            missing[0].message.contains("expected in 2026-10"),
+            "{}",
+            missing[0].message
+        );
+        assert_eq!(missing[0].expected_date, Some(date("2026-10-31")));
+        // Paid again in November on another day: the gap keeps the id.
+        let mut later = txns.clone();
+        later.extend(transfers(&["2026-11-21"], -20_000, "Sparplan"));
+        let gap = run(&later, "2026-11-25");
+        assert_eq!(
+            visible(&gap),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert_eq!(gap[0].id, missing[0].id);
+        assert!(
+            gap[0].message.contains("expected in 2026-10"),
+            "{}",
+            gap[0].message
+        );
+        assert_eq!(
+            gap[0].id,
+            finding_id(&gap[0].series_id, FindingKind::MissingPayment, "2026-10")
+        );
+    }
+
+    #[test]
+    fn schedule_change_keeps_alerts_alive() {
+        let mut dates = monthly(2026, 1, 1, 6);
+        dates.extend(monthly(2026, 7, 15, 3));
+        let txns = transfers(&refs(&dates), -115_000, "Vermietung");
+        let list = run(&txns, "2026-09-20");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::ScheduleChanged, Severity::Info)]
+        );
+        assert_eq!((list[0].old_day, list[0].new_day), (Some(1), Some(15)));
+        assert!(
+            list[0].message.contains("from day 1 to day 15"),
+            "{}",
+            list[0].message
+        );
+        // October on the new day is skipped: alert. The day change itself is
+        // more than 90 days old by now and only in the history.
+        let later = run(&txns, "2026-10-30");
+        assert_eq!(
+            visible(&later),
+            [(FindingKind::MissingPayment, Severity::Alert)]
+        );
+        assert_eq!(later[0].expected_date, Some(date("2026-10-15")));
+        assert!(
+            later
+                .iter()
+                .any(|f| f.kind == FindingKind::ScheduleChanged && f.historic)
+        );
+    }
+
+    #[test]
+    fn payment_on_a_new_day_pays_its_slot() {
+        let mut dates = monthly(2026, 1, 1, 6);
+        dates.push("2026-07-15".into());
+        let txns = transfers(&refs(&dates), -115_000, "Vermietung");
+        // Weeks after the old due date and before the new one: no alert.
+        for as_of in ["2026-07-20", "2026-08-10", "2026-08-20"] {
+            let list = run(&txns, as_of);
+            assert_eq!(
+                visible(&list),
+                [(FindingKind::ScheduleChanged, Severity::Info)],
+                "as of {as_of}"
+            );
+            assert_eq!(
+                list[0].message,
+                "Vermietung: the monthly payment on 2026-07-15 was paid on the 15th instead of around the 1st; \
+                 the next one is expected on the 15th."
+            );
+        }
+        let candidate_id = run(&txns, "2026-07-20")[0].id.clone();
+        // Not paid in August on the new day either: then it is missing.
+        assert!(
+            visible(&run(&txns, "2026-08-27"))
+                .contains(&(FindingKind::MissingPayment, Severity::Alert))
+        );
+        // Two months on the 15th: still a candidate, still no alert.
+        let mut two = txns.clone();
+        two.extend(transfers(&["2026-08-17"], -115_000, "Vermietung"));
+        assert_eq!(
+            visible(&run(&two, "2026-09-10")),
+            [(FindingKind::ScheduleChanged, Severity::Info)]
+        );
+        // Confirmed by the third: the same finding id.
+        let mut three = two.clone();
+        three.extend(transfers(&["2026-09-15"], -115_000, "Vermietung"));
+        let confirmed = run(&three, "2026-09-20");
+        assert_eq!(confirmed[0].kind, FindingKind::ScheduleChanged);
+        assert_eq!(confirmed[0].id, candidate_id);
+    }
+
+    #[test]
+    fn second_move_of_the_payment_day() {
+        let mut dates = monthly(2025, 10, 1, 6);
+        dates.extend(monthly(2026, 4, 15, 3));
+        dates.extend(monthly(2026, 7, 28, 3));
+        let txns = transfers(&refs(&dates), -115_000, "Vermietung");
+        let list = run(&txns, "2026-10-01");
+        let change: Vec<&Finding> = list
+            .iter()
+            .filter(|f| f.kind == FindingKind::ScheduleChanged && !f.historic)
+            .collect();
+        assert_eq!(change.len(), 1, "{list:#?}");
+        assert_eq!((change[0].old_day, change[0].new_day), (Some(15), Some(28)));
+        assert!(list.iter().all(|f| f.kind != FindingKind::MissingPayment));
+    }
+
+    #[test]
+    fn duplicate_payment_and_catch_up() {
+        let dates = monthly(2025, 10, 15, 14);
+        let mut txns = series(&refs(&dates), -15_000, "Tilda Beispiel", IBAN);
+        txns.extend(series(&["2026-07-15"], -15_000, "Tilda Beispiel", IBAN));
+        let list = run(&txns, "2026-08-20");
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::DuplicatePayment, Severity::Warning)]
+        );
+        assert_eq!(list[0].dates, [date("2026-07-15"), date("2026-07-15")]);
+        // 60 days after the later booking it is history.
+        let later = run(&txns, "2026-09-14");
+        assert!(visible(&later).is_empty());
+        assert!(later[0].historic);
+
+        let mut dates = monthly(2025, 10, 15, 14);
+        assert_eq!(dates.remove(5), "2026-03-16");
+        let mut caught = series(&refs(&dates), -31_245, "Leasing", IBAN);
+        caught.extend(series(&["2026-04-17"], -31_245, "Leasing", IBAN));
+        let mut kinds = visible(&run(&caught, "2026-05-01"));
+        kinds.sort();
+        assert_eq!(
+            kinds,
+            [
+                (FindingKind::MissingPayment, Severity::Info),
+                (FindingKind::DuplicatePayment, Severity::Info)
+            ]
+        );
+    }
+
+    #[test]
+    fn new_series_only_while_recent() {
+        let recent = monthly(2026, 8, 20, 4);
+        let txns = series(&refs(&recent), -299, "Wolkenspeicher", IBAN);
+        assert_eq!(
+            visible(&run(&txns, "2026-12-04")),
+            [(FindingKind::NewSeries, Severity::Info)]
+        );
+        // 60 days after the third booking it is history: weekly from
+        // 2026-10-01, third booking 2026-10-15, history after 2026-12-14.
+        let weekly: Vec<String> = (0..12)
+            .map(|i| date("2026-10-01").add_days(7 * i).to_string())
+            .collect();
+        let txns = series(&refs(&weekly), -1_500, "Wochenkiste", IBAN);
+        assert_eq!(
+            visible(&run(&txns, "2026-12-14")),
+            [(FindingKind::NewSeries, Severity::Info)]
+        );
+        let later = run(&txns, "2026-12-18");
+        assert!(visible(&later).is_empty(), "{later:#?}");
+        assert!(later[0].historic);
+        let old = monthly(2026, 1, 20, 11);
+        let txns = series(&refs(&old), -299, "Wolkenspeicher", IBAN);
+        assert!(run(&txns, "2026-12-04").is_empty());
+    }
+
+    #[test]
+    fn ids_and_acknowledgements() {
+        let recent = monthly(2026, 8, 20, 4);
+        let txns = series(&refs(&recent), -299, "Wolkenspeicher", IBAN);
+        let mut list = run(&txns, "2026-12-04");
+        let id = list[0].id.clone();
+        assert_eq!(id.len(), 16);
+        assert_eq!(id, run(&txns, "2026-12-10")[0].id);
+        assert_eq!(
+            id,
+            finding_id(&list[0].series_id, FindingKind::NewSeries, "2026-08-20")
+        );
+        let ack = Acknowledgement {
+            finding_id: id.clone(),
+            note: Some("known".into()),
+            acknowledged_at: "t".into(),
+        };
+        apply_acknowledgements(&mut list, std::slice::from_ref(&ack));
+        assert_eq!(list[0].acknowledged.as_ref(), Some(&ack));
+        assert!(!list[0].is_default_visible());
+        apply_acknowledgements(&mut list, &[]);
+        assert!(list[0].is_default_visible());
+    }
+
+    #[test]
+    fn series_findings_and_names() {
+        let dates = monthly(2026, 8, 20, 4);
+        let det = crate::recurring::detect_series(&series(&refs(&dates), -299, "W", IBAN));
+        let list = series_findings(
+            &det.series[0],
+            date("2026-12-04"),
+            &FindingsConfig::default(),
+        );
+        assert_eq!(list.len(), 1);
+        assert_eq!(FindingKind::ScheduleChanged.as_str(), "schedule_changed");
+        assert_eq!(FindingKind::StoppedSeries.as_str(), "stopped_series");
+        assert_eq!(FindingKind::UnusualCharge.as_str(), "unusual_charge");
+        assert_eq!(FindingKind::ALL.len(), 8);
+        assert_eq!(FindingKind::ReturnedDebit.as_str(), "returned_debit");
+        assert_eq!(Severity::parse("warning"), Some(Severity::Warning));
+        assert_eq!(Severity::parse("loud"), None);
+        assert_eq!(Severity::Alert.as_str(), "alert");
+        assert!(Severity::Alert > Severity::Warning && Severity::Warning > Severity::Info);
+        assert_eq!(ordinal(1), "1st");
+        assert_eq!(ordinal(12), "12th");
+        assert_eq!(ordinal(22), "22nd");
+        assert_eq!(ordinal(23), "23rd");
+        let json = serde_json::to_value(&list[0]).unwrap();
+        assert_eq!(json["kind"], "new_series");
+        assert_eq!(json["severity"], "info");
+        assert_eq!(json["historic"], false);
+        assert_eq!(json["initiator"], "creditor");
+        assert_eq!(json["dates"][0], "2026-08-20");
+    }
+}
