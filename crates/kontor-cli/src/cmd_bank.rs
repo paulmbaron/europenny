@@ -313,12 +313,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             // Stored under the ack key: for amount changes it names the
             // latest change, so a further change shows the finding again.
             // An older acknowledgement of the same finding is replaced.
-            for old in store.acknowledgements()? {
-                if old.finding_id.starts_with(&f.id) && old.finding_id != f.ack_key {
-                    store.unacknowledge(&old.finding_id)?;
-                }
-            }
-            store.acknowledge(&f.ack_key, note.as_deref(), now)?;
+            store.acknowledge_finding(f, note.as_deref(), now)?;
             writeln!(out, "acknowledged {full}: {}", f.message)?;
             Ok(0)
         }

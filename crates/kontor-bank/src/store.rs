@@ -24,7 +24,7 @@ use serde::Serialize;
 
 use crate::date::Date;
 use crate::error::{BankError, Result};
-use crate::findings::Acknowledgement;
+use crate::findings::{Acknowledgement, Finding};
 use crate::model::{ParsedRow, Transaction, TxKind};
 use crate::normalize::normalize_payee;
 use crate::profile::Profile;
@@ -104,6 +104,25 @@ pub struct ImportReport {
     pub unknown_kinds: BTreeMap<String, usize>,
 }
 
+/// One recorded import, as kept in the store's `imports` table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportRecord {
+    /// File name recorded as the source.
+    pub source_file: String,
+    /// When it was imported, as given by the caller.
+    pub imported_at: String,
+    /// Rows parsed from the file.
+    pub rows_read: i64,
+    /// Rows newly stored.
+    pub imported: i64,
+    /// Rows already in the store.
+    pub skipped: i64,
+    /// Earliest booking date in the file, as stored.
+    pub first_date: Option<String>,
+    /// Latest booking date in the file, as stored.
+    pub last_date: Option<String>,
+}
+
 /// Handle to the SQLite store.
 pub struct Store {
     conn: Connection,
@@ -170,6 +189,43 @@ impl Store {
             params![finding_id],
         )?;
         Ok(n > 0)
+    }
+
+    /// Acknowledge `finding` under its `ack_key` and remove any older
+    /// acknowledgement of the same finding (an earlier amount change of the
+    /// same series is stored under the id plus an older date).
+    pub fn acknowledge_finding(
+        &self,
+        finding: &Finding,
+        note: Option<&str>,
+        at: &str,
+    ) -> Result<()> {
+        for old in self.acknowledgements()? {
+            if old.finding_id.starts_with(&finding.id) && old.finding_id != finding.ack_key {
+                self.unacknowledge(&old.finding_id)?;
+            }
+        }
+        self.acknowledge(&finding.ack_key, note, at)
+    }
+
+    /// Recorded imports, oldest first (by import time, then insertion order).
+    pub fn imports(&self) -> Result<Vec<ImportRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT source_file, imported_at, rows_read, imported, skipped, first_date, last_date
+             FROM imports ORDER BY imported_at, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ImportRecord {
+                source_file: r.get(0)?,
+                imported_at: r.get(1)?,
+                rows_read: r.get(2)?,
+                imported: r.get(3)?,
+                skipped: r.get(4)?,
+                first_date: r.get(5)?,
+                last_date: r.get(6)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// All acknowledgements, oldest first.
@@ -580,6 +636,69 @@ mod tests {
         assert!(store.unacknowledge("abc").unwrap());
         assert!(!store.unacknowledge("abc").unwrap());
         assert_eq!(store.acknowledgements().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn imports_are_recorded_in_order() {
+        let mut store = Store::open_in_memory().unwrap();
+        assert!(store.imports().unwrap().is_empty());
+        store
+            .import(&rows(&[GYM_SEP, GYM_OCT]), "a.csv", "2026-10-02T08:00:00Z")
+            .unwrap();
+        store
+            .import(&rows(&[GYM_OCT]), "b.csv", "2026-10-05T08:00:00Z")
+            .unwrap();
+        let imports = store.imports().unwrap();
+        assert_eq!(imports.len(), 2);
+        assert_eq!(imports[0].source_file, "a.csv");
+        assert_eq!(imports[0].rows_read, 2);
+        assert_eq!(imports[0].first_date.as_deref(), Some("2026-09-01"));
+        assert_eq!(imports[0].last_date.as_deref(), Some("2026-10-01"));
+        assert_eq!(imports[1].imported_at, "2026-10-05T08:00:00Z");
+        assert_eq!((imports[1].imported, imports[1].skipped), (0, 1));
+    }
+
+    #[test]
+    fn acknowledge_finding_replaces_an_older_ack_of_the_same_finding() {
+        use crate::findings::{FindingKind, Severity};
+        use crate::model::Direction;
+        let finding = |ack_key: &str| Finding {
+            id: "0123456789abcdef".into(),
+            ack_key: ack_key.into(),
+            kind: FindingKind::AmountChange,
+            severity: Severity::Warning,
+            historic: false,
+            acknowledged: None,
+            series_id: "s".into(),
+            counterparty: "C".into(),
+            direction: Direction::Debit,
+            cadence: None,
+            initiator: None,
+            currency: "EUR".into(),
+            dates: vec![],
+            amounts_minor: vec![],
+            expected_date: None,
+            outstanding_count: None,
+            outstanding_total_minor: None,
+            old_amount_minor: None,
+            new_amount_minor: None,
+            returned_to_usual: None,
+            old_day: None,
+            new_day: None,
+            message: "m".into(),
+        };
+        let store = Store::open_in_memory().unwrap();
+        store.acknowledge("unrelated", None, "t0").unwrap();
+        store
+            .acknowledge_finding(&finding("0123456789abcdef@2026-09-01"), Some("a"), "t1")
+            .unwrap();
+        store
+            .acknowledge_finding(&finding("0123456789abcdef@2026-10-01"), Some("b"), "t2")
+            .unwrap();
+        let acks = store.acknowledgements().unwrap();
+        let ids: Vec<&str> = acks.iter().map(|a| a.finding_id.as_str()).collect();
+        assert_eq!(ids, ["unrelated", "0123456789abcdef@2026-10-01"]);
+        assert_eq!(acks[1].note.as_deref(), Some("b"));
     }
 
     #[test]

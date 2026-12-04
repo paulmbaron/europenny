@@ -60,4 +60,4 @@ pub use recurring::{
     AmountKind, Cadence, Candidate, Detection, Initiator, MIN_OCCURRENCES, MatchQuality,
     Occurrence, ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
 };
-pub use store::{ImportReport, SCHEMA_VERSION, Store};
+pub use store::{ImportRecord, ImportReport, SCHEMA_VERSION, Store};
