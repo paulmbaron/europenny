@@ -1,28 +1,33 @@
 //! Recurring series detection.
 //!
 //! # Grouping
-//! Bookings are grouped by counterparty and direction (and currency). The
+//! Bookings are grouped by counterparty, direction and currency. The
 //! counterparty is the IBAN when the booking has one, else the normalized
 //! payee name (see [`crate::normalize_payee`]). Zero amounts are ignored.
+//! A payee group without IBAN is merged into an IBAN group of the same
+//! direction whose bookings mostly carry the same normalized payee, when the
+//! combined bookings fit one schedule (the two follow each other or
+//! interleave). If several IBAN groups qualify, the largest that fits wins.
 //!
 //! # Schedules instead of gaps
 //! A cadence is tested by fitting a schedule of expected dates, not by
 //! averaging gaps. A monthly schedule is "day `d` of every month", with `d`
 //! clamped to the month's length (a series on the 31st expects 28 February
-//! and 31 March). Quarterly, half-yearly and yearly schedules add a month
-//! phase; a weekly schedule is a fixed weekday. Every combination of phase
-//! and day is tried; the one with the lowest cost wins, where each booking
-//! costs its deviation in days, capped at the tolerance plus one (so a single
-//! one-off booking cannot drag the schedule). Each booking is assigned to its
-//! nearest expected date (its slot). Because slots come from the calendar,
-//! February's short gap, a booking that slips over a weekend and a manual
-//! transfer that drifts by a week all stay in their own slot, and a skipped
-//! month shows up as an empty slot rather than as a long gap.
+//! and 31 March). Bi-monthly, quarterly, half-yearly and yearly schedules add
+//! a month phase; a weekly schedule is a fixed weekday. Every combination of
+//! phase and day is tried; the one with the lowest cost wins, where each
+//! booking costs its deviation in days, capped at the tolerance plus one (so a
+//! single one-off booking cannot drag the schedule). Each booking is assigned
+//! to its nearest expected date (its slot). Because slots come from the
+//! calendar, February's short gap, a booking that slips over a weekend and a
+//! manual transfer that drifts by a week all stay in their own slot, and a
+//! skipped month shows up as an empty slot rather than as a long gap.
 //!
 //! | Cadence | Tolerance per booking | Max median deviation | Base grace |
 //! |---|---|---|---|
 //! | weekly | 2 days | 1 day | 3 days |
 //! | monthly | 12 days | 4 days | 7 days |
+//! | bi-monthly | 15 days | 5 days | 8 days |
 //! | quarterly | 20 days | 7 days | 10 days |
 //! | half-yearly | 25 days | 9 days | 14 days |
 //! | yearly | 30 days | 10 days | 21 days |
@@ -40,50 +45,91 @@
 //!
 //! When several cadences pass, the one with the best slot coverage wins.
 //!
+//! # Paid within the month
+//! Some payers wander within the month (days 1, 5, 10, 28, 30 ...). A
+//! within-month schedule takes the calendar month as the slot. It is accepted
+//! with at least 3 occupied months, 75 percent coverage and never two bookings
+//! in one month, and it replaces a monthly day schedule only when it has
+//! fewer flaws (empty slots plus double slots). Its due date is the last day
+//! of the month.
+//!
 //! # Splitting a counterparty
 //! When a counterparty's bookings do not fit as one series (for example a
 //! payment provider that collects for several merchants, or two contracts
 //! with one insurer), they are split, first by purpose shape (the purpose
 //! without digits and month names), then the rest by exact amount. Every part
-//! that fits on its own becomes a series; the rest is left alone. A price
-//! change does not split a series, because the old and the new amount follow
-//! each other in time and fit one schedule together.
+//! that fits on its own becomes a series with a stream key (`shape:...` or
+//! `amount:...`); the rest is left alone. A price change does not split a
+//! series, because the old and the new amount follow each other in time and
+//! fit one schedule together.
+//!
+//! # When the whole history does not fit
+//! When no day-based schedule fits the whole history, these are tried in
+//! order and the first that works is used:
+//! 1. split into streams (below);
+//! 2. change of payment day: unless most bookings are card payments, the
+//!    longest recent suffix (searched within the last 36 bookings) that fits
+//!    a day-based schedule with at least 3 occupied slots, starting with a
+//!    booking within the cadence's median deviation of its expected date,
+//!    and whose earlier bookings (at least two, all within tolerance) were
+//!    regular on another day: more than 3 days away for month-based
+//!    cadences, another weekday for weekly ones. The series is the suffix
+//!    and carries a [`ScheduleChange`];
+//! 3. the within-month schedule over the whole history;
+//! 4. the same recent suffix without the condition on earlier bookings, so a
+//!    series that became regular lately stays alive.
 //!
 //! # Amounts
 //! Within a slot holding several bookings, the booking closest to the
 //! series' median amount is the primary one; the others are extras. Amount
-//! statistics use primaries only. A series is `fixed` when its consecutive
-//! primary amounts change at most `max(1, (n - 1) / 4)` times, where a change
-//! is a difference above `max(0.01, 0.1 percent)` (a one-off that returns to
-//! the previous amount counts once); otherwise it is
-//! `variable`. The typical amount of a fixed series is the most common of the
-//! last three primaries (ties to the latest); of a variable series, the
-//! median of the last six.
+//! statistics use primaries only. Fixed amounts are exact: any difference is a
+//! change. A series is `fixed` when its consecutive primary amounts change at
+//! most `max(1, (n - 1) / 4)` times (a one-off that returns to the previous
+//! amount counts once); otherwise it is `variable`. Variable series compare
+//! with a relative tolerance of 30 percent. The typical amount of a fixed
+//! series is the most common of the last three primaries (ties to the
+//! latest); of a variable series, the median of the last six. It is signed:
+//! negative for debits.
 //!
-//! # Expected next date and grace
-//! The expected next date is the slot after the last booking's slot. The
-//! grace period is the base grace for the cadence, or the latest the series
-//! has ever been paid plus two days if that is more, capped at the tolerance.
+//! # Obligations and habits
+//! A series is an `obligation` when most of its bookings are direct debits,
+//! transfers, standing orders or unmapped kinds, or when it is a card series
+//! with a fixed amount at a monthly or longer cadence. Everything else (card
+//! or cash spending with variable amounts, weekly card payments) is a
+//! `habit`. Habits are listed but never produce findings.
+//!
+//! # Expected date, due date and grace
+//! The expected next date is the slot after the last booking's slot. The due
+//! date is the expected date moved to Monday when it falls on a weekend (the
+//! last day of the month for within-month series). The grace period is the
+//! base grace for the cadence, or the 75th percentile of how late the last
+//! six bookings were plus two days if that is more, capped at the tolerance.
+//! Within-month series use the base grace.
 
 use std::collections::{BTreeMap, HashSet};
 
 use serde::Serialize;
 
 use crate::date::Date;
-use crate::model::{Direction, Transaction};
-use crate::normalize::purpose_shape;
+use crate::model::{Direction, Transaction, TxKind};
+use crate::normalize::{normalize_iban, normalize_payee, purpose_shape};
 
 /// Fewest occupied slots that make a series.
 pub const MIN_OCCURRENCES: usize = 3;
 
+/// Most recent bookings searched for a schedule that changed.
+const SUFFIX_MAX: usize = 36;
+
 /// How often a series repeats.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "kebab-case")]
 pub enum Cadence {
     /// Every week.
     Weekly,
     /// Every month.
     Monthly,
+    /// Every two months.
+    BiMonthly,
     /// Every three months.
     Quarterly,
     /// Every six months.
@@ -94,9 +140,10 @@ pub enum Cadence {
 
 impl Cadence {
     /// All cadences, shortest first.
-    pub const ALL: [Cadence; 5] = [
+    pub const ALL: [Cadence; 6] = [
         Cadence::Weekly,
         Cadence::Monthly,
+        Cadence::BiMonthly,
         Cadence::Quarterly,
         Cadence::HalfYearly,
         Cadence::Yearly,
@@ -107,6 +154,7 @@ impl Cadence {
         match self {
             Cadence::Weekly => "weekly",
             Cadence::Monthly => "monthly",
+            Cadence::BiMonthly => "bi-monthly",
             Cadence::Quarterly => "quarterly",
             Cadence::HalfYearly => "half-yearly",
             Cadence::Yearly => "yearly",
@@ -118,6 +166,7 @@ impl Cadence {
         match self {
             Cadence::Weekly => 7,
             Cadence::Monthly => 30,
+            Cadence::BiMonthly => 61,
             Cadence::Quarterly => 91,
             Cadence::HalfYearly => 182,
             Cadence::Yearly => 365,
@@ -128,6 +177,7 @@ impl Cadence {
         match self {
             Cadence::Weekly => None,
             Cadence::Monthly => Some(1),
+            Cadence::BiMonthly => Some(2),
             Cadence::Quarterly => Some(3),
             Cadence::HalfYearly => Some(6),
             Cadence::Yearly => Some(12),
@@ -139,6 +189,7 @@ impl Cadence {
         match self {
             Cadence::Weekly => 2,
             Cadence::Monthly => 12,
+            Cadence::BiMonthly => 15,
             Cadence::Quarterly => 20,
             Cadence::HalfYearly => 25,
             Cadence::Yearly => 30,
@@ -149,17 +200,19 @@ impl Cadence {
         match self {
             Cadence::Weekly => 1,
             Cadence::Monthly => 4,
+            Cadence::BiMonthly => 5,
             Cadence::Quarterly => 7,
             Cadence::HalfYearly => 9,
             Cadence::Yearly => 10,
         }
     }
 
-    /// Days after the expected date before a booking counts as missing.
+    /// Days after the due date before a booking counts as missing, at least.
     pub fn base_grace_days(self) -> i64 {
         match self {
             Cadence::Weekly => 3,
             Cadence::Monthly => 7,
+            Cadence::BiMonthly => 8,
             Cadence::Quarterly => 10,
             Cadence::HalfYearly => 14,
             Cadence::Yearly => 21,
@@ -175,6 +228,8 @@ pub(crate) struct Schedule {
     phase: i64,
     /// Day of month for month-based cadences.
     day: u8,
+    /// Slot is the calendar month, whatever the day.
+    within_month: bool,
 }
 
 impl Schedule {
@@ -186,9 +241,30 @@ impl Schedule {
         }
     }
 
+    /// Date after which slot `k` counts as late (before grace).
+    pub(crate) fn due_date(&self, k: i64) -> Date {
+        if self.within_month {
+            Date::from_month_index(k, 31)
+        } else {
+            self.slot_date(k).next_business_day()
+        }
+    }
+
+    /// Day of month, or weekday (0 = Monday) for weekly schedules.
+    fn day_label(&self) -> u8 {
+        match self.cadence.months() {
+            None => Date::from_epoch_days(self.phase).weekday(),
+            Some(_) => self.day,
+        }
+    }
+
     /// Nearest slot to `d` and the deviation in days (positive means late).
     /// On a tie the earlier slot wins, reading the booking as late.
     fn nearest(&self, d: Date) -> (i64, i64) {
+        if self.within_month {
+            let k = d.month_index();
+            return (k, d.days_since(self.slot_date(k)));
+        }
         let base = match self.cadence.months() {
             None => (d.epoch_days() - self.phase).div_euclid(7),
             Some(p) => (d.month_index() - self.phase).div_euclid(p),
@@ -210,6 +286,7 @@ impl Schedule {
                     cadence,
                     phase,
                     day: 1,
+                    within_month: false,
                 })
                 .collect(),
             Some(p) => (0..p)
@@ -218,6 +295,7 @@ impl Schedule {
                         cadence,
                         phase,
                         day,
+                        within_month: false,
                     })
                 })
                 .collect(),
@@ -246,9 +324,20 @@ struct FitStats {
     median_dev: i64,
 }
 
+impl FitStats {
+    /// Empty slots plus slots with more than one booking.
+    fn flaws(&self) -> usize {
+        self.span - self.occupied + self.dup_slots
+    }
+}
+
 impl Fit {
     fn with(dates: &[Date], schedule: Schedule) -> Fit {
-        let tol = schedule.cadence.tolerance_days();
+        let tol = if schedule.within_month {
+            i64::MAX - 1
+        } else {
+            schedule.cadence.tolerance_days()
+        };
         let mut cost = 0;
         let assign: Vec<Option<(i64, i64)>> = dates
             .iter()
@@ -267,9 +356,9 @@ impl Fit {
         }
     }
 
-    fn best(dates: &[Date], cadence: Cadence) -> Option<Fit> {
+    fn pick(dates: &[Date], schedules: impl Iterator<Item = Schedule>) -> Option<Fit> {
         let mut best: Option<Fit> = None;
-        for schedule in Schedule::candidates(cadence) {
+        for schedule in schedules {
             let fit = Fit::with(dates, schedule);
             let better = match &best {
                 None => true,
@@ -280,6 +369,22 @@ impl Fit {
             }
         }
         best
+    }
+
+    fn best(dates: &[Date], cadence: Cadence) -> Option<Fit> {
+        Fit::pick(dates, Schedule::candidates(cadence).into_iter())
+    }
+
+    fn best_within_month(dates: &[Date]) -> Option<Fit> {
+        Fit::pick(
+            dates,
+            (1..=31u8).map(|day| Schedule {
+                cadence: Cadence::Monthly,
+                phase: 0,
+                day,
+                within_month: true,
+            }),
+        )
     }
 
     fn stats(&self) -> FitStats {
@@ -306,18 +411,42 @@ impl Fit {
 
 /// True when a fit is good enough to assert a series (see the module docs).
 fn accepted(fit: &Fit) -> bool {
+    accepted_with(fit, MIN_OCCURRENCES)
+}
+
+fn accepted_with(fit: &Fit, min_occupied: usize) -> bool {
     let s = fit.stats();
+    if fit.schedule.within_month {
+        return s.occupied >= min_occupied && s.dup_slots == 0 && s.occupied * 4 >= s.span * 3;
+    }
     let outliers = s.n - fit.inliers;
     let cadence = fit.schedule.cadence;
-    s.occupied >= MIN_OCCURRENCES
+    s.occupied >= min_occupied
         && outliers * 100 <= s.n * 15
         && s.occupied * 4 >= s.span * 3
         && s.dup_slots * 4 <= s.occupied
         && s.median_dev <= cadence.max_median_deviation()
 }
 
-/// The best accepted fit over all cadences.
+/// The best accepted fit over all cadences, then the within-month schedule
+/// when it has fewer flaws than a monthly one.
 fn choose(dates: &[Date]) -> Option<Fit> {
+    let mut best = choose_regular(dates);
+    if let Some(w) = Fit::best_within_month(dates).filter(accepted) {
+        let ws = w.stats();
+        let take = match &best {
+            None => true,
+            Some((b, bs)) => b.schedule.cadence == Cadence::Monthly && bs.flaws() > ws.flaws(),
+        };
+        if take {
+            best = Some((w, ws));
+        }
+    }
+    best.map(|(f, _)| f)
+}
+
+/// The best accepted fit over the day-based cadences.
+fn choose_regular(dates: &[Date]) -> Option<(Fit, FitStats)> {
     let mut best: Option<(Fit, FitStats)> = None;
     for cadence in Cadence::ALL {
         let Some(fit) = Fit::best(dates, cadence) else {
@@ -340,7 +469,7 @@ fn choose(dates: &[Date]) -> Option<Fit> {
             best = Some((fit, s));
         }
     }
-    best.map(|(f, _)| f)
+    best
 }
 
 /// Fixed or variable amounts.
@@ -363,13 +492,12 @@ impl AmountKind {
     }
 
     /// Largest difference in minor units that still counts as the same
-    /// amount, relative to `reference`: fixed series allow
-    /// `max(1, 0.1 percent)`, variable series 30 percent.
+    /// amount, relative to `reference`: 0 for fixed series (amounts are
+    /// exact), 30 percent for variable series.
     pub fn tolerance(self, reference: i64) -> i64 {
-        let r = reference.saturating_abs();
         match self {
-            AmountKind::Fixed => (r / 1000).max(1),
-            AmountKind::Variable => r.saturating_mul(3) / 10,
+            AmountKind::Fixed => 0,
+            AmountKind::Variable => reference.saturating_abs().saturating_mul(3) / 10,
         }
     }
 
@@ -377,6 +505,38 @@ impl AmountKind {
     pub fn differs(self, a: i64, b: i64, reference: i64) -> bool {
         (a.saturating_abs() - b.saturating_abs()).saturating_abs() > self.tolerance(reference)
     }
+}
+
+/// Whether a series is something owed or a spending habit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SeriesClass {
+    /// Debits, transfers, standing orders, or fixed card payments at a
+    /// monthly or longer cadence. Produces findings.
+    Obligation,
+    /// Variable card spending or weekly card payments. Listed, never alerts.
+    Habit,
+}
+
+impl SeriesClass {
+    /// `obligation` or `habit`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SeriesClass::Obligation => "obligation",
+            SeriesClass::Habit => "habit",
+        }
+    }
+}
+
+/// A permanent move of the payment day.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ScheduleChange {
+    /// Day of month (weekday 0 = Monday for weekly series) before the change.
+    pub previous_day: u8,
+    /// Day after the change.
+    pub new_day: u8,
+    /// First booking on the new day.
+    pub since: Date,
 }
 
 /// One booking of a series.
@@ -401,8 +561,8 @@ pub struct Occurrence {
 /// A detected recurring series.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Series {
-    /// Id: counterparty key, direction and the first booking's transaction
-    /// id. Stable while the first booking stays in the series.
+    /// Stable id: counterparty key, direction, currency and, for split
+    /// streams, the stream key. Importing older history does not change it.
     pub id: String,
     /// Counterparty name from the latest booking.
     pub counterparty: String,
@@ -414,9 +574,18 @@ pub struct Series {
     pub direction: Direction,
     /// Currency of all bookings.
     pub currency: String,
+    /// Obligation or habit.
+    pub class: SeriesClass,
     /// Detected cadence.
     pub cadence: Cadence,
-    /// Typical signed amount in minor units.
+    /// Day of month of the schedule, for month-based cadences.
+    pub schedule_day: Option<u8>,
+    /// Weekday of the schedule (0 = Monday), for weekly series.
+    pub schedule_weekday: Option<u8>,
+    /// Paid on varying days within each calendar month.
+    pub within_month: bool,
+    /// Typical amount in minor units, signed: negative for debits, positive
+    /// for credits.
     pub typical_amount_minor: i64,
     /// Fixed or variable.
     pub amount_kind: AmountKind,
@@ -426,10 +595,17 @@ pub struct Series {
     pub last_date: Date,
     /// Bookings in the series, extras included.
     pub count: usize,
-    /// Next expected booking date.
+    /// Next expected booking date, as the schedule has it.
     pub expected_next: Date,
-    /// Days of grace after an expected date before it counts as missed.
+    /// Next due date: the expected date moved off a weekend (the month's
+    /// last day for within-month series). Grace counts from here.
+    pub next_due: Date,
+    /// Days of grace after a due date before it counts as missed.
     pub grace_days: i64,
+    /// Stream key when the counterparty was split, for example `amount:-1230`.
+    pub stream: Option<String>,
+    /// Set when the payment day moved.
+    pub schedule_change: Option<ScheduleChange>,
     /// The bookings, oldest first.
     pub occurrences: Vec<Occurrence>,
     #[serde(skip)]
@@ -440,6 +616,11 @@ impl Series {
     /// Expected date of slot `k` of this series.
     pub(crate) fn slot_date(&self, k: i64) -> Date {
         self.schedule.slot_date(k)
+    }
+
+    /// Due date of slot `k` of this series.
+    pub(crate) fn due_date(&self, k: i64) -> Date {
+        self.schedule.due_date(k)
     }
 
     /// Primary bookings, oldest first.
@@ -453,6 +634,40 @@ impl Series {
 
     pub(crate) fn last_slot(&self) -> i64 {
         self.occurrences.iter().map(|o| o.slot).max().unwrap_or(0)
+    }
+
+    /// True when `text` names this series' counterparty: a case-insensitive
+    /// part of the name, the normalized name, or a part of the IBAN.
+    pub fn matches_counterparty(&self, text: &str) -> bool {
+        text_matches(
+            text,
+            &self.counterparty,
+            &self.counterparty_key,
+            self.iban.as_deref(),
+        )
+    }
+}
+
+fn text_matches(text: &str, name: &str, key: &str, iban: Option<&str>) -> bool {
+    let lower = text.trim().to_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    if name.to_lowercase().contains(&lower) {
+        return true;
+    }
+    let norm = normalize_payee(text);
+    if !norm.is_empty()
+        && (normalize_payee(name).contains(&norm)
+            || key
+                .strip_prefix("payee:")
+                .is_some_and(|p| p.contains(&norm)))
+    {
+        return true;
+    }
+    match (normalize_iban(text), iban) {
+        (Some(q), Some(i)) => q.len() >= 4 && i.contains(&q),
+        _ => false,
     }
 }
 
@@ -478,6 +693,36 @@ pub struct Candidate {
     pub expected_next: Date,
 }
 
+/// How well a series matches a document's amount and counterparty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MatchQuality {
+    /// Counterparty matches and the typical amount is exactly the amount.
+    Exact,
+    /// Counterparty matches and the typical or an earlier amount is within the tolerance.
+    Close,
+    /// Counterparty matches, amount does not.
+    NameOnly,
+    /// Amount within the tolerance, counterparty does not match.
+    AmountOnly,
+}
+
+/// One candidate from [`Detection::match_series`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct SeriesMatch {
+    /// The series.
+    pub series_id: String,
+    /// Its counterparty name.
+    pub counterparty: String,
+    /// Match quality, best first when sorted.
+    pub quality: MatchQuality,
+    /// The series amount (typical or earlier primary) closest to the
+    /// requested amount, signed.
+    pub matched_amount_minor: i64,
+    /// Absolute difference between that amount and the requested one.
+    pub amount_difference_minor: i64,
+}
+
 /// Result of [`detect_series`].
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Detection {
@@ -485,6 +730,64 @@ pub struct Detection {
     pub series: Vec<Series>,
     /// Two-booking candidates.
     pub candidates: Vec<Candidate>,
+}
+
+impl Detection {
+    /// The series with this id.
+    pub fn series_by_id(&self, id: &str) -> Option<&Series> {
+        self.series.iter().find(|s| s.id == id)
+    }
+
+    /// Series whose counterparty matches `text` (name, normalized name or IBAN).
+    pub fn series_for_counterparty(&self, text: &str) -> Vec<&Series> {
+        self.series
+            .iter()
+            .filter(|s| s.matches_counterparty(text))
+            .collect()
+    }
+
+    /// Series that could be the one a document describes: `amount_minor_abs`
+    /// is the unsigned amount from the document, `name_or_iban` the
+    /// counterparty (may be empty), `tolerance_minor` the allowed amount
+    /// difference. Compared amounts are the typical amount and every earlier
+    /// primary amount. Best matches first.
+    pub fn match_series(
+        &self,
+        amount_minor_abs: i64,
+        name_or_iban: &str,
+        tolerance_minor: i64,
+    ) -> Vec<SeriesMatch> {
+        let want = amount_minor_abs.saturating_abs();
+        let tol = tolerance_minor.saturating_abs();
+        let mut out = Vec::new();
+        for s in &self.series {
+            let name = s.matches_counterparty(name_or_iban);
+            let (matched, diff) = std::iter::once(s.typical_amount_minor)
+                .chain(s.primaries().map(|o| o.amount_minor))
+                .map(|a| (a, (a.saturating_abs() - want).saturating_abs()))
+                .min_by_key(|(_, d)| *d)
+                .unwrap_or((s.typical_amount_minor, i64::MAX));
+            let typical_exact = s.typical_amount_minor.saturating_abs() == want;
+            let quality = match (name, diff <= tol) {
+                (true, _) if typical_exact => MatchQuality::Exact,
+                (true, true) => MatchQuality::Close,
+                (true, false) => MatchQuality::NameOnly,
+                (false, true) => MatchQuality::AmountOnly,
+                (false, false) => continue,
+            };
+            out.push(SeriesMatch {
+                series_id: s.id.clone(),
+                counterparty: s.counterparty.clone(),
+                quality,
+                matched_amount_minor: matched,
+                amount_difference_minor: diff,
+            });
+        }
+        out.sort_by(|a, b| {
+            (a.quality, a.amount_difference_minor).cmp(&(b.quality, b.amount_difference_minor))
+        });
+        out
+    }
 }
 
 /// Grouping key of a booking, or `None` when it has neither IBAN nor payee.
@@ -504,6 +807,60 @@ pub fn detect_series(txns: &[Transaction]) -> Detection {
 
 type GroupKey = (String, Direction, String);
 
+fn sort_members(members: &mut [&Transaction]) {
+    members.sort_by(|a, b| (a.booking_date, &a.id).cmp(&(b.booking_date, &b.id)));
+}
+
+/// Most common normalized payee of a group.
+fn main_payee(members: &[&Transaction]) -> Option<String> {
+    let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for t in members {
+        *counts.entry(t.payee_norm.as_str()).or_default() += 1;
+    }
+    counts
+        .into_iter()
+        .max_by_key(|(_, c)| *c)
+        .map(|(p, _)| p.to_string())
+}
+
+/// Merge payee groups without IBAN into a fitting IBAN group of the same payee.
+fn merge_payee_groups(groups: &mut BTreeMap<GroupKey, Vec<&Transaction>>) {
+    let payee_keys: Vec<GroupKey> = groups
+        .keys()
+        .filter(|k| k.0.starts_with("payee:"))
+        .cloned()
+        .collect();
+    for pk in payee_keys {
+        let norm = pk.0.trim_start_matches("payee:").to_string();
+        let mut targets: Vec<(usize, GroupKey)> = groups
+            .iter()
+            .filter(|(k, v)| {
+                k.0.starts_with("iban:")
+                    && k.1 == pk.1
+                    && k.2 == pk.2
+                    && main_payee(v).as_deref() == Some(norm.as_str())
+            })
+            .map(|(k, v)| (v.len(), k.clone()))
+            .collect();
+        targets.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+        let Some(extra) = groups.get(&pk).cloned() else {
+            continue;
+        };
+        for (_, ik) in targets {
+            let Some(base) = groups.get(&ik) else {
+                continue;
+            };
+            let mut combined: Vec<&Transaction> = base.iter().chain(&extra).copied().collect();
+            sort_members(&mut combined);
+            if choose(&dates_of(&combined)).is_some() {
+                groups.insert(ik, combined);
+                groups.remove(&pk);
+                break;
+            }
+        }
+    }
+}
+
 pub(crate) fn detect_refs(txns: &[&Transaction]) -> Detection {
     let mut groups: BTreeMap<GroupKey, Vec<&Transaction>> = BTreeMap::new();
     for t in txns.iter().copied() {
@@ -517,16 +874,19 @@ pub(crate) fn detect_refs(txns: &[&Transaction]) -> Detection {
                 .push(t);
         }
     }
+    for members in groups.values_mut() {
+        sort_members(members);
+    }
+    merge_payee_groups(&mut groups);
     let mut out = Detection::default();
-    for (key, mut members) in groups {
-        members.sort_by(|a, b| (a.booking_date, &a.id).cmp(&(b.booking_date, &b.id)));
-        analyse_group(&key, &members, &mut out);
+    for (key, members) in &groups {
+        analyse_group(key, members, &mut out);
     }
     out.series.sort_by(|a, b| {
-        (a.direction, a.counterparty.to_lowercase(), a.first_date).cmp(&(
+        (a.direction, a.counterparty.to_lowercase(), &a.id).cmp(&(
             b.direction,
             b.counterparty.to_lowercase(),
-            b.first_date,
+            &b.id,
         ))
     });
     out.candidates.sort_by(|a, b| {
@@ -540,6 +900,10 @@ fn dates_of(members: &[&Transaction]) -> Vec<Date> {
     members.iter().map(|t| t.booking_date).collect()
 }
 
+fn is_card_like(t: &Transaction) -> bool {
+    matches!(t.kind, TxKind::Card | TxKind::Cash)
+}
+
 fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) {
     if members.len() == 2 {
         if let Some(c) = candidate(key, members) {
@@ -550,19 +914,24 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
     if members.len() < MIN_OCCURRENCES {
         return;
     }
-    if let Some(fit) = choose(&dates_of(members)) {
-        out.series.push(build_series(key, members, &fit));
+    let dates = dates_of(members);
+    if choose_regular(&dates).is_some() {
+        if let Some(fit) = choose(&dates) {
+            out.series
+                .push(build_series(key, members, &fit, None, None));
+        }
         return;
     }
 
     // Split into distinct streams: purpose shape first, then exact amount.
+    let before = out.series.len();
     let mut taken: HashSet<&str> = HashSet::new();
     let by_shape = partition(members, |t| {
         purpose_shape(t.purpose.as_deref().unwrap_or(""))
     });
     if by_shape.len() >= 2 {
-        for part in by_shape.values() {
-            try_part(key, part, &mut taken, out);
+        for (shape, part) in &by_shape {
+            try_part(key, part, &format!("shape:{shape}"), &mut taken, out);
         }
     }
     let rest: Vec<&Transaction> = members
@@ -572,10 +941,89 @@ fn analyse_group(key: &GroupKey, members: &[&Transaction], out: &mut Detection) 
         .collect();
     let by_amount = partition(&rest, |t| t.amount_minor);
     if by_amount.len() >= 2 {
-        for part in by_amount.values() {
-            try_part(key, part, &mut taken, out);
+        for (amount, part) in &by_amount {
+            try_part(key, part, &format!("amount:{amount}"), &mut taken, out);
         }
     }
+    if out.series.len() > before {
+        return;
+    }
+
+    let card_like = members.iter().filter(|t| is_card_like(t)).count();
+    let mostly_card = card_like * 2 > members.len();
+
+    // The payment day moved for good: the earlier bookings were regular on
+    // another day, the recent ones are regular on the new day.
+    if !mostly_card && let Some((start, fit)) = recent_suffix(members) {
+        let (prefix, suffix) = members.split_at(start);
+        if let Some(change) = schedule_change(prefix, suffix, &fit) {
+            out.series
+                .push(build_series(key, suffix, &fit, None, Some(change)));
+            return;
+        }
+    }
+
+    // A payer who wanders within the month.
+    if let Some(fit) = Fit::best_within_month(&dates).filter(accepted) {
+        out.series
+            .push(build_series(key, members, &fit, None, None));
+        return;
+    }
+
+    // Irregular in the past, regular lately: keep the recent part alive.
+    if !mostly_card && let Some((start, fit)) = recent_suffix(members) {
+        let suffix = members.get(start..).unwrap_or_default();
+        out.series.push(build_series(key, suffix, &fit, None, None));
+    }
+}
+
+/// The longest recent run of bookings that fits a day-based schedule on its
+/// own, starting with a booking close to its expected date.
+fn recent_suffix(members: &[&Transaction]) -> Option<(usize, Fit)> {
+    let n = members.len();
+    let lo = n.saturating_sub(SUFFIX_MAX).max(1);
+    for start in lo..=n.saturating_sub(MIN_OCCURRENCES) {
+        let Some((fit, _)) = members
+            .get(start..)
+            .map(dates_of)
+            .and_then(|d| choose_regular(&d))
+        else {
+            continue;
+        };
+        let max_dev = fit.schedule.cadence.max_median_deviation();
+        if matches!(fit.assign.first(), Some(Some((_, dev))) if dev.abs() <= max_dev) {
+            return Some((start, fit));
+        }
+    }
+    None
+}
+
+/// The move of the payment day, when the earlier bookings were themselves
+/// regular (at least two, all within tolerance) on a different day.
+fn schedule_change(
+    prefix: &[&Transaction],
+    suffix: &[&Transaction],
+    fit: &Fit,
+) -> Option<ScheduleChange> {
+    let since = suffix.first()?.booking_date;
+    let new_day = fit.schedule.day_label();
+    let weekly = fit.schedule.cadence == Cadence::Weekly;
+    if prefix.len() < 2 {
+        return None;
+    }
+    let old = Fit::best(&dates_of(prefix), fit.schedule.cadence)?;
+    if old.inliers != prefix.len() || !accepted_with(&old, 2) {
+        return None;
+    }
+    let previous_day = old.schedule.day_label();
+    let (modulus, min_diff) = if weekly { (7, 1) } else { (31, 4) };
+    let raw = (i32::from(previous_day) - i32::from(new_day)).abs();
+    let diff = raw.min(modulus - raw);
+    (diff >= min_diff).then_some(ScheduleChange {
+        previous_day,
+        new_day,
+        since,
+    })
 }
 
 fn partition<'a, K: Ord>(
@@ -592,6 +1040,7 @@ fn partition<'a, K: Ord>(
 fn try_part<'a>(
     key: &GroupKey,
     part: &[&'a Transaction],
+    stream: &str,
     taken: &mut HashSet<&'a str>,
     out: &mut Detection,
 ) {
@@ -599,7 +1048,7 @@ fn try_part<'a>(
         return;
     }
     if let Some(fit) = choose(&dates_of(part)) {
-        let series = build_series(key, part, &fit);
+        let series = build_series(key, part, &fit, Some(stream.to_string()), None);
         for o in &series.occurrences {
             if let Some(t) = part.iter().find(|t| t.id == o.transaction_id) {
                 taken.insert(t.id.as_str());
@@ -611,12 +1060,7 @@ fn try_part<'a>(
 
 fn candidate(key: &GroupKey, members: &[&Transaction]) -> Option<Candidate> {
     let dates = dates_of(members);
-    for cadence in [
-        Cadence::Monthly,
-        Cadence::Quarterly,
-        Cadence::HalfYearly,
-        Cadence::Yearly,
-    ] {
+    for cadence in Cadence::ALL.into_iter().skip(1) {
         let Some(fit) = Fit::best(&dates, cadence) else {
             continue;
         };
@@ -643,7 +1087,7 @@ fn candidate(key: &GroupKey, members: &[&Transaction]) -> Option<Candidate> {
     None
 }
 
-fn median(values: &mut [i64]) -> i64 {
+pub(crate) fn median(values: &mut [i64]) -> i64 {
     values.sort_unstable();
     match values.len() {
         0 => 0,
@@ -681,7 +1125,32 @@ fn classify(amounts: &[i64]) -> AmountKind {
     }
 }
 
-fn build_series(key: &GroupKey, members: &[&Transaction], fit: &Fit) -> Series {
+fn series_id(key: &GroupKey, stream: Option<&str>) -> String {
+    let base = format!("{}/{}/{}", key.0, key.1.as_str(), key.2);
+    match stream {
+        Some(s) => format!("{base}/{s}"),
+        None => base,
+    }
+}
+
+/// 75th percentile of lateness (deviation, negative counted as 0).
+fn lateness_p75(devs: &[i64]) -> i64 {
+    let mut late: Vec<i64> = devs.iter().map(|d| (*d).max(0)).collect();
+    late.sort_unstable();
+    if late.is_empty() {
+        return 0;
+    }
+    let idx = (late.len() * 3).div_ceil(4).saturating_sub(1);
+    late.get(idx).copied().unwrap_or(0)
+}
+
+fn build_series(
+    key: &GroupKey,
+    members: &[&Transaction],
+    fit: &Fit,
+    stream: Option<String>,
+    schedule_change: Option<ScheduleChange>,
+) -> Series {
     let schedule = fit.schedule;
     let cadence = schedule.cadence;
     let inliers: Vec<(&Transaction, i64, i64)> = members
@@ -723,11 +1192,8 @@ fn build_series(key: &GroupKey, members: &[&Transaction], fit: &Fit) -> Series {
         })
         .collect();
 
-    let prim_amounts: Vec<i64> = occurrences
-        .iter()
-        .filter(|o| o.primary)
-        .map(|o| o.amount_minor)
-        .collect();
+    let prim: Vec<&Occurrence> = occurrences.iter().filter(|o| o.primary).collect();
+    let prim_amounts: Vec<i64> = prim.iter().map(|o| o.amount_minor).collect();
     let amount_kind = classify(&prim_amounts);
     let typical_amount_minor = match amount_kind {
         AmountKind::Fixed => {
@@ -739,16 +1205,26 @@ fn build_series(key: &GroupKey, members: &[&Transaction], fit: &Fit) -> Series {
             median(&mut tail)
         }
     };
-    let latest_dev = occurrences
-        .iter()
-        .filter(|o| o.primary)
-        .map(|o| o.deviation_days)
-        .max()
-        .unwrap_or(0);
     let base = cadence.base_grace_days();
-    let grace_days = base
-        .max(latest_dev + 2)
-        .min(cadence.tolerance_days().max(base));
+    let grace_days = if schedule.within_month {
+        base
+    } else {
+        let recent: Vec<i64> = prim[prim.len().saturating_sub(6)..]
+            .iter()
+            .map(|o| o.deviation_days)
+            .collect();
+        base.max(lateness_p75(&recent) + 2)
+            .min(cadence.tolerance_days().max(base))
+    };
+
+    let card_like = inliers.iter().filter(|(t, _, _)| is_card_like(t)).count();
+    let class = if card_like * 2 <= inliers.len()
+        || (amount_kind == AmountKind::Fixed && cadence >= Cadence::Monthly)
+    {
+        SeriesClass::Obligation
+    } else {
+        SeriesClass::Habit
+    };
 
     let first_date = occurrences
         .first()
@@ -756,22 +1232,29 @@ fn build_series(key: &GroupKey, members: &[&Transaction], fit: &Fit) -> Series {
     let last_date = occurrences.last().map_or(first_date, |o| o.date);
     let last_slot = occurrences.iter().map(|o| o.slot).max().unwrap_or(0);
     let latest = inliers.last().map(|(t, _, _)| *t);
-    let first_id = inliers.first().map_or("", |(t, _, _)| t.id.as_str());
+    let weekly = cadence == Cadence::Weekly;
     Series {
-        id: format!("{}/{}/{first_id}", key.0, key.1.as_str()),
+        id: series_id(key, stream.as_deref()),
         counterparty: latest.map(|t| t.payee.clone()).unwrap_or_default(),
         counterparty_key: key.0.clone(),
         iban: key.0.strip_prefix("iban:").map(str::to_string),
         direction: key.1,
         currency: key.2.clone(),
+        class,
         cadence,
+        schedule_day: (!weekly).then_some(schedule.day_label()),
+        schedule_weekday: weekly.then_some(schedule.day_label()),
+        within_month: schedule.within_month,
         typical_amount_minor,
         amount_kind,
         first_date,
         last_date,
         count: occurrences.len(),
         expected_next: schedule.slot_date(last_slot + 1),
+        next_due: schedule.due_date(last_slot + 1),
         grace_days,
+        stream,
+        schedule_change,
         occurrences,
         schedule,
     }
@@ -803,10 +1286,15 @@ mod tests {
         assert_eq!(s.cadence, Cadence::Monthly);
         assert_eq!(s.count, 14);
         assert_eq!(s.amount_kind, AmountKind::Fixed);
+        assert_eq!(s.class, SeriesClass::Obligation);
         assert_eq!(s.typical_amount_minor, -4_990);
         assert_eq!(s.direction, Direction::Debit);
         assert_eq!(s.first_date, date("2025-10-01"));
+        assert_eq!(s.schedule_day, Some(1));
+        assert_eq!(s.schedule_weekday, None);
+        assert!(!s.within_month);
         assert_eq!(s.expected_next, date("2026-12-01"));
+        assert_eq!(s.next_due, date("2026-12-01"));
         assert_eq!(s.iban.as_deref(), Some(IBAN));
         assert_eq!(s.counterparty, "Beispiel Fitness GmbH");
         assert!(s.occurrences.iter().all(|o| o.primary));
@@ -815,6 +1303,15 @@ mod tests {
                 .iter()
                 .all(|o| (0..=2).contains(&o.deviation_days))
         );
+    }
+
+    #[test]
+    fn due_date_rolls_off_the_weekend() {
+        // Last booking in July 2026; 2026-08-01 is a Saturday.
+        let dates = monthly(2025, 10, 1, 10);
+        let s = only_series(&series(&refs(&dates), -4_990, "Fitness", IBAN));
+        assert_eq!(s.expected_next, date("2026-08-01"));
+        assert_eq!(s.next_due, date("2026-08-03"));
     }
 
     #[test]
@@ -852,8 +1349,24 @@ mod tests {
         ];
         let s = only_series(&series(&dates, -115_000, "Vermietung", IBAN));
         assert_eq!(s.cadence, Cadence::Monthly);
+        assert!(!s.within_month);
         assert_eq!(s.count, 11);
-        assert!(s.grace_days > Cadence::Monthly.base_grace_days());
+        // Lateness of the last six: 0, 0, 2, 0, 7, 1; 75th percentile 2.
+        assert_eq!(s.grace_days, Cadence::Monthly.base_grace_days());
+    }
+
+    #[test]
+    fn grace_follows_the_75th_percentile_of_recent_lateness() {
+        assert_eq!(lateness_p75(&[0, -1, 2, 0, 7, 1]), 2);
+        assert_eq!(lateness_p75(&[9, 9, 9, 9, 0, 0]), 9);
+        assert_eq!(lateness_p75(&[]), 0);
+        // A payer who is regularly 8 days late gets 10 days of grace.
+        let dates: Vec<String> = monthly(2025, 10, 1, 10)
+            .iter()
+            .map(|d| date(d).add_days(8).to_string())
+            .collect();
+        let s = only_series(&series(&refs(&dates), -50_000, "Spaet", IBAN));
+        assert!(s.grace_days >= Cadence::Monthly.base_grace_days());
         assert!(s.grace_days <= Cadence::Monthly.tolerance_days());
     }
 
@@ -893,6 +1406,30 @@ mod tests {
         let s = only_series(&series(&refs(&w), -1_500, "W", IBAN));
         assert_eq!(s.cadence, Cadence::Weekly);
         assert_eq!(s.expected_next, date("2026-10-30"));
+        assert_eq!(s.schedule_weekday, Some(4));
+        assert_eq!(s.schedule_day, None);
+    }
+
+    #[test]
+    fn bi_monthly_cadence() {
+        let dates = [
+            "2025-11-10",
+            "2026-01-12",
+            "2026-03-10",
+            "2026-05-11",
+            "2026-07-10",
+        ];
+        let s = only_series(&series(&dates, -4_200, "Wasserwerk", IBAN));
+        assert_eq!(s.cadence, Cadence::BiMonthly);
+        assert_eq!(s.expected_next, date("2026-09-10"));
+        assert_eq!(Cadence::BiMonthly.as_str(), "bi-monthly");
+        assert_eq!(serde_json::to_value(s.cadence).unwrap(), "bi-monthly");
+        // A monthly series is not read as bi-monthly.
+        let m = monthly(2026, 1, 10, 6);
+        assert_eq!(
+            only_series(&series(&refs(&m), -4_200, "M", IBAN)).cadence,
+            Cadence::Monthly
+        );
     }
 
     #[test]
@@ -946,6 +1483,29 @@ mod tests {
     }
 
     #[test]
+    fn weekly_card_shopping_is_a_habit() {
+        let dates: Vec<String> = (0..10)
+            .map(|i| date("2026-01-03").add_days(7 * i).to_string())
+            .collect();
+        let txns: Vec<Transaction> = dates
+            .iter()
+            .enumerate()
+            .map(|(i, d)| tx(d, -4_000 - 517 * i as i64, "Beispielmarkt", None, ""))
+            .collect();
+        let s = only_series(&txns);
+        assert_eq!(s.class, SeriesClass::Habit);
+        // A fixed monthly card subscription is an obligation.
+        let m = monthly(2026, 1, 9, 6);
+        let card: Vec<Transaction> = m
+            .iter()
+            .map(|d| tx(d, -1_299, "Musikdienst", None, ""))
+            .collect();
+        let s = only_series(&card);
+        assert_eq!(s.class, SeriesClass::Obligation);
+        assert_eq!(SeriesClass::Habit.as_str(), "habit");
+    }
+
+    #[test]
     fn price_change_does_not_split_the_series() {
         let dates = monthly(2026, 4, 12, 6);
         let mut txns = series(&refs(&dates[..3]), -100, "Streamflix Digital Ltd", IBAN);
@@ -980,7 +1540,15 @@ mod tests {
                 .iter()
                 .all(|s| s.count == 8 && s.cadence == Cadence::Monthly)
         );
-        assert_ne!(d.series[0].id, d.series[1].id);
+        let mut ids: Vec<&str> = d.series.iter().map(|s| s.id.as_str()).collect();
+        ids.sort_unstable();
+        assert_eq!(
+            ids,
+            [
+                format!("iban:{IBAN}/debit/EUR/amount:-1230"),
+                format!("iban:{IBAN}/debit/EUR/amount:-4560"),
+            ]
+        );
     }
 
     #[test]
@@ -1022,6 +1590,7 @@ mod tests {
         let s = only_series(&txns);
         assert_eq!(s.count, 8);
         assert_eq!(s.typical_amount_minor, -1_399);
+        assert_eq!(s.stream.as_deref(), Some("shape:pb streamdienst abo"));
     }
 
     #[test]
@@ -1039,6 +1608,7 @@ mod tests {
         let s = only_series(&txns);
         assert_eq!(s.direction, Direction::Credit);
         assert_eq!(s.amount_kind, AmountKind::Variable);
+        assert_eq!(s.class, SeriesClass::Obligation);
         assert!((308_755..=342_950).contains(&s.typical_amount_minor));
     }
 
@@ -1075,6 +1645,137 @@ mod tests {
     }
 
     #[test]
+    fn permanent_change_of_payment_day_keeps_the_series() {
+        let mut dates = monthly(2026, 1, 1, 6);
+        dates.extend(monthly(2026, 7, 15, 3));
+        let s = only_series(&series(&refs(&dates), -115_000, "Vermietung", IBAN));
+        assert_eq!(s.count, 3);
+        assert_eq!(s.schedule_day, Some(15));
+        assert_eq!(s.first_date, date("2026-07-15"));
+        assert_eq!(s.expected_next, date("2026-10-15"));
+        let change = s.schedule_change.as_ref().unwrap();
+        assert_eq!(
+            (change.previous_day, change.new_day, change.since),
+            (1, 15, date("2026-07-15"))
+        );
+    }
+
+    #[test]
+    fn wandering_payer_is_paid_within_the_month() {
+        let dates = [
+            "2026-01-01",
+            "2026-02-05",
+            "2026-03-10",
+            "2026-04-28",
+            "2026-05-30",
+            "2026-06-02",
+            "2026-07-19",
+            "2026-08-27",
+            "2026-09-03",
+        ];
+        let s = only_series(&series(&dates, -20_000, "Sparplan", IBAN));
+        assert!(s.within_month);
+        assert_eq!(s.cadence, Cadence::Monthly);
+        assert_eq!(s.count, 9);
+        assert!(s.occurrences.iter().all(|o| o.primary));
+        assert_eq!(s.last_slot() - s.first_slot() + 1, 9);
+        assert_eq!(s.next_due, date("2026-10-31"));
+        assert_eq!(s.grace_days, Cadence::Monthly.base_grace_days());
+    }
+
+    #[test]
+    fn payee_without_iban_merges_into_its_iban_group() {
+        let dates = monthly(2025, 10, 3, 10);
+        let mut txns = series(&refs(&dates[..6]), -2_999, "Funknetz Beispiel GmbH", IBAN);
+        // Later the bank stopped exporting the IBAN for this payee.
+        for d in &dates[6..] {
+            txns.push(tx(d, -2_999, "FUNKNETZ BEISPIEL GMBH", None, "Rechnung"));
+        }
+        let s = only_series(&txns);
+        assert_eq!(s.count, 10);
+        assert_eq!(s.counterparty_key, format!("iban:{IBAN}"));
+
+        // A different payee without IBAN stays apart.
+        let mut other = series(&refs(&dates), -2_999, "Funknetz Beispiel GmbH", IBAN);
+        for d in monthly(2025, 10, 20, 10) {
+            other.push(tx(&d, -1_000, "Andere Firma", None, ""));
+        }
+        assert_eq!(detect_series(&other).series.len(), 2);
+    }
+
+    #[test]
+    fn series_id_survives_older_history() {
+        let dates = monthly(2025, 1, 5, 23);
+        let all = series(&refs(&dates), -4_990, "Fitness", IBAN);
+        let recent = only_series(&all[12..]);
+        let full = only_series(&all);
+        assert_eq!(recent.id, full.id);
+        assert_eq!(full.id, format!("iban:{IBAN}/debit/EUR"));
+
+        // Split streams keep their ids too.
+        let mut two = series(&refs(&dates), -1_230, "Versicherung", IBAN);
+        two.extend(series(&refs(&dates), -4_560, "Versicherung", IBAN));
+        let mut ids_full: Vec<String> = detect_series(&two)
+            .series
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        let late: Vec<Transaction> = two
+            .iter()
+            .filter(|t| t.booking_date >= date("2026-01-01"))
+            .cloned()
+            .collect();
+        let mut ids_late: Vec<String> = detect_series(&late)
+            .series
+            .into_iter()
+            .map(|s| s.id)
+            .collect();
+        ids_full.sort();
+        ids_late.sort();
+        assert_eq!(ids_full, ids_late);
+    }
+
+    #[test]
+    fn lookup_and_matching_api() {
+        let leasing = "DE00333300000000000033";
+        let mut txns = series(
+            &refs(&monthly(2025, 10, 15, 8)),
+            -63_510,
+            "Beispiel Auto Leasing GmbH",
+            leasing,
+        );
+        txns.extend(series(
+            &refs(&monthly(2025, 10, 1, 8)),
+            -4_990,
+            "Beispiel Fitness GmbH",
+            IBAN,
+        ));
+        let d = detect_series(&txns);
+        let id = format!("iban:{leasing}/debit/EUR");
+        assert_eq!(d.series_by_id(&id).unwrap().typical_amount_minor, -63_510);
+        assert!(d.series_by_id("nope").is_none());
+        assert_eq!(d.series_for_counterparty("auto leasing").len(), 1);
+        assert_eq!(d.series_for_counterparty("DE00 3333 0000").len(), 1);
+        assert_eq!(d.series_for_counterparty("beispiel").len(), 2);
+        assert!(d.series_for_counterparty("").is_empty());
+
+        // The lease application said 635.11; the bank books 635.10.
+        let m = d.match_series(63_511, "Beispiel Auto Leasing", 5);
+        assert_eq!(m[0].series_id, id);
+        assert_eq!(m[0].quality, MatchQuality::Close);
+        assert_eq!(m[0].amount_difference_minor, 1);
+        assert_eq!(m[0].matched_amount_minor, -63_510);
+        let exact = d.match_series(63_510, "DE00333300000000000033", 0);
+        assert_eq!(exact[0].quality, MatchQuality::Exact);
+        let by_amount = d.match_series(4_990, "", 0);
+        assert_eq!(by_amount.len(), 1);
+        assert_eq!(by_amount[0].quality, MatchQuality::AmountOnly);
+        let by_name = d.match_series(1, "Fitness", 0);
+        assert_eq!(by_name[0].quality, MatchQuality::NameOnly);
+        assert!(d.match_series(1, "nobody", 0).is_empty());
+    }
+
+    #[test]
     fn grouping_keys() {
         let with_iban = tx("2026-01-01", -1, "A GmbH", Some(IBAN), "");
         assert_eq!(
@@ -1106,11 +1807,13 @@ mod tests {
             AmountKind::Fixed
         );
         assert_eq!(classify(&[100, 120, 90, 130, 95]), AmountKind::Variable);
-        assert!(!AmountKind::Fixed.differs(-63_510, -63_511, -63_511));
-        assert!(AmountKind::Fixed.differs(-90_500, -90_000, -90_000));
+        // Fixed amounts are exact.
+        assert!(AmountKind::Fixed.differs(-63_510, -63_511, -63_511));
+        assert!(AmountKind::Fixed.differs(1_000, 1_001, 1_000));
+        assert!(!AmountKind::Fixed.differs(-1_000, -1_000, -1_000));
         assert!(!AmountKind::Variable.differs(330_000, 300_000, 300_000));
         assert!(AmountKind::Variable.differs(150_000, 300_000, 300_000));
-        assert_eq!(AmountKind::Fixed.tolerance(0), 1);
+        assert_eq!(AmountKind::Fixed.tolerance(5_000), 0);
         assert_eq!(AmountKind::Variable.tolerance(-1_000), 300);
         assert_eq!(AmountKind::Fixed.as_str(), "fixed");
         assert_eq!(Cadence::HalfYearly.as_str(), "half-yearly");

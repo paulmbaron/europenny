@@ -13,6 +13,8 @@
 //! # Schema versions
 //! `schema_migrations` lists applied migrations. Opening a store applies the
 //! missing ones in one transaction and refuses a store from a newer build.
+//! Version 2 adds the `acknowledgements` table and recomputes the stored
+//! normalized payee with the current rules.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -22,14 +24,16 @@ use serde::Serialize;
 
 use crate::date::Date;
 use crate::error::{BankError, Result};
+use crate::findings::Acknowledgement;
 use crate::model::{ParsedRow, Transaction, TxKind};
 use crate::normalize::normalize_payee;
 
 /// Migrations in order. Never edit a released entry; append a new one.
-const MIGRATIONS: &[(i64, &str, &str)] = &[(
-    1,
-    "initial",
-    "CREATE TABLE transactions (
+const MIGRATIONS: &[(i64, &str, &str)] = &[
+    (
+        1,
+        "initial",
+        "CREATE TABLE transactions (
         id            TEXT PRIMARY KEY,
         content_hash  TEXT NOT NULL,
         ordinal       INTEGER NOT NULL,
@@ -65,10 +69,20 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[(
         first_date    TEXT,
         last_date     TEXT
     );",
-)];
+    ),
+    (
+        2,
+        "acknowledgements",
+        "CREATE TABLE acknowledgements (
+        finding_id      TEXT PRIMARY KEY,
+        note            TEXT,
+        acknowledged_at TEXT NOT NULL
+    );",
+    ),
+];
 
 /// The schema version this build writes.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 
 /// What one import did.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -129,8 +143,46 @@ impl Store {
                 params![version, name],
             )?;
         }
+        if current < 2 {
+            refresh_payee_norm(&tx)?;
+        }
         tx.commit()?;
         Ok(Store { conn })
+    }
+
+    /// Record that the person acknowledged a finding (replaces an earlier note).
+    pub fn acknowledge(&self, finding_id: &str, note: Option<&str>, at: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO acknowledgements (finding_id, note, acknowledged_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (finding_id) DO UPDATE SET note = ?2, acknowledged_at = ?3",
+            params![finding_id, note, at],
+        )?;
+        Ok(())
+    }
+
+    /// Remove an acknowledgement; false when there was none.
+    pub fn unacknowledge(&self, finding_id: &str) -> Result<bool> {
+        let n = self.conn.execute(
+            "DELETE FROM acknowledgements WHERE finding_id = ?1",
+            params![finding_id],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// All acknowledgements, oldest first.
+    pub fn acknowledgements(&self) -> Result<Vec<Acknowledgement>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT finding_id, note, acknowledged_at FROM acknowledgements
+             ORDER BY acknowledged_at, finding_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(Acknowledgement {
+                finding_id: r.get(0)?,
+                note: r.get(1)?,
+                acknowledged_at: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     }
 
     /// The highest applied migration.
@@ -267,6 +319,20 @@ impl Store {
             .optional()?;
         raw.map(RawTransaction::into_transaction).transpose()
     }
+}
+
+/// Recompute the stored normalized payee with the current rules.
+fn refresh_payee_norm(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let rows: Vec<(String, String)> = {
+        let mut stmt = tx.prepare("SELECT id, payee FROM transactions")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        mapped.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut update = tx.prepare("UPDATE transactions SET payee_norm = ?1 WHERE id = ?2")?;
+    for (id, payee) in rows {
+        update.execute(params![normalize_payee(&payee), id])?;
+    }
+    Ok(())
 }
 
 /// A row as read from SQLite, before date and kind are checked.
@@ -425,6 +491,43 @@ mod tests {
         let recat = GYM_OCT.replace("Freizeit,Sport", "Gesundheit,Fitness");
         let report = store.import(&rows(&[&recat]), "b.csv", "t2").unwrap();
         assert_eq!(report.imported, 0);
+    }
+
+    #[test]
+    fn acknowledgements_round_trip() {
+        let store = Store::open_in_memory().unwrap();
+        assert!(store.acknowledgements().unwrap().is_empty());
+        store.acknowledge("abc", Some("known"), "t1").unwrap();
+        store.acknowledge("abc", None, "t2").unwrap();
+        store.acknowledge("def", Some("x"), "t3").unwrap();
+        let acks = store.acknowledgements().unwrap();
+        assert_eq!(acks.len(), 2);
+        assert_eq!(acks[0].finding_id, "abc");
+        assert_eq!(acks[0].note, None);
+        assert_eq!(acks[0].acknowledged_at, "t2");
+        assert!(store.unacknowledge("abc").unwrap());
+        assert!(!store.unacknowledge("abc").unwrap());
+        assert_eq!(store.acknowledgements().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn migration_two_refreshes_payee_norm() {
+        let mut store = Store::open_in_memory().unwrap();
+        store.import(&rows(&[GYM_OCT]), "a.csv", "t1").unwrap();
+        // Pretend the store was written by version 1 with older normalization.
+        store
+            .conn
+            .execute_batch(
+                "UPDATE transactions SET payee_norm = 'stale';
+                 DROP TABLE acknowledgements;
+                 DELETE FROM schema_migrations WHERE version = 2;",
+            )
+            .unwrap();
+        let store = Store::init(store.conn).unwrap();
+        assert_eq!(store.schema_version().unwrap(), 2);
+        let t = &store.transactions(None, None).unwrap()[0];
+        assert_eq!(t.payee_norm, "beispiel fitness");
+        store.acknowledge("x", None, "t").unwrap();
     }
 
     #[test]

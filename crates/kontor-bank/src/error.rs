@@ -21,6 +21,10 @@ pub enum BankError {
     #[error("unknown built-in profile {0:?}")]
     UnknownProfile(String),
 
+    /// The export holds no data at all.
+    #[error("the file is empty")]
+    EmptyFile,
+
     /// A CSV export could not be read with the given profile.
     #[error("CSV line {line}: {reason}")]
     Csv { line: u64, reason: String },

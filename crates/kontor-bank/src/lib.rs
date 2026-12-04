@@ -2,9 +2,11 @@
 //!
 //! The bank is ground truth for money. This crate reads a bank's CSV export
 //! through a [`Profile`], stores the bookings in SQLite without duplicates,
-//! detects recurring series and reports what a person would miss: a payment
-//! that did not happen, a series that stopped, an amount that changed, a new
-//! series, a payment made twice.
+//! detects recurring series, tells obligations from spending habits and
+//! reports what a person should act on or confirm about obligations: a
+//! payment that did not happen, a series that stopped, an amount or payment
+//! day that changed, a new series, a payment made twice. Findings have
+//! stable ids that a person can acknowledge.
 //!
 //! ```no_run
 //! use kontor_bank::{FindingsConfig, Profile, Store, Date, findings, parse_csv};
@@ -46,13 +48,16 @@ pub use amount::{AmountFormat, SignConvention, format_minor, parse_amount};
 pub use csv_import::parse_csv;
 pub use date::{Date, days_in_month};
 pub use error::{BankError, Result};
-pub use findings::{Finding, FindingKind, FindingsConfig, Severity, findings, series_findings};
+pub use findings::{
+    Acknowledgement, Finding, FindingKind, FindingsConfig, Severity, apply_acknowledgements,
+    finding_id, findings, series_findings,
+};
 pub use model::{Direction, ParsedRow, Transaction, TxKind};
 pub use normalize::{normalize_iban, normalize_payee};
 pub use profile::{BUILTIN_PROFILES, Columns, Profile};
 pub use query::{CounterpartyQuery, CounterpartyReport, DirectionTotal, counterparty_report};
 pub use recurring::{
-    AmountKind, Cadence, Candidate, Detection, MIN_OCCURRENCES, Occurrence, Series,
-    counterparty_key, detect_series,
+    AmountKind, Cadence, Candidate, Detection, MIN_OCCURRENCES, MatchQuality, Occurrence,
+    ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
 };
 pub use store::{ImportReport, SCHEMA_VERSION, Store};

@@ -1,5 +1,5 @@
 //! `kontor bank ...`: import bank exports, list recurring series, report
-//! findings and answer counterparty questions.
+//! findings, acknowledge them and answer counterparty questions.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,10 +9,13 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use kontor_bank::{
     BUILTIN_PROFILES, CounterpartyQuery, Date, Detection, Direction, Finding, FindingsConfig,
-    ImportReport, Profile, Store, counterparty_report, detect_series, findings, format_minor,
-    parse_csv,
+    ImportReport, Profile, Severity, Store, apply_acknowledgements, counterparty_report,
+    detect_series, findings, format_minor, parse_csv,
 };
-use serde_json::json;
+use serde_json::{Value, json};
+
+/// Characters of a finding id shown in text output.
+const SHORT_ID: usize = 8;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -40,7 +43,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// List recurring series and two-booking candidates.
+    /// List recurring series (obligations and habits) and two-booking candidates.
     Recurring {
         /// The SQLite store.
         #[arg(long)]
@@ -49,7 +52,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Report missing payments, stopped series, amount changes, new series and duplicates.
+    /// Report missing payments, stopped series, amount and schedule changes,
+    /// new series and duplicates.
     Findings {
         /// The SQLite store.
         #[arg(long)]
@@ -57,9 +61,40 @@ enum Command {
         /// Evaluate as of this date (YYYY-MM-DD); defaults to today (UTC).
         #[arg(long, value_name = "YYYY-MM-DD")]
         as_of: Option<String>,
+        /// Also show findings past their reporting window.
+        #[arg(long)]
+        include_history: bool,
+        /// Show everything: acknowledged and historic findings too.
+        #[arg(long)]
+        all: bool,
+        /// Exit with 1 when a shown finding has at least this severity.
+        #[arg(long, value_name = "info|warning|alert", value_parser = parse_severity)]
+        fail_on: Option<Severity>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Acknowledge a finding so it no longer shows by default.
+    Ack {
+        /// Finding id or a unique prefix of it.
+        id: String,
+        /// The SQLite store.
+        #[arg(long)]
+        db: PathBuf,
+        /// A note kept with the acknowledgement.
+        #[arg(long)]
+        note: Option<String>,
+        /// Look the finding up as of this date (YYYY-MM-DD); defaults to today (UTC).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        as_of: Option<String>,
+    },
+    /// Remove an acknowledgement.
+    Unack {
+        /// Finding id or a unique prefix of an acknowledged id.
+        id: String,
+        /// The SQLite store.
+        #[arg(long)]
+        db: PathBuf,
     },
     /// Bookings to or from a counterparty, with count and sum per direction.
     Counterparty {
@@ -77,10 +112,17 @@ enum Command {
         /// Also match the purpose text.
         #[arg(long)]
         in_purpose: bool,
+        /// Include the account number and the original CSV row.
+        #[arg(long)]
+        raw: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
     },
+}
+
+fn parse_severity(s: &str) -> std::result::Result<Severity, String> {
+    Severity::parse(s).ok_or_else(|| format!("{s:?} is not info, warning or alert"))
 }
 
 /// Entry point for `kontor bank`; `args` are the arguments after `bank`.
@@ -94,10 +136,9 @@ pub fn run(args: &[String]) -> i32 {
             return code;
         }
     };
-    let today = today_utc();
     let mut out = std::io::stdout().lock();
-    match execute(parsed.command, today, &now_utc_timestamp(), &mut out) {
-        Ok(()) => 0,
+    match execute(parsed.command, today_utc(), &now_utc_timestamp(), &mut out) {
+        Ok(code) => code,
         Err(e) => {
             eprintln!("kontor bank: {e:#}");
             2
@@ -162,7 +203,46 @@ fn money(minor: i64) -> String {
     format_minor(minor, 2)
 }
 
-fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<()> {
+/// All findings as of a date, with acknowledgements applied.
+fn all_findings(store: &Store, as_of: Date) -> Result<Vec<Finding>> {
+    let mut list = findings(
+        &store.transactions(None, None)?,
+        as_of,
+        &FindingsConfig::default(),
+    );
+    apply_acknowledgements(&mut list, &store.acknowledgements()?);
+    Ok(list)
+}
+
+/// The one id among `ids` that starts with `prefix`.
+fn resolve_prefix<'a>(prefix: &str, ids: impl Iterator<Item = &'a str>) -> Result<String> {
+    let prefix = prefix.trim().to_lowercase();
+    if prefix.is_empty() {
+        bail!("finding id is empty");
+    }
+    let mut found: Vec<&str> = ids.filter(|id| id.starts_with(&prefix)).collect();
+    found.sort_unstable();
+    found.dedup();
+    match found.as_slice() {
+        [one] => Ok((*one).to_string()),
+        [] => bail!("no finding id starts with {prefix:?}"),
+        many => bail!(
+            "{prefix:?} matches {} findings; give more characters",
+            many.len()
+        ),
+    }
+}
+
+fn transaction_json(t: &kontor_bank::Transaction, raw: bool) -> Result<Value> {
+    let mut v = serde_json::to_value(t)?;
+    if !raw && let Some(obj) = v.as_object_mut() {
+        obj.remove("raw_row");
+        obj.remove("account");
+    }
+    Ok(v)
+}
+
+fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<i32> {
     match cmd {
         Command::Import {
             csv,
@@ -182,25 +262,63 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             let mut store =
                 Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
             let report = store.import(&rows, &name, now)?;
-            print_import(&report, &profile.name, json, out)
+            print_import(&report, &profile.name, json, out)?;
+            Ok(0)
         }
         Command::Recurring { db, json } => {
             let store = open_existing(&db)?;
             let detection = detect_series(&store.transactions(None, None)?);
-            print_recurring(&detection, json, out)
+            print_recurring(&detection, json, out)?;
+            Ok(0)
         }
-        Command::Findings { db, as_of, json } => {
+        Command::Findings {
+            db,
+            as_of,
+            include_history,
+            all,
+            fail_on,
+            json,
+        } => {
             let as_of = match as_of {
                 Some(s) => parse_date(&s, "--as-of")?,
                 None => today,
             };
             let store = open_existing(&db)?;
-            let list = findings(
-                &store.transactions(None, None)?,
-                as_of,
-                &FindingsConfig::default(),
-            );
-            print_findings(&list, as_of, json, out)
+            let list = all_findings(&store, as_of)?;
+            let shown: Vec<&Finding> = list
+                .iter()
+                .filter(|f| all || ((include_history || !f.historic) && f.acknowledged.is_none()))
+                .collect();
+            print_findings(&list, &shown, as_of, json, out)?;
+            let fail = fail_on.is_some_and(|min| shown.iter().any(|f| f.severity >= min));
+            Ok(i32::from(fail))
+        }
+        Command::Ack {
+            id,
+            db,
+            note,
+            as_of,
+        } => {
+            let as_of = match as_of {
+                Some(s) => parse_date(&s, "--as-of")?,
+                None => today,
+            };
+            let store = open_existing(&db)?;
+            let list = all_findings(&store, as_of)?;
+            let full = resolve_prefix(&id, list.iter().map(|f| f.id.as_str()))?;
+            store.acknowledge(&full, note.as_deref(), now)?;
+            if let Some(f) = list.iter().find(|f| f.id == full) {
+                writeln!(out, "acknowledged {full}: {}", f.message)?;
+            }
+            Ok(0)
+        }
+        Command::Unack { id, db } => {
+            let store = open_existing(&db)?;
+            let acks = store.acknowledgements()?;
+            let full = resolve_prefix(&id, acks.iter().map(|a| a.finding_id.as_str()))?;
+            store.unacknowledge(&full)?;
+            writeln!(out, "removed acknowledgement {full}")?;
+            Ok(0)
         }
         Command::Counterparty {
             text,
@@ -208,6 +326,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             from,
             to,
             in_purpose,
+            raw,
             json,
         } => {
             let query = CounterpartyQuery {
@@ -225,8 +344,15 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             let store = open_existing(&db)?;
             let report = counterparty_report(&store.transactions(query.from, query.to)?, &query);
             if json {
-                writeln!(out, "{}", serde_json::to_string_pretty(&report)?)?;
-                return Ok(());
+                let mut v = serde_json::to_value(&report)?;
+                let bookings = report
+                    .bookings
+                    .iter()
+                    .map(|t| transaction_json(t, raw))
+                    .collect::<Result<Vec<_>>>()?;
+                v["bookings"] = Value::Array(bookings);
+                writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+                return Ok(0);
             }
             let range = match (report.from, report.to) {
                 (None, None) => "all dates".to_string(),
@@ -258,6 +384,9 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                         t.payee,
                         t.purpose.as_deref().unwrap_or("")
                     )?;
+                    if raw {
+                        writeln!(out, "            account {}: {}", t.account, t.raw_row)?;
+                    }
                 }
             }
             writeln!(out)?;
@@ -284,7 +413,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                     )?;
                 }
             }
-            Ok(())
+            Ok(0)
         }
     }
 }
@@ -322,21 +451,33 @@ fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()>
         writeln!(out)?;
         writeln!(
             out,
-            "{:<6}  {:<11}  {:>10}  {:<8}  {:<10}  {:<10}  {:>3}  {:<10}  COUNTERPARTY",
-            "DIR", "CADENCE", "AMOUNT", "KIND", "FIRST", "LAST", "N", "NEXT"
+            "{:<6}  {:<10}  {:<11}  {:>4}  {:>10}  {:<8}  {:<10}  {:<10}  {:>3}  {:<10}  COUNTERPARTY",
+            "DIR", "CLASS", "CADENCE", "DAY", "AMOUNT", "KIND", "FIRST", "LAST", "N", "DUE"
         )?;
         for s in &d.series {
+            let day = match (s.within_month, s.schedule_day, s.schedule_weekday) {
+                (true, _, _) => "any".to_string(),
+                (_, Some(day), _) => day.to_string(),
+                (_, _, Some(wd)) => ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+                    .get(usize::from(wd))
+                    .copied()
+                    .unwrap_or("?")
+                    .to_string(),
+                _ => "?".to_string(),
+            };
             writeln!(
                 out,
-                "{:<6}  {:<11}  {:>10}  {:<8}  {}  {}  {:>3}  {}  {}",
+                "{:<6}  {:<10}  {:<11}  {:>4}  {:>10}  {:<8}  {}  {}  {:>3}  {}  {}",
                 s.direction.as_str(),
+                s.class.as_str(),
                 s.cadence.as_str(),
+                day,
                 money(s.typical_amount_minor),
                 s.amount_kind.as_str(),
                 s.first_date,
                 s.last_date,
                 s.count,
-                s.expected_next,
+                s.next_due,
                 s.counterparty
             )?;
         }
@@ -365,24 +506,59 @@ fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()>
     Ok(())
 }
 
-fn print_findings(list: &[Finding], as_of: Date, json: bool, out: &mut dyn Write) -> Result<()> {
+fn print_findings(
+    all: &[Finding],
+    shown: &[&Finding],
+    as_of: Date,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<()> {
+    let historic = all
+        .iter()
+        .filter(|f| f.historic && f.acknowledged.is_none())
+        .count();
+    let acknowledged = all.iter().filter(|f| f.acknowledged.is_some()).count();
     if json {
-        let value = json!({ "as_of": as_of, "findings": list });
+        let value = json!({
+            "as_of": as_of,
+            "findings": shown,
+            "not_shown": all.len() - shown.len(),
+            "historic": historic,
+            "acknowledged": acknowledged,
+        });
         writeln!(out, "{}", serde_json::to_string_pretty(&value)?)?;
         return Ok(());
     }
-    writeln!(out, "Findings as of {as_of}: {}", list.len())?;
-    if !list.is_empty() {
+    let hidden = all.len() - shown.len();
+    write!(out, "Findings as of {as_of}: {}", shown.len())?;
+    if hidden > 0 {
+        write!(
+            out,
+            " ({hidden} not shown: {historic} in history, {acknowledged} acknowledged; --all shows them)"
+        )?;
+    }
+    writeln!(out)?;
+    if !shown.is_empty() {
         writeln!(out)?;
     }
-    for f in list {
-        writeln!(
-            out,
-            "{:<8} {:<17} {}",
+    for f in shown {
+        let mut line = format!(
+            "{}  {:<8} {:<17} {}",
+            f.id.get(..SHORT_ID).unwrap_or(&f.id),
             f.severity.as_str().to_uppercase(),
             f.kind.as_str(),
             f.message
-        )?;
+        );
+        if f.historic {
+            line.push_str(" [history]");
+        }
+        if let Some(a) = &f.acknowledged {
+            match &a.note {
+                Some(n) => line.push_str(&format!(" [acknowledged: {n}]")),
+                None => line.push_str(" [acknowledged]"),
+            }
+        }
+        writeln!(out, "{line}")?;
     }
     Ok(())
 }
@@ -404,18 +580,22 @@ mod tests {
         db
     }
 
-    fn exec(args: &[&str]) -> String {
+    fn exec_code(args: &[&str]) -> (i32, String) {
         let argv = std::iter::once("kontor bank").chain(args.iter().copied());
         let parsed = BankArgs::try_parse_from(argv).unwrap();
         let mut buf = Vec::new();
-        execute(
+        let code = execute(
             parsed.command,
             Date::parse_iso("2026-12-04").unwrap(),
             "2026-12-04T08:00:00Z",
             &mut buf,
         )
         .unwrap();
-        String::from_utf8(buf).unwrap()
+        (code, String::from_utf8(buf).unwrap())
+    }
+
+    fn exec(args: &[&str]) -> String {
+        exec_code(args).1
     }
 
     fn import_both(db: &Path) -> (String, String) {
@@ -455,16 +635,50 @@ mod tests {
         let json = exec(&["recurring", "--db", db.to_str().unwrap(), "--json"]);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(v["series"].as_array().is_some_and(|s| !s.is_empty()));
+        assert!(v["series"][0]["class"].is_string());
+        let text = exec(&["recurring", "--db", db.to_str().unwrap()]);
+        assert!(text.contains("obligation"), "{text}");
     }
 
     #[test]
-    fn findings_and_counterparty_commands() {
+    fn findings_history_and_fail_on() {
         let db = temp_db("findings");
         import_both(&db);
         let db = db.to_str().unwrap();
         let text = exec(&["findings", "--db", db, "--as-of", "2026-09-29"]);
         assert!(text.contains("ALERT    missing_payment"), "{text}");
         assert!(text.contains("Vermietung Lindenhof GbR"), "{text}");
+
+        let (code, _) = exec_code(&[
+            "findings",
+            "--db",
+            db,
+            "--as-of",
+            "2026-09-29",
+            "--fail-on",
+            "alert",
+        ]);
+        assert_eq!(code, 1);
+        let (code, _) = exec_code(&[
+            "findings",
+            "--db",
+            db,
+            "--as-of",
+            "2026-12-04",
+            "--fail-on",
+            "alert",
+        ]);
+        assert_eq!(code, 0);
+        let (code, _) = exec_code(&[
+            "findings",
+            "--db",
+            db,
+            "--as-of",
+            "2026-12-04",
+            "--fail-on",
+            "info",
+        ]);
+        assert_eq!(code, 1);
 
         let json = exec(&["findings", "--db", db, "--as-of", "2026-12-04", "--json"]);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
@@ -476,7 +690,58 @@ mod tests {
             .filter_map(|f| f["kind"].as_str())
             .collect();
         assert!(kinds.contains(&"amount_change"), "{kinds:?}");
+        assert!(!kinds.contains(&"duplicate_payment"), "{kinds:?}");
+        let hist = exec(&[
+            "findings",
+            "--db",
+            db,
+            "--as-of",
+            "2026-12-04",
+            "--include-history",
+        ]);
+        assert!(hist.contains("duplicate_payment"), "{hist}");
+        assert!(hist.contains("[history]"), "{hist}");
+    }
 
+    #[test]
+    fn ack_and_unack_by_prefix() {
+        let db = temp_db("ack");
+        import_both(&db);
+        let db = db.to_str().unwrap();
+        let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
+        let line = text
+            .lines()
+            .find(|l| l.contains("amount_change"))
+            .unwrap()
+            .to_string();
+        let prefix = &line[..SHORT_ID];
+        let out = exec(&[
+            "ack",
+            prefix,
+            "--db",
+            db,
+            "--as-of",
+            "2026-12-04",
+            "--note",
+            "cancelled",
+        ]);
+        assert!(out.starts_with("acknowledged "), "{out}");
+        let after = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
+        assert!(!after.contains("amount_change"), "{after}");
+        assert!(after.contains("1 acknowledged"), "{after}");
+        let all = exec(&["findings", "--db", db, "--as-of", "2026-12-04", "--all"]);
+        assert!(all.contains("[acknowledged: cancelled]"), "{all}");
+        let out = exec(&["unack", prefix, "--db", db]);
+        assert!(out.starts_with("removed acknowledgement "), "{out}");
+        let again = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
+        assert!(again.contains("amount_change"), "{again}");
+    }
+
+    #[test]
+    fn counterparty_json_hides_raw_fields_unless_asked() {
+        let db = temp_db("counterparty");
+        import_both(&db);
+        let db = db.to_str().unwrap();
         let text = exec(&["counterparty", "Beispiel Auto Leasing", "--db", db]);
         assert!(text.contains("debits:  13, sum -4061.85 EUR"), "{text}");
         let text = exec(&[
@@ -490,6 +755,16 @@ mod tests {
             "2026-03-31",
         ]);
         assert!(text.contains("debits:  3, sum -937.35 EUR"), "{text}");
+
+        let json = exec(&["counterparty", "leasing", "--db", db, "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        let first = &v["bookings"][0];
+        assert!(first.get("raw_row").is_none() && first.get("account").is_none());
+        assert!(first.get("payee").is_some());
+        let json = exec(&["counterparty", "leasing", "--db", db, "--json", "--raw"]);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["bookings"][0]["account"], "9876543210");
+        assert!(v["bookings"][0]["raw_row"].is_string());
     }
 
     #[test]
@@ -503,10 +778,15 @@ mod tests {
             .collect();
         assert_eq!(run(&args), 2);
         assert!(!missing.exists());
+        let bad: Vec<String> = ["findings", "--db", "x.db", "--fail-on", "loud"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(run(&bad), 2);
     }
 
     #[test]
-    fn profile_and_date_helpers() {
+    fn helpers() {
         assert_eq!(load_profile("c24").unwrap().name, "c24");
         assert!(load_profile("no-such-profile.toml").is_err());
         assert!(parse_date("04.12.2026", "--as-of").is_err());
@@ -514,5 +794,12 @@ mod tests {
         assert_eq!(timestamp(1_796_382_245), "2026-12-04T11:04:05Z");
         assert!(today_utc() > Date::parse_iso("2026-01-01").unwrap());
         assert!(now_utc_timestamp().ends_with('Z'));
+        let ids = ["abcd1234ffff0000", "abce0000ffff0000"];
+        assert_eq!(resolve_prefix("ABCD", ids.iter().copied()).unwrap(), ids[0]);
+        assert!(resolve_prefix("abc", ids.iter().copied()).is_err());
+        assert!(resolve_prefix("zz", ids.iter().copied()).is_err());
+        assert!(resolve_prefix(" ", ids.iter().copied()).is_err());
+        assert_eq!(parse_severity("alert"), Ok(Severity::Alert));
+        assert!(parse_severity("loud").is_err());
     }
 }

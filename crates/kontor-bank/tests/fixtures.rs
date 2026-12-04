@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use kontor_bank::{
-    Cadence, CounterpartyQuery, Date, Direction, FindingKind, FindingsConfig, Profile, Severity,
-    Store, Transaction, counterparty_report, detect_series, findings, parse_csv,
+    Cadence, CounterpartyQuery, Date, Direction, FindingKind, FindingsConfig, Profile, SeriesClass,
+    Severity, Store, Transaction, counterparty_report, detect_series, findings, parse_csv,
 };
 
 const EXPORT_A: &str = "c24-2025-10-to-2026-08.csv";
@@ -111,7 +111,7 @@ fn recurring_series_from_fixtures() {
         detection
             .series
             .iter()
-            .all(|s| s.cadence == Cadence::Monthly)
+            .all(|s| s.cadence == Cadence::Monthly && s.class == SeriesClass::Obligation)
     );
     let power = detection
         .series
@@ -150,16 +150,26 @@ fn acceptance_1_skipped_rent_is_reported() {
     assert_eq!(rent[0].expected_date, Some(date("2026-09-02")));
     assert_eq!(rent[0].amounts_minor, [-115_000]);
 
-    // Weeks later, after the rent was paid again, the gap is still listed.
-    let later = findings(&txns, date("2026-12-04"), &cfg);
-    let rent: Vec<_> = later
+    // After the rent was paid again on 2026-10-02, the gap stays a current
+    // warning for 60 days, then moves to the history with the same id.
+    let later = findings(&txns, date("2026-11-20"), &cfg);
+    let gap: Vec<_> = later
         .iter()
         .filter(|f| f.counterparty == "Vermietung Lindenhof GbR")
         .collect();
-    assert_eq!(rent.len(), 1, "{later:#?}");
-    assert_eq!(rent[0].kind, FindingKind::MissingPayment);
-    assert_eq!(rent[0].severity, Severity::Warning);
-    assert_eq!(rent[0].expected_date, Some(date("2026-09-02")));
+    assert_eq!(gap.len(), 1, "{later:#?}");
+    assert_eq!(gap[0].kind, FindingKind::MissingPayment);
+    assert_eq!(gap[0].severity, Severity::Warning);
+    assert_eq!(gap[0].expected_date, Some(date("2026-09-02")));
+    assert!(gap[0].is_default_visible());
+    assert_eq!(gap[0].id, rent[0].id);
+
+    let december = findings(&txns, date("2026-12-04"), &cfg);
+    let old = december
+        .iter()
+        .find(|f| f.counterparty == "Vermietung Lindenhof GbR")
+        .unwrap();
+    assert!(old.historic && !old.is_default_visible());
 }
 
 #[test]
@@ -168,7 +178,7 @@ fn acceptance_2_trial_rolling_into_full_price() {
     let list = findings(&txns, date("2026-12-04"), &FindingsConfig::default());
     let change: Vec<_> = list
         .iter()
-        .filter(|f| f.kind == FindingKind::AmountChange)
+        .filter(|f| f.kind == FindingKind::AmountChange && f.is_default_visible())
         .collect();
     assert_eq!(change.len(), 1, "{list:#?}");
     assert_eq!(change[0].counterparty, "Streamflix Digital Ltd");
@@ -181,6 +191,28 @@ fn acceptance_2_trial_rolling_into_full_price() {
 fn all_findings_as_of_december() {
     let (_, txns) = loaded();
     let list = findings(&txns, date("2026-12-04"), &FindingsConfig::default());
+    // The default output: only what is current.
+    let shown: Vec<(FindingKind, Severity, &str)> = list
+        .iter()
+        .filter(|f| f.is_default_visible())
+        .map(|f| (f.kind, f.severity, f.counterparty.as_str()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                FindingKind::AmountChange,
+                Severity::Warning,
+                "Streamflix Digital Ltd"
+            ),
+            (
+                FindingKind::NewSeries,
+                Severity::Info,
+                "Wolkenspeicher Beispiel UG"
+            ),
+        ]
+    );
+    // Everything, history included.
     let mut got: Vec<(FindingKind, Severity, &str)> = list
         .iter()
         .map(|f| (f.kind, f.severity, f.counterparty.as_str()))
@@ -207,6 +239,11 @@ fn all_findings_as_of_december() {
             (
                 FindingKind::AmountChange,
                 Severity::Warning,
+                "Stadtwerke Musterstadt"
+            ),
+            (
+                FindingKind::AmountChange,
+                Severity::Warning,
                 "Streamflix Digital Ltd"
             ),
             (
@@ -221,15 +258,10 @@ fn all_findings_as_of_december() {
             ),
         ]
     );
-    // No false alarm on the variable salary or on the electricity price change
-    // that is older than the change window.
+    // No false alarm on the variable salary, ever.
     assert!(
         list.iter()
             .all(|f| f.counterparty != "Musterwerk Technik GmbH")
-    );
-    assert!(
-        list.iter()
-            .all(|f| f.counterparty != "Stadtwerke Musterstadt")
     );
 }
 

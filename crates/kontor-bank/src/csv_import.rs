@@ -70,6 +70,45 @@ impl ColumnIndex {
     }
 }
 
+/// Line numbers for increasing byte offsets in linear time.
+struct LineCounter {
+    /// Byte offset counted so far.
+    pos: usize,
+    /// Line number at `pos`.
+    line: u64,
+    /// Line number at offset 0.
+    first: u64,
+}
+
+impl LineCounter {
+    fn new(first: u64) -> LineCounter {
+        LineCounter {
+            pos: 0,
+            line: first,
+            first,
+        }
+    }
+
+    /// Line number of the byte at `at`. Offsets normally only grow; a
+    /// smaller one restarts the count.
+    fn line_at(&mut self, bytes: &[u8], at: usize) -> u64 {
+        let at = at.min(bytes.len());
+        if at < self.pos {
+            self.pos = 0;
+            self.line = self.first;
+        }
+        let newlines = bytes
+            .get(self.pos..at)
+            .unwrap_or_default()
+            .iter()
+            .filter(|b| **b == b'\n')
+            .count();
+        self.line += newlines as u64;
+        self.pos = at;
+        self.line
+    }
+}
+
 fn non_empty(s: &str) -> Option<String> {
     let t = collapse_ws(s);
     if t.is_empty() { None } else { Some(t) }
@@ -77,15 +116,24 @@ fn non_empty(s: &str) -> Option<String> {
 
 /// Parse a CSV export. `bytes` must be UTF-8.
 pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
-    let text = std::str::from_utf8(bytes).map_err(|e| BankError::Csv {
-        line: 0,
-        reason: format!("file is not valid UTF-8 ({e})"),
+    let text = std::str::from_utf8(bytes).map_err(|e| {
+        let valid = bytes.get(..e.valid_up_to()).unwrap_or_default();
+        BankError::Csv {
+            line: 1 + valid.iter().filter(|b| **b == b'\n').count() as u64,
+            reason: format!(
+                "not valid UTF-8 at byte {}; export the file as UTF-8",
+                e.valid_up_to()
+            ),
+        }
     })?;
     let mut text = if profile.strip_bom {
         text.strip_prefix(BOM).unwrap_or(text)
     } else {
         text
     };
+    if text.trim().is_empty() {
+        return Err(BankError::EmptyFile);
+    }
     for _ in 0..profile.skip_lines {
         text = text.split_once('\n').map_or("", |(_, rest)| rest);
     }
@@ -108,9 +156,9 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
         .collect();
     let cols = ColumnIndex::resolve(&headers, profile)?;
 
-    // Line numbers come from byte offsets. With CRLF line ends the csv crate
-    // reports a record as starting at the previous line's `\n`, so leading
-    // line-end bytes are skipped first.
+    // Line numbers come from byte offsets, counted as the reader advances.
+    // With CRLF line ends the csv crate reports a record as starting at the
+    // previous line's `\n`, so leading line-end bytes are skipped first.
     let bytes = text.as_bytes();
     let record_start = |byte: u64| -> usize {
         let mut i = usize::try_from(byte).unwrap_or(usize::MAX).min(bytes.len());
@@ -119,24 +167,25 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
         }
         i
     };
-    let line_at = |start: usize| -> u64 {
-        let newlines = bytes[..start].iter().filter(|b| **b == b'\n').count();
-        line_offset + 1 + newlines as u64
-    };
+    let mut lines = LineCounter::new(line_offset + 1);
     let mut rows = Vec::new();
     let mut record = csv::StringRecord::new();
     loop {
-        let more = reader
-            .read_record(&mut record)
-            .map_err(|e| BankError::Csv {
-                line: e.position().map_or(0, |p| line_at(record_start(p.byte()))),
-                reason: e.to_string(),
-            })?;
+        let more = match reader.read_record(&mut record) {
+            Ok(more) => more,
+            Err(e) => {
+                let at = e.position().map_or(lines.pos, |p| record_start(p.byte()));
+                return Err(BankError::Csv {
+                    line: lines.line_at(bytes, at),
+                    reason: e.to_string(),
+                });
+            }
+        };
         if !more {
             break;
         }
         let start = record_start(record.position().map_or(0, csv::Position::byte));
-        let line = line_at(start);
+        let line = lines.line_at(bytes, start);
         let end = usize::try_from(reader.position().byte()).unwrap_or(0);
         let raw = bytes
             .get(start..end.max(start))
@@ -314,6 +363,45 @@ mod tests {
         }
         let data = csv(&["Kartenzahlung,03.10.2026,,\"-1,0,0 €\",X"]);
         assert!(parse_csv(&data, &c24()).is_err());
+    }
+
+    #[test]
+    fn error_in_a_late_row_names_the_right_line() {
+        let good = "Kartenzahlung,03.10.2026,,\"-1,00 €\",X";
+        // A quoted purpose with a line break shifts every later line by one.
+        let multiline =
+            "SEPA-Lastschrift,02.10.2026,,\"-2,00 €\",Y,DE00123,,\"Zeile eins\nZeile zwei\",,1,G";
+        let mut lines: Vec<&str> = vec![multiline];
+        lines.extend(std::iter::repeat_n(good, 5_000));
+        lines.push("Kartenzahlung,03.10.2026,,\"kaputt\",X");
+        lines.extend(std::iter::repeat_n(good, 10));
+        match parse_csv(&csv(&lines), &c24()) {
+            // Header line 1, multiline record lines 2 and 3, then 5000 rows.
+            Err(BankError::Csv { line, reason }) => {
+                assert_eq!(line, 5_004, "{reason}");
+            }
+            other => panic!("expected a CSV error, got {other:?}"),
+        }
+        let ok = parse_csv(&csv(&lines[..4]), &c24()).unwrap();
+        assert_eq!(ok.iter().map(|r| r.line).collect::<Vec<_>>(), [2, 4, 5, 6]);
+    }
+
+    #[test]
+    fn encoding_and_empty_file_errors() {
+        let mut data = csv(&["Kartenzahlung,03.10.2026,,\"-1,00 €\",X"]);
+        data.extend_from_slice(b"Kartenzahlung,04.10.2026,,\"-1,00 \xff\",X\n");
+        match parse_csv(&data, &c24()) {
+            Err(BankError::Csv { line, reason }) => {
+                assert_eq!(line, 3);
+                assert!(reason.contains("UTF-8"), "{reason}");
+            }
+            other => panic!("expected an encoding error, got {other:?}"),
+        }
+        for empty in [&b""[..], "\u{feff}".as_bytes(), b"\r\n \n"] {
+            let err = parse_csv(empty, &c24()).unwrap_err();
+            assert!(matches!(err, BankError::EmptyFile), "{err:?}");
+            assert_eq!(err.to_string(), "the file is empty");
+        }
     }
 
     #[test]

@@ -87,14 +87,16 @@ fn fold(s: &str) -> String {
 ///
 /// Drops everything after `//` (card exports often append a city), folds case
 /// and umlauts, removes punctuation, legal forms (GmbH, AG, Ltd and so on),
-/// single letters and purely numeric tokens such as branch numbers.
+/// single letters and every token that contains a digit (branch numbers and
+/// reference suffixes such as `KD1X`). When nothing is left, the folded text
+/// is kept whole.
 pub fn normalize_payee(payee: &str) -> String {
     let head = payee.split("//").next().unwrap_or(payee);
     let folded = fold(head);
     let tokens: Vec<&str> = folded
         .split_whitespace()
         .filter(|t| t.chars().count() > 1)
-        .filter(|t| !t.chars().all(|c| c.is_ascii_digit()))
+        .filter(|t| !t.chars().any(|c| c.is_ascii_digit()))
         .filter(|t| !LEGAL_FORMS.contains(t))
         .collect();
     if tokens.is_empty() {
@@ -152,6 +154,11 @@ mod tests {
             "baeckerei groesse"
         );
         assert_eq!(normalize_payee("Verein e.V."), "verein");
+        assert_eq!(
+            normalize_payee("Streamflix KD1X Digital  Ltd"),
+            normalize_payee("STREAMFLIX DIGITAL LTD")
+        );
+        assert_eq!(normalize_payee("Musikdienst 4F2A9"), "musikdienst");
     }
 
     #[test]
