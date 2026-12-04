@@ -42,6 +42,15 @@ Levels: `document` only for what the document itself states; `user` (or the conf
 4. Process everything in `eingang` (`inbox` or `kontor intake list`).
 5. Report: balances, what is due in the next 30 days, what is overdue, what we are waiting for, anything that looks wrong. Update `_kontor\OPEN-ITEMS.md` and commit.
 
+## Mode 3: unattended inbox run
+For a scheduled or overnight run with nobody to ask. Never ask a question, never review, never commit a review; the person decides later from the digest. The flow is in `docs\UNATTENDED.md` in the system repo.
+1. `inbox_pull` (CLI `kontor intake pull --data DATA_FOLDER`): new files from the configured drop folders into `eingang`.
+2. For every file in `inbox`: the intake procedure of Mode 1, steps 2 to 5, without asking. A value you cannot read or are unsure of is `unknown`; a subject you cannot place gets a new key only when `subject_suggest` finds nothing close. If a document cannot be read, is not paperwork, or `sheet_check` still refuses after you fixed what you can: leave the file in the inbox and record why with `inbox_note` (CLI `kontor intake note eingang/<file> "<why>"`). Never write a sheet you are unsure of to get it out of the inbox.
+3. Do not call `sheet_review`, `ack_finding` or `intake_recover` with judgement of your own; leftovers stay for the person (the digest lists them).
+4. Finish with `digest` (CLI `kontor digest --data DATA_FOLDER`) and leave its text as the run's result, unchanged. Do not set `mark_read`.
+
+When the person has read the digest and approves it: `sheet_review` with `all_clean: true` (CLI `kontor intake review --all-clean`) reviews exactly the clean sheets; then `digest` with `mark_read: true`. Conflicts, warnings and `unknown` values stay for the person to decide one by one.
+
 ## Limits
 - Reading mail and browser pages is fine; sending, submitting or cancelling anything needs the user's approval for that action.
 - Health findings stay in the health notes; fact sheets in a health vault cover invoices and insurer letters only.

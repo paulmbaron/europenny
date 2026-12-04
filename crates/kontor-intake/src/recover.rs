@@ -50,7 +50,7 @@ pub(crate) const MANIFEST: &str = "kontor-manifest.json";
 const MANIFEST_VERSION: u32 = 1;
 /// A manifest is read only up to this size; a larger one is "needs a look"
 /// (20 originals make a few KB).
-const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
+pub(crate) const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 
 /// What a write is about to create, written into its staging folder before
 /// it moves or creates anything. Paths are relative to the data folder with
@@ -118,6 +118,9 @@ pub enum LeftoverState {
     /// The staging folder of a write that is running now (the lock is
     /// held): not a leftover; only listings show it.
     WriteRunning,
+    /// The staging folder of an interrupted pull: each file finished (in
+    /// the inbox) or rolled back (in the drop folder).
+    Pull,
 }
 
 impl LeftoverState {
@@ -128,6 +131,7 @@ impl LeftoverState {
             LeftoverState::NotFiled => "not filed, will be moved back",
             LeftoverState::NeedsLook => "needs a look",
             LeftoverState::WriteRunning => "a write is running",
+            LeftoverState::Pull => "an interrupted pull, settled file by file",
         }
     }
 }
@@ -221,7 +225,35 @@ pub fn recover(cfg: &IntakeConfig) -> Result<RecoveryReport, IntakeError> {
     let base = cfg.load_base()?;
     lock.verify("recover")
         .map_err(|e| IntakeError::Refused(vec![e]))?;
-    run(cfg, &base, true)
+    let report = run(cfg, &base, true)?;
+    journal_report(&lock, cfg, &report);
+    Ok(report)
+}
+
+/// One journal line for a recovery that found something (the caller holds
+/// the lock): the leftovers' paths, what was done.
+pub(crate) fn journal_report(lock: &WriteLock, cfg: &IntakeConfig, report: &RecoveryReport) {
+    if report.is_clean() {
+        return;
+    }
+    let mut e = crate::journal::JournalEntry::new(
+        "recover",
+        if report.needs_look().is_empty() {
+            "ok"
+        } else {
+            "needs_look"
+        },
+    );
+    for l in &report.leftovers {
+        e = e.path(l.path.clone(), String::new());
+    }
+    let actions: Vec<String> = report
+        .leftovers
+        .iter()
+        .map(|l| format!("{}: {}", l.state.as_str(), l.action))
+        .collect();
+    e.hashes.clear();
+    crate::journal::note(lock, &cfg.data_dir, &e.detail(actions.join("; ")));
 }
 
 /// The sheets folders of all vaults: real folders directly in the data
@@ -251,7 +283,7 @@ fn sheets_dirs(cfg: &IntakeConfig) -> Vec<PathBuf> {
 }
 
 /// Names of the entries directly in `dir`, sorted.
-fn names_in(dir: &Path) -> Vec<String> {
+pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)
         .map(|rd| {
             rd.filter_map(Result::ok)
@@ -263,26 +295,26 @@ fn names_in(dir: &Path) -> Vec<String> {
     v
 }
 
-fn rel(cfg: &IntakeConfig, p: &Path) -> String {
+pub(crate) fn rel(cfg: &IntakeConfig, p: &Path) -> String {
     shown(p.strip_prefix(&cfg.data_dir).unwrap_or(p))
 }
 
-fn short(h: &str) -> &str {
+pub(crate) fn short(h: &str) -> &str {
     h.get(..12).unwrap_or(h)
 }
 
 /// A regular file (not a link), with its size.
-fn file_len(p: &Path) -> Option<u64> {
+pub(crate) fn file_len(p: &Path) -> Option<u64> {
     let m = std::fs::symlink_metadata(p).ok()?;
     (m.is_file() && !is_link(p)).then_some(m.len())
 }
 
-fn hash_of(p: &Path) -> Option<String> {
+pub(crate) fn hash_of(p: &Path) -> Option<String> {
     file_len(p)?;
     sha256_file(p).ok()
 }
 
-fn is_sha(h: &str) -> bool {
+pub(crate) fn is_sha(h: &str) -> bool {
     h.len() == 64 && h.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -448,7 +480,7 @@ fn run_with(
     if running {
         let inbox = cfg.inbox_path();
         for name in names_in(&inbox) {
-            if name.starts_with(STAGING_PREFIX) {
+            if crate::pull::is_staging_name(&name) {
                 report.leftovers.push(Leftover {
                     path: rel(cfg, &inbox.join(&name)),
                     state: LeftoverState::WriteRunning,
@@ -477,6 +509,8 @@ fn run_with(
             let lower = name.to_ascii_lowercase();
             if let Some(id) = name.strip_prefix(STAGING_PREFIX) {
                 staging(cfg, &path, id, act, &sheet_files, &mut report, &mut named);
+            } else if name.starts_with(crate::pull::PULL_PREFIX) {
+                crate::pull::recover_pull(cfg, &path, act, &mut report);
             } else if lower.starts_with(STAGING_PREFIX) {
                 odd_staging(
                     cfg,
@@ -504,7 +538,7 @@ fn run_with(
 
 /// The entries of a folder for a report: name, size and short hash; at
 /// most 20 named.
-fn listing(path: &Path) -> String {
+pub(crate) fn listing(path: &Path) -> String {
     let names = names_in(path);
     if names.is_empty() {
         return "empty".to_string();

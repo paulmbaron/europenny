@@ -277,6 +277,19 @@ pub fn listed_tool_definitions(read_only: bool) -> Vec<ToolDef> {
     tool_definitions()
         .into_iter()
         .filter(|d| !read_only || d.read_only)
+        .map(|mut d| {
+            // The digest's one writing action is hidden as well.
+            if read_only
+                && d.name == "digest"
+                && let Some(p) = d
+                    .input_schema
+                    .get_mut("properties")
+                    .and_then(Value::as_object_mut)
+            {
+                p.remove("mark_read");
+            }
+            d
+        })
         .collect()
 }
 
@@ -457,6 +470,9 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
         "sheet_write" => parse(name, args).and_then(|a| crate::intake::sheet_write(ctx, a)),
         "sheet_review" => parse(name, args).and_then(|a| crate::intake::sheet_review(ctx, a)),
         "intake_recover" => parse(name, args).and_then(|a| crate::intake::intake_recover(ctx, a)),
+        "inbox_pull" => parse(name, args).and_then(|a| crate::intake::inbox_pull(ctx, a)),
+        "inbox_note" => parse(name, args).and_then(|a| crate::intake::inbox_note(ctx, a)),
+        "digest" => parse(name, args).and_then(|a| crate::intake::digest_tool(ctx, a)),
         other => {
             let names: Vec<&str> = tool_definitions().iter().map(|t| t.name).collect();
             Err(format!(
@@ -871,7 +887,7 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
 
 // ---------------------------------------------------------------- findings
 
-fn open_bank(ctx: &Ctx<'_>) -> Result<Option<Bank>, String> {
+pub(crate) fn open_bank(ctx: &Ctx<'_>) -> Result<Option<Bank>, String> {
     match ctx.bank()? {
         BankState::Missing(_) => Ok(None),
         BankState::Open(b) => Ok(Some(b)),
@@ -1258,6 +1274,9 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         return Err(format!("no finding {full}"));
     };
     let again = f.acknowledged.is_some();
+    // Under the data folder's write lock, with a line in the run log.
+    let journal =
+        kontor_intake::JournalLock::acquire(&ctx.settings.data_dir).map_err(|e| e.to_string())?;
     let stored = bank.store.acknowledge_finding(f, Some(note), &ctx.now);
     // The store changed: whatever was cached for it is stale.
     ctx.cache.invalidate();
@@ -1267,6 +1286,13 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             display(&ctx.settings.db_path)
         )
     })?;
+    if let Err(e) = journal.append(
+        &kontor_intake::JournalEntry::new("bank_ack", "ok")
+            .id(full.clone())
+            .detail(format!("{} - note: {note}", f.message)),
+    ) {
+        eprintln!("kontor: the journal line for bank_ack was not written: {e}");
+    }
     if format == Format::Json {
         return to_json(&json!({
             "acknowledged": full,
@@ -1439,6 +1465,9 @@ mod tests {
                 "sheet_check",
                 "sheet_write",
                 "sheet_review",
+                "inbox_pull",
+                "inbox_note",
+                "digest",
                 "intake_recover"
             ]
         );
@@ -1466,7 +1495,7 @@ mod tests {
             .iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed.len(), defs.len() - 4);
+        assert_eq!(listed.len(), defs.len() - 6);
         assert!(!listed.contains(&"intake_recover"));
         assert!(!listed.contains(&"sheet_write") && !listed.contains(&"ack_finding"));
         assert_eq!(listed_tool_definitions(false).len(), defs.len());

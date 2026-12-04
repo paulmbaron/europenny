@@ -10,7 +10,7 @@ The server speaks MCP over stdio through the official Rust SDK (`rmcp`, pinned t
 kontor mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--user-alias NAME ...] [--inbox eingang] [--read-only] [--max-original-mb 250]
 ```
 
-- `--read-only` hides `sheet_write`, `sheet_review`, `ack_finding` and `intake_recover` from `tools/list` and refuses them if called anyway. The default is read-write.
+- `--read-only` hides `sheet_write`, `sheet_review`, `ack_finding`, `intake_recover`, `inbox_pull` and `inbox_note` from `tools/list` and refuses them if called anyway; `digest` stays, without its `mark_read` argument (refused if given). The default is read-write.
 - `--max-original-mb` is the largest original `sheet_write` files (default 250 MB); a larger one is refused with its size and the limit.
 - `--inbox` names the inbox folder inside the data folder (default `eingang`).
 
@@ -40,7 +40,7 @@ Clients that take a JSON configuration (for example Claude Desktop):
 
 ## Tools
 
-All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review` and `intake_recover`. Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
+All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review`, `intake_recover`, `inbox_pull`, `inbox_note` and `digest` with `mark_read`; each of these takes the data folder's write lock and appends a line to the run log `_kontor/journal.jsonl`. Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -58,14 +58,17 @@ All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review` and 
 | `subject_suggest` | `counterparty`, `refs`, `subject` | Existing subjects with the reason (`equal name`, `similar name`, `ref <key> = <value>`, `same key`, `similar key`) and recurring bank series at that sender |
 | `sheet_check` | `draft`, `originals`, `vault`, `new_vault`, `as_of` | The verdict `sheet_write` will reach with the same arguments, without writing: errors, warnings, conflicts, overrides, keys read under their standard name, vocabulary notes, what kontor will set, where the originals go, and the bank cross-check of the draft's payment facts |
 | `sheet_write` | `draft`, `originals`, `vault`, `new_vault` | Files the sheet and its originals all or nothing (see `crates/kontor-intake/README.md`) |
-| `sheet_review` | `id`, `date` or `undo` | Sets `reviewed` to a date (default today) or back to `false`, editing that one line. Only after the person confirmed the facts. A date in the future or before the sheet's `doc_date` is refused |
-| `intake_recover` | | Repairs what an interrupted `sheet_write` left behind and reports what needs a look (see `crates/kontor-intake/README.md`, "Recovery"). Every `sheet_write` runs it first; with nothing to recover it changes nothing |
+| `sheet_review` | `id`, `date` or `undo`; or `all_clean` | Sets `reviewed` to a date (default today) or back to `false`, editing that one line. Only after the person confirmed the facts. A date in the future or before the sheet's `doc_date` is refused. With `all_clean: true` and no id: every unreviewed sheet without an error, conflict, warning or `unknown` value, under one lock, the others listed with the reason; only after the person approved the digest |
+| `intake_recover` | | Repairs what an interrupted `sheet_write` or `inbox_pull` left behind and reports what needs a look (see `crates/kontor-intake/README.md`, "Recovery"). Every `sheet_write` and `inbox_pull` runs it first; with nothing to recover it changes nothing |
+| `inbox_pull` | `from`, `keep_duplicates` | Moves new files from the drop folders configured in `_kontor/kontor.toml` into the inbox (see `crates/kontor-intake/README.md`, "Pull"); `from` only picks one of them, any other folder is refused. Counts and one line per file moved |
+| `inbox_note` | `file`, `note` | A run log note on an inbox file that could not be read or filed; the file stays, the digest shows it |
+| `digest` | `since` (`last` or a date), `as_of`, `mark_read` | The digest (see `crates/kontor-intake/README.md`, "Digest"): needs you, filed since the last read digest, waiting; under 2,500 characters. `mark_read: true` advances the marker, only after the person saw it |
 
 Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500, `draft`: 20,000); list arguments to 20 entries of 256 characters (for `originals` the same 20 the CLI allows). A longer one is a tool error that names the argument and its length but does not repeat the value.
 
 No text answer is longer than about 8,000 characters: a longer one is cut at a line and ends `... N more; narrow with <argument>` (`filter`, `within_days`, `min_severity`, ...). `sheet_check` and `sheet_write` list at most 15 entries per section. JSON answers are never cut. Every value from a sheet or the bank is shown on one line: line breaks become ` / `, tabs and other control characters a space, so no value can start a line of an answer.
 
-The tool annotations mark `sheet_write`, `sheet_review` and `intake_recover` as destructive (they change existing files; a client may ask the person first) and `sheet_write` as not idempotent.
+The tool annotations mark `sheet_write`, `sheet_review`, `intake_recover` and `inbox_pull` as destructive (they change or remove existing files; a client may ask the person first) and `sheet_write`, `inbox_pull` and `inbox_note` as not idempotent.
 
 ## The subject card
 

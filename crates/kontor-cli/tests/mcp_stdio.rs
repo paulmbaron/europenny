@@ -147,7 +147,7 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names.len(), 16, "{names:?}");
+    assert_eq!(names.len(), 19, "{names:?}");
     for want in ["overview", "subject", "findings", "search", "ack_finding"] {
         assert!(names.contains(&want), "{names:?}");
     }
@@ -388,8 +388,14 @@ fn read_only_server_hides_and_refuses_writing_tools() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    assert_eq!(names.len(), 12, "{names:?}");
-    for hidden in ["sheet_write", "sheet_review", "ack_finding"] {
+    assert_eq!(names.len(), 13, "{names:?}");
+    for hidden in [
+        "sheet_write",
+        "sheet_review",
+        "ack_finding",
+        "inbox_pull",
+        "inbox_note",
+    ] {
         assert!(!names.contains(&hidden), "{names:?}");
     }
     assert!(names.contains(&"sheet_check") && names.contains(&"inbox"));

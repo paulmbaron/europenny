@@ -2,7 +2,7 @@
 
 A local-first personal advisor backend, written in Rust. It turns your paperwork (mail, photographed letters, PDFs, bank exports) into checked facts with a known source and serves them to an AI session over MCP, so the session can act as your secretary and advisor without re-reading documents.
 
-**Status:** early. Done: fact sheets with an integrity check and deadlines; a vocabulary of standard fact names with freeform always allowed; bank CSV import with recurring-payment detection and findings; an MCP server with compact subject cards and a bank cross-check; document intake that checks a drafted sheet, files the original with its hash and recovers from interrupted writes. Next: a drop folder and an unattended run, then mail, then an embedding index.
+**Status:** early. Done: fact sheets with an integrity check and deadlines; a vocabulary of standard fact names with freeform always allowed; bank CSV import with recurring-payment detection and findings; an MCP server with compact subject cards and a bank cross-check; document intake that checks a drafted sheet, files the original with its hash and recovers from interrupted writes; a drop folder pull, a run log, a digest and an unattended inbox run. Next: mail, then an embedding index.
 
 ## Use
 ```
@@ -24,11 +24,16 @@ kontor intake check <draft.md|-> --data <data-dir> [--original eingang/<file> ..
 kontor intake write <draft.md|-> --data <data-dir> --original eingang/<file> ... [--max-original-mb 250]
 kontor intake recover --data <data-dir>
 kontor intake review <id> --data <data-dir> [--date YYYY-MM-DD | --undo]
+kontor intake review --all-clean --data <data-dir>
 kontor intake done <id> --data <data-dir> --date YYYY-MM-DD --what "<text>"
+kontor intake pull --data <data-dir> [--from <drop-folder>] [--keep-duplicates]
+kontor intake note eingang/<file> "<why it could not be filed>" --data <data-dir>
+
+kontor digest --data <data-dir> [--since last|YYYY-MM-DD] [--mark-read] [--db <store.db>]
 
 kontor mcp serve --data <data-dir> [--db <store.db>] [--read-only] [--max-original-mb 250]
 ```
-Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_kontor/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`.
+Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_kontor/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/kontor-mcp/README.md`, the intake in `crates/kontor-intake/README.md`. Drop folders for `pull` are configured in `<data-dir>/_kontor/kontor.toml` (`[intake] drop_folders = ["<absolute path>"]`); every writing command appends a line to `<data-dir>/_kontor/journal.jsonl`. The unattended inbox run (pull, file, digest, review only what the person approved) is described in `docs/UNATTENDED.md`.
 
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 

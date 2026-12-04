@@ -14,11 +14,12 @@ use std::path::{Path, PathBuf};
 use chrono::NaiveDate;
 use kontor_facts::edit::{set_deadline_done, set_reviewed, verify_model_change};
 use kontor_facts::matching::edit_distance;
-use kontor_facts::{FactBase, Finding, FindingKind, Location, Reviewed, Severity, Sheet};
+use kontor_facts::{FactBase, Finding, FindingKind, Location, Report, Reviewed, Severity, Sheet};
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
 use crate::error::{IntakeError, io_err};
+use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
 use crate::safety::{canonical_inside, is_link};
 
@@ -138,10 +139,15 @@ fn replace_file(path: &Path, text: &str) -> Result<(), IntakeError> {
     })
 }
 
-/// Load, edit, verify, write. `edit` changes the text; `change` applies the
-/// same change to the parsed sheet for the verification.
-fn edit_sheet(
+/// Edit, verify, write, under a held lock. `edit` changes the text;
+/// `change` applies the same change to the parsed sheet for the
+/// verification. `base` and `report` are the state the lock holder loaded.
+#[allow(clippy::too_many_arguments)]
+fn edit_locked(
     cfg: &IntakeConfig,
+    lock: &WriteLock,
+    base: &FactBase,
+    report: &Report,
     id: &str,
     refuse_on_errors: bool,
     label: String,
@@ -149,12 +155,7 @@ fn edit_sheet(
     change: impl FnOnce(&mut Sheet),
 ) -> Result<EditOutcome, IntakeError> {
     let root = cfg.require_data()?;
-    // One writer at a time: two edits of one sheet queue or are refused
-    // cleanly instead of reading a half-replaced file.
-    let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
-    let base = cfg.load_base()?;
-    let sheet = find_sheet(&base, id)?;
-    let report = base.check();
+    let sheet = find_sheet(base, id)?;
     if refuse_on_errors {
         let errors: Vec<String> = report
             .findings
@@ -228,6 +229,57 @@ fn edit_sheet(
     Ok(outcome)
 }
 
+/// [`edit_locked`] under its own lock, with its journal line.
+fn edit_sheet(
+    cfg: &IntakeConfig,
+    op: &str,
+    id: &str,
+    refuse_on_errors: bool,
+    label: String,
+    edit: impl FnOnce(&str) -> Result<String, IntakeError>,
+    change: impl FnOnce(&mut Sheet),
+) -> Result<EditOutcome, IntakeError> {
+    let root = cfg.require_data()?;
+    // One writer at a time: two edits of one sheet queue or are refused
+    // cleanly instead of reading a half-replaced file.
+    let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
+    let base = cfg.load_base()?;
+    let report = base.check();
+    let out = edit_locked(
+        cfg,
+        &lock,
+        &base,
+        &report,
+        id,
+        refuse_on_errors,
+        label,
+        edit,
+        change,
+    )?;
+    journal_edit(&lock, cfg, op, &out);
+    Ok(out)
+}
+
+/// The journal line of a changed sheet.
+fn journal_edit(lock: &WriteLock, cfg: &IntakeConfig, op: &str, out: &EditOutcome) {
+    if !out.changed {
+        return;
+    }
+    let abs = out
+        .path
+        .split('/')
+        .fold(cfg.data_dir.clone(), |p, s| p.join(s));
+    let sha = kontor_facts::sha256_file(&abs).unwrap_or_default();
+    crate::journal::note(
+        lock,
+        &cfg.data_dir,
+        &JournalEntry::new(op, "ok")
+            .id(out.id.clone())
+            .path(out.path.clone(), sha)
+            .detail(out.change.clone()),
+    );
+}
+
 /// Mark a sheet reviewed on `on` (after the person confirmed its facts), or
 /// back to `reviewed: false` with `None`. Only the value of `reviewed`
 /// changes. Marking reviewed is refused while the sheet has structure
@@ -264,6 +316,7 @@ pub fn review_sheet(
     };
     edit_sheet(
         cfg,
+        "review",
         id,
         on.is_some(),
         label,
@@ -290,6 +343,7 @@ pub fn mark_deadline_done(
     let label = format!("deadline {date} ({what}) done: {done}");
     edit_sheet(
         cfg,
+        "deadline_done",
         id,
         false,
         label,
@@ -304,6 +358,139 @@ pub fn mark_deadline_done(
             }
         },
     )
+}
+
+/// An unreviewed sheet the bulk review left alone, with why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SkippedSheet {
+    pub id: String,
+    pub path: String,
+    pub reasons: Vec<String>,
+}
+
+/// What [`review_all_clean`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct BulkReview {
+    /// The review date set.
+    pub on: Option<NaiveDate>,
+    /// Sheets marked reviewed: id and path.
+    pub reviewed: Vec<(String, String)>,
+    /// Unreviewed sheets left as they are.
+    pub skipped: Vec<SkippedSheet>,
+}
+
+impl BulkReview {
+    pub fn render_text(&self) -> String {
+        let mut s = format!(
+            "marked reviewed: {}; left unreviewed: {}\n",
+            self.reviewed.len(),
+            self.skipped.len()
+        );
+        for (id, _) in &self.reviewed {
+            let _ = writeln!(s, "  reviewed {id}");
+        }
+        for k in &self.skipped {
+            let _ = writeln!(
+                s,
+                "{}",
+                kontor_facts::one_line(&format!("  left {}: {}", k.id, k.reasons.join("; ")))
+            );
+        }
+        s
+    }
+}
+
+/// Why `sheet` is not clean enough for a bulk review: structure errors and
+/// warnings, conflicts it is part of, `unknown` values, a document date
+/// after `today`. Information findings do not count.
+fn not_clean(sheet: &Sheet, report: &Report, today: NaiveDate) -> Vec<String> {
+    let mut out = Vec::new();
+    for f in &report.findings {
+        let on_sheet = f.path.as_deref() == Some(sheet.path.as_str())
+            || [&f.a, &f.b]
+                .into_iter()
+                .flatten()
+                .any(|side| side.sheet == sheet.id);
+        if !on_sheet || f.severity == Severity::Info {
+            continue;
+        }
+        let key = f
+            .key
+            .as_deref()
+            .map(|k| format!("{k}: "))
+            .unwrap_or_default();
+        out.push(match f.kind {
+            FindingKind::Conflict => format!("conflict on {key}{}", f.message),
+            _ => format!("{} {key}{}", f.severity.as_str(), f.message),
+        });
+    }
+    for fact in sheet.facts.iter().filter(|f| f.value.is_unknown()) {
+        out.push(format!("{} is unknown", fact.key));
+    }
+    if sheet.doc_date.is_some_and(|d| d > today) {
+        out.push("the document date is after today".into());
+    }
+    out.dedup();
+    out
+}
+
+/// Mark reviewed, on `today`, every unreviewed sheet without an error,
+/// conflict, warning or `unknown` value, under one lock with one journal
+/// line per sheet; list the others with the reason. Only after the person
+/// approved the digest that lists these sheets.
+pub fn review_all_clean(cfg: &IntakeConfig, today: NaiveDate) -> Result<BulkReview, IntakeError> {
+    let root = cfg.require_data()?;
+    let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
+    let base = cfg.load_base()?;
+    let report = base.check();
+    let mut out = BulkReview {
+        on: Some(today),
+        ..BulkReview::default()
+    };
+    let mut unreviewed: Vec<&Sheet> = base
+        .sheets()
+        .iter()
+        .filter(|s| !s.reviewed.is_reviewed())
+        .collect();
+    unreviewed.sort_by(|a, b| a.id.cmp(&b.id));
+    let ids: Vec<&str> = unreviewed.iter().map(|s| s.id.as_str()).collect();
+    for sheet in unreviewed {
+        let mut reasons = not_clean(sheet, &report, today);
+        if ids.iter().filter(|i| **i == sheet.id).count() > 1 {
+            reasons.push("another sheet has the same id".into());
+        }
+        if !reasons.is_empty() {
+            out.skipped.push(SkippedSheet {
+                id: sheet.id.clone(),
+                path: sheet.path.clone(),
+                reasons,
+            });
+            continue;
+        }
+        let value = Reviewed::On(today);
+        match edit_locked(
+            cfg,
+            &lock,
+            &base,
+            &report,
+            &sheet.id,
+            true,
+            format!("reviewed: {today}"),
+            |t| Ok(set_reviewed(t, value)?),
+            |s| s.reviewed = value,
+        ) {
+            Ok(e) => {
+                journal_edit(&lock, cfg, "review_all_clean", &e);
+                out.reviewed.push((e.id, e.path));
+            }
+            Err(e) => out.skipped.push(SkippedSheet {
+                id: sheet.id.clone(),
+                path: sheet.path.clone(),
+                reasons: vec![e.to_string()],
+            }),
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -367,6 +554,10 @@ mod tests {
         let cfg = IntakeConfig::new(root);
         let held = WriteLock::acquire(root, Some("x")).unwrap();
         let before = tree_digest(root);
+        // The bulk review too: one lock for all its edits.
+        let e = review_all_clean(&cfg, d("2026-12-04")).unwrap_err();
+        assert!(matches!(e, IntakeError::Busy(_)), "{e}");
+        assert_eq!(tree_digest(root), before);
         let e = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap_err();
         assert!(matches!(e, IntakeError::Busy(_)), "{e}");
         assert!(

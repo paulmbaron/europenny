@@ -48,6 +48,7 @@ use crate::config::IntakeConfig;
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, human_size};
+use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
 use crate::recover::{
     LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
@@ -337,7 +338,7 @@ pub(crate) mod faults {
     }
 }
 
-fn fault(point: &str) -> std::io::Result<()> {
+pub(crate) fn fault(point: &str) -> std::io::Result<()> {
     #[cfg(test)]
     if faults::hit(point) {
         return Err(std::io::Error::other(format!(
@@ -824,7 +825,7 @@ fn run_undo(journal: Vec<Undo>) -> Vec<String> {
 /// environment the write reports on stderr and waits there for five
 /// minutes. In unit tests, `crash:<point>` makes it panic there without
 /// undoing anything, as a killed process would.
-fn checkpoint(point: &str) {
+pub(crate) fn checkpoint(point: &str) {
     #[cfg(test)]
     if faults::hit(&format!("crash:{point}")) {
         panic!("injected crash at {point}");
@@ -1119,6 +1120,7 @@ pub fn write_sheet(
     let base = cfg.load_base()?;
     lock.verify("recover").map_err(refused)?;
     let recovered = crate::recover::run(cfg, &base, true)?;
+    crate::recover::journal_report(&lock, cfg, &recovered);
     let base = cfg.load_base()?;
     let plan = plan_write(cfg, &base, req, today)?;
     if !plan.can_write() {
@@ -1128,7 +1130,47 @@ pub fn write_sheet(
             recovered,
         });
     }
-    execute(plan, cfg, recovered, Some(&lock))
+    let plan_id = plan.check.id.clone().unwrap_or_default();
+    let result = execute(plan, cfg, recovered, Some(&lock));
+    let entry = match &result {
+        Ok(out) => {
+            let sheet_abs = out
+                .sheet
+                .split('/')
+                .fold(root.to_path_buf(), |p, s| p.join(s));
+            let sha = kontor_facts::sha256_file(&sheet_abs).unwrap_or_default();
+            let mut e = JournalEntry::new(
+                "sheet_write",
+                if out.exit_code() > 0 {
+                    "ok_with_warnings"
+                } else {
+                    "ok"
+                },
+            )
+            .id(out.id.clone())
+            .path(out.sheet.clone(), sha);
+            for o in &out.originals {
+                e = e.path(format!("{} -> {}", o.from, o.to), o.sha256.clone());
+            }
+            e.detail(format!(
+                "subject {}; {} conflicts, {} warnings",
+                out.subject,
+                out.check.conflicts.len(),
+                out.warnings.len()
+                    + out
+                        .check
+                        .structure
+                        .iter()
+                        .filter(|f| f.severity == kontor_facts::Severity::Warning)
+                        .count()
+            ))
+        }
+        Err(e) => JournalEntry::new("sheet_write", "failed")
+            .id(plan_id)
+            .detail(e.to_string().chars().take(400).collect::<String>()),
+    };
+    crate::journal::note(&lock, root, &entry);
+    result
 }
 
 #[cfg(test)]

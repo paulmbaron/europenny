@@ -369,12 +369,29 @@ pub(crate) mod testutil {
         }
     }
 
-    /// Fixture data folder plus an imported store.
+    /// Copy a folder tree.
+    pub fn copy_data(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_data(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// A temp copy of the fixture data folder plus an imported store (an
+    /// acknowledgement writes the copy's run log, never the fixtures).
     pub fn env() -> Env {
         let tmp = tempfile::tempdir().unwrap();
         let db = tmp.path().join("kontor.db");
         import_fixtures(&db);
-        let mut settings = Settings::new(fixtures().join("data"));
+        let data = tmp.path().join("data");
+        copy_data(&fixtures().join("data"), &data);
+        let mut settings = Settings::new(data);
         settings.db_path = db;
         Env {
             settings,

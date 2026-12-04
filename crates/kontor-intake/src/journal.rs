@@ -1,0 +1,357 @@
+//! The run log: one JSON line per writing operation in
+//! `<data>/_kontor/journal.jsonl`.
+//!
+//! Every operation that changes the data folder or the bank store (pull,
+//! sheet write, review, deadline done, bulk review, recover, bank import,
+//! acknowledgement, inbox note, digest mark) appends one line while it holds
+//! the write lock, so lines never interleave. The file is only appended to.
+//! A line cut short by a crash is tolerated when read: it is skipped and
+//! counted, and the next append starts on a new line.
+
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::config::IntakeConfig;
+use crate::error::{IntakeError, io_err};
+use crate::lock::WriteLock;
+
+/// The run log, relative to the data folder.
+pub const JOURNAL_FILE: &str = "_kontor/journal.jsonl";
+
+/// One line of the run log.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JournalEntry {
+    /// When the operation ended: RFC 3339, UTC, microseconds.
+    pub time: String,
+    /// `pull`, `sheet_write`, `review`, `review_all_clean`, `deadline_done`,
+    /// `recover`, `bank_import`, `bank_ack`, `inbox_note`, `digest_mark_read`.
+    pub op: String,
+    /// Sheet ids, finding ids or import names the operation concerns.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ids: Vec<String>,
+    /// Paths it created, moved or changed: relative to the data folder,
+    /// absolute for a drop folder. `from -> to` for a move.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub paths: Vec<String>,
+    /// SHA-256 of the files in `paths`, in the same order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hashes: Vec<String>,
+    /// `ok`, `failed` (undone), `partial` or a short word the operation uses.
+    pub outcome: String,
+    /// One line of detail: counts, a note, the reason of a failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+impl JournalEntry {
+    /// An entry of `op` with `outcome`, stamped now.
+    pub fn new(op: &str, outcome: &str) -> Self {
+        JournalEntry {
+            time: now_stamp(),
+            op: op.to_string(),
+            outcome: outcome.to_string(),
+            ..JournalEntry::default()
+        }
+    }
+
+    pub fn id(mut self, id: impl Into<String>) -> Self {
+        self.ids.push(id.into());
+        self
+    }
+
+    pub fn path(mut self, path: impl Into<String>, sha256: impl Into<String>) -> Self {
+        self.paths.push(path.into());
+        self.hashes.push(sha256.into());
+        self
+    }
+
+    pub fn detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(kontor_facts::one_line(&d.into()));
+        self
+    }
+}
+
+/// The time format of the log: sorts as text.
+pub(crate) fn now_stamp() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
+}
+
+fn journal_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("_kontor").join("journal.jsonl")
+}
+
+/// Append one line; the caller holds the write lock.
+pub(crate) fn append(
+    _held: &WriteLock,
+    data_dir: &Path,
+    entry: &JournalEntry,
+) -> Result<(), IntakeError> {
+    let path = journal_path(data_dir);
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    }
+    let mut line = serde_json::to_string(entry).map_err(|e| {
+        IntakeError::Refused(vec![format!("the journal line could not be made: {e}")])
+    })?;
+    line.push('\n');
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .append(true)
+        .create(true)
+        .open(&path)
+        .map_err(io_err(&path))?;
+    // A torn last line (a crash in mid-append) is closed first, so this
+    // line stands on its own.
+    let len = f.metadata().map_err(io_err(&path))?.len();
+    if len > 0 {
+        let mut last = [0u8; 1];
+        f.seek(SeekFrom::Start(len - 1)).map_err(io_err(&path))?;
+        f.read_exact(&mut last).map_err(io_err(&path))?;
+        if last[0] != b'\n' {
+            line.insert(0, '\n');
+        }
+    }
+    // One write call per line.
+    f.write_all(line.as_bytes()).map_err(io_err(&path))?;
+    f.sync_data().map_err(io_err(&path))?;
+    Ok(())
+}
+
+/// Append a line, ignoring a failure (the operation itself has happened;
+/// a missing line must not turn it into an error). The caller holds the lock.
+pub(crate) fn note(held: &WriteLock, data_dir: &Path, entry: &JournalEntry) {
+    if let Err(e) = append(held, data_dir, entry) {
+        eprintln!(
+            "kontor: the journal line for {} was not written: {e}",
+            entry.op
+        );
+    }
+}
+
+/// The run log as read: the lines that parse, and how many did not.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Journal {
+    pub entries: Vec<JournalEntry>,
+    /// Lines that did not parse: a torn last line after a crash, or damage.
+    pub unreadable: usize,
+}
+
+/// Read the run log. A missing log is empty; unreadable lines (a torn last
+/// line) are skipped and counted.
+pub fn read_journal(data_dir: &Path) -> Result<Journal, IntakeError> {
+    let path = journal_path(data_dir);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Journal::default()),
+        Err(e) => return Err(io_err(&path)(e)),
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let mut j = Journal::default();
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<JournalEntry>(line) {
+            Ok(e) => j.entries.push(e),
+            Err(_) => j.unreadable += 1,
+        }
+    }
+    Ok(j)
+}
+
+/// The write lock with the run log, for operations outside this crate
+/// (bank import, acknowledgement): take it before acting, append the line
+/// after, drop it at the end.
+#[derive(Debug)]
+pub struct JournalLock {
+    lock: WriteLock,
+    data_dir: PathBuf,
+}
+
+impl JournalLock {
+    /// Take the data folder's write lock, waiting briefly for a running
+    /// write; [`IntakeError::Busy`] when it does not finish.
+    pub fn acquire(data_dir: &Path) -> Result<JournalLock, IntakeError> {
+        if !data_dir.is_dir() {
+            return Err(IntakeError::DataNotFound(data_dir.to_path_buf()));
+        }
+        let lock = WriteLock::acquire(data_dir, None).map_err(IntakeError::from_lock)?;
+        Ok(JournalLock {
+            lock,
+            data_dir: data_dir.to_path_buf(),
+        })
+    }
+
+    /// Append one line under the held lock.
+    pub fn append(&self, entry: &JournalEntry) -> Result<(), IntakeError> {
+        append(&self.lock, &self.data_dir, entry)
+    }
+}
+
+/// The data folder of a bank store at `<data>/_kontor/<file>`, where its
+/// operations are logged; `None` for a store elsewhere.
+pub fn data_dir_of_store(db: &Path) -> Option<PathBuf> {
+    let kontor = db.parent()?;
+    if kontor.file_name()? != "_kontor" {
+        return None;
+    }
+    let data = kontor.parent()?;
+    let data = if data.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        data
+    };
+    data.is_dir().then(|| data.to_path_buf())
+}
+
+/// Record a note about an inbox file the session could not read or file
+/// (unattended run): the file stays where it is, the digest shows the note.
+pub fn note_inbox_file(cfg: &IntakeConfig, file: &str, text: &str) -> Result<String, IntakeError> {
+    let root = cfg.require_data()?;
+    let segs = crate::safety::plain_segments(file).map_err(|e| IntakeError::Refused(vec![e]))?;
+    let rel = segs.join("/");
+    let inbox_prefix = format!("{}/", cfg.inbox_dir);
+    if !rel.starts_with(&inbox_prefix) || segs.len() > 3 {
+        return Err(IntakeError::Refused(vec![format!(
+            "`{rel}` is not a file of the inbox; give the path as the inbox listing shows it"
+        )]));
+    }
+    let abs = segs.iter().fold(root.to_path_buf(), |p, s| p.join(s));
+    if !abs.is_file() || crate::safety::is_link(&abs) {
+        return Err(IntakeError::Refused(vec![format!(
+            "`{rel}` is not a file in the inbox"
+        )]));
+    }
+    let text = kontor_facts::one_line(text.trim());
+    if text.is_empty() {
+        return Err(IntakeError::Refused(vec!["the note is empty".into()]));
+    }
+    let text: String = text.chars().take(500).collect();
+    let sha = kontor_facts::sha256_file(&abs).map_err(io_err(&abs))?;
+    let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
+    append(
+        &lock,
+        root,
+        &JournalEntry::new("inbox_note", "noted")
+            .path(rel.clone(), sha)
+            .detail(text),
+    )?;
+    Ok(rel)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::testutil::data_copy;
+
+    #[test]
+    fn lines_round_trip_and_a_torn_line_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        assert_eq!(read_journal(root).unwrap(), Journal::default());
+        let j = JournalLock::acquire(root).unwrap();
+        let e = JournalEntry::new("review", "ok")
+            .id("2026-11-28-x")
+            .path("vertraege/akten/x.md", "ab".repeat(32))
+            .detail("line one\nline two");
+        j.append(&e).unwrap();
+        // A crash in mid-append leaves a torn line.
+        let p = root.join(JOURNAL_FILE);
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(br#"{"time":"2026-12-04T0"#).unwrap();
+        drop(f);
+        let r = read_journal(root).unwrap();
+        assert_eq!(r.entries, vec![e.clone()]);
+        assert_eq!(r.unreadable, 1);
+        assert_eq!(r.entries[0].detail.as_deref(), Some("line one / line two"));
+        // The next line starts on its own line.
+        j.append(&JournalEntry::new("pull", "ok")).unwrap();
+        let r = read_journal(root).unwrap();
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(r.unreadable, 1);
+        assert_eq!(r.entries[1].op, "pull");
+        let text = std::fs::read_to_string(&p).unwrap();
+        assert!(text.ends_with("\n"));
+        assert!(
+            !text.contains("\"ids\":[]"),
+            "empty lists are left out: {text}"
+        );
+        assert!(now_stamp() > e.time || now_stamp() == e.time);
+    }
+
+    #[test]
+    fn concurrent_appends_never_interleave() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().to_path_buf();
+        let threads: Vec<_> = (0..6)
+            .map(|t| {
+                let root = root.clone();
+                std::thread::spawn(move || {
+                    for i in 0..15 {
+                        // Six writers in a loop may wait longer than the
+                        // lock's patience; a refused one tries again.
+                        let j = loop {
+                            match JournalLock::acquire(&root) {
+                                Ok(j) => break j,
+                                Err(IntakeError::Busy(_)) => continue,
+                                Err(e) => panic!("{e}"),
+                            }
+                        };
+                        j.append(
+                            &JournalEntry::new("bank_ack", "ok")
+                                .id(format!("t{t}-{i}"))
+                                .detail("x".repeat(2000)),
+                        )
+                        .unwrap();
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        let r = read_journal(&root).unwrap();
+        assert_eq!(r.unreadable, 0);
+        assert_eq!(r.entries.len(), 90);
+        let mut ids: Vec<&str> = r.entries.iter().map(|e| e.ids[0].as_str()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        assert_eq!(ids.len(), 90);
+    }
+
+    #[test]
+    fn store_folders_and_inbox_notes() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("_kontor")).unwrap();
+        assert_eq!(
+            data_dir_of_store(&root.join("_kontor").join("kontor.db")).as_deref(),
+            Some(root)
+        );
+        assert_eq!(data_dir_of_store(&root.join("bank.db")), None);
+        let cfg = IntakeConfig::new(root);
+        let name = std::fs::read_dir(root.join("eingang"))
+            .unwrap()
+            .map(|e| e.unwrap())
+            .find(|e| e.path().is_file())
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .into_owned();
+        let rel = note_inbox_file(&cfg, &format!("eingang/{name}"), "page 2 unreadable").unwrap();
+        let r = read_journal(root).unwrap();
+        assert_eq!(r.entries[0].op, "inbox_note");
+        assert_eq!(r.entries[0].paths, vec![rel]);
+        assert_eq!(r.entries[0].detail.as_deref(), Some("page 2 unreadable"));
+        for bad in [
+            "vertraege/akten/x.md",
+            "eingang/missing.pdf",
+            "../x",
+            "eingang",
+        ] {
+            assert!(note_inbox_file(&cfg, bad, "x").is_err(), "{bad}");
+        }
+        assert!(note_inbox_file(&cfg, &format!("eingang/{name}"), "  ").is_err());
+    }
+}

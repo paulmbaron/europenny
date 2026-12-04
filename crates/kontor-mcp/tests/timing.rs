@@ -16,6 +16,19 @@ use serde_json::{Map, Value, json};
 
 const BOUND: Duration = Duration::from_secs(15);
 
+fn copy_tree(from: &std::path::Path, to: &std::path::Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).unwrap();
+        }
+    }
+}
+
 fn args(v: Value) -> Map<String, Value> {
     match v {
         Value::Object(m) => m,
@@ -43,7 +56,12 @@ fn tools_answer_quickly_on_a_large_store() {
             .import(&rows, "synthetic.csv", "2026-12-01T07:00:00Z")
             .unwrap();
     }
-    let data = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data");
+    // A copy: an acknowledgement writes the data folder's run log.
+    let data = tmp.path().join("data");
+    copy_tree(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data"),
+        &data,
+    );
     let settings = || {
         let mut s = Settings::new(&data);
         s.db_path = db.clone();

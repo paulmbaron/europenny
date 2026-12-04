@@ -48,6 +48,15 @@ pub fn tree_digest(root: &Path) -> BTreeMap<String, String> {
     let mut out = tree_digest_all(root);
     out.remove(crate::lock::LOCK_FILE);
     out.remove(crate::lock::HOLDER_FILE);
+    // The run log and the digest marker are kontor's records, not data.
+    out.remove(crate::journal::JOURNAL_FILE);
+    out.remove(crate::digest::MARKER_FILE);
+    if !out
+        .keys()
+        .any(|k| k.starts_with("_kontor/") && k != "_kontor/")
+    {
+        out.remove("_kontor/");
+    }
     out
 }
 

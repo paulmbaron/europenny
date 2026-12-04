@@ -13,8 +13,9 @@ fn main() {
         Some("bank") => cmd_bank::run(&args[1..]),
         Some("intake") => cmd_intake::run(&args[1..]),
         Some("mcp") => cmd_mcp::run(&args[1..]),
+        Some("digest") => cmd_intake::run_digest(&args[1..]),
         _ => {
-            eprintln!("usage: kontor <facts|bank|intake|mcp> ...");
+            eprintln!("usage: kontor <facts|bank|intake|digest|mcp> ...");
             2
         }
     };

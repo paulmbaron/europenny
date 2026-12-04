@@ -9,8 +9,9 @@ use std::fmt::Write as _;
 
 use kontor_facts::{KeyDef, TypeReading, Vocabulary};
 use kontor_intake::{
-    WriteError, WriteRequest, list_inbox, payee_series, plan_write, recover, review_sheet,
-    suggest_subjects, write_sheet,
+    DigestOptions, PullReport, Since, WriteError, WriteRequest, digest, list_inbox, mark_read,
+    note_inbox_file, payee_series, plan_write, pull_configured, recover, review_all_clean,
+    review_sheet, suggest_subjects, write_sheet,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -27,12 +28,15 @@ pub(crate) const MAX_LIST_ITEMS: usize = kontor_intake::MAX_ORIGINALS;
 /// Longest string argument (as in the other tools).
 const MAX_ARG: usize = 256;
 
-/// The tools that change files and are hidden by `--read-only`.
-pub(crate) const WRITING_TOOLS: [&str; 4] = [
+/// The tools that change files and are hidden by `--read-only`. The
+/// `digest` tool's `mark_read` is hidden and refused there too.
+pub(crate) const WRITING_TOOLS: [&str; 6] = [
     "sheet_write",
     "sheet_review",
     "ack_finding",
     "intake_recover",
+    "inbox_pull",
+    "inbox_note",
 ];
 
 /// The intake tools' definitions.
@@ -103,16 +107,54 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_review",
-            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement.",
+            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true and no id: marks reviewed (today) every unreviewed sheet without an error, conflict, warning or unknown value and lists the others with the reason; call it only after the person approved the digest that lists these sheets.",
             input_schema: schema(
                 json!({
-                    "id": {"type": "string", "maxLength": MAX_ARG, "description": "Sheet id."},
+                    "id": {"type": "string", "maxLength": MAX_ARG, "description": "Sheet id; leave out with all_clean."},
                     "date": {"type": "string", "format": "date", "description": "Review date (YYYY-MM-DD); default today."},
                     "undo": {"type": "boolean", "description": "Set reviewed: false instead."},
+                    "all_clean": {"type": "boolean", "description": "Review every clean unreviewed sheet; only after the person approved the digest."},
                 }),
-                &["id"],
+                &[],
             ),
             read_only: false,
+        },
+        ToolDef {
+            name: "inbox_pull",
+            description: "Move new files from the drop folders configured in _kontor/kontor.toml ([intake] drop_folders) into the inbox. Changes files: each new file is copied, SHA-256 verified, placed as <inbox>/<yyyy-mm-dd>-<name> without overwriting, then removed from the drop folder; a duplicate of an inbox file or a filed original goes to <drop>/_kontor-duplicates/ instead. Temporary, empty, still-changing and unsupported files and links stay. Gives counts and one line per file moved.",
+            input_schema: schema(
+                json!({
+                    "from": {"type": "string", "maxLength": 1024, "description": "One of the configured drop folders; default all. Any other folder is refused."},
+                    "keep_duplicates": {"type": "boolean", "description": "Leave duplicates where they are instead of moving them aside."},
+                }),
+                &[],
+            ),
+            read_only: false,
+        },
+        ToolDef {
+            name: "inbox_note",
+            description: "Record in the run log why an inbox file could not be read or filed (in an unattended run, instead of asking). The file stays in the inbox; the digest shows the note to the person. Changes only the run log.",
+            input_schema: schema(
+                json!({
+                    "file": {"type": "string", "maxLength": MAX_ARG, "description": "The inbox file as inbox lists it."},
+                    "note": {"type": "string", "maxLength": 500, "description": "What is unclear, in one line."},
+                }),
+                &["file", "note"],
+            ),
+            read_only: false,
+        },
+        ToolDef {
+            name: "digest",
+            description: "One short page for the person: what needs them (conflicts with both values, unreviewed sheets with warnings, originals not read or filed, leftovers, deadlines overdue or within 14 days, bank warnings and alerts), the sheets filed since the digest they last read (date, counterparty, subject, title, main facts), and what waits (inbox, unreviewed). Show it as it is. mark_read: true records that the person has read it, so the next digest lists only what is filed after; set it only after the person saw it.",
+            input_schema: schema(
+                json!({
+                    "since": {"type": "string", "maxLength": 16, "description": "last (default: since the last read digest) or a date YYYY-MM-DD."},
+                    "as_of": {"type": "string", "format": "date", "description": "Date for deadlines (YYYY-MM-DD); default today."},
+                    "mark_read": {"type": "boolean", "description": "Record that the person has read this digest (writes the marker)."},
+                }),
+                &[],
+            ),
+            read_only: true,
         },
         ToolDef {
             name: "intake_recover",
@@ -247,9 +289,35 @@ pub(crate) struct WriteArgs {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ReviewArgs {
-    id: String,
+    id: Option<String>,
     date: Option<String>,
     undo: Option<bool>,
+    all_clean: Option<bool>,
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PullArgs {
+    from: Option<String>,
+    keep_duplicates: Option<bool>,
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NoteArgs {
+    file: String,
+    note: String,
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct DigestArgs {
+    since: Option<String>,
+    as_of: Option<String>,
+    mark_read: Option<bool>,
     format: Option<String>,
 }
 
@@ -593,6 +661,22 @@ pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, Strin
     if undo && a.date.is_some() {
         return Err("give either date or undo, not both".to_string());
     }
+    if a.all_clean.unwrap_or(false) {
+        if a.id.is_some() || undo || a.date.is_some() {
+            return Err(
+                "all_clean reviews every clean sheet today; give it without id, date or undo"
+                    .to_string(),
+            );
+        }
+        let out = review_all_clean(&ctx.settings.intake(), ctx.today).map_err(|e| e.to_string())?;
+        return match format {
+            Format::Json => to_json(&out),
+            Format::Text => Ok(out.render_text()),
+        };
+    }
+    let Some(id) = a.id else {
+        return Err("give the sheet id, or all_clean: true".to_string());
+    };
     let on = if undo {
         None
     } else {
@@ -602,10 +686,82 @@ pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, Strin
         })
     };
     let out =
-        review_sheet(&ctx.settings.intake(), &a.id, on, ctx.today).map_err(|e| e.to_string())?;
+        review_sheet(&ctx.settings.intake(), &id, on, ctx.today).map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&out),
         Format::Text => Ok(out.render_text()),
+    }
+}
+
+pub(crate) fn inbox_pull(ctx: &Ctx<'_>, a: PullArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    // The folder comes from the configuration; an argument only picks one.
+    let from = a
+        .from
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from);
+    let reports = pull_configured(
+        &ctx.settings.intake(),
+        from.as_deref(),
+        !a.keep_duplicates.unwrap_or(false),
+    )
+    .map_err(|e| e.to_string())?;
+    match format {
+        Format::Json => to_json(&reports),
+        Format::Text => Ok(reports.iter().map(PullReport::render_text).collect()),
+    }
+}
+
+pub(crate) fn inbox_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let file =
+        note_inbox_file(&ctx.settings.intake(), &a.file, &a.note).map_err(|e| e.to_string())?;
+    match format {
+        Format::Json => to_json(&json!({"noted": file})),
+        Format::Text => Ok(format!(
+            "noted for {file}; it stays in the inbox and the digest shows the note\n"
+        )),
+    }
+}
+
+pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let since = match a.since.as_deref().map(str::trim) {
+        None | Some("") | Some("last") => Since::Last,
+        Some(s) => Since::Date(parse_date(s, "since")?),
+    };
+    let mark = a.mark_read.unwrap_or(false);
+    if mark && ctx.settings.read_only {
+        return Err(
+            "mark_read is not available: this server runs read-only (--read-only); nothing was changed"
+                .to_string(),
+        );
+    }
+    let as_of = ctx.as_of(a.as_of.as_deref())?;
+    let bank = match crate::tools::open_bank(ctx)? {
+        Some(b) => b.findings(bank_date(as_of)?)?,
+        None => Vec::new(),
+    };
+    let cfg = ctx.settings.intake();
+    let g = digest(&cfg, &DigestOptions { since, as_of }, &bank).map_err(|e| e.to_string())?;
+    let marked = if mark {
+        Some(mark_read(&cfg, g.read_until.as_deref()).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+    match format {
+        Format::Json => to_json(&json!({"digest": g, "marked_read_until": marked})),
+        Format::Text => {
+            let mut s = g.render_text();
+            if marked.is_some() {
+                s.push_str(
+                    "marked read: the next digest lists only what is filed after this one\n",
+                );
+            }
+            Ok(s)
+        }
     }
 }
 
@@ -1005,6 +1161,126 @@ mod tests {
             )
             .is_error
         );
+        // The digest reads; its mark_read is hidden and refused.
+        let out = call(&ctx, "digest", json!({"mark_read": true}));
+        assert!(
+            out.is_error && out.text.contains("read-only"),
+            "{}",
+            out.text
+        );
+        assert!(!call(&ctx, "digest", json!({})).is_error);
+        assert!(
+            !env.settings
+                .data_dir
+                .join(kontor_intake::MARKER_FILE)
+                .exists()
+        );
+        let listed = crate::tools::listed_tool_definitions(true);
+        let d = listed.iter().find(|d| d.name == "digest").unwrap();
+        assert!(d.input_schema["properties"].get("mark_read").is_none());
+        assert!(!listed.iter().any(|d| d.name == "inbox_pull"));
+        let all = crate::tools::listed_tool_definitions(false);
+        let d = all.iter().find(|d| d.name == "digest").unwrap();
+        assert!(d.input_schema["properties"].get("mark_read").is_some());
+    }
+
+    /// A drop folder configured in kontor.toml, with three synthetic files.
+    fn with_drop(env: &IntakeEnv) -> tempfile::TempDir {
+        let drop = tempfile::tempdir().unwrap();
+        let k = env.settings.data_dir.join("_kontor");
+        std::fs::create_dir_all(&k).unwrap();
+        std::fs::write(
+            k.join("kontor.toml"),
+            format!(
+                "[intake]\ndrop_folders = [\"{}\"]\n",
+                drop.path().display().to_string().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for (n, c) in [("scan-a.pdf", "%PDF a"), ("scan-b.jpg", "jpeg b")] {
+            let p = drop.path().join(n);
+            std::fs::write(&p, c).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        drop
+    }
+
+    #[test]
+    fn pull_note_digest_and_bulk_review() {
+        let env = IntakeEnv::new();
+        let ctx = env.ctx();
+        let data = &env.settings.data_dir;
+        let drop = with_drop(&env);
+        // A folder that is not configured is refused: nothing moves.
+        let other = tempfile::tempdir().unwrap();
+        std::fs::write(other.path().join("x.pdf"), "x").unwrap();
+        let out = call(
+            &ctx,
+            "inbox_pull",
+            json!({"from": other.path().display().to_string()}),
+        );
+        assert!(out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains("is not a drop folder configured"),
+            "{}",
+            out.text
+        );
+        assert!(other.path().join("x.pdf").exists());
+        // The configured one: by default and by name.
+        let out = call(
+            &ctx,
+            "inbox_pull",
+            json!({"from": drop.path().display().to_string()}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.contains("2 moved"), "{}", out.text);
+        assert!(!drop.path().join("scan-a.pdf").exists());
+        let out = call(&ctx, "inbox_pull", json!({"format": "json"}));
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert_eq!(v[0]["moved"].as_array().unwrap().len(), 0);
+        // A note on an inbox file.
+        let out = call(
+            &ctx,
+            "inbox_note",
+            json!({"file": "eingang/2026-11-30-newsletter.eml", "note": "not a document"}),
+        );
+        assert!(!out.is_error, "{}", out.text);
+        let bad = call(&ctx, "inbox_note", json!({"file": "../x", "note": "x"}));
+        assert!(bad.is_error);
+        // The digest names it; mark_read writes the marker.
+        let out = call(&ctx, "digest", json!({}));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text
+                .contains("eingang/2026-11-30-newsletter.eml: not a document"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.chars().count() < 2_500 + 200, "{}", out.text);
+        let out = call(&ctx, "digest", json!({"mark_read": true, "format": "json"}));
+        let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert!(v["marked_read_until"].is_string(), "{v}");
+        assert!(data.join(kontor_intake::MARKER_FILE).exists());
+        let bad = call(&ctx, "digest", json!({"since": "yesterday"}));
+        assert!(bad.is_error);
+        // Bulk review: by flag only, never with an id.
+        let bad = call(&ctx, "sheet_review", json!({"all_clean": true, "id": "x"}));
+        assert!(bad.is_error);
+        assert!(call(&ctx, "sheet_review", json!({})).is_error);
+        let out = call(&ctx, "sheet_review", json!({"all_clean": true}));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(out.text.starts_with("marked reviewed: "), "{}", out.text);
+        // Every writing step left its line in the run log.
+        let j = kontor_intake::read_journal(data).unwrap();
+        for op in ["pull", "inbox_note", "digest_mark_read"] {
+            assert!(j.entries.iter().any(|e| e.op == op), "{op}: {j:?}");
+        }
     }
 
     #[test]

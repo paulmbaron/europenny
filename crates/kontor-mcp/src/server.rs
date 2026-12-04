@@ -39,9 +39,11 @@ impl KontorServer {
     }
 
     /// All tools in rmcp's model, with read-only, destructive and
-    /// idempotence hints. `sheet_write` moves files out of the inbox and is
-    /// not idempotent; `sheet_write` and `sheet_review` change existing files
-    /// and are marked destructive so a client may ask the person first.
+    /// idempotence hints. `sheet_write` moves files out of the inbox,
+    /// `inbox_pull` out of the drop folders, `inbox_note` appends a line:
+    /// none is idempotent. `sheet_write`, `sheet_review`, `intake_recover`
+    /// and `inbox_pull` change or remove existing files and are marked
+    /// destructive so a client may ask the person first.
     pub fn tools() -> Vec<Tool> {
         to_tools(tool_definitions())
     }
@@ -80,9 +82,12 @@ fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
                 .read_only(d.read_only)
                 .destructive(matches!(
                     d.name,
-                    "sheet_write" | "sheet_review" | "intake_recover"
+                    "sheet_write" | "sheet_review" | "intake_recover" | "inbox_pull"
                 ))
-                .idempotent(d.name != "sheet_write")
+                .idempotent(!matches!(
+                    d.name,
+                    "sheet_write" | "inbox_pull" | "inbox_note"
+                ))
                 .open_world(false);
             Tool::new(d.name, d.description, schema).annotate(annotations)
         })
@@ -172,7 +177,7 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = KontorServer::tools();
-        assert_eq!(tools.len(), 16);
+        assert_eq!(tools.len(), 19);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -183,12 +188,23 @@ mod tests {
         assert_eq!(a.read_only_hint, Some(false));
         assert_eq!(a.destructive_hint, Some(true));
         assert_eq!(a.idempotent_hint, Some(false));
-        // Read-only servers list 12: the four writing tools are hidden.
+        let pull = tools.iter().find(|t| t.name == "inbox_pull").unwrap();
+        let a = pull.annotations.as_ref().unwrap();
+        assert_eq!(
+            (a.read_only_hint, a.destructive_hint, a.idempotent_hint),
+            (Some(false), Some(true), Some(false))
+        );
+        let digest = tools.iter().find(|t| t.name == "digest").unwrap();
+        assert_eq!(
+            digest.annotations.as_ref().unwrap().destructive_hint,
+            Some(false)
+        );
+        // Read-only servers list 13: the six writing tools are hidden.
         let mut settings = Settings::new(fixtures().join("data"));
-        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 16);
+        assert_eq!(KontorServer::new(settings.clone()).listed_tools().len(), 19);
         settings.read_only = true;
         let listed = KontorServer::new(settings).listed_tools();
-        assert_eq!(listed.len(), 12);
+        assert_eq!(listed.len(), 13);
         assert!(
             listed
                 .iter()

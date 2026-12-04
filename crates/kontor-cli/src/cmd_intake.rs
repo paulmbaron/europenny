@@ -13,7 +13,10 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
-use kontor_intake::{WriteRequest, list_inbox, mark_deadline_done, recover, review_sheet};
+use kontor_intake::{
+    PullOptions, PullReport, WriteRequest, list_inbox, load_drop_config, mark_deadline_done,
+    note_inbox_file, pull, pull_configured, recover, review_all_clean, review_sheet,
+};
 use kontor_mcp::{BankCache, Ctx, Settings, ToolOutput, call_sheet_check, call_tool};
 use serde_json::{Map, Value, json};
 
@@ -110,18 +113,45 @@ enum Cmd {
     /// Repair what an interrupted write left behind (every write runs this first);
     /// exit 0 repaired or nothing there, 1 something left that needs a look.
     Recover(#[command(flatten)] Common),
-    /// Mark a sheet reviewed (after the person confirmed its facts), or back with --undo.
+    /// Mark a sheet reviewed (after the person confirmed its facts), or back with --undo;
+    /// --all-clean reviews every clean unreviewed sheet (after the person approved the digest).
     Review {
         #[command(flatten)]
         common: Common,
         /// Sheet id
-        id: String,
+        #[arg(required_unless_present = "all_clean")]
+        id: Option<String>,
         /// Review date, YYYY-MM-DD (default: today)
         #[arg(long, conflicts_with = "undo")]
         date: Option<NaiveDate>,
         /// Set reviewed: false instead
         #[arg(long)]
         undo: bool,
+        /// Review, today, every unreviewed sheet without an error, conflict,
+        /// warning or unknown value; list the others with the reason
+        #[arg(long, conflicts_with_all = ["id", "date", "undo"])]
+        all_clean: bool,
+    },
+    /// Move new files from a drop folder into the inbox (default: the folders
+    /// configured in <data>/_kontor/kontor.toml); exit 1 when something failed.
+    Pull {
+        #[command(flatten)]
+        common: Common,
+        /// A drop folder (absolute); need not be configured on the command line
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// Leave duplicates in place instead of moving them to _kontor-duplicates
+        #[arg(long)]
+        keep_duplicates: bool,
+    },
+    /// Record why an inbox file could not be read or filed; the digest shows it.
+    Note {
+        #[command(flatten)]
+        common: Common,
+        /// The inbox file, as `list` shows it
+        file: String,
+        /// The note, one line
+        text: String,
     },
     /// Mark one deadline of a sheet done, addressed by its date and a unique part of its text.
     Done {
@@ -306,8 +336,21 @@ fn exec(cli: Cli) -> Result<i32> {
             id,
             date,
             undo,
+            all_clean,
         } => {
             let cfg = settings(&common).intake();
+            if all_clean {
+                let out = review_all_clean(&cfg, today())?;
+                if common.json {
+                    print_json(&out)?;
+                } else {
+                    print!("{}", out.render_text());
+                }
+                return Ok(0);
+            }
+            let Some(id) = id else {
+                bail!("give the sheet id, or --all-clean");
+            };
             let on = if undo {
                 None
             } else {
@@ -336,6 +379,86 @@ fn exec(cli: Cli) -> Result<i32> {
                 print!("{}", out.render_text());
             }
             Ok(0)
+        }
+        Cmd::Pull {
+            common,
+            from,
+            keep_duplicates,
+        } => {
+            let cfg = settings(&common).intake();
+            let reports = match from {
+                // The command line may name any folder; the person typed it.
+                Some(f) => {
+                    let conf = load_drop_config(&cfg.data_dir)?;
+                    let mut o = PullOptions::new(f);
+                    o.move_duplicates = !keep_duplicates;
+                    o.max_placeholders = conf.max_placeholders;
+                    vec![pull(&cfg, &o)?]
+                }
+                None => pull_configured(&cfg, None, !keep_duplicates)?,
+            };
+            if common.json {
+                print_json(&reports)?;
+            } else {
+                for r in &reports {
+                    print!("{}", r.render_text());
+                }
+            }
+            Ok(reports.iter().map(PullReport::exit_code).max().unwrap_or(0))
+        }
+        Cmd::Note { common, file, text } => {
+            let cfg = settings(&common).intake();
+            let rel = note_inbox_file(&cfg, &file, &text)?;
+            if common.json {
+                print_json(&json!({"noted": rel}))?;
+            } else {
+                println!("noted for {rel}; it stays in the inbox and the digest shows the note");
+            }
+            Ok(0)
+        }
+    }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "kontor digest",
+    about = "What needs you, what was filed since you last read it, what waits"
+)]
+struct DigestCli {
+    #[command(flatten)]
+    common: Common,
+    /// `last` (since the last digest marked read) or a date YYYY-MM-DD
+    #[arg(long, default_value = "last")]
+    since: String,
+    /// Date for deadlines, YYYY-MM-DD (default: today)
+    #[arg(long)]
+    as_of: Option<NaiveDate>,
+    /// Record that you have read this digest
+    #[arg(long)]
+    mark_read: bool,
+}
+
+/// Entry point for `kontor digest`; the MCP tool `digest` renders it.
+pub fn run_digest(args: &[String]) -> i32 {
+    let argv = std::iter::once("kontor digest".to_string()).chain(args.iter().cloned());
+    let cli = match DigestCli::try_parse_from(argv) {
+        Ok(c) => c,
+        Err(e) => {
+            let code = if e.use_stderr() { 2 } else { 0 };
+            let _ = e.print();
+            return code;
+        }
+    };
+    let as_of = cli.as_of.unwrap_or_else(today);
+    let mut args = Map::new();
+    args.insert("since".into(), json!(cli.since));
+    args.insert("as_of".into(), json!(as_of.to_string()));
+    args.insert("mark_read".into(), json!(cli.mark_read));
+    match via_tool(&cli.common, as_of, "digest", args) {
+        Ok(()) => 0,
+        Err(e) => {
+            eprintln!("kontor digest: {e:#}");
+            2
         }
     }
 }
@@ -562,5 +685,55 @@ mod tests {
             ]),
             2
         );
+    }
+
+    #[test]
+    fn pull_note_review_all_clean_and_digest() {
+        let tmp = data();
+        let d = tmp.path().to_string_lossy().into_owned();
+        let db = tmp.path().join("none.db").to_string_lossy().into_owned();
+        let drop = tempfile::tempdir().unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let p = drop.path().join("scan.pdf");
+        std::fs::write(&p, "%PDF synthetic").unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&p)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let from = drop.path().to_string_lossy().into_owned();
+        // No configuration: only an explicit --from works.
+        assert_eq!(run_args(&["pull", "--data", &d]), 2);
+        assert_eq!(run_args(&["pull", "--data", &d, "--from", &from]), 0);
+        assert!(!p.exists());
+        let date = chrono::DateTime::<chrono::Local>::from(old).date_naive();
+        let moved = format!("eingang/{date}-scan.pdf");
+        assert!(tmp.path().join(&moved).exists());
+        assert_eq!(
+            run_args(&["note", "--data", &d, &moved, "page 2 smudged"]),
+            0
+        );
+        assert_eq!(run_args(&["note", "--data", &d, "../x", "x"]), 2);
+        assert_eq!(run_args(&["review", "--data", &d, "--all-clean"]), 0);
+        assert_eq!(run_args(&["review", "--data", &d, "x", "--all-clean"]), 2);
+        let digest = |extra: &[&str]| {
+            let mut a: Vec<String> = ["--data", &d, "--db", &db, "--as-of", "2026-12-04"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect();
+            a.extend(extra.iter().map(|s| s.to_string()));
+            run_digest(&a)
+        };
+        assert_eq!(digest(&[]), 0);
+        assert_eq!(digest(&["--json"]), 0);
+        assert_eq!(digest(&["--since", "2026-11-01"]), 0);
+        assert_eq!(digest(&["--since", "soon"]), 2);
+        assert_eq!(digest(&["--mark-read"]), 0);
+        assert!(tmp.path().join(kontor_intake::MARKER_FILE).exists());
+        let j = kontor_intake::read_journal(tmp.path()).unwrap();
+        let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();
+        assert!(ops.starts_with(&["pull", "inbox_note"]), "{ops:?}");
+        assert_eq!(ops.last(), Some(&"digest_mark_read"));
     }
 }

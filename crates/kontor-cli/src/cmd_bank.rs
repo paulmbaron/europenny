@@ -204,6 +204,22 @@ fn load_profile(spec: &str) -> Result<Profile> {
     Profile::load(path).with_context(|| format!("loading profile {}", path.display()))
 }
 
+/// The data folder's write lock for a store at `<data>/_kontor/`, whose
+/// changes go into that folder's run log; `None` for a store elsewhere.
+fn journal_lock(db: &Path) -> Result<Option<kontor_intake::JournalLock>> {
+    match kontor_intake::data_dir_of_store(db) {
+        Some(data) => Ok(Some(kontor_intake::JournalLock::acquire(&data)?)),
+        None => Ok(None),
+    }
+}
+
+/// Append a run log line; a failure is reported, the change stands.
+fn journal_line(j: &kontor_intake::JournalLock, e: kontor_intake::JournalEntry) {
+    if let Err(err) = j.append(&e) {
+        eprintln!("kontor bank: the journal line was not written: {err}");
+    }
+}
+
 fn open_existing(db: &Path) -> Result<Store> {
     if !db.exists() {
         bail!(
@@ -274,10 +290,24 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 || csv.display().to_string(),
                 |n| n.to_string_lossy().into_owned(),
             );
+            let journal = journal_lock(&db)?;
             let mut store =
                 Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
             let report = store.import(&rows, &name, now)?;
             let remapped = store.apply_kind_mapping(&profile)?;
+            if let Some(j) = &journal {
+                let sha = kontor_facts::sha256_hex(&bytes);
+                journal_line(
+                    j,
+                    kontor_intake::JournalEntry::new("bank_import", "ok")
+                        .id(name.clone())
+                        .path(csv.display().to_string().replace('\\', "/"), sha)
+                        .detail(format!(
+                            "{} rows read, {} new, {} already there",
+                            report.rows_read, report.imported, report.skipped_duplicates
+                        )),
+                );
+            }
             print_import(&report, &profile.name, remapped, json, out)?;
             Ok(0)
         }
@@ -328,7 +358,16 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             // Stored under the ack key: for amount changes it names the
             // latest change, so a further change shows the finding again.
             // An older acknowledgement of the same finding is replaced.
+            let journal = journal_lock(&db)?;
             store.acknowledge_finding(f, note.as_deref(), now)?;
+            if let Some(j) = &journal {
+                journal_line(
+                    j,
+                    kontor_intake::JournalEntry::new("bank_ack", "ok")
+                        .id(full.clone())
+                        .detail(f.message.clone()),
+                );
+            }
             writeln!(out, "acknowledged {full}: {}", f.message)?;
             Ok(0)
         }
@@ -890,5 +929,42 @@ mod tests {
         assert!(resolve_prefix(" ", ids.iter().copied()).is_err());
         assert_eq!(parse_severity("alert"), Ok(Severity::Alert));
         assert!(parse_severity("loud").is_err());
+    }
+
+    /// A store at <data>/_kontor/ logs its import and acknowledgements in
+    /// the data folder's run log; a store elsewhere logs nothing.
+    #[test]
+    fn imports_and_acks_go_into_the_run_log() {
+        let data = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(data.path().join("_kontor")).unwrap();
+        let db = data.path().join("_kontor").join("kontor.db");
+        import_both(&db);
+        let list = exec(&[
+            "findings",
+            "--db",
+            db.to_str().unwrap(),
+            "--as-of",
+            "2026-12-04",
+            "--json",
+        ]);
+        let v: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let id = v["findings"][0]["id"].as_str().unwrap().to_string();
+        exec(&[
+            "ack",
+            &id,
+            "--db",
+            db.to_str().unwrap(),
+            "--as-of",
+            "2026-12-04",
+        ]);
+        let j = kontor_intake::read_journal(data.path()).unwrap();
+        let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();
+        assert_eq!(ops, ["bank_import", "bank_import", "bank_ack"]);
+        assert_eq!(j.entries[0].ids, ["c24-2025-10-to-2026-08.csv"]);
+        assert_eq!(j.entries[0].hashes[0].len(), 64);
+        assert_eq!(j.entries[2].ids, [id]);
+        let elsewhere = temp_db("nolog");
+        import_both(&elsewhere);
+        assert!(kontor_intake::data_dir_of_store(&elsewhere).is_none());
     }
 }
