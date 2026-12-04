@@ -29,10 +29,10 @@ pub enum FactsError {
     #[error("data folder not found: {0}")]
     NotFound(PathBuf),
     /// No sheet and no load problem mentions this subject.
-    #[error("unknown subject `{0}`")]
+    #[error("unknown subject `{}`", one_line(.0))]
     UnknownSubject(String),
     /// Sheets of this subject exist but none could be loaded; `issues` says why.
-    #[error("subject `{subject}` has no readable sheet ({} load problems)", issues.len())]
+    #[error("subject `{}` has no readable sheet ({} load problems)", one_line(.subject), .issues.len())]
     SubjectUnreadable {
         subject: String,
         issues: Vec<Finding>,

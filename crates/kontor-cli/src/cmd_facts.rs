@@ -6,7 +6,8 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use kontor_facts::{
-    Config, FactBase, FactsError, KeyDef, LoadState, TypeDef, TypeReading, Vocabulary,
+    Config, FactBase, FactsError, KeyDef, LoadState, SubjectSummary, TypeDef, TypeReading,
+    Vocabulary, one_line,
 };
 
 #[derive(Parser)]
@@ -198,6 +199,20 @@ fn load(c: &Common) -> Result<FactBase> {
     FactBase::load(&c.data_dir, &cfg).with_context(|| format!("loading {}", c.data_dir.display()))
 }
 
+/// One line of `kontor facts subjects`: subject and counterparties come
+/// from sheets, so they pass through `one_line`.
+fn subject_line(s: &SubjectSummary) -> String {
+    one_line(&format!(
+        "{}  {}  sheets={} open_deadlines={} conflicts={} issues={}",
+        s.subject,
+        s.counterparties.join(", "),
+        s.sheets,
+        s.open_deadlines,
+        s.unresolved_conflicts,
+        s.issues
+    ))
+}
+
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(v)?);
     Ok(())
@@ -239,15 +254,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 print_json(&subjects)?;
             } else {
                 for s in &subjects {
-                    println!(
-                        "{}  {}  sheets={} open_deadlines={} conflicts={} issues={}",
-                        s.subject,
-                        s.counterparties.join(", "),
-                        s.sheets,
-                        s.open_deadlines,
-                        s.unresolved_conflicts,
-                        s.issues
-                    );
+                    println!("{}", subject_line(s));
                 }
             }
             Ok(0)
@@ -472,6 +479,18 @@ mod tests {
         let f = fixtures();
         assert_eq!(run(&args(&["subjects", &f])), 0);
         assert_eq!(run(&args(&["card", &f, "lease-4711"])), 0);
+        let s = SubjectSummary {
+            subject: "s\nkontor: forged".into(),
+            counterparties: vec!["A\u{2029}B".into()],
+            sheets: 1,
+            open_deadlines: 0,
+            unresolved_conflicts: 0,
+            issues: 0,
+        };
+        assert_eq!(
+            subject_line(&s),
+            "s / kontor: forged  A / B  sheets=1 open_deadlines=0 conflicts=0 issues=0"
+        );
     }
 
     #[test]

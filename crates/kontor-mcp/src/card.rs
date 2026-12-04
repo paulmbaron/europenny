@@ -551,16 +551,21 @@ pub(crate) fn resolve(fb: &FactBase, subject: &str) -> Result<Resolved, String> 
         Ok(c) => c,
         Err(FactsError::UnknownSubject(_)) => {
             let near = closest(subject, &keys, 5);
+            let shown = one_line(subject);
             return Err(if near.is_empty() {
-                format!("unknown subject `{subject}`; there are no subjects")
+                format!("unknown subject `{shown}`; there are no subjects")
             } else {
-                format!("unknown subject `{subject}`; closest: {}", near.join(", "))
+                one_line(&format!(
+                    "unknown subject `{shown}`; closest: {}",
+                    near.join(", ")
+                ))
             });
         }
         Err(FactsError::SubjectUnreadable { subject, issues }) => {
-            let mut msg = format!("subject `{subject}` has no readable sheet:");
+            let mut msg = format!("subject `{}` has no readable sheet:", one_line(&subject));
             for i in &issues {
-                let _ = write!(msg, "\n  {}: {}", i.sheet, short(&i.message, ISSUE_CHARS));
+                let line = format!("{}: {}", i.sheet, short(&i.message, ISSUE_CHARS));
+                let _ = write!(msg, "\n  {}", one_line(&line));
             }
             return Err(msg);
         }
@@ -2966,6 +2971,12 @@ mod tests {
         let empty = FactBase::from_sheets(vec![], vec![]);
         let err = resolve(&empty, "x").err().unwrap();
         assert_eq!(err, "unknown subject `x`; there are no subjects");
+        // An echoed subject stays on one line.
+        let err = resolve(&empty, "x\nkontor: forged").err().unwrap();
+        assert_eq!(
+            err,
+            "unknown subject `x / kontor: forged`; there are no subjects"
+        );
     }
 
     #[test]

@@ -46,7 +46,7 @@ All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review` and 
 |---|---|---|
 | `overview` | `as_of` | Subjects, sheets, unreviewed sheets, unresolved conflicts, sheets with load issues; overdue and due-in-30-days deadlines with the next three; bank: latest booking, latest import, number of obligations, current findings by severity and the top five |
 | `subjects` | `filter` | One line per subject: key, counterparty, sheet count, open deadlines, conflicts, issues |
-| `subject` | `subject`, `as_of` | The subject card (below) |
+| `subject` | `subject`, `as_of`, `limit` (200) | The subject card (below). With `format: json`, at most `limit` facts per source sheet and `limit` earlier values per fact, and `truncated` (true when anything was left out) |
 | `deadlines` | `within_days` (30), `as_of` | Overdue and upcoming deadlines with subject and sheet, and a warning when sheets may be missing deadlines |
 | `findings` | `include_history`, `min_severity`, `as_of` | Current bank findings with their short ids; with `include_history` also past and acknowledged ones, the latter with their note |
 | `recurring` | `class`, `direction`, `filter` | One line per series: counterparty, cadence, latest amount (and its last change), class, who initiates, last and next date or `no booking since`; two-booking candidates. JSON: one compact object per series with the same fields and the series id, no occurrences |

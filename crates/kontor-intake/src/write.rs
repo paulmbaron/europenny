@@ -225,7 +225,7 @@ impl WriteOutcome {
 pub enum WriteError {
     /// Refused before anything was changed (apart from the recovery of an
     /// earlier interrupted write, listed in `recovered`).
-    #[error("refused, nothing was changed: {}", .reasons.join("; "))]
+    #[error("refused, nothing was changed: {}", crate::error::joined(.reasons))]
     Refused {
         reasons: Vec<String>,
         plan: Option<Box<WritePlan>>,

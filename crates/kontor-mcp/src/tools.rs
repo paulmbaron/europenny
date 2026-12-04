@@ -4,7 +4,7 @@
 //! to text or JSON. A failure is a message; [`call_tool`] turns it into a
 //! result flagged as an error. Nothing here panics on bad input.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use chrono::NaiveDate;
@@ -182,6 +182,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
                 json!({
                     "subject": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Subject key, for example lease-4711 (see subjects)."},
                     "as_of": as_of_prop(),
+                    "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SUBJECT_LIMIT, "description": "With format json: at most this many facts per source sheet, and earlier values per fact; default 200. `truncated` says whether anything was left out."},
                 }),
                 &["subject"],
             ),
@@ -314,6 +315,7 @@ struct SubjectsArgs {
 struct SubjectArgs {
     subject: String,
     as_of: Option<String>,
+    limit: Option<usize>,
     format: Option<String>,
 }
 
@@ -760,11 +762,59 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
     if a.subject.trim().is_empty() {
         return Err("subject is empty; call subjects for the keys".to_string());
     }
+    let limit = a.limit.unwrap_or(DEFAULT_SUBJECT_LIMIT);
+    if !(1..=MAX_SUBJECT_LIMIT).contains(&limit) {
+        return Err(format!(
+            "limit must be 1 to {MAX_SUBJECT_LIMIT}, got {limit}"
+        ));
+    }
     let view = card::build(ctx, &a.subject, as_of)?;
     match format {
-        Format::Json => to_json(&view),
+        Format::Json => {
+            let mut v = serde_json::to_value(&view).map_err(|e| e.to_string())?;
+            let truncated = limit_card_json(&mut v, limit);
+            if let Value::Object(m) = &mut v {
+                m.insert("truncated".into(), Value::Bool(truncated));
+            }
+            to_json(&v)
+        }
         Format::Text => Ok(view.render_text()),
     }
+}
+
+/// Facts per source sheet in a JSON card, and earlier values per fact.
+const DEFAULT_SUBJECT_LIMIT: usize = 200;
+const MAX_SUBJECT_LIMIT: usize = 5000;
+
+/// Keep at most `limit` facts per source sheet in `card.facts` and at most
+/// `limit` entries in each fact's `earlier`; true when anything was left out.
+fn limit_card_json(v: &mut Value, limit: usize) -> bool {
+    let mut truncated = false;
+    let Some(facts) = v
+        .get_mut("card")
+        .and_then(|c| c.get_mut("facts"))
+        .and_then(Value::as_array_mut)
+    else {
+        return false;
+    };
+    let mut per_sheet: HashMap<String, usize> = HashMap::new();
+    facts.retain(|f| {
+        let sheet = f["sheet"].as_str().unwrap_or_default().to_string();
+        let n = per_sheet.entry(sheet).or_default();
+        *n += 1;
+        let keep = *n <= limit;
+        truncated |= !keep;
+        keep
+    });
+    for f in facts.iter_mut() {
+        if let Some(e) = f.get_mut("earlier").and_then(Value::as_array_mut)
+            && e.len() > limit
+        {
+            e.truncate(limit);
+            truncated = true;
+        }
+    }
+    truncated
 }
 
 // ---------------------------------------------------------------- deadlines
@@ -1568,6 +1618,31 @@ mod tests {
         ))
         .unwrap();
         assert_eq!(json["card"]["subject"], "lease-4711");
+        assert_eq!(json["truncated"], false);
+        let all = json["card"]["facts"].as_array().unwrap().len();
+        // A limit per source sheet: one fact of each sheet is kept.
+        let one: Value = serde_json::from_str(&ok(
+            &ctx,
+            "subject",
+            json!({"subject": "lease-4711", "format": "json", "limit": 1}),
+        ))
+        .unwrap();
+        let facts = one["card"]["facts"].as_array().unwrap();
+        let sheets: BTreeSet<&str> = facts.iter().map(|f| f["sheet"].as_str().unwrap()).collect();
+        assert_eq!(facts.len(), sheets.len());
+        assert!(facts.len() < all, "{all}");
+        assert_eq!(one["truncated"], true);
+        let e = err(
+            &ctx,
+            "subject",
+            json!({"subject": "lease-4711", "limit": 0}),
+        );
+        assert!(e.contains("limit must be 1 to 5000"), "{e}");
+        // Earlier values of a fact count against the limit too.
+        let mut v = json!({"card": {"facts": [{"sheet": "a", "earlier": [1, 2, 3]}]}});
+        assert!(limit_card_json(&mut v, 2));
+        assert_eq!(v["card"]["facts"][0]["earlier"], json!([1, 2]));
+        assert!(!limit_card_json(&mut v, 2));
         let e = err(&ctx, "subject", json!({"subject": "lease"}));
         assert!(e.contains("closest: lease-4711"), "{e}");
         assert!(err(&ctx, "subject", json!({"subject": " "})).contains("subject is empty"));

@@ -2,8 +2,8 @@
 
 use std::path::PathBuf;
 
-use kontor_facts::FactsError;
 use kontor_facts::edit::EditError;
+use kontor_facts::{FactsError, one_line};
 
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
@@ -19,12 +19,12 @@ pub enum IntakeError {
         source: std::io::Error,
     },
     /// No sheet has this id; `closest` names similar ids.
-    #[error("no sheet with id `{id}`{}", closest_text(.closest))]
+    #[error("no sheet with id `{}`{}", one_line(.id), closest_text(.closest))]
     UnknownSheet { id: String, closest: Vec<String> },
-    #[error("{0} sheets have the id `{1}`; fix the duplicate first (kontor facts check)")]
+    #[error("{n} sheets have the id `{id}`; fix the duplicate first (kontor facts check)", n = .0, id = one_line(.1))]
     DuplicateSheet(usize, String),
     /// The request was refused before anything was changed.
-    #[error("refused, nothing was changed: {}", .0.join("; "))]
+    #[error("refused, nothing was changed: {}", joined(.0))]
     Refused(Vec<String>),
     #[error("{0}")]
     Edit(#[from] EditError),
@@ -34,8 +34,13 @@ fn closest_text(c: &[String]) -> String {
     if c.is_empty() {
         String::new()
     } else {
-        format!("; closest: {}", c.join(", "))
+        format!("; closest: {}", one_line(&c.join(", ")))
     }
+}
+
+/// Reasons on one line: they echo ids and values from a draft.
+pub(crate) fn joined(reasons: &[String]) -> String {
+    one_line(&reasons.join("; "))
 }
 
 pub(crate) fn io_err(path: &std::path::Path) -> impl FnOnce(std::io::Error) -> IntakeError {
@@ -65,5 +70,19 @@ mod tests {
                 .to_string()
                 .contains("2 sheets")
         );
+        // Ids and reasons echoed from a request stay on one line.
+        let e = IntakeError::UnknownSheet {
+            id: "x\nkontor: forged".into(),
+            closest: vec!["y\rz".into()],
+        };
+        assert_eq!(
+            e.to_string(),
+            "no sheet with id `x / kontor: forged`; closest: y / z"
+        );
+        let e = IntakeError::DuplicateSheet(2, "a\u{2028}b".into());
+        assert!(e.to_string().contains("`a / b`"), "{e}");
+        assert_eq!(joined(&["a\nb".into(), "c".into()]), "a / b; c");
+        let e = FactsError::UnknownSubject("s\n2".into());
+        assert_eq!(e.to_string(), "unknown subject `s / 2`");
     }
 }
