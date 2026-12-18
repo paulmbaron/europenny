@@ -174,7 +174,10 @@ fn stdio_session_round_trips() {
     );
     assert!(!err, "{text}");
     let v: Value = serde_json::from_str(&text).expect("json findings");
-    assert_eq!(v["findings"].as_array().map(Vec::len), Some(2));
+    // Amount change, new series, and the skipped rent and lease months that
+    // nothing made up (current, not history).
+    assert_eq!(v["findings"].as_array().map(Vec::len), Some(4));
+    assert_eq!(v["horizon"]["data_ends"], "2026-11-30");
 
     // Bad arguments and unknown tools are tool errors, and the server lives on.
     let (text, err) = s.call(7, "subject", json!({}));

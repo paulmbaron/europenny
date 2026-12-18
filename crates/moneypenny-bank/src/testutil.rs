@@ -54,6 +54,15 @@ pub(crate) fn series(dates: &[&str], amount: i64, payee: &str, iban: &str) -> Ve
         .collect()
 }
 
+/// The bookings plus one account fee on `on`, so the account's data reaches
+/// that day. A single booking at a payee of its own: no series, candidate or
+/// unusual charge can use it.
+pub(crate) fn data_until(txns: &[Transaction], on: &str) -> Vec<Transaction> {
+    let mut all = txns.to_vec();
+    all.push(tx(on, -100, "Beispielbank Kontoentgelt", None, "Entgelt"));
+    all
+}
+
 /// The same transactions with another kind.
 pub(crate) fn with_kind(mut txns: Vec<Transaction>, kind: TxKind) -> Vec<Transaction> {
     for t in &mut txns {

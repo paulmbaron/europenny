@@ -49,8 +49,9 @@ pub use csv_import::parse_csv;
 pub use date::{Date, days_in_month};
 pub use error::{BankError, Result};
 pub use findings::{
-    Acknowledgement, Finding, FindingKind, FindingsConfig, Severity, apply_acknowledgements,
-    finding_id, findings, findings_with, series_findings,
+    Acknowledgement, DataHorizon, Finding, FindingKind, FindingsConfig, Severity, UNCHECKED_LISTED,
+    UncheckedPayment, apply_acknowledgements, data_horizon, data_horizon_with, finding_id,
+    findings, findings_with, series_findings,
 };
 pub use model::{Direction, ParsedRow, Transaction, TxKind};
 pub use normalize::{normalize_iban, normalize_payee};

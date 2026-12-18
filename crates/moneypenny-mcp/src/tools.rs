@@ -695,10 +695,12 @@ fn bank_summary(bank: &Bank, as_of: NaiveDate) -> Result<Value, String> {
         .iter()
         .filter(|s| s.class.as_str() == "obligation")
         .count();
-    let list = bank.findings(bank_date(as_of)?)?;
+    let date = bank_date(as_of)?;
+    let list = bank.findings(date)?;
     let current: Vec<&Finding> = list.iter().filter(|f| f.is_default_visible()).collect();
     let by = |sev: Severity| current.iter().filter(|f| f.severity == sev).count();
     let last_import = bank.last_import()?;
+    let h = bank.horizon(date)?;
     Ok(json!({
         "state": "ok",
         "transactions": bank.txns().len(),
@@ -707,6 +709,12 @@ fn bank_summary(bank: &Bank, as_of: NaiveDate) -> Result<Value, String> {
         "last_import_file": last_import.as_ref().map(|i| i.source_file.clone()),
         "obligations": obligations,
         "findings": {"alert": by(Severity::Alert), "warning": by(Severity::Warning), "info": by(Severity::Info)},
+        "horizon": {
+            "data_ends": h.data_ends,
+            "unchecked_since": h.unchecked_since,
+            "unchecked_count": h.unchecked_count,
+            "line": h.line(),
+        },
         "top_findings": current.iter().take(5).map(|f| finding_line(f)).collect::<Vec<_>>(),
     }))
 }
@@ -803,6 +811,9 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
                 "findings: {} alert, {} warning, {} info",
                 f["alert"], f["warning"], f["info"]
             );
+            if let Some(line) = b["horizon"]["line"].as_str() {
+                let _ = writeln!(s, "  {line}");
+            }
             for line in b["top_findings"].as_array().into_iter().flatten() {
                 let _ = writeln!(s, "  {}", line.as_str().unwrap_or_default());
             }
@@ -1013,7 +1024,9 @@ fn findings(ctx: &Ctx<'_>, a: FindingsArgs) -> Result<String, String> {
     let Some(bank) = open_bank(ctx)? else {
         return no_bank(ctx, format);
     };
-    let list = bank.findings(bank_date(as_of)?)?;
+    let date = bank_date(as_of)?;
+    let list = bank.findings(date)?;
+    let horizon = bank.horizon(date)?;
     // With history, acknowledged findings show too, with their notes.
     let shown: Vec<&Finding> = list
         .iter()
@@ -1032,6 +1045,7 @@ fn findings(ctx: &Ctx<'_>, a: FindingsArgs) -> Result<String, String> {
             "findings": shown,
             "historic": historic,
             "acknowledged": acknowledged,
+            "horizon": horizon.as_ref(),
         }));
     }
     let mut s = format!("findings as of {as_of}: {}", shown.len());
@@ -1054,6 +1068,9 @@ fn findings(ctx: &Ctx<'_>, a: FindingsArgs) -> Result<String, String> {
         bank.latest_booking()
             .map_or("none".to_string(), |d| d.to_string())
     );
+    if let Some(line) = horizon.line() {
+        let _ = writeln!(s, "{line}");
+    }
     for f in shown {
         let _ = writeln!(s, "{}", finding_line(f));
     }
@@ -1666,13 +1683,33 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("findings: 0 alert, 1 warning, 1 info"),
+            text.contains("findings: 0 alert, 2 warning, 2 info\n  "),
             "{text}"
         );
+        assert!(!text.contains("cannot be checked"), "{text}");
         assert!(text.contains("amount_change: Streamflix"), "{text}");
         let json: Value =
             serde_json::from_str(&ok(&ctx, "overview", json!({"format": "json"}))).unwrap();
         assert_eq!(json["bank"]["latest_booking"], "2026-11-30");
+        assert_eq!(json["bank"]["horizon"]["data_ends"], "2026-11-30");
+        assert!(json["bank"]["horizon"]["line"].is_null());
+        // Later, the line under the findings counts says what the data
+        // cannot check.
+        let text = ok(&ctx, "overview", json!({"as_of": "2027-01-15"}));
+        assert!(
+            text.contains(
+                "info\n  bank data ends 2026-11-30; 12 payments expected since then cannot be checked.\n"
+            ),
+            "{text}"
+        );
+        let later: Value = serde_json::from_str(&ok(
+            &ctx,
+            "overview",
+            json!({"as_of": "2027-01-15", "format": "json"}),
+        ))
+        .unwrap();
+        assert_eq!(later["bank"]["horizon"]["unchecked_count"], 12);
+        assert_eq!(later["bank"]["horizon"]["unchecked_since"], "2026-11-30");
         // The broken fixtures are drafts too.
         assert_eq!(json["facts"]["unreviewed_sheets"], 13);
         assert_eq!(json["facts"]["deadlines_overdue"], 1);
@@ -1823,7 +1860,7 @@ mod tests {
         let text = ok(&ctx, "findings", json!({}));
         assert!(
             text.starts_with(
-                "findings as of 2026-12-04: 2 (5 in history not shown); bookings up to 2026-11-30\n"
+                "findings as of 2026-12-04: 4 (3 in history not shown); bookings up to 2026-11-30\n"
             ),
             "{text}"
         );
@@ -1831,18 +1868,46 @@ mod tests {
             text.contains("WARNING amount_change: Streamflix Digital Ltd"),
             "{text}"
         );
-        let text = ok(&ctx, "findings", json!({"min_severity": "warning"}));
+        // The skipped rent and lease months nothing made up are current: the
+        // rent still owed as a warning, the lease rate as info.
         assert!(
-            text.contains(": 1 (5 in history, below warning left out not shown)"),
+            text.contains("WARNING missing_payment: Vermietung Lindenhof GbR"),
             "{text}"
         );
+        assert!(
+            text.contains("INFO missing_payment: Beispiel Auto Leasing GmbH"),
+            "{text}"
+        );
+        let text = ok(&ctx, "findings", json!({"min_severity": "warning"}));
+        assert!(
+            text.contains(": 2 (3 in history, below warning left out not shown)"),
+            "{text}"
+        );
+        // After the data ends nothing is missing; the second line says what
+        // cannot be checked.
+        let text = ok(&ctx, "findings", json!({"as_of": "2027-01-15"}));
+        assert_eq!(
+            text.lines().nth(1),
+            Some("bank data ends 2026-11-30; 12 payments expected since then cannot be checked."),
+            "{text}"
+        );
+        assert!(!text.contains("ALERT"), "{text}");
+        let json: Value = serde_json::from_str(&ok(
+            &ctx,
+            "findings",
+            json!({"as_of": "2027-01-15", "format": "json"}),
+        ))
+        .unwrap();
+        assert_eq!(json["horizon"]["data_ends"], "2026-11-30");
+        assert_eq!(json["horizon"]["unchecked_count"], 12);
         let text = ok(&ctx, "findings", json!({"include_history": true}));
         assert!(text.contains("[history]"), "{text}");
         let text = ok(&ctx, "findings", json!({"as_of": "2026-09-29"}));
         assert!(text.contains("ALERT missing_payment"), "{text}");
         let json: Value =
             serde_json::from_str(&ok(&ctx, "findings", json!({"format": "json"}))).unwrap();
-        assert_eq!(json["findings"].as_array().unwrap().len(), 2);
+        assert_eq!(json["findings"].as_array().unwrap().len(), 4);
+        assert_eq!(json["horizon"]["data_ends"], "2026-11-30");
         assert!(
             err(&ctx, "findings", json!({"min_severity": "loud"})).contains("min_severity must be")
         );

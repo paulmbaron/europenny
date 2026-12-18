@@ -151,7 +151,8 @@ fn acceptance_1_skipped_rent_is_reported() {
     assert_eq!(rent[0].amounts_minor, [-115_000]);
 
     // After the rent was paid again on 2026-10-02, the gap stays a current
-    // warning for 60 days, then moves to the history with the same id.
+    // warning for 60 days with the same id. Nothing made it up: a rent still
+    // owed stays a current warning, saying so.
     let later = findings(&txns, date("2026-11-20"), &cfg);
     let gap: Vec<_> = later
         .iter()
@@ -169,7 +170,15 @@ fn acceptance_1_skipped_rent_is_reported() {
         .iter()
         .find(|f| f.counterparty == "Vermietung Lindenhof GbR")
         .unwrap();
-    assert!(old.historic && !old.is_default_visible());
+    assert!(!old.historic && old.is_default_visible());
+    assert_eq!(old.severity, Severity::Warning);
+    assert_eq!(old.id, rent[0].id);
+    assert!(
+        old.message
+            .ends_with("No catch-up payment followed: check whether it is still owed."),
+        "{}",
+        old.message
+    );
 }
 
 #[test]
@@ -200,10 +209,22 @@ fn all_findings_as_of_december() {
     assert_eq!(
         shown,
         [
+            // Skipped months that nothing made up stay current: the rent
+            // still owed as a warning, the lease rate as info.
+            (
+                FindingKind::MissingPayment,
+                Severity::Warning,
+                "Vermietung Lindenhof GbR"
+            ),
             (
                 FindingKind::AmountChange,
                 Severity::Warning,
                 "Streamflix Digital Ltd"
+            ),
+            (
+                FindingKind::MissingPayment,
+                Severity::Info,
+                "Beispiel Auto Leasing GmbH"
             ),
             (
                 FindingKind::NewSeries,
@@ -223,7 +244,7 @@ fn all_findings_as_of_december() {
         [
             (
                 FindingKind::MissingPayment,
-                Severity::Warning,
+                Severity::Info,
                 "Beispiel Auto Leasing GmbH"
             ),
             (

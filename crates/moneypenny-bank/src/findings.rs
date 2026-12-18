@@ -5,6 +5,39 @@
 //! running the same data "as of" an earlier date reproduces what the tool
 //! would have said then.
 //!
+//! "Should have happened by now" is measured against what the store can
+//! know, never against the clock alone. Nothing due (plus grace) on or after
+//! the horizon of a series is missing or stopped. The horizon is:
+//! - for collections by a creditor (direct debits, cards): the newest
+//!   booking of the account the series' latest booking is on;
+//! - for everything else, and for creditor series whose account is not
+//!   named or was acknowledged as closed: the newest booking in the whole
+//!   store. A payment the person makes (transfer, standing order) or
+//!   receives can move to another account, so its absence anywhere in fresh
+//!   data counts; series under unknown or mixed bank labels are treated the
+//!   same, so they never disappear into an old account.
+//!
+//! When the series' own account has no data for a payment reported missing
+//! under the store's horizon (an account imported rarely), the finding is
+//! at most a warning and adds "Account ... has no data since ...: import a
+//! newer export to confirm."
+//!
+//! When an account's newest booking lags the store's by more than a
+//! creditor series' interval plus grace, the account itself is reported once
+//! (`stale_account`), naming every series that cannot be checked on it.
+//! Their latest booking is on that account, so none of them was booked
+//! anywhere else since. Once the person acknowledges that finding (the
+//! account is closed), its series are measured against the store and a
+//! payment that stopped is reported in its own right; [`findings_with`]
+//! takes the acknowledgements for this. A newer export for the account
+//! changes the finding's id, so the account counts as open again.
+//! [`data_horizon`] returns where the data ends and how many of the other
+//! expected payments fall after their horizon, so the reader can be told,
+//! for example "bank data ends 2026-12-02; 2 payments expected since then
+//! cannot be checked." Account identifiers never appear in a finding: an
+//! account is shown by its name in the export, else as "ending" and the
+//! last four characters.
+//!
 //! Only `obligation` series produce series findings; habits (variable card
 //! spending) and interest series never do. Who initiates a payment decides
 //! how loud a missing one is: a payment the person sends (transfer, standing
@@ -18,14 +51,28 @@
 //! | Kind | When | Severity | Historic after |
 //! |---|---|---|---|
 //! | `returned_debit` | A direct debit was returned (bank label for a bounced collection); linked to the matching series when there is one | alert | 60 days after the return |
-//! | `missing_payment` | The next due date (expected date moved off a weekend; month end for within-month series) plus grace has passed with no booking, and the one after has not | alert (user or incoming), warning (creditor) | never (becomes a gap once paid again) |
-//! | `stopped_series` | Two or more due dates plus grace have passed. User and incoming: says how many payments are outstanding and their total. Creditor: "has not collected ... since" | user and incoming: alert while the last booking is within 3 intervals, then warning; creditor: warning | the later of 120 days and 3 intervals plus grace after the last paid expected date; not returned at all 365 days after that |
-//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty | warning, or info when a later slot holds a catch-up double booking | 60 days after payments resumed |
-//! | `duplicate_payment` | A slot holds two or more bookings with equal amounts (within 30 percent for variable series) | warning, or info when an earlier slot is empty (a catch-up) | 60 days after the later booking |
+//! | `missing_payment` | The next due date (expected date moved off a weekend; month end for within-month series) plus grace lies before the series' horizon with no booking, and the one after does not | alert (user or incoming), warning (creditor) | never (becomes a gap once paid again) |
+//! | `stopped_series` | Two or more due dates plus grace lie before the series' horizon. User and incoming: says how many payments are outstanding and their total. Creditor: "has not collected ... since" | user and incoming: alert while the last booking is within 3 intervals, then warning; creditor: warning | the later of 120 days and 3 intervals plus grace after the last paid expected date; not returned at all 365 days after that |
+//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty, whoever initiates the payment | info when made up (a double booking in the slot before, paid in advance, or in one of the next two, a catch-up); else warning, and once 60 days after payments resumed have passed: warning for user and incoming, info for creditor | made up: 60 days after payments resumed. Not made up: never while it is the newest such gap of its series (it says no catch-up followed); older ones of the same series 60 days after payments resumed |
+//! | `duplicate_payment` | A slot holds two or more bookings with equal amounts (within 30 percent for variable series) | warning, or info when an earlier slot is empty (a catch-up) or the next one is (paid in advance) | 60 days after the later booking |
+//! | `stale_account` | An account's newest booking lags the store's by more than the interval plus grace of a creditor series on it with payments that cannot be checked. One per account: "account ...: no bookings since ...; N expected payments cannot be checked: ..." with every counterparty (the first ten, then "and N more") and that none was booked on another account since | warning | never; acknowledging it closes the account (see above) |
 //! | `amount_change` | A booking differs from the typical amount before it (fixed: any difference; variable: more than 30 percent). Reported once per change; a one-off that the next booking reverses is reported with that note. Two or more changes inside the 90-day window are one finding that lists every move of the amount since the first. Never for a variable series the person pays by own choice (user-initiated) | warning for a higher debit or a lower credit, else info; always info below 2.00; a list takes its highest part | 90 days after the booking |
 //! | `schedule_changed` | The payment day moved: confirmed by 3 bookings, or a candidate when one or two bookings were paid outside the tolerance but inside their slot's month | info | 90 days after the first booking on the new day |
 //! | `new_series` | The series' first booking is less than 120 days old (not after a schedule change) | info | 60 days after the third booking |
 //! | `unusual_charge` | A card payment or direct debit at least 3 times the median of the counterparty's earlier debits outside obligation series (at least 3 of them) and at least 10.00 above it | warning | 60 days after the booking |
+//!
+//! A month without a booking inside a running series (a gap) is reported
+//! the same way for transfers the person makes and for debits a creditor
+//! collects. A gap that a double booking made up (paid in advance in the
+//! slot before, or caught up in one of the next two) is history 60 days
+//! after payments resumed. A gap that nothing made up is still open money:
+//! a skipped rent or salary may still be owed and stays a warning; a
+//! skipped loan or lease instalment is usually collected later or was
+//! returned and settled another way, so it turns info. Either way it stays
+//! in the default output, with a note that no catch-up followed, until it
+//! is acknowledged or its expected date leaves the history window. Only the
+//! newest such gap of a series stays current; the older ones go to the
+//! history, ids unchanged. The newest one always counts them in its message.
 //!
 //! The typical amount before booking `i` is, for fixed series, the most
 //! common of the up to six primary bookings before it (at least one); for
@@ -50,7 +97,9 @@
 //! (for within-month series all of these are the calendar month,
 //! `YYYY-MM`), the booking date for amount changes, the first booking on the
 //! new day for schedule changes, the first booking for new series, the
-//! booking date and amount for unusual charges and returned debits. A missing
+//! booking date and amount for unusual charges and returned debits, and for
+//! a stale account `account:` plus a hash of the account identifier, with
+//! the account's newest booking date. A missing
 //! payment and the gap it later becomes share an id, so an acknowledgement
 //! carries over. A list of amount changes keeps the id of its first change.
 //!
@@ -59,7 +108,7 @@
 //! change therefore covers the changes up to then; a further change shows
 //! the finding again.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -83,7 +132,8 @@ pub struct FindingsConfig {
     pub new_series_current_days: i64,
     /// Amount and schedule changes stay current this long.
     pub change_days: i64,
-    /// A gap stays current this long after payments resumed.
+    /// A gap stays a warning this long after payments resumed; then it is
+    /// history when a catch-up followed, else it stays current as info.
     pub gap_current_days: i64,
     /// A duplicate stays current this long after the later booking.
     pub duplicate_current_days: i64,
@@ -146,11 +196,14 @@ pub enum FindingKind {
     DuplicatePayment,
     /// A direct debit bounced.
     ReturnedDebit,
+    /// An account's data ends well before the store's: its expected
+    /// payments cannot be checked.
+    StaleAccount,
 }
 
 impl FindingKind {
     /// All kinds, in report order.
-    pub const ALL: [FindingKind; 8] = [
+    pub const ALL: [FindingKind; 9] = [
         FindingKind::ReturnedDebit,
         FindingKind::MissingPayment,
         FindingKind::StoppedSeries,
@@ -159,6 +212,7 @@ impl FindingKind {
         FindingKind::ScheduleChanged,
         FindingKind::NewSeries,
         FindingKind::DuplicatePayment,
+        FindingKind::StaleAccount,
     ];
 
     /// snake_case name.
@@ -172,6 +226,7 @@ impl FindingKind {
             FindingKind::NewSeries => "new_series",
             FindingKind::DuplicatePayment => "duplicate_payment",
             FindingKind::ReturnedDebit => "returned_debit",
+            FindingKind::StaleAccount => "stale_account",
         }
     }
 }
@@ -210,7 +265,7 @@ impl Severity {
 }
 
 /// A person's acknowledgement of a finding.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
 pub struct Acknowledgement {
     /// The finding's id.
     pub finding_id: String,
@@ -289,32 +344,532 @@ pub fn finding_id(series_id: &str, kind: FindingKind, anchor: &str) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// What the bookings up to a date can tell: the newest booking per account
+/// and in the whole store. A payment due after the horizon of its series
+/// cannot be missing, because the store has no data for that time.
+struct Known<'a> {
+    /// Newest booking in the store.
+    store: Option<Date>,
+    /// Newest booking and latest display name per account.
+    accounts: HashMap<&'a str, (Date, Option<&'a str>)>,
+    /// Account of every booking, by transaction id.
+    account_of: HashMap<&'a str, &'a str>,
+    /// Accounts whose `stale_account` finding the person acknowledged (the
+    /// account is closed): their series are measured against the store.
+    closed: HashSet<&'a str>,
+}
+
+impl<'a> Known<'a> {
+    fn new(txns: &[&'a Transaction]) -> Known<'a> {
+        let mut accounts: HashMap<&str, (Date, Option<&str>)> = HashMap::new();
+        let mut account_of = HashMap::with_capacity(txns.len());
+        for t in txns {
+            let name = t.account_name.as_deref();
+            let entry = accounts
+                .entry(t.account.as_str())
+                .or_insert((t.booking_date, name));
+            if t.booking_date >= entry.0 {
+                *entry = (t.booking_date, name.or(entry.1));
+            }
+            account_of.insert(t.id.as_str(), t.account.as_str());
+        }
+        Known {
+            store: accounts.values().map(|a| a.0).max(),
+            accounts,
+            account_of,
+            closed: HashSet::new(),
+        }
+    }
+
+    /// The store's newest booking, never after `as_of`.
+    fn store_until(&self, as_of: Date) -> Date {
+        self.store.map_or(as_of, |d| d.min(as_of))
+    }
+
+    /// The account the latest booking of `s` is on and that account's newest
+    /// booking, when the account is named.
+    fn account_end(&self, s: &Series) -> Option<(&'a str, Date)> {
+        self.account(s)
+            .and_then(|a| self.accounts.get(a).map(|e| (a, e.0)))
+    }
+
+    /// The account the latest booking of `s` is on, when it is named.
+    fn account(&self, s: &Series) -> Option<&'a str> {
+        s.occurrences
+            .iter()
+            .max_by_key(|o| o.date)
+            .and_then(|o| self.account_of.get(o.transaction_id.as_str()))
+            .copied()
+            .filter(|a| !a.trim().is_empty())
+    }
+
+    /// The horizon of `s` and, when it is an account's, that account. Only a
+    /// collection by a creditor is bound to its account: the newest booking
+    /// of the account its latest booking is on, unless the person closed that
+    /// account. Everything else (payments the person makes or receives, which
+    /// can move to another account, and bookings under unknown or mixed bank
+    /// labels) is measured against the newest booking in the store, as are
+    /// series whose account is not named. Never after `as_of`.
+    fn horizon(&self, s: &Series, as_of: Date) -> (Date, Option<&'a str>) {
+        let store = self.store_until(as_of);
+        if s.initiator != Initiator::Creditor {
+            return (store, None);
+        }
+        match self
+            .account_end(s)
+            .filter(|(a, _)| !self.closed.contains(a))
+        {
+            Some((a, end)) => (end.min(as_of), Some(a)),
+            None => (store, None),
+        }
+    }
+
+    /// How an account is shown: its name in the export, else "ending" and
+    /// the last four characters of its identifier, never the whole number.
+    fn label(&self, account: &str) -> String {
+        match self
+            .accounts
+            .get(account)
+            .and_then(|e| e.1)
+            .filter(|n| !n.trim().is_empty())
+        {
+            Some(name) => name.to_string(),
+            None => account_label(account),
+        }
+    }
+}
+
+/// "ending" and the last four characters of an account identifier.
+fn account_label(account: &str) -> String {
+    let account = account.trim();
+    let tail = account
+        .char_indices()
+        .rev()
+        .nth(3)
+        .map_or(account, |(i, _)| &account[i..]);
+    format!("ending {tail}")
+}
+
+/// The series id of an account's own findings: a hash of the identifier, so
+/// the number never appears in an id or in what is stored with it.
+fn account_series_id(account: &str) -> String {
+    let digest = Sha256::digest(format!("account|{account}").as_bytes());
+    let hex: String = digest.iter().take(8).map(|b| format!("{b:02x}")).collect();
+    format!("account:{hex}")
+}
+
+/// Expected payments of one series that fall due (plus grace) on or after
+/// its horizon and before `as_of`, and so cannot be checked.
+struct SeriesUnchecked<'s, 'a> {
+    series: &'s Series,
+    /// The series' horizon.
+    until: Date,
+    /// The account whose data the horizon is, for creditor debits.
+    account: Option<&'a str>,
+    /// Expected dates, oldest first, inside the history window.
+    expected: Vec<Date>,
+}
+
+/// Per obligation series, what cannot be checked. Series with two or more
+/// payments missed before their horizon are stopped and expect nothing
+/// further.
+fn unchecked_series<'s, 'a>(
+    known: &Known<'a>,
+    detection: &'s Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+) -> Vec<SeriesUnchecked<'s, 'a>> {
+    let history_start = as_of.add_days(-cfg.history_days);
+    let mut out = Vec::new();
+    for s in &detection.series {
+        if s.class == SeriesClass::Habit || s.kind == TxKind::Interest {
+            continue;
+        }
+        let (until, account) = known.horizon(s, as_of);
+        let late = |k: i64| s.due_date(k).add_days(s.grace_days);
+        let mut k = s.last_slot() + 1;
+        let mut missed = 0;
+        while missed < 2 && late(k) < until {
+            missed += 1;
+            k += 1;
+        }
+        if missed >= 2 {
+            continue;
+        }
+        let mut expected = Vec::new();
+        while late(k) < as_of && expected.len() < 1000 {
+            let d = slot_expected(s, k);
+            if d >= history_start {
+                expected.push(d);
+            }
+            k += 1;
+        }
+        if !expected.is_empty() {
+            out.push(SeriesUnchecked {
+                series: s,
+                until,
+                account,
+                expected,
+            });
+        }
+    }
+    out
+}
+
+/// True when the account of `u` lags the store's newest booking by more than
+/// the series' interval plus grace: then the account itself is reported.
+fn lags(known: &Known<'_>, u: &SeriesUnchecked<'_, '_>) -> bool {
+    let Some(store) = known.store else {
+        return false;
+    };
+    u.account.is_some()
+        && store.days_since(u.until) > u.series.cadence.nominal_days() + u.series.grace_days
+}
+
+/// Accounts with a creditor series whose data lags the store by more than
+/// that series' interval plus grace, sorted.
+fn lagging_accounts<'a>(known: &Known<'a>, unchecked: &[SeriesUnchecked<'_, 'a>]) -> Vec<&'a str> {
+    let mut lagging: Vec<&'a str> = unchecked
+        .iter()
+        .filter(|u| lags(known, u))
+        .filter_map(|u| u.account)
+        .collect();
+    lagging.sort_unstable();
+    lagging.dedup();
+    lagging
+}
+
+/// Most counterparties a `stale_account` message names one by one.
+const STALE_LISTED: usize = 10;
+
+/// The id of an account's `stale_account` finding while its data ends on
+/// `since`.
+fn stale_id(account: &str, since: Date) -> String {
+    finding_id(
+        &account_series_id(account),
+        FindingKind::StaleAccount,
+        &since.to_string(),
+    )
+}
+
+/// The lagging accounts whose `stale_account` finding is among `acked`: the
+/// person said the account is closed.
+fn closed_accounts<'a>(
+    known: &Known<'a>,
+    lagging: &[&'a str],
+    acked: &HashSet<&str>,
+) -> Vec<&'a str> {
+    lagging
+        .iter()
+        .copied()
+        .filter(|a| {
+            known
+                .accounts
+                .get(a)
+                .is_some_and(|e| acked.contains(stale_id(a, e.0).as_str()))
+        })
+        .collect()
+}
+
+/// Lagging accounts: one finding each, anchored on the account (hashed) and
+/// its newest booking, naming every series that cannot be checked on it.
+/// None of them was booked on another account since: the latest booking of
+/// each series is on this account.
+fn stale_accounts(
+    known: &Known<'_>,
+    unchecked: &[SeriesUnchecked<'_, '_>],
+    lagging: &[&str],
+    out: &mut Vec<Finding>,
+) {
+    for &account in lagging {
+        let mut on: Vec<&SeriesUnchecked<'_, '_>> = unchecked
+            .iter()
+            .filter(|u| u.account == Some(account))
+            .collect();
+        on.sort_by(|a, b| {
+            (a.expected.first(), &a.series.counterparty)
+                .cmp(&(b.expected.first(), &b.series.counterparty))
+        });
+        let Some(first) = on.first() else {
+            continue;
+        };
+        let since = first.until;
+        let n: usize = on.iter().map(|u| u.expected.len()).sum();
+        let mut names: Vec<&str> = Vec::new();
+        for u in &on {
+            if !names.contains(&u.series.counterparty.as_str()) {
+                names.push(&u.series.counterparty);
+            }
+        }
+        let mut listed = names
+            .iter()
+            .take(STALE_LISTED)
+            .copied()
+            .collect::<Vec<_>>()
+            .join(", ");
+        if names.len() > STALE_LISTED {
+            listed.push_str(&format!(" and {} more", names.len() - STALE_LISTED));
+        }
+        // "Verein e.V." ends the sentence by itself.
+        if !listed.ends_with('.') {
+            listed.push('.');
+        }
+        let elsewhere = if names.len() == 1 {
+            "It was not booked on any other account since, so it may have stopped."
+        } else {
+            "None of them was booked on any other account since, so they may have stopped."
+        };
+        let label = known.label(account);
+        let mut f = Draft {
+            series_id: account_series_id(account),
+            counterparty: format!("account {label}"),
+            direction: first.series.direction,
+            cadence: None,
+            initiator: None,
+            currency: first.series.currency.clone(),
+            kind: FindingKind::StaleAccount,
+            anchor: since.to_string(),
+            severity: Severity::Warning,
+            historic: false,
+            message: format!(
+                "account {label}: no bookings since {since}; {n} expected {} cannot be checked: {listed} {elsewhere} Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data.",
+                if n == 1 { "payment" } else { "payments" }
+            ),
+        }
+        .finish();
+        f.dates = vec![since];
+        f.expected_date = on.iter().filter_map(|u| u.expected.first()).min().copied();
+        f.outstanding_count = Some(n);
+        out.push(f);
+    }
+}
+
+/// A series measured against the store whose own account has no data for
+/// the payments reported missing: likely an account imported rarely, not a
+/// stopped payment. Such findings are at most a warning and say so.
+fn note_account_lag(known: &Known<'_>, s: &Series, as_of: Date, list: &mut [Finding]) {
+    if known.horizon(s, as_of).1.is_some() {
+        return;
+    }
+    let Some((account, end)) = known.account_end(s) else {
+        return;
+    };
+    if known.closed.contains(account) || end >= known.store_until(as_of) {
+        return;
+    }
+    for f in list.iter_mut().filter(|f| {
+        matches!(
+            f.kind,
+            FindingKind::MissingPayment | FindingKind::StoppedSeries
+        ) && f.outstanding_count.is_some()
+            && f.expected_date
+                .is_some_and(|d| d.add_days(s.grace_days) >= end)
+    }) {
+        f.severity = f.severity.min(Severity::Warning);
+        f.message.push_str(&format!(
+            " Account {} has no data since {end}: import a newer export to confirm.",
+            known.label(account)
+        ));
+    }
+}
+
 /// Detect series in the bookings up to `as_of` and report findings: current
 /// ones first, most severe first. Historic findings are included and marked.
+///
+/// A payment is only missing when its due date plus grace lies before the
+/// horizon of its series (see the module docs), never the clock alone.
+/// Accounts that lag the store get a `stale_account` finding;
+/// [`data_horizon`] counts the rest of what cannot be checked.
+///
+/// No acknowledgement is known here, so no account counts as closed; use
+/// [`findings_with`] to pass the person's acknowledgements.
 pub fn findings(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> Vec<Finding> {
     let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
     let groups = group_refs(&upto);
     let detection = detect_groups(&groups);
-    findings_from(&upto, &groups, &detection, as_of, cfg)
+    findings_from(&upto, &groups, &detection, as_of, cfg, &HashSet::new())
 }
 
-/// [`findings`] reusing series already detected: `detection` must be
+/// One expected payment the store cannot check: it falls due after the
+/// newest booking of the account its series runs on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct UncheckedPayment {
+    /// The series.
+    pub series_id: String,
+    /// Counterparty name.
+    pub counterparty: String,
+    /// Debit or credit.
+    pub direction: Direction,
+    /// Cadence of the series.
+    pub cadence: Cadence,
+    /// The expected date (the month's last day for within-month series).
+    pub expected_date: Date,
+    /// The series' typical signed amount in minor units.
+    pub amount_minor: i64,
+    /// Currency of the amount.
+    pub currency: String,
+    /// Newest booking of the account the series runs on.
+    pub data_ends: Date,
+}
+
+/// Most unchecked payments [`DataHorizon`] lists one by one; the rest are
+/// only counted.
+pub const UNCHECKED_LISTED: usize = 5;
+
+/// How far the bank data reaches as of a date, and the expected payments it
+/// cannot check because they fall due after that. Payments on an account
+/// that lags the store are left out: that account has a `stale_account`
+/// finding of its own.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DataHorizon {
+    /// The date asked about.
+    pub as_of: Date,
+    /// Newest booking in the store on or before `as_of`; none when empty.
+    pub data_ends: Option<Date>,
+    /// Earliest horizon among the unchecked payments: before `data_ends`
+    /// when an account's data ends a little earlier than the store's.
+    pub unchecked_since: Option<Date>,
+    /// How many expected payments of obligation series fall due (plus
+    /// grace) on or after their horizon and before `as_of`. Stopped series
+    /// and payments expected before the history window are left out.
+    pub unchecked_count: usize,
+    /// The first [`UNCHECKED_LISTED`] of them, oldest first.
+    pub unchecked: Vec<UncheckedPayment>,
+}
+
+impl DataHorizon {
+    /// One line for the reader when expected payments cannot be checked, for
+    /// example "bank data ends 2026-12-02; 2 payments expected since then
+    /// cannot be checked."; `None` when there are none.
+    pub fn line(&self) -> Option<String> {
+        let n = self.unchecked_count;
+        let since = self.unchecked_since.filter(|_| n > 0)?;
+        let ends = match self.data_ends {
+            Some(d) if since < d => format!("bank data ends {d} (on some accounts {since})"),
+            Some(d) => format!("bank data ends {d}"),
+            None => format!("bank data ends {since}"),
+        };
+        let payments = if n == 1 { "payment" } else { "payments" };
+        Some(format!(
+            "{ends}; {n} {payments} expected since then cannot be checked."
+        ))
+    }
+}
+
+/// Where the bank data ends as of `as_of` and which expected payments fall
+/// after it, so the reader knows what [`findings`] could not check.
+pub fn data_horizon(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> DataHorizon {
+    let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
+    let detection = detect_groups(&group_refs(&upto));
+    horizon_from(&upto, &detection, as_of, cfg, &HashSet::new())
+}
+
+/// [`data_horizon`] reusing series already detected, under the same
+/// condition as [`findings_with`], and with the person's acknowledgements:
+/// the payments of an account acknowledged as closed are checked against
+/// the store, so they are not counted here. `detection` must be
+/// [`detect_series`](crate::detect_series) of `txns`; when a booking lies
+/// after `as_of`, series are detected again.
+pub fn data_horizon_with(
+    txns: &[Transaction],
+    detection: &Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    acks: &[Acknowledgement],
+) -> DataHorizon {
+    let acked = acked_ids(acks);
+    if txns.iter().any(|t| t.booking_date > as_of) {
+        let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
+        let detection = detect_groups(&group_refs(&upto));
+        return horizon_from(&upto, &detection, as_of, cfg, &acked);
+    }
+    let all: Vec<&Transaction> = txns.iter().collect();
+    horizon_from(&all, detection, as_of, cfg, &acked)
+}
+
+fn acked_ids(acks: &[Acknowledgement]) -> HashSet<&str> {
+    acks.iter().map(|a| a.finding_id.as_str()).collect()
+}
+
+fn horizon_from(
+    upto: &[&Transaction],
+    detection: &Detection,
+    as_of: Date,
+    cfg: &FindingsConfig,
+    acked: &HashSet<&str>,
+) -> DataHorizon {
+    let mut known = Known::new(upto);
+    let lagging = lagging_accounts(&known, &unchecked_series(&known, detection, as_of, cfg));
+    let closed = closed_accounts(&known, &lagging, acked);
+    known.closed.extend(closed);
+    let mut unchecked: Vec<UncheckedPayment> = Vec::new();
+    for u in unchecked_series(&known, detection, as_of, cfg) {
+        // Everything on a lagging account is in its `stale_account` finding.
+        if u.account.is_some_and(|a| lagging.contains(&a)) {
+            continue;
+        }
+        let s = u.series;
+        unchecked.extend(u.expected.iter().map(|d| UncheckedPayment {
+            series_id: s.id.clone(),
+            counterparty: s.counterparty.clone(),
+            direction: s.direction,
+            cadence: s.cadence,
+            expected_date: *d,
+            amount_minor: s.typical_amount_minor,
+            currency: s.currency.clone(),
+            data_ends: u.until,
+        }));
+    }
+    unchecked.sort_by(|a, b| {
+        (a.expected_date, &a.counterparty, &a.series_id).cmp(&(
+            b.expected_date,
+            &b.counterparty,
+            &b.series_id,
+        ))
+    });
+    let unchecked_since = unchecked.iter().map(|u| u.data_ends).min();
+    let unchecked_count = unchecked.len();
+    unchecked.truncate(UNCHECKED_LISTED);
+    DataHorizon {
+        as_of,
+        data_ends: known.store,
+        unchecked_since,
+        unchecked_count,
+        unchecked,
+    }
+}
+
+/// [`findings`] reusing series already detected, with the person's
+/// acknowledgements applied. `detection` must be
 /// [`detect_series`](crate::detect_series) of `txns`. When no booking lies
-/// after `as_of` those are the series [`findings`] would detect, and the
-/// result is the same without detecting again; otherwise this falls back to
-/// [`findings`].
+/// after `as_of` those are the series [`findings`] would detect, and they
+/// are not detected again; otherwise series are detected again.
+///
+/// The acknowledgements also decide which accounts are closed: once the
+/// `stale_account` finding of an account is acknowledged, the series on it
+/// are checked against the newest booking in the store, so a payment that
+/// really stopped is reported as such. With no acknowledgements the result
+/// equals [`findings`].
 pub fn findings_with(
     txns: &[Transaction],
     detection: &Detection,
     as_of: Date,
     cfg: &FindingsConfig,
+    acks: &[Acknowledgement],
 ) -> Vec<Finding> {
-    if txns.iter().any(|t| t.booking_date > as_of) {
-        return findings(txns, as_of, cfg);
-    }
-    let all: Vec<&Transaction> = txns.iter().collect();
-    let groups = group_refs(&all);
-    findings_from(&all, &groups, detection, as_of, cfg)
+    let acked = acked_ids(acks);
+    let mut list = if txns.iter().any(|t| t.booking_date > as_of) {
+        let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
+        let groups = group_refs(&upto);
+        let detection = detect_groups(&groups);
+        findings_from(&upto, &groups, &detection, as_of, cfg, &acked)
+    } else {
+        let all: Vec<&Transaction> = txns.iter().collect();
+        let groups = group_refs(&all);
+        findings_from(&all, &groups, detection, as_of, cfg, &acked)
+    };
+    apply_acknowledgements(&mut list, acks);
+    list
 }
 
 fn findings_from(
@@ -323,12 +878,22 @@ fn findings_from(
     detection: &Detection,
     as_of: Date,
     cfg: &FindingsConfig,
+    acked: &HashSet<&str>,
 ) -> Vec<Finding> {
-    let mut out: Vec<Finding> = detection
-        .series
-        .iter()
-        .flat_map(|s| series_findings(s, as_of, cfg))
-        .collect();
+    let mut known = Known::new(upto);
+    // Stale accounts are found with every creditor series on its account;
+    // then the closed ones are measured against the store.
+    let open = unchecked_series(&known, detection, as_of, cfg);
+    let lagging = lagging_accounts(&known, &open);
+    let mut out: Vec<Finding> = Vec::new();
+    stale_accounts(&known, &open, &lagging, &mut out);
+    let closed = closed_accounts(&known, &lagging, acked);
+    known.closed.extend(closed);
+    for s in &detection.series {
+        let mut list = series_findings(s, as_of, known.horizon(s, as_of).0, cfg);
+        note_account_lag(&known, s, as_of, &mut list);
+        out.extend(list);
+    }
     unusual_charges(groups, detection, as_of, cfg, &mut out);
     returned_debits(upto, detection, as_of, cfg, &mut out);
     out.sort_by(|a, b| {
@@ -485,14 +1050,21 @@ impl Draft {
 }
 
 /// Findings for one series, given that it was detected from bookings up to
-/// `as_of`. Habits produce none.
-pub fn series_findings(s: &Series, as_of: Date, cfg: &FindingsConfig) -> Vec<Finding> {
+/// `as_of`. `known_until` is the newest booking of the account the series
+/// runs on: a payment due (plus grace) on or after it is not missing, since
+/// the store cannot know. Habits produce none.
+pub fn series_findings(
+    s: &Series,
+    as_of: Date,
+    known_until: Date,
+    cfg: &FindingsConfig,
+) -> Vec<Finding> {
     if s.class == SeriesClass::Habit || s.kind == TxKind::Interest {
         return Vec::new();
     }
     let mut out = Vec::new();
     let history_start = as_of.add_days(-cfg.history_days);
-    missing_and_stopped(s, as_of, cfg, &mut out);
+    missing_and_stopped(s, as_of, known_until.min(as_of), cfg, &mut out);
     gaps(s, as_of, cfg, history_start, &mut out);
     duplicates(s, as_of, cfg, history_start, &mut out);
     amount_changes(s, as_of, cfg, history_start, &mut out);
@@ -607,11 +1179,20 @@ fn has_double(s: &Series, k: i64) -> bool {
     })
 }
 
-fn missing_and_stopped(s: &Series, as_of: Date, cfg: &FindingsConfig, out: &mut Vec<Finding>) {
+/// Missed payments after the last booking: only those whose due date plus
+/// grace lies before `known_until` (the end of the account's data), so a
+/// payment the store has no data for is never missing.
+fn missing_and_stopped(
+    s: &Series,
+    as_of: Date,
+    known_until: Date,
+    cfg: &FindingsConfig,
+    out: &mut Vec<Finding>,
+) {
     let last_slot = s.last_slot();
     let mut missed: Vec<i64> = Vec::new();
     let mut k = last_slot + 1;
-    while missed.len() < 1000 && s.due_date(k).add_days(s.grace_days) < as_of {
+    while missed.len() < 1000 && s.due_date(k).add_days(s.grace_days) < known_until {
         missed.push(k);
         k += 1;
     }
@@ -709,12 +1290,20 @@ fn gaps(
     history_start: Date,
     out: &mut Vec<Finding>,
 ) {
-    for k in (s.first_slot() + 1)..s.last_slot() {
+    let empty: Vec<i64> = ((s.first_slot() + 1)..s.last_slot())
+        .filter(|k| slot_expected(s, *k) >= history_start && in_slot(s, *k).is_empty())
+        .collect();
+    // Paid in advance (a double booking just before) or caught up (a double
+    // booking in one of the next two slots).
+    let ahead = |k: i64| has_double(s, k - 1);
+    let made_up = |k: i64| ahead(k) || has_double(s, k + 1) || has_double(s, k + 2);
+    // Of the gaps nothing made up, only the newest stays current once past
+    // its window, so a payment skipped several times is one line.
+    let open_gaps: Vec<i64> = empty.iter().copied().filter(|k| !made_up(*k)).collect();
+    let newest_open = open_gaps.last().copied();
+    for &k in &empty {
         let expected = slot_expected(s, k);
-        if expected < history_start || !in_slot(s, k).is_empty() {
-            continue;
-        }
-        let catch_up = has_double(s, k + 1) || has_double(s, k + 2);
+        let catch_up = made_up(k);
         let resumed = s.occurrences.iter().find(|o| o.slot > k).map(|o| o.date);
         let around = if s.within_month {
             slot_words(s, k)
@@ -729,21 +1318,60 @@ fn gaps(
         if let Some(r) = resumed {
             message.push_str(&format!("; payments resumed on {r}"));
         }
-        message.push_str(if catch_up {
-            ", where a double booking may be the catch-up."
-        } else {
+        message.push_str(if !catch_up {
             "."
+        } else if ahead(k) && !has_double(s, k + 1) && !has_double(s, k + 2) {
+            ", where a double booking before it may have paid it in advance."
+        } else {
+            ", where a double booking may be the catch-up."
         });
+        // Past its window a made-up gap is history. One that nothing made up
+        // stays current while it is the newest such gap of the series: the
+        // payment may still be owed or due.
+        let past_window = resumed.is_some_and(|r| as_of > r.add_days(cfg.gap_current_days));
+        let open = past_window && !catch_up;
+        let newest = newest_open == Some(k);
+        if open {
+            message.push_str(match s.initiator {
+                Initiator::Creditor => {
+                    " No catch-up collection followed: it may still be collected, or it was settled another way."
+                }
+                Initiator::User => " No catch-up payment followed: check whether it is still owed.",
+                Initiator::Incoming => {
+                    " No catch-up payment followed: check whether it is still owed to you."
+                }
+                Initiator::Unknown => {
+                    " No catch-up booking followed: check whether it is still open."
+                }
+            });
+        }
+        // The newest gap nothing made up counts the older ones, which may
+        // already be in the history, whether or not it is past its window.
+        let earlier = open_gaps.iter().filter(|j| **j < k).count();
+        if newest && earlier > 0 {
+            message.push_str(&format!(
+                " {earlier} earlier {} of this series had no catch-up either.",
+                if earlier == 1 { "gap" } else { "gaps" }
+            ));
+        }
+        // Money still owed (a payment the person makes or receives) stays a
+        // warning; a creditor collects again or writes, so its gap is info.
+        let severity = if catch_up {
+            Severity::Info
+        } else if !open {
+            Severity::Warning
+        } else {
+            match s.initiator {
+                Initiator::User | Initiator::Incoming => Severity::Warning,
+                Initiator::Creditor | Initiator::Unknown => Severity::Info,
+            }
+        };
         let mut f = Draft::of(
             s,
             FindingKind::MissingPayment,
             slot_anchor(s, k),
-            if catch_up {
-                Severity::Info
-            } else {
-                Severity::Warning
-            },
-            resumed.is_some_and(|r| as_of > r.add_days(cfg.gap_current_days)),
+            severity,
+            past_window && (catch_up || !newest),
             message,
         )
         .finish();
@@ -782,7 +1410,10 @@ fn duplicates(
         if doubles.len() < 2 || latest < history_start {
             continue;
         }
-        let catch_up = (k - 2..k).any(|j| j >= first_slot && in_slot(s, j).is_empty());
+        let behind = (k - 2..k).any(|j| j >= first_slot && in_slot(s, j).is_empty());
+        // Paid in advance: the next interval, inside the series, is empty.
+        let ahead = k + 1 < s.last_slot() && in_slot(s, k + 1).is_empty();
+        let catch_up = behind || ahead;
         let dates: Vec<Date> = doubles.iter().map(|o| o.date).collect();
         let listed: Vec<String> = dates.iter().map(Date::to_string).collect();
         let mut message = format!(
@@ -793,8 +1424,10 @@ fn duplicates(
             s.cadence.as_str(),
             listed.join(", ")
         );
-        message.push_str(if catch_up {
+        message.push_str(if behind {
             "; an earlier interval is empty, so this may be a catch-up."
+        } else if ahead {
+            "; the next interval is empty, so this may be a payment in advance."
         } else {
             "."
         });
@@ -1119,12 +1752,20 @@ fn returned_debits(
 mod tests {
     use super::*;
     use crate::model::TxKind;
-    use crate::testutil::{date, monthly, refs, series, tx, with_kind};
+    use crate::testutil::{data_until, date, monthly, refs, series, tx, with_kind};
 
     const IBAN: &str = "DE00123400000000000001";
 
+    /// Findings as of `as_of` for a store whose data reaches that day: the
+    /// bookings plus one account fee on `as_of`, a booking no series or
+    /// unusual charge can use. Without it the horizon is the last booking of
+    /// the series and nothing after it is missing.
     fn run(txns: &[Transaction], as_of: &str) -> Vec<Finding> {
-        findings(txns, date(as_of), &FindingsConfig::default())
+        findings(
+            &data_until(txns, as_of),
+            date(as_of),
+            &FindingsConfig::default(),
+        )
     }
 
     #[test]
@@ -1151,12 +1792,42 @@ mod tests {
         let cfg = FindingsConfig::default();
         for as_of in ["2026-01-15", "2026-05-25", "2026-09-01", "2027-06-01"] {
             assert_eq!(
-                findings_with(&txns, &detection, date(as_of), &cfg),
-                run(&txns, as_of),
+                findings_with(&txns, &detection, date(as_of), &cfg, &[]),
+                findings(&txns, date(as_of), &cfg),
+                "{as_of}"
+            );
+            assert_eq!(
+                data_horizon_with(&txns, &detection, date(as_of), &cfg, &[]),
+                data_horizon(&txns, date(as_of), &cfg),
                 "{as_of}"
             );
         }
         assert!(!run(&txns, "2026-09-01").is_empty());
+        // Horizons before `as_of` of both kinds (the store's for the rent
+        // and salary, an account's for the debits), lagging accounts, a
+        // bank switch and a card account with a single series.
+        let txns = four_accounts();
+        let detection = crate::detect_series(&txns);
+        let mut kinds = HashSet::new();
+        for as_of in ["2025-12-20", "2026-08-01", "2026-12-18", "2027-01-20"] {
+            let list = findings(&txns, date(as_of), &cfg);
+            assert_eq!(
+                findings_with(&txns, &detection, date(as_of), &cfg, &[]),
+                list,
+                "{as_of}"
+            );
+            assert_eq!(
+                data_horizon_with(&txns, &detection, date(as_of), &cfg, &[]),
+                data_horizon(&txns, date(as_of), &cfg),
+                "{as_of}"
+            );
+            kinds.extend(list.iter().map(|f| f.kind));
+        }
+        assert!(kinds.contains(&FindingKind::StoppedSeries), "{kinds:?}");
+        assert!(kinds.contains(&FindingKind::StaleAccount), "{kinds:?}");
+        // As of 2026-08-01 the store's data ends before `as_of` too.
+        let h = data_horizon(&txns, date("2026-08-01"), &cfg);
+        assert!(h.data_ends < Some(date("2026-08-01")));
     }
 
     /// Kind and severity of the findings the default output shows.
@@ -1208,18 +1879,824 @@ mod tests {
         assert_eq!(now[0].outstanding_count, Some(1));
         assert_eq!(now[0].outstanding_total_minor, Some(-115_000));
         assert_eq!(now[0].initiator, Some(Initiator::User));
-        // Paid again on 2026-10-02: a warning gap for 60 days, then history.
+        // Paid again on 2026-10-02: a warning gap for 60 days. No double
+        // payment made it up: a rent still owed, so it stays a current
+        // warning after that, saying so.
         let nov = run(&txns, "2026-11-20");
         assert_eq!(
             visible(&nov),
             [(FindingKind::MissingPayment, Severity::Warning)]
         );
         let dec = run(&txns, "2026-12-04");
-        assert!(visible(&dec).is_empty());
+        assert_eq!(
+            visible(&dec),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
         assert_eq!(dec.len(), 1);
-        assert!(dec[0].historic);
+        assert!(!dec[0].historic);
+        assert!(
+            dec[0].message.ends_with(
+                "payments resumed on 2026-10-02. No catch-up payment followed: check whether it is still owed."
+            ),
+            "{}",
+            dec[0].message
+        );
         // The alert and the later gap share an id, so an acknowledgement carries over.
         assert_eq!(now[0].id, dec[0].id);
+        // A rent paid twice in October made it up: history after 60 days.
+        let mut caught_up = txns.clone();
+        caught_up.extend(transfers(
+            &["2026-10-09"],
+            -115_000,
+            "Vermietung Lindenhof GbR",
+        ));
+        let dec = run(&caught_up, "2026-12-04");
+        let gap = dec
+            .iter()
+            .find(|f| f.kind == FindingKind::MissingPayment)
+            .unwrap();
+        assert!(gap.historic && gap.severity == Severity::Info);
+        assert_eq!(gap.id, now[0].id);
+    }
+
+    /// Monthly bookings around the 1st from `from` (year, month) for `n`
+    /// months, without the month `skip` (`YYYY-MM`).
+    fn skipped_month(
+        from: (i32, u8),
+        n: usize,
+        skip: &str,
+        kind: TxKind,
+        amount: i64,
+        payee: &str,
+    ) -> Vec<Transaction> {
+        let dates: Vec<String> = monthly(from.0, from.1, 1, n)
+            .into_iter()
+            .filter(|d| !d.starts_with(skip))
+            .collect();
+        with_kind(series(&refs(&dates), amount, payee, IBAN), kind)
+    }
+
+    /// The gaps among `list`, as (severity, historic).
+    fn gaps_in(list: &[Finding]) -> Vec<(Severity, bool)> {
+        list.iter()
+            .filter(|f| f.kind == FindingKind::MissingPayment && f.outstanding_count.is_none())
+            .map(|f| (f.severity, f.historic))
+            .collect()
+    }
+
+    #[test]
+    fn skipped_month_in_a_running_series_whoever_initiates_it() {
+        // Three series of one shape, December 2025 to December 2026, each
+        // with one month without a booking; asked on 2026-12-18.
+        let as_of = "2026-12-18";
+        let rent = skipped_month(
+            (2025, 12),
+            13,
+            "2026-11",
+            TxKind::Transfer,
+            -95_000,
+            "Vermietung Beispielhof",
+        );
+        let loan = skipped_month(
+            (2025, 12),
+            13,
+            "2026-08",
+            TxKind::DirectDebit,
+            -38_500,
+            "Beispiel Kreditbank",
+        );
+        let lease = skipped_month(
+            (2025, 12),
+            13,
+            "2026-09",
+            TxKind::DirectDebit,
+            -31_245,
+            "Muster Leasing",
+        );
+        // The rent's gap is a month old: a warning, as before.
+        let r = run(&rent, as_of);
+        assert_eq!(gaps_in(&r), [(Severity::Warning, false)]);
+        assert_eq!(r[0].initiator, Some(Initiator::User));
+        // The loan's and the lease's gaps are older than 60 days after
+        // payments resumed. Before, both were history and the default
+        // output said nothing; nothing made them up, so they stay as info.
+        for (txns, resumed) in [(&loan, "2026-09-01"), (&lease, "2026-10-01")] {
+            let list = run(txns, as_of);
+            assert_eq!(
+                visible(&list),
+                [(FindingKind::MissingPayment, Severity::Info)]
+            );
+            assert_eq!(list[0].initiator, Some(Initiator::Creditor));
+            assert!(
+                list[0].message.ends_with(&format!(
+                    "payments resumed on {resumed}. No catch-up collection followed: it may still be collected, or it was settled another way."
+                )),
+                "{}",
+                list[0].message
+            );
+        }
+        // A rent or a salary skipped as long ago is money still owed: a
+        // current warning, with its own note.
+        let old_rent = skipped_month(
+            (2025, 12),
+            13,
+            "2026-08",
+            TxKind::Transfer,
+            -95_000,
+            "Vermietung Beispielhof",
+        );
+        let list = run(&old_rent, as_of);
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert!(list[0].message.ends_with("check whether it is still owed."));
+        let salary = skipped_month(
+            (2025, 12),
+            13,
+            "2026-08",
+            TxKind::Transfer,
+            310_000,
+            "Musterwerk Technik GmbH",
+        );
+        let list = run(&salary, as_of);
+        assert_eq!(
+            visible(&list),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        assert_eq!(list[0].initiator, Some(Initiator::Incoming));
+        assert!(
+            list[0]
+                .message
+                .ends_with("check whether it is still owed to you.")
+        );
+        // The loan's gap keeps the id it had while the payment was missing.
+        let missing = run(
+            &loan
+                .iter()
+                .filter(|t| t.booking_date < date("2026-08-20"))
+                .cloned()
+                .collect::<Vec<_>>(),
+            "2026-08-20",
+        );
+        assert_eq!(
+            visible(&missing),
+            [(FindingKind::MissingPayment, Severity::Warning)]
+        );
+        let gap = run(&loan, as_of).remove(0);
+        assert_eq!(missing[0].id, gap.id);
+        assert_eq!(
+            gap.id,
+            finding_id(&gap.series_id, FindingKind::MissingPayment, "2026-08-01")
+        );
+        // Collected twice in September: made up, history after 60 days.
+        let mut caught_up = loan.clone();
+        caught_up.extend(with_kind(
+            series(&["2026-09-08"], -38_500, "Beispiel Kreditbank", IBAN),
+            TxKind::DirectDebit,
+        ));
+        let list = run(&caught_up, as_of);
+        assert_eq!(gaps_in(&list), [(Severity::Info, true)]);
+        assert!(visible(&list).is_empty(), "{list:?}");
+        // A gap expected before the history window is not returned at all.
+        let long_ago = skipped_month(
+            (2025, 6),
+            19,
+            "2025-11",
+            TxKind::DirectDebit,
+            -38_500,
+            "Beispiel Kreditbank",
+        );
+        assert!(gaps_in(&run(&long_ago, as_of)).is_empty());
+        assert_eq!(
+            gaps_in(&run(&long_ago, "2026-10-15")),
+            [(Severity::Info, false)]
+        );
+    }
+
+    #[test]
+    fn a_gap_paid_in_advance_and_a_payment_skipped_often() {
+        let as_of = "2026-12-18";
+        // Rent paid twice in July before a holiday, nothing in August.
+        let mut ahead = skipped_month(
+            (2025, 12),
+            13,
+            "2026-08",
+            TxKind::Transfer,
+            -95_000,
+            "Vermietung Beispielhof",
+        );
+        ahead.extend(transfers(
+            &["2026-07-10"],
+            -95_000,
+            "Vermietung Beispielhof",
+        ));
+        let list = run(&ahead, as_of);
+        assert_eq!(gaps_in(&list), [(Severity::Info, true)]);
+        let gap = list
+            .iter()
+            .find(|f| f.kind == FindingKind::MissingPayment)
+            .unwrap();
+        assert!(
+            gap.message
+                .ends_with(", where a double booking before it may have paid it in advance."),
+            "{}",
+            gap.message
+        );
+        // Once September is booked, the July double reads as a payment in
+        // advance, not a mistake.
+        let early = run(&ahead, "2026-09-05");
+        let dup = early
+            .iter()
+            .find(|f| f.kind == FindingKind::DuplicatePayment)
+            .unwrap();
+        assert_eq!(dup.severity, Severity::Info);
+        assert!(
+            dup.message
+                .ends_with("; the next interval is empty, so this may be a payment in advance."),
+            "{}",
+            dup.message
+        );
+        // A transfer skipped four times in a year: only the newest gap stays
+        // current and counts the others; the older ones keep their ids in
+        // the history.
+        let dates: Vec<String> = monthly(2025, 9, 1, 16)
+            .into_iter()
+            .filter(|d| {
+                !["2026-02", "2026-04", "2026-06", "2026-09"]
+                    .iter()
+                    .any(|m| d.starts_with(m))
+            })
+            .collect();
+        let often = transfers(&refs(&dates), -95_000, "Vermietung Beispielhof");
+        let list = run(&often, as_of);
+        assert_eq!(
+            gaps_in(&list),
+            [
+                (Severity::Warning, false),
+                (Severity::Warning, true),
+                (Severity::Warning, true),
+                (Severity::Warning, true)
+            ]
+        );
+        let current = &list[0];
+        assert_eq!(current.expected_date, Some(date("2026-09-01")));
+        assert!(
+            current
+                .message
+                .ends_with("3 earlier gaps of this series had no catch-up either."),
+            "{}",
+            current.message
+        );
+        // Ids are those of the single gaps, unchanged.
+        let sid = &current.series_id;
+        let mut ids: Vec<&str> = list
+            .iter()
+            .filter(|f| f.kind == FindingKind::MissingPayment)
+            .map(|f| f.id.as_str())
+            .collect();
+        ids.sort_unstable();
+        let mut want: Vec<String> = ["2026-02-01", "2026-04-01", "2026-06-01", "2026-09-01"]
+            .iter()
+            .map(|a| finding_id(sid, FindingKind::MissingPayment, a))
+            .collect();
+        want.sort_unstable();
+        assert_eq!(ids, want);
+    }
+
+    const IBAN_B: &str = "DE00123400000000000002";
+
+    /// Two monthly direct debits on the 5th, January to November 2026.
+    fn two_debits_on_the_fifth() -> Vec<Transaction> {
+        let dates = monthly(2026, 1, 5, 11);
+        let mut txns = series(&refs(&dates), -24_900, "Beispiel Kredit AG", IBAN);
+        txns.extend(series(&refs(&dates), -9_990, "Muster Versicherung", IBAN_B));
+        txns
+    }
+
+    fn on_account(mut txns: Vec<Transaction>, account: &str) -> Vec<Transaction> {
+        for t in &mut txns {
+            t.account = account.into();
+        }
+        txns
+    }
+
+    #[test]
+    fn nothing_is_missing_after_the_data_ends() {
+        // The store's newest booking is on 2026-12-02; the debits are due
+        // around 2026-12-07 (the 5th is a Saturday), after the data ends.
+        let cfg = FindingsConfig::default();
+        let txns = data_until(&two_debits_on_the_fifth(), "2026-12-02");
+        for as_of in ["2026-12-18", "2027-06-30"] {
+            let list = findings(&txns, date(as_of), &cfg);
+            assert!(
+                !list.iter().any(|f| matches!(
+                    f.kind,
+                    FindingKind::MissingPayment | FindingKind::StoppedSeries
+                )),
+                "{as_of}: {list:?}"
+            );
+        }
+        let h = data_horizon(&txns, date("2026-12-18"), &cfg);
+        assert_eq!(h.data_ends, Some(date("2026-12-02")));
+        assert_eq!(h.unchecked_count, 2);
+        assert_eq!(h.unchecked.len(), 2);
+        assert!(h.unchecked.iter().all(|u| u.data_ends == date("2026-12-02")
+            && u.expected_date == date("2026-12-05")));
+        assert_eq!(
+            h.line().as_deref(),
+            Some("bank data ends 2026-12-02; 2 payments expected since then cannot be checked.")
+        );
+        // Half a year later by the clock: still nothing missing, and every
+        // payment since (December to June, 7 per series) cannot be checked;
+        // the first few are listed.
+        let late = data_horizon(&txns, date("2027-06-30"), &cfg);
+        assert_eq!(late.unchecked_count, 14);
+        assert_eq!(late.unchecked.len(), UNCHECKED_LISTED);
+        assert_eq!(
+            late.line().as_deref(),
+            Some("bank data ends 2026-12-02; 14 payments expected since then cannot be checked.")
+        );
+        assert!(
+            late.unchecked
+                .windows(2)
+                .all(|w| w[0].expected_date <= w[1].expected_date)
+        );
+        // With data up to the 18th the same two payments are missing.
+        let known = findings(&data_until(&txns, "2026-12-18"), date("2026-12-18"), &cfg);
+        assert_eq!(
+            visible(&known),
+            [
+                (FindingKind::MissingPayment, Severity::Warning),
+                (FindingKind::MissingPayment, Severity::Warning)
+            ]
+        );
+        assert!(
+            data_horizon(&data_until(&txns, "2026-12-18"), date("2026-12-18"), &cfg)
+                .line()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_horizon_is_the_account_of_the_series() {
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-12-18");
+        let missing = |txns: &[Transaction]| {
+            findings(txns, as_of, &cfg)
+                .iter()
+                .filter(|f| f.kind == FindingKind::MissingPayment)
+                .count()
+        };
+        // The debits run on account A, whose data ends on 2026-12-02; the
+        // newer bookings of account B say nothing about them.
+        let debits = on_account(two_debits_on_the_fifth(), "A");
+        let mut txns = data_until(
+            &on_account(data_until(&debits, "2026-12-02"), "A"),
+            "2026-12-17",
+        );
+        if let Some(fee) = txns.last_mut() {
+            fee.account = "B".into();
+        }
+        assert_eq!(missing(&txns), 0);
+        let h = data_horizon(&txns, as_of, &cfg);
+        assert_eq!(h.data_ends, Some(date("2026-12-17")));
+        assert_eq!(
+            h.line().as_deref(),
+            Some(
+                "bank data ends 2026-12-17 (on some accounts 2026-12-02); 2 payments expected since then cannot be checked."
+            )
+        );
+        // A lag shorter than a month plus grace is no stale account.
+        assert!(
+            !findings(&txns, as_of, &cfg)
+                .iter()
+                .any(|f| f.kind == FindingKind::StaleAccount)
+        );
+        // Account A's own data reaching the 17th makes them missing.
+        let a_known = on_account(data_until(&debits, "2026-12-17"), "A");
+        assert_eq!(missing(&a_known), 2);
+        // Bookings that name no account: the store's newest booking counts.
+        let unnamed = on_account(data_until(&two_debits_on_the_fifth(), "2026-12-17"), "");
+        assert_eq!(missing(&unnamed), 2);
+        // Transfers the person makes on account A: the store's newest
+        // booking counts, whichever account it is on.
+        let mut sent = txns.clone();
+        for t in sent.iter_mut().filter(|t| t.account == "A") {
+            t.kind = TxKind::StandingOrder;
+        }
+        assert_eq!(missing(&sent), 2);
+        let mut one = data_horizon(&txns, as_of, &cfg);
+        one.unchecked_count = 1;
+        assert_eq!(
+            one.line().as_deref(),
+            Some(
+                "bank data ends 2026-12-17 (on some accounts 2026-12-02); 1 payment expected since then cannot be checked."
+            )
+        );
+        // An empty store: no horizon, nothing to say.
+        let empty = data_horizon(&[], as_of, &cfg);
+        assert_eq!(empty.data_ends, None);
+        assert!(empty.unchecked.is_empty() && empty.line().is_none());
+    }
+
+    /// Four accounts as of late 2026:
+    /// - "G" (Girokonto): a salary to 2026-11 and an account fee on
+    ///   2026-12-17, the store's newest booking;
+    /// - "A" (Altes Konto, newest booking 2026-10-02): a rent by standing
+    ///   order and a gym debit to 2026-10, never set up on G (a bank
+    ///   switch), and a quarterly insurance debit to 2026-07;
+    /// - "K" (Kreditkarte): a card subscription, the account's only series,
+    ///   to 2026-09;
+    /// - an account without a name: twelve monthly direct debits, all of
+    ///   2025, then nothing.
+    fn four_accounts() -> Vec<Transaction> {
+        let mut all = Vec::new();
+        let salary = with_kind(
+            series(
+                &refs(&monthly(2026, 1, 28, 11)),
+                310_000,
+                "Musterwerk Technik GmbH",
+                "DE00123400000000000010",
+            ),
+            TxKind::Transfer,
+        );
+        all.extend(named(data_until(&salary, "2026-12-17"), "G", "Girokonto"));
+        let mut old = with_kind(
+            series(
+                &refs(&monthly(2026, 1, 1, 10)),
+                -95_000,
+                "Vermietung Beispielhof",
+                "DE00123400000000000011",
+            ),
+            TxKind::StandingOrder,
+        );
+        old.extend(series(
+            &refs(&monthly(2026, 1, 2, 10)),
+            -4_990,
+            "Beispiel Fitness GmbH",
+            "DE00123400000000000012",
+        ));
+        old.extend(series(
+            &["2025-10-15", "2026-01-15", "2026-04-15", "2026-07-15"],
+            -18_000,
+            "Muster Versicherung AG",
+            "DE00123400000000000013",
+        ));
+        all.extend(named(old, "A", "Altes Konto"));
+        let card: Vec<Transaction> = monthly(2026, 1, 14, 9)
+            .iter()
+            .map(|d| tx(d, -1_299, "Streamwelt", None, ""))
+            .collect();
+        all.extend(named(card, "K", "Kreditkarte"));
+        for (i, name) in [
+            "Versorger Alpha",
+            "Versorger Beta",
+            "Versorger Gamma",
+            "Versorger Delta",
+            "Versorger Epsilon",
+            "Versorger Zeta",
+            "Versorger Eta",
+            "Versorger Theta",
+            "Versorger Iota",
+            "Versorger Kappa",
+            "Versorger Lambda",
+            "Versorger My",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let iban = format!("DE001234000000000001{i:02}");
+            let dates = monthly(2025, 1, 3, 12);
+            all.extend(on_account(
+                series(&refs(&dates), -2_000 - 100 * i as i64, name, &iban),
+                DEAD_ACCOUNT,
+            ));
+        }
+        all
+    }
+
+    /// The identifier of the account without a name in [`four_accounts`].
+    const DEAD_ACCOUNT: &str = "DE00999900001234567890";
+
+    /// `txns` on `account`, named `name` in the export.
+    fn named(txns: Vec<Transaction>, account: &str, name: &str) -> Vec<Transaction> {
+        let mut txns = on_account(txns, account);
+        for t in &mut txns {
+            t.account_name = Some(name.into());
+        }
+        txns
+    }
+
+    fn ack(id: &str) -> Acknowledgement {
+        Acknowledgement {
+            finding_id: id.into(),
+            note: Some("closed".into()),
+            acknowledged_at: "2026-12-18T09:00:00Z".into(),
+        }
+    }
+
+    #[test]
+    fn accounts_that_lag_the_store() {
+        let cfg = FindingsConfig::default();
+        let txns = four_accounts();
+        let list = findings(&txns, date("2026-12-18"), &cfg);
+        let of = |list: &[Finding], kind: FindingKind| -> Vec<Finding> {
+            list.iter().filter(|f| f.kind == kind).cloned().collect()
+        };
+        // The bank switch: the rent is the person's own payment, so the
+        // store's newest booking counts and it has stopped. Its own account
+        // has no data for those months, so it is a warning that says so.
+        let stopped = of(&list, FindingKind::StoppedSeries);
+        assert_eq!(stopped.len(), 1, "{list:#?}");
+        assert_eq!(stopped[0].counterparty, "Vermietung Beispielhof");
+        assert_eq!(stopped[0].severity, Severity::Warning);
+        assert_eq!(stopped[0].outstanding_count, Some(2));
+        assert!(
+            stopped[0].message.ends_with(
+                " Account Altes Konto has no data since 2026-10-02: import a newer export to confirm."
+            ),
+            "{}",
+            stopped[0].message
+        );
+        // One finding per lagging account, naming every series on it and
+        // never the account number.
+        let stale = of(&list, FindingKind::StaleAccount);
+        let messages: Vec<&str> = stale.iter().map(|f| f.message.as_str()).collect();
+        assert_eq!(
+            messages,
+            [
+                "account Altes Konto: no bookings since 2026-10-02; 3 expected payments cannot be checked: Muster Versicherung AG, Beispiel Fitness GmbH. None of them was booked on any other account since, so they may have stopped. Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data.",
+                "account Kreditkarte: no bookings since 2026-09-14; 2 expected payments cannot be checked: Streamwelt. It was not booked on any other account since, so it may have stopped. Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data.",
+                "account ending 7890: no bookings since 2025-12-03; 144 expected payments cannot be checked: Versorger Alpha, Versorger Beta, Versorger Delta, Versorger Epsilon, Versorger Eta, Versorger Gamma, Versorger Iota, Versorger Kappa, Versorger Lambda, Versorger My and 2 more. None of them was booked on any other account since, so they may have stopped. Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data.",
+            ]
+        );
+        assert!(
+            stale
+                .iter()
+                .all(|f| f.severity == Severity::Warning && !f.historic)
+        );
+        // The id hashes the account identifier: the number is in no field.
+        assert_eq!(stale[1].series_id, account_series_id("K"));
+        assert_eq!(
+            stale[1].id,
+            finding_id(
+                &account_series_id("K"),
+                FindingKind::StaleAccount,
+                "2026-09-14"
+            )
+        );
+        let dead = format!("{:?}", stale[2]);
+        assert!(!dead.contains("1234567890"), "{dead}");
+        assert_eq!(stale[2].counterparty, "account ending 7890");
+        // Nothing else: no missing payment for the debits on lagging
+        // accounts, and the quarterly insurance (which alone would not lag)
+        // is not counted again in the horizon.
+        assert_eq!(list.len(), 4, "{list:#?}");
+        let h = data_horizon(&txns, date("2026-12-18"), &cfg);
+        assert_eq!(h.unchecked_count, 0, "{h:#?}");
+        assert!(h.line().is_none());
+        // A month later the ids stay, the counts grow.
+        let later = findings(&txns, date("2027-01-20"), &cfg);
+        let again = of(&later, FindingKind::StaleAccount);
+        assert_eq!(again.len(), 3);
+        assert_eq!(again[1].id, stale[1].id);
+        assert_eq!(again[1].outstanding_count, Some(3));
+    }
+
+    #[test]
+    fn an_account_acknowledged_as_closed_is_checked_against_the_store() {
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-12-18");
+        let txns = four_accounts();
+        let detection = crate::detect_series(&txns);
+        let open = findings(&txns, as_of, &cfg);
+        let old = open
+            .iter()
+            .find(|f| {
+                f.kind == FindingKind::StaleAccount && f.counterparty == "account Altes Konto"
+            })
+            .unwrap();
+        let acks = [ack(&old.id)];
+        let list = findings_with(&txns, &detection, as_of, &cfg, &acks);
+        // The account's finding stays, acknowledged; the gym debit that never
+        // moved to another account is now reported as stopped, the insurance
+        // as missing, and the rent is an alert again without the note.
+        let closed = list.iter().find(|f| f.id == old.id).unwrap();
+        assert!(closed.acknowledged.is_some() && !closed.is_default_visible());
+        let shown: Vec<(FindingKind, Severity, &str)> = list
+            .iter()
+            .filter(|f| f.is_default_visible() && f.kind != FindingKind::StaleAccount)
+            .map(|f| (f.kind, f.severity, f.counterparty.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                (
+                    FindingKind::StoppedSeries,
+                    Severity::Alert,
+                    "Vermietung Beispielhof"
+                ),
+                (
+                    FindingKind::MissingPayment,
+                    Severity::Warning,
+                    "Muster Versicherung AG"
+                ),
+                (
+                    FindingKind::StoppedSeries,
+                    Severity::Warning,
+                    "Beispiel Fitness GmbH"
+                ),
+            ],
+            "{list:#?}"
+        );
+        assert!(!list.iter().any(|f| f.message.contains("has no data since")));
+        // Nothing of that account is unchecked any more.
+        let h = data_horizon_with(&txns, &detection, as_of, &cfg, &acks);
+        assert_eq!(h.unchecked_count, 0);
+        // A newer export for the account moves its data end: a new finding,
+        // and the old acknowledgement no longer closes the account.
+        let mut newer = txns.clone();
+        newer.extend(named(
+            series(
+                &["2026-11-02"],
+                -4_990,
+                "Beispiel Fitness GmbH",
+                "DE00123400000000000012",
+            ),
+            "A",
+            "Altes Konto",
+        ));
+        let detection = crate::detect_series(&newer);
+        let list = findings_with(&newer, &detection, as_of, &cfg, &acks);
+        let stale: Vec<&Finding> = list
+            .iter()
+            .filter(|f| {
+                f.kind == FindingKind::StaleAccount && f.counterparty == "account Altes Konto"
+            })
+            .collect();
+        assert_eq!(stale.len(), 1, "{list:#?}");
+        assert_ne!(stale[0].id, old.id);
+        assert!(stale[0].acknowledged.is_none());
+        assert!(
+            !list
+                .iter()
+                .any(|f| f.counterparty == "Beispiel Fitness GmbH"
+                    && f.kind == FindingKind::StoppedSeries)
+        );
+        // Bookings after `as_of`: detected again, same result.
+        let mut future = txns.clone();
+        future.extend(data_until(&[], "2027-02-01"));
+        assert_eq!(
+            findings_with(&future, &crate::detect_series(&future), as_of, &cfg, &acks),
+            findings_with(&txns, &crate::detect_series(&txns), as_of, &cfg, &acks)
+        );
+        assert_eq!(
+            data_horizon_with(&future, &crate::detect_series(&future), as_of, &cfg, &acks),
+            data_horizon_with(&txns, &crate::detect_series(&txns), as_of, &cfg, &acks)
+        );
+    }
+
+    #[test]
+    fn a_rent_from_an_account_imported_rarely_is_a_warning() {
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-11-15");
+        // Rent by standing order from a joint account last imported on
+        // 2026-09-30; the main account reaches 2026-11-14.
+        let rent = with_kind(
+            series(
+                &refs(&monthly(2026, 1, 1, 9)),
+                -120_000,
+                "Vermietung Beispielhof",
+                "DE00123400000000000011",
+            ),
+            TxKind::StandingOrder,
+        );
+        let mut txns = named(data_until(&rent, "2026-09-30"), "J", "Gemeinschaftskonto");
+        txns.extend(on_account(data_until(&[], "2026-11-14"), "G"));
+        let list = findings(&txns, as_of, &cfg);
+        let f = list
+            .iter()
+            .find(|f| f.counterparty == "Vermietung Beispielhof")
+            .unwrap();
+        assert_eq!(f.kind, FindingKind::StoppedSeries);
+        assert_eq!(f.severity, Severity::Warning);
+        assert!(
+            f.message.ends_with(
+                " Account Gemeinschaftskonto has no data since 2026-09-30: import a newer export to confirm."
+            ),
+            "{}",
+            f.message
+        );
+        // With the joint account's data reaching mid-November the rent really
+        // stopped: an alert, without the note.
+        let fresh = named(data_until(&rent, "2026-11-14"), "J", "Gemeinschaftskonto");
+        let list = findings(&fresh, as_of, &cfg);
+        let f = list
+            .iter()
+            .find(|f| f.counterparty == "Vermietung Beispielhof")
+            .unwrap();
+        assert_eq!(f.severity, Severity::Alert);
+        assert!(!f.message.contains("has no data since"));
+    }
+
+    #[test]
+    fn unknown_and_mixed_labels_use_the_store() {
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-12-18");
+        // Monthly debits on account X, whose data ends on 2026-10-30, under
+        // a label the profile does not map, or under mixed labels.
+        let dates = monthly(2026, 1, 5, 10);
+        let unknown = with_kind(
+            series(&refs(&dates), -24_900, "Beispiel Kredit AG", IBAN),
+            TxKind::Other,
+        );
+        let mut mixed = series(&refs(&dates), -24_900, "Beispiel Kredit AG", IBAN);
+        for (i, t) in mixed.iter_mut().enumerate() {
+            t.kind = if i % 2 == 0 {
+                TxKind::StandingOrder
+            } else {
+                TxKind::DirectDebit
+            };
+        }
+        for txns in [unknown, mixed] {
+            let mut all = on_account(data_until(&txns, "2026-10-30"), "X");
+            all.extend(on_account(data_until(&[], "2026-12-17"), "G"));
+            let list = findings(&all, as_of, &cfg);
+            assert!(
+                !list.iter().any(|f| f.kind == FindingKind::StaleAccount),
+                "{list:#?}"
+            );
+            let f = list
+                .iter()
+                .find(|f| f.counterparty == "Beispiel Kredit AG")
+                .unwrap();
+            assert_eq!(f.initiator, Some(Initiator::Unknown));
+            assert_eq!(f.kind, FindingKind::StoppedSeries);
+            assert_eq!(f.severity, Severity::Warning);
+            assert!(
+                f.message.ends_with(
+                    " Account ending X has no data since 2026-10-30: import a newer export to confirm."
+                ),
+                "{}",
+                f.message
+            );
+        }
+    }
+
+    #[test]
+    fn the_newest_gap_counts_older_ones_while_still_recent() {
+        // Rent skipped in February and again in October; asked on
+        // 2026-11-20, three weeks after payments resumed.
+        let dates: Vec<String> = monthly(2025, 12, 1, 12)
+            .into_iter()
+            .filter(|d| !d.starts_with("2026-02") && !d.starts_with("2026-10"))
+            .collect();
+        let rent = transfers(&refs(&dates), -95_000, "Vermietung Beispielhof");
+        let list = run(&rent, "2026-11-20");
+        assert_eq!(
+            gaps_in(&list),
+            [(Severity::Warning, false), (Severity::Warning, true)]
+        );
+        let newest = &list[0];
+        assert_eq!(newest.expected_date, Some(date("2026-10-01")));
+        assert!(
+            newest
+                .message
+                .ends_with("payments resumed on 2026-11-02. 1 earlier gap of this series had no catch-up either."),
+            "{}",
+            newest.message
+        );
+    }
+
+    #[test]
+    fn accounts_are_shown_by_name_or_last_four() {
+        assert_eq!(account_label("DE00999900001234567890"), "ending 7890");
+        assert_eq!(account_label(" 1234 "), "ending 1234");
+        assert_eq!(account_label("X"), "ending X");
+        let id = account_series_id("DE00999900001234567890");
+        assert!(id.starts_with("account:") && id.len() == "account:".len() + 16);
+        assert!(!id.contains("7890"));
+        assert_ne!(id, account_series_id("DE00999900001234567891"));
+    }
+
+    #[test]
+    fn a_stopped_series_expects_nothing_further() {
+        // Two payments missed before the data ends: a stopped series, and
+        // the payments after the data ends are not counted as unchecked.
+        let cfg = FindingsConfig::default();
+        let dates = monthly(2026, 1, 5, 9);
+        let txns = data_until(
+            &series(&refs(&dates), -24_900, "Beispiel Kredit AG", IBAN),
+            "2026-12-02",
+        );
+        let list = findings(&txns, date("2027-02-15"), &cfg);
+        assert!(list.iter().any(|f| f.kind == FindingKind::StoppedSeries));
+        assert!(
+            data_horizon(&txns, date("2027-02-15"), &cfg)
+                .unchecked
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1338,7 +2815,8 @@ mod tests {
 
     /// Stopped-series findings for `txns` as of `day`: (historic) or none.
     fn stopped_at(txns: &[Transaction], day: Date) -> Option<bool> {
-        findings(txns, day, &FindingsConfig::default())
+        let txns = data_until(txns, &day.to_string());
+        findings(&txns, day, &FindingsConfig::default())
             .iter()
             .find(|f| f.kind == FindingKind::StoppedSeries)
             .map(|f| f.historic)
@@ -2107,16 +3585,26 @@ mod tests {
     fn series_findings_and_names() {
         let dates = monthly(2026, 8, 20, 4);
         let det = crate::recurring::detect_series(&series(&refs(&dates), -299, "W", IBAN));
-        let list = series_findings(
-            &det.series[0],
-            date("2026-12-04"),
-            &FindingsConfig::default(),
-        );
+        let cfg = FindingsConfig::default();
+        let s = &det.series[0];
+        let list = series_findings(s, date("2026-12-04"), date("2026-12-04"), &cfg);
         assert_eq!(list.len(), 1);
+        // Two due dates passed by the clock, none before the end of the data.
+        let late = date("2027-01-31");
+        let stopped = |known: &str| {
+            series_findings(s, late, date(known), &cfg)
+                .iter()
+                .any(|f| f.kind == FindingKind::StoppedSeries)
+        };
+        assert!(!stopped("2026-11-20"));
+        assert!(stopped("2027-01-31"));
+        // A horizon after `as_of` counts as `as_of`.
+        assert!(stopped("2027-12-31"));
         assert_eq!(FindingKind::ScheduleChanged.as_str(), "schedule_changed");
         assert_eq!(FindingKind::StoppedSeries.as_str(), "stopped_series");
         assert_eq!(FindingKind::UnusualCharge.as_str(), "unusual_charge");
-        assert_eq!(FindingKind::ALL.len(), 8);
+        assert_eq!(FindingKind::ALL.len(), 9);
+        assert_eq!(FindingKind::StaleAccount.as_str(), "stale_account");
         assert_eq!(FindingKind::ReturnedDebit.as_str(), "returned_debit");
         assert_eq!(Severity::parse("warning"), Some(Severity::Warning));
         assert_eq!(Severity::parse("loud"), None);

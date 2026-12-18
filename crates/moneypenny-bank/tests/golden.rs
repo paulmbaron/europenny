@@ -66,7 +66,7 @@ fn golden_text(txns: &[Transaction], dates: &[&str]) -> String {
         let list = findings(txns, as_of, &FindingsConfig::default());
         // Reusing the detection of all bookings gives the same findings.
         assert!(
-            findings_with(txns, &detection, as_of, &FindingsConfig::default()) == list,
+            findings_with(txns, &detection, as_of, &FindingsConfig::default(), &[]) == list,
             "findings_with differs as of {d}"
         );
         for f in list {

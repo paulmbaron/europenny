@@ -2,6 +2,7 @@
 //! cache that keeps bank data between calls.
 
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
@@ -9,8 +10,8 @@ use std::time::SystemTime;
 
 use chrono::NaiveDate;
 use moneypenny_bank::{
-    Date, Detection, Finding, FindingsConfig, ImportRecord, Store, Transaction,
-    apply_acknowledgements, detect_series, findings_with,
+    Acknowledgement, DataHorizon, Date, Detection, Finding, FindingsConfig, ImportRecord, Store,
+    Transaction, data_horizon_with, detect_series, findings_with,
 };
 use moneypenny_facts::{Config, FactBase};
 
@@ -182,19 +183,48 @@ struct StoreKey {
 /// Most `as_of` dates whose findings are kept at once.
 const MAX_CACHED_DATES: usize = 16;
 
+/// A cache key: the date asked about and a fingerprint of the
+/// acknowledgements the result was computed with.
+type Key = (Date, u64);
+
 /// The bookings of the store with their series and findings, computed when
 /// first asked for and then kept until the store changes.
 #[derive(Debug, Default)]
 pub(crate) struct BankData {
     pub txns: Vec<Transaction>,
     detection: OnceLock<Detection>,
-    /// Findings per `as_of`, before acknowledgements are applied.
-    findings: Mutex<HashMap<Date, Arc<Vec<Finding>>>>,
+    /// Findings with acknowledgements applied, per `as_of` and
+    /// acknowledgements (they decide which accounts are closed).
+    findings: Mutex<HashMap<Key, Arc<Vec<Finding>>>>,
+    /// Where the data ends, keyed the same way.
+    horizons: Mutex<HashMap<Key, Arc<DataHorizon>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     // A panic in another call must not stop this one; the data stays valid.
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The key for `as_of` and `acks`.
+fn key(as_of: Date, acks: &[Acknowledgement]) -> Key {
+    let mut h = DefaultHasher::new();
+    acks.hash(&mut h);
+    (as_of, h.finish())
+}
+
+/// The value cached under `key`, or `make()` stored under it; the map is
+/// emptied when it holds [`MAX_CACHED_DATES`] entries.
+fn cached<T>(map: &Mutex<HashMap<Key, Arc<T>>>, key: Key, make: impl FnOnce() -> T) -> Arc<T> {
+    if let Some(found) = lock(map).get(&key) {
+        return Arc::clone(found);
+    }
+    let value = Arc::new(make());
+    let mut map = lock(map);
+    if map.len() >= MAX_CACHED_DATES {
+        map.clear();
+    }
+    map.insert(key, Arc::clone(&value));
+    value
 }
 
 impl BankData {
@@ -215,31 +245,45 @@ impl BankData {
         self.txns.iter().map(|t| t.booking_date).max()
     }
 
-    /// All findings as of a date (historic included), without
-    /// acknowledgements. Uses the series of [`BankData::detection`] when no
-    /// booking lies after `as_of`.
-    pub fn raw_findings(&self, as_of: Date) -> Arc<Vec<Finding>> {
-        if let Some(found) = lock(&self.findings).get(&as_of) {
-            return Arc::clone(found);
-        }
-        let list = Arc::new(findings_with(
-            &self.txns,
-            self.detection(),
-            as_of,
-            &FindingsConfig::default(),
-        ));
-        let mut map = lock(&self.findings);
-        if map.len() >= MAX_CACHED_DATES {
-            map.clear();
-        }
-        map.insert(as_of, Arc::clone(&list));
-        list
+    /// All findings as of a date (historic included), with `acks` applied:
+    /// an acknowledged `stale_account` closes its account. Uses the series of
+    /// [`BankData::detection`] when no booking lies after `as_of`.
+    pub fn findings(&self, as_of: Date, acks: &[Acknowledgement]) -> Arc<Vec<Finding>> {
+        cached(&self.findings, key(as_of, acks), || {
+            findings_with(
+                &self.txns,
+                self.detection(),
+                as_of,
+                &FindingsConfig::default(),
+                acks,
+            )
+        })
+    }
+
+    /// Where the bank data ends as of a date and what it cannot check, under
+    /// the same conditions as [`BankData::findings`].
+    pub fn horizon(&self, as_of: Date, acks: &[Acknowledgement]) -> Arc<DataHorizon> {
+        cached(&self.horizons, key(as_of, acks), || {
+            data_horizon_with(
+                &self.txns,
+                self.detection(),
+                as_of,
+                &FindingsConfig::default(),
+                acks,
+            )
+        })
     }
 
     /// Whether findings for `as_of` are already computed.
     #[cfg(test)]
     pub fn has_findings(&self, as_of: Date) -> bool {
-        lock(&self.findings).contains_key(&as_of)
+        lock(&self.findings).keys().any(|k| k.0 == as_of)
+    }
+
+    /// Whether the horizon for `as_of` is already computed.
+    #[cfg(test)]
+    pub fn has_horizon(&self, as_of: Date) -> bool {
+        lock(&self.horizons).keys().any(|k| k.0 == as_of)
     }
 }
 
@@ -312,16 +356,26 @@ impl Bank {
             .max_by(|a, b| a.imported_at.cmp(&b.imported_at)))
     }
 
-    /// All findings as of a date (historic and acknowledged included), with
-    /// acknowledgements applied.
-    pub fn findings(&self, as_of: Date) -> Result<Vec<Finding>, String> {
-        let mut list = self.data.raw_findings(as_of).as_ref().clone();
-        let acks = self
-            .store
+    /// The acknowledgements in the store, read on every call.
+    fn acknowledgements(&self) -> Result<Vec<Acknowledgement>, String> {
+        self.store
             .acknowledgements()
-            .map_err(|e| format!("bank store: {e}"))?;
-        apply_acknowledgements(&mut list, &acks);
-        Ok(list)
+            .map_err(|e| format!("bank store: {e}"))
+    }
+
+    /// All findings as of a date (historic and acknowledged included), with
+    /// acknowledgements applied; an acknowledged `stale_account` closes its
+    /// account.
+    pub fn findings(&self, as_of: Date) -> Result<Vec<Finding>, String> {
+        let acks = self.acknowledgements()?;
+        Ok(self.data.findings(as_of, &acks).as_ref().clone())
+    }
+
+    /// Where the bank data ends as of a date and what it cannot check, with
+    /// the store's acknowledgements.
+    pub fn horizon(&self, as_of: Date) -> Result<Arc<DataHorizon>, String> {
+        let acks = self.acknowledgements()?;
+        Ok(self.data.horizon(as_of, &acks))
     }
 }
 
@@ -644,8 +698,8 @@ mod tests {
             BankState::Open(b) => b.txns().to_vec(),
             BankState::Missing(_) => panic!("store expected"),
         });
-        let early = data.raw_findings(Date::parse_iso("2026-03-01").unwrap());
-        let late = data.raw_findings(Date::parse_iso("2026-12-04").unwrap());
+        let early = data.findings(Date::parse_iso("2026-03-01").unwrap(), &[]);
+        let late = data.findings(Date::parse_iso("2026-12-04").unwrap(), &[]);
         assert_ne!(early, late);
         assert_eq!(
             *early,
@@ -656,6 +710,42 @@ mod tests {
             )
         );
         assert!(!data.detection().series.is_empty());
+    }
+
+    #[test]
+    fn the_horizon_is_cached_and_equals_the_library() {
+        let data = BankData::new(match env().ctx().bank().unwrap() {
+            BankState::Open(b) => b.txns().to_vec(),
+            BankState::Missing(_) => panic!("store expected"),
+        });
+        let cfg = FindingsConfig::default();
+        for as_of in ["2026-03-01", "2027-01-15"] {
+            let as_of = Date::parse_iso(as_of).unwrap();
+            assert!(!data.has_horizon(as_of));
+            let h = data.horizon(as_of, &[]);
+            assert!(data.has_horizon(as_of));
+            assert!(Arc::ptr_eq(&h, &data.horizon(as_of, &[])));
+            assert_eq!(*h, moneypenny_bank::data_horizon(&data.txns, as_of, &cfg));
+        }
+        let late = data.horizon(Date::parse_iso("2027-01-15").unwrap(), &[]);
+        assert_eq!(
+            late.data_ends.map(|d| d.to_string()).as_deref(),
+            Some("2026-11-30")
+        );
+        assert!(late.line().is_some());
+        // Other acknowledgements are another entry: they decide which
+        // accounts are closed.
+        let as_of = Date::parse_iso("2026-12-04").unwrap();
+        let plain = data.findings(as_of, &[]);
+        let ack = Acknowledgement {
+            finding_id: plain[0].ack_key.clone(),
+            note: None,
+            acknowledged_at: "2026-12-04T09:00:00Z".into(),
+        };
+        let acked = data.findings(as_of, std::slice::from_ref(&ack));
+        assert!(!Arc::ptr_eq(&plain, &acked));
+        assert!(plain[0].acknowledged.is_none() && acked[0].acknowledged.is_some());
+        assert!(Arc::ptr_eq(&acked, &data.findings(as_of, &[ack])));
     }
 
     #[test]

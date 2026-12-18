@@ -8,9 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use moneypenny_bank::{
-    BUILTIN_PROFILES, CounterpartyQuery, Date, Detection, Direction, Finding, FindingKind,
-    FindingsConfig, ImportReport, Profile, Severity, Store, apply_acknowledgements,
-    counterparty_report, detect_series, findings, format_minor, parse_csv,
+    BUILTIN_PROFILES, CounterpartyQuery, DataHorizon, Date, Detection, Direction, Finding,
+    FindingKind, FindingsConfig, ImportReport, Profile, Severity, Store, Transaction,
+    counterparty_report, data_horizon_with, detect_series, findings_with, format_minor, parse_csv,
 };
 use serde_json::{Value, json};
 
@@ -249,15 +249,22 @@ fn money(minor: i64) -> String {
     format_minor(minor, 2)
 }
 
-/// All findings as of a date, with acknowledgements applied.
-fn all_findings(store: &Store, as_of: Date) -> Result<Vec<Finding>> {
-    let mut list = findings(
-        &store.transactions(None, None)?,
-        as_of,
-        &FindingsConfig::default(),
-    );
-    apply_acknowledgements(&mut list, &store.acknowledgements()?);
-    Ok(list)
+/// All findings as of a date, with acknowledgements applied (an acknowledged
+/// `stale_account` closes the account), and where the bank data ends as of
+/// that date. Series are detected once for both.
+fn all_findings(store: &Store, as_of: Date) -> Result<(Vec<Finding>, DataHorizon)> {
+    let txns: Vec<Transaction> = store
+        .transactions(None, None)?
+        .into_iter()
+        .filter(|t| t.booking_date <= as_of)
+        .collect();
+    let detection = detect_series(&txns);
+    let cfg = FindingsConfig::default();
+    let acks = store.acknowledgements()?;
+    Ok((
+        findings_with(&txns, &detection, as_of, &cfg, &acks),
+        data_horizon_with(&txns, &detection, as_of, &cfg, &acks),
+    ))
 }
 
 /// The one id among `ids` that starts with `prefix`.
@@ -346,12 +353,12 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 None => today,
             };
             let store = open_existing(&db)?;
-            let list = all_findings(&store, as_of)?;
+            let (list, horizon) = all_findings(&store, as_of)?;
             let shown: Vec<&Finding> = list
                 .iter()
                 .filter(|f| all || ((include_history || !f.historic) && f.acknowledged.is_none()))
                 .collect();
-            print_findings(&list, &shown, as_of, json, out)?;
+            print_findings(&list, &shown, &horizon, json, out)?;
             let fail = fail_on.is_some_and(|min| shown.iter().any(|f| f.severity >= min));
             Ok(i32::from(fail))
         }
@@ -366,7 +373,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 None => today,
             };
             let store = open_existing(&db)?;
-            let list = all_findings(&store, as_of)?;
+            let (list, _) = all_findings(&store, as_of)?;
             let full = resolve_prefix(&id, list.iter().map(|f| f.id.as_str()))?;
             let Some(f) = list.iter().find(|f| f.id == full) else {
                 bail!("no finding {full}");
@@ -598,10 +605,11 @@ fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()>
 fn print_findings(
     all: &[Finding],
     shown: &[&Finding],
-    as_of: Date,
+    horizon: &DataHorizon,
     json: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let as_of = horizon.as_of;
     let historic = all
         .iter()
         .filter(|f| f.historic && f.acknowledged.is_none())
@@ -614,6 +622,7 @@ fn print_findings(
             "not_shown": all.len() - shown.len(),
             "historic": historic,
             "acknowledged": acknowledged,
+            "horizon": horizon,
         });
         writeln!(out, "{}", serde_json::to_string_pretty(&value)?)?;
         return Ok(());
@@ -627,6 +636,9 @@ fn print_findings(
         )?;
     }
     writeln!(out)?;
+    if let Some(line) = horizon.line() {
+        writeln!(out, "  {line}")?;
+    }
     let shown_ids: Vec<&str> = shown.iter().map(|f| f.id.as_str()).collect();
     for kind in FindingKind::ALL {
         let n = all
@@ -719,6 +731,68 @@ mod tests {
                 db,
             ]),
         )
+    }
+
+    #[test]
+    fn a_closed_account_is_acknowledged_and_its_debits_checked() {
+        let db = temp_db("stale");
+        import_both(&db);
+        // A second account without a name, last exported with September: a
+        // gym debit on the 5th that was never moved to the main account.
+        let csv = db.with_file_name("old-account.csv");
+        let mut text = String::from(
+            "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung\n",
+        );
+        for m in 1..=9 {
+            text.push_str(&format!(
+                "SEPA-Lastschrift,05.{m:02}.2026,,\"-24,00 €\",Beispiel Turnhalle e.V.,DE00454500000000000045,TESTDEFFXXX,Beitrag {m:02}/2026,,1111222233,,Freizeit,Sport,\n"
+            ));
+        }
+        std::fs::write(&csv, text).unwrap();
+        let db = db.to_str().unwrap();
+        let imported = exec(&[
+            "import",
+            csv.to_str().unwrap(),
+            "--profile",
+            "c24",
+            "--db",
+            db,
+        ]);
+        let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
+        let line = text
+            .lines()
+            .find(|l| l.contains("stale_account"))
+            .unwrap_or_default();
+        assert!(
+            line.ends_with(
+                "account ending 2233: no bookings since 2026-09-05; 2 expected payments cannot be checked: Beispiel Turnhalle e.V. It was not booked on any other account since, so it may have stopped. Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data."
+            ),
+            "{imported}\n{text}"
+        );
+        assert!(!text.contains("1111222233"), "{text}");
+        assert!(
+            !text.contains("stopped_series   Beispiel Turnhalle"),
+            "{imported}\n{text}"
+        );
+        // Acknowledged as closed: the debit is checked against the main
+        // account's data and reported as stopped.
+        let prefix = line.get(..SHORT_ID).unwrap_or_default();
+        exec(&[
+            "ack",
+            prefix,
+            "--db",
+            db,
+            "--as-of",
+            "2026-12-04",
+            "--note",
+            "closed",
+        ]);
+        let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
+        assert!(!text.contains("stale_account"), "{text}");
+        assert!(
+            text.contains("WARNING  stopped_series    Beispiel Turnhalle e.V. has not collected"),
+            "{text}"
+        );
     }
 
     #[test]
@@ -835,15 +909,39 @@ mod tests {
         assert!(hist.contains("[history]"), "{hist}");
         assert!(!hist.contains("in history:"), "{hist}");
         // The default view says what the history holds, one kind per line.
+        // The skipped rent and lease months that nothing made up are
+        // current, not history: the rent as a warning, the lease as info.
         let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
         assert!(
-            text.contains("\n  in history: 2 missing_payment\n"),
+            text.starts_with(
+                "Findings as of 2026-12-04: 4 (3 not shown: 3 in history, 0 acknowledged; --all shows them)\n  in history: 1 stopped_series\n  in history: 1 amount_change\n  in history: 1 duplicate_payment\n"
+            ),
+            "{text}"
+        );
+        assert!(!text.contains("missing_payment\n"), "{text}");
+        assert!(
+            text.contains("WARNING  missing_payment   Vermietung Lindenhof GbR"),
             "{text}"
         );
         assert!(
-            text.contains("\n  in history: 1 duplicate_payment\n"),
+            text.contains("INFO     missing_payment   Beispiel Auto Leasing GmbH"),
             "{text}"
         );
+        // The data ends on 2026-11-30: a month later the payments due since
+        // are not missing, they cannot be checked, and the output says so.
+        let text = exec(&["findings", "--db", db, "--as-of", "2027-01-15"]);
+        assert!(!text.contains("ALERT"), "{text}");
+        let second = text.lines().nth(1).unwrap_or_default();
+        assert_eq!(
+            second,
+            "  bank data ends 2026-11-30; 12 payments expected since then cannot be checked.",
+            "{text}"
+        );
+        let json = exec(&["findings", "--db", db, "--as-of", "2027-01-15", "--json"]);
+        let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(v["horizon"]["data_ends"], "2026-11-30");
+        assert_eq!(v["horizon"]["unchecked_count"], 12);
+        assert_eq!(v["horizon"]["unchecked"].as_array().unwrap().len(), 5);
     }
 
     #[test]
