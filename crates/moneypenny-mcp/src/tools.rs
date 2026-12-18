@@ -243,7 +243,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search",
-            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body) and bank payees. All words must match within one item; ranked by hits, then recency.",
+            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body) and bank bookings (payee, purpose, category), grouped by payee (a purpose or category hit shows the latest matching text, count, date range and sum). All words must match within one item (a sheet or a booking); ranked by hits, then recency.",
             input_schema: schema(
                 json!({
                     "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Words, case-insensitive; ä and ae, ö and oe, ü and ue, ß and ss match each other."},

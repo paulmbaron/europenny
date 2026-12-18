@@ -136,7 +136,10 @@
 //! When every sheet of the subject that is not superseded is `closed` and a
 //! strongly linked series has not lapsed, one line notes that the payee
 //! still books (`note: the subject is marked closed, but this payee last
-//! collected on <date>`); nothing more is claimed.
+//! collected on <date>`); nothing more is claimed. Such a subject projects
+//! no next payment: the series line ends at `last <date>` (or, when it has
+//! lapsed, `no booking since <date>` without a due date) and the JSON has
+//! no `next_due`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -217,7 +220,10 @@ pub(crate) struct SeriesView {
     pub class: &'static str,
     pub initiator: &'static str,
     pub last_date: String,
-    pub next_due: String,
+    /// The projected next booking; `None` on a closed subject, which
+    /// expects nothing more.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub next_due: Option<String>,
     /// The next booking is overdue past the grace the findings use.
     pub lapsed: bool,
 }
@@ -263,7 +269,7 @@ impl SeriesView {
             class: s.class.as_str(),
             initiator: initiator_text(s.initiator),
             last_date: s.last_date.to_string(),
-            next_due: s.next_due.to_string(),
+            next_due: Some(s.next_due.to_string()),
             lapsed,
         }
     }
@@ -294,16 +300,26 @@ impl SeriesView {
             let _ = write!(s, ", {}", self.class);
         }
         let _ = write!(s, ", {}, ", self.initiator);
-        if self.lapsed {
-            let _ = write!(
-                s,
-                "no booking since {} (was due {})",
-                self.last_date, self.next_due
-            );
+        if self.lapsed
+            && let Some(due) = &self.next_due
+        {
+            let _ = write!(s, "no booking since {} (was due {due})", self.last_date);
+        } else if self.lapsed {
+            let _ = write!(s, "no booking since {}", self.last_date);
+        } else if let Some(next) = &self.next_due {
+            let _ = write!(s, "last {}, next {next}", self.last_date);
         } else {
-            let _ = write!(s, "last {}, next {}", self.last_date, self.next_due);
+            let _ = write!(s, "last {}", self.last_date);
         }
         s
+    }
+
+    /// The view without the projected next booking: a closed subject
+    /// expects no more payments, so a lapsed series is not shown as a
+    /// missed one either: `no booking since <date>` without a due date.
+    pub(crate) fn without_projection(mut self) -> SeriesView {
+        self.next_due = None;
+        self
     }
 }
 
@@ -1349,6 +1365,11 @@ fn cross_check(
     for l in &links {
         let s = l.series;
         let view = SeriesView::of(s, as_of_date);
+        let view = if closed {
+            view.without_projection()
+        } else {
+            view
+        };
         let plan = match l.strength {
             LinkStrength::Possible => {
                 Plan::Skip(format!("possible match by {}, not compared", l.how))
@@ -2751,12 +2772,60 @@ mod tests {
     }
 
     #[test]
+    fn closed_subject_projects_no_next_payment() {
+        // A settled contract whose series would otherwise project a debit.
+        let open = case_text(card_cases::debt_collector());
+        assert!(open.contains(", next "), "{open}");
+        // Closed, with a superseded sheet beside it: no expectation.
+        let mut c = card_cases::debt_collector();
+        c.card.sheets[0].status = Some(Status::Closed);
+        let mut old = c.card.sheets[0].clone();
+        old.id = "2025-01-01-case-old".into();
+        old.status = Some(Status::Superseded);
+        c.card.sheets.push(old);
+        let text = case_text(c);
+        assert!(!text.contains(", next "), "{text}");
+        assert!(text.contains(", last 2026-11-03\n"), "{text}");
+        // The past bookings and the check stay.
+        assert!(text.contains("agrees: monthly_fee"), "{text}");
+        // One open sheet brings the projection back.
+        let mut c = card_cases::debt_collector();
+        c.card.sheets[0].status = Some(Status::Closed);
+        let mut live = c.card.sheets[0].clone();
+        live.id = "2026-02-01-case-open".into();
+        live.status = Some(Status::Open);
+        c.card.sheets.push(live);
+        assert!(case_text(c).contains(", next "));
+        // The view itself.
+        let data = BankData::new(card_cases::debt_collector().txns);
+        let s = &data.detection().series[0];
+        let v = SeriesView::of(s, None).without_projection();
+        assert!(v.next_due.is_none() && !v.render(false).contains("next"));
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains("next_due"), "{json}");
+        // Far past the grace period: lapsed, but no due date on a closed subject.
+        let v = SeriesView::of(s, Date::parse_iso("2027-06-01").ok());
+        assert!(v.lapsed && v.next_due.is_some());
+        assert!(v.render(false).contains("(was due "));
+        let v = v.without_projection();
+        assert!(v.lapsed && v.next_due.is_none());
+        assert!(
+            v.render(false).ends_with("no booking since 2026-11-03"),
+            "{}",
+            v.render(false)
+        );
+        let json = serde_json::to_string(&v).unwrap();
+        assert!(!json.contains("next_due"), "{json}");
+    }
+
+    #[test]
     fn closed_subject_with_a_lapsed_series_gets_no_note() {
         // The newspaper was cancelled and stopped booking: nothing to note.
         let mut c = card_cases::lapsed();
         c.card.sheets[0].status = Some(Status::Closed);
         let text = case_text(c);
-        assert!(text.contains("no booking since 2026-05-05"), "{text}");
+        assert!(text.contains("no booking since 2026-05-05\n"), "{text}");
+        assert!(!text.contains("was due"), "{text}");
         assert!(!text.contains("note: "), "{text}");
         // Superseded sheets do not count; with no other sheet it is not closed.
         let mut card = card_cases::lapsed().card;

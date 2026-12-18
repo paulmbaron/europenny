@@ -1,9 +1,16 @@
-//! Keyword search across fact sheets and bank payees.
+//! Keyword search across fact sheets and bank bookings (payee, purpose,
+//! category).
 //!
 //! Case-insensitive, with umlauts folded both ways (`ä` and `ae`, `ö` and
 //! `oe`, `ü` and `ue`, `ß` and `ss` match each other). Every query word must
-//! occur somewhere in one item (a sheet or a payee); an item's score is the
-//! number of occurrences of all query words in it.
+//! occur somewhere in one item (a sheet, or on the bank side one booking:
+//! its payee, purpose, category and subcategory together); an item's score is
+//! the number of occurrences of all query words in it. Bookings are grouped by
+//! payee. A payee whose name holds every word is an exact payee hit; other
+//! payees with matching bookings give one purpose hit (`N bookings match via
+//! purpose (latest "sample"), range, sum`; `debits ..., credits ...` when both
+//! occur). A bank hit scores each query word once; at equal recency an exact
+//! payee hit ranks ahead of a purpose hit.
 //!
 //! A sheet hit shows its best line. When that line is a fact, it says
 //! whether the value is current, in the card's notation: the level when it
@@ -30,6 +37,9 @@ use crate::text::{fold, money, one_line, short};
 /// Longest snippet.
 const SNIPPET_CHARS: usize = 120;
 
+/// Longest purpose or category sample in a bank hit.
+const SAMPLE_CHARS: usize = 50;
+
 /// One search hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Hit {
@@ -46,6 +56,9 @@ pub(crate) struct Hit {
     /// False when the snippet shows a value that is not current or the
     /// sheet is superseded.
     pub current: bool,
+    /// A payee hit on the payee name itself; ranks above a purpose-only hit.
+    #[serde(skip)]
+    pub exact: bool,
 }
 
 /// Split a query into folded words.
@@ -280,10 +293,25 @@ fn sheet_hit(
         hits,
         snippet,
         current,
+        exact: false,
     })
 }
 
 /// Bookings grouped by payee name as exported.
+///
+/// "One item" on the bank side is one booking: all query words must occur in
+/// the booking's payee, purpose, category and subcategory taken together, so
+/// "mueller miete" finds the rent booked to Mueller. A single booking, not
+/// the whole payee group, because a group of years of bookings would match
+/// almost any pair of words spread over unrelated bookings. Matching
+/// bookings are then grouped by payee to keep the answer compact.
+///
+/// A payee whose name alone holds every word is an exact payee hit over all
+/// its bookings. Any other payee with matching bookings (also bookings
+/// without a payee, shown as `(no payee)`) is a purpose hit over the
+/// matching ones: it names the field that matched, the latest matching text,
+/// the count, the date range and the sum. Every bank hit scores each query
+/// word once, so an exact payee hit is never outscored by a purpose hit.
 fn payee_hits(txns: &[Transaction], words: &[String]) -> Vec<Hit> {
     let mut by_payee: BTreeMap<&str, Vec<&Transaction>> = BTreeMap::new();
     for t in txns {
@@ -293,29 +321,169 @@ fn payee_hits(txns: &[Transaction], words: &[String]) -> Vec<Hit> {
         .into_iter()
         .filter_map(|(payee, list)| {
             let folded = fold(payee);
-            if payee.trim().is_empty() || !words.iter().all(|w| folded.contains(w.as_str())) {
-                return None;
+            let nameless = payee.trim().is_empty();
+            if !nameless && words.iter().all(|w| folded.contains(w.as_str())) {
+                let last = list
+                    .iter()
+                    .max_by_key(|t| (t.booking_date, t.id.as_str()))?;
+                return Some(Hit {
+                    kind: "payee",
+                    name: one_line(payee),
+                    sheet: None,
+                    date: Some(last.booking_date.to_string()),
+                    hits: words.len(),
+                    snippet: format!(
+                        "{} bookings, last {} {} {}",
+                        list.len(),
+                        last.booking_date,
+                        money(last.amount_minor),
+                        last.currency
+                    ),
+                    current: true,
+                    exact: true,
+                });
             }
-            let last = list
-                .iter()
-                .max_by_key(|t| (t.booking_date, t.id.as_str()))?;
-            Some(Hit {
-                kind: "payee",
-                name: one_line(payee),
-                sheet: None,
-                date: Some(last.booking_date.to_string()),
-                hits: words.iter().map(|w| count(&folded, w)).sum(),
-                snippet: format!(
-                    "{} bookings, last {} {} {}",
-                    list.len(),
-                    last.booking_date,
-                    money(last.amount_minor),
-                    last.currency
-                ),
-                current: true,
-            })
+            let name = if nameless {
+                "(no payee)".to_string()
+            } else {
+                one_line(payee)
+            };
+            purpose_hit(name, &folded, &list, words)
         })
         .collect()
+}
+
+/// A booking that matched, and through which fields.
+struct Matched<'a> {
+    t: &'a Transaction,
+    purpose: bool,
+    category: bool,
+}
+
+/// The booking's matching state, or `None` when a query word occurs in none
+/// of its fields. A word has no whitespace, so it cannot span two fields:
+/// each field is checked on its own.
+fn match_booking<'a>(t: &'a Transaction, payee: &str, words: &[String]) -> Option<Matched<'a>> {
+    let purpose = t.purpose.as_deref().map(fold).unwrap_or_default();
+    let category = match (t.category.as_deref(), t.subcategory.as_deref()) {
+        (None, None) => String::new(),
+        (c, s) => fold(&format!(
+            "{} {}",
+            c.unwrap_or_default(),
+            s.unwrap_or_default()
+        )),
+    };
+    let mut in_purpose = false;
+    let mut in_category = false;
+    for w in words {
+        let w = w.as_str();
+        if payee.contains(w) {
+            continue;
+        }
+        if purpose.contains(w) {
+            in_purpose = true;
+        } else if category.contains(w) {
+            in_category = true;
+        } else {
+            return None;
+        }
+    }
+    // A word found in the payee as well as in a side field still counts as
+    // a match through that field.
+    in_purpose |= words.iter().any(|w| purpose.contains(w.as_str()));
+    in_category |= words.iter().any(|w| category.contains(w.as_str()));
+    Some(Matched {
+        t,
+        purpose: in_purpose,
+        category: in_category,
+    })
+}
+
+/// A payee group matched through its bookings' purpose or category.
+fn purpose_hit(
+    name: String,
+    folded_payee: &str,
+    list: &[&Transaction],
+    words: &[String],
+) -> Option<Hit> {
+    let mut matching: Vec<Matched<'_>> = list
+        .iter()
+        .filter_map(|t| match_booking(t, folded_payee, words))
+        .collect();
+    matching.sort_by(|a, b| (b.t.booking_date, &b.t.id).cmp(&(a.t.booking_date, &a.t.id)));
+    let newest = matching.first()?.t;
+    let oldest = matching
+        .last()
+        .map_or(newest.booking_date, |m| m.t.booking_date);
+    let by_purpose = matching.iter().find(|m| m.purpose);
+    let by_category = matching.iter().any(|m| m.category);
+    let (field, sample) = match (by_purpose, by_category) {
+        (Some(m), true) => ("purpose and category", m.t.purpose.clone()),
+        (Some(m), false) => ("purpose", m.t.purpose.clone()),
+        (None, _) => (
+            "category",
+            Some(
+                [newest.category.as_deref(), newest.subcategory.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .collect::<Vec<_>>()
+                    .join(" / "),
+            ),
+        ),
+    };
+    let sample = sample
+        .map(|s| short(&s, SAMPLE_CHARS))
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(" (latest {s:?})"))
+        .unwrap_or_default();
+    // Debits and credits are never netted: both are shown when both occur.
+    let mut sums: BTreeMap<&str, (i64, i64)> = BTreeMap::new();
+    for m in &matching {
+        let e = sums.entry(m.t.currency.as_str()).or_default();
+        if m.t.amount_minor < 0 {
+            e.0 += m.t.amount_minor;
+        } else {
+            e.1 += m.t.amount_minor;
+        }
+    }
+    let both = sums.values().any(|(d, c)| *d != 0 && *c != 0);
+    let sum = sums
+        .iter()
+        .map(|(cur, (d, c))| {
+            if both {
+                format!("debits {} {cur}, credits {} {cur}", money(*d), money(*c))
+            } else {
+                format!("{} {cur}", money(d + c))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    let range = if oldest == newest.booking_date {
+        oldest.to_string()
+    } else {
+        format!("{oldest} to {}", newest.booking_date)
+    };
+    Some(Hit {
+        kind: "payee",
+        name,
+        sheet: None,
+        date: Some(newest.booking_date.to_string()),
+        hits: words.len(),
+        snippet: format!(
+            "{} via {field}{sample}, {range}, sum {sum}",
+            plural_bookings(matching.len())
+        ),
+        current: true,
+        exact: false,
+    })
+}
+
+fn plural_bookings(n: usize) -> String {
+    if n == 1 {
+        "1 booking matches".to_string()
+    } else {
+        format!("{n} bookings match")
+    }
 }
 
 /// Ranked hits, at most `limit`, and the total number of matching items.
@@ -340,6 +508,7 @@ pub(crate) fn search(
             .cmp(&a.current)
             .then_with(|| b.hits.cmp(&a.hits))
             .then_with(|| b.date.cmp(&a.date))
+            .then_with(|| b.exact.cmp(&a.exact))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.sheet.cmp(&b.sheet))
     });
@@ -379,7 +548,19 @@ mod tests {
         let (fb, txns) = data();
         let (hits, total) = search(&fb, &txns, &query_words("Leasing RATE"), 8);
         assert!(total >= 2);
-        assert!(hits.iter().all(|h| h.kind == "sheet"), "{hits:?}");
+        // A payee shows up only through bookings that hold both words.
+        let payees: Vec<String> = hits
+            .iter()
+            .filter(|h| h.kind == "payee")
+            .map(Hit::render_line)
+            .collect();
+        assert_eq!(
+            payees,
+            [
+                "payee Beispiel Auto Leasing GmbH: 13 bookings match via purpose and category (latest \"Leasingrate Vertrag LV-4711/0815 11/2026\"), 2025-10-15 to 2026-11-16, sum -4061.85 EUR"
+            ],
+            "{hits:?}"
+        );
         assert!(hits[0].snippet.starts_with("monthly_rate = "), "{hits:?}");
         let (hits, _) = search(&fb, &txns, &query_words("leasing nothinglikethis"), 8);
         assert!(hits.is_empty());
@@ -549,6 +730,220 @@ mod tests {
             !lines.iter().any(|l| l.contains("replaced by")),
             "{lines:#?}"
         );
+    }
+
+    fn booking_with(
+        date: &str,
+        amount: i64,
+        payee: &str,
+        purpose: &str,
+        category: Option<(&str, &str)>,
+    ) -> Transaction {
+        let mut t = crate::card_cases::booking(
+            date,
+            amount,
+            payee,
+            None,
+            purpose,
+            moneypenny_bank::TxKind::Transfer,
+        );
+        t.category = category.map(|c| c.0.to_string());
+        t.subcategory = category.map(|c| c.1.to_string());
+        t
+    }
+
+    #[test]
+    fn purpose_and_category_match_grouped_by_payee() {
+        let txns = vec![
+            booking_with(
+                "2026-09-01",
+                -90000,
+                "Erika Mustermann",
+                "Miete September",
+                None,
+            ),
+            booking_with(
+                "2026-10-01",
+                -90000,
+                "Erika Mustermann",
+                "Miete Oktober",
+                None,
+            ),
+            booking_with(
+                "2026-11-01",
+                -90000,
+                "Erika Mustermann",
+                "MIETE November",
+                None,
+            ),
+            booking_with(
+                "2026-11-05",
+                -1200,
+                "Beispiel Bäckerei",
+                "Brötchen",
+                Some(("Wohnen", "Miete und Nebenkosten")),
+            ),
+            booking_with("2026-11-07", -3000, "Anna Beispiel", "Geschenk", None),
+        ];
+        let fb = FactBase::from_sheets(vec![], vec![]);
+        let (hits, total) = search(&fb, &txns, &query_words("miete"), 8);
+        assert_eq!(total, 2, "{hits:?}");
+        let rent = hits.iter().find(|h| h.name == "Erika Mustermann").unwrap();
+        assert_eq!(
+            rent.render_line(),
+            "payee Erika Mustermann: 3 bookings match via purpose (latest \"MIETE November\"), 2026-09-01 to 2026-11-01, sum -2700.00 EUR"
+        );
+        let cat = hits.iter().find(|h| h.name == "Beispiel Bäckerei").unwrap();
+        assert_eq!(
+            cat.snippet,
+            "1 booking matches via category (latest \"Wohnen / Miete und Nebenkosten\"), 2026-11-05, sum -12.00 EUR"
+        );
+        // Accents fold; words may be spread over payee and purpose of one booking.
+        let (_, total) = search(&fb, &txns, &query_words("BAECKEREI brötchen"), 8);
+        assert_eq!(total, 1);
+        let (hits, _) = search(&fb, &txns, &query_words("mustermann oktober"), 8);
+        assert_eq!(hits.len(), 1);
+        assert!(
+            hits[0].snippet.starts_with("1 booking matches via purpose"),
+            "{hits:?}"
+        );
+        // The words must meet in one booking, not across two.
+        let (hits, _) = search(&fb, &txns, &query_words("september oktober"), 8);
+        assert!(hits.is_empty(), "{hits:?}");
+    }
+
+    #[test]
+    fn bookings_without_a_payee_are_found_by_purpose() {
+        let txns = vec![booking_with(
+            "2026-11-30",
+            -490,
+            "",
+            "Kontofuehrungsentgelt 11/2026",
+            None,
+        )];
+        let fb = FactBase::from_sheets(vec![], vec![]);
+        let (hits, _) = search(&fb, &txns, &query_words("kontofuehrung"), 8);
+        assert_eq!(
+            hits.iter().map(Hit::render_line).collect::<Vec<_>>(),
+            [
+                "payee (no payee): 1 booking matches via purpose (latest \"Kontofuehrungsentgelt 11/2026\"), 2026-11-30, sum -4.90 EUR"
+            ]
+        );
+    }
+
+    #[test]
+    fn debits_and_credits_are_not_netted_and_currencies_stay_apart() {
+        let mut txns = vec![
+            booking_with(
+                "2026-09-01",
+                -20000,
+                "Hausverwaltung Beispiel",
+                "Vorauszahlung",
+                None,
+            ),
+            booking_with(
+                "2026-10-01",
+                -20000,
+                "Hausverwaltung Beispiel",
+                "Vorauszahlung",
+                None,
+            ),
+            booking_with(
+                "2026-11-01",
+                15000,
+                "Hausverwaltung Beispiel",
+                "Vorauszahlung Erstattung",
+                None,
+            ),
+        ];
+        let fb = FactBase::from_sheets(vec![], vec![]);
+        let (hits, _) = search(&fb, &txns, &query_words("vorauszahlung"), 8);
+        assert_eq!(
+            hits[0].snippet,
+            "3 bookings match via purpose (latest \"Vorauszahlung Erstattung\"), 2026-09-01 to 2026-11-01, sum debits -400.00 EUR, credits 150.00 EUR"
+        );
+        // One direction only: one figure; a second currency is listed apart.
+        let mut usd = booking_with(
+            "2026-11-02",
+            -1000,
+            "Hausverwaltung Beispiel",
+            "Vorauszahlung",
+            None,
+        );
+        usd.currency = "USD".into();
+        txns.remove(2);
+        txns.push(usd);
+        let (hits, _) = search(&fb, &txns, &query_words("vorauszahlung"), 8);
+        assert_eq!(
+            hits[0].snippet,
+            "3 bookings match via purpose (latest \"Vorauszahlung\"), 2026-09-01 to 2026-11-02, sum -400.00 EUR; -10.00 USD"
+        );
+    }
+
+    #[test]
+    fn sample_comes_from_a_booking_whose_purpose_matched() {
+        let txns = vec![
+            booking_with(
+                "2026-10-01",
+                -100,
+                "Laden A",
+                "Abo Oktober",
+                Some(("Freizeit", "Abo")),
+            ),
+            booking_with("2026-11-01", -100, "Laden A", "", Some(("Freizeit", "Abo"))),
+            booking_with(
+                "2026-11-02",
+                -100,
+                "Laden A",
+                "Einkauf",
+                Some(("Freizeit", "Abo")),
+            ),
+        ];
+        let fb = FactBase::from_sheets(vec![], vec![]);
+        let (hits, _) = search(&fb, &txns, &query_words("abo"), 8);
+        // Combined label, and the sample is not the newest booking's "Einkauf".
+        assert_eq!(
+            hits[0].snippet,
+            "3 bookings match via purpose and category (latest \"Abo Oktober\"), 2026-10-01 to 2026-11-02, sum -3.00 EUR"
+        );
+        // Empty purposes: category only.
+        let (hits, _) = search(&fb, &txns[1..], &query_words("freizeit"), 8);
+        assert_eq!(
+            hits[0].snippet,
+            "2 bookings match via category (latest \"Freizeit / Abo\"), 2026-11-01 to 2026-11-02, sum -2.00 EUR"
+        );
+    }
+
+    #[test]
+    fn exact_payee_outranks_a_higher_scoring_purpose_match() {
+        let txns = vec![
+            booking_with(
+                "2026-11-01",
+                -5000,
+                "Zeta Handel",
+                "Miete",
+                Some(("Wohnen", "Miete")),
+            ),
+            booking_with("2026-11-01", -6000, "Miete Service GmbH", "Rechnung", None),
+        ];
+        let fb = FactBase::from_sheets(vec![], vec![]);
+        let (hits, _) = search(&fb, &txns, &query_words("miete"), 8);
+        assert_eq!(hits[0].name, "Miete Service GmbH", "{hits:?}");
+        assert_eq!(hits[0].hits, hits[1].hits);
+    }
+
+    #[test]
+    fn exact_payee_ranks_ahead_of_a_purpose_match() {
+        let txns = vec![
+            booking_with("2026-11-01", -5000, "Zeta Handel", "Zahlung Miete", None),
+            booking_with("2026-11-01", -6000, "Miete Service GmbH", "Rechnung", None),
+        ];
+        let fb = FactBase::from_sheets(vec![], vec![]);
+        let (hits, _) = search(&fb, &txns, &query_words("miete"), 8);
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].name, "Miete Service GmbH", "{hits:?}");
+        assert!(hits[0].exact && !hits[1].exact);
+        assert!(hits[0].snippet.starts_with("1 bookings, last 2026-11-01"));
     }
 
     #[test]
