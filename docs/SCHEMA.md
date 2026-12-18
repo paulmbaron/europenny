@@ -14,8 +14,8 @@ A fact sheet is one markdown file per incoming document. It lives at `<vault>/<s
 | `counterparty` | yes | string | Who issued the document |
 | `doc_date` | yes | date | Date on the document |
 | `received` | no | date | When it reached the person |
-| `source` | yes | string or list | Path to the original, relative to the data folder, or a reference with a scheme such as `mail:<id>`. `moneypenny intake` refuses a path that leads outside the data folder (also through a link) and a `file:` URL |
-| `originals` | no | list | Originals filed with the sheet, each `{file, sha256}`; written by `moneypenny intake write`, see below |
+| `source` | yes | string or list | Path to the original, relative to the data folder, or a reference with a scheme such as `mail:<id>`. `europenny intake` refuses a path that leads outside the data folder (also through a link) and a `file:` URL |
+| `originals` | no | list | Originals filed with the sheet, each `{file, sha256}`; written by `europenny intake write`, see below |
 | `pages_seen` | no | string | What part of the document was actually read |
 | `refs` | no | map | Identifiers: contract number, customer number, plate |
 | `status` | yes | enum | `open`, `closed`, `superseded` |
@@ -56,7 +56,7 @@ The parser accepts a configurable alias list for the `user` level, for example t
 | `file` | yes | Path relative to the data folder with forward slashes, for example `auto/akten/2026-03-02-beispiel-leasing-antrag-1.jpg`. No drive letter, no leading `/`, no `\`, no `:`, no `.` or `..` segment |
 | `sha256` | yes | SHA-256 of the file's content when it was filed, 64 hex digits |
 
-`moneypenny intake write` fills this list when it files the originals; a draft that already carries `originals` is refused. A filed original keeps its extension in lowercase, except that a `.md` original is filed as `.md.txt` (every `.md` in a sheets folder is read as a sheet) and a missing or unusual extension becomes `.bin`. A bad entry is a structure error. `moneypenny facts check` warns when a listed original is missing. Comparing the content with `sha256` reads every original, so it runs only with `moneypenny facts check --verify-originals`; a mismatch is the warning "original changed after filing".
+`europenny intake write` fills this list when it files the originals; a draft that already carries `originals` is refused. A filed original keeps its extension in lowercase, except that a `.md` original is filed as `.md.txt` (every `.md` in a sheets folder is read as a sheet) and a missing or unusual extension becomes `.bin`. A bad entry is a structure error. `europenny facts check` warns when a listed original is missing. Comparing the content with `sha256` reads every original, so it runs only with `europenny facts check --verify-originals`; a mismatch is the warning "original changed after filing".
 
 ## Integrity rules
 The check compares facts across all sheets that share a `subject`.
@@ -80,13 +80,13 @@ Matching is forgiving where it is safe: `type`, `subject_type`, `status` and `le
 ## Vocabulary
 The vocabulary is a default, never a fence. It names the usual subject types, document types and fact keys so that two sheets of one subject use the same key for the same thing; anything outside it is allowed and never blocks a check or a write.
 
-It comes from two packs built into moneypenny, `packs/core.toml` (types and generic English keys) and `packs/de.toml` (German instruments such as `kaltmiete`, `selbstbeteiligung`, `sf_klasse`, `kfz_steuer`, and German aliases), plus an optional `_moneypenny/vocab.toml` in the data folder. `moneypenny facts vocab [subject-type] [--data DIR] [--json]` shows it; the MCP tool `intake_guide` with `subject_type` gives a type's keys in short form.
+It comes from two packs built into europenny, `packs/core.toml` (types and generic English keys) and `packs/de.toml` (German instruments such as `kaltmiete`, `selbstbeteiligung`, `sf_klasse`, `kfz_steuer`, and German aliases), plus an optional `_europenny/vocab.toml` in the data folder. `europenny facts vocab [subject-type] [--data DIR] [--json]` shows it; the MCP tool `intake_guide` with `subject_type` gives a type's keys in short form.
 
 Naming: English `lowercase_snake` keys, cadence first (`monthly_rate`, `yearly_cost`), `_net` and `_gross` suffixes where VAT matters, German names for German instruments.
 
 Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, `flag`, `identifier`), an optional `cadence` (`monthly`, `quarterly`, `yearly`, `one_off`; only for amounts that are paid, so a tax-year amount or a withheld tax has none), a `scope` (`subject`, the default, or `document`; see Integrity rule 13), a one-line `meaning`, the subject `types` it belongs to (none: every type, a generic key) and `aliases`. An alias belongs to the types of its key, so one word may mean different keys in different types: `monatsbeitrag` is `monthly_premium` for `insurance` and `monthly_fee` for `membership`.
 
-**The alias rule.** An alias silently changes which facts are compared, so a wrong alias produces false conflicts and false overrides. An alias must mean exactly its key in every ordinary use within that subject type. It must not add anything the word itself does not carry: no cadence, no net or gross, no advance versus total, no component versus whole. A cadence may be implied only where German household usage is practically uniform (Leasingrate, Kaltmiete, Warmmiete, Abschlag and Grundgebuehr are monthly). So `beitrag`, `gehalt`, `salary` and `rate` are not aliases (a Beitrag is often yearly, a salary offer often quotes a year), `nebenkosten` is not `nebenkosten_vorauszahlung` (the advance, not the total), and `finanzrate` is `finance_rate_net`, the financing component of a lease rate, not `monthly_rate`. No single generic word is an alias of a fact key unless it is an established abbreviation used as a key in practice (`fin`, `malo`, `kest`, `hu`). When in doubt the alias is left out: an unknown key costs one information line, a wrong alias corrupts the comparison. A pack test enforces the single-word part. The same rule applies to aliases in `_moneypenny/vocab.toml`.
+**The alias rule.** An alias silently changes which facts are compared, so a wrong alias produces false conflicts and false overrides. An alias must mean exactly its key in every ordinary use within that subject type. It must not add anything the word itself does not carry: no cadence, no net or gross, no advance versus total, no component versus whole. A cadence may be implied only where German household usage is practically uniform (Leasingrate, Kaltmiete, Warmmiete, Abschlag and Grundgebuehr are monthly). So `beitrag`, `gehalt`, `salary` and `rate` are not aliases (a Beitrag is often yearly, a salary offer often quotes a year), `nebenkosten` is not `nebenkosten_vorauszahlung` (the advance, not the total), and `finanzrate` is `finance_rate_net`, the financing component of a lease rate, not `monthly_rate`. No single generic word is an alias of a fact key unless it is an established abbreviation used as a key in practice (`fin`, `malo`, `kest`, `hu`). When in doubt the alias is left out: an unknown key costs one information line, a wrong alias corrupts the comparison. A pack test enforces the single-word part. The same rule applies to aliases in `_europenny/vocab.toml`.
 
 **The subject type** of a subject is the latest standard type any of its sheets gives (by `doc_date`, then id; an alias counts as its standard type). A freeform type never overrides a standard one: a sheet typed `car-lease` in a `lease` subject gets the information "freeform type `car-lease`; the subject is read as lease". Only when no sheet gives a standard type is the latest freeform type used. With a standard type the subject uses the generic keys and that type's keys; with only a freeform type, the generic keys only; with none, all keys.
 
@@ -104,7 +104,7 @@ Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, 
 | `possible_duplicate` | info | Different keys of one subject hold the same number (equal, at most 0.02 apart in the unit, or within 0.01 %; same unit; never zero) or the same date. One line per group of such keys, naming up to five and "N more"; at most five groups per sheet, then a count. Quiet when both are vocabulary keys of different kind or cadence, a `_net`/`_gross` pair, or dates |
 | `scope` | info | Where a scope could hide something. A key outside the vocabulary taken as per-document from the document type while another sheet of the subject gives it as a standing term with another value: "`<key>` differs from <value> in <sheet>; treated as per-document because this is an invoice; if it is a standing term, set scope: subject" (not for two per-document sheets: recurring invoices differ by nature). A per-fact `scope` against the vocabulary: "`monthly_rate` is marked per-document here; the vocabulary treats it as a standing term". Two sheets of the same date with different values for a per-document key. At most five default and override notes per sheet, then a count |
 
-**`_moneypenny/vocab.toml`** extends or overrides the packs with the same format:
+**`_europenny/vocab.toml`** extends or overrides the packs with the same format:
 
 ```toml
 [subject_types]
@@ -119,7 +119,7 @@ monthly_rate = { aliases = ["leasing_rate_eur"] }
 monthly_advance = { scope = "document" }
 ```
 
-An entry for an existing name replaces only the fields it gives; its aliases are added to the existing ones. A new key needs `kind` and `meaning`, a new type needs `meaning`; `scope` defaults to `subject`. Names and aliases are `lowercase_snake`; an alias may not equal a key or type name or stand for two keys of one subject type, and a key's `types` must exist. A file that does not parse or breaks these rules, and a `_moneypenny/vocab.toml` that is a folder, is an error finding of `moneypenny facts check` naming the file (and the line where there is one), and the standard vocabulary stays in use until it is fixed.
+An entry for an existing name replaces only the fields it gives; its aliases are added to the existing ones. A new key needs `kind` and `meaning`, a new type needs `meaning`; `scope` defaults to `subject`. Names and aliases are `lowercase_snake`; an alias may not equal a key or type name or stand for two keys of one subject type, and a key's `types` must exist. A file that does not parse or breaks these rules, and a `_europenny/vocab.toml` that is a folder, is an error finding of `europenny facts check` naming the file (and the line where there is one), and the standard vocabulary stays in use until it is fixed.
 
 ## Exit codes
 - `check`: 0 clean, 1 warnings only (including "no sheets found"), 2 errors. Information findings never count.
@@ -130,7 +130,7 @@ An entry for an existing name replaces only the fields it gives; its aliases are
 The card names the subject type when one is given. For each key (the vocabulary key when the fact uses an alias, with `written_as` naming the alias) the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values. Each fact carries its `scope`; a document-scoped key shows the newest document's value, flagged `latest of N documents` in text, with the older values under `earlier` in JSON only. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
 
 ## Index entry
-An index entry describes one file or folder of the data folder that is not a fact sheet; why and how it is used is in `docs/INDEX.md`. It is one markdown file with YAML frontmatter, read with the same YAML reader as a sheet: `_moneypenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `_moneypenny/index/auto/CAR-LEDGER.md.md`), `_moneypenny/index/<folder>/_folder.md` for a folder. The location decides which path an entry describes; a `path` field that names another file is an error, one that differs from the location only in case a warning (a folder renamed in case; writing the entry again updates it). A file named `_folder` cannot have an entry.
+An index entry describes one file or folder of the data folder that is not a fact sheet; why and how it is used is in `docs/INDEX.md`. It is one markdown file with YAML frontmatter, read with the same YAML reader as a sheet: `_europenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `_europenny/index/auto/CAR-LEDGER.md.md`), `_europenny/index/<folder>/_folder.md` for a folder. The location decides which path an entry describes; a `path` field that names another file is an error, one that differs from the location only in case a warning (a folder renamed in case; writing the entry again updates it). A file named `_folder` cannot have an entry.
 
 | Field | Required | Type | Meaning |
 |---|---|---|---|
@@ -144,16 +144,16 @@ An index entry describes one file or folder of the data folder that is not a fac
 | `generated_by` | no | string | Who drafted the entry |
 | `facts` | no | list | The sheet's fact fields (`key`, `value`, `unit`, `level`, `note`, `scope`), plus `subject` (required unless the entry names exactly one subject; then that one) and `where` (one line) |
 | `deadlines` | no | list | The sheet's deadline fields, plus an optional `subject` (default: the entry's only subject) |
-| `sha256` | written by moneypenny | string | SHA-256 of the file; for a folder, of its listing (below) |
-| `size` | written by moneypenny | integer | Bytes of the file; for a folder, the sum over the covered files |
-| `modified` | written by moneypenny | string | The file's modification time, UTC to the second; for a folder, the newest of the covered files |
-| `indexed` | written by moneypenny | string | When the entry was written or its stamps last refreshed, UTC to the second: `2026-12-18T09:30:00Z` |
+| `sha256` | written by europenny | string | SHA-256 of the file; for a folder, of its listing (below) |
+| `size` | written by europenny | integer | Bytes of the file; for a folder, the sum over the covered files |
+| `modified` | written by europenny | string | The file's modification time, UTC to the second; for a folder, the newest of the covered files |
+| `indexed` | written by europenny | string | When the entry was written or its stamps last refreshed, UTC to the second: `2026-12-18T09:30:00Z` |
 
-A draft that carries `sha256`, `size`, `modified` or `indexed` is refused; `moneypenny index write` adds them as the last header lines. The one-line rule applies to `path`, `kind`, `title`, `skip`, `generated_by`, subjects and `where`; `summary` may wrap but holds no tab or other control character. Within one entry a fact key may occur once per subject. Limits: 60 facts, 30 deadlines, 16 KB for the whole entry file (with the stamps; a draft must leave 170 bytes for them). Unknown fields are warnings, as for sheets.
+A draft that carries `sha256`, `size`, `modified` or `indexed` is refused; `europenny index write` adds them as the last header lines. The one-line rule applies to `path`, `kind`, `title`, `skip`, `generated_by`, subjects and `where`; `summary` may wrap but holds no tab or other control character. Within one entry a fact key may occur once per subject. Limits: 60 facts, 30 deadlines, 16 KB for the whole entry file (with the stamps; a draft must leave 170 bytes for them). Unknown fields are warnings, as for sheets.
 
 A folder entry covers every in-scope file below the folder that has no entry of its own and is not below a deeper folder entry. Its listing is one line `<path><TAB><size><TAB><modified>` per covered file (`modified` as in the stamp, `-` when unknown), sorted by path, each ending with a line feed; `sha256` is taken over that text.
 
-The entry check runs the vocabulary on the facts, each read under the subject type the sheets of its subject give: an alias and a value that does not fit its key's kind are warnings, keys outside the vocabulary and a `kind` outside the standard list are information. Index findings never change the exit code of `moneypenny facts check`.
+The entry check runs the vocabulary on the facts, each read under the subject type the sheets of its subject give: an alias and a value that does not fit its key's kind are warnings, keys outside the vocabulary and a `kind` outside the standard list are information. Index findings never change the exit code of `europenny facts check`.
 
 ## Example
 See `fixtures/data/auto/akten/` for synthetic sheets and `fixtures/intake/drafts/index-*.md` for index entry drafts.

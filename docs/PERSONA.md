@@ -20,7 +20,7 @@ The persona is a frame, not a store of facts. It says which roles the person has
 Two things are stored in it because they exist nowhere else: the state of each expectation, and the decisions and open questions that belong to the person and not to one document.
 
 ## The file
-`_moneypenny/persona.md`, markdown with YAML frontmatter, written through a check like every other file.
+`_europenny/persona.md`, markdown with YAML frontmatter, written through a check like every other file.
 
 ```yaml
 person:
@@ -116,7 +116,7 @@ A tool that has to be called is a tool that is sometimes not called, so the brie
 
 Profiles: full offers all; unattended offers `persona`, `persona_propose` and `expectation_set` limited to the states `on_file` and `partly` (an unattended run can find a paper, it cannot have asked the person); read-only offers `persona`.
 
-CLI: `moneypenny persona show|propose|check|write|set`, each with `--json`.
+CLI: `europenny persona show|propose|check|write|set`, each with `--json`.
 
 ## Acceptance
 Case 8, for the architecture file: a session told the person no lease was on file, and advised on a dispute from memory. With the persona, the role "tenant" names the lease as an expected paper, the hunt finds it or the person is asked once, and the answer is recorded. Synthetic tests: role proposal from a synthetic history, live terms on the role card, the two-line cap and its ranking, state changes, that an `asked` expectation is not raised again, limits, refusal of clinical keys under a health role in the pack test.

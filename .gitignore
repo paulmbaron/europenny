@@ -3,7 +3,7 @@
 *.db-journal
 *.db-wal
 *.db-shm
-moneypenny.toml
-!fixtures/**/moneypenny.toml
+europenny.toml
+!fixtures/**/europenny.toml
 .env
 /.claude/

@@ -1,4 +1,4 @@
-# moneypenny: rules for anyone coding here
+# europenny: rules for anyone coding here
 
 - Read `docs/VISION.md` first. It says what the tool is for and what it must never become; every change names the principle it serves, and a change that contradicts it is not made until the maintainer has changed the vision in its own commit.
 - Read `docs/ARCHITECTURE.md` and `docs/SCHEMA.md` before changing code. The acceptance cases in the architecture file are the yardstick: would this have helped the first user?

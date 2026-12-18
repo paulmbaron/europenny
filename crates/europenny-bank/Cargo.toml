@@ -1,0 +1,17 @@
+[package]
+name = "europenny-bank"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+csv = "1.4"
+rusqlite = { version = "0.43", features = ["bundled"] }
+serde = { version = "1.0", features = ["derive"] }
+sha2 = "0.11"
+thiserror = "2.0"
+toml = "1.2"
+
+[dev-dependencies]
+serde_json = "1.0"

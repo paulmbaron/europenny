@@ -1,4 +1,4 @@
-# moneypenny: architecture
+# europenny: architecture
 
 ## What it is
 A local-first personal advisor backend. It reads a person's paperwork once (mail, letters photographed on a phone, PDFs, bank exports), turns it into checked facts with a known source, and serves those facts to an AI session over MCP. The session then acts as secretary and advisor: it knows the contracts, the deadlines and the money, and it answers from facts instead of from raw documents.
@@ -47,33 +47,33 @@ The model provider sits behind a trait. The person brings their own key.
 <data>/
   eingang/                    inbox for photos, PDFs, saved mails
   <vault>/akten/<id>.md       fact sheets, originals next to them or referenced
-  _moneypenny/OPEN-ITEMS.md       deadlines and open items across vaults
-  _moneypenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
-  _moneypenny/moneypenny.toml         configuration
-  _moneypenny/moneypenny.db           derived store, never committed
+  _europenny/OPEN-ITEMS.md       deadlines and open items across vaults
+  _europenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
+  _europenny/europenny.toml         configuration
+  _europenny/europenny.db           derived store, never committed
 ```
 
 ## Crates
 | Crate | Milestone | Job |
 |---|---|---|
-| `moneypenny-facts` | M1 | Parse and validate fact sheets, find contradictions, list deadlines |
-| `moneypenny-bank` | M1 | Import bank CSV through profiles, store transactions, detect recurring series, produce findings |
-| `moneypenny-cli` | M1 | The `moneypenny` binary |
-| `moneypenny-mcp` | M2 | MCP server over facts, subjects and books |
-| `moneypenny-index` | later | Embedding index over document bodies and mail, next to the keyword search in `moneypenny-mcp`. Not the index of `docs/INDEX.md`, which lives in `moneypenny-facts` and `moneypenny-intake` and needs no model |
-| `moneypenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; a provider trait for unattended runs comes later |
-| `moneypenny-mail` | M4 | Mail connectors and the T0/T1 triage |
-| `moneypenny-pack-de` | M4 | German pack |
+| `europenny-facts` | M1 | Parse and validate fact sheets, find contradictions, list deadlines |
+| `europenny-bank` | M1 | Import bank CSV through profiles, store transactions, detect recurring series, produce findings |
+| `europenny-cli` | M1 | The `europenny` binary |
+| `europenny-mcp` | M2 | MCP server over facts, subjects and books |
+| `europenny-index` | later | Embedding index over document bodies and mail, next to the keyword search in `europenny-mcp`. Not the index of `docs/INDEX.md`, which lives in `europenny-facts` and `europenny-intake` and needs no model |
+| `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; a provider trait for unattended runs comes later |
+| `europenny-mail` | M4 | Mail connectors and the T0/T1 triage |
+| `europenny-pack-de` | M4 | German pack |
 
 ## Acceptance cases
 The yardstick while building: would this have helped the first user? Each case below happened and must be caught by the tool.
 
-1. A rent paid by manual transfer was skipped for a month and nobody noticed for four weeks. `moneypenny bank findings` must report a missing expected payment.
+1. A rent paid by manual transfer was skipped for a month and nobody noticed for four weeks. `europenny bank findings` must report a missing expected payment.
 2. A trial subscription at 1.00 rolled into 34.99 a month. Findings must report the amount change on a recurring series.
-3. A lease application said 635.11 a month and the bank's later confirmation said 635.10. `moneypenny facts check` must report the conflict unless the later sheet supersedes the earlier one.
+3. A lease application said 635.11 a month and the bank's later confirmation said 635.10. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one.
 4. Notes said a contract ends on the 16th and the provider's letter says the 17th. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
 5. A lease settlement claimed 15 rents were paid. The bank store must be able to answer how many bookings went to that counterparty and their sum.
-6. A cancellation deadline was missed. `moneypenny facts deadlines` must list what is due within a window and what is overdue.
+6. A cancellation deadline was missed. `europenny facts deadlines` must list what is due within a window and what is overdue.
 7. Eight everyday questions were answered once with the tools and once with plain file search, and file search won on coverage: 3 sheets against about 600 files, one deadline found where the files held twelve. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
 8. A session told the person that no lease was on file and advised on a dispute with the landlord from memory. The lease lay as two photos in an old folder outside the data folder. Starting from the role "tenant", the lease is an expected paper: the hunt finds it, or the person is asked once and the answer is recorded. Details in `docs/PERSONA.md`.
 
@@ -95,7 +95,7 @@ Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 
 - **Search stays keyword-only until there is unstructured text to search.** Embeddings arrive with document bodies and mail.
 
 ## Lessons from M3
-- **The session reads, moneypenny files.** No model and no network call sits inside the tool. Whatever model drives it, the folder must stay consistent, so every write is planned, checked and all-or-nothing.
+- **The session reads, europenny files.** No model and no network call sits inside the tool. Whatever model drives it, the folder must stay consistent, so every write is planned, checked and all-or-nothing.
 - **Words need a standard as much as the format does.** The contradiction check only fires when two sheets use the same key. The vocabulary gives standard keys with aliases; freeform keys and types stay allowed, because a vocabulary is never complete.
 - **An alias is a claim.** It silently decides which facts are compared. An alias may only mean exactly its key: no added cadence, no net or gross, no advance against total, no part against whole. When in doubt it is left out.
 - **Standing terms and per-document figures are different facts.** A rate conflicts across documents; an invoice total never does. Without this every second monthly bill is a false conflict.

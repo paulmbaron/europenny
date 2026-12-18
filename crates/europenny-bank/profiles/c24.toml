@@ -1,0 +1,44 @@
+# Built-in profile for the C24 Bank CSV export.
+# Comma separated, UTF-8 with BOM, decimal comma with a euro suffix,
+# dates as dd.mm.yyyy, newest booking first, booked items only.
+name = "c24"
+delimiter = ","
+quote = '"'
+strip_bom = true
+date_format = "dd.mm.yyyy"
+currency = "EUR"
+
+[amount]
+decimal_separator = ","
+thousands_separator = "."
+currency_symbols = ["€", "EUR"]
+minor_digits = 2
+sign = "negative_is_debit"
+
+[columns]
+booking_date = "Buchungsdatum"
+amount = "Betrag"
+payee = "Zahlungsempfänger"
+iban = "IBAN"
+purpose = "Verwendungszweck"
+kind = "Transaktionstyp"
+account_id = "Kontonummer"
+account_name = "Kontoname"
+category = "Kategorie"
+subcategory = "Unterkategorie"
+card_time = "Karteneinsatz"
+
+# Every type label of the export. Unknown labels import as "other" and are
+# listed by `europenny bank import`.
+[kinds]
+"Kartenzahlung" = "card"
+"Online-Kartenzahlung" = "card"
+"SEPA-Lastschrift" = "direct_debit"
+"Abbuchung" = "direct_debit"
+"SEPA-Überweisung" = "transfer"
+"Echtzeit-Überweisung" = "transfer"
+"Gutschrift" = "credit"
+"Rückerstattung" = "refund"
+"Zinszahlung" = "interest"
+"Bargeldabhebung" = "cash"
+"Lastschriftrückgabe" = "returned_debit"

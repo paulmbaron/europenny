@@ -1,4 +1,4 @@
-# moneypenny: vision
+# europenny: vision
 
 Status: draft, to be confirmed by the maintainer. Once confirmed, only the maintainer changes this file.
 
@@ -12,7 +12,7 @@ A good personal assistant does not start from documents. They start from the per
 
 The assistant is on the person's side. They know what was decided and do not reopen it, remember what was already asked and do not ask twice, and bring something up when it fits the conversation, with the reason it matters.
 
-moneypenny gives an AI session that footing. The session does the reading, the thinking and the talking. The tool keeps, checks and finds.
+europenny gives an AI session that footing. The session does the reading, the thinking and the talking. The tool keeps, checks and finds.
 
 ## Principles
 Each principle ends with the question a reviewer asks of a change.

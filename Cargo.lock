@@ -301,6 +301,83 @@ dependencies = [
 ]
 
 [[package]]
+name = "europenny-bank"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "europenny-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "europenny-bank",
+ "europenny-facts",
+ "europenny-intake",
+ "europenny-mcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "europenny-facts"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rust_decimal",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "europenny-intake"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "europenny-bank",
+ "europenny-facts",
+ "file-id",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "winapi-util",
+]
+
+[[package]]
+name = "europenny-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "europenny-bank",
+ "europenny-facts",
+ "europenny-intake",
+ "rmcp",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "fallible-iterator"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -632,83 +709,6 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
-]
-
-[[package]]
-name = "moneypenny-bank"
-version = "0.1.0"
-dependencies = [
- "csv",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "moneypenny-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "moneypenny-bank",
- "moneypenny-facts",
- "moneypenny-intake",
- "moneypenny-mcp",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "moneypenny-facts"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rust_decimal",
- "saphyr-parser",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "moneypenny-intake"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "file-id",
- "moneypenny-bank",
- "moneypenny-facts",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "winapi-util",
-]
-
-[[package]]
-name = "moneypenny-mcp"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "moneypenny-bank",
- "moneypenny-facts",
- "moneypenny-intake",
- "rmcp",
- "rust_decimal",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
 ]
 
 [[package]]
