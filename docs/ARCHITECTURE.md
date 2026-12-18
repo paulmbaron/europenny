@@ -10,7 +10,7 @@ The first user is one person in Germany. The design keeps the plumbing general a
 2. **Facts carry their source.** Every fact names its evidence and a level: `document` (read from the document), `user` (stated by the person), `estimate` (calculated or inferred). A higher level beats a lower one.
 3. **Contradictions are surfaced, never accumulated.** Two documents that disagree stop the intake until one supersedes the other or the person decides.
 4. **The bank is ground truth for money.** Extracted amounts are cross-checked against bookings. A fact that matches a booking is trusted more.
-5. **Cheap work goes to cheap tiers.** Rules first, a small model to classify, a mid model to extract, a strong model only to advise.
+5. **Rules in the tool, understanding in the session.** The tool works by rule and makes no model call. Reading a document, extracting from it and advising are the work of the AI session that drives the tool; the tool checks and keeps what the session hands over.
 6. **Tight context.** The advising session pulls a subject card of a few hundred tokens, not documents.
 7. **Local-first, private by default.** Data stays in the person's own folder. This repository never holds personal data.
 
@@ -27,15 +27,13 @@ The first user is one person in Germany. The design keeps the plumbing general a
 | Access | CLI and an MCP server | Tools: list subjects, get subject card, search evidence, deadlines, open items, transactions |
 | Packs | Country knowledge: document types, deadline rules, tax categories | German pack first |
 
-## Pipeline tiers
-| Tier | Who | Job |
-|---|---|---|
-| T0 | Rules, no model | Drop newsletters and noise by sender and headers; match counterparties known from bank bookings |
-| T1 | Cheapest model | Classify what remains: relevant or not, document type, subject |
-| T2 | Mid model | Extract facts and deadlines into a fact sheet, with evidence pointers; read photos |
-| T3 | Strong model, the advising session | Advice, judgement, conversation |
+## Who does what
+| Who | Job |
+|---|---|
+| The tool, by rule, no model | Check drafts against the schema, the vocabulary, the originals and the bank; file all or nothing; detect recurring payments and findings; index, search and serve; say what it could not check |
+| The session, whatever model drives it | Read documents and photos, draft fact sheets and index entries, read statements, summarise sessions, advise and converse |
 
-The model provider sits behind a trait. The person brings their own key.
+The tool holds no model provider and no key. A scheduled run without a person is still a session: a client started headless against the unattended profile (`docs/UNATTENDED.md`).
 
 ## Bootstrap order
 1. Bank export first. Recurring bookings give the list of counterparties with exact amounts.
@@ -60,9 +58,8 @@ The model provider sits behind a trait. The person brings their own key.
 | `europenny-bank` | M1 | Import bank CSV through profiles, store transactions, detect recurring series, produce findings |
 | `europenny-cli` | M1 | The `europenny` binary |
 | `europenny-mcp` | M2 | MCP server over facts, subjects and books |
-| `europenny-index` | later | Embedding index over document bodies and mail, next to the keyword search in `europenny-mcp`. Not the index of `docs/INDEX.md`, which lives in `europenny-facts` and `europenny-intake` and needs no model |
-| `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; a provider trait for unattended runs comes later |
-| `europenny-mail` | M4 | Mail connectors and the T0/T1 triage |
+| `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; an unattended run is a headless session against the unattended profile |
+| `europenny-mail` | later, if needed | Mail connectors that drop attachments into the inbox and sort out noise by rule (sender, headers). Not built; decided when a user needs it |
 | `europenny-pack-de` | M4 | German pack |
 
 ## Acceptance cases
@@ -92,7 +89,7 @@ Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 
 - **Bank payee names rarely equal the letterhead.** Banks shorten and abbreviate. Reference numbers in the purpose text are what links a contract to its bookings in practice.
 - **Synthetic tests pass where real data fails.** Each milestone so far needed a run on a real history outside the repository to find what the fixtures did not contain.
 - **Speed is a correctness matter for a server.** Series detection was rewritten under a digest test over its full output and checked against the old code on random histories before it replaced it.
-- **Search stays keyword-only until there is unstructured text to search.** Embeddings arrive with document bodies and mail.
+- **Search stays keyword search.** It covers sheets, index entries and bookings. An embedding index is not planned: it would put a model into the tool, and nothing so far has needed it.
 
 ## Lessons from M3
 - **The session reads, europenny files.** No model and no network call sits inside the tool. Whatever model drives it, the folder must stay consistent, so every write is planned, checked and all-or-nothing.
