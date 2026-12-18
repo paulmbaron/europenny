@@ -17,8 +17,8 @@ use std::time::{Duration, SystemTime};
 
 use chrono::{DateTime, SubsecRound, Utc};
 use europenny_facts::{
-    Entry, EntryFile, Finding, INDEX_DIR, IndexBase, entry_location, one_line, sha256_file,
-    sha256_hex,
+    Entry, EntryFile, Finding, INDEX_DIR, IndexBase, MAX_FOLDER_DEPTH, entry_location,
+    folder_depth, one_line, sha256_file, sha256_hex,
 };
 use europenny_facts::{FactBase, Unchecked};
 use serde::{Deserialize, Serialize};
@@ -33,8 +33,6 @@ use crate::safety::check_folder_setting;
 pub const OPEN_ITEMS: &str = "_europenny/OPEN-ITEMS.md";
 /// Files `index todo` lists by default.
 pub const DEFAULT_TODO_LIMIT: usize = 40;
-/// Folders below a root nested deeper than this are not walked.
-const MAX_WALK_DEPTH: usize = 32;
 /// Paths `index todo` names per gap in the text.
 const GAP_PATHS: usize = 5;
 
@@ -128,6 +126,49 @@ pub fn clutter_name(name: &str) -> bool {
         || name.starts_with("~$")
         || l.ends_with(".tmp")
         || l.ends_with(".crdownload")
+}
+
+/// Files up to this size get their stamp in `index todo`; a larger one,
+/// and one not stored on this machine, only through `index_stat`.
+pub const TODO_STAMP_MAX_BYTES: u64 = 256 * 1024;
+
+/// True when the file system says the file is not stored here (Windows
+/// offline, recall-on-open or recall-on-data-access attributes: a cloud
+/// placeholder that reading would download). False where that cannot be
+/// told; the size limit decides there.
+pub(crate) fn not_local(meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & (0x1000 | 0x4_0000 | 0x40_0000) != 0
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = meta;
+        false
+    }
+}
+
+/// The stamp `index todo` lists for `path`: a folder's listing stamp
+/// (no file is read), a file's content stamp only when it is at most
+/// [`TODO_STAMP_MAX_BYTES`] and stored here; otherwise none.
+fn todo_stamp(
+    root: &Path,
+    scope: &IndexScope,
+    originals: &BTreeSet<String>,
+    path: &str,
+    size: u64,
+) -> Option<String> {
+    if !path.ends_with('/') {
+        if size > TODO_STAMP_MAX_BYTES {
+            return None;
+        }
+        let meta = std::fs::symlink_metadata(abs_of(root, path)).ok()?;
+        if not_local(&meta) || meta.len() > TODO_STAMP_MAX_BYTES {
+            return None;
+        }
+    }
+    stamp_of(root, scope, originals, path).ok().map(|s| s.0)
 }
 
 /// The hidden or system attribute (Windows); never set elsewhere.
@@ -342,6 +383,12 @@ impl IndexScope {
                 "`{rel}` is excluded by the pattern `{p}` of [index] exclude"
             ));
         }
+        if folder_depth(rel) > MAX_FOLDER_DEPTH {
+            return Some(format!(
+                "`{}` lies in more than {MAX_FOLDER_DEPTH} folders; files nested that deep are not indexed",
+                one_line(rel)
+            ));
+        }
         None
     }
 }
@@ -445,7 +492,7 @@ const GAP_REASONS: [(&str, &str); 7] = [
     ("outside_roots", "top-level folders outside the index roots"),
     (
         "unreached_entry",
-        "entries whose file exists but was not reached by the walk",
+        "entries whose file was not reached by the walk (behind a link, too deep, unreadable, hidden); not counted as gone",
     ),
 ];
 
@@ -575,7 +622,8 @@ fn walk_dir(
             }
             if hidden_or_system(&meta) {
                 w.gap("hidden_attribute", format!("{here}/"));
-            } else if depth + 1 > MAX_WALK_DEPTH {
+            } else if folder_depth(&format!("{here}/")) > MAX_FOLDER_DEPTH {
+                // The same count as the check and the loader use.
                 w.gap("too_deep", format!("{here}/"));
             } else {
                 walk_dir(&e.path(), &here, depth + 1, scope, originals, w);
@@ -839,13 +887,39 @@ pub(crate) fn covered_by<'a>(
         .collect()
 }
 
-/// A folder entry against the files it covers now.
-fn folder_changed(e: &Entry, covered: &[&ScopeFile]) -> bool {
-    let (hash, size, _) = listing_hash(covered);
+/// The files a folder entry's stamp is taken over: every in-scope file
+/// below `folder` (ending with `/`), whatever entries they or the folders
+/// between have, so writing an entry below never makes the folder stale.
+pub(crate) fn files_below<'a>(files: &'a [ScopeFile], folder: &str) -> Vec<&'a ScopeFile> {
+    files
+        .iter()
+        .filter(|f| f.path.starts_with(folder))
+        .collect()
+}
+
+/// A folder entry against the files below it now.
+fn folder_changed(e: &Entry, below: &[&ScopeFile]) -> bool {
+    let (hash, size, _) = listing_hash(below);
     match (&e.sha256, e.size) {
         (Some(h), Some(s)) => *h != hash || s != size,
         _ => true,
     }
+}
+
+/// The in-scope files below the folder `folder` (ending with `/`), walked
+/// as the scope walk would reach them, sorted by path.
+pub(crate) fn walk_folder(
+    root: &Path,
+    scope: &IndexScope,
+    originals: &BTreeSet<String>,
+    folder: &str,
+) -> Vec<ScopeFile> {
+    let rel = folder.trim_end_matches('/');
+    let depth = rel.split('/').count() - 1;
+    let mut w = Walk::default();
+    walk_dir(&abs_of(root, folder), rel, depth, scope, originals, &mut w);
+    w.files.sort_by(|a, b| a.path.cmp(&b.path));
+    w.files
 }
 
 pub(crate) fn abs_of(data_dir: &Path, rel: &str) -> PathBuf {
@@ -854,20 +928,64 @@ pub(crate) fn abs_of(data_dir: &Path, rel: &str) -> PathBuf {
         .fold(data_dir.to_path_buf(), |p, s| p.join(s))
 }
 
-fn not_found(p: &Path) -> bool {
-    matches!(
-        std::fs::symlink_metadata(p),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound
-    )
+/// What can be said about a path of the data folder without following a
+/// link.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Presence {
+    /// The path exists (whatever it is).
+    Present,
+    /// Confirmed absent: every folder above the first missing name is a
+    /// plain folder, and that name was not found in it. `missing` is that
+    /// name's path when it is a folder above the path (ending with `/`).
+    Gone { missing: Option<String> },
+    /// Cannot be observed: a folder on the way is a link or junction, not a
+    /// folder, or could not be read.
+    Unobservable,
 }
 
-/// Entry files whose file or folder is gone (it is not found; any other
-/// error while looking counts as present, so nothing is pruned by mistake).
+/// Walk `rel` from the data folder one name at a time, never through a
+/// link: present, confirmed gone, or not observable.
+pub(crate) fn observe(data_dir: &Path, rel: &str) -> Presence {
+    let segs: Vec<&str> = rel.trim_end_matches('/').split('/').collect();
+    let mut cur = data_dir.to_path_buf();
+    for (i, seg) in segs.iter().enumerate() {
+        cur.push(seg);
+        let last = i + 1 == segs.len();
+        match std::fs::symlink_metadata(&cur) {
+            Ok(_) if last => return Presence::Present,
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => return Presence::Unobservable,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Presence::Gone {
+                    missing: (!last).then(|| format!("{}/", segs[..=i].join("/"))),
+                };
+            }
+            Err(_) => return Presence::Unobservable,
+        }
+    }
+    Presence::Present
+}
+
+/// Entries that loaded and whose file or folder is confirmed gone (see
+/// [`observe`]): a file that does not load as an entry is never an orphan,
+/// and a path behind a link or an unreadable folder is not gone but cannot
+/// be observed.
 pub(crate) fn find_orphans(data_dir: &Path, index: &IndexBase) -> Vec<EntryFile> {
     index
         .files()
         .iter()
-        .filter(|f| not_found(&abs_of(data_dir, &f.path)))
+        .filter(|f| f.loaded && matches!(observe(data_dir, &f.path), Presence::Gone { .. }))
+        .cloned()
+        .collect()
+}
+
+/// Entries that loaded and whose file cannot be observed (behind a link or
+/// junction, or below an unreadable folder or a file).
+pub(crate) fn find_unobservable(data_dir: &Path, index: &IndexBase) -> Vec<EntryFile> {
+    index
+        .files()
+        .iter()
+        .filter(|f| f.loaded && observe(data_dir, &f.path) == Presence::Unobservable)
         .cloned()
         .collect()
 }
@@ -900,19 +1018,13 @@ pub(crate) fn coverage_with(
     let root = cfg.require_data()?;
     let walk = walk_scope(root, scope, &filed_originals(cfg)?);
     let files = &walk.files;
-    // Each file without an entry of its own goes to its deepest folder entry.
-    let mut by_folder: BTreeMap<&str, Vec<&ScopeFile>> = BTreeMap::new();
-    for f in files {
-        if index.get(&f.path).is_none()
-            && let Some(fe) = index.folder_entry_above(&f.path)
-        {
-            by_folder.entry(fe.path.as_str()).or_default().push(f);
-        }
-    }
+    // A folder entry's stamp covers every file below it.
     let mut folder_stale: HashMap<&str, bool> = HashMap::new();
     for e in index.entries().iter().filter(|e| e.is_folder()) {
-        let covered = by_folder.get(e.path.as_str()).cloned().unwrap_or_default();
-        folder_stale.insert(e.path.as_str(), folder_changed(e, &covered));
+        folder_stale.insert(
+            e.path.as_str(),
+            folder_changed(e, &files_below(files, &e.path)),
+        );
     }
     let mut stale_entries: Vec<String> = Vec::new();
     let mut unchanged_by_hash: Vec<String> = Vec::new();
@@ -967,23 +1079,25 @@ pub(crate) fn coverage_with(
             entry,
         });
     }
+    let orphans = find_orphans(root, index);
+    let is_orphan = |p: &str| orphans.iter().any(|o| o.path == p);
+    // A folder entry whose folder is gone is an orphan, not stale.
     let mut folders: Vec<String> = folder_stale
         .iter()
-        .filter(|(_, s)| **s)
+        .filter(|(p, s)| **s && !is_orphan(p))
         .map(|(p, _)| (*p).to_string())
         .collect();
     folders.sort();
     stale_entries.extend(folders);
-    let orphans = find_orphans(root, index);
-    let is_orphan = |p: &str| orphans.iter().any(|o| o.path == p);
     let out_of_scope: Vec<String> = index
         .entries()
         .iter()
         .filter(|e| scope.refusal(&e.path).is_some() && !is_orphan(&e.path))
         .map(|e| e.path.clone())
         .collect();
-    // An entry in scope by its path whose file exists but was not walked
-    // (behind a link, too deep, unreadable, hidden): named, not dropped.
+    // An entry in scope by its path that is not confirmed gone but was not
+    // walked (behind a link, too deep, unreadable, hidden): named, not
+    // dropped, never an orphan.
     let walked: BTreeSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     let mut gap_map = walk.gaps.clone();
     for e in index.entries() {
@@ -1089,7 +1203,9 @@ impl EntryChecker {
     /// following links: a link anywhere on the path makes the entry
     /// `unchecked (behind a link)`, as the walk does not enter links either.
     /// A path that cannot be read is `unchecked`, never `changed`.
-    pub fn state(&self, index: &IndexBase, entry: &Entry) -> EntryState {
+    /// `_index` is kept for callers: the folder stamp covers every file below
+    /// the folder and no longer depends on other entries.
+    pub fn state(&self, _index: &IndexBase, entry: &Entry) -> EntryState {
         let abs = abs_of(&self.root, &entry.path);
         let meta = match path_meta(&self.root, &entry.path) {
             Ok(m) => m,
@@ -1102,13 +1218,8 @@ impl EntryChecker {
             if !meta.is_dir() {
                 return EntryState::Unchecked(Unchecked::NotAFolder);
             }
-            let rel = entry.path.trim_end_matches('/');
-            let depth = rel.split('/').count() - 1;
-            let mut w = Walk::default();
-            walk_dir(&abs, rel, depth, &self.scope, &self.originals, &mut w);
-            w.files.sort_by(|a, b| a.path.cmp(&b.path));
-            let covered = covered_by(&w.files, index, &entry.path);
-            return if folder_changed(entry, &covered) {
+            let below = walk_folder(&self.root, &self.scope, &self.originals, &entry.path);
+            return if folder_changed(entry, &below.iter().collect::<Vec<_>>()) {
                 EntryState::Changed
             } else {
                 EntryState::Unchanged
@@ -1128,12 +1239,17 @@ impl EntryChecker {
 
 /// The metadata of `rel` below `root`, looked at one name at a time without
 /// following links. `Err` carries the state that ends the check: `gone`
-/// when a name is not found, `unchecked` for a link or junction on the way
-/// (or the file itself) and for anything that cannot be read.
+/// when a name is not found (every name before it a plain folder),
+/// `unchecked` for a link or junction on the way (or the file itself), for
+/// a name on the way that is not a folder, and for anything that cannot be
+/// read.
 fn path_meta(root: &Path, rel: &str) -> Result<std::fs::Metadata, EntryState> {
     let mut p = root.to_path_buf();
-    let mut last = None;
+    let mut last: Option<std::fs::Metadata> = None;
     for name in rel.trim_end_matches('/').split('/') {
+        if last.as_ref().is_some_and(|m| !m.is_dir()) {
+            return Err(EntryState::Unchecked(Unchecked::PathNotFolder));
+        }
         p.push(name);
         let m = match std::fs::symlink_metadata(&p) {
             Ok(m) => m,
@@ -1162,7 +1278,8 @@ pub struct TodoOptions<'a> {
     pub report_only: bool,
 }
 
-/// One file `index todo` names.
+/// One file `index todo` names (or a stale folder entry, path ending with
+/// `/`, when no file below it shows it stale).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TodoFile {
     pub path: String,
@@ -1170,6 +1287,43 @@ pub struct TodoFile {
     /// The extension in lowercase, empty when there is none.
     pub ext: String,
     pub state: IndexState,
+    /// The file's current stamp (a folder: of its listing), as `index_stat`
+    /// gives it: a draft gives it back as `source_sha256`. `None` when the
+    /// file could not be read.
+    pub source_sha256: Option<String>,
+}
+
+/// A stamp: SHA-256, size, modification time, and for a folder the number
+/// of files it is taken over.
+pub(crate) type Stamp = (String, u64, Option<DateTime<Utc>>, Option<usize>);
+
+/// The stamp of a file or folder of the data folder now: SHA-256 (of the
+/// content; of the listing of every in-scope file below a folder), size,
+/// modification time (a folder: the newest) and, for a folder, how many
+/// files it covers. For a file the time and size are taken before the
+/// content, so a change while hashing leaves stamps that no longer match.
+/// The file is opened for reading only.
+pub(crate) fn stamp_of(
+    root: &Path,
+    scope: &IndexScope,
+    originals: &BTreeSet<String>,
+    path: &str,
+) -> std::io::Result<Stamp> {
+    if path.ends_with('/') {
+        let below = walk_folder(root, scope, originals, path);
+        let refs: Vec<&ScopeFile> = below.iter().collect();
+        let (h, s, m) = listing_hash(&refs);
+        return Ok((h, s, m, Some(below.len())));
+    }
+    let abs = abs_of(root, path);
+    let meta = std::fs::symlink_metadata(&abs)?;
+    if !meta.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    let modified = meta.modified().ok().map(stamp_time);
+    let mut f = std::fs::File::open(&abs)?;
+    let (h, s) = europenny_facts::sha256_copy(&mut f, &mut std::io::sink())?;
+    Ok((h, s, modified, None))
 }
 
 /// Files of one folder with one state.
@@ -1200,6 +1354,9 @@ pub struct IndexTodo {
     pub next: Vec<TodoGroup>,
     /// Stale or unindexed files beyond the limit.
     pub more: usize,
+    /// Stale folder entries that no file below them shows as stale; they
+    /// count in the headline's stale number and are listed in `next`.
+    pub stale_entries_without_files: Vec<String>,
     pub stale_entries: Vec<String>,
     pub orphans: Vec<EntryFile>,
     pub out_of_scope: Vec<String>,
@@ -1207,7 +1364,7 @@ pub struct IndexTodo {
     pub not_covered: Vec<Gap>,
     /// Filed originals outside a sheets folder, covered by their sheets.
     pub filed_originals: usize,
-    /// Temporary files of interrupted entry writes (prune removes them).
+    /// Temporary files of interrupted entry writes (listed, never deleted).
     pub leftovers: Vec<String>,
     /// Entries whose stamps were refreshed: the file was touched but its
     /// content is the one indexed.
@@ -1284,35 +1441,67 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
     } else {
         opts.limit
     };
-    let mut todo: Vec<&FileStatus> = cov
+    let in_root = |p: &str| opts.root.is_none_or(|r| p.split('/').next() == Some(r));
+    // A stale folder entry that no file below it shows as stale (every file
+    // has its own entry, or none is left) still needs a refresh: it is
+    // listed and counted on its own.
+    let stale_entries_without_files: Vec<String> = cov
+        .stale_entries
+        .iter()
+        .filter(|p| p.ends_with('/') && in_root(p))
+        .filter(|p| {
+            !cov.files
+                .iter()
+                .any(|f| f.state == IndexState::Stale && f.entry.as_deref() == Some(p.as_str()))
+        })
+        .cloned()
+        .collect();
+    let mut todo: Vec<(IndexState, String, u64)> = cov
         .files
         .iter()
         .filter(|f| matches!(f.state, IndexState::Stale | IndexState::Unindexed))
         .filter(|f| opts.root.is_none_or(|r| scope.root_of(&f.path) == Some(r)))
+        .map(|f| (f.state, f.path.clone(), f.size))
+        .chain(
+            stale_entries_without_files
+                .iter()
+                .map(|p| (IndexState::Stale, p.clone(), 0)),
+        )
         .collect();
     let folder_of = |p: &str| {
-        p.rsplit_once('/')
+        p.trim_end_matches('/')
+            .rsplit_once('/')
             .map(|(d, _)| d.to_string())
             .unwrap_or_default()
     };
-    todo.sort_by(|a, b| {
-        (a.state, folder_of(&a.path), &a.path).cmp(&(b.state, folder_of(&b.path), &b.path))
-    });
+    todo.sort_by(|a, b| (a.0, folder_of(&a.1), &a.1).cmp(&(b.0, folder_of(&b.1), &b.1)));
     let more = todo.len().saturating_sub(limit);
+    let originals = filed_originals(cfg)?;
     let mut next: Vec<TodoGroup> = Vec::new();
-    for f in todo.into_iter().take(limit) {
-        let folder = format!("{}/", folder_of(&f.path));
+    for (state, path, size) in todo.into_iter().take(limit) {
+        let folder = format!("{}/", folder_of(&path));
+        // Report-only reads no file and so gives no stamp.
+        let source_sha256 = if opts.report_only {
+            None
+        } else {
+            todo_stamp(root_dir, &scope, &originals, &path, size)
+        };
         let file = TodoFile {
-            path: f.path.clone(),
-            size: f.size,
-            ext: ext_of(&f.path),
-            state: f.state,
+            ext: if path.ends_with('/') {
+                String::new()
+            } else {
+                ext_of(&path)
+            },
+            path,
+            size,
+            state,
+            source_sha256,
         };
         match next.last_mut() {
-            Some(g) if g.folder == folder && g.state == f.state => g.files.push(file),
+            Some(g) if g.folder == folder && g.state == state => g.files.push(file),
             _ => next.push(TodoGroup {
                 folder,
-                state: f.state,
+                state,
                 files: vec![file],
             }),
         }
@@ -1329,12 +1518,12 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
             root: r,
         })
         .collect();
-    let in_root = |p: &str| opts.root.is_none_or(|r| p.split('/').next() == Some(r));
     Ok(IndexTodo {
         total: cov.counts(&scope, opts.root),
         per_root,
         next,
         more,
+        stale_entries_without_files,
         stale_entries: cov
             .stale_entries
             .into_iter()
@@ -1405,7 +1594,7 @@ pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
             if let Some(m) = stamp(&path, &r, out)
                 && m.is_dir()
                 && !m.file_type().is_symlink()
-                && depth <= MAX_WALK_DEPTH
+                && depth <= MAX_FOLDER_DEPTH
             {
                 walk(&path, &r, depth + 1, out);
             }
@@ -1427,6 +1616,8 @@ const LISTED: usize = 10;
 impl IndexTodo {
     /// The coverage line, as `overview` shows it: covered of observed
     /// files, stale (and how many of them only by size or time, unread),
+    /// "stale" counts the stale files and the stale folder entries that no
+    /// file shows as stale;
     /// orphans, then what could not be observed, by reason, and entries
     /// that did not load.
     pub fn headline(&self) -> String {
@@ -1438,7 +1629,7 @@ impl IndexTodo {
             "index: {} of {} files covered, {} stale{by_stamp}, {} orphans",
             self.total.with_entry(),
             self.total.files,
-            self.total.stale,
+            self.total.stale + self.stale_entries_without_files.len(),
             self.orphans.len()
         );
         let unseen: usize = self.not_covered.iter().map(|g| g.count).sum();
@@ -1541,12 +1732,42 @@ impl IndexTodo {
                 "next ({shown} of {}, stale first, then unindexed):",
                 shown + self.more
             );
+            if self.report_only {
+                let _ = writeln!(
+                    s,
+                    "  (report only: no stamps; a stamp comes from index_stat, which only the full or unattended profile offers)"
+                );
+            } else {
+                let _ = writeln!(
+                    s,
+                    "  (stamps only for files up to {} KB stored on this machine; for the others take index_stat before reading)",
+                    TODO_STAMP_MAX_BYTES / 1024
+                );
+            }
             for g in &self.next {
                 let _ = writeln!(s, "  {} ({})", one_line(&g.folder), g.state.as_str());
                 for f in &g.files {
+                    let stamp = match (&f.source_sha256, self.report_only) {
+                        (_, true) => String::new(),
+                        (Some(h), false) => format!(" | stamp {h}"),
+                        (None, false) => " | stamp none, take index_stat".to_string(),
+                    };
+                    if f.path.ends_with('/') {
+                        let _ = writeln!(
+                            s,
+                            "    {} (folder entry, no file below shows it){stamp}",
+                            one_line(&f.path)
+                        );
+                        continue;
+                    }
                     let name = f.path.rsplit('/').next().unwrap_or(&f.path);
                     let ext = if f.ext.is_empty() { "-" } else { &f.ext };
-                    let _ = writeln!(s, "    {} | {} | {ext}", one_line(name), human_size(f.size));
+                    let _ = writeln!(
+                        s,
+                        "    {} | {} | {ext}{stamp}",
+                        one_line(name),
+                        human_size(f.size)
+                    );
                 }
             }
             if self.more > 0 {
@@ -1589,7 +1810,7 @@ impl IndexTodo {
         };
         list(
             &mut s,
-            "orphans, entries whose file is gone (europenny index prune removes them)",
+            "orphans, entries whose file is gone (kept and shown as gone; remove an entry file by hand once its file will not come back)",
             self.orphans.iter().map(|o| o.path.clone()).collect(),
         );
         list(
@@ -1599,7 +1820,7 @@ impl IndexTodo {
         );
         list(
             &mut s,
-            "leftover temporary files of interrupted writes (europenny index prune removes them)",
+            "leftover temporary files of interrupted writes (safe to delete by hand)",
             self.leftovers.clone(),
         );
         list(

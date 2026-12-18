@@ -26,6 +26,30 @@ fn draft(name: &str) -> String {
     std::fs::read_to_string(fixtures().join("intake").join("drafts").join(name)).unwrap()
 }
 
+/// `text` with the stamp of its path now, taken with `index_stat`, as a
+/// session takes it before reading the file.
+fn stamped(e: &Env, text: &str) -> String {
+    let path = text
+        .lines()
+        .find_map(|l| l.strip_prefix("path: "))
+        .unwrap()
+        .trim();
+    let stat = call(e, "index_stat", json!({"path": path, "format": "json"}));
+    let v: Value = serde_json::from_str(&stat).unwrap();
+    let sha = v["source_sha256"].as_str().unwrap();
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("source_sha256:") {
+            continue;
+        }
+        out.push_str(line);
+        if line.starts_with("path: ") {
+            out.push_str(&format!("source_sha256: {sha}\n"));
+        }
+    }
+    out
+}
+
 /// The fixture copy with the car ledger entry (its monthly rate given as
 /// `rate`) and the research folder entry under the subject `subject`.
 fn indexed(rate: &str, subject: &str) -> Env {
@@ -34,6 +58,7 @@ fn indexed(rate: &str, subject: &str) -> Env {
     call(&e, "index_write", json!({"draft": ledger}));
     let folder = draft("index-recherche.md")
         .replace("subjects: [lease-4711]", &format!("subjects: [{subject}]"));
+    let folder = stamped(&e, &folder);
     call(&e, "index_write", json!({"draft": folder}));
     e
 }

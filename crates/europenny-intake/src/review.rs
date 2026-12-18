@@ -8,7 +8,6 @@
 //! through a temporary file in the same folder.
 
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use chrono::NaiveDate;
@@ -124,27 +123,11 @@ pub fn find_sheet<'a>(base: &'a FactBase, id: &str) -> Result<&'a Sheet, IntakeE
     }
 }
 
-/// Replace `path` with `text` through a temporary file in the same folder.
+/// Replace `path` with `text` through a new temporary file in the same
+/// folder, created exclusively and renamed over it (see
+/// [`crate::safety::replace_with_new_file`]).
 fn replace_file(path: &Path, text: &str) -> Result<(), IntakeError> {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = path.with_file_name(format!(".{name}.europenny-tmp"));
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        std::fs::rename(&tmp, path)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io_err(path)(e)
-    })
+    crate::safety::replace_with_new_file(path, text.as_bytes(), || Ok(())).map_err(io_err(path))
 }
 
 /// Edit, verify, write, under a held lock. `edit` changes the text;
@@ -400,6 +383,14 @@ pub struct BulkReview {
     /// Unreviewed sheets filed after the digest's cut-off, left alone: no
     /// digest the person saw showed them. Id and path.
     pub later: Vec<(String, String)>,
+    /// Sheets the digest listed that changed since it showed them: not
+    /// reviewed, and while one is changed no listed sheet is. Id and path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed: Vec<(String, String)>,
+    /// Sheets up to the cut-off that the digest did not list (its list was
+    /// cut): not reviewed. Id and path.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unlisted: Vec<(String, String)>,
     /// Run log lines that were not written; the reviews stand.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -438,7 +429,7 @@ impl BulkReview {
         if !self.older.is_empty() {
             let _ = writeln!(
                 s,
-                "left alone, filed before the last read digest ({}); `europenny intake review --all-clean --include-older` takes them too:",
+                "left alone, filed before the last read digest ({}); review each one by itself (`europenny intake review <id>`) after the person checked it:",
                 self.older.len()
             );
             list_ids(&mut s, &self.older);
@@ -450,6 +441,22 @@ impl BulkReview {
                 self.later.len()
             );
             list_ids(&mut s, &self.later);
+        }
+        if !self.changed.is_empty() {
+            let _ = writeln!(
+                s,
+                "not reviewed, changed since the digest showed them ({}); no sheet of that digest is reviewed, show the digest again:",
+                self.changed.len()
+            );
+            list_ids(&mut s, &self.changed);
+        }
+        if !self.unlisted.is_empty() {
+            let _ = writeln!(
+                s,
+                "not reviewed, not listed in the digest (its list was cut) ({}); show them with a digest first:",
+                self.unlisted.len()
+            );
+            list_ids(&mut s, &self.unlisted);
         }
         for w in &self.warnings {
             let _ = writeln!(s, "{}", europenny_facts::one_line(&format!("warning: {w}")));
@@ -524,8 +531,8 @@ fn not_clean(sheet: &Sheet, report: &Report, today: NaiveDate) -> Vec<String> {
 
 /// Mark reviewed, on `today`, the unreviewed sheets of the digest whose
 /// cut-off is `until` (its `read_until` line): those filed since the digest
-/// was last read up to that cut-off (with `include_older` also those filed
-/// before the last read), that have no error, conflict, warning or
+/// was last read up to that cut-off that the digest listed, as it showed
+/// them (an older unreviewed sheet is reviewed one by one), that have no error, conflict, warning or
 /// `unknown` value and whose originals are all present with their recorded
 /// SHA-256; under one lock with one journal line per sheet. A sheet filed
 /// after the cut-off is never touched. The answer lists the others with the
@@ -537,21 +544,48 @@ pub fn review_all_clean(
     cfg: &IntakeConfig,
     today: NaiveDate,
     until: &str,
-    include_older: bool,
 ) -> Result<BulkReview, IntakeError> {
     let root = cfg.require_data()?;
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
     let base = cfg.load_base()?;
     let report = base.check();
     let covered = crate::digest::covered_by(root, until)?;
-    let recent = covered.recent;
+    // The digest's approval binds to the sheets it listed, as it showed
+    // them: checked over their content now, under the lock.
+    let listed = &covered.listed;
+    let stamps: Vec<(String, Option<String>)> = listed
+        .iter()
+        .map(|id| {
+            let stamp = base
+                .sheets()
+                .iter()
+                .find(|s| s.id == *id)
+                .map(crate::digest::sheet_stamp);
+            (id.clone(), stamp)
+        })
+        .collect();
+    let same_as_shown = crate::digest::list_check(&stamps) == covered.check;
+    let stamp_of: std::collections::HashMap<&str, &str> = stamps
+        .iter()
+        .filter_map(|(id, s)| s.as_deref().map(|s| (id.as_str(), s)))
+        .collect();
+    // In scope: filed since the last read digest up to the cut-off, and
+    // listed. Filed then but not listed (the list was cut): unlisted.
+    let recent: Vec<String> = covered
+        .recent
+        .iter()
+        .filter(|id| listed.contains(id))
+        .cloned()
+        .collect();
+    let unlisted: Vec<String> = covered
+        .recent
+        .iter()
+        .filter(|id| !listed.contains(id))
+        .cloned()
+        .collect();
     let mut out = BulkReview {
         on: Some(today),
-        scope: if include_older {
-            format!("unreviewed up to {}, older ones included", until.trim())
-        } else {
-            covered.label
-        },
+        scope: covered.label,
         ..BulkReview::default()
     };
     let mut unreviewed: Vec<&Sheet> = base
@@ -568,10 +602,42 @@ pub fn review_all_clean(
             out.later.push((sheet.id.clone(), sheet.path.clone()));
             continue;
         }
-        if !include_older && !recent.contains(&sheet.id) {
+        // Covered by the cut-off but beyond what the digest listed.
+        if unlisted.contains(&sheet.id) && !recent.contains(&sheet.id) {
+            out.unlisted.push((sheet.id.clone(), sheet.path.clone()));
+            continue;
+        }
+        if !recent.contains(&sheet.id) {
             out.older.push((sheet.id.clone(), sheet.path.clone()));
             continue;
         }
+        // Listed, but the listed sheets are not what the digest showed:
+        // none of them is reviewed; those the run log shows written
+        // otherwise are named as changed.
+        if recent.contains(&sheet.id) && !same_as_shown {
+            let now = sheet
+                .path
+                .split('/')
+                .fold(root.to_path_buf(), |p, s| p.join(s));
+            let changed = match covered.written.get(&sheet.path) {
+                Some(h) => europenny_facts::sha256_file(&now).map_or(true, |n| n != *h),
+                None => true,
+            };
+            if changed {
+                out.changed.push((sheet.id.clone(), sheet.path.clone()));
+            } else {
+                out.skipped.push(SkippedSheet {
+                    id: sheet.id.clone(),
+                    path: sheet.path.clone(),
+                    reasons: vec![
+                        "another sheet the digest listed changed since; show the digest again"
+                            .into(),
+                    ],
+                });
+            }
+            continue;
+        }
+        let shown = stamp_of.get(sheet.id.as_str()).map(|s| (*s).to_string());
         let mut reasons = not_clean(sheet, &report, today);
         for p in original_problems(root, sheet) {
             if !reasons.iter().any(|r| r.contains(&p)) {
@@ -598,7 +664,18 @@ pub fn review_all_clean(
             &sheet.id,
             true,
             format!("reviewed: {today}"),
-            |t| Ok(set_reviewed(t, value)?),
+            |t| {
+                // The text being marked is the one the digest showed (for
+                // a listed sheet), read again under the lock.
+                if let Some(s) = &shown
+                    && crate::digest::text_stamp(t, &sheet.path, &cfg.facts).as_ref() != Some(s)
+                {
+                    return Err(IntakeError::Refused(vec![
+                        "it changed since the digest showed it; show the digest again".into(),
+                    ]));
+                }
+                Ok(set_reviewed(t, value)?)
+            },
             |s| s.reviewed = value,
         ) {
             Ok(e) => {
@@ -681,7 +758,7 @@ mod tests {
         let held = WriteLock::acquire(root, Some("x")).unwrap();
         let before = tree_digest(root);
         // The bulk review too: one lock for all its edits.
-        let e = review_all_clean(&cfg, d("2026-12-04"), "0-e3b0c442", true).unwrap_err();
+        let e = review_all_clean(&cfg, d("2026-12-04"), "0-e3b0c442").unwrap_err();
         assert!(matches!(e, IntakeError::Busy(_)), "{e}");
         assert_eq!(tree_digest(root), before);
         let e = review_sheet(&cfg, GYM, Some(d("2026-12-04")), d("2026-12-04")).unwrap_err();

@@ -9,8 +9,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use europenny_bank::{
     BUILTIN_PROFILES, CounterpartyQuery, DataHorizon, Date, Detection, Direction, Finding,
-    FindingKind, FindingsConfig, ImportReport, Profile, Severity, Store, Transaction,
-    counterparty_report, data_horizon_with, detect_series, findings_with, format_minor, parse_csv,
+    FindingKind, FindingsConfig, ImportReport, Profile, SCHEMA_VERSION, Severity, Store,
+    Transaction, counterparty_report, data_horizon_with, detect_series, findings_with,
+    format_minor, parse_csv,
 };
 use serde_json::{Value, json};
 
@@ -235,14 +236,71 @@ fn warn_line(w: Option<String>, json: bool, out: &mut dyn Write) -> Result<()> {
     Ok(())
 }
 
+/// Open the store for a reading command: read-only, never created,
+/// initialised or migrated. A missing or empty store is "no bank data"; a
+/// file without the store's schema is not a store; an older schema is named
+/// with the command that upgrades it; a newer one is an error.
 fn open_existing(db: &Path) -> Result<Store> {
-    if !db.exists() {
+    let Some(store) =
+        Store::open_read_only(db).with_context(|| format!("opening {}", db.display()))?
+    else {
         bail!(
-            "no store at {}; run `europenny bank import` first",
+            "no bank data at {} (no store, or an empty one); run `europenny bank import` first",
+            db.display()
+        );
+    };
+    let version = store.schema_version()?;
+    if version < SCHEMA_VERSION {
+        bail!(
+            "the bank store {} has the older schema {version} (this build: {SCHEMA_VERSION}); reading leaves it as it is: run `europenny bank import` or `europenny bank ack` to upgrade it",
             db.display()
         );
     }
-    Store::open(db).with_context(|| format!("opening {}", db.display()))
+    Ok(store)
+}
+
+/// Open the store for a writing command, which holds the write lock
+/// (`journal`) when the store is in a data folder: created when `create`
+/// and missing, migrated when older. A migration gets its own run log line;
+/// a line not written comes back in `warnings`.
+/// Before a writing command takes the lock: the store must be there (and
+/// be a store), so a refusal leaves no lock file behind.
+fn require_store(db: &Path) -> Result<()> {
+    match Store::open_read_only(db).with_context(|| format!("opening {}", db.display()))? {
+        Some(_) => Ok(()),
+        None => bail!(
+            "no bank data at {} (no store, or an empty one); run `europenny bank import` first",
+            db.display()
+        ),
+    }
+}
+
+fn open_for_writing(
+    db: &Path,
+    create: bool,
+    journal: Option<&europenny_intake::JournalLock>,
+    warnings: &mut Vec<String>,
+) -> Result<Store> {
+    let before =
+        match Store::open_read_only(db).with_context(|| format!("opening {}", db.display()))? {
+            Some(s) => Some(s.schema_version()?),
+            None if create => None,
+            None => bail!(
+                "no bank data at {} (no store, or an empty one); run `europenny bank import` first",
+                db.display()
+            ),
+        };
+    let store = Store::open(db).with_context(|| format!("opening {}", db.display()))?;
+    if let Some(from) = before.filter(|v| *v < SCHEMA_VERSION)
+        && let Some(j) = journal
+    {
+        warnings.extend(journal_line(
+            j,
+            europenny_intake::JournalEntry::new("bank_migrate", "ok")
+                .detail(format!("bank store schema {from} to {SCHEMA_VERSION}")),
+        ));
+    }
+    Ok(store)
 }
 
 fn money(minor: i64) -> String {
@@ -313,12 +371,12 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 |n| n.to_string_lossy().into_owned(),
             );
             let journal = journal_lock(&db)?;
-            let mut store =
-                Store::open(&db).with_context(|| format!("opening {}", db.display()))?;
+            let mut warnings = Vec::new();
+            let mut store = open_for_writing(&db, true, journal.as_ref(), &mut warnings)?;
             let report = store.import(&rows, &name, now)?;
             let remapped = store.apply_kind_mapping(&profile)?;
             // The export by its file name only: it lies outside the data folder.
-            let warning = journal.as_ref().and_then(|j| {
+            warnings.extend(journal.as_ref().and_then(|j| {
                 journal_line(
                     j,
                     europenny_intake::JournalEntry::new("bank_import", "ok")
@@ -329,9 +387,11 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                             report.rows_read, report.imported, report.skipped_duplicates
                         )),
                 )
-            });
+            }));
             print_import(&report, &profile.name, remapped, json, out)?;
-            warn_line(warning, json, out)?;
+            for w in warnings {
+                warn_line(Some(w), json, out)?;
+            }
             Ok(0)
         }
         Command::Recurring { db, json } => {
@@ -372,7 +432,12 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 Some(s) => parse_date(&s, "--as-of")?,
                 None => today,
             };
-            let store = open_existing(&db)?;
+            // Under the write lock from the start: an older store is migrated
+            // only here, with a run log line.
+            require_store(&db)?;
+            let journal = journal_lock(&db)?;
+            let mut warnings = Vec::new();
+            let store = open_for_writing(&db, false, journal.as_ref(), &mut warnings)?;
             let (list, _) = all_findings(&store, as_of)?;
             let full = resolve_prefix(&id, list.iter().map(|f| f.id.as_str()))?;
             let Some(f) = list.iter().find(|f| f.id == full) else {
@@ -381,26 +446,39 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             // Stored under the ack key: for amount changes it names the
             // latest change, so a further change shows the finding again.
             // An older acknowledgement of the same finding is replaced.
-            let journal = journal_lock(&db)?;
             store.acknowledge_finding(f, note.as_deref(), now)?;
-            let warning = journal.as_ref().and_then(|j| {
+            warnings.extend(journal.as_ref().and_then(|j| {
                 journal_line(
                     j,
                     europenny_intake::JournalEntry::new("bank_ack", "ok")
                         .id(full.clone())
                         .detail(f.message.clone()),
                 )
-            });
+            }));
             writeln!(out, "acknowledged {full}: {}", f.message)?;
-            warn_line(warning, false, out)?;
+            for w in warnings {
+                warn_line(Some(w), false, out)?;
+            }
             Ok(0)
         }
         Command::Unack { id, db } => {
-            let store = open_existing(&db)?;
+            require_store(&db)?;
+            let journal = journal_lock(&db)?;
+            let mut warnings = Vec::new();
+            let store = open_for_writing(&db, false, journal.as_ref(), &mut warnings)?;
             let acks = store.acknowledgements()?;
             let full = resolve_prefix(&id, acks.iter().map(|a| a.finding_id.as_str()))?;
             store.unacknowledge(&full)?;
+            warnings.extend(journal.as_ref().and_then(|j| {
+                journal_line(
+                    j,
+                    europenny_intake::JournalEntry::new("bank_unack", "ok").id(full.clone()),
+                )
+            }));
             writeln!(out, "removed acknowledgement {full}")?;
+            for w in warnings {
+                warn_line(Some(w), false, out)?;
+            }
             Ok(0)
         }
         Command::Counterparty {
@@ -942,6 +1020,67 @@ mod tests {
         assert_eq!(v["horizon"]["data_ends"], "2026-11-30");
         assert_eq!(v["horizon"]["unchecked_count"], 12);
         assert_eq!(v["horizon"]["unchecked"].as_array().unwrap().len(), 5);
+    }
+
+    /// Review: reading commands migrated an older store. They open it
+    /// read-only and name the command that upgrades it; `ack` upgrades it
+    /// under the write lock with a `bank_migrate` run log line.
+    #[test]
+    fn reading_never_migrates_an_older_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("data/_europenny/bank.db");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        import_both(&db);
+        {
+            let c = rusqlite::Connection::open(&db).unwrap();
+            c.execute_batch(
+                "DROP TABLE acknowledgements; DELETE FROM schema_migrations WHERE version = 2;",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&db).unwrap();
+        let dbs = db.to_str().unwrap();
+        let run = |args: &[&str]| {
+            let argv = std::iter::once("europenny bank").chain(args.iter().copied());
+            let parsed = BankArgs::try_parse_from(argv).unwrap();
+            let mut buf = Vec::new();
+            execute(
+                parsed.command,
+                Date::parse_iso("2026-12-04").unwrap(),
+                "2026-12-04T08:00:00Z",
+                &mut buf,
+            )
+            .map(|_| String::from_utf8(buf).unwrap())
+        };
+        for args in [
+            vec!["findings", "--db", dbs],
+            vec!["recurring", "--db", dbs],
+            vec!["counterparty", "leasing", "--db", dbs],
+        ] {
+            let e = format!("{:#}", run(&args).unwrap_err());
+            assert!(e.contains("older schema 1"), "{e}");
+            assert!(e.contains("europenny bank import"), "{e}");
+        }
+        assert_eq!(std::fs::read(&db).unwrap(), before);
+        // A writer migrates, under the lock, with a run log line.
+        let e = format!("{:#}", run(&["ack", "ffffffff", "--db", dbs]).unwrap_err());
+        assert!(e.contains("no finding id"), "{e}");
+        let log =
+            std::fs::read_to_string(tmp.path().join("data/_europenny/journal.jsonl")).unwrap();
+        assert!(log.contains("bank_migrate"), "{log}");
+        assert!(log.contains("schema 1 to 2"), "{log}");
+        assert!(run(&["findings", "--db", dbs]).is_ok());
+        // A file that is no store: refused, unchanged.
+        let other = tmp.path().join("other.db");
+        rusqlite::Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE notes (x TEXT);")
+            .unwrap();
+        let o = other.to_str().unwrap();
+        let e = format!("{:#}", run(&["findings", "--db", o]).unwrap_err());
+        assert!(e.contains("not a europenny bank store"), "{e}");
+        let e = format!("{:#}", run(&["unack", "ffff", "--db", o]).unwrap_err());
+        assert!(e.contains("not a europenny bank store"), "{e}");
     }
 
     #[test]

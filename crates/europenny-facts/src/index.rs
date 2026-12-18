@@ -70,6 +70,7 @@ const ENTRY_FIELDS: &[&str] = &[
     "generated_by",
     "facts",
     "deadlines",
+    "source_sha256",
     "sha256",
     "size",
     "modified",
@@ -119,6 +120,10 @@ pub struct Entry {
     pub generated_by: Option<String>,
     pub facts: Vec<EntryFact>,
     pub deadlines: Vec<EntryDeadline>,
+    /// The stamp of the file (a folder: of its listing) the session took
+    /// with `index_stat` before it read the file. Check and write refuse a
+    /// draft without it, or whose stamp no longer matches the file.
+    pub source_sha256: Option<String>,
     /// Written by europenny: the file's SHA-256 (a folder: of its listing).
     pub sha256: Option<String>,
     /// Written by europenny: the file's size in bytes (a folder: the sum
@@ -407,6 +412,17 @@ fn parse_inner(
     let facts = parse_entry_facts(cx, &fact_items, &subjects, cfg);
     let deadlines = parse_entry_deadlines(cx, &deadline_items, &subjects);
 
+    let source_sha256 = match opt_string(&map, "source_sha256") {
+        Some(h) if is_sha256(h.trim()) => Some(h.trim().to_ascii_lowercase()),
+        Some(_) => {
+            cx.err(
+                None,
+                "field `source_sha256` must be the 64 hex digits index_stat gave for the file",
+            );
+            None
+        }
+        None => None,
+    };
     let sha256 = match opt_string(&map, "sha256") {
         Some(h) if is_sha256(&h) => Some(h.to_ascii_lowercase()),
         Some(_) => {
@@ -480,6 +496,7 @@ fn parse_inner(
         generated_by,
         facts,
         deadlines,
+        source_sha256,
         sha256,
         size,
         modified,
@@ -787,8 +804,27 @@ pub struct IndexBase {
     leftovers: Vec<String>,
 }
 
-/// Folders below the index nested deeper than this are not read (a finding says so).
-const MAX_INDEX_DEPTH: usize = 32;
+/// Most folders a path of the data folder may lie in to be indexed: the
+/// scope walk, the check and the loader all count with [`folder_depth`], so
+/// nothing can be written that the loader then ignores.
+pub const MAX_FOLDER_DEPTH: usize = 32;
+
+/// How many folders `path` (relative to the data folder, a folder ending
+/// with `/`) lies in, the folder itself included for a folder path:
+/// `a/b/x.pdf` and `a/b/` are both 2. Its entry lies in as many folders
+/// below the index. A pure decision on the text.
+pub fn folder_depth(path: &str) -> usize {
+    let segs = path.trim_end_matches('/').split('/').count();
+    if path.ends_with('/') {
+        segs
+    } else {
+        segs.saturating_sub(1)
+    }
+}
+
+/// Folders below the index nested deeper than this are not read (a finding
+/// says so): the same limit as for the data folder.
+const MAX_INDEX_DEPTH: usize = MAX_FOLDER_DEPTH;
 
 fn finding_at(location: &str, path: &str, severity: Severity, message: String) -> Finding {
     Finding::structure(severity, path, location, None, None, message)
@@ -1053,7 +1089,8 @@ fn walk_index(
                 "a link inside the index; it is not followed".into(),
             ));
         } else if meta.is_dir() {
-            if depth >= MAX_INDEX_DEPTH {
+            // `here` holds entries of paths that lie in depth + 1 folders.
+            if depth + 1 > MAX_INDEX_DEPTH {
                 notes.push(finding_at(
                     &here,
                     "",

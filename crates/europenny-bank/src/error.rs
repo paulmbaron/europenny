@@ -48,6 +48,18 @@ pub enum BankError {
     /// A value read back from the store is not valid.
     #[error("store holds an invalid value: {0}")]
     Corrupt(String),
+
+    /// The file holds tables but none of the store's schema: another
+    /// program's database, never opened as a store or changed.
+    #[error(
+        "{0} is not a europenny bank store (it has no schema_migrations table); it is left as it is"
+    )]
+    NotAStore(PathBuf),
+
+    /// The store file, or its journal beside it, may not be written through:
+    /// a link, not a regular file, or a file with another name.
+    #[error("the bank store file {path} {reason}; it is not opened for writing")]
+    Unsafe { path: PathBuf, reason: String },
 }
 
 /// Result alias for this crate.

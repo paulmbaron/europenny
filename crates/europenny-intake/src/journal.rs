@@ -4,11 +4,13 @@
 //! Every operation that changes the data folder or the bank store (pull,
 //! sheet write, review, deadline done, bulk review, recover, bank import,
 //! acknowledgement, inbox note, digest mark) appends one line while it holds
-//! the write lock, so lines never interleave. The file is only appended to.
+//! the write lock, so lines never interleave. Lines are only ever added: an
+//! append writes the old bytes and the new line to a new file and renames it
+//! over the log, so the log is never opened for writing (see [`append`]).
 //! A line cut short by a crash is tolerated when read: it is skipped and
 //! counted, and the next append starts on a new line.
 
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -26,7 +28,7 @@ pub struct JournalEntry {
     /// When the operation ended: RFC 3339, UTC, microseconds.
     pub time: String,
     /// `pull`, `sheet_write`, `review`, `review_all_clean`, `deadline_done`,
-    /// `recover`, `bank_import`, `bank_ack`, `inbox_note`, `digest_mark_read`.
+    /// `recover`, `bank_import`, `bank_ack`, `bank_unack`, `bank_migrate`, `inbox_note`, `digest_mark_read`.
     pub op: String,
     /// Sheet ids, finding ids or import names the operation concerns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -85,38 +87,55 @@ fn journal_path(data_dir: &Path) -> PathBuf {
 }
 
 /// Append one line; the caller holds the write lock.
+///
+/// The first line makes the log as a new file created exclusively and
+/// renamed into place (see [`crate::safety::replace_with_new_file`]). After
+/// that the line is appended in place, so the cost does not grow with the
+/// log: the log is opened without following a link and only when the opened
+/// handle is a regular file with one name, so a log name that is a link or
+/// a hard link to a paper never carries the line into that paper. A torn
+/// last line (a crash in mid-append) is closed first. The bytes before the
+/// new line stay as they were, so the positions a digest printed stay
+/// valid. A failure is the caller's warning ([`note`]).
 pub(crate) fn append(
     _held: &WriteLock,
     data_dir: &Path,
     entry: &JournalEntry,
 ) -> Result<(), IntakeError> {
+    use std::io::Write as _;
     let path = journal_path(data_dir);
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(io_err(dir))?;
-    }
+    crate::safety::tool_dir(data_dir).map_err(io_err(&path))?;
     let mut line = serde_json::to_string(entry).map_err(|e| {
         IntakeError::Refused(vec![format!("the journal line could not be made: {e}")])
     })?;
     line.push('\n');
-    let mut f = std::fs::OpenOptions::new()
-        .read(true)
-        .append(true)
-        .create(true)
-        .open(&path)
-        .map_err(io_err(&path))?;
-    // A torn last line (a crash in mid-append) is closed first, so this
-    // line stands on its own.
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return crate::safety::replace_with_new_file(&path, line.as_bytes(), || Ok(()))
+                .map_err(io_err(&path));
+        }
+        Err(e) => return Err(io_err(&path)(e)),
+        Ok(_) => {}
+    }
+    let mut f =
+        crate::safety::open_plain_file(&path, std::fs::OpenOptions::new().read(true).append(true))
+            .map_err(|e| {
+                IntakeError::Refused(vec![format!(
+                    "the run log {JOURNAL_FILE} {e}; the line is not written through it"
+                )])
+            })?;
     let len = f.metadata().map_err(io_err(&path))?.len();
+    let mut bytes = Vec::with_capacity(line.len() + 1);
     if len > 0 {
         let mut last = [0u8; 1];
         f.seek(SeekFrom::Start(len - 1)).map_err(io_err(&path))?;
         f.read_exact(&mut last).map_err(io_err(&path))?;
         if last[0] != b'\n' {
-            line.insert(0, '\n');
+            bytes.push(b'\n');
         }
     }
-    // One write call per line.
-    f.write_all(line.as_bytes()).map_err(io_err(&path))?;
+    bytes.extend_from_slice(line.as_bytes());
+    f.write_all(&bytes).map_err(io_err(&path))?;
     f.sync_data().map_err(io_err(&path))?;
     Ok(())
 }
@@ -232,6 +251,12 @@ fn window_before(data_dir: &Path, end: u64) -> Result<Option<Vec<u8>>, IntakeErr
         .read_to_end(&mut bytes)
         .map_err(io_err(&path))?;
     Ok(Some(bytes))
+}
+
+/// True when `pos` is the start of a line of the run log (or its start),
+/// within its length.
+pub(crate) fn line_start(data_dir: &Path, pos: u64) -> bool {
+    matches!(window_before(data_dir, pos), Ok(Some(w)) if pos == 0 || w.last() == Some(&b'\n'))
 }
 
 /// The cut-off a digest prints for the run log read up to `end` (a
@@ -391,6 +416,7 @@ pub fn note_inbox_file(cfg: &IntakeConfig, file: &str, text: &str) -> Result<Str
 mod tests {
     use super::*;
     use crate::testutil::data_copy;
+    use std::io::Write as _;
 
     #[test]
     fn lines_round_trip_and_a_torn_line_is_skipped() {
@@ -460,6 +486,54 @@ mod tests {
         assert!(w.contains("run log line for pull was not written"), "{w}");
         assert!(w.contains("the operation itself stands"), "{w}");
         assert!(note(&lock, root, &JournalEntry::new("pull", "ok")).is_none());
+    }
+
+    /// Reviewer probe: the run log as a hard link to a paper outside the
+    /// data folder. The append is refused (a warning for the caller) and
+    /// the paper is unchanged. A link at the log's name is refused.
+    #[test]
+    fn appending_never_writes_through_a_hard_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        std::fs::create_dir_all(root.join("_europenny")).unwrap();
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        std::fs::hard_link(&paper, root.join(JOURNAL_FILE)).unwrap();
+        let j = JournalLock::acquire(&root).unwrap();
+        let e = j.append(&JournalEntry::new("pull", "ok")).unwrap_err();
+        assert!(e.to_string().contains("hard links"), "{e}");
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        assert_eq!(std::fs::metadata(&paper).unwrap().len(), 15);
+        // A log of its own: appended in place, earlier bytes kept.
+        std::fs::remove_file(root.join(JOURNAL_FILE)).unwrap();
+        j.append(&JournalEntry::new("pull", "ok")).unwrap();
+        let first = std::fs::read(root.join(JOURNAL_FILE)).unwrap();
+        j.append(&JournalEntry::new("review", "ok")).unwrap();
+        let both = std::fs::read(root.join(JOURNAL_FILE)).unwrap();
+        assert!(both.starts_with(&first));
+        let r = read_journal(&root).unwrap();
+        assert_eq!(r.entries.len(), 2);
+        assert_eq!(r.entries[0].op, "pull");
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        // No temporary file is left beside the log.
+        let names: Vec<String> = std::fs::read_dir(root.join("_europenny"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["journal.jsonl"]);
+        drop(j);
+        // `_europenny` as a junction: nothing is written through it.
+        let data2 = tmp.path().join("data2");
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir_all(&data2).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert!(crate::testutil::dir_link(
+            &data2.join("_europenny"),
+            &elsewhere
+        ));
+        let j = JournalLock::acquire(&data2).unwrap();
+        assert!(j.append(&JournalEntry::new("pull", "ok")).is_err());
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
     }
 
     #[test]

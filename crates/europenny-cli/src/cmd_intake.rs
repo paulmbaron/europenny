@@ -137,10 +137,6 @@ enum Cmd {
         /// nothing filed after it is touched
         #[arg(long, value_name = "READ_UNTIL", requires = "all_clean")]
         until: Option<String>,
-        /// With --all-clean: also the unreviewed sheets filed before the
-        /// last read digest (never those after the cut-off)
-        #[arg(long, requires = "all_clean")]
-        include_older: bool,
     },
     /// Set a folder up as a drop folder: check it, list what a pull would take
     /// from it now, write the marker .europenny-drop into it and add it to
@@ -387,7 +383,6 @@ fn exec(cli: Cli) -> Result<i32> {
             undo,
             all_clean,
             until,
-            include_older,
         } => {
             let cfg = settings(&common).intake();
             if all_clean {
@@ -396,7 +391,7 @@ fn exec(cli: Cli) -> Result<i32> {
                         "--until is missing: run `europenny digest`, check what it lists, and give the cut-off from its read_until line; nothing was changed"
                     );
                 };
-                let out = review_all_clean(&cfg, today(), &until, include_older)?;
+                let out = review_all_clean(&cfg, today(), &until)?;
                 if common.json {
                     print_json(&out)?;
                 } else {
@@ -852,10 +847,6 @@ mod tests {
         );
         assert_eq!(run_args(&["review", "--data", &d, "x", "--all-clean"]), 2);
         assert_eq!(
-            run_args(&["review", "--data", &d, "x", "--include-older"]),
-            2
-        );
-        assert_eq!(
             run_args(&["review", "--data", &d, "x", "--until", until]),
             2
         );
@@ -867,7 +858,6 @@ mod tests {
                 "--all-clean",
                 "--until",
                 until,
-                "--include-older",
                 "--json"
             ]),
             0

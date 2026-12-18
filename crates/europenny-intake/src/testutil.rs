@@ -24,6 +24,29 @@ pub fn copy_tree(from: &Path, to: &Path) {
     }
 }
 
+/// Make `link` a directory junction (Windows) or symlink to `target`; true
+/// when it was made. Both paths lie in a test's temporary folder.
+pub fn dir_link(link: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link.to_string_lossy().replace('/', "\\"))
+            .arg(target.to_string_lossy().replace('/', "\\"))
+            .output()
+            .is_ok_and(|o| o.status.success())
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).is_ok()
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = (link, target);
+        false
+    }
+}
+
 /// A temp copy of `fixtures/data` with `fixtures/intake/eingang` as its inbox.
 pub fn data_copy() -> tempfile::TempDir {
     let tmp = tempfile::tempdir().unwrap();

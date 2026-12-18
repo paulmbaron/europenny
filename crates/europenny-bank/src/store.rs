@@ -123,6 +123,96 @@ pub struct ImportRecord {
     pub last_date: Option<String>,
 }
 
+/// True when the database has the store's `schema_migrations` table.
+fn has_schema(conn: &Connection) -> Result<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |r| r.get(0),
+    )?)
+}
+
+/// The file SQLite keeps beside the store: its name with `suffix` added.
+fn sibling(path: &Path, suffix: &str) -> std::path::PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    s.into()
+}
+
+/// Kept in step with `write_through_problem` in europenny-intake's
+/// `safety.rs`: the bank crate cannot depend on the intake crate (intake
+/// depends on bank), so the decision exists twice.
+/// Why a store file may not be written through: a link, not a regular
+/// file, or one with more than one name (a hard link, whose other name may
+/// be a paper). `links` is `None` when the count cannot be read. A pure
+/// decision.
+pub(crate) fn write_refusal(is_link: bool, is_file: bool, links: Option<u64>) -> Option<String> {
+    if is_link {
+        Some("is a link".into())
+    } else if !is_file {
+        Some("is not a regular file".into())
+    } else {
+        match links {
+            Some(1) => None,
+            Some(n) => Some(format!("has {n} names (hard links)")),
+            None => Some("has a number of names that cannot be read".into()),
+        }
+    }
+}
+
+/// The number of names of an open file.
+fn link_count(f: &std::fs::File) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        winapi_util::file::information(f)
+            .ok()
+            .map(|i| i.number_of_links())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        f.metadata().ok().map(|m| m.nlink())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// Refuse a store file (or its journal) at `path` that may not be written
+/// through; a missing one is fine.
+///
+/// The check is by path, and SQLite then opens the file again by path; it
+/// also creates its `-journal` at each write without a new check. Accepted:
+/// the store is written only under the data folder's write lock, inside
+/// the data folder, and a `--db` outside a data folder takes no lock.
+fn check_writable(path: &Path) -> Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err(BankError::Io {
+                path: path.to_path_buf(),
+                source: e,
+            });
+        }
+    };
+    let is_link = meta.file_type().is_symlink();
+    let links = if !is_link && meta.is_file() {
+        std::fs::File::open(path).ok().and_then(|f| link_count(&f))
+    } else {
+        Some(1)
+    };
+    match write_refusal(is_link, meta.is_file(), links) {
+        Some(reason) => Err(BankError::Unsafe {
+            path: path.to_path_buf(),
+            reason,
+        }),
+        None => Ok(()),
+    }
+}
+
 /// Handle to the SQLite store.
 pub struct Store {
     conn: Connection,
@@ -130,8 +220,69 @@ pub struct Store {
 
 impl Store {
     /// Open or create the store at `path` and bring the schema up to date.
+    /// Refused when the file or its journal (`-journal`, `-wal`) is a link,
+    /// not a regular file or has another name (a hard link), so the store
+    /// never writes through to another file; and when the file is another
+    /// program's database ([`BankError::NotAStore`]).
     pub fn open(path: &Path) -> Result<Store> {
-        Store::init(Connection::open(path)?)
+        for p in [
+            path.to_path_buf(),
+            sibling(path, "-journal"),
+            sibling(path, "-wal"),
+        ] {
+            check_writable(&p)?;
+        }
+        let conn = Connection::open(path)?;
+        if !has_schema(&conn)? {
+            let tables: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table'",
+                [],
+                |r| r.get(0),
+            )?;
+            if tables > 0 {
+                return Err(BankError::NotAStore(path.to_path_buf()));
+            }
+        }
+        Store::init(conn)
+    }
+
+    /// Open an existing store for reading only: no file is created, no
+    /// schema is made or migrated, nothing is written. `None` for a missing
+    /// or empty file: no bank data. A file without the store's schema is
+    /// [`BankError::NotAStore`]. A newer schema is [`BankError::SchemaTooNew`]; an older one opens, and
+    /// the caller compares [`Store::schema_version`] with [`SCHEMA_VERSION`]
+    /// (a writing command brings it up to date).
+    pub fn open_read_only(path: &Path) -> Result<Option<Store>> {
+        match std::fs::metadata(path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => {
+                return Err(BankError::Io {
+                    path: path.to_path_buf(),
+                    source: e,
+                });
+            }
+            Ok(m) if m.len() == 0 => return Ok(None),
+            Ok(_) => {}
+        }
+        let conn = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        if !has_schema(&conn)? {
+            return Err(BankError::NotAStore(path.to_path_buf()));
+        }
+        let found: i64 = conn.query_row(
+            "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
+            [],
+            |r| r.get(0),
+        )?;
+        if found > SCHEMA_VERSION {
+            return Err(BankError::SchemaTooNew {
+                found,
+                supported: SCHEMA_VERSION,
+            });
+        }
+        Ok(Some(Store { conn }))
     }
 
     /// A store in memory, for tests and one-off analysis.
@@ -746,5 +897,94 @@ mod tests {
             Err(BankError::SchemaTooNew { found: 99, .. })
         ));
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Reading never creates, grows or migrates a store.
+    #[test]
+    fn read_only_open_never_writes() {
+        let dir = std::env::temp_dir().join(format!("europenny-bank-ro-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bank.db");
+        assert!(Store::open_read_only(&path).unwrap().is_none());
+        assert!(!path.exists());
+        std::fs::File::create(&path).unwrap();
+        assert!(Store::open_read_only(&path).unwrap().is_none());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+        std::fs::remove_file(&path).unwrap();
+        {
+            let mut store = Store::open(&path).unwrap();
+            store.import(&rows(&[GYM_OCT]), "a.csv", "t1").unwrap();
+            store
+                .conn
+                .execute_batch("DELETE FROM schema_migrations WHERE version = 2;")
+                .unwrap();
+        }
+        let before = std::fs::read(&path).unwrap();
+        let old = Store::open_read_only(&path).unwrap().unwrap();
+        assert_eq!(old.schema_version().unwrap(), 1);
+        assert_eq!(old.count().unwrap(), 1);
+        assert!(old.acknowledge("x", None, "t").is_err());
+        drop(old);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The store file is written through only when it is a regular file
+    /// with one name: a pure decision.
+    #[test]
+    fn only_a_plain_store_file_with_one_name_is_opened_for_writing() {
+        assert_eq!(write_refusal(false, true, Some(1)), None);
+        assert!(write_refusal(true, true, Some(1)).is_some());
+        assert!(write_refusal(false, false, Some(1)).is_some());
+        assert!(
+            write_refusal(false, true, Some(2))
+                .unwrap()
+                .contains("2 names")
+        );
+        assert!(write_refusal(false, true, None).is_some());
+    }
+
+    /// A store name or a journal beside it that is a hard link of another
+    /// file is refused; the other file keeps its content. Another
+    /// program's database is not a store, for reading or writing.
+    #[test]
+    fn a_hard_linked_store_or_journal_and_a_foreign_database_are_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        let db = tmp.path().join("bank.db");
+        std::fs::hard_link(&paper, &db).unwrap();
+        let e = Store::open(&db).err().unwrap();
+        assert!(matches!(e, BankError::Unsafe { .. }), "{e}");
+        assert!(e.to_string().contains("2 names"), "{e}");
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        std::fs::remove_file(&db).unwrap();
+        // A journal beside a new store, linked to the paper.
+        std::fs::hard_link(&paper, sibling(&db, "-journal")).unwrap();
+        assert!(matches!(
+            Store::open(&db).err().unwrap(),
+            BankError::Unsafe { .. }
+        ));
+        assert!(!db.exists());
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        std::fs::remove_file(sibling(&db, "-journal")).unwrap();
+        // Another program's database: tables, no schema_migrations.
+        let other = tmp.path().join("other.db");
+        Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE notes (x TEXT);")
+            .unwrap();
+        let before = std::fs::read(&other).unwrap();
+        assert!(matches!(
+            Store::open(&other).err().unwrap(),
+            BankError::NotAStore(_)
+        ));
+        assert!(matches!(
+            Store::open_read_only(&other).err().unwrap(),
+            BankError::NotAStore(_)
+        ));
+        assert_eq!(std::fs::read(&other).unwrap(), before);
+        // A plain new store opens.
+        assert!(Store::open(&db).is_ok());
     }
 }

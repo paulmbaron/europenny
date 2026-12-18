@@ -14,16 +14,48 @@ use crate::index_scope::{
     EntryChecker, EntryState, IndexScope, IndexState, TodoOptions, coverage, coverage_fingerprint,
     index_todo,
 };
-use crate::index_write::{PruneOptions, check_entry, prune_index, write_entry};
+use crate::index_write::{
+    EntryCheck, EntryWritten, check_entry, index_stat, prune_index, write_entry,
+};
 use crate::journal::read_journal;
-use crate::testutil::{data_copy, draft, tree_digest, tree_digest_all};
+use crate::testutil::{data_copy, dir_link, draft, tree_digest, tree_digest_all};
 use europenny_facts::Unchecked;
 
-fn apply() -> PruneOptions {
-    PruneOptions {
-        apply: true,
-        expect: None,
+/// `text` with the `source_sha256` of its path as it is now, the way a
+/// session takes it with `index_stat` before reading; unchanged when the
+/// path cannot be stamped (the refusal cases).
+fn stamped(cfg: &IntakeConfig, text: &str) -> String {
+    let Some(path) = text
+        .lines()
+        .find_map(|l| l.strip_prefix("path: "))
+        .map(str::trim)
+    else {
+        return text.to_string();
+    };
+    let Ok(stamp) = index_stat(cfg, path) else {
+        return text.to_string();
+    };
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        if line.starts_with("source_sha256:") {
+            continue;
+        }
+        out.push_str(line);
+        if line.starts_with("path: ") {
+            out.push_str(&format!("source_sha256: {}\n", stamp.source_sha256));
+        }
     }
+    out
+}
+
+/// Write a draft stamped now.
+fn write(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, IntakeError> {
+    write_entry(cfg, &stamped(cfg, text))
+}
+
+/// Check a draft stamped now.
+fn check_now(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeError> {
+    check_entry(cfg, &stamped(cfg, text))
 }
 
 const LEDGER: &str = "auto/CAR-LEDGER.md";
@@ -60,29 +92,6 @@ fn touch(p: &Path, secs: i64) {
 fn set_time(p: &Path, t: SystemTime) {
     let f = std::fs::File::options().write(true).open(p).unwrap();
     f.set_modified(t).unwrap();
-}
-
-/// A folder link inside the test's temporary folder: a junction on
-/// Windows, a symlink elsewhere. False where none can be made.
-fn dir_link(link: &Path, target: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(link.to_string_lossy().replace('/', "\\"))
-            .arg(target.to_string_lossy().replace('/', "\\"))
-            .output()
-            .is_ok_and(|o| o.status.success())
-    }
-    #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(target, link).is_ok()
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        let _ = (link, target);
-        false
-    }
 }
 
 /// Rename a folder to a spelling that differs only in case, in two steps
@@ -158,8 +167,9 @@ fn write_then_a_change_marks_the_entry_stale_and_a_touch_heals() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
-    let text = draft("index-car-ledger.md");
-    let check = check_entry(&cfg, &text).unwrap();
+    // The draft as a session sends it: with the stamp taken before reading.
+    let text = stamped(&cfg, &draft("index-car-ledger.md"));
+    let check = check_now(&cfg, &text).unwrap();
     assert!(check.can_write(), "{}", check.render_text());
     assert_eq!(check.location.as_deref(), Some(LEDGER_ENTRY));
     assert!(!check.replaces);
@@ -167,7 +177,7 @@ fn write_then_a_change_marks_the_entry_stale_and_a_touch_heals() {
     assert!(!root.join(LEDGER_ENTRY).exists());
 
     let before = std::fs::read(root.join(LEDGER)).unwrap();
-    let out = write_entry(&cfg, &text).unwrap();
+    let out = write(&cfg, &text).unwrap();
     assert!(!out.replaced);
     assert_eq!(out.size, before.len() as u64);
     assert_eq!(out.sha256, europenny_facts::sha256_hex(&before));
@@ -294,10 +304,10 @@ fn write_then_a_change_marks_the_entry_stale_and_a_touch_heals() {
     assert_eq!(todo.stale_entries, [LEDGER]);
 
     // Refreshing replaces the entry and clears the mark.
-    let again = write_entry(&cfg, &text).unwrap();
+    let again = write(&cfg, &text).unwrap();
     assert!(again.replaced);
     assert_eq!(state_of(&cfg, LEDGER, false), IndexState::Indexed);
-    assert!(check_entry(&cfg, &text).unwrap().replaces);
+    assert!(check_now(&cfg, &text).unwrap().replaces);
 }
 
 #[test]
@@ -305,7 +315,7 @@ fn a_folder_entry_covers_its_files_by_their_listing() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
-    let out = write_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    let out = write(&cfg, &draft("index-recherche.md")).unwrap();
     assert_eq!(out.covered_files, Some(2));
     assert!(
         root.join("_europenny/index/auto/recherche/_folder.md")
@@ -333,7 +343,7 @@ fn a_folder_entry_covers_its_files_by_their_listing() {
     assert_eq!(todo.stale_entries, ["auto/recherche/"]);
     // Refreshed, it covers three.
     assert_eq!(
-        write_entry(&cfg, &draft("index-recherche.md"))
+        write(&cfg, &draft("index-recherche.md"))
             .unwrap()
             .covered_files,
         Some(3)
@@ -348,7 +358,7 @@ fn a_folder_entry_covers_its_files_by_their_listing() {
         state_of(&cfg, "auto/recherche/angebot-a.txt", false),
         IndexState::Stale
     );
-    write_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    write(&cfg, &draft("index-recherche.md")).unwrap();
     // Removing one makes it stale again.
     std::fs::remove_file(&new).unwrap();
     assert_eq!(
@@ -360,7 +370,7 @@ fn a_folder_entry_covers_its_files_by_their_listing() {
         "generated_by: synthetic draft\n",
         "skip: generated offers, superseded by the contract\n",
     );
-    write_entry(&cfg, &skip).unwrap();
+    write(&cfg, &skip).unwrap();
     assert_eq!(
         state_of(&cfg, "auto/recherche/angebot-b.txt", false),
         IndexState::Skipped
@@ -373,8 +383,8 @@ fn single_entries_are_checked_on_their_own() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
-    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
-    write_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    write(&cfg, &draft("index-recherche.md")).unwrap();
     let idx = index(&cfg);
     let checker = EntryChecker::new(&cfg).unwrap();
     let ledger = idx.get(LEDGER).unwrap();
@@ -413,8 +423,8 @@ fn the_other_kind_is_unchecked_not_changed() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
-    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
-    write_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    write(&cfg, &draft("index-recherche.md")).unwrap();
     let idx = index(&cfg);
     std::fs::remove_file(root.join(LEDGER)).unwrap();
     std::fs::create_dir(root.join(LEDGER)).unwrap();
@@ -549,7 +559,7 @@ fn refusals_change_nothing() {
         (big, "too_large"),
     ];
     for (text, code) in &cases {
-        let check = check_entry(&cfg, text).unwrap();
+        let check = check_now(&cfg, text).unwrap();
         assert!(!check.can_write(), "{text}");
         assert_eq!(check.exit_code(), 2);
         if !code.is_empty() {
@@ -559,7 +569,7 @@ fn refusals_change_nothing() {
                 check.render_text()
             );
         }
-        match write_entry(&cfg, text) {
+        match write(&cfg, text) {
             Err(IntakeError::Refused(r)) => assert!(!r.is_empty()),
             other => panic!("{other:?}"),
         }
@@ -570,13 +580,13 @@ fn refusals_change_nothing() {
         .map(|i| format!("  - {{key: k{i}, value: {i}, level: user}}\n"))
         .collect();
     many = many.replace("facts:\n", &format!("facts:\n{facts}"));
-    let check = check_entry(&cfg, &many).unwrap();
+    let check = check_now(&cfg, &many).unwrap();
     assert!(
         check.blocking().iter().any(|b| b.contains("at most 60")),
         "{}",
         check.render_text()
     );
-    assert!(write_entry(&cfg, &many).is_err());
+    assert!(write(&cfg, &many).is_err());
     assert_eq!(tree_digest(root), before);
 }
 
@@ -589,7 +599,7 @@ fn a_taken_location_and_a_failed_rename_are_refused_cleanly() {
     std::fs::create_dir_all(root.join("_europenny/index/auto")).unwrap();
     // A folder where the entry file belongs.
     std::fs::create_dir_all(root.join(LEDGER_ENTRY)).unwrap();
-    let check = check_entry(&cfg, &text).unwrap();
+    let check = check_now(&cfg, &text).unwrap();
     assert!(
         check.problems.iter().any(|p| p.code == "location_taken"),
         "{}",
@@ -602,7 +612,7 @@ fn a_taken_location_and_a_failed_rename_are_refused_cleanly() {
         "---\npath: auto/OTHER.md\nkind: note\ntitle: t\nsummary: s\n---\n",
     )
     .unwrap();
-    let check = check_entry(&cfg, &text).unwrap();
+    let check = check_now(&cfg, &text).unwrap();
     assert!(check.problems.iter().any(|p| p.code == "location_taken"));
     // An entry of the same file spelled in another case is replaced.
     std::fs::write(
@@ -610,7 +620,7 @@ fn a_taken_location_and_a_failed_rename_are_refused_cleanly() {
         "---\npath: Auto/CAR-LEDGER.md\nkind: note\ntitle: t\nsummary: s\n---\n",
     )
     .unwrap();
-    let check = check_entry(&cfg, &text).unwrap();
+    let check = check_now(&cfg, &text).unwrap();
     assert!(
         check.can_write() && check.replaces,
         "{}",
@@ -618,7 +628,7 @@ fn a_taken_location_and_a_failed_rename_are_refused_cleanly() {
     );
     // An unreadable entry there is not overwritten blindly.
     std::fs::write(root.join(LEDGER_ENTRY), [0xff, 0xfe, 0x00, 0x80]).unwrap();
-    let check = check_entry(&cfg, &text).unwrap();
+    let check = check_now(&cfg, &text).unwrap();
     assert!(
         check
             .problems
@@ -630,7 +640,7 @@ fn a_taken_location_and_a_failed_rename_are_refused_cleanly() {
     std::fs::remove_file(root.join(LEDGER_ENTRY)).unwrap();
     // The rename fails: no entry and no temporary file are left.
     crate::write::faults::set(Some("index-rename"));
-    let r = write_entry(&cfg, &text);
+    let r = write(&cfg, &text);
     crate::write::faults::set(None);
     assert!(r.is_err());
     assert!(!root.join(LEDGER_ENTRY).exists());
@@ -644,7 +654,7 @@ fn a_taken_location_and_a_failed_rename_are_refused_cleanly() {
     let busy = crate::lock::WriteLock::acquire_within(root, None, Duration::ZERO);
     assert!(busy.is_err());
     drop(held);
-    assert!(write_entry(&cfg, &text).is_ok());
+    assert!(write(&cfg, &text).is_ok());
 }
 
 /// The person renames `auto` to `Auto`: the next write renames the index
@@ -654,13 +664,13 @@ fn a_folder_renamed_in_case_moves_its_index_folder() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
-    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
-    write_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    write(&cfg, &draft("index-recherche.md")).unwrap();
     rename_case(&root.join("auto"), &root.join("Auto"));
     let text = draft("index-car-ledger.md").replace("auto/CAR-LEDGER.md", "Auto/CAR-LEDGER.md");
-    let check = check_entry(&cfg, &text).unwrap();
+    let check = check_now(&cfg, &text).unwrap();
     assert!(check.can_write(), "{}", check.render_text());
-    let out = write_entry(&cfg, &text).unwrap();
+    let out = write(&cfg, &text).unwrap();
     assert!(out.replaced, "{}", out.render_text());
     assert_eq!(out.renamed.len(), 1, "{:?}", out.renamed);
     assert!(out.renamed[0].contains("auto -> Auto"), "{:?}", out.renamed);
@@ -686,79 +696,57 @@ fn a_folder_renamed_in_case_moves_its_index_folder() {
         IndexState::Indexed
     );
     // A second write changes nothing more.
-    assert!(write_entry(&cfg, &text).unwrap().renamed.is_empty());
+    assert!(write(&cfg, &text).unwrap().renamed.is_empty());
 }
 
+/// Prune only reports: orphans and leftovers are listed, nothing is
+/// deleted, with or without the file coming back.
 #[test]
-fn prune_lists_by_default_and_removes_only_orphans_with_apply() {
+fn prune_only_reports_orphans_and_leftovers() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
-    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
     let leftover = root.join("_europenny/index/auto/.CAR-LEDGER.md.md.europenny-tmp");
     std::fs::write(&leftover, "partial").unwrap();
     let before = tree_digest(root);
-    let dry = prune_index(&cfg, &PruneOptions::default()).unwrap();
-    assert!(!dry.applied);
+    let dry = prune_index(&cfg).unwrap();
     assert_eq!(dry.orphans.len(), 1);
     assert_eq!(dry.leftovers.len(), 1);
-    assert!(dry.guard.is_empty());
-    assert!(
-        dry.render_text().contains("--apply"),
-        "{}",
-        dry.render_text()
-    );
+    assert_eq!(dry.exit_code(), 0);
+    let text = dry.render_text();
+    assert!(text.contains("nothing is deleted"), "{text}");
+    assert!(!text.contains("--apply"), "{text}");
     assert_eq!(tree_digest(root), before);
     let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
     assert_eq!(todo.leftovers.len(), 1);
     assert!(todo.render_text().contains("leftover temporary files"));
 
-    // The ledger goes away too: now it is an orphan as well.
+    // The ledger goes away too: now it is an orphan as well, and stays.
     std::fs::remove_file(root.join(LEDGER)).unwrap();
-    // An expected count that does not match deletes nothing.
-    let wrong = prune_index(
-        &cfg,
-        &PruneOptions {
-            apply: true,
-            expect: Some(5),
-        },
-    );
-    assert!(matches!(wrong, Err(IntakeError::Refused(_))), "{wrong:?}");
-    assert!(root.join(LEDGER_ENTRY).exists());
-    let out = prune_index(&cfg, &apply()).unwrap();
-    assert_eq!(out.exit_code(), 0, "{}", out.render_text());
-    let mut removed = out.removed.clone();
-    removed.sort();
+    let out = prune_index(&cfg).unwrap();
+    let mut orphans: Vec<&str> = out.orphans.iter().map(|o| o.location.as_str()).collect();
+    orphans.sort_unstable();
+    assert_eq!(orphans, [LEDGER_ENTRY, "_europenny/index/wohnen/ALT.md.md"]);
+    assert!(root.join(LEDGER_ENTRY).is_file());
+    assert!(leftover.is_file());
+    // Its entry is shown as gone, one at a time too.
+    let idx = index(&cfg);
+    let checker = EntryChecker::new(&cfg).unwrap();
     assert_eq!(
-        removed,
-        [
-            "_europenny/index/auto/.CAR-LEDGER.md.md.europenny-tmp",
-            LEDGER_ENTRY,
-            "_europenny/index/wohnen/ALT.md.md"
-        ]
+        checker.state(&idx, idx.get(LEDGER).unwrap()),
+        EntryState::Gone
     );
-    // Emptied folders below the index go; the index folder stays.
-    assert!(!root.join("_europenny/index/wohnen").exists());
-    assert!(!root.join("_europenny/index/auto").exists());
-    assert!(root.join("_europenny/index").is_dir());
-    // Nothing outside the index changed.
-    let after = tree_digest(root);
-    for (k, v) in &before {
-        if !k.starts_with("_europenny/index/") && k != LEDGER {
-            assert_eq!(after.get(k), Some(v), "{k}");
-        }
-    }
-    assert_eq!(
+    assert_ne!(
         read_journal(root).unwrap().entries.last().unwrap().op,
         "index_prune"
     );
-    assert!(prune_index(&cfg, &apply()).unwrap().orphans.is_empty());
 }
 
 /// A moved or offline folder turns every entry below it into an orphan:
-/// prune refuses unless the person names the count.
+/// prune names the folder and deletes nothing.
 #[test]
-fn prune_refuses_a_mass_deletion_without_the_expected_count() {
+fn prune_names_a_missing_folder_and_keeps_its_entries() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
@@ -772,30 +760,13 @@ fn prune_refuses_a_mass_deletion_without_the_expected_count() {
         )
         .unwrap();
     }
-    let dry = prune_index(&cfg, &PruneOptions::default()).unwrap();
-    assert_eq!(dry.orphans.len(), 26);
-    assert_eq!(dry.guard.len(), 2, "{:?}", dry.guard);
-    assert_eq!(dry.missing_folders, ["reisen/ (25 entries)"]);
-    assert!(dry.render_text().contains("--apply --expect 26"));
     let before = tree_digest(root);
-    match prune_index(&cfg, &apply()) {
-        Err(IntakeError::Refused(r)) => {
-            assert!(r.iter().any(|x| x.contains("`reisen/` is gone")), "{r:?}");
-            assert!(r.iter().any(|x| x.contains("--expect 26")), "{r:?}");
-        }
-        other => panic!("{other:?}"),
-    }
+    let dry = prune_index(&cfg).unwrap();
+    assert_eq!(dry.orphans.len(), 26);
+    assert_eq!(dry.missing_folders, ["reisen/ (25 entries)"]);
+    assert!(dry.render_text().contains("folders that are gone"));
     assert_eq!(tree_digest(root), before);
-    let out = prune_index(
-        &cfg,
-        &PruneOptions {
-            apply: true,
-            expect: Some(26),
-        },
-    )
-    .unwrap();
-    assert_eq!(out.removed.len(), 26);
-    assert!(!dir.exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 25);
 }
 
 /// `_europenny`, the index, or a folder inside it as a link: prune and
@@ -839,18 +810,16 @@ fn links_in_the_index_path_are_refused() {
             // below it is refused.
             let idx = index(&cfg);
             assert!(idx.issues().iter().any(|f| f.message.contains("link")));
-            assert!(prune_index(&cfg, &apply()).is_ok());
-            let w = write_entry(&cfg, &draft("index-car-ledger.md"));
+            assert!(prune_index(&cfg).is_ok());
+            let w = write(&cfg, &draft("index-car-ledger.md"));
             assert!(matches!(w, Err(IntakeError::Refused(_))), "{w:?}");
         } else {
             let idx = index(&cfg);
             assert!(idx.files().is_empty());
             assert!(idx.issues()[0].message.contains("link"));
-            for opts in [PruneOptions::default(), apply()] {
-                let p = prune_index(&cfg, &opts);
-                assert!(matches!(p, Err(IntakeError::Refused(_))), "{p:?}");
-            }
-            let w = write_entry(&cfg, &draft("index-car-ledger.md"));
+            let p = prune_index(&cfg);
+            assert!(matches!(p, Err(IntakeError::Refused(_))), "{p:?}");
+            let w = write(&cfg, &draft("index-car-ledger.md"));
             assert!(matches!(w, Err(IntakeError::Refused(_))), "{w:?}");
         }
         assert!(victim.is_file(), "{linked}");
@@ -885,7 +854,7 @@ fn configured_roots_and_excludes() {
         outside.paths.contains(&"wohnen/".to_string()),
         "{outside:?}"
     );
-    let check = check_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    let check = check_now(&cfg, &draft("index-recherche.md")).unwrap();
     assert!(check.problems.iter().any(|p| p.code == "out_of_scope"));
     for bad in [
         "[index]\nroots = [\"../x\"]\n",
@@ -998,7 +967,7 @@ fn gaps_clutter_and_filed_originals_are_reported() {
     assert!(json["not_covered"].as_array().unwrap().len() >= 3);
     assert_eq!(json["filed_originals"], 1);
     // The filed original is refused as an entry.
-    let check = check_entry(
+    let check = check_now(
         &cfg,
         &draft("index-car-ledger.md").replace("auto/CAR-LEDGER.md", "auto/scan.pdf"),
     )
@@ -1006,10 +975,10 @@ fn gaps_clutter_and_filed_originals_are_reported() {
     assert!(check.problems.iter().any(|p| p.code == "fact_layer"));
 }
 
-/// A folder deep below a root that is moved or not synced: five or more
-/// entries below it need the expected count, and the dry run names it.
+/// A folder deep below a root that is moved or not synced: the report
+/// names the topmost folder that is gone.
 #[test]
-fn prune_watches_missing_folders_at_any_depth() {
+fn prune_names_missing_folders_at_any_depth() {
     let tmp = data_copy();
     let root = tmp.path();
     let cfg = cfg(root);
@@ -1022,25 +991,11 @@ fn prune_watches_missing_folders_at_any_depth() {
         )
         .unwrap();
     }
-    let dry = prune_index(&cfg, &PruneOptions::default()).unwrap();
+    let dry = prune_index(&cfg).unwrap();
     assert_eq!(dry.orphans.len(), 6);
     assert_eq!(dry.missing_folders, ["wohnen/alt/ (5 entries)"]);
-    assert_eq!(dry.guard.len(), 1, "{:?}", dry.guard);
     assert!(dry.render_text().contains("folders that are gone"));
-    assert!(matches!(
-        prune_index(&cfg, &apply()),
-        Err(IntakeError::Refused(_))
-    ));
     assert!(dir.join("beleg-0.pdf.md").is_file());
-    let out = prune_index(
-        &cfg,
-        &PruneOptions {
-            apply: true,
-            expect: Some(6),
-        },
-    )
-    .unwrap();
-    assert_eq!(out.removed.len(), 6);
 }
 
 /// A change in the same second as the write, same size and time: hashed,
@@ -1054,7 +1009,7 @@ fn same_second_changes_and_stale_restamps_are_caught() {
     // The file written just now: its time is within seconds of the write.
     let original = std::fs::read(root.join(LEDGER)).unwrap();
     std::fs::write(root.join(LEDGER), &original).unwrap();
-    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
     let e = index(&cfg).get(LEDGER).unwrap().clone();
     let (m, i) = (e.modified.unwrap(), e.indexed.unwrap());
     assert!((m - i).num_seconds().abs() <= 2, "{m} {i}");
@@ -1087,4 +1042,402 @@ fn same_second_changes_and_stale_restamps_are_caught() {
         std::fs::read(root.join(LEDGER_ENTRY)).unwrap(),
         entry_before
     );
+}
+
+/// A synthetic one-file draft with an amount and a deadline.
+fn note_draft(p: &str) -> String {
+    format!(
+        "---\npath: {p}\nkind: note\ntitle: Model\nsummary: EUR 500\ndeadlines:\n  - {{ date: 2027-01-03, what: due }}\n---\n"
+    )
+}
+
+/// A bare data folder inside the test's temporary folder, with room
+/// beside it for files outside the data folder.
+fn bare() -> (tempfile::TempDir, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let r = tmp.path().join("data");
+    std::fs::create_dir_all(r.join("a")).unwrap();
+    (tmp, r)
+}
+
+/// Reviewer probe: a refused draft rewrote a paper hard-linked to the
+/// lock's holder file, and a write appended to a paper hard-linked to the
+/// run log. Now a refused draft takes no lock, and neither file is ever
+/// written in place.
+#[test]
+fn index_writes_never_reach_a_hard_linked_paper() {
+    let (tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::create_dir_all(r.join("_europenny")).unwrap();
+    let paper = tmp.path().join("paper");
+    std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+    std::fs::hard_link(&paper, r.join(crate::lock::HOLDER_FILE)).unwrap();
+    assert!(write(&cfg, "malformed").is_err());
+    assert!(!r.join(crate::lock::LOCK_FILE).exists());
+    std::fs::write(r.join("a/doc"), "Model").unwrap();
+    write(&cfg, &note_draft("a/doc")).unwrap();
+    let log = tmp.path().join("log-paper");
+    std::fs::write(&log, "SYNTHETIC PAPER").unwrap();
+    std::fs::remove_file(r.join(crate::journal::JOURNAL_FILE)).unwrap();
+    std::fs::hard_link(&log, r.join(crate::journal::JOURNAL_FILE)).unwrap();
+    write(&cfg, &note_draft("a/doc")).unwrap();
+    assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "SYNTHETIC PAPER");
+}
+
+/// Reviewer probe: a plain-text file at the entry location was replaced.
+/// Only a file that loads as the entry of the same path is.
+#[test]
+fn a_file_that_is_not_the_entry_is_never_replaced() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/invoice"), "EUR 500 due 2027-01-03").unwrap();
+    let ent = r.join("_europenny/index/a/invoice.md");
+    std::fs::create_dir_all(ent.parent().unwrap()).unwrap();
+    for text in [
+        "user's notes, no YAML",
+        "---\nkind: note\n---\nno path",
+        "---\npath: a/other\nkind: note\ntitle: t\nsummary: s\n---\n",
+    ] {
+        std::fs::write(&ent, text).unwrap();
+        let c = check_now(&cfg, &note_draft("a/invoice")).unwrap();
+        assert!(!c.can_write(), "{text}");
+        let w = write(&cfg, &note_draft("a/invoice"));
+        assert!(matches!(w, Err(IntakeError::Refused(_))), "{w:?}");
+        assert_eq!(std::fs::read_to_string(&ent).unwrap(), text);
+    }
+    // The entry of the same path is replaced.
+    std::fs::remove_file(&ent).unwrap();
+    write(&cfg, &note_draft("a/invoice")).unwrap();
+    assert!(write(&cfg, &note_draft("a/invoice")).unwrap().replaced);
+}
+
+/// Reviewer probe: an entry drafted from one version of a file was
+/// stamped with another and showed as indexed. The draft carries the
+/// stamp taken before reading; check and write refuse another one, and a
+/// draft without it is refused with the procedure.
+#[test]
+fn an_entry_of_another_version_is_refused() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    let src = r.join("a/invoice");
+    std::fs::write(&src, "EUR 500 due 2027-01-03").unwrap();
+    let read = stamped(&cfg, &note_draft("a/invoice"));
+    assert!(check_entry(&cfg, &read).unwrap().can_write());
+    std::fs::write(&src, "EUR 600 due 2026-12-19").unwrap();
+    let c = check_entry(&cfg, &read).unwrap();
+    assert!(
+        c.blocking().iter().any(|m| m.contains("changed since")),
+        "{:?}",
+        c.blocking()
+    );
+    let w = write_entry(&cfg, &read);
+    assert!(matches!(w, Err(IntakeError::Refused(_))), "{w:?}");
+    assert!(index(&cfg).get("a/invoice").is_none());
+    let bare_draft = check_entry(&cfg, &note_draft("a/invoice")).unwrap();
+    assert!(
+        bare_draft
+            .blocking()
+            .iter()
+            .any(|m| m.contains("index_stat")),
+        "{:?}",
+        bare_draft.blocking()
+    );
+    let bad = read.replace("source_sha256: ", "source_sha256: x");
+    assert!(!check_entry(&cfg, &bad).unwrap().can_write());
+    // The stamp index_stat gives is the one the entry is written with, and
+    // index_todo lists it per file.
+    let stat = index_stat(&cfg, "a/invoice").unwrap();
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert_eq!(
+        todo.next[0].files[0].source_sha256.as_deref(),
+        Some(stat.source_sha256.as_str())
+    );
+    write(&cfg, &note_draft("a/invoice")).unwrap();
+    let e = index(&cfg).get("a/invoice").unwrap().clone();
+    assert_eq!(e.sha256.as_deref(), Some(stat.source_sha256.as_str()));
+    assert_eq!(e.source_sha256, e.sha256);
+    assert!(stat.render_text().contains(&stat.source_sha256));
+    assert!(index_stat(&cfg, "a/missing").is_err());
+    assert!(index_stat(&cfg, "../a").is_err());
+}
+
+/// Reviewer probe: an entry without a hash counted as indexed.
+#[test]
+fn an_entry_without_a_hash_is_stale() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/doc"), "Model").unwrap();
+    write(&cfg, &note_draft("a/doc")).unwrap();
+    let ent = r.join("_europenny/index/a/doc.md");
+    let text = std::fs::read_to_string(&ent).unwrap();
+    let without: String = text
+        .lines()
+        .filter(|l| !l.starts_with("sha256:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    std::fs::write(&ent, without).unwrap();
+    assert_eq!(state_of(&cfg, "a/doc", false), IndexState::Stale);
+    assert_eq!(state_of(&cfg, "a/doc", true), IndexState::Stale);
+}
+
+/// Reviewer probes: a plain file in the index counted as an orphan, and an
+/// entry behind a linked folder was an orphan (and pruned). Neither is.
+#[test]
+fn only_a_confirmed_absence_makes_an_orphan() {
+    let (tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::create_dir_all(r.join("_europenny/index/a")).unwrap();
+    std::fs::write(r.join("_europenny/index/a/notes.md"), "plain text").unwrap();
+    std::fs::create_dir_all(r.join("a/old")).unwrap();
+    std::fs::write(r.join("a/old/doc"), "Model").unwrap();
+    write(&cfg, &note_draft("a/old/doc")).unwrap();
+    std::fs::rename(r.join("a/old"), tmp.path().join("saved")).unwrap();
+    std::fs::create_dir(tmp.path().join("other")).unwrap();
+    assert!(
+        dir_link(&r.join("a/old"), &tmp.path().join("other")) || !cfg!(windows),
+        "a junction must be possible on Windows"
+    );
+    if !r.join("a/old").exists() {
+        return;
+    }
+    let p = prune_index(&cfg).unwrap();
+    assert!(p.orphans.is_empty(), "{:?}", p.orphans);
+    assert_eq!(p.unobservable.len(), 1);
+    assert!(p.render_text().contains("cannot be observed"));
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert!(todo.orphans.is_empty());
+    assert!(
+        todo.not_covered
+            .iter()
+            .any(|g| g.reason == "unreached_entry" && g.paths == ["a/old/doc"]),
+        "{:?}",
+        todo.not_covered
+    );
+    let idx = index(&cfg);
+    let checker = EntryChecker::new(&cfg).unwrap();
+    assert_eq!(
+        // Behind a link it cannot be compared: unchecked, never gone or
+        // changed (the reading side's rule, the safer one).
+        checker.state(&idx, idx.get("a/old/doc").unwrap()),
+        EntryState::Unchecked(Unchecked::BehindLink)
+    );
+    assert!(r.join("_europenny/index/a/old/doc.md").is_file());
+    assert!(r.join("_europenny/index/a/notes.md").is_file());
+}
+
+/// Reviewer probe: an entry 33 folders deep was written but never read.
+/// The check refuses it, and the deepest allowed one reads back.
+#[test]
+fn nesting_depth_is_counted_alike_by_write_and_read() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    let too_deep = format!("a/{}doc", "b/".repeat(32));
+    let deepest = format!("a/{}doc", "b/".repeat(31));
+    for p in [&too_deep, &deepest] {
+        std::fs::create_dir_all(r.join(p).parent().unwrap()).unwrap();
+        std::fs::write(r.join(p), "Model").unwrap();
+    }
+    assert!(matches!(
+        write(&cfg, &note_draft(&too_deep)),
+        Err(IntakeError::Refused(_))
+    ));
+    write(&cfg, &note_draft(&deepest)).unwrap();
+    assert!(index(&cfg).get(&deepest).is_some());
+    assert_eq!(state_of(&cfg, &deepest, false), IndexState::Indexed);
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert!(
+        todo.not_covered.iter().any(|g| g.reason == "too_deep"),
+        "{:?}",
+        todo.not_covered
+    );
+}
+
+/// Reviewer probe: a stale folder entry with no stale file below it did
+/// not show in the headline or the work list. And the folder stamp covers
+/// every file below the folder: writing a child's entry keeps the folder
+/// entry unchanged.
+#[test]
+fn a_stale_folder_entry_shows_even_without_a_stale_file() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/1"), "Model").unwrap();
+    std::fs::create_dir_all(r.join("a/deep")).unwrap();
+    std::fs::write(r.join("a/deep/2"), "Model").unwrap();
+    write(&cfg, &note_draft("a/")).unwrap();
+    let folder_before = index(&cfg).get("a/").unwrap().sha256.clone();
+    write(&cfg, &note_draft("a/1")).unwrap();
+    write(&cfg, &note_draft("a/deep/")).unwrap();
+    write(&cfg, &note_draft("a/deep/2")).unwrap();
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert!(todo.stale_entries.is_empty(), "{:?}", todo.stale_entries);
+    assert_eq!(index(&cfg).get("a/").unwrap().sha256, folder_before);
+    // A file below changes: both its entry and the folder entry are stale.
+    std::fs::write(r.join("a/1"), "Model 2").unwrap();
+    touch(&r.join("a/1"), -120);
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert_eq!(todo.stale_entries, ["a/1", "a/"]);
+    assert_eq!(todo.stale_entries_without_files, ["a/"]);
+    assert!(todo.headline().contains("2 stale"), "{}", todo.headline());
+    let listed: Vec<&str> = todo
+        .next
+        .iter()
+        .flat_map(|g| g.files.iter().map(|f| f.path.as_str()))
+        .collect();
+    assert!(listed.contains(&"a/"), "{listed:?}");
+    assert!(todo.render_text().contains("folder entry"));
+    // No file left at all: the folder entry still shows.
+    std::fs::remove_dir_all(r.join("a/deep")).unwrap();
+    std::fs::remove_file(r.join("a/1")).unwrap();
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert_eq!(todo.total.files, 0);
+    assert_eq!(todo.stale_entries_without_files, ["a/"]);
+    assert!(todo.headline().contains("1 stale"), "{}", todo.headline());
+    assert_eq!(todo.next[0].files[0].path, "a/");
+}
+
+/// Reviewer probe: 20 orphans in a folder that exists. Nothing deletes
+/// them; they are listed.
+#[test]
+fn many_orphans_are_listed_and_kept() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    let dir = r.join("_europenny/index/a/other");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(r.join("a/other")).unwrap();
+    for i in 0..20 {
+        std::fs::write(
+            dir.join(format!("{i}.md")),
+            note_draft(&format!("a/other/{i}")),
+        )
+        .unwrap();
+    }
+    let before = tree_digest(&r);
+    assert_eq!(prune_index(&cfg).unwrap().orphans.len(), 20);
+    assert_eq!(tree_digest(&r), before);
+}
+
+/// Review: a foreign note at the entry location in another case was
+/// renamed and overwritten. It is refused, kept and keeps its name; so is
+/// a folder of the index in another case that holds a non-entry file.
+#[test]
+fn a_foreign_file_in_another_case_is_never_renamed_or_replaced() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/notes.md"), "Model").unwrap();
+    let dir = r.join("_europenny/index/a");
+    std::fs::create_dir_all(&dir).unwrap();
+    let foreign = dir.join("Notes.md.md");
+    std::fs::write(&foreign, "the person's own note").unwrap();
+    let c = check_now(&cfg, &note_draft("a/notes.md")).unwrap();
+    assert!(!c.can_write());
+    assert!(
+        c.problems.iter().any(|p| p.code == "location_not_entry"),
+        "{:?}",
+        c.problems
+    );
+    let w = write(&cfg, &note_draft("a/notes.md"));
+    assert!(matches!(w, Err(IntakeError::Refused(_))), "{w:?}");
+    let names: Vec<String> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["Notes.md.md"]);
+    assert_eq!(
+        std::fs::read_to_string(&foreign).unwrap(),
+        "the person's own note"
+    );
+
+    // An index folder `B` in another case than the data folder `b`, with a
+    // non-entry file in it: not renamed, nothing written.
+    std::fs::create_dir_all(r.join("b")).unwrap();
+    std::fs::write(r.join("b/x.md"), "Model").unwrap();
+    let other = r.join("_europenny/index/B");
+    std::fs::create_dir_all(&other).unwrap();
+    std::fs::write(other.join("todo.txt"), "mine").unwrap();
+    let w = write(&cfg, &note_draft("b/x.md"));
+    assert!(matches!(w, Err(IntakeError::Refused(_))), "{w:?}");
+    let top: Vec<String> = std::fs::read_dir(r.join("_europenny/index"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert!(top.contains(&"B".to_string()), "{top:?}");
+    assert_eq!(
+        std::fs::read_to_string(other.join("todo.txt")).unwrap(),
+        "mine"
+    );
+}
+
+/// Review: `index todo` hashed every listed file whole. Only files up to
+/// the size limit get a stamp there; a larger one is never read by it and
+/// is told to take `index_stat`.
+#[test]
+fn todo_stamps_only_small_files() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/small.txt"), "Model").unwrap();
+    let big = vec![b'x'; (crate::index_scope::TODO_STAMP_MAX_BYTES + 1) as usize];
+    std::fs::write(r.join("a/big.bin"), &big).unwrap();
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    let stamp = |p: &str| {
+        todo.next
+            .iter()
+            .flat_map(|g| g.files.iter())
+            .find(|f| f.path == p)
+            .unwrap()
+            .source_sha256
+            .clone()
+    };
+    assert_eq!(
+        stamp("a/small.txt"),
+        Some(index_stat(&cfg, "a/small.txt").unwrap().source_sha256)
+    );
+    assert_eq!(stamp("a/big.bin"), None);
+    let text = todo.render_text();
+    assert!(text.contains("none, take index_stat"), "{text}");
+    assert!(
+        text.contains("stamps only for files up to 256 KB"),
+        "{text}"
+    );
+    // Report-only reads no file and gives no stamp at all.
+    let ro = index_todo(
+        &cfg,
+        &TodoOptions {
+            report_only: true,
+            ..TodoOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        ro.next
+            .iter()
+            .flat_map(|g| g.files.iter())
+            .all(|f| f.source_sha256.is_none())
+    );
+    let text = ro.render_text();
+    assert!(text.contains("report only: no stamps"), "{text}");
+    assert!(!text.contains("| stamp"), "{text}");
+}
+
+/// Review: a folder on an entry's path that became a file made the entry
+/// `gone` for the card, while `index todo` called it not reached. Both now
+/// say it cannot be reached: unchecked with its own reason, not gone.
+#[test]
+fn a_file_where_a_folder_was_leaves_the_entry_unchecked() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::create_dir_all(r.join("a/old")).unwrap();
+    std::fs::write(r.join("a/old/doc"), "Model").unwrap();
+    write(&cfg, &note_draft("a/old/doc")).unwrap();
+    std::fs::remove_dir_all(r.join("a/old")).unwrap();
+    std::fs::write(r.join("a/old"), "now a file").unwrap();
+    let idx = index(&cfg);
+    let checker = EntryChecker::new(&cfg).unwrap();
+    assert_eq!(
+        checker.state(&idx, idx.get("a/old/doc").unwrap()),
+        EntryState::Unchecked(Unchecked::PathNotFolder)
+    );
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert!(todo.orphans.is_empty(), "{:?}", todo.orphans);
+    assert!(r.join("_europenny/index/a/old/doc.md").is_file());
 }

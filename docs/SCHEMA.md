@@ -142,6 +142,7 @@ An index entry describes one file or folder of the data folder that is not a fac
 | `doc_date` | no | date | The date the content speaks for |
 | `skip` | no | string | A reason; such an entry has no facts and no deadlines |
 | `generated_by` | no | string | Who drafted the entry |
+| `source_sha256` | yes | string | 64 hex digits: the stamp of the file (a folder: of its listing) taken with `index stat` before the file was read; check and write refuse a draft without it or with a stamp the file no longer has. It shows that the file did not change between stamp and write, not that it was read; a folder's stamp covers names, sizes and times only |
 | `facts` | no | list | The sheet's fact fields (`key`, `value`, `unit`, `level`, `note`, `scope`), plus `subject` (required unless the entry names exactly one subject; then that one) and `where` (one line) |
 | `deadlines` | no | list | The sheet's deadline fields, plus an optional `subject` (default: the entry's only subject) |
 | `sha256` | written by europenny | string | SHA-256 of the file; for a folder, of its listing (below) |
@@ -151,7 +152,7 @@ An index entry describes one file or folder of the data folder that is not a fac
 
 A draft that carries `sha256`, `size`, `modified` or `indexed` is refused; `europenny index write` adds them as the last header lines. The one-line rule applies to `path`, `kind`, `title`, `skip`, `generated_by`, subjects and `where`; `summary` may wrap but holds no tab or other control character. Within one entry a fact key may occur once per subject. Limits: 60 facts, 30 deadlines, 16 KB for the whole entry file (with the stamps; a draft must leave 170 bytes for them). Unknown fields are warnings, as for sheets.
 
-A folder entry covers every in-scope file below the folder that has no entry of its own and is not below a deeper folder entry. Its listing is one line `<path><TAB><size><TAB><modified>` per covered file (`modified` as in the stamp, `-` when unknown), sorted by path, each ending with a line feed; `sha256` is taken over that text.
+A folder entry covers every in-scope file below the folder that has no entry of its own and is not below a deeper folder entry. Its listing is taken over every in-scope file below the folder, whatever entries they have, so writing an entry below never makes it stale: one line `<path><TAB><size><TAB><modified>` per file (`modified` as in the stamp, `-` when unknown), sorted by path, each ending with a line feed; `sha256` is taken over that text.
 
 The entry check runs the vocabulary on the facts, each read under the subject type the sheets of its subject give: an alias and a value that does not fit its key's kind are warnings, keys outside the vocabulary and a `kind` outside the standard list are information. Index findings never change the exit code of `europenny facts check`.
 

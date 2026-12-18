@@ -51,8 +51,8 @@ pub use index_scope::{
     coverage, coverage_fingerprint, index_todo,
 };
 pub use index_write::{
-    EntryCheck, EntryWritten, INDEX_GUIDE, PruneOptions, PruneReport, check_entry, prune_guard,
-    prune_index, prune_target_refusal, write_entry,
+    EntryCheck, EntryWritten, INDEX_GUIDE, PruneReport, SourceStamp, check_entry, index_stat,
+    prune_index, write_entry,
 };
 pub use journal::{
     JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,

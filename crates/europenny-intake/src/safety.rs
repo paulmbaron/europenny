@@ -204,6 +204,174 @@ pub fn canonical_inside(root: &Path, path: &Path) -> Result<PathBuf, String> {
     }
 }
 
+/// The suffix of every temporary file europenny writes; the loaders treat a
+/// hidden name with it as a leftover of an interrupted write.
+pub(crate) const TMP_SUFFIX: &str = ".europenny-tmp";
+
+/// How many temporary names a write tries (opens) before it gives up.
+const TMP_ATTEMPTS: u32 = 16;
+
+/// The number of names (hard links) of an open file; `None` when it cannot
+/// be read.
+pub(crate) fn link_count(f: &std::fs::File) -> Option<u64> {
+    #[cfg(windows)]
+    {
+        winapi_util::file::information(f)
+            .ok()
+            .map(|i| i.number_of_links())
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        f.metadata().ok().map(|m| m.nlink())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        let _ = f;
+        None
+    }
+}
+
+/// Kept in step with `write_refusal` in europenny-bank's `store.rs`: the
+/// bank crate cannot depend on this crate (this crate depends on bank), so
+/// the decision exists twice.
+/// Why an opened file may not be written through: a link, not a regular
+/// file, or a file with more than one name (a hard link, whose other name
+/// may be a paper). A pure decision on what the handle says.
+pub(crate) fn write_through_problem(
+    is_link: bool,
+    is_file: bool,
+    links: Option<u64>,
+) -> Option<String> {
+    if is_link {
+        Some("is a link".into())
+    } else if !is_file {
+        Some("is not a regular file".into())
+    } else {
+        match links {
+            Some(1) => None,
+            Some(n) => Some(format!(
+                "has {n} names (hard links); europenny does not write through a file with another name"
+            )),
+            None => Some("its number of names cannot be read, so it is not written through".into()),
+        }
+    }
+}
+
+/// Open an existing plain file with `opts` (append, read) without following
+/// a link, and refuse unless the opened handle is a regular file with one
+/// name. On Windows the link itself is opened (`FILE_FLAG_OPEN_REPARSE_POINT`);
+/// elsewhere the opened file must be the one the name showed before.
+pub(crate) fn open_plain_file(
+    path: &Path,
+    opts: &mut std::fs::OpenOptions,
+) -> std::io::Result<std::fs::File> {
+    let before = std::fs::symlink_metadata(path)?;
+    if let Some(why) =
+        write_through_problem(before.file_type().is_symlink(), before.is_file(), Some(1))
+    {
+        return Err(std::io::Error::other(why));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(0x0020_0000);
+    }
+    let f = opts.open(path)?;
+    let m = f.metadata()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if (m.dev(), m.ino()) != (before.dev(), before.ino()) {
+            return Err(std::io::Error::other("changed while it was opened"));
+        }
+    }
+    if let Some(why) =
+        write_through_problem(m.file_type().is_symlink(), m.is_file(), link_count(&f))
+    {
+        return Err(std::io::Error::other(why));
+    }
+    Ok(f)
+}
+
+/// A temporary name beside `target` that no earlier write used: hidden,
+/// with the process id and a counter, ending with [`TMP_SUFFIX`].
+fn fresh_tmp(target: &Path) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    target.with_file_name(format!(".{name}.{}-{n}{TMP_SUFFIX}", std::process::id()))
+}
+
+/// Give `target` the content `bytes` without ever opening an existing file
+/// for writing: the bytes go into a new file created exclusively beside it
+/// (`create_new` fails on any name that exists, a link included, so nothing
+/// is written through one), which is synced and then renamed over `target`.
+/// The rename replaces the directory entry `target`, never the content of
+/// the file it named: when that name was a hard link or a link to a paper,
+/// the paper keeps its content. `before_rename` runs between the write and
+/// the rename (fault injection in tests). On failure the temporary file this
+/// call created is removed, and nothing else.
+pub(crate) fn replace_with_new_file(
+    target: &Path,
+    bytes: &[u8],
+    before_rename: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::io::Write as _;
+    // A leftover with the same name (an earlier run of a process with this
+    // id) is never reused or replaced: the next name is tried, a bounded
+    // number of times.
+    let mut attempt = 1;
+    let (tmp, mut f) = loop {
+        let tmp = fresh_tmp(target);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => break (tmp, f),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < TMP_ATTEMPTS => {
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    };
+    let r = (|| {
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        before_rename()?;
+        std::fs::rename(&tmp, target)
+    })();
+    if r.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    r
+}
+
+/// The folder `<data>/_europenny`, made when missing, after checking that it
+/// is a plain folder and not a link or junction: the tool's small state
+/// files (run log, holder, marker, settings) are never written through one.
+pub(crate) fn tool_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let dir = data_dir.join("_europenny");
+    match std::fs::symlink_metadata(&dir) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(dir),
+        Ok(_) => Err(std::io::Error::other(format!(
+            "{} is a link, a junction or a file; europenny writes its own files only into a plain folder",
+            shown(&dir)
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            std::fs::create_dir(&dir)?;
+            Ok(dir)
+        }
+        Err(e) => Err(e),
+    }
+}
+
 /// A path for messages: forward slashes.
 pub fn shown(p: &Path) -> String {
     let s = p.display().to_string();
@@ -370,5 +538,134 @@ mod tests {
         );
         assert_eq!(spelling_on_disk(&root, "Vertraege"), None);
         assert_eq!(spelling_on_disk(&root, "other"), None);
+    }
+
+    /// A state file that is a hard link to a paper outside: replacing it
+    /// leaves the paper as it was, and no temporary file stays behind.
+    #[test]
+    fn replacing_never_writes_through_a_hard_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        let state = data.join("state.json");
+        std::fs::hard_link(&paper, &state).unwrap();
+        replace_with_new_file(&state, b"new state", || Ok(())).unwrap();
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "new state");
+        // A failure before the rename leaves the old file and no temporary.
+        let e = replace_with_new_file(&state, b"other", || Err(std::io::Error::other("fault")));
+        assert!(e.is_err());
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "new state");
+        let names: Vec<String> = std::fs::read_dir(&data)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["state.json"]);
+        // Each call takes a fresh temporary name: a leftover is no obstacle.
+        assert_ne!(fresh_tmp(&state), fresh_tmp(&state));
+        assert!(
+            fresh_tmp(&state)
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with(".state.json.")
+        );
+    }
+
+    /// `_europenny` as a junction to another folder: no state file is
+    /// written there.
+    #[test]
+    fn the_tool_folder_is_never_a_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        assert_eq!(tool_dir(&data).unwrap(), data.join("_europenny"));
+        assert!(data.join("_europenny").is_dir());
+        let other = tempfile::tempdir().unwrap();
+        let data2 = other.path().join("data");
+        let elsewhere = other.path().join("elsewhere");
+        std::fs::create_dir_all(&data2).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert!(crate::testutil::dir_link(
+            &data2.join("_europenny"),
+            &elsewhere
+        ));
+        let e = tool_dir(&data2).unwrap_err().to_string();
+        assert!(e.contains("is a link"), "{e}");
+        std::fs::remove_dir(data.join("_europenny")).unwrap();
+        std::fs::write(data.join("_europenny"), "a file").unwrap();
+        assert!(tool_dir(&data).is_err());
+    }
+
+    /// A file is written through only when it is a regular file with one
+    /// name: a pure decision.
+    #[test]
+    fn only_a_plain_file_with_one_name_is_written_through() {
+        assert_eq!(write_through_problem(false, true, Some(1)), None);
+        assert!(write_through_problem(true, true, Some(1)).is_some());
+        assert!(write_through_problem(false, false, Some(1)).is_some());
+        let two = write_through_problem(false, true, Some(2)).unwrap();
+        assert!(two.contains("2 names"), "{two}");
+        assert!(write_through_problem(false, true, None).is_some());
+        assert!(write_through_problem(false, true, Some(0)).is_some());
+    }
+
+    /// Opened in place only when the file has one name; a hard link to a
+    /// paper is refused and the paper keeps its content.
+    #[test]
+    fn a_hard_linked_file_is_not_opened_for_appending() {
+        let tmp = tempfile::tempdir().unwrap();
+        let own = tmp.path().join("own.log");
+        std::fs::write(&own, "a\n").unwrap();
+        let mut o = std::fs::OpenOptions::new();
+        assert!(open_plain_file(&own, o.append(true)).is_ok());
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        let link = tmp.path().join("log");
+        std::fs::hard_link(&paper, &link).unwrap();
+        assert_eq!(std::fs::metadata(&paper).unwrap().len(), 15);
+        let mut o = std::fs::OpenOptions::new();
+        let e = open_plain_file(&link, o.append(true)).unwrap_err();
+        assert!(e.to_string().contains("names"), "{e}");
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        let dir = tmp.path().join("folder");
+        std::fs::create_dir(&dir).unwrap();
+        let mut o = std::fs::OpenOptions::new();
+        assert!(open_plain_file(&dir, o.read(true)).is_err());
+    }
+
+    /// A leftover temporary file under the next name is never reused or
+    /// replaced: the write takes another name.
+    #[test]
+    fn a_leftover_temporary_name_is_skipped() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("state.json");
+        // Lay leftovers under the next few names this process would take.
+        let probe = fresh_tmp(&target);
+        let name = probe.file_name().unwrap().to_string_lossy().into_owned();
+        let seq: u64 = name
+            .trim_end_matches(TMP_SUFFIX)
+            .rsplit('-')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap();
+        let mut planted = Vec::new();
+        for k in 1..=3 {
+            let p = target.with_file_name(name.replace(
+                &format!("-{seq}{TMP_SUFFIX}"),
+                &format!("-{}{TMP_SUFFIX}", seq + k),
+            ));
+            std::fs::write(&p, "leftover").unwrap();
+            planted.push(p);
+        }
+        replace_with_new_file(&target, b"new", || Ok(())).unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"new");
+        // Other tests may take names meanwhile; the planted ones are kept.
+        for p in &planted {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), "leftover");
+        }
     }
 }

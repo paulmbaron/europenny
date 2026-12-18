@@ -1042,7 +1042,7 @@ fn init_checked(
     // Add the entry; on any failure the marker goes again.
     let added = (|| -> Result<(), IntakeError> {
         let cp = root.join("_europenny").join("europenny.toml");
-        std::fs::create_dir_all(root.join("_europenny")).map_err(io_err(&cp))?;
+        crate::safety::tool_dir(root).map_err(io_err(&cp))?;
         let old = match std::fs::read_to_string(&cp) {
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -1064,9 +1064,8 @@ fn init_checked(
                 "{CONFIG_FILE} could not take the new entry"
             )));
         }
-        let tmp = cp.with_file_name(".europenny.toml.europenny-tmp");
-        std::fs::write(&tmp, &new).map_err(io_err(&tmp))?;
-        std::fs::rename(&tmp, &cp).map_err(io_err(&cp))
+        // A new file renamed into place: never written through the old name.
+        crate::safety::replace_with_new_file(&cp, new.as_bytes(), || Ok(())).map_err(io_err(&cp))
     })();
     if let Err(e) = added {
         let _ = std::fs::remove_file(&mp);

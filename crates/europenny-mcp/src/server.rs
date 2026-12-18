@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        assert_eq!(tools.len(), 24);
+        assert_eq!(tools.len(), 25);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -206,7 +206,7 @@ mod tests {
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            24
+            25
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();
@@ -216,11 +216,12 @@ mod tests {
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
-        // Unattended servers list the 21 of the unattended run.
+        // Unattended servers list the 22 of the unattended run.
         settings.profile = crate::context::ToolProfile::Unattended;
-        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 21);
+        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 22);
         for (name, read_only) in [
             ("index_check", true),
+            ("index_stat", true),
             ("index_todo", false),
             ("index_write", false),
         ] {

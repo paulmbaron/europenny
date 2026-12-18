@@ -1,5 +1,6 @@
-//! `europenny index ...`: the guide, what is left to index, check and
-//! write an entry draft, prune orphan entries. See docs/INDEX.md.
+//! `europenny index ...`: the guide, what is left to index, the stamp of a
+//! file before it is read, check and write an entry draft, list orphan
+//! entries. See docs/INDEX.md.
 //!
 //! The commands call `europenny_intake` directly and render with the same
 //! functions the MCP tools use, so both give the same text and JSON.
@@ -11,8 +12,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_facts::Config;
 use europenny_intake::{
-    DEFAULT_TODO_LIMIT, INDEX_GUIDE, IntakeConfig, IntakeError, PruneOptions, TodoOptions,
-    check_entry, index_todo, prune_index, write_entry,
+    DEFAULT_TODO_LIMIT, INDEX_GUIDE, IntakeConfig, IntakeError, TodoOptions, check_entry,
+    index_stat, index_todo, prune_index, write_entry,
 };
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, call_tool};
 use serde_json::{Map, Value, json};
@@ -103,6 +104,14 @@ enum Cmd {
         #[arg(long)]
         offset: Option<usize>,
     },
+    /// The stamp of a file or folder now (source_sha256 for its draft); take
+    /// it before reading the file. Reads only.
+    Stat {
+        #[command(flatten)]
+        common: Common,
+        /// The path relative to the data folder (a folder ends with /)
+        path: String,
+    },
     /// Check an entry draft; writes nothing (exit 0 clean, 1 warnings, 2 not writable).
     Check {
         #[command(flatten)]
@@ -118,18 +127,11 @@ enum Cmd {
         /// The draft file, or - for stdin
         draft: String,
     },
-    /// Remove entries whose file is gone, and leftover temporary files. Lists
-    /// them by default; --apply deletes them, only below <data>/_europenny/index/.
+    /// List entries whose file is gone, entries that cannot be observed, and
+    /// leftover temporary files. Reads only: nothing is ever deleted.
     Prune {
         #[command(flatten)]
         common: Common,
-        /// Delete the orphan entries instead of listing them
-        #[arg(long)]
-        apply: bool,
-        /// The number of orphans the dry run showed; needed when a whole folder
-        /// is gone or many entries would go, and must match
-        #[arg(long, requires = "apply", value_name = "N")]
-        expect: Option<usize>,
     },
 }
 
@@ -138,6 +140,7 @@ fn intake_cfg(c: &Common) -> IntakeConfig {
         Config::default().with_sheets_dir(&c.sheets_dir),
         |cfg, a| cfg.with_user_alias(a),
     );
+    let facts = facts.with_aliases_of(&c.data);
     IntakeConfig::new(&c.data)
         .with_inbox_dir(&c.inbox)
         .with_facts(facts)
@@ -293,12 +296,29 @@ fn exec(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Prune {
-            common,
-            apply,
-            expect,
-        } => {
-            let out = prune_index(&intake_cfg(&common), &PruneOptions { apply, expect })?;
+        Cmd::Stat { common, path } => match index_stat(&intake_cfg(&common), &path) {
+            Ok(stamp) => {
+                if common.json {
+                    print_json(&stamp)?;
+                } else {
+                    print!("{}", stamp.render_text());
+                }
+                Ok(0)
+            }
+            Err(IntakeError::Refused(reasons)) => {
+                eprintln!("europenny index: no stamp:");
+                for r in reasons {
+                    eprintln!("  - {}", europenny_facts::one_line(&r));
+                }
+                Ok(2)
+            }
+            Err(e) => {
+                eprintln!("europenny index: {e}");
+                Ok(2)
+            }
+        },
+        Cmd::Prune { common } => {
+            let out = prune_index(&intake_cfg(&common))?;
             if common.json {
                 print_json(&out)?;
             } else {
@@ -415,19 +435,30 @@ mod tests {
         let b = bad.to_string_lossy().into_owned();
         assert_eq!(run_args(&["check", &b, "--data", &d]), 2);
         assert_eq!(run_args(&["write", &b, "--data", &d]), 2);
-        // Prune: a dry run keeps the orphan, --apply removes it.
+        // Prune lists the orphan and keeps it; there is nothing to apply.
         let orphan = data.join("_europenny/index/wohnen/ALT.md.md");
         assert_eq!(run_args(&["prune", "--data", &d]), 0);
+        assert_eq!(run_args(&["prune", "--data", &d, "--json"]), 0);
         assert!(orphan.is_file());
-        // --expect needs --apply, and a wrong count deletes nothing.
+        assert_eq!(run_args(&["prune", "--data", &d, "--apply"]), 2);
         assert_eq!(run_args(&["prune", "--data", &d, "--expect", "1"]), 2);
-        assert_eq!(
-            run_args(&["prune", "--data", &d, "--apply", "--expect", "3"]),
-            2
-        );
         assert!(orphan.is_file());
-        assert_eq!(run_args(&["prune", "--data", &d, "--apply", "--json"]), 0);
-        assert!(!orphan.exists());
+        // The stamp of a file and a folder; a path that is not there is refused.
+        assert_eq!(run_args(&["stat", "auto/CAR-LEDGER.md", "--data", &d]), 0);
+        assert_eq!(run_args(&["stat", "auto/", "--data", &d, "--json"]), 0);
+        assert_eq!(run_args(&["stat", "auto/none.md", "--data", &d]), 2);
+        // A draft of another version of the file is refused.
+        let other = tmp.path().join("other.md");
+        std::fs::write(
+            &other,
+            std::fs::read_to_string(&draft)
+                .unwrap()
+                .replace("source_sha256: 9a", "source_sha256: 8a"),
+        )
+        .unwrap();
+        let o = other.to_string_lossy().into_owned();
+        assert_eq!(run_args(&["check", &o, "--data", &d]), 2);
+        assert_eq!(run_args(&["write", &o, "--data", &d]), 2);
         assert!(
             data.join("_europenny/index/auto/CAR-LEDGER.md.md")
                 .is_file()

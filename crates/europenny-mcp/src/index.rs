@@ -1,4 +1,5 @@
-//! The index tools: index_guide, index_todo, index_check and index_write.
+//! The index tools: index_guide, index_todo, index_stat, index_check and
+//! index_write.
 //!
 //! The work is done by `europenny_intake`; this module parses the
 //! arguments, applies the unattended profile's limit on index writes and
@@ -13,7 +14,7 @@ use europenny_facts::{
 };
 use europenny_intake::{
     DEFAULT_TODO_LIMIT, EntryChecker, EntryState, INDEX_GUIDE, IndexTodo, IntakeError, TodoOptions,
-    check_entry, coverage_fingerprint, index_todo, write_entry,
+    check_entry, coverage_fingerprint, index_stat, index_todo, write_entry,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -270,7 +271,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_todo",
-            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first, then unindexed, grouped by folder with size and extension; what the walk could not see, and orphan entries whose file is gone. Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs from its stamps counts as stale, unread.",
+            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first, then unindexed, grouped by folder with size, extension and the current stamp (source_sha256 for a draft; only for files up to 256 KB stored on this machine, for the others take index_stat); a stale folder entry with no stale file below it is listed too; what the walk could not see, and orphan entries whose file is gone (kept and shown as gone, never deleted). Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs from its stamps counts as stale, unread, and no stamps are given: a stamp comes from index_stat, which only a server with the full or unattended profile offers.",
             input_schema: schema(
                 json!({
                     "root": {"type": "string", "maxLength": 256, "description": "Only this top-level folder."},
@@ -283,8 +284,17 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
             read_only: false,
         },
         ToolDef {
+            name: "index_stat",
+            description: "The stamp of a file or folder of the data folder now: source_sha256 (of the content; of a folder, of the listing of every file below it: names, sizes and modification times), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches the file. It shows only that the file did not change between the stamp and the write, not that it was read. Reads only.",
+            input_schema: schema(
+                json!({"path": {"type": "string", "maxLength": 1024, "description": "The path relative to the data folder, as the entry's path (a folder ends with /)."}}),
+                &["path"],
+            ),
+            read_only: true,
+        },
+        ToolDef {
             name: "index_check",
-            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether an entry would be replaced, and vocabulary notes on the facts.",
+            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now, whether an entry would be replaced, and vocabulary notes on the facts.",
             input_schema: schema(json!({"draft": draft}), &["draft"]),
             read_only: true,
         },
@@ -310,6 +320,13 @@ pub(crate) struct TodoArgs {
     limit: Option<usize>,
     verify: Option<bool>,
     report_only: Option<bool>,
+    format: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct StatArgs {
+    path: String,
     format: Option<String>,
 }
 
@@ -349,6 +366,24 @@ pub(crate) fn index_todo_tool(ctx: &Ctx<'_>, a: TodoArgs) -> Result<String, Stri
     match format {
         Format::Json => to_json(&todo),
         Format::Text => Ok(todo.render_text()),
+    }
+}
+
+pub(crate) fn index_stat_tool(ctx: &Ctx<'_>, a: StatArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let stamp = index_stat(&ctx.settings.intake(), &a.path).map_err(|e| match e {
+        IntakeError::Refused(r) => format!(
+            "no stamp: {}",
+            r.iter()
+                .map(|x| europenny_facts::one_line(x))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ),
+        other => other.to_string(),
+    })?;
+    match format {
+        Format::Json => to_json(&stamp),
+        Format::Text => Ok(stamp.render_text()),
     }
 }
 
@@ -449,7 +484,13 @@ mod tests {
 
     #[test]
     fn profiles_offer_the_index_tools() {
-        let names = ["index_guide", "index_todo", "index_check", "index_write"];
+        let names = [
+            "index_guide",
+            "index_todo",
+            "index_stat",
+            "index_check",
+            "index_write",
+        ];
         for n in names {
             assert_eq!(offer(ToolProfile::Full, n), Some(Offer::Yes), "{n}");
             assert_eq!(offer(ToolProfile::Unattended, n), Some(Offer::Yes), "{n}");

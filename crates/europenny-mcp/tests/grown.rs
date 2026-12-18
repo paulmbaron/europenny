@@ -60,13 +60,14 @@ fn outputs_stay_identical() {
     eprintln!("fixtures {fx}\ngrown    {gr}");
     // Set when the outputs were last changed on purpose (round 5, before
     // the speed work; the grown folder again in I2, where a card shows at
-    // most 8 deadlines and counts the rest); a change here means an output
-    // changed.
+    // most 8 deadlines and counts the rest; S1: the unknown-level finding
+    // of the fixtures names the [person] alias setting); a change here
+    // means an output changed.
     assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
     assert_eq!(gr, GROWN_DIGEST, "grown folder");
 }
 
-const FIXTURES_DIGEST: &str = "c48930cb13e88aa357ef804010bbbf1b204cb5d2362c9567c56ef74f65043783";
+const FIXTURES_DIGEST: &str = "a71c24064b8ed7e690fc750b0679f33b79b8410b0945cc27172a09d247c44a42";
 const GROWN_DIGEST: &str = "c7da72560076aa22b465f3bf2fa835426574cd9649321f6babeec13a159a5319";
 
 fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {

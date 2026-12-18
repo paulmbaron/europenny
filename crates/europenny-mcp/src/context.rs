@@ -10,8 +10,9 @@ use std::time::SystemTime;
 
 use chrono::NaiveDate;
 use europenny_bank::{
-    Acknowledgement, DataHorizon, Date, Detection, Finding, FindingsConfig, ImportRecord, Store,
-    Transaction, data_horizon_with, detect_series, findings_with,
+    Acknowledgement, BankError, DataHorizon, Date, Detection, Finding, FindingsConfig,
+    ImportRecord, SCHEMA_VERSION, Store, Transaction, data_horizon_with, detect_series,
+    findings_with,
 };
 use europenny_facts::{Config, FactBase, IndexBase, index_fingerprint};
 use europenny_intake::IndexTodo;
@@ -223,10 +224,13 @@ impl Settings {
 
     /// The facts crate's parse settings.
     pub fn config(&self) -> Config {
-        self.user_aliases.iter().fold(
-            Config::default().with_sheets_dir(&self.sheets_dir),
-            |c, a| c.with_user_alias(a),
-        )
+        self.user_aliases
+            .iter()
+            .fold(
+                Config::default().with_sheets_dir(&self.sheets_dir),
+                |c, a| c.with_user_alias(a),
+            )
+            .with_aliases_of(&self.data_dir)
     }
 }
 
@@ -467,7 +471,15 @@ pub(crate) enum BankState {
 /// The sentence for a missing store.
 pub(crate) fn no_bank_message(path: &Path) -> String {
     format!(
-        "no bank data has been imported (no store at {}); run `europenny bank import` first",
+        "no bank data has been imported (no store, or an empty one, at {}); run `europenny bank import` first",
+        display(path)
+    )
+}
+
+/// The sentence for a store of an older schema: reading never migrates.
+pub(crate) fn older_schema_message(path: &Path, version: i64) -> String {
+    format!(
+        "the bank store {} has the older schema {version} (this build: {SCHEMA_VERSION}); reading leaves it as it is: run `europenny bank import` (or acknowledge a finding) to upgrade it",
         display(path)
     )
 }
@@ -497,12 +509,28 @@ impl Ctx<'_> {
             .map_err(|e| format!("cannot read the fact sheets: {e}"))
     }
 
-    /// Open the bank store if it exists, with its bookings from the cache
-    /// when the store has not changed. The store is never created here.
+    /// Open the bank store for reading, with its bookings from the cache
+    /// when the store has not changed. It is opened read-only in every
+    /// profile: nothing is created, initialised or migrated, so reading never
+    /// changes it. A missing or empty store holds no bank data; a file
+    /// without the store's schema is not a store; an older schema is named
+    /// with the command that brings it up to date; a newer one is an error.
     pub(crate) fn bank(&self) -> Result<BankState, String> {
+        self.open_bank_store(false).map(|(b, _)| b)
+    }
+
+    /// The bank store opened for writing, for the one tool that writes to
+    /// it, `ack_finding`, which holds the data folder's write lock: an older
+    /// schema is migrated, and the versions come back (from, to) for its run
+    /// log line. Never creates the store.
+    pub(crate) fn bank_for_writing(&self) -> Result<(BankState, Option<(i64, i64)>), String> {
+        self.open_bank_store(true)
+    }
+
+    fn open_bank_store(&self, write: bool) -> Result<(BankState, Option<(i64, i64)>), String> {
         let path = &self.settings.db_path;
         if !path.exists() {
-            return Ok(BankState::Missing(path.clone()));
+            return Ok((BankState::Missing(path.clone()), None));
         }
         if !path.is_file() {
             return Err(format!("bank store {} is not a file", display(path)));
@@ -510,8 +538,27 @@ impl Ctx<'_> {
         let unreadable = |e: &dyn std::fmt::Display| {
             format!("cannot read the bank store {}: {e}", display(path))
         };
-        let store = Store::open(path)
-            .map_err(|e| format!("cannot open the bank store {}: {e}", display(path)))?;
+        let cannot_open = |e: &BankError| match e {
+            BankError::NotAStore(_) => e.to_string().replace('\\', "/"),
+            _ => format!("cannot open the bank store {}: {e}", display(path)),
+        };
+        let Some(read) = Store::open_read_only(path).map_err(|e| cannot_open(&e))? else {
+            return Ok((BankState::Missing(path.clone()), None));
+        };
+        let version = read.schema_version().map_err(|e| unreadable(&e))?;
+        let mut migrated = None;
+        let store = if write {
+            drop(read);
+            let store = Store::open(path).map_err(|e| cannot_open(&e))?;
+            if version < SCHEMA_VERSION {
+                migrated = Some((version, SCHEMA_VERSION));
+            }
+            store
+        } else if version < SCHEMA_VERSION {
+            return Err(older_schema_message(path, version));
+        } else {
+            read
+        };
         let meta = std::fs::metadata(path).map_err(|e| unreadable(&e))?;
         let key = StoreKey {
             path: path.clone(),
@@ -523,7 +570,7 @@ impl Ctx<'_> {
         let data = self.cache.get_or_load(key, || {
             store.transactions(None, None).map_err(|e| unreadable(&e))
         })?;
-        Ok(BankState::Open(Bank { store, data }))
+        Ok((BankState::Open(Bank { store, data }), migrated))
     }
 
     /// `as_of` from an argument, else today.
@@ -631,10 +678,13 @@ pub(crate) mod testutil {
         }
     }
 
-    /// Fixture data folder, no store.
+    /// A temp copy of the fixture data folder, no store: a tool that takes
+    /// the write lock or writes touches the copy, never the fixtures.
     pub fn env_without_bank() -> Env {
         let tmp = tempfile::tempdir().unwrap();
-        let mut settings = Settings::new(fixtures().join("data"));
+        let data = tmp.path().join("data");
+        copy_data(&fixtures().join("data"), &data);
+        let mut settings = Settings::new(data);
         settings.db_path = tmp.path().join("missing.db");
         Env {
             settings,
@@ -675,6 +725,22 @@ mod tests {
         let empty = ServerRun::new();
         empty.release();
         assert_eq!(empty.written(), 0);
+    }
+
+    /// Without a flag the `user` level's names come from `[person] alias`.
+    #[test]
+    fn the_person_alias_comes_from_the_settings_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("_europenny")).unwrap();
+        std::fs::write(
+            tmp.path().join("_europenny/europenny.toml"),
+            "[person]\nalias = [\"Anna\"]\n",
+        )
+        .unwrap();
+        let mut s = Settings::new(tmp.path());
+        assert_eq!(s.config().user_aliases(), ["Anna".to_string()]);
+        s.user_aliases.push("Ben".into());
+        assert_eq!(s.config().user_aliases(), ["Ben".to_string()]);
     }
 
     #[test]
@@ -757,13 +823,23 @@ mod tests {
         let second = open();
         assert!(Arc::ptr_eq(&first.data, &second.data));
         assert!(second.data.has_findings(as_of));
-        // An acknowledgement written to the store changes the key.
+        // Reading opens the store read-only: it cannot be written through.
         let f = second.findings(as_of).unwrap().remove(0);
-        second
+        assert!(
+            second
+                .store
+                .acknowledge_finding(&f, Some("done"), "2026-12-04T09:00:00Z")
+                .is_err()
+        );
+        // An acknowledgement written to the store changes the key.
+        let (BankState::Open(writer), _) = ctx.bank_for_writing().unwrap() else {
+            panic!("store expected");
+        };
+        writer
             .store
             .acknowledge_finding(&f, Some("done"), "2026-12-04T09:00:00Z")
             .unwrap();
-        drop((first, second));
+        drop((first, second, writer));
         let third = open();
         assert!(!third.data.has_findings(as_of));
         // An explicit invalidation forgets the data.

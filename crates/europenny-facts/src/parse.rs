@@ -883,7 +883,9 @@ pub(crate) fn parse_fact(
             None => {
                 cx.err(
                     k,
-                    format!("unknown level `{s}`; the fact is kept with the lowest rank"),
+                    format!(
+                        "unknown level `{s}`; the fact is kept with the lowest rank (levels: document, user, estimate; if `{s}` is the person, add it to [person] alias in _europenny/europenny.toml)"
+                    ),
                 );
                 Level::Unknown
             }

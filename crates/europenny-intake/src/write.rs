@@ -891,9 +891,13 @@ fn place_file(
         .unwrap_or_default();
     let tmp = target.with_file_name(format!(".{name}{TMP_SUFFIX}"));
     let shown_t = shown(target);
-    let write_tmp = || -> std::io::Result<String> {
+    // Only a temporary file this call created is ever removed: when the
+    // exclusive creation fails, the name belongs to someone else.
+    let mut created = false;
+    let mut write_tmp = || -> std::io::Result<String> {
         fault(&format!("copy:{label}"))?;
         let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        created = true;
         let (h, _) = match source {
             Source::Bytes(b) => sha256_copy(&mut &b[..], &mut f)?,
             Source::File(p) => sha256_copy(&mut File::open(p)?, &mut f)?,
@@ -904,7 +908,9 @@ fn place_file(
     let copied = match write_tmp() {
         Ok(h) => h,
         Err(e) => {
-            let _ = std::fs::remove_file(&tmp);
+            if created {
+                let _ = std::fs::remove_file(&tmp);
+            }
             return Err(format!("cannot write {shown_t}: {e}"));
         }
     };
@@ -1144,6 +1150,23 @@ pub fn write_sheet(
         plan: None,
         recovered: RecoveryReport::default(),
     };
+    // Checked before the lock: a draft that is refused leaves no lock file,
+    // no holder file and no recovery run behind. Only when there is nothing
+    // to recover, as a recovery could change the verdict; under the lock
+    // the plan is made again.
+    {
+        let base = cfg.load_base()?;
+        if crate::recover::run(cfg, &base, false)?.is_clean() {
+            let plan = plan_write(cfg, &base, req, today)?;
+            if !plan.can_write() {
+                return Err(WriteError::Refused {
+                    reasons: plan.refusals.clone(),
+                    plan: Some(Box::new(plan)),
+                    recovered: RecoveryReport::default(),
+                });
+            }
+        }
+    }
     let lock = WriteLock::acquire(root, id.as_deref()).map_err(refused)?;
     checkpoint("locked");
     let base = cfg.load_base()?;
@@ -1240,6 +1263,25 @@ mod tests {
         let e = write_sheet(&cfg, r, d(TODAY)).expect_err("must not write");
         assert_eq!(tree_digest(root), before, "the data folder changed: {e}");
         e
+    }
+
+    /// Review: a refused draft took the lock first. It is checked before:
+    /// no lock file, no holder file, no run log line.
+    #[test]
+    fn a_refused_draft_leaves_no_lock_behind() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let o = originals(&[P1]);
+        let _ = std::fs::remove_file(root.join(crate::lock::LOCK_FILE));
+        let _ = std::fs::remove_file(root.join(crate::lock::HOLDER_FILE));
+        let log = std::fs::read(root.join(crate::journal::JOURNAL_FILE)).ok();
+        refused_untouched(root, &req(&draft("broken.md"), &o));
+        assert!(!root.join(crate::lock::LOCK_FILE).exists());
+        assert!(!root.join(crate::lock::HOLDER_FILE).exists());
+        assert_eq!(
+            std::fs::read(root.join(crate::journal::JOURNAL_FILE)).ok(),
+            log
+        );
     }
 
     #[test]

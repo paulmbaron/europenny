@@ -8,17 +8,19 @@
 //! one, and a live write can never be taken over. A second writer waits up
 //! to [`LOCK_WAIT`] for the first to finish, then is refused.
 //!
-//! The lock file itself stays in the data folder and holds no data. On
-//! Windows it is opened without delete sharing, so it cannot be deleted or
-//! renamed while held. Where that cannot be prevented, [`WriteLock::verify`]
-//! checks that the path still names the locked file; a write and a recovery
-//! call it before they act and stop cleanly otherwise. A small holder file
-//! next to it names the id of the write holding the lock, for the message a
-//! second write gets (a locked file cannot be read by another process on
-//! Windows).
+//! The lock file itself stays in the data folder and holds no data: it is
+//! created exclusively when missing and only ever opened for reading, and a
+//! name that holds data or is a link is refused, so no other file is opened
+//! for writing or locked through it. On Windows it is opened without delete
+//! sharing, so it cannot be deleted or renamed while held. Where that cannot
+//! be prevented, [`WriteLock::verify`] checks that the path still names the
+//! locked file; a write and a recovery call it before they act and stop
+//! cleanly otherwise. A small holder file next to it names the id of the
+//! write holding the lock, for the message a second write gets (a locked
+//! file cannot be read by another process on Windows); it is written as a
+//! new file renamed into place, never through the old name.
 
 use std::fs::{File, OpenOptions, TryLockError};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -40,18 +42,64 @@ pub(crate) struct WriteLock {
 /// The message of a refused writer starts with this.
 pub(crate) const BUSY: &str = "another europenny write is running";
 
-/// Open the lock file. On Windows without delete sharing: while any handle
-/// is open, the file cannot be deleted or renamed.
+/// Why the name `path` cannot be the lock file, from its metadata (not
+/// following a link): it must be a regular file that holds no data. A lock
+/// file is always empty, so a name that holds bytes is a paper or another
+/// file that took the name (a hard link, say), and is never locked. A pure
+/// decision on the metadata.
+fn lock_file_problem(meta: &std::fs::Metadata) -> Option<&'static str> {
+    if meta.file_type().is_symlink() {
+        Some("is a link")
+    } else if !meta.is_file() {
+        Some("is not a regular file")
+    } else if meta.len() != 0 {
+        Some("holds data, so it is not europenny's empty lock file")
+    } else {
+        None
+    }
+}
+
+/// Open the lock file for reading only: it is created empty when missing
+/// (exclusively, so an existing file is never opened for writing) and then
+/// opened read-only; the OS lock needs no write access. A name that is a
+/// link, not a regular file or not empty is refused, so nothing else is
+/// ever locked. On Windows without delete sharing: while any handle is
+/// open, the file cannot be deleted or renamed.
 fn open_lock(path: &Path) -> std::io::Result<File> {
+    match OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => drop(f),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(e) => return Err(e),
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    if let Some(why) = lock_file_problem(&meta) {
+        return Err(std::io::Error::other(why));
+    }
     let mut o = OpenOptions::new();
-    o.read(true).write(true).create(true).truncate(false);
+    o.read(true);
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE.
-        o.share_mode(0x1 | 0x2);
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, no FILE_SHARE_DELETE;
+        // FILE_FLAG_OPEN_REPARSE_POINT: a link is opened as itself.
+        o.share_mode(0x1 | 0x2).custom_flags(0x0020_0000);
     }
-    o.open(path)
+    let f = o.open(path)?;
+    // Checked again on the opened handle: the name may have changed since.
+    let m = f.metadata()?;
+    if let Some(why) = lock_file_problem(&m) {
+        return Err(std::io::Error::other(why));
+    }
+    // One name only: a lock file that is a hard link of another file is not
+    // europenny's own.
+    if let Some(why) = crate::safety::write_through_problem(
+        m.file_type().is_symlink(),
+        m.is_file(),
+        crate::safety::link_count(&f),
+    ) {
+        return Err(std::io::Error::other(why));
+    }
+    Ok(f)
 }
 
 /// The id of the write holding the lock, as its holder file says.
@@ -106,6 +154,11 @@ impl WriteLock {
                     continue;
                 }
                 Err(e) if e.raw_os_error() == Some(32) => return Err(busy(data_dir, id)),
+                Err(e) if e.kind() == std::io::ErrorKind::Other && e.raw_os_error().is_none() => {
+                    return Err(format!(
+                        "the write lock {LOCK_FILE} in the data folder {e}; nothing was changed - it was not opened for writing; move that file away so europenny can make its own"
+                    ));
+                }
                 Err(e) => {
                     return Err(format!(
                         "cannot open the write lock {LOCK_FILE} in the data folder: {e}; check that the data folder is writable"
@@ -114,15 +167,19 @@ impl WriteLock {
             };
             match file.try_lock() {
                 Ok(()) => {
-                    // Best effort: only messages read it.
-                    if let Ok(mut h) = File::create(data_dir.join(HOLDER_FILE)) {
-                        let _ = writeln!(
-                            h,
-                            "id {}\npid {}",
-                            id.unwrap_or_default(),
-                            std::process::id()
-                        );
-                    }
+                    // Best effort: only messages read it. A new file renamed
+                    // into place: whatever the name held before (a hard
+                    // link to a paper, say) keeps its content.
+                    let text = format!(
+                        "id {}\npid {}\n",
+                        id.unwrap_or_default(),
+                        std::process::id()
+                    );
+                    let _ = crate::safety::replace_with_new_file(
+                        &data_dir.join(HOLDER_FILE),
+                        text.as_bytes(),
+                        || Ok(()),
+                    );
                     return Ok(WriteLock { file, path });
                 }
                 Err(TryLockError::WouldBlock) if start.elapsed() < wait => {
@@ -232,6 +289,61 @@ mod tests {
         f.set_modified(std::time::SystemTime::UNIX_EPOCH).unwrap();
         drop(f);
         WriteLock::acquire(root, Some("x")).unwrap();
+    }
+
+    /// Reviewer probe: the holder name and the lock name as hard links to
+    /// papers outside the data folder. Taking the lock changes neither.
+    #[test]
+    fn lock_and_holder_never_write_through_a_hard_link() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        std::fs::create_dir(&root).unwrap();
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        std::fs::hard_link(&paper, root.join(HOLDER_FILE)).unwrap();
+        let a = WriteLock::acquire(&root, Some("2026-01-01-a")).unwrap();
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        assert!(
+            std::fs::read_to_string(root.join(HOLDER_FILE))
+                .unwrap()
+                .starts_with("id 2026-01-01-a\n")
+        );
+        drop(a);
+        // A lock name that holds data is never opened for writing or locked.
+        let other = tmp.path().join("data2");
+        std::fs::create_dir(&other).unwrap();
+        let paper2 = tmp.path().join("model-paper-2");
+        std::fs::write(&paper2, "SYNTHETIC PAPER").unwrap();
+        std::fs::hard_link(&paper2, other.join(LOCK_FILE)).unwrap();
+        let e = WriteLock::acquire_within(&other, None, NOW).unwrap_err();
+        assert!(e.contains("holds data"), "{e}");
+        assert_eq!(std::fs::read_to_string(&paper2).unwrap(), "SYNTHETIC PAPER");
+        assert!(!other.join(HOLDER_FILE).exists());
+        // An empty lock name with a second name (a hard link of an empty
+        // file elsewhere) is not europenny's own: refused, not locked.
+        let third = tmp.path().join("data3");
+        std::fs::create_dir(&third).unwrap();
+        let empty = tmp.path().join("model-empty");
+        std::fs::write(&empty, "").unwrap();
+        std::fs::hard_link(&empty, third.join(LOCK_FILE)).unwrap();
+        let e = WriteLock::acquire_within(&third, None, NOW).unwrap_err();
+        assert!(e.contains("names"), "{e}");
+        assert!(!third.join(HOLDER_FILE).exists());
+        assert_eq!(std::fs::metadata(&empty).unwrap().len(), 0);
+    }
+
+    /// The lock file's metadata decides: a pure decision.
+    #[test]
+    fn only_an_empty_regular_file_is_a_lock_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::write(&empty, "").unwrap();
+        let full = tmp.path().join("full");
+        std::fs::write(&full, "x").unwrap();
+        let meta = |p: &Path| std::fs::symlink_metadata(p).unwrap();
+        assert_eq!(lock_file_problem(&meta(&empty)), None);
+        assert!(lock_file_problem(&meta(&full)).is_some());
+        assert!(lock_file_problem(&meta(tmp.path())).is_some());
     }
 
     #[test]

@@ -5,7 +5,7 @@ use std::fmt;
 
 use chrono::NaiveDate;
 use rust_decimal::Decimal;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// Where a fact comes from. A higher rank beats a lower one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -267,5 +267,79 @@ impl Config {
 
     pub fn user_aliases(&self) -> &[String] {
         &self.user_aliases
+    }
+
+    /// The names for the `user` level: those already given (a command line
+    /// flag overrides the setting), else `[person] alias` of the data
+    /// folder's `_europenny/europenny.toml` (see [`person_aliases`]).
+    pub fn with_aliases_of(mut self, data_dir: &std::path::Path) -> Self {
+        if self.user_aliases.is_empty() {
+            self.user_aliases = person_aliases(data_dir);
+        }
+        self
+    }
+}
+
+/// The data folder's settings file, relative to the data folder.
+pub const SETTINGS_FILE: &str = "_europenny/europenny.toml";
+
+/// The names the person set in `[person] alias = ["Anna"]` of
+/// `_europenny/europenny.toml`: a fact whose level is one of them counts as
+/// `user`. Empty when the file or the table is missing; also when the file
+/// does not parse, in which case the index and the drop folders refuse it
+/// with the reason, and every unknown level names this setting.
+pub fn person_aliases(data_dir: &std::path::Path) -> Vec<String> {
+    #[derive(Deserialize)]
+    struct Person {
+        #[serde(default)]
+        alias: Vec<String>,
+    }
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        person: Option<Person>,
+    }
+    let path = SETTINGS_FILE
+        .split('/')
+        .fold(data_dir.to_path_buf(), |p, s| p.join(s));
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|t| toml::from_str::<File>(&t).ok())
+        .and_then(|f| f.person)
+        .map(|p| {
+            p.alias
+                .into_iter()
+                .map(|a| a.trim().to_string())
+                .filter(|a| !a.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `[person] alias` of the data folder; a flag given first overrides it.
+    #[test]
+    fn person_aliases_come_from_the_settings_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(person_aliases(tmp.path()).is_empty());
+        std::fs::create_dir_all(tmp.path().join("_europenny")).unwrap();
+        let file = tmp.path().join("_europenny/europenny.toml");
+        std::fs::write(
+            &file,
+            "[index]\nroots = [\"auto\"]\n\n[person]\nalias = [\"Anna\", \" \"]\n",
+        )
+        .unwrap();
+        assert_eq!(person_aliases(tmp.path()), ["Anna"]);
+        let cfg = Config::default().with_aliases_of(tmp.path());
+        assert_eq!(cfg.user_aliases(), ["Anna"]);
+        let flag = Config::default()
+            .with_user_alias("Ben")
+            .with_aliases_of(tmp.path());
+        assert_eq!(flag.user_aliases(), ["Ben"]);
+        std::fs::write(&file, "[person\n").unwrap();
+        assert!(person_aliases(tmp.path()).is_empty());
     }
 }

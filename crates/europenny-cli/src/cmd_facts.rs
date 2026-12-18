@@ -196,6 +196,7 @@ fn load(c: &Common) -> Result<FactBase> {
     for a in &c.user_alias {
         cfg = cfg.with_user_alias(a);
     }
+    let cfg = cfg.with_aliases_of(&c.data_dir);
     FactBase::load(&c.data_dir, &cfg).with_context(|| format!("loading {}", c.data_dir.display()))
 }
 

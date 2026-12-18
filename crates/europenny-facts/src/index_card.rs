@@ -68,6 +68,10 @@ pub enum Unchecked {
     NotAFile,
     /// A folder entry whose path is now a file or something else.
     NotAFolder,
+    /// A name on the way to the file that is no longer a folder (a file
+    /// stands where a folder was): the file cannot be reached, which is
+    /// not the same as gone.
+    PathNotFolder,
     /// The index settings (`europenny.toml`) could not be read, so no file
     /// is checked.
     NoSettings,
@@ -85,6 +89,7 @@ impl EntryMark {
                 Unchecked::Unreadable => "unchecked (cannot be read)",
                 Unchecked::NotAFile => "unchecked (not a file)",
                 Unchecked::NotAFolder => "unchecked (not a folder)",
+                Unchecked::PathNotFolder => "unchecked (a folder on its path is not a folder)",
                 Unchecked::NoSettings => "unchecked (index settings cannot be read)",
             },
         }

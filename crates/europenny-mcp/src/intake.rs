@@ -99,14 +99,14 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_review",
-            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true, until and no id: marks reviewed (today) the unreviewed sheets of the digest the person approved (filed since the digest was last read, up to that digest's read_until cut-off; never one filed after it) that have no error, conflict, warning or unknown value and whose originals are present unchanged; lists the others with the reason and the older sheets it left alone; call it only after the person approved the digest that lists these sheets, and before marking that digest read.",
+            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true, until and no id: marks reviewed (today) the unreviewed sheets the approved digest listed, as it showed them (filed since the digest was last read, up to that digest's read_until cut-off; never one filed after it or not listed; none when a listed sheet changed since) that have no error, conflict, warning or unknown value and whose originals are present unchanged; lists the others with the reason and the older sheets it left alone; call it only after the person approved the digest that lists these sheets, and before marking that digest read.",
             input_schema: schema(
                 json!({
                     "id": {"type": "string", "maxLength": MAX_ARG, "description": "Sheet id; leave out with all_clean."},
                     "date": {"type": "string", "format": "date", "description": "Review date (YYYY-MM-DD); default today."},
                     "undo": {"type": "boolean", "description": "Set reviewed: false instead."},
                     "all_clean": {"type": "boolean", "description": "Review the clean sheets of the digest the person approved; needs until."},
-                    "until": {"type": "string", "maxLength": 64, "description": "With all_clean: the read_until cut-off of the digest the person approved, as printed (for example 18342-3fa9c2d1)."},
+                    "until": {"type": "string", "maxLength": 80, "description": "With all_clean: the read_until cut-off of the digest the person approved, as printed (for example 18342-3fa9c2d1-17920-3-9b1c0e2a)."},
                 }),
                 &[],
             ),
@@ -145,7 +145,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                     "since": {"type": "string", "maxLength": 16, "description": "last (default: since the last read digest) or a date YYYY-MM-DD."},
                     "as_of": {"type": "string", "format": "date", "description": "Date for deadlines (YYYY-MM-DD); default today."},
                     "mark_read": {"type": "boolean", "description": "Record that the person has read the digest whose cut-off is until (writes the marker)."},
-                    "until": {"type": "string", "maxLength": 64, "description": "With mark_read: the read_until cut-off of the digest the person saw, as printed."},
+                    "until": {"type": "string", "maxLength": 80, "description": "With mark_read: the read_until cut-off of the digest the person saw, as printed."},
                 }),
                 &[],
             ),
@@ -678,8 +678,8 @@ pub(crate) fn sheet_review(ctx: &Ctx<'_>, a: ReviewArgs) -> Result<String, Strin
             return Err(UNTIL_MISSING.to_string());
         };
         // Only the sheets filed since the digest was last read, up to its
-        // cut-off: older ones are left to the command line (--include-older).
-        let out = review_all_clean(&ctx.settings.intake(), ctx.today, until, false)
+        // cut-off: older ones are reviewed one by one.
+        let out = review_all_clean(&ctx.settings.intake(), ctx.today, until)
             .map_err(|e| e.to_string())?;
         return match format {
             Format::Json => to_json(&out),
@@ -1263,6 +1263,7 @@ mod tests {
             "digest",
             "index_guide",
             "index_todo",
+            "index_stat",
             "index_check",
             "index_write",
             "files",

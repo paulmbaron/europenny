@@ -309,8 +309,10 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tempfile",
  "thiserror",
  "toml",
+ "winapi-util",
 ]
 
 [[package]]
@@ -324,6 +326,7 @@ dependencies = [
  "europenny-facts",
  "europenny-intake",
  "europenny-mcp",
+ "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
@@ -369,6 +372,7 @@ dependencies = [
  "europenny-facts",
  "europenny-intake",
  "rmcp",
+ "rusqlite",
  "rust_decimal",
  "serde",
  "serde_json",

@@ -1,15 +1,14 @@
-//! Check and write one index entry draft, and prune orphan entries. See
-//! docs/INDEX.md, "Writing".
+//! Check and write one index entry draft, give the stamp of a file before
+//! it is read, and list orphan entries. See docs/INDEX.md, "Writing".
 //!
 //! The described file is only ever opened for reading (to hash it). The
-//! entry is written under the data folder's write lock, through a hidden
-//! temporary file in the same folder and a rename, with a run log line.
-//! Nothing outside `_europenny/` is created, changed or removed; `prune`
-//! deletes only entry files below `_europenny/index/`, and only with
-//! `apply`.
+//! entry is written under the data folder's write lock, through a new
+//! hidden temporary file in the same folder and a rename, with a run log
+//! line. Nothing outside `_europenny/` is created, changed or removed, and
+//! no code path deletes an entry: `prune` only reports.
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use chrono::{SubsecRound, Utc};
@@ -17,9 +16,8 @@ use europenny_facts::edit::append_header_lines;
 use europenny_facts::edit::{header_has, set_header_value};
 use europenny_facts::{
     Entry, EntryFile, FOLDER_ENTRY_NAME, Finding, INDEX_DIR, IndexBase, MAX_ENTRY_BYTES,
-    STAMP_BYTES, Severity, TMP_SUFFIX, entry_location, entry_target, entry_vocab_findings,
-    index_root_problem, one_line, parse_entry, sha256_copy, sha256_file, sha256_hex,
-    stamp_fields_given,
+    STAMP_BYTES, Severity, entry_location, entry_target, entry_vocab_findings, index_root_problem,
+    one_line, parse_entry, sha256_file, sha256_hex, stamp_fields_given,
 };
 use serde::Serialize;
 
@@ -27,8 +25,8 @@ use crate::config::IntakeConfig;
 use crate::draft::{MAX_SECTION, Problem, section};
 use crate::error::{IntakeError, io_err};
 use crate::index_scope::{
-    IndexScope, Restamp, abs_of, covered_by, filed_originals, find_orphans, hidden_or_system,
-    listing_hash, stamp_time, time_text, walk_scope,
+    IndexScope, Presence, Restamp, abs_of, covered_by, filed_originals, find_orphans,
+    find_unobservable, hidden_or_system, observe, stamp_of, stamp_time, time_text, walk_folder,
 };
 use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
@@ -39,14 +37,15 @@ use crate::safety::{canonical_inside, is_link, shown};
 pub const INDEX_GUIDE: &str = "europenny index: you read a file of the data folder and draft its entry; europenny checks and writes it. The file stays where it is and is never changed.
 
 Procedure
-1. index_todo: the counts and the next files, stale first, then unindexed.
-2. Read the file. Draft one entry: what it holds, when to open it, and the facts and deadlines a later question would ask for.
+1. index_todo: the counts and the next files, stale first, then unindexed, with stamps for small local files.
+2. Take the file's stamp (index_stat, or the one index_todo lists) before you read it, then read the file. Draft one entry with that stamp as source_sha256: what it holds, when to open it, and the facts and deadlines a later question would ask for.
 3. index_check the draft; fix every error, check again.
-4. index_write the same draft. europenny adds sha256, size, modified and indexed and replaces an older entry of the same path.
+4. index_write the same draft. europenny refuses it if the file changed since the stamp (read it again; the stamp shows no change, not that you read it; a folder's covers names, sizes, times), adds sha256, size, modified and indexed, and replaces an older entry of the same path, never another file.
 5. When you change a file of the data folder, or learn a durable fact and write it into the file where it belongs, refresh that file's entry before the session ends.
 
 Fields
 path: the file relative to the data folder, forward slashes. A folder ends with / and covers the files below it that have no entry of their own (a research dump, a set of exports)
+source_sha256: the stamp taken before reading
 kind: ledger, note, draft, letter, contract, invoice, statement, research, export, photo, data or other
 title: short human title
 summary: one paragraph, at most 500 characters: what the file holds and when to open it
@@ -65,6 +64,7 @@ Limits: 60 facts, 30 deadlines, 16 KB. A long ledger gets the amounts, dates, id
 Example
 ---
 path: auto/CAR-LEDGER.md
+source_sha256: 9a5d7fc1a4fb210176418c161ee14a313071a0fff35c00803e66d75d944da944
 kind: ledger
 title: Car ledger
 summary: Lease rate, mileage and workshop visits of the Muster Kombi since 2026. Open it for the payment history.
@@ -319,11 +319,31 @@ fn location_problems(
     let segs: Vec<&str> = location.split('/').collect();
     let mut cur = root.to_path_buf();
     for (i, seg) in segs.iter().enumerate() {
+        let last = i + 1 == segs.len();
+        // An entry file spelled in another case may be renamed to this one
+        // by the write: it must be the entry of this path too.
+        if last && std::fs::symlink_metadata(cur.join(seg)).is_err() {
+            let names = match names_in(&cur) {
+                Ok(n) => n,
+                Err(e) => {
+                    return (
+                        vec![problem(Severity::Error, "location_unreadable", e)],
+                        false,
+                    );
+                }
+            };
+            let lower = seg.to_lowercase();
+            for other in names.iter().filter(|n| n.to_lowercase() == lower) {
+                let shown_as = format!("{}/{other}", segs[..i].join("/"));
+                if let Err(p) = may_replace_file(&cur.join(other), path, &cfg.facts, &shown_as) {
+                    return (vec![p], false);
+                }
+            }
+        }
         cur.push(seg);
         let Ok(meta) = std::fs::symlink_metadata(&cur) else {
             return (Vec::new(), false);
         };
-        let last = i + 1 == segs.len();
         let taken = |why: &str| {
             problem(
                 Severity::Error,
@@ -344,50 +364,12 @@ fn location_problems(
             return (vec![taken("is a folder")], false);
         }
     }
-    // An entry is there: it must be one of the same path. One whose path
-    // differs only in case (a folder renamed in case) is the same file's.
-    let text = match std::fs::read(&cur).map(String::from_utf8) {
-        Ok(Ok(t)) => t,
-        Ok(Err(_)) => {
-            return (
-                vec![problem(
-                    Severity::Error,
-                    "location_unreadable",
-                    format!(
-                        "the entry already at {location} is not valid UTF-8; look at it and remove it by hand before writing a new one"
-                    ),
-                )],
-                true,
-            );
-        }
-        Err(e) => {
-            return (
-                vec![problem(
-                    Severity::Error,
-                    "location_unreadable",
-                    format!("the entry already at {location} cannot be read: {e}"),
-                )],
-                true,
-            );
-        }
-    };
-    let other = parse_entry(&text, None, &cfg.facts)
-        .entry
-        .map(|e| e.path)
-        .filter(|p| p.to_lowercase() != path.to_lowercase());
-    match other {
-        Some(p) => (
-            vec![problem(
-                Severity::Error,
-                "location_taken",
-                format!(
-                    "the entry location {location} holds the entry of `{}`; remove or rename it first",
-                    one_line(&p)
-                ),
-            )],
-            true,
-        ),
-        None => (Vec::new(), true),
+    // Only a file that loads as an entry and names this path (in any case:
+    // a folder renamed in case) is replaced; a note, a file without a
+    // `path` or with one of another file is the person's and stays.
+    match may_replace_file(&cur, path, &cfg.facts, location) {
+        Ok(()) => (Vec::new(), true),
+        Err(p) => (vec![p], true),
     }
 }
 
@@ -481,8 +463,138 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
         }
         check.location = Some(location);
     }
+    if target_ok {
+        let originals: BTreeSet<String> = base
+            .sheets()
+            .iter()
+            .flat_map(|s| s.originals.iter().map(|o| o.file.clone()))
+            .collect();
+        let bad_field = check
+            .structure
+            .iter()
+            .any(|f| f.message.contains("`source_sha256`"));
+        if !bad_field {
+            check.problems.extend(source_problem(
+                root,
+                &scope,
+                &originals,
+                &entry.path,
+                entry.source_sha256.as_deref(),
+            ));
+        }
+    }
     check.vocabulary = entry_vocab_findings(&entry, &base);
     Ok(check)
+}
+
+/// The procedure a draft without `source_sha256` is refused with.
+const STAMP_FIRST: &str = "before reading the file, take its stamp with index_stat (CLI: europenny index stat <path>; index_todo lists it per file), read the file, and give that stamp as `source_sha256`; the write is refused when the file changed since the stamp (the stamp does not show that the file was read)";
+
+/// Why the draft's `source_sha256` does not stand for `path` as it is now:
+/// missing, or another stamp than the file (a folder: its listing) has.
+fn source_problem(
+    root: &Path,
+    scope: &IndexScope,
+    originals: &BTreeSet<String>,
+    path: &str,
+    given: Option<&str>,
+) -> Option<Problem> {
+    let Some(given) = given else {
+        return Some(problem(
+            Severity::Error,
+            "source_unstamped",
+            format!("the draft has no `source_sha256`: {STAMP_FIRST}"),
+        ));
+    };
+    match stamp_of(root, scope, originals, path) {
+        Ok((now, ..)) if now == given => None,
+        Ok((now, ..)) => Some(problem(
+            Severity::Error,
+            "source_changed",
+            format!(
+                "`{}` changed since its stamp was taken (source_sha256 {given}, now {now}); the draft may describe another version: read the file again and draft again with the new stamp",
+                one_line(path)
+            ),
+        )),
+        Err(e) => Some(problem(
+            Severity::Error,
+            "missing",
+            format!(
+                "`{}` cannot be read to compare its stamp: {e}",
+                one_line(path)
+            ),
+        )),
+    }
+}
+
+/// The current stamp of a file or folder, for `index stat` and the MCP
+/// tool `index_stat`: what a draft gives back as `source_sha256`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SourceStamp {
+    pub path: String,
+    pub folder: bool,
+    /// The SHA-256 of the file's content, or of the listing of every
+    /// in-scope file below a folder.
+    pub source_sha256: String,
+    /// Bytes (a folder: the sum over the files below it).
+    pub size: u64,
+    /// Modification time, UTC (a folder: the newest below it).
+    pub modified: Option<String>,
+    /// For a folder: how many files the stamp is taken over.
+    pub files: Option<usize>,
+}
+
+impl SourceStamp {
+    pub fn render_text(&self) -> String {
+        let what = match self.files {
+            Some(n) => format!("folder, {n} file{} below it", if n == 1 { "" } else { "s" }),
+            None => "file".to_string(),
+        };
+        format!(
+            "source_sha256: {}\npath: {} ({what}, {} bytes, modified {})\nGive this stamp as source_sha256 in the draft of this path; read the file after taking it.\n",
+            self.source_sha256,
+            one_line(&self.path),
+            self.size,
+            self.modified.as_deref().unwrap_or("unknown")
+        )
+    }
+}
+
+/// The current stamp of `path` (a file, or a folder ending with `/`),
+/// taken before the session reads it. Refused for a path that may not have
+/// an entry or does not exist as spelled. Only reads.
+pub fn index_stat(cfg: &IntakeConfig, path: &str) -> Result<SourceStamp, IntakeError> {
+    let root = cfg.require_data()?;
+    let path = path.trim();
+    let scope = IndexScope::load(cfg)?;
+    if let Some(why) = scope.refusal(path) {
+        return Err(IntakeError::Refused(vec![why]));
+    }
+    let folder = path.ends_with('/');
+    let problems = target_problems(root, path, folder);
+    if !problems.is_empty() {
+        return Err(IntakeError::Refused(
+            problems.into_iter().map(|p| p.message).collect(),
+        ));
+    }
+    let originals = filed_originals(cfg)?;
+    if !folder && originals.contains(path) {
+        return Err(IntakeError::Refused(vec![format!(
+            "`{}` is a filed original of a sheet; it belongs to the fact layer",
+            one_line(path)
+        )]));
+    }
+    let abs = abs_of(root, path);
+    let (sha, size, modified, files) =
+        stamp_of(root, &scope, &originals, path).map_err(io_err(&abs))?;
+    Ok(SourceStamp {
+        path: path.to_string(),
+        folder,
+        source_sha256: sha,
+        size,
+        modified: modified.map(time_text),
+        files,
+    })
 }
 
 /// What a write did.
@@ -559,6 +671,7 @@ fn ensure_index_folder(
     root: &Path,
     location: &str,
     path: &str,
+    facts: &europenny_facts::Config,
 ) -> Result<(PathBuf, Vec<String>), String> {
     if let Some(why) = index_root_problem(root) {
         return Err(why);
@@ -574,12 +687,14 @@ fn ensure_index_folder(
             let data_parent = data_segs[..i - fixed]
                 .iter()
                 .fold(root.to_path_buf(), |p, s| p.join(s));
-            match case_step(&names_in(&cur), &names_in(&data_parent), seg, "") {
+            match case_step(&names_in(&cur)?, &names_in(&data_parent)?, seg, "") {
                 CaseStep::Rename(old) => {
                     let from = cur.join(&old);
                     if std::fs::symlink_metadata(&from)
                         .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
                     {
+                        let data_folder = format!("{}/", data_segs[..=i - fixed].join("/"));
+                        may_rename_folder(&from, &data_folder, facts)?;
                         std::fs::rename(&from, cur.join(seg))
                             .map_err(|e| format!("renaming {} to {seg}: {e}", shown(&from)))?;
                         renamed.push(format!("{}/{old} -> {seg}", segs[..i].join("/")));
@@ -626,15 +741,109 @@ fn canonical_index(root: &Path) -> Result<PathBuf, String> {
     std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", shown(&dir)))
 }
 
-/// The names in `dir`; empty when it cannot be read.
-fn names_in(dir: &Path) -> Vec<String> {
-    std::fs::read_dir(dir)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default()
+/// The names in `dir`: an empty list when it does not exist, the error
+/// when it cannot be read (a write never decides on a listing it could not
+/// see).
+fn names_in(dir: &Path) -> Result<Vec<String>, String> {
+    let rd = match std::fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("{} cannot be listed: {e}", shown(dir))),
+    };
+    let mut names = Vec::new();
+    for e in rd {
+        let e = e.map_err(|e| format!("{} cannot be listed: {e}", shown(dir)))?;
+        names.push(e.file_name().to_string_lossy().into_owned());
+    }
+    Ok(names)
+}
+
+/// Whether the text of a file below the index may be replaced or renamed
+/// by the entry of `path`: only when it loads as an entry whose `path` is
+/// `path` in any case (a folder renamed in case). Anything else, a note, a
+/// file without frontmatter or `path`, the entry of another path, is
+/// refused with the reason. A pure decision on strings.
+pub(crate) fn may_replace(
+    text: &str,
+    path: &str,
+    facts: &europenny_facts::Config,
+    shown_as: &str,
+) -> Result<(), Problem> {
+    match parse_entry(text, None, facts).entry.map(|e| e.path) {
+        Some(p) if p.to_lowercase() == path.to_lowercase() => Ok(()),
+        Some(p) => Err(problem(
+            Severity::Error,
+            "location_taken",
+            format!(
+                "the entry location {shown_as} holds the entry of `{}`; remove or rename it first",
+                one_line(&p)
+            ),
+        )),
+        None => Err(problem(
+            Severity::Error,
+            "location_not_entry",
+            format!(
+                "the file at the entry location {shown_as} is not an index entry (no frontmatter with a `path`); it is not overwritten or renamed - move it away by hand, then write again"
+            ),
+        )),
+    }
+}
+
+/// [`may_replace`] for a file on disk: unreadable or not UTF-8 is refused.
+fn may_replace_file(
+    file: &Path,
+    path: &str,
+    facts: &europenny_facts::Config,
+    shown_as: &str,
+) -> Result<(), Problem> {
+    match std::fs::read(file).map(String::from_utf8) {
+        Ok(Ok(t)) => may_replace(&t, path, facts, shown_as),
+        Ok(Err(_)) => Err(problem(
+            Severity::Error,
+            "location_unreadable",
+            format!(
+                "the entry already at {shown_as} is not valid UTF-8; look at it and remove it by hand before writing a new one"
+            ),
+        )),
+        Err(e) => Err(problem(
+            Severity::Error,
+            "location_unreadable",
+            format!("the entry already at {shown_as} cannot be read: {e}"),
+        )),
+    }
+}
+
+/// Whether a folder below the index spelled in another case may be renamed
+/// to the spelling of `data_folder` (ending with `/`): every file directly
+/// in it must load as an entry of a path below that folder, in any case.
+fn may_rename_folder(
+    dir: &Path,
+    data_folder: &str,
+    facts: &europenny_facts::Config,
+) -> Result<(), String> {
+    let lower = data_folder.to_lowercase();
+    for name in names_in(dir)? {
+        let p = dir.join(&name);
+        let Ok(m) = std::fs::symlink_metadata(&p) else {
+            return Err(format!("{} cannot be read", shown(&p)));
+        };
+        if m.is_dir() && !m.file_type().is_symlink() {
+            continue;
+        }
+        let ok = m.is_file()
+            && std::fs::read_to_string(&p).is_ok_and(|t| {
+                parse_entry(&t, None, facts)
+                    .entry
+                    .is_some_and(|e| e.path.to_lowercase().starts_with(&lower))
+            });
+        if !ok {
+            return Err(format!(
+                "location_not_entry: {} holds {name}, which is not an index entry of a file below {data_folder}; the folder is not renamed - move that file away by hand, then write again",
+                shown(dir)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// What to do with a name below the index that `wanted` should have.
@@ -680,41 +889,31 @@ pub(crate) fn case_step(
     }
 }
 
-/// Write `text` to `target` through a hidden temporary file in the same
-/// folder and a rename. On failure the temporary file is removed.
+/// Write `text` to `target` through a new hidden temporary file in the same
+/// folder, created exclusively, and a rename (see
+/// [`crate::safety::replace_with_new_file`]). On failure only the temporary
+/// file this call created is removed.
 fn replace_via_tmp(target: &Path, text: &str) -> Result<(), IntakeError> {
-    let name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let tmp = target.with_file_name(format!(".{name}.europenny-tmp"));
-    // A temporary file of an interrupted earlier write of this entry is ours.
-    if std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_file()) {
-        std::fs::remove_file(&tmp).map_err(io_err(&tmp))?;
-    }
-    let write = || -> std::io::Result<()> {
-        let mut f = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)?;
-        f.write_all(text.as_bytes())?;
-        f.sync_all()?;
-        drop(f);
-        crate::write::fault("index-rename")?;
-        std::fs::rename(&tmp, target)
-    };
-    write().map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        io_err(target)(e)
+    crate::safety::replace_with_new_file(target, text.as_bytes(), || {
+        crate::write::fault("index-rename")
     })
+    .map_err(io_err(target))
 }
 
 /// Check the draft, hash the file (or the folder's listing), and write the
 /// entry with `sha256`, `size`, `modified` and `indexed` added, under the
 /// write lock, through a temporary file and a rename. An existing entry of
-/// the same path is replaced. A refused draft changes nothing.
+/// the same path is replaced. A refused draft changes nothing: everything
+/// that can be checked without the lock is checked before the lock is
+/// taken, so a refused draft does not even make the lock file; under the
+/// lock the check runs again and the file's stamp must still be the
+/// draft's `source_sha256`.
 pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, IntakeError> {
     let root = cfg.require_data()?;
+    let blocking = check_entry(cfg, text)?.blocking();
+    if !blocking.is_empty() {
+        return Err(IntakeError::Refused(blocking));
+    }
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
     let check = check_entry(cfg, text)?;
     let blocking = check.blocking();
@@ -736,22 +935,37 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
     }
     let indexed = time_text(Utc::now().trunc_subsecs(0));
     let abs = abs_of(root, &entry.path);
-    let (sha256, size, modified, covered_files) = if entry.is_folder() {
-        let scope = IndexScope::load(cfg)?;
-        let index = IndexBase::load(root, &cfg.facts)?;
-        let walk = walk_scope(root, &scope, &filed_originals(cfg)?);
-        let covered = covered_by(&walk.files, &index, &entry.path);
-        let (h, s, m) = listing_hash(&covered);
-        (h, s, m, Some(covered.len()))
-    } else {
-        // The time and size before the content: a change while hashing
-        // leaves stamps that no longer match, and the next check hashes.
-        let meta = std::fs::metadata(&abs).map_err(io_err(&abs))?;
-        let modified = meta.modified().ok().map(stamp_time);
-        // Opened for reading only.
-        let mut f = std::fs::File::open(&abs).map_err(io_err(&abs))?;
-        let (h, s) = sha256_copy(&mut f, &mut std::io::sink()).map_err(io_err(&abs))?;
-        (h, s, modified, None)
+    // The stamp under the lock: it is what the entry records, and it must
+    // be the one the session took before reading.
+    let scope = IndexScope::load(cfg)?;
+    let originals = filed_originals(cfg)?;
+    let (sha256, size, modified, below) =
+        stamp_of(root, &scope, &originals, &entry.path).map_err(io_err(&abs))?;
+    if entry.source_sha256.as_deref() != Some(sha256.as_str()) {
+        let p = source_problem(
+            root,
+            &scope,
+            &originals,
+            &entry.path,
+            entry.source_sha256.as_deref(),
+        );
+        return Err(IntakeError::Refused(vec![p.map_or_else(
+            || {
+                format!(
+                    "`{}` changed while it was being written; read it again",
+                    entry.path
+                )
+            },
+            |p| p.message,
+        )]));
+    }
+    let covered_files = match below {
+        Some(_) => {
+            let index = IndexBase::load(root, &cfg.facts)?;
+            let files = walk_folder(root, &scope, &originals, &entry.path);
+            Some(covered_by(&files, &index, &entry.path).len())
+        }
+        None => None,
     };
     let mut lines = vec![format!("sha256: {sha256}"), format!("size: {size}")];
     if let Some(m) = modified {
@@ -780,7 +994,7 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
     }
     lock.verify("index-write")
         .map_err(|e| IntakeError::Refused(vec![e]))?;
-    let (folder, mut renamed) = ensure_index_folder(root, &location, &entry.path)
+    let (folder, mut renamed) = ensure_index_folder(root, &location, &entry.path, &cfg.facts)
         .map_err(|e| IntakeError::Refused(vec![e]))?;
     let name = location.rsplit('/').next().unwrap_or(FOLDER_ENTRY_NAME);
     let target = folder.join(name);
@@ -790,10 +1004,16 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
     // the other entry stays and this one is written beside it.
     if !entry.is_folder() {
         let data_parent = abs.parent().map(Path::to_path_buf).unwrap_or_default();
-        match case_step(&names_in(&folder), &names_in(&data_parent), name, ".md") {
+        let refused = |e: String| IntakeError::Refused(vec![e]);
+        let index_names = names_in(&folder).map_err(refused)?;
+        let data_names = names_in(&data_parent).map_err(refused)?;
+        match case_step(&index_names, &data_names, name, ".md") {
             CaseStep::Rename(old) => {
                 let from = folder.join(&old);
                 if std::fs::symlink_metadata(&from).is_ok_and(|m| m.is_file()) {
+                    // Only the entry of this path is renamed and replaced.
+                    may_replace_file(&from, &entry.path, &cfg.facts, &old)
+                        .map_err(|p| IntakeError::Refused(vec![p.message]))?;
                     std::fs::rename(&from, &target).map_err(io_err(&from))?;
                     renamed.push(format!("{old} -> {name}"));
                 }
@@ -930,302 +1150,97 @@ pub(crate) fn restamp_entries(
     (done, problems)
 }
 
-/// Why `location` (relative to the data folder) may not be deleted by
-/// `prune`; `None` when it may: an entry file below `_europenny/index/`, or
-/// the hidden temporary file of an interrupted entry write there, and
-/// nothing else. A pure decision on the text.
-pub fn prune_target_refusal(location: &str) -> Option<String> {
-    let plain = !location.contains(['\\', ':'])
-        && location.starts_with(&format!("{INDEX_DIR}/"))
-        && location
-            .split('/')
-            .all(|s| !s.is_empty() && s != "." && s != "..");
-    let name = location.rsplit('/').next().unwrap_or_default();
-    let leftover =
-        name.starts_with('.') && name.ends_with(TMP_SUFFIX) && name.len() > 1 + TMP_SUFFIX.len();
-    if !plain || (entry_target(location).is_none() && !leftover) {
-        return Some(format!(
-            "`{}` is not an entry file below {INDEX_DIR}/; prune deletes nothing else",
-            one_line(location)
-        ));
-    }
-    None
-}
-
-/// Most orphans prune removes without `--expect`, as a count and as a share
-/// of all entries: more than this many and more than this share is refused.
-const PRUNE_SAFE_COUNT: usize = 20;
-const PRUNE_SAFE_PERCENT: usize = 10;
-/// Entries below one missing folder from which prune needs `--expect`.
-const PRUNE_FOLDER_ENTRIES: usize = 5;
-
-/// Why removing `orphans` (of `entries` entry files in all) looks like a
-/// moved or missing folder rather than deleted files: a missing folder (the
-/// topmost missing folder above an orphan, with the number of orphans below
-/// it, in `missing_folders`) that holds 5 or more entries, or more than 20
-/// orphans that are more than 10 percent of all entries. Empty when prune
-/// may go ahead. A pure decision.
-pub fn prune_guard(
-    orphans: usize,
-    entries: usize,
-    missing_folders: &[(String, usize)],
-) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for (folder, n) in missing_folders {
-        if *n >= PRUNE_FOLDER_ENTRIES {
-            out.push(format!(
-                "the folder `{}` is gone with {n} entries below it; if it was moved, renamed or is not synced, put it back instead",
-                one_line(folder)
-            ));
-        }
-    }
-    if orphans > PRUNE_SAFE_COUNT && orphans * 100 > entries * PRUNE_SAFE_PERCENT {
-        out.push(format!(
-            "{orphans} of {entries} entries are orphans, more than {PRUNE_SAFE_COUNT} and more than {PRUNE_SAFE_PERCENT} percent"
-        ));
-    }
-    out
-}
-
-/// The topmost folder above (or of, for a folder entry) `path` that is gone
-/// from the data folder, ending with `/`; `None` when only the file is gone.
-fn topmost_missing_folder(root: &Path, path: &str) -> Option<String> {
-    let segs: Vec<&str> = path.trim_end_matches('/').split('/').collect();
-    let folders = if path.ends_with('/') {
-        segs.len()
-    } else {
-        segs.len().saturating_sub(1)
-    };
-    (1..=folders)
-        .map(|n| segs[..n].join("/"))
-        .find(|f| {
-            matches!(
-                std::fs::symlink_metadata(abs_of(root, f)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            )
-        })
-        .map(|f| format!("{f}/"))
-}
-
-/// What `prune` is asked to do.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct PruneOptions {
-    /// Delete; without it prune only lists.
-    pub apply: bool,
-    /// The number of orphans the person expects, from a dry run: required
-    /// when the guard objects, and when given it must match.
-    pub expect: Option<usize>,
-}
-
-/// What `prune` found and did.
+/// What `prune` found: it only reports. No code path of the index deletes
+/// an entry: an orphan stays on disk and is shown as "file gone", and a
+/// leftover temporary file is listed for the person to delete by hand.
 #[derive(Debug, Clone, Serialize)]
 pub struct PruneReport {
-    /// False for a dry run: nothing was deleted.
-    pub applied: bool,
+    /// Entries whose file or folder is confirmed gone: every folder above
+    /// it is a plain folder and the name is not found. A file below the
+    /// index that does not load as an entry is never one.
     pub orphans: Vec<EntryFile>,
+    /// Entries whose file cannot be observed: behind a link or junction,
+    /// or below an unreadable folder or a file. Not gone.
+    pub unobservable: Vec<EntryFile>,
     /// Temporary files of interrupted entry writes.
     pub leftovers: Vec<String>,
     /// Folders that are gone, each the topmost missing folder above some
     /// orphans, with how many: `<folder>/ (N entries)`.
     pub missing_folders: Vec<String>,
-    /// Why a removal of all orphans needs `--expect` (see [`prune_guard`]).
-    pub guard: Vec<String>,
-    /// Files deleted (entries and leftovers), relative to the data folder.
-    pub removed: Vec<String>,
-    /// Files left in place, with the reason.
-    pub kept: Vec<String>,
-    pub warnings: Vec<String>,
 }
 
 impl PruneReport {
-    /// 1 when an orphan could not be removed, else 0.
+    /// Always 0: a report.
     pub fn exit_code(&self) -> i32 {
-        i32::from(!self.kept.is_empty())
+        0
     }
 
     pub fn render_text(&self) -> String {
         let mut s = String::new();
-        if self.orphans.is_empty() && self.leftovers.is_empty() {
+        if self.orphans.is_empty() && self.leftovers.is_empty() && self.unobservable.is_empty() {
             let _ = writeln!(s, "no orphan entries");
             return s;
         }
-        if self.applied {
-            let _ = writeln!(
-                s,
-                "removed {} file{} from the index (entries whose file is gone, leftover temporary files):",
-                self.removed.len(),
-                if self.removed.len() == 1 { "" } else { "s" }
-            );
-            for r in self.removed.iter().take(MAX_SECTION * 4) {
-                let _ = writeln!(s, "  {}", one_line(r));
-            }
-        } else {
-            let n = self.orphans.len();
-            let how = if self.guard.is_empty() {
-                "--apply".to_string()
-            } else {
-                format!("--apply --expect {n}")
-            };
-            let _ = writeln!(
-                s,
-                "dry run: {n} orphan entr{} would be removed (the file is gone), and {} leftover temporary file{}; run again with {how} to remove them:",
-                if n == 1 { "y" } else { "ies" },
-                self.leftovers.len(),
-                if self.leftovers.len() == 1 { "" } else { "s" },
-            );
-            for o in self.orphans.iter().take(MAX_SECTION * 4) {
-                let _ = writeln!(s, "  {} ({})", one_line(&o.location), one_line(&o.path));
-            }
-            for l in self.leftovers.iter().take(MAX_SECTION) {
-                let _ = writeln!(s, "  {}", one_line(l));
-            }
+        let n = self.orphans.len();
+        let _ = writeln!(
+            s,
+            "{n} orphan entr{} (the file is gone; kept, shown as gone), {} leftover temporary file{}; nothing is deleted - remove an entry file by hand once its file will not come back:",
+            if n == 1 { "y" } else { "ies" },
+            self.leftovers.len(),
+            if self.leftovers.len() == 1 { "" } else { "s" },
+        );
+        for o in self.orphans.iter().take(MAX_SECTION * 4) {
+            let _ = writeln!(s, "  {} ({})", one_line(&o.location), one_line(&o.path));
+        }
+        for l in self.leftovers.iter().take(MAX_SECTION) {
+            let _ = writeln!(s, "  {}", one_line(l));
         }
         section(
             &mut s,
-            "folders that are gone",
+            "folders that are gone (moved, renamed, not synced? put them back instead)",
             &self.missing_folders,
             "folders",
         );
-        section(&mut s, "look first", &self.guard, "lines");
-        section(&mut s, "kept", &self.kept, "entries");
-        section(&mut s, "warnings", &self.warnings, "lines");
+        let unobs: Vec<String> = self
+            .unobservable
+            .iter()
+            .map(|u| {
+                format!(
+                    "{} (behind a link or an unreadable folder; not gone)",
+                    u.path
+                )
+            })
+            .collect();
+        section(&mut s, "cannot be observed", &unobs, "entries");
         s
     }
 }
 
-/// Remove the entries whose file or folder is gone, and leftover temporary
-/// files in the index. Without `apply` this lists them and changes nothing.
-/// With `apply` it refuses when [`prune_guard`] objects and `expect` does
-/// not name the number of orphans found (or `expect` is given and differs);
-/// otherwise it deletes, under the write lock, each one that passes
-/// [`prune_target_refusal`], is a regular file (not a link) inside the
-/// canonical index folder and, for an entry, whose file is still gone; then
-/// the folders below the index it emptied. A linked index is refused.
-pub fn prune_index(cfg: &IntakeConfig, opts: &PruneOptions) -> Result<PruneReport, IntakeError> {
+/// List the entries whose file or folder is confirmed gone, those that
+/// cannot be observed, and leftover temporary files in the index. Reads
+/// only; a linked index is refused.
+pub fn prune_index(cfg: &IntakeConfig) -> Result<PruneReport, IntakeError> {
     let root = cfg.require_data()?;
     if let Some(why) = index_root_problem(root) {
         return Err(IntakeError::Refused(vec![why]));
     }
-    let lock = if opts.apply {
-        Some(WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?)
-    } else {
-        None
-    };
     let index = IndexBase::load(root, &cfg.facts)?;
     let orphans = find_orphans(root, &index);
     let mut missing: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for o in &orphans {
-        if let Some(f) = topmost_missing_folder(root, &o.path) {
+        if let Presence::Gone { missing: Some(f) } = observe(root, &o.path) {
             *missing.entry(f).or_default() += 1;
         }
     }
-    let missing_folders: Vec<(String, usize)> = missing.into_iter().collect();
-    let guard = prune_guard(orphans.len(), index.files().len(), &missing_folders);
-    let mut report = PruneReport {
-        applied: opts.apply,
-        orphans: orphans.clone(),
+    Ok(PruneReport {
+        unobservable: find_unobservable(root, &index),
+        orphans,
         leftovers: index.leftovers().to_vec(),
-        guard,
-        missing_folders: missing_folders
-            .iter()
+        missing_folders: missing
+            .into_iter()
             .map(|(f, n)| format!("{f} ({n} entries)"))
             .collect(),
-        removed: Vec::new(),
-        kept: Vec::new(),
-        warnings: Vec::new(),
-    };
-    let Some(lock) = lock else {
-        report.applied = false;
-        return Ok(report);
-    };
-    let n = orphans.len();
-    if let Some(e) = opts.expect
-        && e != n
-    {
-        return Err(IntakeError::Refused(vec![format!(
-            "prune found {n} orphan entries, not the {e} expected; nothing was deleted: run it without --apply and look again"
-        )]));
-    }
-    if !report.guard.is_empty() && opts.expect != Some(n) {
-        let mut why = report.guard.clone();
-        why.push(format!(
-            "nothing was deleted; when these {n} entries really are to go, run prune --apply --expect {n}"
-        ));
-        return Err(IntakeError::Refused(why));
-    }
-    if orphans.is_empty() && report.leftovers.is_empty() {
-        return Ok(report);
-    }
-    lock.verify("index-prune")
-        .map_err(|e| IntakeError::Refused(vec![e]))?;
-    // Under the lock: the index still in place, and every deletion inside it.
-    let canon_index = canonical_index(root).map_err(|e| IntakeError::Refused(vec![e]))?;
-    let targets = orphans
-        .iter()
-        .map(|o| (o.location.clone(), Some(o.path.clone())))
-        .chain(report.leftovers.iter().map(|l| (l.clone(), None)));
-    for (location, described) in targets.collect::<Vec<_>>() {
-        if let Some(why) = prune_target_refusal(&location) {
-            report.kept.push(why);
-            continue;
-        }
-        let abs = location
-            .split('/')
-            .fold(root.to_path_buf(), |p, s| p.join(s));
-        let regular = std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file());
-        let inside = canonical_inside(&canon_index, &abs).is_ok();
-        // Looked at again under the lock: a file that came back keeps its entry.
-        let gone = described.as_deref().is_none_or(|p| {
-            matches!(
-                std::fs::symlink_metadata(abs_of(root, p)),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound
-            )
-        });
-        if !regular || !inside || !gone {
-            report.kept.push(format!(
-                "{location}: not a regular file inside the index, or its file is back; left in place"
-            ));
-            continue;
-        }
-        match std::fs::remove_file(&abs) {
-            Ok(()) => {
-                report.removed.push(location.clone());
-                remove_empty_parents(&abs, &canon_index);
-            }
-            Err(e) => report.kept.push(format!("{location}: {e}")),
-        }
-    }
-    if !report.removed.is_empty() {
-        let mut line = JournalEntry::new("index_prune", "ok").detail(format!(
-            "{} files removed from the index",
-            report.removed.len()
-        ));
-        for r in &report.removed {
-            line = line.path(r.clone(), String::new());
-        }
-        report
-            .warnings
-            .extend(crate::journal::note(&lock, root, &line));
-    }
-    Ok(report)
-}
-
-/// Remove the folders above `file` that are now empty, up to (not
-/// including) the index folder. A folder with anything in it stays.
-fn remove_empty_parents(file: &Path, canon_index: &Path) {
-    let mut cur = file.parent();
-    while let Some(dir) = cur {
-        let Ok(c) = std::fs::canonicalize(dir) else {
-            return;
-        };
-        if c == canon_index || !c.starts_with(canon_index) || is_link(dir) {
-            return;
-        }
-        if std::fs::remove_dir(dir).is_err() {
-            return;
-        }
-        cur = dir.parent();
-    }
+    })
 }
 
 #[cfg(test)]
@@ -1259,25 +1274,29 @@ mod tests {
         assert!(p.issues.is_empty(), "{:?}", p.issues);
     }
 
-    /// The mass deletion guard: a pure decision on counts and names.
+    /// Only the entry of the same path, in any case, may be replaced or
+    /// renamed: a pure decision on the text.
     #[test]
-    fn prune_guard_objects_to_missing_roots_and_large_shares() {
-        assert!(prune_guard(0, 0, &[]).is_empty());
-        assert!(prune_guard(20, 20, &[]).is_empty());
-        assert!(prune_guard(21, 1000, &[]).is_empty());
-        let g = prune_guard(21, 100, &[]);
-        assert_eq!(g.len(), 1);
-        assert!(g[0].contains("21 of 100"), "{g:?}");
-        // A missing folder with 5 or more entries, at any depth.
-        let g = prune_guard(15, 300, &[("finanzen/steuer/2025/".to_string(), 15)]);
-        assert_eq!(g.len(), 1);
-        assert!(
-            g[0].contains("`finanzen/steuer/2025/` is gone with 15"),
-            "{g:?}"
+    fn only_the_entry_of_the_path_may_be_replaced() {
+        let f = europenny_facts::Config::default();
+        let entry = |p: &str| format!("---\npath: {p}\nkind: note\ntitle: t\nsummary: s\n---\n");
+        assert!(may_replace(&entry("a/notes.md"), "a/notes.md", &f, "x").is_ok());
+        assert!(may_replace(&entry("A/Notes.md"), "a/notes.md", &f, "x").is_ok());
+        let other = may_replace(&entry("a/other.md"), "a/notes.md", &f, "x").unwrap_err();
+        assert_eq!(other.code, "location_taken");
+        for text in ["my notes", "---\nkind: note\n---\n", ""] {
+            let e = may_replace(text, "a/notes.md", &f, "x").unwrap_err();
+            assert_eq!(e.code, "location_not_entry", "{text}");
+        }
+        // A listing that cannot be read is an error, a missing folder empty.
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(
+            names_in(&tmp.path().join("none")).unwrap(),
+            Vec::<String>::new()
         );
-        assert!(prune_guard(4, 300, &[("a/b/".to_string(), 4)]).is_empty());
-        assert_eq!(prune_guard(5, 300, &[("a/b/".to_string(), 5)]).len(), 1);
-        assert!(!g[0].contains('\u{2014}'));
+        let file = tmp.path().join("f");
+        std::fs::write(&file, "x").unwrap();
+        assert!(names_in(&file).is_err());
     }
 
     /// The case decision on two listings, as a case-sensitive file system
@@ -1316,45 +1335,5 @@ mod tests {
             case_step(&v(&["X.md.md"]), &v(&[]), "x.md.md", ".md"),
             CaseStep::Rename("X.md.md".into())
         );
-    }
-
-    /// Pure decisions on strings: nothing on disk is touched.
-    #[test]
-    fn prune_only_targets_entry_files_below_the_index() {
-        for ok in [
-            "_europenny/index/auto/x.md.md",
-            "_europenny/index/research/dump/_folder.md",
-            "_europenny/index/auto/.x.md.md.europenny-tmp",
-            "_europenny/index/a/b",
-        ] {
-            let r = prune_target_refusal(ok);
-            if ok.ends_with(".md") || ok.ends_with(".europenny-tmp") {
-                assert_eq!(r, None, "{ok}");
-            } else {
-                assert!(r.is_some(), "{ok}");
-            }
-        }
-        for bad in [
-            "",
-            "auto/x.md",
-            "_europenny/journal.jsonl",
-            "_europenny/index",
-            "_europenny/index/",
-            "_europenny/index/_folder.md",
-            "_europenny/index/../../auto/x.md",
-            "_europenny/index/./x.md.md",
-            "_europenny/index//x.md.md",
-            "_europenny\\index\\x.md.md",
-            "C:/_europenny/index/x.md.md",
-            "/_europenny/index/x.md.md",
-            "//server/share/_europenny/index/x.md.md",
-            "_europenny/indexx/x.md.md",
-            "_europenny/index/.europenny-tmp",
-            "_europenny/index/auto/x.europenny-tmp",
-            "_europenny/journal.jsonl.europenny-tmp",
-            "auto/.x.md.europenny-tmp",
-        ] {
-            assert!(prune_target_refusal(bad).is_some(), "{bad:?}");
-        }
     }
 }

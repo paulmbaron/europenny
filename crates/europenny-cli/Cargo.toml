@@ -21,4 +21,5 @@ serde = "1"
 serde_json = "1"
 
 [dev-dependencies]
+rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"

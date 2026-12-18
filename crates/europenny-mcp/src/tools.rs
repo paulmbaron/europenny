@@ -294,7 +294,7 @@ pub enum Offer {
 /// The one table that decides which tool each profile offers: tool, then
 /// `read-only`, then `unattended`. The `full` profile offers every tool.
 /// A test checks that every tool is in it exactly once.
-pub const PROFILE_TABLE: [(&str, Offer, Offer); 24] = {
+pub const PROFILE_TABLE: [(&str, Offer, Offer); 25] = {
     use Offer::{Limited, No, Reading, Yes};
     [
         ("overview", Yes, Yes),
@@ -319,6 +319,7 @@ pub const PROFILE_TABLE: [(&str, Offer, Offer); 24] = {
         ("index_guide", No, Yes),
         // Read-only: report only, no stamp refreshed.
         ("index_todo", Reading, Yes),
+        ("index_stat", No, Yes),
         ("index_check", No, Yes),
         // Unattended: up to the index run limit, counted by the tool itself.
         ("index_write", No, Yes),
@@ -613,6 +614,7 @@ fn dispatch(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> Too
         "digest" => parse(name, args).and_then(|a| crate::intake::digest_tool(ctx, a)),
         "index_guide" => parse(name, args).and_then(|a| crate::index::index_guide(ctx, a)),
         "index_todo" => parse(name, args).and_then(|a| crate::index::index_todo_tool(ctx, a)),
+        "index_stat" => parse(name, args).and_then(|a| crate::index::index_stat_tool(ctx, a)),
         "index_check" => parse(name, args).and_then(|a| crate::index::index_check(ctx, a)),
         "index_write" => parse(name, args).and_then(|a| crate::index::index_write(ctx, a)),
         "files" => parse(name, args).and_then(|a| crate::files::files(ctx, a)),
@@ -1720,18 +1722,47 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             "finding ids are {ID_CHARS} hex digits (0-9, a-f); call findings for the ids"
         ));
     }
-    let Some(bank) = open_bank(ctx)? else {
-        return Err(no_bank_message(&ctx.settings.db_path));
+    // A missing store or a file that is no store is refused before the
+    // lock: a refusal leaves no lock file behind.
+    match europenny_bank::Store::open_read_only(&ctx.settings.db_path) {
+        Ok(None) => return Err(no_bank_message(&ctx.settings.db_path)),
+        Ok(Some(_)) => {}
+        Err(e) => {
+            return Err(format!(
+                "cannot open the bank store {}: {e}",
+                display(&ctx.settings.db_path)
+            ));
+        }
+    }
+    // The one tool that writes to the store opens it for writing, under the
+    // data folder's write lock, with a line in the run log; an older schema
+    // is migrated only here, and the migration gets its own line.
+    let journal = europenny_intake::JournalLock::acquire(&ctx.settings.data_dir)
+        .map_err(|e| e.to_string())?;
+    let mut warnings = Vec::new();
+    let (state, migrated) = ctx.bank_for_writing()?;
+    let bank = match state {
+        BankState::Missing(_) => return Err(no_bank_message(&ctx.settings.db_path)),
+        BankState::Open(b) => b,
     };
+    if let Some((from, to)) = migrated {
+        ctx.cache.invalidate();
+        warnings.extend(
+            journal
+                .append(
+                    &europenny_intake::JournalEntry::new("bank_migrate", "ok")
+                        .detail(format!("bank store schema {from} to {to}")),
+                )
+                .err()
+                .map(|e| europenny_intake::journal_warning("bank_migrate", &e)),
+        );
+    }
     let list = bank.findings(bank_date(as_of)?)?;
     let full = resolve_prefix(id, list.iter().map(|f| f.id.as_str()))?;
     let Some(f) = list.iter().find(|f| f.id == full) else {
         return Err(format!("no finding {full}"));
     };
     let again = f.acknowledged.is_some();
-    // Under the data folder's write lock, with a line in the run log.
-    let journal = europenny_intake::JournalLock::acquire(&ctx.settings.data_dir)
-        .map_err(|e| e.to_string())?;
     let stored = bank.store.acknowledge_finding(f, Some(note), &ctx.now);
     // The store changed: whatever was cached for it is stale.
     ctx.cache.invalidate();
@@ -1742,14 +1773,16 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         )
     })?;
     // A run log line that was not written is a warning; the ack stands.
-    let warning = journal
-        .append(
-            &europenny_intake::JournalEntry::new("bank_ack", "ok")
-                .id(full.clone())
-                .detail(format!("{} - note: {note}", f.message)),
-        )
-        .err()
-        .map(|e| europenny_intake::journal_warning("bank_ack", &e));
+    warnings.extend(
+        journal
+            .append(
+                &europenny_intake::JournalEntry::new("bank_ack", "ok")
+                    .id(full.clone())
+                    .detail(format!("{} - note: {note}", f.message)),
+            )
+            .err()
+            .map(|e| europenny_intake::journal_warning("bank_ack", &e)),
+    );
     if format == Format::Json {
         return to_json(&json!({
             "acknowledged": full,
@@ -1757,7 +1790,7 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
             "note": note,
             "replaced_earlier": again,
             "message": f.message,
-            "warnings": warning.iter().collect::<Vec<_>>(),
+            "warnings": warnings,
         }));
     }
     let mut s = format!("acknowledged {full}: {}", one_line(&f.message));
@@ -1765,7 +1798,7 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         s.push_str(" (it was acknowledged before; the note is replaced)");
     }
     s.push('\n');
-    if let Some(w) = warning {
+    for w in &warnings {
         let _ = writeln!(s, "{}", one_line(&format!("warning: {w}")));
     }
     Ok(s)
@@ -1996,6 +2029,7 @@ mod tests {
                 "intake_recover",
                 "index_guide",
                 "index_todo",
+                "index_stat",
                 "index_check",
                 "index_write",
                 "files"
@@ -2043,8 +2077,9 @@ mod tests {
             .iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed.len(), defs.len() - 9);
+        assert_eq!(listed.len(), defs.len() - 10);
         assert!(listed.contains(&"files") && listed.contains(&"index_todo"));
+        assert!(!listed.contains(&"index_stat"));
         assert!(!listed.contains(&"intake_recover"));
         assert!(!listed.contains(&"sheet_write") && !listed.contains(&"ack_finding"));
         assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), defs.len());
@@ -2725,5 +2760,151 @@ mod tests {
             profile_refusal(ToolProfile::Unattended, "bogus", None),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod read_only_bank {
+    use super::*;
+    use crate::context::{BankCache, Settings};
+
+    /// Reviewer probe: under the read-only profile `overview` grew an empty
+    /// store from 0 to 49,152 bytes. Reading tools now open the store
+    /// read-only: an empty or missing store is "no bank data" and stays as
+    /// it is, in every profile.
+    #[test]
+    fn reading_tools_never_create_or_grow_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        let p = data.join("v/akten");
+        std::fs::create_dir_all(&p).unwrap();
+        let sheet = "---\nid: 2026-01-10-model-x\ntitle: T\nvault: v\ntype: letter\nsubject: model-x\ncounterparty: Model\ndoc_date: 2026-01-10\nsource: mail:model\npages_seen: '1 of 5'\nstatus: open\nreviewed: false\nfacts: []\n---\n";
+        std::fs::write(p.join("2026-01-10-model-x.md"), sheet).unwrap();
+        for profile in [
+            ToolProfile::ReadOnly,
+            ToolProfile::Unattended,
+            ToolProfile::Full,
+        ] {
+            let mut settings = Settings::new(data.clone());
+            settings.profile = profile;
+            settings.db_path = tmp.path().join("empty.db");
+            std::fs::File::create(&settings.db_path).unwrap();
+            let run = crate::context::ServerRun::new();
+            let cache = BankCache::new();
+            let ctx = Ctx {
+                settings: &settings,
+                today: crate::context::testutil::d("2026-12-18"),
+                now: "2026-12-18T00:00:00Z".into(),
+                cache: &cache,
+                run: &run,
+            };
+            for tool in ["overview", "deadlines", "findings", "recurring", "search"] {
+                let a = (tool == "search").then(|| match json!({"query": "model"}) {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                });
+                let out = call_tool(&ctx, tool, a.as_ref());
+                assert!(
+                    !out.is_error || out.text.contains("no bank data"),
+                    "{tool}: {}",
+                    out.text
+                );
+            }
+            let f = call_tool(&ctx, "findings", None);
+            assert!(f.text.contains("no bank data"), "{}", f.text);
+            assert_eq!(
+                std::fs::metadata(&settings.db_path).unwrap().len(),
+                0,
+                "{profile:?}"
+            );
+            // A missing store stays missing.
+            std::fs::remove_file(&settings.db_path).unwrap();
+            let _ = call_tool(&ctx, "overview", None);
+            assert!(!settings.db_path.exists());
+        }
+    }
+
+    /// Review: the full profile migrated an older store on a read, outside
+    /// the lock and without a run log line. Every profile reads it
+    /// read-only and names the upgrade; only `ack_finding` migrates it,
+    /// under the lock, with a `bank_migrate` line. A file that is not a
+    /// store is said to be one of its own kind.
+    #[test]
+    fn reading_never_migrates_and_ack_logs_the_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("v/akten")).unwrap();
+        let db = tmp.path().join("old.db");
+        drop(europenny_bank::Store::open(&db).unwrap());
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute_batch(
+                "DROP TABLE acknowledgements; DELETE FROM schema_migrations WHERE version = 2;",
+            )
+            .unwrap();
+        let before = std::fs::read(&db).unwrap();
+        let run = crate::context::ServerRun::new();
+        let cache = BankCache::new();
+        let mut settings = Settings::new(data.clone());
+        settings.db_path = db.clone();
+        for profile in [
+            ToolProfile::ReadOnly,
+            ToolProfile::Unattended,
+            ToolProfile::Full,
+        ] {
+            settings.profile = profile;
+            let ctx = Ctx {
+                settings: &settings,
+                today: crate::context::testutil::d("2026-12-18"),
+                now: "2026-12-18T00:00:00Z".into(),
+                cache: &cache,
+                run: &run,
+            };
+            let f = call_tool(&ctx, "findings", None);
+            assert!(f.is_error, "{profile:?}: {}", f.text);
+            assert!(f.text.contains("older schema 1"), "{}", f.text);
+            assert!(f.text.contains("europenny bank import"), "{}", f.text);
+            assert_eq!(std::fs::read(&db).unwrap(), before, "{profile:?}");
+        }
+        assert!(!data.join("_europenny/journal.jsonl").exists());
+        settings.profile = ToolProfile::Full;
+        let ctx = Ctx {
+            settings: &settings,
+            today: crate::context::testutil::d("2026-12-18"),
+            now: "2026-12-18T00:00:00Z".into(),
+            cache: &cache,
+            run: &run,
+        };
+        let args = match json!({"id": "ffffffff", "note": "checked"}) {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        let a = call_tool(&ctx, "ack_finding", Some(&args));
+        assert!(a.text.contains("no finding id"), "{}", a.text);
+        let log = std::fs::read_to_string(data.join("_europenny/journal.jsonl")).unwrap();
+        assert!(log.contains("bank_migrate"), "{log}");
+        assert!(log.contains("schema 1 to 2"), "{log}");
+        let f = call_tool(&ctx, "findings", None);
+        assert!(!f.is_error, "{}", f.text);
+        // Not a store: its own state, left unchanged.
+        let other = tmp.path().join("other.db");
+        rusqlite::Connection::open(&other)
+            .unwrap()
+            .execute_batch("CREATE TABLE notes (x TEXT);")
+            .unwrap();
+        let other_before = std::fs::read(&other).unwrap();
+        settings.db_path = other.clone();
+        let ctx = Ctx {
+            settings: &settings,
+            today: crate::context::testutil::d("2026-12-18"),
+            now: "2026-12-18T00:00:00Z".into(),
+            cache: &cache,
+            run: &run,
+        };
+        let f = call_tool(&ctx, "findings", None);
+        assert!(f.text.contains("not a europenny bank store"), "{}", f.text);
+        let a = call_tool(&ctx, "ack_finding", Some(&args));
+        assert!(a.text.contains("not a europenny bank store"), "{}", a.text);
+        assert_eq!(std::fs::read(&other).unwrap(), other_before);
     }
 }
