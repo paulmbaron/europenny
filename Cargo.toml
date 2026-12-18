@@ -1,17 +1,17 @@
 [workspace]
 resolver = "3"
-members = ["crates/kontor-facts", "crates/kontor-bank", "crates/kontor-intake", "crates/kontor-mcp", "crates/kontor-cli"]
+members = ["crates/moneypenny-facts", "crates/moneypenny-bank", "crates/moneypenny-intake", "crates/moneypenny-mcp", "crates/moneypenny-cli"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-repository = "https://github.com/pmb0ss/kontor"
+repository = "https://github.com/pmb0ss/moneypenny"
 
 # Series detection is the hot path of every bank-backed command and of the
 # MCP server. Optimise that one crate in debug builds too (tests included);
 # everything else stays at opt-level 0, so build time and memory barely move.
-[profile.dev.package.kontor-bank]
+[profile.dev.package.moneypenny-bank]
 opt-level = 3
 
 # Hashing inbox files and originals: a few MB of photos per document.
@@ -20,5 +20,5 @@ opt-level = 3
 
 # Checking and the cards: the vocabulary scans and the per-subject rules
 # run for every call of the MCP server on a grown folder.
-[profile.dev.package.kontor-facts]
+[profile.dev.package.moneypenny-facts]
 opt-level = 3

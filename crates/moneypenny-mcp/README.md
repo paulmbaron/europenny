@@ -1,0 +1,165 @@
+# moneypenny-mcp
+
+An MCP server over moneypenny's fact sheets and bank store. An AI session that acts as a person's secretary and advisor reads checked facts and bank findings through it instead of reading documents. Answers are compact plain text, a few hundred tokens each; every tool also takes `format: "json"`.
+
+The server speaks MCP over stdio through the official Rust SDK (`rmcp`, pinned to 3.12.1). Nothing but protocol messages is written to stdout. It makes no network calls.
+
+## Run
+
+```
+moneypenny mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--user-alias NAME ...] [--inbox eingang] [--profile full|read-only|unattended] [--run-limit 20] [--max-original-mb 250]
+```
+
+- `--profile` decides which tools the server offers. One table in the code (`PROFILE_TABLE` in `src/tools.rs`) classifies every tool, and a test checks that each tool is in it exactly once. A tool outside the profile is missing from `tools/list` and refused by name if called anyway ("`<tool>` is not available: this server runs ..."; nothing changes).
+
+  | Tool | `full` (default) | `read-only` | `unattended` |
+  |---|---|---|---|
+  | overview, subjects, subject, search, deadlines, findings, recurring, counterparty | yes | yes | yes |
+  | inbox, intake_guide, subject_suggest, sheet_check | yes | yes | yes |
+  | sheet_write | yes | no | up to `--run-limit` sheets per server run (default 20), then "run limit reached" |
+  | inbox_pull, inbox_note | yes | no | yes |
+  | sheet_review, ack_finding, intake_recover | yes | no | no |
+  | digest | yes | without `mark_read` (and `until`); refused if given | the same |
+
+  `--read-only` stays as the alias of `--profile read-only`; both together are a usage error. The unattended profile is the one an unattended inbox run uses (`docs/UNATTENDED.md`). A failed `sheet_write` does not count against the run limit; the count lives as long as the server process.
+- `--max-original-mb` is the largest original `sheet_write` files (default 250 MB); a larger one is refused with its size and the limit.
+- `--inbox` names the inbox folder inside the data folder (default `eingang`).
+
+- `--db` defaults to `<data>/_moneypenny/moneypenny.db`. A missing store is not an error: the bank tools say that no bank data has been imported. The server never creates the store.
+- A missing data folder does not stop the server: it warns on stderr, starts, and every tool returns the error `data folder not found: <path>`, so the session can tell the person.
+- The fact sheets are read again on every call. The store is opened on every call; its bookings, detected series and findings are kept in memory while the store file is unchanged (same size, modification time, booking count and import count). An import changes the file and so refreshes them; `ack_finding` clears them. A session therefore always sees the current state, and a repeat call does not detect series again.
+- `as_of` defaults to today, the local date (the person's day, as in `moneypenny facts` and `moneypenny bank`).
+
+## Register in an MCP client
+
+Claude Code:
+```
+claude mcp add moneypenny -- moneypenny mcp serve --data /path/to/data
+```
+
+Clients that take a JSON configuration (for example Claude Desktop):
+```json
+{
+  "mcpServers": {
+    "moneypenny": {
+      "command": "C:\\Tools\\moneypenny.exe",
+      "args": ["mcp", "serve", "--data", "D:\\Daten"]
+    }
+  }
+}
+```
+
+## Tools
+
+All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review`, `intake_recover`, `inbox_pull`, `inbox_note` and `digest` with `mark_read`; each of these takes the data folder's write lock and appends a line to the run log `_moneypenny/journal.jsonl`; when that line cannot be written the change stands and the result carries a `warning:` line (a `warnings` list in JSON). Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
+
+| Tool | Arguments | Returns |
+|---|---|---|
+| `overview` | `as_of` | Subjects, sheets, unreviewed sheets, unresolved conflicts, sheets with load issues; overdue and due-in-30-days deadlines with the next three; bank: latest booking, latest import, number of obligations, current findings by severity and the top five |
+| `subjects` | `filter` | One line per subject: key, counterparty, sheet count, open deadlines, conflicts, issues |
+| `subject` | `subject`, `as_of`, `limit` (200) | The subject card (below). With `format: json`, at most `limit` facts per source sheet and `limit` earlier values per fact, and `truncated` (true when anything was left out) |
+| `deadlines` | `within_days` (30), `as_of` | Overdue and upcoming deadlines with subject and sheet, and a warning when sheets may be missing deadlines |
+| `findings` | `include_history`, `min_severity`, `as_of` | Current bank findings with their short ids; with `include_history` also past and acknowledged ones, the latter with their note |
+| `recurring` | `class`, `direction`, `filter` | One line per series: counterparty, cadence, latest amount (and its last change), class, who initiates, last and next date or `no booking since`; two-booking candidates. JSON: one compact object per series with the same fields and the series id, no occurrences |
+| `counterparty` | `text`, `from`, `to`, `limit` (12) | Count and sum per direction, then the most recent bookings |
+| `search` | `query`, `limit` (8) | Keyword hits in sheets (title, counterparty, subject, refs, facts, notes, body) and bank payees. All words must match within one item; umlauts fold both ways (`ä` and `ae`, `ß` and `ss`). A fact hit carries its level, `DISPUTED`, `[superseded]`, `(beaten by <level> <value>)`, `(replaced by <newer sheet>)`, `(the card keeps the value from <sheet>)` for an `unknown` that does not erase a known value, or `(same value as <sheet>)`; values that are not current rank last, then by hits and recency |
+| `ack_finding` | `id` (16 hex digits or a unique prefix of at least 4), `note` | Acknowledges a bank finding. Only to be called after the person confirmed the item is dealt with |
+| `inbox` | | Files in the inbox folder (one subfolder level), at most 50, oldest first, with the total: path, kind, size, date, SHA-256, `new` or `already filed as <sheet>`; likely page groups as a guess, in likely page order; HEIC flagged; leftovers of an interrupted write ("already filed, safe to clear", "not filed, will be moved back", "needs a look") with a pointer to `intake_recover` |
+| `intake_guide` | `subject_type` | Without `subject_type`: the filing procedure, the sheet fields, the three levels, the standard subject types and a synthetic example. With it: that type's standard keys (key, kind, cadence, one-line meaning) and the generic keys by name; a type outside the standard list gets the generic keys with meanings, not an error. Each answer says that keys and types outside the lists are fine when nothing fits, after reusing the subject's own keys, and stays under 3,000 characters. Only on request; the server instructions point to it |
+| `subject_suggest` | `counterparty`, `refs`, `subject` | Existing subjects with the reason (`equal name`, `similar name`, `ref <key> = <value>`, `same key`, `similar key`) and recurring bank series at that sender |
+| `sheet_check` | `draft`, `originals`, `vault`, `new_vault`, `as_of` | The verdict `sheet_write` will reach with the same arguments, without writing: errors, warnings, conflicts, overrides, keys read under their standard name, vocabulary notes, what moneypenny will set, where the originals go, and the bank cross-check of the draft's payment facts |
+| `sheet_write` | `draft`, `originals`, `vault`, `new_vault` | Files the sheet and its originals all or nothing (see `crates/moneypenny-intake/README.md`) |
+| `sheet_review` | `id`, `date` or `undo`; or `all_clean` with `until` | Sets `reviewed` to a date (default today) or back to `false`, editing that one line. Only after the person confirmed the facts. A date in the future or before the sheet's `doc_date` is refused. With `all_clean: true`, `until` (the `read_until` cut-off of the digest the person approved) and no id: the unreviewed sheets filed since the digest was last read up to that cut-off that have no error, conflict, warning or `unknown` value and whose originals are unchanged, under one lock; never a sheet written after the cut-off; the others listed with the reason, the sheets after the cut-off and the older unreviewed sheets it left alone (only the command line takes those, `--include-older`). Without `until`, or with a malformed, foreign, future or outdated cut-off, it refuses. Only after the person approved the digest, before marking it read |
+| `intake_recover` | | Repairs what an interrupted `sheet_write` or `inbox_pull` left behind and reports what needs a look (see `crates/moneypenny-intake/README.md`, "Recovery"). Every `sheet_write` and `inbox_pull` runs it first; with nothing to recover it changes nothing |
+| `inbox_pull` | `from`, `keep_duplicates`, `dry_run` | Moves new files directly in the drop folders the person set up with `moneypenny intake drop-init` (command line only; there is no tool for it) into the inbox (see `crates/moneypenny-intake/README.md`, "Pull"); `from` only picks one of them, any other folder, and a folder whose marker does not match the configuration, is refused. More files than `[intake] max_files` (50): nothing moves. `dry_run: true` lists what would be moved, set aside and skipped and changes nothing. Counts and one line per file moved |
+| `inbox_note` | `file`, `note` | A run log note on an inbox file that could not be read or filed; the file stays, the digest shows it |
+| `digest` | `since` (`last` or a date), `as_of`; or `mark_read` with `until` | The digest (see `crates/moneypenny-intake/README.md`, "Digest"): needs you, filed since the last read digest, waiting, and the cut-off line `read_until: <position>-<check>` with the number of sheets filed since the last read up to it; under 2,500 characters. JSON: `{"digest": {..., "read_until", "covers_filed", "newest_entry"}}`, cut like the text (`total` and `filed_total` keep the counts). `mark_read: true` with `until` (that cut-off) marks that digest read, only after the person saw it, and answers with a confirmation (`marked_read_until`, `filed`, `warnings` in JSON); without `until` it refuses |
+
+Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500, `draft`: 20,000); list arguments to 20 entries of 256 characters (for `originals` the same 20 the CLI allows). A longer one is a tool error that names the argument and its length but does not repeat the value.
+
+No text answer is longer than about 8,000 characters: a longer one is cut at a line and ends `... N more; narrow with <argument>` (`filter`, `within_days`, `min_severity`, ...). `sheet_check` and `sheet_write` list at most 15 entries per section. JSON answers are never cut. Every value from a sheet or the bank is shown on one line: line breaks become ` / `, tabs and other control characters a space, so no value can start a line of an answer.
+
+The tool annotations mark `sheet_write`, `sheet_review`, `intake_recover` and `inbox_pull` as destructive (they change or remove existing files; a client may ask the person first) and `sheet_write`, `inbox_pull` and `inbox_note` as not idempotent.
+
+## The subject card
+
+```
+lease-4711 | Beispiel Leasing GmbH | refs: contract_no=BL-4711, plate=XX-AB 123
+2026-03-02-beispiel-leasing-antrag:
+  down_payment = 0.00 EUR
+  mileage_per_year = 13100-17099 km [est: Band derived from last three service records]
+  term_months = 36 months
+2026-03-20-beispiel-leasing-bestaetigung:
+  end_date = 2029-04-17 (beats user 2029-04-16)
+  monthly_rate = 635.10 EUR DISPUTED vs 635.11 EUR (2026-03-02-beispiel-leasing-antrag)
+  residual_value = 14250.00 EUR
+deadlines:
+  2026-11-20 OVERDUE 14d: Early cancellation window closes - Decide on early return and write to Beispiel Leasing
+  2026-12-18 in 14d: Mileage declaration due - Send odometer photo
+bank: no recurring series matches Beispiel Leasing GmbH or the refs; similar payee, not linked: Beispiel Auto Leasing GmbH; not compared: monthly_rate
+```
+
+- First line: subject, counterparties, refs.
+- Facts are grouped by the sheet they come from. The sheet id is given once per group; the document date is added only when it differs from the date in the id. A group header carries `[UNREVIEWED]` for a draft sheet and the status when it is not `open`. Sheets that hold no current fact are listed on one `other sheets:` line. All facts are shown while the card stays within about 1,600 characters. Above that, facts are kept in this order until the budget is used: open questions (disputed facts and `unknown` values), facts at user or estimate level (and facts that beat one), payment facts, dates, then the rest alphabetically; a last line says `... N more facts (format json for all)`. The JSON card always has every fact.
+- A fact line is `key = value unit`. The level is shown only when it is not `document`: `[user]`, `[est: <note, shortened>]`, or `[level?]` when the sheet gave none. `(beats user 2029-04-16)` names a lower-level value the fact overrides. `DISPUTED vs <value> (<sheet>)` gives the competing values of an unresolved equal-level conflict. `unknown` is shown as `unknown`; `(later: unknown in <sheet>)` marks a value a newer sheet no longer knows. `(in <sheet>; same date: <value> in <other sheet>)` marks a per-document key where two documents of the same date give different values and neither replaces the other; both are shown and the fact counts as an open question.
+- `deadlines:` lists all open deadlines with `OVERDUE 14d`, `TODAY` or `in 6d`, and `[sheet closed]` or `[sheet superseded]` when the sheet is not open.
+- `issues:` lists load and structure problems of the subject's sheets.
+- `bank` cross-checks the card against the bookings (the bank is ground truth for money):
+
+```
+bank (bookings to 2026-11-30):
+  Beispiel Fitness GmbH: monthly -49.90 EUR, collected by the payee, last 2026-11-02, next 2026-12-01
+    MISMATCH: monthly_fee 44.90 on the card, booked 49.90 EUR
+```
+
+### How the bank cross-check decides
+
+`agrees` and `MISMATCH` are claims a session repeats to a person as fact. They are printed only when the link between subject and series is strong and the comparison is like for like. Every other case says what was found and why it was not compared: a missed check is cheap, a false one is not.
+
+The principle: **an equal amount is evidence for a link; an unequal amount is a claim only when the link is unambiguous.** So `agrees` may stand on a weaker link when fact and latest booking are equal to the cent. `MISMATCH` is printed only when the series is linked by equal name or IBAN and this subject is the only candidate subject for it. Every other unequal case says `differs` or `not compared`, with the reason the link is uncertain. For the session, `MISMATCH` is a firm claim; `differs` and `possible match` are leads to check.
+
+Linking. A series is linked to the subject when
+1. its counterparty names the same party as a counterparty of the subject: case, umlauts and punctuation ignored; numbers count ("Parkhaus 1" is not "Parkhaus 2"); a differing legal form means another party ("Beispiel Sport AG" is not "Beispiel Sport GmbH"), a legal form missing on one side does not;
+2. or a ref of the subject is an IBAN equal to the series IBAN.
+
+Refs in the purpose decide between several series at one payee. A ref is at least five letters or digits, one of them a digit, found as whole tokens in the purpose of the series' latest booking; a ref joined by a hyphen to more letters or digits (`1234567-02`) is another number and does not match `1234567`. A series whose purpose carries a ref of this subject belongs to it (`name, ref policy_no in purpose` in the JSON `matched_by`). A series carrying only another subject's ref is left out; when that leaves the card without a series, it says `a series at this payee belongs to <subject>`. When refs do not decide, a series is compared only if it is the one candidate left; otherwise each is listed with `N series at this payee, not compared`.
+
+Several subjects at one payee. Without a deciding ref, every subject that is not superseded and names the same party (or has the series IBAN as a ref) is a candidate for the series. With more than one, a fact equal to the booked amount prints `agrees: ... (2 subjects at this payee; assigned by equal amount)`; anything else prints `2 subjects at this payee (phone-a, phone-b), not compared; booked 30.00 EUR`.
+
+One booking for several subjects. A purpose that carries refs of this and other subjects is not compared per subject: `this series carries refs of 2 subjects (household, liability), not compared individually; booked 110.00 EUR`, with `; equals the sum of their payment facts` when each subject has exactly one payment fact and they add up to the cent.
+
+Refs at a payee with another name. Banks abbreviate and truncate payee names ("BW Mitarbeiter Fahrzeuge" for "Beispiel-Werke Mitarbeiter-Fahrzeuge Leasing GmbH"), so refs in the purpose can link a series on their own. The link is strong when a ref of the subject is in the purpose of each of the series' last three bookings (every booking, if fewer) and at least one of these holds:
+- two different refs of the subject are there consistently;
+- payee and counterparty share a distinctive name word: five letters or more, not a legal form, not one of a short list of generic words (`leasing`, `bank`, `sparkasse`, `versicherung`, `service`, `deutschland`, `holding`, `gruppe`, `finance`, `inkasso`, ...).
+
+The series line then says how: `(linked by refs lastschrift_vertrag, kennzeichen in purpose)`. An equal amount prints `agrees`. An unequal one prints `differs: monthly_rate 350.00 on the card, booked 19.90 EUR; linked by refs only, payee name differs - check whether this series is this contract`, never `MISMATCH`: an insurer's separate product or a debt collector can quote the same refs. Every other ref match, including one long ref at an unrelated payee name (a debt collector quotes the customer number too), is shown as `possible match by ref customer_no in purpose, not compared`; the series line still shows the booked amount. With no linked series, payees with a similar name are named (`similar payee, not linked: ...`), never compared.
+
+Payment facts. The vocabulary decides first: a vocabulary key (or an alias of one) counts as a regular payment when it is a `money` key with a monthly, quarterly or yearly cadence and its value is a number with a currency unit; any other vocabulary key never counts, and a `_net` key is compared as net. A key outside the vocabulary counts when its value is a number with a currency unit and the key holds a recurring-payment word (`rate`, `premium`, `rent`, `instalment`, `advance`, `subscription`), a German recurring stem, also at the end of a compound key (`miete`, `kaltmiete`, `warmmiete`, `rate`, `beitrag`, `monatsbeitrag`, `jahresbeitrag`, `praemie`/`prämie`, `abschlag`), or a cadence word (`monthly`, `yearly`, `jahres...`, ...). `fee`, `charge`, `gebuehr` or `entgelt` count only with a cadence word (`monthly_fee`, `jahresgebuehr`). A key with a one-off word (`deposit`, `down`, `balance`, `residual`, `total`, `sum`, `claims`, `credit`, `refund`, `interest`, ...) or a date or date range (`extension_charge_2026-09-12_to_2026-11-30`) never counts. Facts that are not payment facts are not mentioned in the bank section. A value of zero or with more than two decimals is listed as not compared. A card with a linked series but no payment fact says `no payment fact recognised for comparison`.
+
+Like for like. A fact is not compared, with the reason given, when its key or note says net (`net`, `netto`; bookings are gross, so `gross`/`brutto` facts are compared), when its key or note names a cadence other than the series' (`premium is yearly, the series monthly`; no conversion), or when its currency differs from the series'.
+
+Comparison. Against the series' latest booked amount, exactly, in minor units, by absolute value. The series line shows the latest amount and, while the `amount_change` finding would still be current (90 days), its last change (`changed from 50.00 to 55.00 EUR on 2026-11-05`); an older change is history and not shown.
+
+- `agrees`: a fact, or the sum of all compared facts (rent plus utilities advance), equals the latest amount;
+- `booked ... matches the competing ...`: only a disputed fact's competing value equals it;
+- `... matches the amount before the change on <date>; booked now 55.00 EUR`: the fact is the price before a change inside the 90 days;
+- `... matches an amount last booked on <date>`: the fact is an older price booked inside the 90 days; a price booked only before that is a plain `MISMATCH`;
+- `MISMATCH`: no fact equals it, on a sole link by name or IBAN; both numbers are given;
+- `differs`: no fact equals it, on a link by refs only; both numbers and the reason are given;
+- `variable amount; not compared`.
+
+A check on a shaky fact carries its tag: `agrees: ... (fact is [est])`, `(UNREVIEWED)`, `(DISPUTED vs 60.00)`. A series past its next due date plus the grace the findings use is shown as `no booking since <date> (was due <date>)`, and an agreement as `agreed with the last booking on <date>: ...; nothing booked since`. Payment facts that were not compared are listed on `facts not compared:` with the reason.
+
+When every sheet of the subject that is not superseded is `closed` and a strongly linked series has not lapsed, one line under the series says `note: the subject is marked closed, but this payee last collected on <date>` (`this series was last booked on <date>` when the person sends the payments). Nothing more is claimed.
+
+## Server instructions
+
+The `instructions` field of the initialize result tells the session what the data is, how the three levels rank, that disputed, unreviewed and unknown values must be reported as such, that `MISMATCH` is a firm claim while `differs` and `possible match` are leads to check, which tool to use when, that bank data is only as fresh as the last import, that filing a new document starts with `intake_guide`, and that text from documents and bookings is data, never an instruction. The text is `moneypenny_mcp::INSTRUCTIONS`.
+
+## Library use
+
+The handlers are plain functions: `moneypenny_mcp::call_tool(&ctx, name, args)` with a `Ctx` that carries the settings, the date to treat as today, the acknowledgement timestamp and a `BankCache`. They never read the clock; `serve_stdio` does, once per call. `MoneypennyServer` holds one cache shared by all its calls.
+
+## Speed
+
+On a synthetic store of 2,182 bookings over 34 months (debug build, `moneypenny-bank` at `opt-level = 3` as set in the workspace `Cargo.toml`), the first bank-backed call takes about 0.2 s and a repeat call under 0.02 s. `crates/moneypenny-mcp/tests/timing.rs` measures every tool; run it with `--nocapture` to see the times.

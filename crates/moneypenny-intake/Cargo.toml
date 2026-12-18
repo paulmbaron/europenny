@@ -1,0 +1,22 @@
+[package]
+name = "moneypenny-intake"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+moneypenny-facts = { path = "../moneypenny-facts" }
+moneypenny-bank = { path = "../moneypenny-bank" }
+chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+toml = "1.2"
+
+[target.'cfg(windows)'.dependencies]
+winapi-util = "0.1.11"
+file-id = "0.2.3"
+
+[dev-dependencies]
+tempfile = "3"

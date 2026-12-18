@@ -589,83 +589,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "kontor-bank"
-version = "0.1.0"
-dependencies = [
- "csv",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "kontor-cli"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "chrono",
- "clap",
- "kontor-bank",
- "kontor-facts",
- "kontor-intake",
- "kontor-mcp",
- "serde",
- "serde_json",
- "tempfile",
-]
-
-[[package]]
-name = "kontor-facts"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "rust_decimal",
- "saphyr-parser",
- "serde",
- "serde_json",
- "sha2",
- "tempfile",
- "thiserror",
- "toml",
-]
-
-[[package]]
-name = "kontor-intake"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "file-id",
- "kontor-bank",
- "kontor-facts",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "toml",
- "winapi-util",
-]
-
-[[package]]
-name = "kontor-mcp"
-version = "0.1.0"
-dependencies = [
- "chrono",
- "kontor-bank",
- "kontor-facts",
- "kontor-intake",
- "rmcp",
- "rust_decimal",
- "serde",
- "serde_json",
- "tempfile",
- "thiserror",
- "tokio",
-]
-
-[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -709,6 +632,83 @@ dependencies = [
  "libc",
  "wasi",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "moneypenny-bank"
+version = "0.1.0"
+dependencies = [
+ "csv",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "moneypenny-cli"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "clap",
+ "moneypenny-bank",
+ "moneypenny-facts",
+ "moneypenny-intake",
+ "moneypenny-mcp",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
+name = "moneypenny-facts"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "rust_decimal",
+ "saphyr-parser",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+ "toml",
+]
+
+[[package]]
+name = "moneypenny-intake"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "file-id",
+ "moneypenny-bank",
+ "moneypenny-facts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
+ "winapi-util",
+]
+
+[[package]]
+name = "moneypenny-mcp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "moneypenny-bank",
+ "moneypenny-facts",
+ "moneypenny-intake",
+ "rmcp",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
 ]
 
 [[package]]

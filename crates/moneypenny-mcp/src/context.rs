@@ -1,0 +1,699 @@
+//! Settings, the per-call context, loading of facts and bank data, and the
+//! cache that keeps bank data between calls.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::time::SystemTime;
+
+use chrono::NaiveDate;
+use moneypenny_bank::{
+    Date, Detection, Finding, FindingsConfig, ImportRecord, Store, Transaction,
+    apply_acknowledgements, detect_series, findings_with,
+};
+use moneypenny_facts::{Config, FactBase};
+
+/// Where the data lives and how sheets are read. Fixed for the server's lifetime.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Settings {
+    /// The data folder (vaults with their sheets folders).
+    pub data_dir: PathBuf,
+    /// The bank store; it may be missing.
+    pub db_path: PathBuf,
+    /// Name of the sheets folder inside each vault.
+    pub sheets_dir: String,
+    /// Names accepted as the `user` level.
+    pub user_aliases: Vec<String>,
+    /// Name of the inbox folder inside the data folder.
+    pub inbox_dir: String,
+    /// Which tools the server offers ([`crate::tools::PROFILE_TABLE`]).
+    pub profile: ToolProfile,
+    /// Most sheets `sheet_write` files in one server run under the
+    /// unattended profile.
+    pub run_limit: usize,
+    /// Largest original a write files, in MB.
+    pub max_original_mb: u64,
+}
+
+/// Sheets one unattended server run files at most, unless configured.
+pub const DEFAULT_RUN_LIMIT: usize = 20;
+
+/// Which tools a server offers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum ToolProfile {
+    /// Every tool.
+    #[default]
+    Full,
+    /// The tools that only read; the digest without `mark_read`.
+    ReadOnly,
+    /// What an unattended intake run needs: reading, checking, writing
+    /// sheets (up to the run limit), pulling and noting; never reviewing,
+    /// acknowledging, recovering or marking the digest read.
+    Unattended,
+}
+
+impl ToolProfile {
+    /// The name on the command line: `full`, `read-only`, `unattended`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ToolProfile::Full => "full",
+            ToolProfile::ReadOnly => "read-only",
+            ToolProfile::Unattended => "unattended",
+        }
+    }
+
+    /// The profile of a command line name.
+    pub fn parse(s: &str) -> Option<Self> {
+        [
+            ToolProfile::Full,
+            ToolProfile::ReadOnly,
+            ToolProfile::Unattended,
+        ]
+        .into_iter()
+        .find(|p| p.as_str() == s.trim())
+    }
+}
+
+/// What lasts for one server run: the sheets written in it, against the
+/// unattended profile's run limit.
+#[derive(Debug, Default)]
+pub struct ServerRun {
+    sheet_writes: AtomicUsize,
+}
+
+impl ServerRun {
+    /// A run with nothing written yet.
+    pub fn new() -> Self {
+        ServerRun::default()
+    }
+
+    /// Reserve one sheet write under `limit`: false when the run has used
+    /// it up. Give it back with [`ServerRun::release`] when the write fails.
+    pub fn reserve(&self, limit: usize) -> bool {
+        self.sheet_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    /// Give back a reservation whose write did not happen.
+    pub fn release(&self) {
+        let _ = self
+            .sheet_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// Sheets written in this run so far.
+    pub fn written(&self) -> usize {
+        self.sheet_writes.load(Ordering::SeqCst)
+    }
+}
+
+impl Settings {
+    /// Defaults: the store at `<data>/_moneypenny/moneypenny.db`, sheets in `akten`,
+    /// the inbox `eingang`, the full profile.
+    pub fn new(data_dir: impl Into<PathBuf>) -> Self {
+        let data_dir = data_dir.into();
+        Settings {
+            db_path: data_dir.join("_moneypenny").join("moneypenny.db"),
+            data_dir,
+            sheets_dir: "akten".to_string(),
+            user_aliases: Vec::new(),
+            inbox_dir: "eingang".to_string(),
+            profile: ToolProfile::Full,
+            run_limit: DEFAULT_RUN_LIMIT,
+            max_original_mb: moneypenny_intake::DEFAULT_MAX_ORIGINAL_MB,
+        }
+    }
+
+    /// The intake crate's settings.
+    pub fn intake(&self) -> moneypenny_intake::IntakeConfig {
+        let c = moneypenny_intake::IntakeConfig::new(&self.data_dir)
+            .with_inbox_dir(&self.inbox_dir)
+            .with_facts(self.config())
+            .with_max_original_mb(self.max_original_mb);
+        // Tests put their drop folders in temporary folders, which lie in
+        // AppData; a build for use always applies every system folder.
+        #[cfg(test)]
+        let c = c.with_system_dirs(moneypenny_intake::SystemDirs::none());
+        c
+    }
+
+    /// The facts crate's parse settings.
+    pub fn config(&self) -> Config {
+        self.user_aliases.iter().fold(
+            Config::default().with_sheets_dir(&self.sheets_dir),
+            |c, a| c.with_user_alias(a),
+        )
+    }
+}
+
+/// What one tool call works with: settings, the date it treats as today, the
+/// timestamp it records for acknowledgements and the bank cache shared by
+/// all calls.
+#[derive(Debug, Clone)]
+pub struct Ctx<'a> {
+    /// Where the data lives.
+    pub settings: &'a Settings,
+    /// The default `as_of` date: the person's local date.
+    pub today: NaiveDate,
+    /// Timestamp recorded with an acknowledgement, for example `2026-12-04T08:00:00Z`.
+    pub now: String,
+    /// Bank data kept between calls.
+    pub cache: &'a BankCache,
+    /// What lasts for the server run: the sheets written in it.
+    pub run: &'a ServerRun,
+}
+
+/// What identifies the state of the store file: path, size, modification
+/// time, and the number of bookings and imports in it. A change of any of
+/// them means the cached data is stale.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StoreKey {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    bookings: usize,
+    imports: usize,
+}
+
+/// Most `as_of` dates whose findings are kept at once.
+const MAX_CACHED_DATES: usize = 16;
+
+/// The bookings of the store with their series and findings, computed when
+/// first asked for and then kept until the store changes.
+#[derive(Debug, Default)]
+pub(crate) struct BankData {
+    pub txns: Vec<Transaction>,
+    detection: OnceLock<Detection>,
+    /// Findings per `as_of`, before acknowledgements are applied.
+    findings: Mutex<HashMap<Date, Arc<Vec<Finding>>>>,
+}
+
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    // A panic in another call must not stop this one; the data stays valid.
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+impl BankData {
+    pub fn new(txns: Vec<Transaction>) -> Self {
+        BankData {
+            txns,
+            ..BankData::default()
+        }
+    }
+
+    /// The recurring series of all bookings, detected once.
+    pub fn detection(&self) -> &Detection {
+        self.detection.get_or_init(|| detect_series(&self.txns))
+    }
+
+    /// Latest booking date.
+    pub fn latest_booking(&self) -> Option<Date> {
+        self.txns.iter().map(|t| t.booking_date).max()
+    }
+
+    /// All findings as of a date (historic included), without
+    /// acknowledgements. Uses the series of [`BankData::detection`] when no
+    /// booking lies after `as_of`.
+    pub fn raw_findings(&self, as_of: Date) -> Arc<Vec<Finding>> {
+        if let Some(found) = lock(&self.findings).get(&as_of) {
+            return Arc::clone(found);
+        }
+        let list = Arc::new(findings_with(
+            &self.txns,
+            self.detection(),
+            as_of,
+            &FindingsConfig::default(),
+        ));
+        let mut map = lock(&self.findings);
+        if map.len() >= MAX_CACHED_DATES {
+            map.clear();
+        }
+        map.insert(as_of, Arc::clone(&list));
+        list
+    }
+
+    /// Whether findings for `as_of` are already computed.
+    #[cfg(test)]
+    pub fn has_findings(&self, as_of: Date) -> bool {
+        lock(&self.findings).contains_key(&as_of)
+    }
+}
+
+/// Bank data kept between tool calls, for one store file. Each call still
+/// opens the store (for acknowledgements and imports); the bookings, their
+/// series and findings are reused while the file is unchanged.
+#[derive(Debug, Default)]
+pub struct BankCache {
+    slot: Mutex<Option<(StoreKey, Arc<BankData>)>>,
+}
+
+impl BankCache {
+    /// An empty cache.
+    pub fn new() -> Self {
+        BankCache::default()
+    }
+
+    /// Forget the cached data, for example after writing to the store.
+    pub fn invalidate(&self) {
+        *lock(&self.slot) = None;
+    }
+
+    fn get_or_load(
+        &self,
+        key: StoreKey,
+        load: impl FnOnce() -> Result<Vec<Transaction>, String>,
+    ) -> Result<Arc<BankData>, String> {
+        let mut slot = lock(&self.slot);
+        if let Some((k, data)) = slot.as_ref()
+            && *k == key
+        {
+            return Ok(Arc::clone(data));
+        }
+        let data = Arc::new(BankData::new(load()?));
+        *slot = Some((key, Arc::clone(&data)));
+        Ok(data)
+    }
+
+    /// Whether data for the store is cached (for tests).
+    #[cfg(test)]
+    pub(crate) fn is_warm(&self) -> bool {
+        lock(&self.slot).is_some()
+    }
+}
+
+/// The bank store, open for one call, with the cached data.
+pub(crate) struct Bank {
+    pub store: Store,
+    pub data: Arc<BankData>,
+}
+
+impl Bank {
+    pub fn txns(&self) -> &[Transaction] {
+        &self.data.txns
+    }
+
+    /// Latest booking date in the store.
+    pub fn latest_booking(&self) -> Option<Date> {
+        self.data.latest_booking()
+    }
+
+    /// The most recent import, if the store recorded one.
+    pub fn last_import(&self) -> Result<Option<ImportRecord>, String> {
+        let imports = self
+            .store
+            .imports()
+            .map_err(|e| format!("bank store: {e}"))?;
+        Ok(imports
+            .into_iter()
+            .max_by(|a, b| a.imported_at.cmp(&b.imported_at)))
+    }
+
+    /// All findings as of a date (historic and acknowledged included), with
+    /// acknowledgements applied.
+    pub fn findings(&self, as_of: Date) -> Result<Vec<Finding>, String> {
+        let mut list = self.data.raw_findings(as_of).as_ref().clone();
+        let acks = self
+            .store
+            .acknowledgements()
+            .map_err(|e| format!("bank store: {e}"))?;
+        apply_acknowledgements(&mut list, &acks);
+        Ok(list)
+    }
+}
+
+/// The bank side: absent (nothing imported yet) or open.
+pub(crate) enum BankState {
+    Missing(PathBuf),
+    Open(Bank),
+}
+
+/// The sentence for a missing store.
+pub(crate) fn no_bank_message(path: &Path) -> String {
+    format!(
+        "no bank data has been imported (no store at {}); run `moneypenny bank import` first",
+        display(path)
+    )
+}
+
+/// The sentence for a missing data folder.
+pub(crate) fn no_data_message(path: &Path) -> String {
+    format!("data folder not found: {}", display(path))
+}
+
+/// A path with forward slashes, for messages.
+pub(crate) fn display(path: &Path) -> String {
+    path.display().to_string().replace('\\', "/")
+}
+
+impl Ctx<'_> {
+    /// Load the fact sheets. A missing folder is an error message, not a panic.
+    pub(crate) fn facts(&self) -> Result<FactBase, String> {
+        FactBase::load(&self.settings.data_dir, &self.settings.config())
+            .map_err(|e| format!("cannot read the fact sheets: {e}"))
+    }
+
+    /// Open the bank store if it exists, with its bookings from the cache
+    /// when the store has not changed. The store is never created here.
+    pub(crate) fn bank(&self) -> Result<BankState, String> {
+        let path = &self.settings.db_path;
+        if !path.exists() {
+            return Ok(BankState::Missing(path.clone()));
+        }
+        if !path.is_file() {
+            return Err(format!("bank store {} is not a file", display(path)));
+        }
+        let unreadable = |e: &dyn std::fmt::Display| {
+            format!("cannot read the bank store {}: {e}", display(path))
+        };
+        let store = Store::open(path)
+            .map_err(|e| format!("cannot open the bank store {}: {e}", display(path)))?;
+        let meta = std::fs::metadata(path).map_err(|e| unreadable(&e))?;
+        let key = StoreKey {
+            path: path.clone(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            bookings: store.count().map_err(|e| unreadable(&e))?,
+            imports: store.imports().map_err(|e| unreadable(&e))?.len(),
+        };
+        let data = self.cache.get_or_load(key, || {
+            store.transactions(None, None).map_err(|e| unreadable(&e))
+        })?;
+        Ok(BankState::Open(Bank { store, data }))
+    }
+
+    /// `as_of` from an argument, else today.
+    pub(crate) fn as_of(&self, arg: Option<&str>) -> Result<NaiveDate, String> {
+        match arg {
+            None => Ok(self.today),
+            Some(s) => parse_date(s, "as_of"),
+        }
+    }
+}
+
+/// Parse `YYYY-MM-DD` or say which argument is wrong.
+pub(crate) fn parse_date(s: &str, what: &str) -> Result<NaiveDate, String> {
+    moneypenny_facts::parse_iso_date(s)
+        .ok_or_else(|| format!("{what} must be a date YYYY-MM-DD, got {s:?}"))
+}
+
+/// The bank crate's date type for a chrono date.
+pub(crate) fn bank_date(d: NaiveDate) -> Result<Date, String> {
+    Date::parse_iso(&d.to_string()).map_err(|e| format!("date {d}: {e}"))
+}
+
+#[cfg(test)]
+pub(crate) mod testutil {
+    //! Shared fixtures: the synthetic data folder and a store with both
+    //! synthetic bank exports imported.
+
+    use std::path::PathBuf;
+
+    use chrono::NaiveDate;
+    use moneypenny_bank::{Profile, Store, parse_csv};
+
+    use super::{BankCache, Ctx, Settings};
+
+    pub fn fixtures() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
+    }
+
+    pub fn d(s: &str) -> NaiveDate {
+        moneypenny_facts::parse_iso_date(s).unwrap()
+    }
+
+    /// A temporary folder with the bank fixtures imported into `moneypenny.db`.
+    pub struct Env {
+        pub settings: Settings,
+        pub cache: BankCache,
+        pub run: super::ServerRun,
+        _tmp: tempfile::TempDir,
+    }
+
+    impl Env {
+        pub fn ctx(&self) -> Ctx<'_> {
+            Ctx {
+                settings: &self.settings,
+                today: d("2026-12-04"),
+                now: "2026-12-04T08:00:00Z".to_string(),
+                cache: &self.cache,
+                run: &self.run,
+            }
+        }
+    }
+
+    pub fn import_fixtures(db: &std::path::Path) {
+        let profile = Profile::builtin("c24").unwrap();
+        let mut store = Store::open(db).unwrap();
+        for (name, at) in [
+            ("c24-2025-10-to-2026-08.csv", "2026-09-01T07:00:00Z"),
+            ("c24-2026-07-to-2026-11.csv", "2026-12-01T07:00:00Z"),
+        ] {
+            let bytes = std::fs::read(fixtures().join("bank").join(name)).unwrap();
+            let rows = parse_csv(&bytes, &profile).unwrap();
+            store.import(&rows, name, at).unwrap();
+        }
+    }
+
+    /// Copy a folder tree.
+    pub fn copy_data(from: &std::path::Path, to: &std::path::Path) {
+        std::fs::create_dir_all(to).unwrap();
+        for e in std::fs::read_dir(from).unwrap() {
+            let e = e.unwrap();
+            let target = to.join(e.file_name());
+            if e.file_type().unwrap().is_dir() {
+                copy_data(&e.path(), &target);
+            } else {
+                std::fs::copy(e.path(), &target).unwrap();
+            }
+        }
+    }
+
+    /// A temp copy of the fixture data folder plus an imported store (an
+    /// acknowledgement writes the copy's run log, never the fixtures).
+    pub fn env() -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("moneypenny.db");
+        import_fixtures(&db);
+        let data = tmp.path().join("data");
+        copy_data(&fixtures().join("data"), &data);
+        let mut settings = Settings::new(data);
+        settings.db_path = db;
+        Env {
+            settings,
+            cache: BankCache::new(),
+            run: crate::context::ServerRun::new(),
+            _tmp: tmp,
+        }
+    }
+
+    /// Fixture data folder, no store.
+    pub fn env_without_bank() -> Env {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::new(fixtures().join("data"));
+        settings.db_path = tmp.path().join("missing.db");
+        Env {
+            settings,
+            cache: BankCache::new(),
+            run: crate::context::ServerRun::new(),
+            _tmp: tmp,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testutil::*;
+    use super::*;
+
+    #[test]
+    fn a_server_run_counts_sheet_writes_up_to_the_limit() {
+        let run = ServerRun::new();
+        assert!(run.reserve(2) && run.reserve(2));
+        assert!(!run.reserve(2));
+        assert_eq!(run.written(), 2);
+        run.release();
+        assert_eq!(run.written(), 1);
+        assert!(run.reserve(2));
+        // Concurrent reservations never pass the limit.
+        let run = Arc::new(ServerRun::new());
+        let granted: usize = (0..8)
+            .map(|_| {
+                let r = Arc::clone(&run);
+                std::thread::spawn(move || (0..10).filter(|_| r.reserve(20)).count())
+            })
+            .collect::<Vec<_>>()
+            .into_iter()
+            .map(|t| t.join().unwrap())
+            .sum();
+        assert_eq!(granted, 20);
+        assert!(!run.reserve(0));
+        let empty = ServerRun::new();
+        empty.release();
+        assert_eq!(empty.written(), 0);
+    }
+
+    #[test]
+    fn settings_defaults_and_config() {
+        let mut s = Settings::new("data");
+        assert_eq!(
+            s.db_path,
+            Path::new("data").join("_moneypenny").join("moneypenny.db")
+        );
+        assert_eq!(s.sheets_dir, "akten");
+        s.user_aliases.push("Anna".into());
+        s.sheets_dir = "papiere".into();
+        let cfg = s.config();
+        assert_eq!(cfg.sheets_dir(), "papiere");
+        assert_eq!(cfg.user_aliases(), ["Anna".to_string()]);
+        assert_eq!(s.inbox_dir, "eingang");
+        assert_eq!(s.profile, ToolProfile::Full);
+        assert_eq!(s.run_limit, DEFAULT_RUN_LIMIT);
+        s.inbox_dir = "inbox".into();
+        let ic = s.intake();
+        assert_eq!(ic.inbox_path(), Path::new("data").join("inbox"));
+        assert_eq!(ic.facts.sheets_dir(), "papiere");
+    }
+
+    #[test]
+    fn missing_store_is_not_an_error_and_is_not_created() {
+        let env = env_without_bank();
+        let ctx = env.ctx();
+        assert!(matches!(ctx.bank(), Ok(BankState::Missing(_))));
+        assert!(!env.settings.db_path.exists());
+        assert!(no_bank_message(&env.settings.db_path).contains("no bank data has been imported"));
+        assert_eq!(
+            no_data_message(Path::new("a\\b")),
+            "data folder not found: a/b"
+        );
+    }
+
+    #[test]
+    fn store_that_is_a_folder_is_an_error() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::new(fixtures().join("data"));
+        settings.db_path = tmp.path().to_path_buf();
+        let cache = BankCache::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: d("2026-12-04"),
+            now: String::new(),
+            cache: &cache,
+            run: &crate::context::ServerRun::new(),
+        };
+        assert!(ctx.bank().err().unwrap().contains("is not a file"));
+    }
+
+    #[test]
+    fn open_bank_reads_bookings_imports_and_findings() {
+        let env = env();
+        let BankState::Open(bank) = env.ctx().bank().unwrap() else {
+            panic!("store expected");
+        };
+        assert_eq!(bank.latest_booking().unwrap().to_string(), "2026-11-30");
+        let last = bank.last_import().unwrap().unwrap();
+        assert_eq!(last.source_file, "c24-2026-07-to-2026-11.csv");
+        let list = bank.findings(bank_date(d("2026-12-04")).unwrap()).unwrap();
+        assert!(list.iter().any(|f| f.counterparty.contains("Streamflix")));
+    }
+
+    #[test]
+    fn cache_is_reused_until_the_store_changes() {
+        let env = env();
+        let ctx = env.ctx();
+        let open = || match ctx.bank().unwrap() {
+            BankState::Open(b) => b,
+            BankState::Missing(_) => panic!("store expected"),
+        };
+        let first = open();
+        let as_of = bank_date(d("2026-12-04")).unwrap();
+        let _ = first.findings(as_of).unwrap();
+        assert!(first.data.has_findings(as_of));
+        // Same store: the same data, series and findings.
+        let second = open();
+        assert!(Arc::ptr_eq(&first.data, &second.data));
+        assert!(second.data.has_findings(as_of));
+        // An acknowledgement written to the store changes the key.
+        let f = second.findings(as_of).unwrap().remove(0);
+        second
+            .store
+            .acknowledge_finding(&f, Some("done"), "2026-12-04T09:00:00Z")
+            .unwrap();
+        drop((first, second));
+        let third = open();
+        assert!(!third.data.has_findings(as_of));
+        // An explicit invalidation forgets the data.
+        assert!(env.cache.is_warm());
+        env.cache.invalidate();
+        assert!(!env.cache.is_warm());
+        // Another import changes the key too.
+        let fourth = open();
+        drop((third, fourth));
+        import_fixtures(&env.settings.db_path);
+        let fifth = open();
+        assert!(!fifth.data.has_findings(as_of));
+        assert_eq!(fifth.txns().len(), 243);
+    }
+
+    #[test]
+    fn findings_for_an_earlier_date_detect_again() {
+        let data = BankData::new(match env().ctx().bank().unwrap() {
+            BankState::Open(b) => b.txns().to_vec(),
+            BankState::Missing(_) => panic!("store expected"),
+        });
+        let early = data.raw_findings(Date::parse_iso("2026-03-01").unwrap());
+        let late = data.raw_findings(Date::parse_iso("2026-12-04").unwrap());
+        assert_ne!(early, late);
+        assert_eq!(
+            *early,
+            moneypenny_bank::findings(
+                &data.txns,
+                Date::parse_iso("2026-03-01").unwrap(),
+                &FindingsConfig::default()
+            )
+        );
+        assert!(!data.detection().series.is_empty());
+    }
+
+    #[test]
+    fn facts_load_and_missing_folder() {
+        let env = env();
+        assert!(env.ctx().facts().unwrap().sheets().len() > 5);
+        let settings = Settings::new("no/such/folder");
+        let cache = BankCache::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: d("2026-12-04"),
+            now: String::new(),
+            cache: &cache,
+            run: &crate::context::ServerRun::new(),
+        };
+        assert!(ctx.facts().err().unwrap().contains("data folder not found"));
+    }
+
+    #[test]
+    fn dates_parse_or_explain() {
+        let env = env_without_bank();
+        let ctx = env.ctx();
+        assert_eq!(ctx.as_of(None).unwrap(), d("2026-12-04"));
+        assert_eq!(ctx.as_of(Some("2026-01-31")).unwrap(), d("2026-01-31"));
+        assert!(
+            ctx.as_of(Some("31.01.2026"))
+                .unwrap_err()
+                .contains("as_of must be a date")
+        );
+        assert!(
+            parse_date("2026-02-30", "from")
+                .unwrap_err()
+                .contains("from")
+        );
+        assert_eq!(
+            bank_date(d("2026-02-28")).unwrap().to_string(),
+            "2026-02-28"
+        );
+        assert_eq!(display(Path::new("a\\b")), "a/b");
+    }
+}

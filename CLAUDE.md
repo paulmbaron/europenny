@@ -1,4 +1,4 @@
-# kontor: rules for anyone coding here
+# moneypenny: rules for anyone coding here
 
 - Read `docs/ARCHITECTURE.md` and `docs/SCHEMA.md` before changing code. The acceptance cases in the architecture file are the yardstick: would this have helped the first user?
 - **No personal data in this repository, ever.** Fixtures and tests are synthetic: invented names, banks, amounts, IBANs. Never read from, copy from or reference a real data folder, mailbox or bank export. Real-data runs happen outside the repo and their output is never committed.
