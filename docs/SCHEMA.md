@@ -129,5 +129,31 @@ An entry for an existing name replaces only the fields it gives; its aliases are
 ## Subject card
 The card names the subject type when one is given. For each key (the vocabulary key when the fact uses an alias, with `written_as` naming the alias) the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values. Each fact carries its `scope`; a document-scoped key shows the newest document's value, flagged `latest of N documents` in text, with the older values under `earlier` in JSON only. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
 
+## Index entry
+An index entry describes one file or folder of the data folder that is not a fact sheet; why and how it is used is in `docs/INDEX.md`. It is one markdown file with YAML frontmatter, read with the same YAML reader as a sheet: `_moneypenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `_moneypenny/index/auto/CAR-LEDGER.md.md`), `_moneypenny/index/<folder>/_folder.md` for a folder. The location decides which path an entry describes; a `path` field that names another file is an error, one that differs from the location only in case a warning (a folder renamed in case; writing the entry again updates it). A file named `_folder` cannot have an entry.
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `path` | yes | string | The file relative to the data folder, forward slashes, spelled as on disk; a folder ends with `/` |
+| `kind` | yes | string | `ledger`, `note`, `draft`, `letter`, `contract`, `invoice`, `statement`, `research`, `export`, `photo`, `data`, `other`; any other value is information only |
+| `title` | yes | string | Short human title |
+| `summary` | yes | string | At most 500 characters: what the file holds and when to open it |
+| `subjects` | no | list or string | Subject keys (`valid_key` as for sheets) |
+| `doc_date` | no | date | The date the content speaks for |
+| `skip` | no | string | A reason; such an entry has no facts and no deadlines |
+| `generated_by` | no | string | Who drafted the entry |
+| `facts` | no | list | The sheet's fact fields (`key`, `value`, `unit`, `level`, `note`, `scope`), plus `subject` (required unless the entry names exactly one subject; then that one) and `where` (one line) |
+| `deadlines` | no | list | The sheet's deadline fields, plus an optional `subject` (default: the entry's only subject) |
+| `sha256` | written by moneypenny | string | SHA-256 of the file; for a folder, of its listing (below) |
+| `size` | written by moneypenny | integer | Bytes of the file; for a folder, the sum over the covered files |
+| `modified` | written by moneypenny | string | The file's modification time, UTC to the second; for a folder, the newest of the covered files |
+| `indexed` | written by moneypenny | string | When the entry was written or its stamps last refreshed, UTC to the second: `2026-12-18T09:30:00Z` |
+
+A draft that carries `sha256`, `size`, `modified` or `indexed` is refused; `moneypenny index write` adds them as the last header lines. The one-line rule applies to `path`, `kind`, `title`, `skip`, `generated_by`, subjects and `where`; `summary` may wrap but holds no tab or other control character. Within one entry a fact key may occur once per subject. Limits: 60 facts, 30 deadlines, 16 KB for the whole entry file (with the stamps; a draft must leave 170 bytes for them). Unknown fields are warnings, as for sheets.
+
+A folder entry covers every in-scope file below the folder that has no entry of its own and is not below a deeper folder entry. Its listing is one line `<path><TAB><size><TAB><modified>` per covered file (`modified` as in the stamp, `-` when unknown), sorted by path, each ending with a line feed; `sha256` is taken over that text.
+
+The entry check runs the vocabulary on the facts, each read under the subject type the sheets of its subject give: an alias and a value that does not fit its key's kind are warnings, keys outside the vocabulary and a `kind` outside the standard list are information. Index findings never change the exit code of `moneypenny facts check`.
+
 ## Example
-See `fixtures/data/auto/akten/` for synthetic sheets.
+See `fixtures/data/auto/akten/` for synthetic sheets and `fixtures/intake/drafts/index-*.md` for index entry drafts.

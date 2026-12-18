@@ -147,7 +147,7 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names.len(), 19, "{names:?}");
+    assert_eq!(names.len(), 23, "{names:?}");
     for want in ["overview", "subject", "findings", "search", "ack_finding"] {
         assert!(names.contains(&want), "{names:?}");
     }

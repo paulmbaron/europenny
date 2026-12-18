@@ -1259,6 +1259,10 @@ mod tests {
             "inbox_pull",
             "inbox_note",
             "digest",
+            "index_guide",
+            "index_todo",
+            "index_check",
+            "index_write",
         ];
         want.sort_unstable();
         assert_eq!(listed, want);

@@ -13,7 +13,7 @@ use moneypenny_bank::{
     Acknowledgement, DataHorizon, Date, Detection, Finding, FindingsConfig, ImportRecord, Store,
     Transaction, data_horizon_with, detect_series, findings_with,
 };
-use moneypenny_facts::{Config, FactBase};
+use moneypenny_facts::{Config, FactBase, IndexBase, index_fingerprint};
 
 /// Where the data lives and how sheets are read. Fixed for the server's lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -39,6 +39,9 @@ pub struct Settings {
 
 /// Sheets one unattended server run files at most, unless configured.
 pub const DEFAULT_RUN_LIMIT: usize = 20;
+
+/// Index entries one unattended server run writes at most.
+pub const INDEX_RUN_LIMIT: usize = 400;
 
 /// Which tools a server offers.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -76,11 +79,40 @@ impl ToolProfile {
     }
 }
 
+/// The loaded index, kept between tool calls while the index folder is
+/// unchanged (the same names, sizes and modification times below it), so a
+/// call does not read every entry again.
+#[derive(Debug, Default)]
+pub struct IndexCache {
+    slot: Mutex<Option<(String, Arc<IndexBase>)>>,
+}
+
+impl IndexCache {
+    /// The index of `data_dir`, from the cache when its folder has not changed.
+    pub fn get_or_load(&self, data_dir: &Path, cfg: &Config) -> Result<Arc<IndexBase>, String> {
+        let key = index_fingerprint(data_dir);
+        let mut slot = lock(&self.slot);
+        if let Some((k, index)) = slot.as_ref()
+            && *k == key
+        {
+            return Ok(Arc::clone(index));
+        }
+        let index = Arc::new(
+            IndexBase::load(data_dir, cfg).map_err(|e| format!("cannot read the index: {e}"))?,
+        );
+        *slot = Some((key, Arc::clone(&index)));
+        Ok(index)
+    }
+}
+
 /// What lasts for one server run: the sheets written in it, against the
-/// unattended profile's run limit.
+/// unattended profile's run limit, and the index entries written, against
+/// [`INDEX_RUN_LIMIT`].
 #[derive(Debug, Default)]
 pub struct ServerRun {
     sheet_writes: AtomicUsize,
+    index_writes: AtomicUsize,
+    index: IndexCache,
 }
 
 impl ServerRun {
@@ -109,6 +141,33 @@ impl ServerRun {
     /// Sheets written in this run so far.
     pub fn written(&self) -> usize {
         self.sheet_writes.load(Ordering::SeqCst)
+    }
+
+    /// Reserve one index entry write under `limit`, as [`ServerRun::reserve`]
+    /// does for sheets; give it back with [`ServerRun::release_index`].
+    pub fn reserve_index(&self, limit: usize) -> bool {
+        self.index_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                (n < limit).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    /// Give back an index reservation whose write did not happen.
+    pub fn release_index(&self) {
+        let _ = self
+            .index_writes
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+    }
+
+    /// The cache of the loaded index.
+    pub fn index_cache(&self) -> &IndexCache {
+        &self.index
+    }
+
+    /// Index entries written in this run so far.
+    pub fn index_written(&self) -> usize {
+        self.index_writes.load(Ordering::SeqCst)
     }
 }
 
@@ -405,6 +464,14 @@ pub(crate) fn display(path: &Path) -> String {
 
 impl Ctx<'_> {
     /// Load the fact sheets. A missing folder is an error message, not a panic.
+    /// The index entries of the data folder, read again only when the index
+    /// folder changed since the last call of this server run.
+    pub fn index(&self) -> Result<Arc<IndexBase>, String> {
+        self.run
+            .index_cache()
+            .get_or_load(&self.settings.data_dir, &self.settings.config())
+    }
+
     pub(crate) fn facts(&self) -> Result<FactBase, String> {
         FactBase::load(&self.settings.data_dir, &self.settings.config())
             .map_err(|e| format!("cannot read the fact sheets: {e}"))

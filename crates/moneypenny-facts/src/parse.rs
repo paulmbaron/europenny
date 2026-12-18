@@ -33,11 +33,11 @@ const HEADER_FIELDS: &[&str] = &[
     "facts",
     "deadlines",
 ];
-const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note", "scope"];
-const DEADLINE_FIELDS: &[&str] = &["date", "what", "action", "done"];
+pub(crate) const FACT_FIELDS: &[&str] = &["key", "value", "unit", "level", "note", "scope"];
+pub(crate) const DEADLINE_FIELDS: &[&str] = &["date", "what", "action", "done"];
 const ORIGINAL_FIELDS: &[&str] = &["file", "sha256"];
 
-fn get<'a>(map: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
+pub(crate) fn get<'a>(map: &'a [(String, Node)], key: &str) -> Option<&'a Node> {
     map.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
@@ -61,17 +61,17 @@ pub struct Parsed {
     pub deadline_risks: Vec<String>,
 }
 
-struct Ctx<'a> {
-    sheet: String,
-    path: &'a str,
-    subject: Option<String>,
-    issues: Vec<Finding>,
-    risks: Vec<String>,
+pub(crate) struct Ctx<'a> {
+    pub(crate) sheet: String,
+    pub(crate) path: &'a str,
+    pub(crate) subject: Option<String>,
+    pub(crate) issues: Vec<Finding>,
+    pub(crate) risks: Vec<String>,
 }
 
 impl Ctx<'_> {
     /// Note that deadlines of this sheet may be missing or wrong.
-    fn risk(&mut self, reason: impl Into<String>) {
+    pub(crate) fn risk(&mut self, reason: impl Into<String>) {
         let r = reason.into();
         if !self.risks.contains(&r) {
             self.risks.push(r);
@@ -92,7 +92,7 @@ impl Ctx<'_> {
 
     /// Report duplicate keys of a map. For single-valued fields only the first is used;
     /// the list fields `facts` and `deadlines` are read from every occurrence.
-    fn duplicates(&mut self, map: &[(String, Node)], what: &str) {
+    pub(crate) fn duplicates(&mut self, map: &[(String, Node)], what: &str) {
         for k in duplicate_keys(map) {
             let effect = if matches!(k.as_str(), "facts" | "deadlines") {
                 "all occurrences are read"
@@ -105,7 +105,7 @@ impl Ctx<'_> {
     }
 
     /// Warn where YAML cut a plain scalar at ` #` (a likely drafting slip).
-    fn comment_warnings(&mut self, front: &str) {
+    pub(crate) fn comment_warnings(&mut self, front: &str) {
         let mut block_indent: Option<usize> = None;
         let mut fact_key: Option<String> = None;
         for (n, raw) in front.lines().enumerate() {
@@ -165,15 +165,21 @@ impl Ctx<'_> {
             msg.into(),
         ));
     }
-    fn err(&mut self, key: Option<&str>, msg: impl Into<String>) {
+    pub(crate) fn err(&mut self, key: Option<&str>, msg: impl Into<String>) {
         self.push(Severity::Error, key, msg);
     }
-    fn warn(&mut self, key: Option<&str>, msg: impl Into<String>) {
+    pub(crate) fn warn(&mut self, key: Option<&str>, msg: impl Into<String>) {
         self.push(Severity::Warning, key, msg);
     }
 
     /// Warn about field names that are not in the schema, with a hint when close.
-    fn unknown_fields(&mut self, map: &[(String, Node)], known: &[&str], what: &str, risky: bool) {
+    pub(crate) fn unknown_fields(
+        &mut self,
+        map: &[(String, Node)],
+        known: &[&str],
+        what: &str,
+        risky: bool,
+    ) {
         for (name, _) in map {
             if known.contains(&name.as_str()) {
                 continue;
@@ -345,14 +351,14 @@ fn guess_subject(front: &str) -> Option<String> {
 }
 
 /// Text of a non-null scalar.
-fn text_of(n: &Node) -> Option<String> {
+pub(crate) fn text_of(n: &Node) -> Option<String> {
     match n.resolve()? {
         Resolved::Null => None,
         _ => n.raw_nonempty(),
     }
 }
 
-fn req_text(cx: &mut Ctx<'_>, map: &[(String, Node)], name: &str) -> String {
+pub(crate) fn req_text(cx: &mut Ctx<'_>, map: &[(String, Node)], name: &str) -> String {
     match get(map, name) {
         None => {
             cx.err(None, format!("missing required field `{name}`"));
@@ -374,21 +380,21 @@ fn req_text(cx: &mut Ctx<'_>, map: &[(String, Node)], name: &str) -> String {
     }
 }
 
-fn describe(n: &Node) -> &'static str {
+pub(crate) fn describe(n: &Node) -> &'static str {
     match n.resolve() {
         Some(Resolved::Null) => "empty",
         _ => n.kind(),
     }
 }
 
-fn date_of(n: &Node) -> Option<NaiveDate> {
+pub(crate) fn date_of(n: &Node) -> Option<NaiveDate> {
     match n.resolve()? {
         Resolved::Date(d) => Some(d),
         _ => None,
     }
 }
 
-fn opt_string(map: &[(String, Node)], name: &str) -> Option<String> {
+pub(crate) fn opt_string(map: &[(String, Node)], name: &str) -> Option<String> {
     get(map, name).and_then(text_of)
 }
 
@@ -401,7 +407,7 @@ pub fn has_control_chars(s: &str) -> bool {
 }
 
 /// An error when the one-line field `what` holds a control character.
-fn one_line_field(cx: &mut Ctx<'_>, key: Option<&str>, what: &str, value: &str) {
+pub(crate) fn one_line_field(cx: &mut Ctx<'_>, key: Option<&str>, what: &str, value: &str) {
     if has_control_chars(value) {
         cx.err(
             key,
@@ -628,7 +634,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         .unwrap_or_default()
         .iter()
         .enumerate()
-        .filter_map(|(i, n)| parse_deadline(n, i, &mut cx))
+        .filter_map(|(i, n)| parse_deadline(n, i, &mut cx, DEADLINE_FIELDS))
         .collect();
 
     for (what, value) in [
@@ -696,7 +702,7 @@ pub fn is_relative_inside(path: &str) -> bool {
 }
 
 /// True for 64 hex digits (either case).
-fn is_sha256(s: &str) -> bool {
+pub(crate) fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
@@ -756,7 +762,7 @@ fn parse_originals(cx: &mut Ctx<'_>, map: &[(String, Node)]) -> Vec<crate::model
 
 /// The entries of every occurrence of a list field. `None` when the field is absent.
 /// A malformed field is an error (and a deadline risk when `risky`).
-fn list_items(
+pub(crate) fn list_items(
     cx: &mut Ctx<'_>,
     map: &[(String, Node)],
     name: &str,
@@ -784,7 +790,7 @@ fn parse_facts(items: &[Node], cx: &mut Ctx<'_>, cfg: &Config) -> Vec<Fact> {
     let mut seen = HashSet::new();
     let mut facts = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        let Some(f) = parse_fact(item, i, cx, cfg) else {
+        let Some(f) = parse_fact(item, i, cx, cfg, FACT_FIELDS) else {
             continue;
         };
         if seen.insert(f.key.clone()) {
@@ -800,7 +806,13 @@ fn parse_facts(items: &[Node], cx: &mut Ctx<'_>, cfg: &Config) -> Vec<Fact> {
     facts
 }
 
-fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option<Fact> {
+pub(crate) fn parse_fact(
+    item: &Node,
+    idx: usize,
+    cx: &mut Ctx<'_>,
+    cfg: &Config,
+    known: &[&str],
+) -> Option<Fact> {
     let Node::Map(m) = item else {
         cx.err(
             None,
@@ -808,7 +820,7 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
         );
         return None;
     };
-    cx.unknown_fields(m, FACT_FIELDS, &format!("facts[{idx}]"), false);
+    cx.unknown_fields(m, known, &format!("facts[{idx}]"), false);
     cx.duplicates(m, &format!("facts[{idx}]"));
     let Some(key) = get(m, "key").and_then(text_of) else {
         cx.err(
@@ -907,13 +919,18 @@ fn parse_fact(item: &Node, idx: usize, cx: &mut Ctx<'_>, cfg: &Config) -> Option
     })
 }
 
-fn parse_deadline(item: &Node, idx: usize, cx: &mut Ctx<'_>) -> Option<Deadline> {
+pub(crate) fn parse_deadline(
+    item: &Node,
+    idx: usize,
+    cx: &mut Ctx<'_>,
+    known: &[&str],
+) -> Option<Deadline> {
     let Node::Map(m) = item else {
         cx.err(None, format!("deadlines[{idx}] is not a map"));
         cx.risk(format!("deadlines[{idx}] was dropped"));
         return None;
     };
-    cx.unknown_fields(m, DEADLINE_FIELDS, &format!("deadlines[{idx}]"), true);
+    cx.unknown_fields(m, known, &format!("deadlines[{idx}]"), true);
     cx.duplicates(m, &format!("deadlines[{idx}]"));
     let Some(date) = get(m, "date").and_then(date_of) else {
         cx.err(

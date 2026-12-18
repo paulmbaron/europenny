@@ -15,6 +15,10 @@ mod draft;
 mod drop;
 mod error;
 mod inbox;
+mod index_scope;
+#[cfg(test)]
+mod index_tests;
+mod index_write;
 mod journal;
 mod lock;
 mod pull;
@@ -40,6 +44,15 @@ pub use drop::{
 pub use error::IntakeError;
 pub use inbox::{
     FileKind, FileState, InboxFile, InboxListing, MAX_LISTED, PageGroup, human_size, list_inbox,
+};
+pub use index_scope::{
+    Counts, Coverage, DEFAULT_TODO_LIMIT, EntryChecker, EntryState, FileStatus, Gap, IndexScope,
+    IndexState, IndexTodo, OPEN_ITEMS, RootCounts, TodoFile, TodoGroup, TodoOptions, clutter_name,
+    coverage, index_todo,
+};
+pub use index_write::{
+    EntryCheck, EntryWritten, INDEX_GUIDE, PruneOptions, PruneReport, check_entry, prune_guard,
+    prune_index, prune_target_refusal, write_entry,
 };
 pub use journal::{
     JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,

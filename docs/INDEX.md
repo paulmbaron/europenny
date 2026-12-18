@@ -1,6 +1,6 @@
 # The index: a first layer over every knowledge file
 
-Status: design, 2026-12-18. Milestones I1 to I4 at the end. Where this file and the code disagree after a milestone lands, fix this file in the same commit.
+Status: design, 2026-12-18; I1 (entries, check, write, todo, prune, guide) implemented. Milestones I1 to I4 at the end. Where this file and the code disagree after a milestone lands, fix this file in the same commit.
 
 ## Why
 Fact sheets are checked and trustworthy, and there are few of them: a sheet costs a careful intake of one formal document. A person's knowledge mostly sits elsewhere: ledgers kept in prose, notes, drafts, research folders, PDFs and photos that were never taken in.
@@ -26,13 +26,17 @@ The session reads the file and drafts the entry; moneypenny checks and writes it
 ## Which files are in scope
 - **Index roots.** `[index] roots = ["auto", "finanzen"]` in `_moneypenny/moneypenny.toml` names the top-level folders to index. Without that setting the roots are every top-level folder of the data folder whose name does not start with `.` or `_` and that is not the inbox. `_moneypenny/OPEN-ITEMS.md` is always in scope.
 - **Excluded always:** the sheets folder of every vault (sheets and their filed originals are the fact layer), hidden files and folders, the index itself, the derived store, lock and temporary files.
-- **Excluded by setting:** `[index] exclude = ["career/archive/**"]`, glob patterns relative to the data folder.
-- Every other regular file under a root is in scope, whatever its type. Links are not followed. A path that leads outside the data folder is refused with the same rules the intake uses.
+- **Excluded by setting:** `[index] exclude = ["career/archive/**"]`, glob patterns relative to the data folder: `*` and `?` within one name, `**` for any number of folders, case-insensitive. A pattern that matches a folder excludes everything below it.
+- **Excluded by default:** `desktop.ini`, `Thumbs.db`, `.DS_Store`, Office lock files `~$*`, `*.tmp`, `*.crdownload` (any case), and files and folders with the Windows hidden or system attribute. Files a sheet lists under `originals` outside a sheets folder are left to their sheets and counted on their own line ("N filed originals, covered by their sheets").
+- Every other regular file under a root is in scope, whatever its type. Links are not followed: the walk does not enter them, and a path with a link anywhere on it is refused. A path that leads outside the data folder is refused with the same rules the intake uses; a path must also be spelled as on disk, so one file never gets two entries.
+- A root must be one plain top-level folder name, not hidden, not the inbox, and a folder of the data folder spelled exactly as on disk (not a link). A `moneypenny.toml` that does not parse, has an unknown field in `[index]`, names a bad root or pattern, or a root that is missing or spelled in another case on disk is refused with the reason (naming the spelling on disk); the other tables of the file are left to their readers.
+- What the walk cannot see is never dropped silently: `index todo` names, with counts and the first paths, links and junctions, unreadable files and folders, folders nested deeper than 32 levels, files and folders with the hidden or system attribute, files at the top of the data folder, top-level folders outside the roots, and entries whose file exists but was not reached by the walk. They are not part of the counts.
+- Which paths are in scope is decided on the text of the path alone (`IndexScope::refusal`), and tested that way.
 
 ## The entry file
 One markdown file per entry with YAML frontmatter, reviewable in git like a sheet. The body is optional prose.
 
-Location: `_moneypenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `_moneypenny/index/auto/CAR-LEDGER.md.md`) and `_moneypenny/index/<folder>/_folder.md` for a folder. One entry per path, so finding the entry of a file is a path computation and coverage is a set difference.
+Location: `_moneypenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `_moneypenny/index/auto/CAR-LEDGER.md.md`) and `_moneypenny/index/<folder>/_folder.md` for a folder. One entry per path, so finding the entry of a file is a path computation and coverage is a set difference. The location decides which path an entry describes: a `path` field that names another file is an error of the entry. A file named `_folder` cannot have an entry (its entry would be the folder entry). The full field list is in `docs/SCHEMA.md`, "Index entry".
 
 | Field | Required | Meaning |
 |---|---|---|
@@ -46,20 +50,20 @@ Location: `_moneypenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `
 | `generated_by` | no | Who drafted the entry |
 | `facts` | no | See below |
 | `deadlines` | no | As in a sheet, plus an optional `subject` |
-| `sha256`, `size`, `indexed` | written by moneypenny | Content hash and size of the file when the entry was written, and the time of writing (UTC, to the second). A draft that carries them is refused |
+| `sha256`, `size`, `modified`, `indexed` | written by moneypenny | Content hash, size and modification time of the file when the entry was written, and the time of writing (UTC, to the second). A draft that carries them is refused |
 
 A fact in an entry has the sheet's fields (`key`, `value`, `unit`, `level`, `note`, `scope`) and two more:
 
 | Field | Required | Meaning |
 |---|---|---|
-| `subject` | yes, unless the entry names exactly one subject | The subject the fact belongs to |
+| `subject` | yes, unless the entry names exactly one subject | The subject the fact belongs to | A fact key may occur once per subject within one entry.
 | `where` | no | Where in the file it stands: a heading, a page, a line. Short |
 
 Levels mean what they mean in a sheet. `document`: the file is itself the issuer's document and states the value. `user`: the person's own statement in a note. `estimate`: calculated, inferred, or written down by an assistant without a named source; the note names the inputs.
 
-A folder entry (`path` ends with `/`) covers every file below the folder that has no entry of its own and is not below a deeper folder entry. It is for a folder that is one thing: a research dump, a set of exports, the pages of one scan. Its hash is taken over the sorted list of the covered files' relative paths and sizes, so adding, removing or resizing a file makes it stale.
+A folder entry (`path` ends with `/`) covers every file below the folder that has no entry of its own and is not below a deeper folder entry. It is for a folder that is one thing: a research dump, a set of exports, the pages of one scan. Its hash is taken over the sorted list of the covered files' relative paths, sizes and modification times (one `<path><TAB><size><TAB><modified>` line each), its `size` is the sum of their sizes and its `modified` the newest of their times, so adding, removing, resizing or modifying a covered file makes it stale. `--verify` does not change how a folder entry is checked, as there is no content hash per covered file. Giving a covered file an entry of its own changes the listing, so the folder entry then needs a refresh.
 
-Limits keep an entry a pointer and not a copy: at most 60 facts, at most 30 deadlines, at most 16 KB for the file. A ledger with more than that gets the facts a later question would ask for (amounts, dates, identifiers, parties, decisions, the current state) and a summary that says the rest is in the file.
+Limits keep an entry a pointer and not a copy: at most 60 facts, at most 30 deadlines, at most 16 KB for the file. The 16 KB hold for the written file, stamps included; the check therefore refuses a draft that leaves less than 170 bytes for the stamp lines (`too_large`). A ledger with more than that gets the facts a later question would ask for (amounts, dates, identifiers, parties, decisions, the current state) and a summary that says the rest is in the file.
 
 ## Checked beats indexed
 Index facts take part in the subject's picture and never in its integrity.
@@ -73,24 +77,25 @@ Index facts take part in the subject's picture and never in its integrity.
 7. Deadlines from entries are listed with sheet deadlines, each with its source. A deadline in a stale entry is still listed, marked stale.
 
 ## Coverage and staleness
-Every in-scope file is in one state: `indexed` (entry present, content unchanged), `stale` (entry present, content changed), `covered` (by a folder entry), `skipped`, or `unindexed`. An entry whose file is gone is an `orphan`: it serves nothing and is listed.
+Every in-scope file is in one state: `indexed` (entry present, content unchanged), `stale` (entry present, content changed; also every file covered by a stale folder entry, and a `skip` entry whose file changed), `covered` (by a folder entry), `skipped` (its entry or folder entry says `skip`), or `unindexed`. An entry whose file is gone (not found; any other error while looking counts as present) is an `orphan`: it serves nothing and is listed. An entry of a file that still exists but has left the scope (a changed root or exclude) is listed apart and kept; prune does not touch it. An entry without `sha256` counts as stale.
 
-- **Cheap check, used by every read:** the file's size against the entry's `size`, and its modification time against `indexed`. Either one off means "stale".
-- **Full check, on request (`--verify`):** the content hash. It can clear a stale mark that only a touched timestamp caused, and it finds a change the cheap check missed.
-- `index todo` gives the counts per state and root, then the next files to do: stale first, then unindexed, grouped by folder, each with size and extension. `--root`, `--limit`, `--verify`, `--json`.
+- **Every read:** a file entry whose file has the stamped `size` and `modified` (both equal, to the second) is unchanged. When either differs the file is hashed (one file) and compared with `sha256`: A file whose `modified` lies within 2 seconds of `indexed` is always hashed, as it may have changed in the same second as the write. a different hash is `stale`; the same hash means the file was only touched (copied, unpacked, restored by git, a clock that ran ahead), it counts as indexed, and `index todo` refreshes the entry's `size`, `modified` and `indexed` under the write lock, after hashing the file again there (run log line `index_restamp`; when the lock is busy, or the file changed meanwhile, that waits for the next run). A change that keeps size and modification time exactly is not seen without `--verify`.
+- **`--verify`:** every indexed file is read and hashed, whatever its stamps say. It reads every file in full, so in a cloud-synced folder it downloads online-only files.
+- **One entry at a time:** `EntryChecker` gives `unchanged`, `changed`, `gone` or `out_of_scope` for a single entry (a folder entry walks only its folder), for the handful of entries a card or a deadline list shows; it never writes.
+- `index todo` gives the counts per state and root, then the next files to do: stale first, then unindexed, grouped by folder, each with size and extension (default 40, `--limit`), then the filed originals line, what the walk could not see ("not covered"), orphans, entries out of scope, leftover temporary files of interrupted writes, and entries that did not load or have problems. `--root`, `--limit`, `--verify`, `--json`. "covered" in its first line counts every file with an entry of its own or a folder entry, stale ones included; the open items file counts under the root `_moneypenny`.
 - `overview` carries one line: `index: 412 of 597 files covered, 12 stale, 3 orphans`.
 - A stale entry keeps serving its facts, marked stale: an old pointer is better than none, as long as it says it is old.
-- `index prune` removes orphan entries. It only ever deletes files below `_moneypenny/index/`, shows what it would do by default and acts with `--apply`. It is a CLI command only.
+- `index prune` removes orphan entries and leftover temporary files of interrupted writes. It refuses at once when `_moneypenny` or `_moneypenny/index` is a link or junction, or the index resolves anywhere but `<data>/_moneypenny/index`; the loader reads nothing through such a link either (one error finding, no entries). It only ever deletes files below `_moneypenny/index/` (a pure check on the location, then: a regular file, not a link, inside the canonical index folder, an entry's file still gone under the write lock), shows what it would do by default and acts with `--apply`, then removes the folders below the index it left empty. A mass deletion needs the count: for each orphan prune finds the topmost folder above it that is gone, and names these folders in the dry run; when such a folder holds 5 or more entries (moved, renamed, not synced, offline) or more than 20 orphans are more than 10 percent of all entries, `--apply` alone is refused and `--apply --expect N` with N the number the dry run showed is needed; an `--expect` that differs from what the run finds always refuses. It is a CLI command only. It writes the run log line `index_prune`.
 
 A first layer that cannot say how complete it is will not be trusted, so the coverage numbers are part of the product, not a diagnostic.
 
 ## Writing
 `index check <draft|->` and `index write <draft|->`, and the MCP tools `index_check` and `index_write`, take one entry draft.
 
-- The check validates the fields, the limits, that the path is in scope and exists, that the entry location is free of clashes (a file entry and a folder entry for the same name), and runs the vocabulary notes. It refuses a draft for a sheet or a filed original: those belong to the fact layer.
-- The write runs the check, hashes the file, and writes the entry under the data folder's write lock through a temporary file and a rename. An existing entry for the same path is replaced; git keeps the history. A line goes to the journal.
+- The check validates the fields, the limits, that the path is in scope and exists (a file for a file entry, a folder for a folder entry), that the entry location is free of clashes (a file entry and a folder entry for the same name, or an entry of another spelling of the path), and runs the vocabulary notes. It refuses a draft for a sheet or a filed original (anything in a sheets folder, and any file a sheet lists under `originals`): those belong to the fact layer. A file a sheet names as its `source` gets a warning: index only what the sheet does not hold. An entry already at the location that cannot be read or is not UTF-8 is refused, not overwritten; one whose path differs from the draft only in case is the same file's and is replaced. Problems carry stable codes (`stamp_given`, `too_large`, `out_of_scope`, `fact_layer`, `missing`, `spelling`, `link`, `not_a_file`, `not_a_folder`, `location_taken`, `location_unreadable`, `described_by_sheet`).
+- The write takes the data folder's write lock, runs the check, takes the file's size and modification time and then hashes it (for a folder: its listing), appends `sha256`, `size`, `modified` and `indexed` to the header, reads the result back, and writes it through a hidden temporary file in the same folder and a rename. An existing entry for the same path is replaced; git keeps the history. The run log gets a line `index_write`. A folder or entry file below the index whose name differs from the path only in case is renamed to the new spelling first when the data folder no longer holds the old spelling (the person renamed `Auto` to `auto`), so the entries below it keep describing their files (they carry a warning until written again). When the data folder holds both spellings (a case-sensitive file system), the old one stays and the new one is made beside it; on a file system that cannot keep the two apart the write is refused. The decision is a pure function of the two folder listings; the write refuses when the location would not read back as the draft's path.
 - The source file is opened read-only. Nothing outside `_moneypenny/` is created, changed or removed by any index command.
-- Exit codes as for the intake: 0 written, 1 written with warnings to put to the person, 2 refused.
+- Exit codes as for the intake: 0 written, 1 written with warnings to put to the person, 2 refused. `index check` gives the same codes for its verdict.
 
 `index_guide` (MCP) and `index guide` (CLI) give the procedure, the fields and one example in under 3,000 characters.
 
@@ -105,8 +110,8 @@ The upkeep rule for sessions, stated in the server instructions and the skill: a
 
 ## Tools and profiles
 - Full profile: `index_guide`, `index_todo`, `index_check`, `index_write`, `files`, in addition to today's tools.
-- Unattended profile: the same five. `index_write` stops after 400 entries in one server run and says so.
-- Read-only profile: `files`.
+- Unattended profile: the same five. `index_write` stops after 400 entries in one server run and says so; the count is its own, apart from the sheet run limit, and a refused write does not count.
+- Read-only profile: `files` (I2). None of the four I1 tools. `index_guide` and `index_check` only read; `index_todo` refreshes the stamps of entries whose file was only touched and writes a run log line, and `index_write` writes entries, so a read-only server never changes the index.
 
 ## Setup for a new person
 What the first user has must be what the next user gets from the repository alone.

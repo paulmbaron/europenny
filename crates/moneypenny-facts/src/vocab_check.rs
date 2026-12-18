@@ -123,7 +123,12 @@ pub(crate) fn is_currency_unit(unit: &str) -> bool {
 const OPEN_DATE_WORDS: &[&str] = &["", "none", "n/a", "open", "unbefristet", "unknown"];
 
 /// Why `f`'s value does not fit `kind`, if it does not.
-fn kind_problem(key: &str, kind: KeyKind, value: &Value, unit: Option<&str>) -> Option<String> {
+pub(crate) fn kind_problem(
+    key: &str,
+    kind: KeyKind,
+    value: &Value,
+    unit: Option<&str>,
+) -> Option<String> {
     match kind {
         KeyKind::Money => match value {
             Value::Number(_) if !unit.is_some_and(is_currency_unit) => Some(format!(

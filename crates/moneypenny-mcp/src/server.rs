@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = MoneypennyServer::tools();
-        assert_eq!(tools.len(), 19);
+        assert_eq!(tools.len(), 23);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -205,7 +205,7 @@ mod tests {
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             MoneypennyServer::new(settings.clone()).listed_tools().len(),
-            19
+            23
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = MoneypennyServer::new(settings.clone()).listed_tools();
@@ -215,9 +215,21 @@ mod tests {
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
-        // Unattended servers list the 16 of the unattended run.
+        // Unattended servers list the 20 of the unattended run.
         settings.profile = crate::context::ToolProfile::Unattended;
-        assert_eq!(MoneypennyServer::new(settings).listed_tools().len(), 16);
+        assert_eq!(MoneypennyServer::new(settings).listed_tools().len(), 20);
+        for (name, read_only) in [
+            ("index_check", true),
+            ("index_todo", false),
+            ("index_write", false),
+        ] {
+            let t = tools.iter().find(|t| t.name == name).unwrap();
+            assert_eq!(
+                t.annotations.as_ref().unwrap().read_only_hint,
+                Some(read_only),
+                "{name}"
+            );
+        }
         let ov = tools.iter().find(|t| t.name == "overview").unwrap();
         assert_eq!(ov.annotations.as_ref().unwrap().read_only_hint, Some(true));
         assert_eq!(ov.input_schema["type"], "object");

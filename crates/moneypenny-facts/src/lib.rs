@@ -28,6 +28,7 @@ mod base;
 mod check;
 pub mod edit;
 mod hash;
+pub mod index;
 pub mod matching;
 mod model;
 mod parse;
@@ -41,6 +42,13 @@ pub use base::{
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
 pub use hash::{sha256_copy, sha256_file, sha256_hex};
+pub use index::{
+    Entry, EntryDeadline, EntryFact, EntryFile, FOLDER_ENTRY_NAME, INDEX_DIR, IndexBase,
+    MAX_ENTRY_BYTES, MAX_ENTRY_DEADLINES, MAX_ENTRY_FACTS, MAX_SUMMARY_CHARS, ParsedEntry,
+    STAMP_BYTES, STAMP_FIELDS, STANDARD_KINDS, TMP_SUFFIX, entry_location, entry_target,
+    entry_vocab_findings, index_dir_in_place, index_fingerprint, index_root_problem, parse_entry,
+    stamp_fields_given,
+};
 pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Scope, Sheet, Status, Value};
 pub use parse::{
     Location, Parsed, has_control_chars, is_relative_inside, parse_iso_date, parse_sheet,

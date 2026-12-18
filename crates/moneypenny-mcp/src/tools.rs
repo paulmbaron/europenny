@@ -58,6 +58,7 @@ fn narrowing(tool: &str) -> &'static str {
         "subject" => "format json",
         "inbox" => "filing the oldest first",
         "sheet_check" | "sheet_write" => "format json for all",
+        "index_todo" => "root or limit",
         _ => "format json",
     }
 }
@@ -269,6 +270,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     ]
     .into_iter()
     .chain(crate::intake::definitions())
+    .chain(crate::index::definitions())
     .collect()
 }
 
@@ -289,7 +291,7 @@ pub enum Offer {
 /// The one table that decides which tool each profile offers: tool, then
 /// `read-only`, then `unattended`. The `full` profile offers every tool.
 /// A test checks that every tool is in it exactly once.
-pub const PROFILE_TABLE: [(&str, Offer, Offer); 19] = {
+pub const PROFILE_TABLE: [(&str, Offer, Offer); 23] = {
     use Offer::{Limited, No, Reading, Yes};
     [
         ("overview", Yes, Yes),
@@ -311,6 +313,11 @@ pub const PROFILE_TABLE: [(&str, Offer, Offer); 19] = {
         ("inbox_pull", No, Yes),
         ("inbox_note", No, Yes),
         ("digest", Reading, Reading),
+        ("index_guide", No, Yes),
+        ("index_todo", No, Yes),
+        ("index_check", No, Yes),
+        // Unattended: up to the index run limit, counted by the tool itself.
+        ("index_write", No, Yes),
     ]
 };
 
@@ -572,6 +579,10 @@ fn dispatch(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> Too
         "inbox_pull" => parse(name, args).and_then(|a| crate::intake::inbox_pull(ctx, a)),
         "inbox_note" => parse(name, args).and_then(|a| crate::intake::inbox_note(ctx, a)),
         "digest" => parse(name, args).and_then(|a| crate::intake::digest_tool(ctx, a)),
+        "index_guide" => parse(name, args).and_then(|a| crate::index::index_guide(ctx, a)),
+        "index_todo" => parse(name, args).and_then(|a| crate::index::index_todo_tool(ctx, a)),
+        "index_check" => parse(name, args).and_then(|a| crate::index::index_check(ctx, a)),
+        "index_write" => parse(name, args).and_then(|a| crate::index::index_write(ctx, a)),
         other => {
             let names: Vec<&str> = tool_definitions().iter().map(|t| t.name).collect();
             Err(format!(
@@ -1592,18 +1603,34 @@ mod tests {
                 "inbox_pull",
                 "inbox_note",
                 "digest",
-                "intake_recover"
+                "intake_recover",
+                "index_guide",
+                "index_todo",
+                "index_check",
+                "index_write"
             ]
         );
         for d in &defs {
             assert_eq!(d.input_schema["type"], "object", "{}", d.name);
             assert_eq!(d.input_schema["properties"]["format"]["enum"][1], "json");
-            assert_eq!(
-                d.read_only,
-                offer(ToolProfile::ReadOnly, d.name) != Some(Offer::No),
-                "{}",
-                d.name
-            );
+            // The index tools stay out of the read-only profile (docs/INDEX.md);
+            // index_write writes entries, index_todo refreshes stamps.
+            if d.name.starts_with("index_") {
+                assert_eq!(offer(ToolProfile::ReadOnly, d.name), Some(Offer::No));
+                assert_eq!(
+                    d.read_only,
+                    !matches!(d.name, "index_write" | "index_todo"),
+                    "{}",
+                    d.name
+                );
+            } else {
+                assert_eq!(
+                    d.read_only,
+                    offer(ToolProfile::ReadOnly, d.name) != Some(Offer::No),
+                    "{}",
+                    d.name
+                );
+            }
             assert!(!d.description.contains('\u{2014}') && !d.description.contains('\u{2013}'));
         }
         let ack = defs.iter().find(|d| d.name == "ack_finding").unwrap();
@@ -1619,7 +1646,7 @@ mod tests {
             .iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed.len(), defs.len() - 6);
+        assert_eq!(listed.len(), defs.len() - 10);
         assert!(!listed.contains(&"intake_recover"));
         assert!(!listed.contains(&"sheet_write") && !listed.contains(&"ack_finding"));
         assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), defs.len());

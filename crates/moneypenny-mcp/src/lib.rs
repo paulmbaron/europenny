@@ -23,13 +23,17 @@ mod card;
 mod card_cases;
 mod context;
 mod error;
+mod index;
 mod intake;
 mod search;
 mod server;
 mod text;
 mod tools;
 
-pub use context::{BankCache, Ctx, DEFAULT_RUN_LIMIT, ServerRun, Settings, ToolProfile};
+pub use context::{
+    BankCache, Ctx, DEFAULT_RUN_LIMIT, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
+    ToolProfile,
+};
 pub use error::McpError;
 pub use server::{MoneypennyServer, serve_stdio};
 pub use tools::{

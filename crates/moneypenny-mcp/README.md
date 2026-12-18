@@ -20,6 +20,8 @@ moneypenny mcp serve --data <data-dir> [--db <path>] [--sheets-dir akten] [--use
   | inbox_pull, inbox_note | yes | no | yes |
   | sheet_review, ack_finding, intake_recover | yes | no | no |
   | digest | yes | without `mark_read` (and `until`); refused if given | the same |
+  | index_guide, index_todo, index_check | yes | no | yes |
+  | index_write | yes | no | up to 400 entries per server run (counted apart from sheets), then "run limit reached" |
 
   `--read-only` stays as the alias of `--profile read-only`; both together are a usage error. The unattended profile is the one an unattended inbox run uses (`docs/UNATTENDED.md`). A failed `sheet_write` does not count against the run limit; the count lives as long as the server process.
 - `--max-original-mb` is the largest original `sheet_write` files (default 250 MB); a larger one is refused with its size and the limit.
@@ -51,7 +53,7 @@ Clients that take a JSON configuration (for example Claude Desktop):
 
 ## Tools
 
-All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review`, `intake_recover`, `inbox_pull`, `inbox_note` and `digest` with `mark_read`; each of these takes the data folder's write lock and appends a line to the run log `_moneypenny/journal.jsonl`; when that line cannot be written the change stands and the result carries a `warning:` line (a `warnings` list in JSON). Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
+All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review`, `intake_recover`, `inbox_pull`, `inbox_note`, `index_write`, `index_todo` (when it refreshes the stamps of entries whose file was only touched) and `digest` with `mark_read`; each of these takes the data folder's write lock and appends a line to the run log `_moneypenny/journal.jsonl`; when that line cannot be written the change stands and the result carries a `warning:` line (a `warnings` list in JSON). Bad arguments, unknown subjects and unreadable data come back as tool results flagged as errors, with a message the session can act on; the server does not exit.
 
 | Tool | Arguments | Returns |
 |---|---|---|
@@ -74,6 +76,10 @@ All tools are read-only except `ack_finding`, `sheet_write`, `sheet_review`, `in
 | `inbox_pull` | `from`, `keep_duplicates`, `dry_run` | Moves new files directly in the drop folders the person set up with `moneypenny intake drop-init` (command line only; there is no tool for it) into the inbox (see `crates/moneypenny-intake/README.md`, "Pull"); `from` only picks one of them, any other folder, and a folder whose marker does not match the configuration, is refused. More files than `[intake] max_files` (50): nothing moves. `dry_run: true` lists what would be moved, set aside and skipped and changes nothing. Counts and one line per file moved |
 | `inbox_note` | `file`, `note` | A run log note on an inbox file that could not be read or filed; the file stays, the digest shows it |
 | `digest` | `since` (`last` or a date), `as_of`; or `mark_read` with `until` | The digest (see `crates/moneypenny-intake/README.md`, "Digest"): needs you, filed since the last read digest, waiting, and the cut-off line `read_until: <position>-<check>` with the number of sheets filed since the last read up to it; under 2,500 characters. JSON: `{"digest": {..., "read_until", "covers_filed", "newest_entry"}}`, cut like the text (`total` and `filed_total` keep the counts). `mark_read: true` with `until` (that cut-off) marks that digest read, only after the person saw it, and answers with a confirmation (`marked_read_until`, `filed`, `warnings` in JSON); without `until` it refuses |
+| `index_guide` | | How to index a file that is not a fact sheet: the procedure, the entry fields and an example, under 3,000 characters (`docs/INDEX.md`) |
+| `index_todo` | `root`, `limit` (40), `verify` | The coverage line (`index: N of M files covered, S stale, O orphans`), counts per root and state, the filed originals left to their sheets, the next files (stale first, then unindexed) grouped by folder with size and extension, what the walk could not see (links, unreadable or too deep folders, files outside the roots), orphan entries, leftover temporary files and entry problems. A file that was only touched is hashed and its entry's stamps refreshed. `verify` reads and hashes every indexed file (in a cloud folder this downloads online-only files) |
+| `index_check` | `draft` | The verdict `index_write` will reach, without writing: field errors and limits, scope, whether the file exists, whether an entry is replaced, vocabulary notes. JSON: `can_write`, `exit_code`, `check` |
+| `index_write` | `draft` | Writes `_moneypenny/index/<path>.md` (a folder: `<folder>/_folder.md`) with `sha256`, `size`, `modified` and `indexed` added, under the write lock, through a temporary file and a rename; replaces an older entry of the same path; the described file is only read |
 
 Every tool also takes `format` (`text` or `json`). Dates are `YYYY-MM-DD`. Unknown argument names are rejected with the name in the message. String arguments are limited to 256 characters (`note`: 500, `draft`: 20,000); list arguments to 20 entries of 256 characters (for `originals` the same 20 the CLI allows). A longer one is a tool error that names the argument and its length but does not repeat the value.
 
