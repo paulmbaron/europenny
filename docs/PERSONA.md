@@ -36,6 +36,7 @@ roles:
     counterparty: Vermietung Lindenhof GbR
     since: 2023-04-01       # optional
     status: active          # active, ended, planned, dormant
+    area: wohnen            # the vault, or a named area outside the vaults; follow-ups are shown only there
     subjects: [lease-lindenhof]          # subject keys of sheets and entries
     open_first: wohnen/LEDGER.md         # the one file to read for this role, optional
     expectations:
@@ -92,12 +93,15 @@ Templates are wrong at the edges (a graduated rent, employee shares, a dormant p
 ## How the three purposes are served
 **1. Onboarding.** `persona_propose` reads the bank series, the sheets and the index and proposes roles by rule, each with its evidence ("monthly 900.00 to a private person, purpose Miete: tenant"). No model call. The session confirms the roles with the person in a short conversation, using the pack's `ask` questions, at most six. Then it hunts per role with the pack's `look_for` lists: the data folder first, then the places the person named for onboarding (`[onboarding] places = [...]` in the configuration, read-only, outside the data folder: a documents folder, a cloud folder, downloads), then mail per counterparty when mail is connected, then one question to the person. What it finds goes through the intake (a formal document) or the index (anything else), and the expectation gets its state.
 
-**2. A new chat.** `overview` opens with the persona: the brief, then one line per active role with its instance, the figure that matters (the winning fact of the role's main subject) and what is live (the next deadline or the newest open item). A few hundred tokens. A session that reads only this already behaves sensibly.
+**2. A new chat.** `overview` opens with the persona: the brief, then one line per active role with its instance and its standing figure (the winning fact of the role's main subject). A few hundred tokens. A session that reads only this already behaves sensibly.
+
+The part that is in every chat says who the person is and holds no follow-ups. The first user corrected a single page after one day: someone doing tax research does not want to be reminded of job follow-ups. So the persona is cut in two. The overview (brief and role lines) is everywhere. Everything that asks something of the person (open papers, open questions, points worth raising, records to repair) belongs to a role, each role belongs to an area (a vault, or a named area outside the vaults), and it is shown only when that area is the topic: on the role card, on the cards of the role's subjects, and in `overview` called with `area`. `overview` without `area` lists deadlines as before, because a date is a fact about the calendar; it lists no follow-ups.
 
 A tool that has to be called is a tool that is sometimes not called, so the brief must not depend on a call. The server composes its instructions at start from the persona: the brief and one line per active role, names of roles and counterparties only, no amounts, capped at 1,500 characters. A client loads server instructions into every chat in which the server is connected, so the top-level idea of the person is there before the first message. `setup` also writes the same block, between markers it owns, into the person's standing instructions file when they agree, for chats in which the server is not connected. Amounts, dates and what is live stay behind `overview`, which reads them fresh.
 
 **3. Natural flow.** The role card (`persona` with `role`) carries at most two "worth raising" lines, chosen by rule: an expected paper in state `open` whose usual month is now or whose absence blocks a live deadline, a stale or differing record on the role's subject, a deadline inside the window. The engagement rules are part of the server instructions and the skill:
-- raise at most one such point in a conversation, and only when the role is the topic or a date makes it timely;
+- raise at most one such point in a conversation, and only when its area is the topic; a point from another area is never raised, however timely, unless the person asks what is open;
+- keep the persona current, in the same turn: when the person states a fact or a decision, a paper arrives or a question is answered, record it (`expectation_set`, or `persona_write` for a role that starts, ends or changes its counterparty). The server instructions say this in every chat, so upkeep does not depend on the person's own instruction file;
 - say it the way an assistant would, with the reason it matters to the person;
 - record the answer at once (`expectation_set`): `asked` with the date and the person's words, or `on_file`, `not_applicable`, `declined`;
 - never list gaps unasked, and never ask twice. An expectation in state `asked`, `not_applicable` or `declined` is not raised again unless the person brings it up.
