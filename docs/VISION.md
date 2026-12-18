@@ -1,0 +1,43 @@
+# moneypenny: vision
+
+Status: draft, to be confirmed by the maintainer. Once confirmed, only the maintainer changes this file.
+
+This is the document every contribution refers to and every review checks against. `docs/ARCHITECTURE.md` says how the tool is built; this file says what it is for and what it must never become. Where the two disagree, this file wins and the other is corrected.
+
+## In one sentence
+The memory of a personal assistant for one person's papers and money: it knows who the person is, where every paper is and what it says, so that any AI session starts from there and not from zero.
+
+## The picture
+A good personal assistant does not start from documents. They start from the person. This person rents a flat, so there is a lease, a rent that leaves the account every month and a utility statement once a year. This person has a job, so there is a contract, a payslip and a tax certificate in February. Everything else hangs off these few simple basics, and whatever cannot be traced back to them does not belong in the tool.
+
+The assistant is on the person's side. They know what was decided and do not reopen it, remember what was already asked and do not ask twice, and bring something up when it fits the conversation, with the reason it matters.
+
+moneypenny gives an AI session that footing. The session does the reading, the thinking and the talking. The tool keeps, checks and finds.
+
+## Principles
+Each principle ends with the question a reviewer asks of a change.
+
+1. **The person first.** Roles, then the subjects under each role, then the papers and facts under each subject. *Does the change hang off a role or a subject the person would recognise, or does it add a structure of its own?*
+2. **Contribution costs nothing.** A photo, a dropped file or a sentence in a chat is the whole effort. Nobody learns a schema or fills in a form. *What does the person have to do, know or remember for this to work?*
+3. **The session reads, the tool checks and keeps.** The tool makes no model call and understands no document. Whatever a session can read can go in: a statement from any bank in any format, a photographed letter, a mail. The tool does not need to know the format; it needs to be able to check the result. *Does the change put understanding into the tool where a check would do? Does it let a session store something the tool cannot check?*
+4. **Every fact has a source and a firmness.** Stated by the document, stated by the person, or estimated, in that order. A value that cannot be read is unknown, never guessed. Contradictions are shown, not accumulated, and for money the bank decides. *Can every value this change shows be traced to a file and a level? What happens when two sources disagree?*
+5. **Silence means checked.** When the tool reports nothing, nothing was found. What it could not check (bank data that ends, pages nobody read, folders nobody indexed) it says. *Is there a case where this output is quiet because data is missing?*
+6. **Present without being called.** The top-level picture of the person is in every session before the first message. A tool that has to be called is sometimes not called. It stays small: a few hundred tokens. *Does a new chat have this without a call, and what does it cost in a chat about something else?*
+7. **It speaks when it fits.** Follow-ups belong to their area and appear only there: someone doing tax research is not reminded of job matters. One point at a time, never a gap list unasked, never a question twice, never a decision reopened. *Could this change make a session raise one area's matter in another's conversation, or ask what was already answered?*
+8. **Sessions keep it current.** When the person states a fact or a decision, a paper arrives or a question is answered, the session records it in the same turn. The server says so in every chat; upkeep does not depend on the person's own setup. *When the person says something new, where does it end up, and what tells the session to put it there?*
+9. **The person's own files, on their own machine.** Plain markdown in their folder, readable without the tool, versioned with git. Offline by default. No account, no telemetry. This repository never holds personal data. *Would the data still be usable if the tool vanished tomorrow?*
+10. **Papers are never harmed.** Originals are not modified. Nothing outside the tool's own folder is deleted, moved or overwritten, and every command that removes something has a dry run. *Can this change delete, move or overwrite a file the person owns, on any path, through any link?*
+11. **A first-time user gets the same.** Nothing a new person receives may depend on what an earlier user set up by hand. Country knowledge lives in packs; the plumbing is general. *How does a new person with another bank, in another country, get this in their first ten minutes?*
+12. **Small and plain.** Rust only, few dependencies, plain text output with a structured twin. A simple concept carried through beats a feature. *Which principle does this serve, and what could be removed instead?*
+
+## What it is not
+- Not an advisor. Advice, judgement and conversation are the session's work.
+- Not accounting or budgeting software, and not a document management system with its own viewer.
+- Not a service. Nothing is hosted, nothing phones home.
+- Not an agent of the person towards others. It never sends, pays, cancels or signs.
+- Not a health record. For health it keeps invoices, insurer letters and where the papers are, and nothing clinical.
+
+## How to use this file
+- **Contributing:** say in the change which principle it serves. A change that serves none is a feature looking for a reason.
+- **Reviewing:** ask the twelve questions. A change that fails one is reworked, or the vision is changed first, in its own commit, by the maintainer, with the reason.
+- **Measuring:** the acceptance cases in `docs/ARCHITECTURE.md` are real situations in which the first user was let down. A change is worth making when it would have helped there, and when the second user gets it without asking.
