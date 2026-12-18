@@ -20,6 +20,7 @@ The first user is one person in Germany. The design keeps the plumbing general a
 | Sources | Connectors: inbox folder (photos, PDFs), bank CSV profiles, mail (IMAP, Microsoft Graph, Gmail) | Photo intake is first-class: in Germany much of the paperwork arrives on paper |
 | Evidence | One immutable record per source item: content hash, kind, origin, date, pointer to the original | Originals are never modified |
 | Facts | `subject.key = value` with unit, level and evidence pointer | Stored as fact sheets: markdown with YAML frontmatter, one per document, reviewable in git |
+| Persona | The person's roles (tenant, employee, car lessee, ...), the subjects under each role and the papers a person in that role normally holds, each with a state | The frame a session starts from; it stores no facts of its own. See `docs/PERSONA.md` |
 | Index | One entry per file or folder that is not a fact sheet: what it is, its subjects, the facts and deadlines it states, bound to the file by a hash | The first place a session asks; see `docs/INDEX.md`. Checked facts beat indexed ones |
 | Subjects | A relationship or affair: employer, lease, insurance policy, subscription, utility, bank account, tax year | The subject card is what the session reads |
 | Books | Normalized bank transactions, recurring series, findings; Beancount export for rustledger | Derived store in SQLite |
@@ -74,6 +75,7 @@ The yardstick while building: would this have helped the first user? Each case b
 5. A lease settlement claimed 15 rents were paid. The bank store must be able to answer how many bookings went to that counterparty and their sum.
 6. A cancellation deadline was missed. `moneypenny facts deadlines` must list what is due within a window and what is overdue.
 7. Eight everyday questions were answered once with the tools and once with plain file search, and file search won on coverage: 3 sheets against about 600 files, one deadline found where the files held twelve. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
+8. A session told the person that no lease was on file and advised on a dispute with the landlord from memory. The lease lay as two photos in an old folder outside the data folder. Starting from the role "tenant", the lease is an expected paper: the hunt finds it, or the person is asked once and the answer is recorded. Details in `docs/PERSONA.md`.
 
 Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real two-year history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (1.00 several times, then 34.99), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
 
