@@ -20,6 +20,7 @@ The first user is one person in Germany. The design keeps the plumbing general a
 | Sources | Connectors: inbox folder (photos, PDFs), bank CSV profiles, mail (IMAP, Microsoft Graph, Gmail) | Photo intake is first-class: in Germany much of the paperwork arrives on paper |
 | Evidence | One immutable record per source item: content hash, kind, origin, date, pointer to the original | Originals are never modified |
 | Facts | `subject.key = value` with unit, level and evidence pointer | Stored as fact sheets: markdown with YAML frontmatter, one per document, reviewable in git |
+| Index | One entry per file or folder that is not a fact sheet: what it is, its subjects, the facts and deadlines it states, bound to the file by a hash | The first place a session asks; see `docs/INDEX.md`. Checked facts beat indexed ones |
 | Subjects | A relationship or affair: employer, lease, insurance policy, subscription, utility, bank account, tax year | The subject card is what the session reads |
 | Books | Normalized bank transactions, recurring series, findings; Beancount export for rustledger | Derived store in SQLite |
 | Access | CLI and an MCP server | Tools: list subjects, get subject card, search evidence, deadlines, open items, transactions |
@@ -46,6 +47,7 @@ The model provider sits behind a trait. The person brings their own key.
   eingang/                    inbox for photos, PDFs, saved mails
   <vault>/akten/<id>.md       fact sheets, originals next to them or referenced
   _moneypenny/OPEN-ITEMS.md       deadlines and open items across vaults
+  _moneypenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
   _moneypenny/moneypenny.toml         configuration
   _moneypenny/moneypenny.db           derived store, never committed
 ```
@@ -57,7 +59,7 @@ The model provider sits behind a trait. The person brings their own key.
 | `moneypenny-bank` | M1 | Import bank CSV through profiles, store transactions, detect recurring series, produce findings |
 | `moneypenny-cli` | M1 | The `moneypenny` binary |
 | `moneypenny-mcp` | M2 | MCP server over facts, subjects and books |
-| `moneypenny-index` | M4 | Embedding index over document bodies and mail, next to the keyword search in `moneypenny-mcp` |
+| `moneypenny-index` | later | Embedding index over document bodies and mail, next to the keyword search in `moneypenny-mcp`. Not the index of `docs/INDEX.md`, which lives in `moneypenny-facts` and `moneypenny-intake` and needs no model |
 | `moneypenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; a provider trait for unattended runs comes later |
 | `moneypenny-mail` | M4 | Mail connectors and the T0/T1 triage |
 | `moneypenny-pack-de` | M4 | German pack |
@@ -71,6 +73,7 @@ The yardstick while building: would this have helped the first user? Each case b
 4. Notes said a contract ends on the 16th and the provider's letter says the 17th. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
 5. A lease settlement claimed 15 rents were paid. The bank store must be able to answer how many bookings went to that counterparty and their sum.
 6. A cancellation deadline was missed. `moneypenny facts deadlines` must list what is due within a window and what is overdue.
+7. Eight everyday questions were answered once with the tools and once with plain file search, and file search won on coverage: 3 sheets against about 600 files, one deadline found where the files held twelve. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
 
 Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real two-year history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (1.00 several times, then 34.99), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
 
