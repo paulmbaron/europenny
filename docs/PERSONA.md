@@ -94,6 +94,8 @@ Templates are wrong at the edges (a graduated rent, employee shares, a dormant p
 
 **2. A new chat.** `overview` opens with the persona: the brief, then one line per active role with its instance, the figure that matters (the winning fact of the role's main subject) and what is live (the next deadline or the newest open item). A few hundred tokens. A session that reads only this already behaves sensibly.
 
+A tool that has to be called is a tool that is sometimes not called, so the brief must not depend on a call. The server composes its instructions at start from the persona: the brief and one line per active role, names of roles and counterparties only, no amounts, capped at 1,500 characters. A client loads server instructions into every chat in which the server is connected, so the top-level idea of the person is there before the first message. `setup` also writes the same block, between markers it owns, into the person's standing instructions file when they agree, for chats in which the server is not connected. Amounts, dates and what is live stay behind `overview`, which reads them fresh.
+
 **3. Natural flow.** The role card (`persona` with `role`) carries at most two "worth raising" lines, chosen by rule: an expected paper in state `open` whose usual month is now or whose absence blocks a live deadline, a stale or differing record on the role's subject, a deadline inside the window. The engagement rules are part of the server instructions and the skill:
 - raise at most one such point in a conversation, and only when the role is the topic or a date makes it timely;
 - say it the way an assistant would, with the reason it matters to the person;
