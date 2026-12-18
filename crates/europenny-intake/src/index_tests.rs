@@ -11,11 +11,13 @@ use europenny_facts::{Config, IndexBase, MAX_ENTRY_BYTES, Severity};
 use crate::config::IntakeConfig;
 use crate::error::IntakeError;
 use crate::index_scope::{
-    EntryChecker, EntryState, IndexScope, IndexState, TodoOptions, coverage, index_todo,
+    EntryChecker, EntryState, IndexScope, IndexState, TodoOptions, coverage, coverage_fingerprint,
+    index_todo,
 };
 use crate::index_write::{PruneOptions, check_entry, prune_index, write_entry};
 use crate::journal::read_journal;
-use crate::testutil::{data_copy, draft, tree_digest};
+use crate::testutil::{data_copy, draft, tree_digest, tree_digest_all};
+use europenny_facts::Unchecked;
 
 fn apply() -> PruneOptions {
     PruneOptions {
@@ -127,6 +129,7 @@ fn the_fixture_folder_has_known_counts_and_one_orphan() {
             root: Some("auto"),
             limit: 2,
             verify: false,
+            report_only: false,
         },
     )
     .unwrap();
@@ -199,7 +202,58 @@ fn write_then_a_change_marks_the_entry_stale_and_a_touch_heals() {
         let cov = coverage(&cfg, &scope, &index(&cfg), false).unwrap();
         assert_eq!(cov.unchanged_by_hash, [LEDGER]);
         assert_eq!(state_of(&cfg, LEDGER, false), IndexState::Indexed);
+        // Report only: nothing written, no lock taken, and no file read:
+        // the touched file counts as changed by size or time.
+        let digest = tree_digest_all(root);
+        let report = index_todo(
+            &cfg,
+            &TodoOptions {
+                report_only: true,
+                ..TodoOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tree_digest_all(root), digest);
+        assert!(report.report_only && report.restamped.is_empty());
+        assert!(report.not_restamped.is_empty());
+        assert_eq!(report.changed_by_stamp, [LEDGER]);
+        assert_eq!(report.total.stale, 1);
+        assert!(
+            report
+                .headline()
+                .contains(", 1 stale (1 changed by size or time, not read), "),
+            "{}",
+            report.headline()
+        );
+        assert!(
+            report
+                .render_text()
+                .contains("changed since indexing by size or time; not read (report only)"),
+            "{}",
+            report.render_text()
+        );
+        assert!(
+            report
+                .render_text()
+                .contains("(by size and time only; no file read)")
+        );
+        // With verify it reads, and the stamps still stay as they are.
+        let verified = index_todo(
+            &cfg,
+            &TodoOptions {
+                report_only: true,
+                verify: true,
+                ..TodoOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(tree_digest_all(root), digest);
+        assert_eq!(verified.not_restamped, [LEDGER]);
+        assert!(verified.changed_by_stamp.is_empty() && verified.total.stale == 0);
         let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+        assert!(!todo.report_only && todo.not_restamped.is_empty());
+        assert!(todo.changed_by_stamp.is_empty());
+        assert_eq!(todo.total, verified.total);
         assert_eq!(todo.restamped, [LEDGER], "{}", todo.render_text());
         assert!(todo.render_text().contains("time stamps refreshed"));
         let cov = coverage(&cfg, &scope, &index(&cfg), false).unwrap();
@@ -325,6 +379,9 @@ fn single_entries_are_checked_on_their_own() {
     let checker = EntryChecker::new(&cfg).unwrap();
     let ledger = idx.get(LEDGER).unwrap();
     let folder = idx.get("auto/recherche/").unwrap();
+    let same = EntryChecker::with_base(&cfg, &cfg.load_base().unwrap()).unwrap();
+    assert_eq!(same.state(&idx, ledger), EntryState::Unchanged);
+    assert_eq!(same.state(&idx, folder), EntryState::Unchanged);
     assert_eq!(checker.state(&idx, ledger), EntryState::Unchanged);
     assert_eq!(checker.state(&idx, folder), EntryState::Unchanged);
     assert_eq!(ledger.issue, None);
@@ -348,6 +405,99 @@ fn single_entries_are_checked_on_their_own() {
     let scope = IndexScope::load(&cfg).unwrap();
     let cov = coverage(&cfg, &scope, &idx, false).unwrap();
     assert_eq!(cov.out_of_scope, ["auto/recherche/"]);
+}
+
+/// A path that is now of the other kind is unchecked, not changed.
+#[test]
+fn the_other_kind_is_unchecked_not_changed() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
+    write_entry(&cfg, &draft("index-recherche.md")).unwrap();
+    let idx = index(&cfg);
+    std::fs::remove_file(root.join(LEDGER)).unwrap();
+    std::fs::create_dir(root.join(LEDGER)).unwrap();
+    let checker = EntryChecker::new(&cfg).unwrap();
+    assert_eq!(
+        checker.state(&idx, idx.get(LEDGER).unwrap()),
+        EntryState::Unchecked(Unchecked::NotAFile)
+    );
+    let recherche = root.join("auto/recherche");
+    std::fs::remove_dir_all(&recherche).unwrap();
+    std::fs::write(&recherche, "now a file\n").unwrap();
+    assert_eq!(
+        checker.state(&idx, idx.get("auto/recherche/").unwrap()),
+        EntryState::Unchecked(Unchecked::NotAFolder)
+    );
+    assert_eq!(
+        EntryState::Unchecked(Unchecked::NotAFile).as_str(),
+        "unchecked"
+    );
+}
+
+/// A file behind a linked folder on its path is never checked through the
+/// link: the walk does not enter links, and neither does the check.
+#[test]
+fn a_link_anywhere_on_the_path_leaves_the_entry_unchecked() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
+    let idx = index(&cfg);
+    // The top folder `auto` becomes a link to a real folder with the same
+    // content, inside the test's temporary folder.
+    let real = tmp.path().join("auto-real");
+    std::fs::rename(root.join("auto"), &real).unwrap();
+    if !dir_link(&root.join("auto"), &real) {
+        eprintln!("no folder link can be made here; skipped");
+        return;
+    }
+    assert!(
+        crate::safety::is_link(&root.join("auto")),
+        "the link was made"
+    );
+    assert!(
+        root.join(LEDGER).is_file(),
+        "the file is reachable through it"
+    );
+    let checker = EntryChecker::new(&cfg).unwrap();
+    assert_eq!(
+        checker.state(&idx, idx.get(LEDGER).unwrap()),
+        EntryState::Unchecked(Unchecked::BehindLink)
+    );
+    // The walk agrees: the link is not observable, and the headline says so.
+    let todo = index_todo(
+        &cfg,
+        &TodoOptions {
+            report_only: true,
+            ..TodoOptions::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        todo.headline().contains("not observable ("),
+        "{}",
+        todo.headline()
+    );
+}
+
+/// The fingerprint changes with any name, size or time below the roots,
+/// and with the index; reading changes nothing.
+#[test]
+fn the_coverage_fingerprint_is_cheap_and_moves_with_the_files() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    let a = coverage_fingerprint(&cfg).unwrap();
+    let digest = tree_digest_all(root);
+    assert_eq!(coverage_fingerprint(&cfg).unwrap(), a);
+    assert_eq!(tree_digest_all(root), digest);
+    touch(&root.join(LEDGER), -7200);
+    let b = coverage_fingerprint(&cfg).unwrap();
+    assert_ne!(a, b);
+    write_entry(&cfg, &draft("index-car-ledger.md")).unwrap();
+    assert_ne!(coverage_fingerprint(&cfg).unwrap(), b);
 }
 
 /// Every refused draft leaves the folder exactly as it was.

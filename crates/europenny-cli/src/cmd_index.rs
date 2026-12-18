@@ -7,14 +7,15 @@
 use std::io::Read as _;
 use std::path::PathBuf;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_facts::Config;
 use europenny_intake::{
     DEFAULT_TODO_LIMIT, INDEX_GUIDE, IntakeConfig, IntakeError, PruneOptions, TodoOptions,
     check_entry, index_todo, prune_index, write_entry,
 };
-use serde_json::json;
+use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, call_tool};
+use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
 #[command(
@@ -68,6 +69,39 @@ enum Cmd {
         /// (downloads online-only cloud files)
         #[arg(long)]
         verify: bool,
+        /// Report only: refresh no stamps, take no lock, write no run log line,
+        /// read no file (a size or time that differs from the stamps counts as
+        /// changed) unless --verify
+        #[arg(long)]
+        report_only: bool,
+    },
+    /// The index entries: counts per root, or the entries a filter selects
+    /// (path, kind, title, date, state); --path shows one whole entry.
+    /// Reads only.
+    Files {
+        #[command(flatten)]
+        common: Common,
+        /// Only entries in this folder (a root or deeper)
+        #[arg(long)]
+        folder: Option<String>,
+        /// Only entries of this subject
+        #[arg(long)]
+        subject: Option<String>,
+        /// Only entries of this kind
+        #[arg(long)]
+        kind: Option<String>,
+        /// Only entries whose path, title, summary, subjects or facts hold this text
+        #[arg(long)]
+        query: Option<String>,
+        /// One entry in full, by the path of its file
+        #[arg(long)]
+        path: Option<String>,
+        /// Most entries listed
+        #[arg(long)]
+        limit: Option<usize>,
+        /// Entries to skip (paging)
+        #[arg(long)]
+        offset: Option<usize>,
     },
     /// Check an entry draft; writes nothing (exit 0 clean, 1 warnings, 2 not writable).
     Check {
@@ -109,6 +143,38 @@ fn intake_cfg(c: &Common) -> IntakeConfig {
         .with_facts(facts)
 }
 
+/// Run the MCP `files` tool, so the CLI and the server give the same text
+/// and JSON.
+fn files_via_tool(c: &Common, mut args: Map<String, Value>) -> Result<()> {
+    let mut settings = Settings::new(&c.data);
+    settings.sheets_dir = c.sheets_dir.clone();
+    settings.user_aliases = c.user_alias.clone();
+    settings.inbox_dir = c.inbox.clone();
+    let cache = BankCache::new();
+    let run = ServerRun::new();
+    let ctx = Ctx {
+        settings: &settings,
+        today: chrono::Local::now().date_naive(),
+        now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        cache: &cache,
+        run: &run,
+    };
+    if c.json {
+        args.insert("format".into(), json!("json"));
+    }
+    let out = call_tool(&ctx, "files", Some(&args));
+    if out.is_error {
+        bail!("{}", out.text.trim_end());
+    }
+    if c.json {
+        let v: Value = serde_json::from_str(&out.text)?;
+        print_json(&v)?;
+    } else {
+        print!("{}", out.text);
+    }
+    Ok(())
+}
+
 fn read_draft(arg: &str) -> Result<String> {
     if arg == "-" {
         let mut s = String::new();
@@ -141,6 +207,7 @@ fn exec(cli: Cli) -> Result<i32> {
             root,
             limit,
             verify,
+            report_only,
         } => {
             let todo = index_todo(
                 &intake_cfg(&common),
@@ -148,6 +215,7 @@ fn exec(cli: Cli) -> Result<i32> {
                     root: root.as_deref(),
                     limit,
                     verify,
+                    report_only,
                 },
             )?;
             if common.json {
@@ -155,6 +223,36 @@ fn exec(cli: Cli) -> Result<i32> {
             } else {
                 print!("{}", todo.render_text());
             }
+            Ok(0)
+        }
+        Cmd::Files {
+            common,
+            folder,
+            subject,
+            kind,
+            query,
+            path,
+            limit,
+            offset,
+        } => {
+            let mut args = Map::new();
+            for (k, v) in [
+                ("folder", folder),
+                ("subject", subject),
+                ("kind", kind),
+                ("query", query),
+                ("path", path),
+            ] {
+                if let Some(v) = v {
+                    args.insert(k.into(), json!(v));
+                }
+            }
+            for (k, v) in [("limit", limit), ("offset", offset)] {
+                if let Some(v) = v {
+                    args.insert(k.into(), json!(v));
+                }
+            }
+            files_via_tool(&common, args)?;
             Ok(0)
         }
         Cmd::Check { common, draft } => {
@@ -282,6 +380,28 @@ mod tests {
             data.join("_europenny/index/auto/CAR-LEDGER.md.md")
                 .is_file()
         );
+        // Reading: the files list, one entry, and the report-only todo,
+        // which changes nothing.
+        let entry = data.join("_europenny/index/auto/CAR-LEDGER.md.md");
+        let written = std::fs::read(&entry).unwrap();
+        assert_eq!(run_args(&["files", "--data", &d]), 0);
+        assert_eq!(
+            run_args(&[
+                "files", "--data", &d, "--folder", "auto", "--kind", "ledger", "--limit", "1",
+                "--json"
+            ]),
+            0
+        );
+        assert_eq!(
+            run_args(&["files", "--data", &d, "--path", "auto/CAR-LEDGER.md"]),
+            0
+        );
+        assert_eq!(
+            run_args(&["files", "--data", &d, "--path", "auto/none.md"]),
+            2
+        );
+        assert_eq!(run_args(&["todo", "--data", &d, "--report-only"]), 0);
+        assert_eq!(std::fs::read(&entry).unwrap(), written);
         // A refused draft: exit 2, nothing written.
         let bad = tmp.path().join("bad.md");
         std::fs::write(

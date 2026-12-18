@@ -478,17 +478,19 @@ pub(crate) fn subject_suggest(ctx: &Ctx<'_>, a: SuggestArgs) -> Result<String, S
     let bank = card::bank_input(ctx);
     let (series, bank_state): (Vec<(europenny_intake::PayeeSeries, SeriesView)>, &str) = match &bank
     {
-        BankInput::Open(data) => {
+        BankInput::Open(data, acks) => {
             let det = data.detection();
             let as_of = bank_date(ctx.today).ok();
+            // Nothing due after the series' data ends is shown as lapsed.
+            let horizon = as_of.map(|d| data.horizon(d, acks));
             let found = payee_series(&det.series, &data.txns, cp, &refs);
             let views = found
                 .into_iter()
                 .filter_map(|p| {
-                    det.series
-                        .iter()
-                        .find(|s| s.id == p.series_id)
-                        .map(|s| (p, SeriesView::of(s, as_of)))
+                    det.series.iter().find(|s| s.id == p.series_id).map(|s| {
+                        let end = horizon.as_ref().and_then(|h| h.series_end(&s.id));
+                        (p, SeriesView::of_with(s, as_of, end))
+                    })
                 })
                 .collect();
             (views, "checked")
@@ -559,7 +561,7 @@ fn draft_payments(
     as_of: chrono::NaiveDate,
 ) -> Option<(String, Value)> {
     let sheet = check.sheet.as_ref()?;
-    let resolved = card::resolve(&check.base, &sheet.subject).ok()?;
+    let resolved = card::resolve(&check.base, &sheet.subject, &[]).ok()?;
     // The card names facts by their canonical key; the draft may write aliases.
     let mine: Vec<String> = sheet
         .facts
@@ -570,7 +572,12 @@ fn draft_payments(
     if !pays.iter().any(|p| mine.contains(&p.key)) {
         return None;
     }
-    let view = card::assemble(resolved, as_of, &card::bank_input(ctx));
+    let view = card::assemble(
+        resolved,
+        europenny_facts::IndexPicture::default(),
+        as_of,
+        &card::bank_input(ctx),
+    );
     let mut text = String::new();
     view.render_bank(&mut text);
     let json = serde_json::to_value(&view.bank).unwrap_or(Value::Null);
@@ -1258,6 +1265,7 @@ mod tests {
             "index_todo",
             "index_check",
             "index_write",
+            "files",
         ];
         want.sort_unstable();
         assert_eq!(listed, want);

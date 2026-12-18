@@ -20,6 +20,7 @@ use europenny_facts::{
     Entry, EntryFile, Finding, INDEX_DIR, IndexBase, entry_location, one_line, sha256_file,
     sha256_hex,
 };
+use europenny_facts::{FactBase, Unchecked};
 use serde::{Deserialize, Serialize};
 
 use crate::config::IntakeConfig;
@@ -415,6 +416,20 @@ impl ScopeFile {
 }
 
 /// Why the walk could not see a part of the data folder.
+/// A gap reason in a few words, for the coverage headline.
+fn gap_short(reason: &str) -> &'static str {
+    match reason {
+        "link" => "links not followed",
+        "unreadable" => "unreadable",
+        "too_deep" => "too deep",
+        "hidden_attribute" => "hidden",
+        "top_level_file" => "at the top level",
+        "outside_roots" => "folders outside the roots",
+        "unreached_entry" => "indexed but not reached",
+        _ => "other",
+    }
+}
+
 const GAP_REASONS: [(&str, &str); 7] = [
     ("link", "links and junctions (never followed)"),
     ("unreadable", "files or folders that could not be read"),
@@ -451,12 +466,14 @@ impl Walk {
 
 /// Every file a sheet lists under `originals`, relative to the data folder.
 pub(crate) fn filed_originals(cfg: &IntakeConfig) -> Result<BTreeSet<String>, IntakeError> {
-    let base = cfg.load_base()?;
-    Ok(base
-        .sheets()
+    Ok(originals_of(&cfg.load_base()?))
+}
+
+fn originals_of(base: &FactBase) -> BTreeSet<String> {
+    base.sheets()
         .iter()
         .flat_map(|s| s.originals.iter().map(|o| o.file.clone()))
-        .collect())
+        .collect()
 }
 
 /// Walk every root and the open items file. Links, hidden names, sheets
@@ -690,6 +707,10 @@ pub struct Coverage {
     /// Entries whose file is unchanged though its time or size stamp is
     /// not: content checked by hash; `index todo` refreshes their stamps.
     pub unchanged_by_hash: Vec<String>,
+    /// Entries whose file's size or time differs from the stamps and that
+    /// were not read (report only): counted stale, as changed since
+    /// indexing by size or time.
+    pub changed_by_stamp: Vec<String>,
     /// Whether every file entry was checked by content hash (`--verify`).
     pub verified: bool,
     #[serde(skip)]
@@ -721,31 +742,58 @@ enum FileCheck {
     /// Size or time differ, the content hash is the one stamped.
     SameContent,
     Changed,
+    /// Size or time differ from the stamps; the file was not read
+    /// ([`Hashing::Never`]).
+    ByStamp,
+    /// The file could not be read to hash it.
+    Unreadable,
+}
+
+/// When a file entry's file is read and hashed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Hashing {
+    /// When size or time differ from the stamps (or lie within
+    /// [`NEAR_SECS`] of the write).
+    Changed,
+    /// Always (`--verify`).
+    Always,
+    /// Never: a size or time that differs is reported as such, unread
+    /// (report-only runs, which must not download cloud files again and
+    /// again).
+    Never,
 }
 
 /// The file entry `e` against its file `f`: size and modification time
 /// equal to the stamps means unchanged; otherwise, or with `verify`, the
 /// file is hashed (one file) and compared with `sha256`.
-fn file_check(e: &Entry, f: &ScopeFile, abs: &Path, verify: bool) -> FileCheck {
+fn file_check(e: &Entry, f: &ScopeFile, abs: &Path, hashing: Hashing) -> FileCheck {
     // A modification this close to the write may have happened during it,
     // in the same second as the stamp: such a file is always hashed.
     let near = match (e.modified, e.indexed) {
         (Some(m), Some(i)) => (m - i).num_seconds().abs() <= NEAR_SECS,
         _ => true,
     };
-    let quick = !near && e.size == Some(f.size) && e.modified.is_some() && e.modified == f.modified;
-    if quick && !verify {
-        return FileCheck::Same;
+    let stamps = e.size == Some(f.size) && e.modified.is_some() && e.modified == f.modified;
+    let quick = !near && stamps;
+    if e.sha256.is_none() {
+        // Nothing to compare with: counts as stale.
+        return FileCheck::Changed;
     }
-    match (&e.sha256, sha256_file(abs)) {
-        (Some(want), Ok(got)) if *want == got => {
-            if quick {
-                FileCheck::Same
-            } else {
-                FileCheck::SameContent
-            }
-        }
-        _ => FileCheck::Changed,
+    match hashing {
+        // Unread, equal stamps are trusted even within the near window.
+        Hashing::Never if stamps => return FileCheck::Same,
+        Hashing::Never => return FileCheck::ByStamp,
+        Hashing::Changed if quick => return FileCheck::Same,
+        _ => {}
+    }
+    let Some(want) = &e.sha256 else {
+        return FileCheck::Changed;
+    };
+    match sha256_file(abs) {
+        Ok(got) if *want == got && quick => FileCheck::Same,
+        Ok(got) if *want == got => FileCheck::SameContent,
+        Ok(_) => FileCheck::Changed,
+        Err(_) => FileCheck::Unreadable,
     }
 }
 
@@ -833,6 +881,22 @@ pub fn coverage(
     index: &IndexBase,
     verify: bool,
 ) -> Result<Coverage, IntakeError> {
+    let hashing = if verify {
+        Hashing::Always
+    } else {
+        Hashing::Changed
+    };
+    coverage_with(cfg, scope, index, hashing)
+}
+
+/// [`coverage`] with the hashing rule given.
+pub(crate) fn coverage_with(
+    cfg: &IntakeConfig,
+    scope: &IndexScope,
+    index: &IndexBase,
+    hashing: Hashing,
+) -> Result<Coverage, IntakeError> {
+    let verify = hashing == Hashing::Always;
     let root = cfg.require_data()?;
     let walk = walk_scope(root, scope, &filed_originals(cfg)?);
     let files = &walk.files;
@@ -852,11 +916,15 @@ pub fn coverage(
     }
     let mut stale_entries: Vec<String> = Vec::new();
     let mut unchanged_by_hash: Vec<String> = Vec::new();
+    let mut changed_by_stamp: Vec<String> = Vec::new();
     let mut restamp: Vec<Restamp> = Vec::new();
     let mut out: Vec<FileStatus> = Vec::with_capacity(files.len());
     for f in files {
         let (state, entry) = if let Some(e) = index.get(&f.path) {
-            let check = file_check(e, f, &abs_of(root, &f.path), verify);
+            let check = file_check(e, f, &abs_of(root, &f.path), hashing);
+            if check == FileCheck::ByStamp {
+                changed_by_stamp.push(e.path.clone());
+            }
             if check == FileCheck::SameContent {
                 unchanged_by_hash.push(e.path.clone());
                 restamp.push(Restamp {
@@ -867,7 +935,11 @@ pub fn coverage(
                     modified: f.modified,
                 });
             }
-            let state = if check == FileCheck::Changed {
+            // Not read, or not readable: not known to be unchanged.
+            let state = if matches!(
+                check,
+                FileCheck::Changed | FileCheck::ByStamp | FileCheck::Unreadable
+            ) {
                 stale_entries.push(e.path.clone());
                 IndexState::Stale
             } else if e.skip.is_some() {
@@ -944,6 +1016,7 @@ pub fn coverage(
         gaps,
         filed_originals: walk.filed_originals,
         unchanged_by_hash,
+        changed_by_stamp,
         verified: verify,
         restamp,
     })
@@ -957,12 +1030,15 @@ pub fn coverage(
 pub enum EntryState {
     /// The file (or the files a folder entry covers) is as the entry says.
     Unchanged,
-    /// It changed since the entry was written, or cannot be compared.
+    /// It changed since the entry was written.
     Changed,
     /// The file or folder is gone.
     Gone,
     /// The file exists but is no longer in the index scope.
     OutOfScope,
+    /// It could not be compared: behind a link, unreadable, or of the
+    /// other kind (a folder where a file was indexed).
+    Unchecked(Unchecked),
 }
 
 impl EntryState {
@@ -972,6 +1048,7 @@ impl EntryState {
             EntryState::Changed => "changed",
             EntryState::Gone => "gone",
             EntryState::OutOfScope => "out_of_scope",
+            EntryState::Unchecked(_) => "unchecked",
         }
     }
 }
@@ -995,24 +1072,35 @@ impl EntryChecker {
         })
     }
 
+    /// [`Self::new`] with the sheets already loaded, so they are not read
+    /// again.
+    pub fn with_base(cfg: &IntakeConfig, base: &FactBase) -> Result<Self, IntakeError> {
+        Ok(EntryChecker {
+            root: cfg.require_data()?.to_path_buf(),
+            scope: IndexScope::load(cfg)?,
+            originals: originals_of(base),
+        })
+    }
+
     /// The state of `entry`'s file: size and time as stamped, else its
     /// content hash; for a folder entry, the listing of the files it covers.
+    ///
+    /// Every folder on the path and the file itself are looked at without
+    /// following links: a link anywhere on the path makes the entry
+    /// `unchecked (behind a link)`, as the walk does not enter links either.
+    /// A path that cannot be read is `unchecked`, never `changed`.
     pub fn state(&self, index: &IndexBase, entry: &Entry) -> EntryState {
         let abs = abs_of(&self.root, &entry.path);
-        let meta = match std::fs::symlink_metadata(&abs) {
+        let meta = match path_meta(&self.root, &entry.path) {
             Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return EntryState::Gone,
-            Err(_) => return EntryState::Changed,
+            Err(state) => return state,
         };
         if self.scope.refusal(&entry.path).is_some() {
             return EntryState::OutOfScope;
         }
-        if meta.file_type().is_symlink() {
-            return EntryState::Changed;
-        }
         if entry.is_folder() {
             if !meta.is_dir() {
-                return EntryState::Changed;
+                return EntryState::Unchecked(Unchecked::NotAFolder);
             }
             let rel = entry.path.trim_end_matches('/');
             let depth = rel.split('/').count() - 1;
@@ -1027,14 +1115,37 @@ impl EntryChecker {
             };
         }
         if !meta.is_file() {
-            return EntryState::Changed;
+            return EntryState::Unchecked(Unchecked::NotAFile);
         }
         let f = ScopeFile::of(entry.path.clone(), &meta);
-        match file_check(entry, &f, &abs, false) {
+        match file_check(entry, &f, &abs, Hashing::Changed) {
             FileCheck::Changed => EntryState::Changed,
+            FileCheck::Unreadable => EntryState::Unchecked(Unchecked::Unreadable),
             _ => EntryState::Unchanged,
         }
     }
+}
+
+/// The metadata of `rel` below `root`, looked at one name at a time without
+/// following links. `Err` carries the state that ends the check: `gone`
+/// when a name is not found, `unchecked` for a link or junction on the way
+/// (or the file itself) and for anything that cannot be read.
+fn path_meta(root: &Path, rel: &str) -> Result<std::fs::Metadata, EntryState> {
+    let mut p = root.to_path_buf();
+    let mut last = None;
+    for name in rel.trim_end_matches('/').split('/') {
+        p.push(name);
+        let m = match std::fs::symlink_metadata(&p) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(EntryState::Gone),
+            Err(_) => return Err(EntryState::Unchecked(Unchecked::Unreadable)),
+        };
+        if m.file_type().is_symlink() {
+            return Err(EntryState::Unchecked(Unchecked::BehindLink));
+        }
+        last = Some(m);
+    }
+    last.ok_or(EntryState::Unchecked(Unchecked::Unreadable))
 }
 
 /// What `index todo` is asked for.
@@ -1046,6 +1157,9 @@ pub struct TodoOptions<'a> {
     pub limit: usize,
     /// Hash every indexed file instead of trusting size and time.
     pub verify: bool,
+    /// Report only: refresh no stamps, take no lock, write no run log line.
+    /// Entries whose file was only touched are named in `not_restamped`.
+    pub report_only: bool,
 }
 
 /// One file `index todo` names.
@@ -1098,6 +1212,14 @@ pub struct IndexTodo {
     /// Entries whose stamps were refreshed: the file was touched but its
     /// content is the one indexed.
     pub restamped: Vec<String>,
+    /// With `report_only` and `verify`: entries whose file was only touched
+    /// (content unchanged) and whose stamps were left as they are.
+    pub not_restamped: Vec<String>,
+    /// With `report_only`: entries whose file's size or time differs from
+    /// the stamps, not read; counted stale.
+    pub changed_by_stamp: Vec<String>,
+    /// True when the run wrote nothing (`report_only`).
+    pub report_only: bool,
     /// Entries that did not load or have errors and warnings.
     pub problems: Vec<Finding>,
     pub verified: bool,
@@ -1115,7 +1237,8 @@ fn ext_of(path: &str) -> String {
 
 /// What is left to index in the data folder. Entries whose file was only
 /// touched (same content) get their stamps refreshed, under the write lock
-/// when it is free at once; otherwise that waits for the next run.
+/// when it is free at once; otherwise that waits for the next run. With
+/// `report_only` nothing is written and no lock is taken.
 pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTodo, IntakeError> {
     let root_dir = cfg.require_data()?;
     let scope = IndexScope::load(cfg)?;
@@ -1130,10 +1253,19 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
         )]));
     }
     let index = IndexBase::load(root_dir, &cfg.facts)?;
-    let cov = coverage(cfg, &scope, &index, opts.verify)?;
+    // Report only reads no file unless asked to verify.
+    let hashing = match (opts.verify, opts.report_only) {
+        (true, _) => Hashing::Always,
+        (false, true) => Hashing::Never,
+        (false, false) => Hashing::Changed,
+    };
+    let cov = coverage_with(cfg, &scope, &index, hashing)?;
     let mut warnings: Vec<String> = Vec::new();
     let mut restamped: Vec<String> = Vec::new();
-    if !cov.restamp.is_empty() {
+    let mut not_restamped: Vec<String> = Vec::new();
+    if opts.report_only {
+        not_restamped = cov.restamp.iter().map(|r| r.path.clone()).collect();
+    } else if !cov.restamp.is_empty() {
         match crate::lock::WriteLock::acquire_within(root_dir, None, Duration::ZERO) {
             Ok(lock) => {
                 let (done, w) =
@@ -1218,6 +1350,13 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
         filed_originals: cov.filed_originals,
         leftovers: index.leftovers().to_vec(),
         restamped,
+        not_restamped,
+        changed_by_stamp: cov
+            .changed_by_stamp
+            .into_iter()
+            .filter(|p| in_root(p))
+            .collect(),
+        report_only: opts.report_only,
         problems: index.issues().to_vec(),
         verified: cov.verified,
         warnings,
@@ -1226,19 +1365,100 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
     })
 }
 
+/// A cheap fingerprint of what a report-only `index todo` looks at: the
+/// index (its own fingerprint), the index settings, the open items file,
+/// and every name below the other top-level folders of the data folder
+/// with its size and modification time. No file is read and no link is
+/// followed, so it costs one listing of the folders. Equal fingerprints
+/// mean the report-only coverage has not changed.
+pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
+    fn stamp(p: &Path, rel: &str, out: &mut String) -> Option<std::fs::Metadata> {
+        let m = std::fs::symlink_metadata(p).ok()?;
+        let time = m
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map_or(0, |d| d.as_nanos());
+        let _ = writeln!(
+            out,
+            "{rel}\t{}\t{time}\t{}",
+            m.len(),
+            m.file_type().is_symlink()
+        );
+        Some(m)
+    }
+    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut String) {
+        let Ok(read) = std::fs::read_dir(dir) else {
+            let _ = writeln!(out, "{rel}\tunreadable");
+            return;
+        };
+        let mut items: Vec<(String, PathBuf)> = read
+            .filter_map(Result::ok)
+            .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+            .collect();
+        items.sort();
+        for (name, path) in items {
+            if depth == 0 && name == "_europenny" {
+                continue;
+            }
+            let r = format!("{rel}/{name}");
+            if let Some(m) = stamp(&path, &r, out)
+                && m.is_dir()
+                && !m.file_type().is_symlink()
+                && depth <= MAX_WALK_DEPTH
+            {
+                walk(&path, &r, depth + 1, out);
+            }
+        }
+    }
+    let root = cfg.require_data()?;
+    let mut out = europenny_facts::index_fingerprint(root);
+    out.push('\n');
+    for rel in [CONFIG_FILE, OPEN_ITEMS] {
+        stamp(&abs_of(root, rel), rel, &mut out);
+    }
+    walk(root, "", 0, &mut out);
+    Ok(sha256_hex(out.as_bytes()))
+}
+
 /// Most entries of a list in the text of `index todo`.
 const LISTED: usize = 10;
 
 impl IndexTodo {
-    /// The coverage line, as `overview` will show it.
+    /// The coverage line, as `overview` shows it: covered of observed
+    /// files, stale (and how many of them only by size or time, unread),
+    /// orphans, then what could not be observed, by reason, and entries
+    /// that did not load.
     pub fn headline(&self) -> String {
-        format!(
-            "index: {} of {} files covered, {} stale, {} orphans",
+        let by_stamp = match self.changed_by_stamp.len() {
+            0 => String::new(),
+            n => format!(" ({n} changed by size or time, not read)"),
+        };
+        let mut s = format!(
+            "index: {} of {} files covered, {} stale{by_stamp}, {} orphans",
             self.total.with_entry(),
             self.total.files,
             self.total.stale,
             self.orphans.len()
-        )
+        );
+        let unseen: usize = self.not_covered.iter().map(|g| g.count).sum();
+        if unseen > 0 {
+            let parts: Vec<String> = self
+                .not_covered
+                .iter()
+                .map(|g| format!("{} {}", g.count, gap_short(&g.reason)))
+                .collect();
+            let _ = write!(s, ", and {unseen} not observable ({})", parts.join(", "));
+        }
+        let failed = self
+            .problems
+            .iter()
+            .filter(|f| f.severity == europenny_facts::Severity::Error)
+            .count();
+        if failed > 0 {
+            let _ = write!(s, "; {failed} index problems (see index_todo)");
+        }
+        s
     }
 
     pub fn render_text(&self) -> String {
@@ -1278,6 +1498,8 @@ impl IndexTodo {
             t.unindexed,
             if self.verified {
                 " (every indexed file read and hashed)"
+            } else if self.report_only {
+                " (by size and time only; no file read)"
             } else {
                 " (by size and time, hashed where they differ; --verify reads every indexed file, which downloads online-only cloud files)"
             }
@@ -1294,6 +1516,20 @@ impl IndexTodo {
                 s,
                 "{} entries had their time stamps refreshed: the file was touched, its content is unchanged",
                 self.restamped.len()
+            );
+        }
+        if !self.not_restamped.is_empty() {
+            let _ = writeln!(
+                s,
+                "{} entries were touched but their content is unchanged; their time stamps were left as they are (report only)",
+                self.not_restamped.len()
+            );
+        }
+        if !self.changed_by_stamp.is_empty() {
+            let _ = writeln!(
+                s,
+                "{} entries changed since indexing by size or time; not read (report only), so a merely touched file counts here too; index todo without report only reads them",
+                self.changed_by_stamp.len()
             );
         }
         if self.next.is_empty() {

@@ -1,5 +1,13 @@
-//! Keyword search across fact sheets and bank bookings (payee, purpose,
-//! category).
+//! Keyword search across fact sheets, bank bookings (payee, purpose,
+//! category) and index entries (path, title, summary, subjects, fact keys
+//! and values, deadlines). Each hit names its origin: `sheet` (checked),
+//! `index` (read by a session, not checked) or `bank`.
+//!
+//! An index hit (`index <path> [subjects]: snippet`) whose best line is a
+//! fact reads it against the subject's checked card: `(same value as
+//! <sheet>)`, or `(differs from the checked <value> in <sheet>)`, which is
+//! not current. A stale, gone or out-of-scope entry says so and is not
+//! current. On a full tie index hits rank after sheets and payees.
 //!
 //! Case-insensitive, with umlauts folded both ways (`ä` and `ae`, `ö` and
 //! `oe`, `ü` and `ue`, `ß` and `ss` match each other). Every query word must
@@ -28,7 +36,10 @@
 use std::collections::{BTreeMap, HashMap};
 
 use europenny_bank::Transaction;
-use europenny_facts::{FactBase, FindingKind, Sheet, Status};
+use europenny_facts::{
+    CardFact, Entry, EntryMark, FactBase, FindingKind, IndexBase, Sheet, Status, SubjectCard,
+    values_agree,
+};
 use serde::Serialize;
 
 use crate::card::{level_note_tag, value_with_unit};
@@ -36,6 +47,8 @@ use crate::text::{fold, money, one_line, short};
 
 /// Longest snippet.
 const SNIPPET_CHARS: usize = 120;
+/// Longest `where` of an entry fact in a snippet.
+const WHERE_CHARS: usize = 40;
 
 /// Longest purpose or category sample in a bank hit.
 const SAMPLE_CHARS: usize = 50;
@@ -43,10 +56,16 @@ const SAMPLE_CHARS: usize = 50;
 /// One search hit.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub(crate) struct Hit {
-    /// `sheet` or `payee`.
+    /// `sheet`, `payee` or `file` (an index entry).
     pub kind: &'static str,
-    /// The subject (sheets) or the payee name.
+    /// Where the hit comes from: `sheet` (checked), `index` (read by a
+    /// session, not checked) or `bank`.
+    pub origin: &'static str,
+    /// The subject (sheets), the payee name or the described file's path.
     pub name: String,
+    /// The subjects an index entry names (index hits only).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subjects: Vec<String>,
     /// The sheet id (sheets only).
     pub sheet: Option<String>,
     /// Document date or latest booking date.
@@ -224,7 +243,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
         });
     }
     let plain = |text: String| Line {
-        shown: text.clone(),
+        shown: short(&text, SNIPPET_CHARS),
         searched: text,
         current: !superseded,
     };
@@ -242,7 +261,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
     let title = format!("{} ({})", s.title, s.counterparty);
     lines.push(Line {
         searched: format!("{title} {}", s.subject),
-        shown: title,
+        shown: short(&title, SNIPPET_CHARS),
         current: !superseded,
     });
     for part in s.body.split(['\n', '\r']).filter(|l| !l.trim().is_empty()) {
@@ -279,7 +298,7 @@ fn sheet_hit(
     let (shown, current) = lines
         .get(best)
         .map_or((short(&s.title, SNIPPET_CHARS), true), |l| {
-            (short(&l.shown, SNIPPET_CHARS + 60), l.current)
+            (l.shown.clone(), l.current)
         });
     let mut snippet = shown;
     if !s.reviewed.is_reviewed() {
@@ -287,7 +306,9 @@ fn sheet_hit(
     }
     Some(Hit {
         kind: "sheet",
+        origin: "sheet",
         name: s.subject.clone(),
+        subjects: Vec::new(),
         sheet: Some(s.id.clone()),
         date: s.doc_date.map(|d| d.to_string()),
         hits,
@@ -328,7 +349,9 @@ fn payee_hits(txns: &[Transaction], words: &[String]) -> Vec<Hit> {
                     .max_by_key(|t| (t.booking_date, t.id.as_str()))?;
                 return Some(Hit {
                     kind: "payee",
+                    origin: "bank",
                     name: one_line(payee),
+                    subjects: Vec::new(),
                     sheet: None,
                     date: Some(last.booking_date.to_string()),
                     hits: words.len(),
@@ -465,7 +488,9 @@ fn purpose_hit(
     };
     Some(Hit {
         kind: "payee",
+        origin: "bank",
         name,
+        subjects: Vec::new(),
         sheet: None,
         date: Some(newest.booking_date.to_string()),
         hits: words.len(),
@@ -486,10 +511,220 @@ fn plural_bookings(n: usize) -> String {
     }
 }
 
-/// Ranked hits, at most `limit`, and the total number of matching items.
+/// The index side of a search: the entries and how each compares with its
+/// file (asked only for entries that match).
+pub(crate) struct IndexInput<'a> {
+    pub index: &'a IndexBase,
+    pub mark: &'a dyn Fn(&Entry) -> EntryMark,
+}
+
+/// The checked value of `(subject, key)` on the subject's card, the key
+/// read through the vocabulary's aliases; `None` when no sheet gives it.
+struct CheckedValues<'a> {
+    fb: &'a FactBase,
+    cards: HashMap<String, Option<SubjectCard>>,
+}
+
+impl CheckedValues<'_> {
+    fn get(&mut self, subject: &str, key: &str) -> Option<&CardFact> {
+        let fb = self.fb;
+        let card = self
+            .cards
+            .entry(subject.to_string())
+            .or_insert_with(|| fb.card(subject).ok().filter(|c| !c.sheets.is_empty()))
+            .as_ref()?;
+        let canonical = fb
+            .vocabulary()
+            .canonical_key(key, card.subject_type.as_deref());
+        card.facts.iter().find(|f| f.key == canonical)
+    }
+}
+
+/// The lines of an index entry, most specific first: facts (each read
+/// against the checked card: `(same value as <sheet>)`, or `(differs from
+/// the checked <value> in <sheet>)` and not current), deadlines, `title
+/// (kind)` searched with the path and the subjects, the summary and body
+/// lines. A stale, gone or out-of-scope entry has no current line.
+fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> Vec<Line> {
+    let fresh = mark == EntryMark::Current;
+    let mut lines = Vec::new();
+    for f in &e.facts {
+        let fact = &f.fact;
+        let unit = fact
+            .unit
+            .as_deref()
+            .map(|u| format!(" {u}"))
+            .unwrap_or_default();
+        let at = f
+            .location
+            .as_deref()
+            .map(|w| format!(" (where: {})", short(w, WHERE_CHARS)))
+            .unwrap_or_default();
+        let text = format!("{} = {}{unit}", fact.key, fact.value);
+        let mut current = fresh;
+        let tag = match f.subject.as_deref().and_then(|s| checked.get(s, &fact.key)) {
+            Some(c) if fact.value.is_unknown() || c.value.is_unknown() => String::new(),
+            Some(c)
+                if values_agree(
+                    &fact.value,
+                    fact.unit.as_deref(),
+                    &c.value,
+                    c.unit.as_deref(),
+                ) =>
+            {
+                format!(" (same value as {})", c.sheet)
+            }
+            Some(c) => {
+                current = false;
+                format!(
+                    " (differs from the checked {} in {})",
+                    value_with_unit(&c.value, c.unit.as_deref()),
+                    c.sheet
+                )
+            }
+            None => String::new(),
+        };
+        let level = level_note_tag(fact.level, None);
+        lines.push(Line {
+            shown: format!("{}{level}{at}{tag}", short(&text, SNIPPET_CHARS)),
+            searched: format!(
+                "{text} {} {}",
+                fact.note.as_deref().unwrap_or_default(),
+                f.location.as_deref().unwrap_or_default()
+            ),
+            current,
+        });
+    }
+    let plain = |text: String| Line {
+        shown: short(&text, SNIPPET_CHARS),
+        searched: text,
+        current: fresh,
+    };
+    for d in &e.deadlines {
+        let action = d
+            .deadline
+            .action
+            .as_deref()
+            .map(|a| format!(" - {a}"))
+            .unwrap_or_default();
+        lines.push(plain(format!(
+            "{} {}{action}",
+            d.deadline.date, d.deadline.what
+        )));
+    }
+    let subjects: Vec<&str> = e.all_subjects().into_iter().collect();
+    lines.push(Line {
+        searched: format!("{} {} {} {}", e.title, e.kind, e.path, subjects.join(" ")),
+        shown: short(&format!("{} ({})", e.title, e.kind), SNIPPET_CHARS),
+        current: fresh,
+    });
+    for part in e
+        .summary
+        .split(['\n', '\r'])
+        .chain(e.body.split(['\n', '\r']))
+        .filter(|l| !l.trim().is_empty())
+    {
+        lines.push(plain(part.trim().to_string()));
+    }
+    lines
+}
+
+fn entry_hit(
+    e: &Entry,
+    mark: &dyn Fn(&Entry) -> EntryMark,
+    checked: &mut CheckedValues<'_>,
+    words: &[String],
+) -> Option<Hit> {
+    // A cheap test first: the marks read the file system.
+    let rough = fold(&format!(
+        "{} {} {} {} {} {} {}",
+        e.path,
+        e.title,
+        e.kind,
+        e.summary,
+        e.body,
+        e.all_subjects().into_iter().collect::<Vec<_>>().join(" "),
+        e.facts
+            .iter()
+            .map(|f| format!(
+                "{} {} {} {} {}",
+                f.fact.key,
+                f.fact.value,
+                f.fact.unit.as_deref().unwrap_or_default(),
+                f.fact.note.as_deref().unwrap_or_default(),
+                f.location.as_deref().unwrap_or_default()
+            ))
+            .chain(e.deadlines.iter().map(|d| format!(
+                "{} {} {}",
+                d.deadline.date,
+                d.deadline.what,
+                d.deadline.action.as_deref().unwrap_or_default()
+            )))
+            .collect::<Vec<_>>()
+            .join(" ")
+    ));
+    if !words.iter().all(|w| rough.contains(w.as_str())) {
+        return None;
+    }
+    let m = mark(e);
+    let lines = entry_lines(e, m, checked);
+    let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
+    let all = folded.join("\n");
+    if !words.iter().all(|w| all.contains(w.as_str())) {
+        return None;
+    }
+    let hits = words.iter().map(|w| count(&all, w)).sum();
+    let best = folded
+        .iter()
+        .enumerate()
+        .max_by_key(|(i, l)| {
+            (
+                words.iter().filter(|w| l.contains(w.as_str())).count(),
+                lines.get(*i).is_some_and(|x| x.current),
+                std::cmp::Reverse(*i),
+            )
+        })
+        .map_or(0, |(i, _)| i);
+    let (shown, current) = lines.get(best).map_or(
+        (short(&e.title, SNIPPET_CHARS), m == EntryMark::Current),
+        |l| (l.shown.clone(), l.current),
+    );
+    let mut snippet = shown;
+    if m != EntryMark::Current {
+        let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" [{}]", m.as_str()));
+    }
+    Some(Hit {
+        kind: "file",
+        origin: "index",
+        name: e.path.clone(),
+        subjects: e.all_subjects().into_iter().map(str::to_string).collect(),
+        sheet: None,
+        date: e.doc_date.map(|d| d.to_string()),
+        hits,
+        snippet,
+        current,
+        exact: false,
+    })
+}
+
+/// Ranked hits over sheets and bookings, at most `limit`, and the total
+/// number of matching items.
 pub(crate) fn search(
     fb: &FactBase,
     txns: &[Transaction],
+    words: &[String],
+    limit: usize,
+) -> (Vec<Hit>, usize) {
+    search_all(fb, txns, None, words, limit)
+}
+
+/// Ranked hits over sheets, bookings and index entries (`index`), at most
+/// `limit`, and the total number of matching items. Index hits rank with
+/// the others; on a full tie they come after sheets and payees.
+pub(crate) fn search_all(
+    fb: &FactBase,
+    txns: &[Transaction],
+    index: Option<IndexInput<'_>>,
     words: &[String],
     limit: usize,
 ) -> (Vec<Hit>, usize) {
@@ -503,12 +738,26 @@ pub(crate) fn search(
         .filter_map(|s| sheet_hit(s, &states, words))
         .collect();
     hits.extend(payee_hits(txns, words));
+    if let Some(i) = index {
+        let mut checked = CheckedValues {
+            fb,
+            cards: HashMap::new(),
+        };
+        hits.extend(
+            i.index
+                .entries()
+                .iter()
+                .filter_map(|e| entry_hit(e, i.mark, &mut checked, words)),
+        );
+    }
+    let indexed = |h: &Hit| h.origin == "index";
     hits.sort_by(|a, b| {
         b.current
             .cmp(&a.current)
             .then_with(|| b.hits.cmp(&a.hits))
             .then_with(|| b.date.cmp(&a.date))
             .then_with(|| b.exact.cmp(&a.exact))
+            .then_with(|| indexed(a).cmp(&indexed(b)))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.sheet.cmp(&b.sheet))
     });
@@ -518,11 +767,20 @@ pub(crate) fn search(
 }
 
 impl Hit {
-    /// One line: `sheet [subject] id: snippet` or `payee Name: snippet`.
+    /// One line: `sheet [subject] id: snippet`, `payee Name: snippet` or
+    /// `index <path> [subjects]: snippet`.
     pub(crate) fn render_line(&self) -> String {
-        match &self.sheet {
-            Some(id) => format!("sheet [{}] {id}: {}", self.name, self.snippet),
-            None => format!("payee {}: {}", self.name, self.snippet),
+        match (&self.sheet, self.kind) {
+            (Some(id), _) => format!("sheet [{}] {id}: {}", self.name, self.snippet),
+            (None, "file") => {
+                let subjects = if self.subjects.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", self.subjects.join(", "))
+                };
+                format!("index {}{subjects}: {}", self.name, self.snippet)
+            }
+            (None, _) => format!("payee {}: {}", self.name, self.snippet),
         }
     }
 }
@@ -960,5 +1218,34 @@ mod tests {
         let (_, total) = search(&fb, &[], &query_words("Straße strasse"), 8);
         assert_eq!(total, 0);
         assert_eq!(query_words("Größe"), ["groesse"]);
+    }
+
+    /// A long value and a long `where` are shortened; the `differs` tag and
+    /// the mark after them are always whole.
+    #[test]
+    fn a_snippet_cuts_the_text_never_the_tag() {
+        let (fb, _) = data();
+        let long = "x".repeat(300);
+        let text = format!(
+            "---\npath: auto/LONG.md\nkind: note\ntitle: Long\nsummary: S.\nsubjects: [lease-4711]\nfacts:\n  - {{key: monthly_rate, value: 999.99 {long}, level: user, where: \"{long}\"}}\n---\n"
+        );
+        let parsed = europenny_facts::parse_entry(&text, None, &europenny_facts::Config::default());
+        let e = parsed
+            .entry
+            .unwrap_or_else(|| panic!("{:?}", parsed.issues));
+        let mut checked = CheckedValues {
+            fb: &fb,
+            cards: HashMap::new(),
+        };
+        let mark = |_: &Entry| EntryMark::Unchecked(europenny_facts::Unchecked::BehindLink);
+        let hit = entry_hit(&e, &mark, &mut checked, &query_words("monthly_rate")).unwrap();
+        assert!(
+            hit.snippet.contains("(differs from the checked ")
+                && hit.snippet.ends_with(") [unchecked (behind a link)]"),
+            "{}",
+            hit.snippet
+        );
+        assert!(hit.snippet.chars().count() < 400, "{}", hit.snippet);
+        assert!(!hit.current);
     }
 }

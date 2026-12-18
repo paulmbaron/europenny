@@ -29,6 +29,7 @@ mod check;
 pub mod edit;
 mod hash;
 pub mod index;
+pub mod index_card;
 pub mod matching;
 mod model;
 mod parse;
@@ -48,6 +49,10 @@ pub use index::{
     STAMP_BYTES, STAMP_FIELDS, STANDARD_KINDS, TMP_SUFFIX, entry_location, entry_target,
     entry_vocab_findings, index_dir_in_place, index_fingerprint, index_root_problem, parse_entry,
     stamp_fields_given,
+};
+pub use index_card::{
+    EntryMark, IndexDeadline, IndexDiffers, IndexDue, IndexFile, IndexPicture, IndexedFact,
+    IndexedSide, Unchecked, values_agree,
 };
 pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Scope, Sheet, Status, Value};
 pub use parse::{

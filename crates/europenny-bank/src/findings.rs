@@ -108,7 +108,7 @@
 //! change therefore covers the changes up to then; a further change shows
 //! the finding again.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -735,9 +735,20 @@ pub struct DataHorizon {
     pub unchecked_count: usize,
     /// The first [`UNCHECKED_LISTED`] of them, oldest first.
     pub unchecked: Vec<UncheckedPayment>,
+    /// The horizon of every detected series, by series id: the newest
+    /// booking its payments can be checked against (see the module docs),
+    /// never after `as_of`. Left out of JSON.
+    #[serde(skip)]
+    pub series_ends: BTreeMap<String, Date>,
 }
 
 impl DataHorizon {
+    /// The horizon of the series `series_id`: nothing due (plus grace) on or
+    /// after it can be checked. `None` for a series not detected here.
+    pub fn series_end(&self, series_id: &str) -> Option<Date> {
+        self.series_ends.get(series_id).copied()
+    }
+
     /// One line for the reader when expected payments cannot be checked, for
     /// example "bank data ends 2026-12-02; 2 payments expected since then
     /// cannot be checked."; `None` when there are none.
@@ -830,12 +841,18 @@ fn horizon_from(
     let unchecked_since = unchecked.iter().map(|u| u.data_ends).min();
     let unchecked_count = unchecked.len();
     unchecked.truncate(UNCHECKED_LISTED);
+    let series_ends = detection
+        .series
+        .iter()
+        .map(|s| (s.id.clone(), known.horizon(s, as_of).0))
+        .collect();
     DataHorizon {
         as_of,
         data_ends: known.store,
         unchecked_since,
         unchecked_count,
         unchecked,
+        series_ends,
     }
 }
 
@@ -2261,6 +2278,17 @@ mod tests {
         assert_eq!(missing(&txns), 0);
         let h = data_horizon(&txns, as_of, &cfg);
         assert_eq!(h.data_ends, Some(date("2026-12-17")));
+        // Each series' own horizon: the debits end with account A.
+        assert!(!h.series_ends.is_empty());
+        assert!(
+            h.series_ends
+                .keys()
+                .all(|id| h.series_end(id) == Some(date("2026-12-02"))),
+            "{:?}",
+            h.series_ends
+        );
+        assert_eq!(h.series_end("no-such-series"), None);
+        assert!(!serde_json::to_string(&h).unwrap().contains("series_ends"));
         assert_eq!(
             h.line().as_deref(),
             Some(

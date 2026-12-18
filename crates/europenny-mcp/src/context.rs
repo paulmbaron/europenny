@@ -14,6 +14,7 @@ use europenny_bank::{
     Transaction, data_horizon_with, detect_series, findings_with,
 };
 use europenny_facts::{Config, FactBase, IndexBase, index_fingerprint};
+use europenny_intake::IndexTodo;
 
 /// Where the data lives and how sheets are read. Fixed for the server's lifetime.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -113,6 +114,8 @@ pub struct ServerRun {
     sheet_writes: AtomicUsize,
     index_writes: AtomicUsize,
     index: IndexCache,
+    /// The report-only coverage, keyed on `coverage_fingerprint`.
+    coverage: Mutex<Option<(String, Arc<IndexTodo>)>>,
 }
 
 impl ServerRun {
@@ -163,6 +166,23 @@ impl ServerRun {
     /// The cache of the loaded index.
     pub fn index_cache(&self) -> &IndexCache {
         &self.index
+    }
+
+    /// The coverage for `key` from this run's cache, else `load`ed and kept.
+    pub(crate) fn coverage(
+        &self,
+        key: &str,
+        load: impl FnOnce() -> Result<IndexTodo, String>,
+    ) -> Result<Arc<IndexTodo>, String> {
+        let mut slot = lock(&self.coverage);
+        if let Some((k, todo)) = slot.as_ref()
+            && k == key
+        {
+            return Ok(Arc::clone(todo));
+        }
+        let todo = Arc::new(load()?);
+        *slot = Some((key.to_string(), Arc::clone(&todo)));
+        Ok(todo)
     }
 
     /// Index entries written in this run so far.
@@ -416,7 +436,7 @@ impl Bank {
     }
 
     /// The acknowledgements in the store, read on every call.
-    fn acknowledgements(&self) -> Result<Vec<Acknowledgement>, String> {
+    pub(crate) fn acknowledgements(&self) -> Result<Vec<Acknowledgement>, String> {
         self.store
             .acknowledgements()
             .map_err(|e| format!("bank store: {e}"))

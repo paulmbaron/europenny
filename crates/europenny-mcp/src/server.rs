@@ -179,7 +179,7 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 24);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -201,23 +201,24 @@ mod tests {
             digest.annotations.as_ref().unwrap().destructive_hint,
             Some(false)
         );
-        // Read-only servers list 13: the six writing tools are hidden.
+        // Read-only servers list 15: the writing tools are hidden; index_todo
+        // is listed in its report-only form, as read-only.
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            23
+            24
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();
-        assert_eq!(listed.len(), 13);
+        assert_eq!(listed.len(), 15);
         assert!(
             listed
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
-        // Unattended servers list the 20 of the unattended run.
+        // Unattended servers list the 21 of the unattended run.
         settings.profile = crate::context::ToolProfile::Unattended;
-        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 20);
+        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 21);
         for (name, read_only) in [
             ("index_check", true),
             ("index_todo", false),

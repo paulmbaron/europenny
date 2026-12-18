@@ -401,6 +401,18 @@ pub fn other_currency() -> Case {
 
 /// A6: a series that stopped in May.
 pub fn lapsed() -> Case {
+    // The rent runs on the same account to 2026-11: the bank data reaches
+    // past the missed due dates, so the lapse can be told.
+    let mut txns = monthly(
+        "2025-12",
+        6,
+        5,
+        -990,
+        "Beispielblatt Verlag",
+        "DE00120000000000000012",
+        "Abo",
+    );
+    txns.extend(rent_txns());
     case(
         "A6 lapsed",
         card(
@@ -409,17 +421,18 @@ pub fn lapsed() -> Case {
             &[],
             vec![fact("monthly_fee", "9.90", "EUR")],
         ),
-        monthly(
-            "2025-12",
-            6,
-            5,
-            -990,
-            "Beispielblatt Verlag",
-            "DE00120000000000000012",
-            "Abo",
-        ),
+        txns,
         &[],
     )
+}
+
+/// A6 with the bank data ending with the newspaper's last booking: whether
+/// it lapsed cannot be told.
+pub fn lapsed_beyond_the_data() -> Case {
+    let mut c = lapsed();
+    c.name = "A6b data ends";
+    c.txns.retain(|t| t.payee == "Beispielblatt Verlag");
+    c
 }
 
 fn rent_txns() -> Vec<Transaction> {
@@ -828,6 +841,7 @@ pub fn all() -> Vec<Case> {
         yearly_fact(),
         other_currency(),
         lapsed(),
+        lapsed_beyond_the_data(),
         german_key(),
         no_payment_fact(),
         odd_value(),

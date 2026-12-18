@@ -59,13 +59,15 @@ fn outputs_stay_identical() {
     let gr = digest(tmp.path());
     eprintln!("fixtures {fx}\ngrown    {gr}");
     // Set when the outputs were last changed on purpose (round 5, before
-    // the speed work); a change here means an output changed.
+    // the speed work; the grown folder again in I2, where a card shows at
+    // most 8 deadlines and counts the rest); a change here means an output
+    // changed.
     assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
     assert_eq!(gr, GROWN_DIGEST, "grown folder");
 }
 
 const FIXTURES_DIGEST: &str = "c48930cb13e88aa357ef804010bbbf1b204cb5d2362c9567c56ef74f65043783";
-const GROWN_DIGEST: &str = "019b55b8b882c070fc70a3cd0a2cbd6e37caf8ca44c58598c6e0edbd20a1ae77";
+const GROWN_DIGEST: &str = "c7da72560076aa22b465f3bf2fa835426574cd9649321f6babeec13a159a5319";
 
 fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {
     let start = Instant::now();

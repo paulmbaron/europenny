@@ -2,18 +2,26 @@
 //!
 //! # Text format
 //! ```text
-//! <subject> | <counterparties> | refs: <key>=<value>, ...
+//! <subject> | <counterparties, or: no sheet; known from index entries only> | refs: <key>=<value>, ...
 //! <sheet id> [<date if it differs from the id>] [UNREVIEWED] [<status if not open>]:
 //!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)]
 //! ... <n> more facts (format json for all)
 //! other sheets: <ids of sheets that hold no current fact>
+//! indexed (read from files by a session; not checked, not compared with the bank):
+//!   <key>: <file> (<where>) says <value> <unit>[ [user]]; differs from the checked <value> <unit> (<sheet>)[ [stale]]
+//!   <key> = <value> <unit>[ [user]| [est: <note>]] [indexed: <file>, <where>[, stale]][ (<other file> says <value>)]
+//! ... <n> more indexed facts (format json for all)
+//! files (newest first):
+//!   <path> (<kind>, <date>): <first line of the summary>[ [stale]| [gone; <n> facts not shown]| [skip: <reason>]]
+//! ... <n> more files (format json for all)
 //! deadlines:
-//!   <date> <OVERDUE 14d|TODAY|in 6d>: <what> - <action>
+//!   <date> <OVERDUE 14d|TODAY|in 6d>: <what> - <action>[ [indexed: <file>[, stale]]]
 //! issues:
 //!   <severity> <sheet>: <message>
 //! bank (bookings to <date>):
 //!   <counterparty>: <cadence> <latest amount> <currency>[ (changed from <a> to <b> <currency> on <date>)], <who pays>, last <date>, next <date>[ (linked by <how>)]
 //!   <counterparty>: ..., <who pays>, no booking since <date> (was due <date>)
+//!   <counterparty>: ..., <who pays>, last <date>, next <date> (not checked: bank data ends <date>)
 //!     <check result>
 //!     [note: the subject is marked closed, but this payee last collected on <date>]
 //!   facts not compared: <key> (<reason>), ...
@@ -26,7 +34,18 @@
 //! (disputed facts and `unknown` values, always kept), facts at user or
 //! estimate level and facts that beat one, payment
 //! facts, dates, then the rest, each group by key; one line counts the
-//! facts left out. The JSON card always has all of them.
+//! facts left out. The JSON card always has all of them. Every other part
+//! gives way before any sheet fact, in this order: files first, then
+//! indexed facts, then deadlines (the latest first), then the `differs`
+//! lines. Each group has a cap of its own and every cut is counted on a
+//! line (`... N more deadlines, K of them overdue`). A line `index: not
+//! read: <reason>` under the head says the index could not be read; it is
+//! never cut.
+//!
+//! A series is shown as lapsed (`no booking since`) only when its bank data
+//! reaches past the due date plus grace, by the horizon the findings use
+//! (`DataHorizon::series_end`, closed accounts from the acknowledgements);
+//! otherwise the card says where the data ends and claims nothing.
 //!
 //! The amount change on a series line is shown while the `amount_change`
 //! finding would still be current (90 days); after that only the current
@@ -147,12 +166,13 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use europenny_bank::{
-    AmountKind, Cadence, Date, FindingsConfig, Initiator, Series, Transaction, normalize_iban,
+    Acknowledgement, AmountKind, Cadence, Date, FindingsConfig, Initiator, Series, Transaction,
+    normalize_iban,
 };
 use europenny_facts::matching::ref_tokens;
 use europenny_facts::{
-    Cadence as VocabCadence, CardFact, FactBase, FactsError, FindingKind, KeyKind, Level, Side,
-    Status, SubjectCard, Value, Vocabulary,
+    Cadence as VocabCadence, CardFact, EntryMark, FactBase, FactsError, FindingKind, IndexDiffers,
+    IndexPicture, KeyKind, Level, Side, Status, SubjectCard, Value, Vocabulary,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -177,6 +197,45 @@ const MAX_SERIES: usize = 5;
 pub(crate) const CARD_BUDGET: usize = 1600;
 /// Most similar payees named when no series is linked.
 const MAX_SIMILAR: usize = 2;
+/// Most `differs` lines on a text card.
+const MAX_CARD_DIFFERS: usize = 8;
+/// Most deadline lines on a text card (sheet and index together).
+const MAX_CARD_DEADLINES: usize = 8;
+/// Most indexed facts on a text card.
+const MAX_CARD_INDEXED: usize = 12;
+/// Most `files` lines on a text card.
+const MAX_CARD_FILES: usize = 8;
+/// Longest `what` or action of a deadline on a card.
+const DEADLINE_TEXT_CHARS: usize = 100;
+
+/// What a text card shows: the sheet facts marked, and how many lines of
+/// each other group; the rest is counted on a line.
+#[derive(Debug, Clone)]
+struct Shown {
+    facts: Vec<bool>,
+    differs: usize,
+    deadlines: usize,
+    idx: usize,
+    files: usize,
+}
+/// Longest summary line of a file on a card.
+const FILE_SUMMARY_CHARS: usize = 80;
+/// Longest `where` shown.
+const WHERE_CHARS: usize = 40;
+
+/// `[indexed: <file>, <where>, stale]`: where an indexed value comes from
+/// and, when its entry is not current, that it is stale, gone or out of
+/// scope.
+pub(crate) fn indexed_tag(file: &str, location: Option<&str>, mark: EntryMark) -> String {
+    let mut parts = vec![file.to_string()];
+    if let Some(w) = location.filter(|w| !w.trim().is_empty()) {
+        parts.push(short(w, WHERE_CHARS));
+    }
+    if mark != EntryMark::Current {
+        parts.push(mark.as_str().to_string());
+    }
+    format!("[indexed: {}]", parts.join(", "))
+}
 
 /// An open deadline with its timing.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -224,13 +283,27 @@ pub(crate) struct SeriesView {
     /// expects nothing more.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_due: Option<String>,
-    /// The next booking is overdue past the grace the findings use.
+    /// The next booking is overdue past the grace the findings use, and the
+    /// bank data reaches past that date.
     pub lapsed: bool,
+    /// Set when the next booking is overdue by the date but due (plus
+    /// grace) on or after the series' horizon: the bank data ends on this
+    /// date, so whether it was booked cannot be told.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_ends: Option<String>,
 }
 
 impl SeriesView {
-    /// The view of `s` as of `as_of`.
+    /// The view of `s` as of `as_of`, not knowing where the bank data ends.
     pub(crate) fn of(s: &Series, as_of: Option<Date>) -> SeriesView {
+        SeriesView::of_with(s, as_of, None)
+    }
+
+    /// The view of `s` as of `as_of`, with the series' horizon (from
+    /// [`europenny_bank::DataHorizon::series_end`]): a booking due (plus
+    /// grace) on or after it is never shown as lapsed; the view says where
+    /// the data ends instead.
+    pub(crate) fn of_with(s: &Series, as_of: Option<Date>, horizon: Option<Date>) -> SeriesView {
         let primaries: Vec<_> = s.primaries().collect();
         // A fixed amount is shown as last booked; a variable one as typical
         // (`~`), since no single booking stands for it.
@@ -257,7 +330,11 @@ impl SeriesView {
         } else {
             None
         };
-        let lapsed = as_of.is_some_and(|d| d > s.next_due.add_days(s.grace_days));
+        let late = s.next_due.add_days(s.grace_days);
+        let past = as_of.is_some_and(|d| d > late);
+        let checked = horizon.is_none_or(|h| late < h);
+        let lapsed = past && checked;
+        let data_ends = horizon.filter(|_| past && !checked).map(|h| h.to_string());
         SeriesView {
             series_id: s.id.clone(),
             counterparty: s.counterparty.clone(),
@@ -271,6 +348,7 @@ impl SeriesView {
             last_date: s.last_date.to_string(),
             next_due: Some(s.next_due.to_string()),
             lapsed,
+            data_ends,
         }
     }
 
@@ -308,6 +386,9 @@ impl SeriesView {
             let _ = write!(s, "no booking since {}", self.last_date);
         } else if let Some(next) = &self.next_due {
             let _ = write!(s, "last {}, next {next}", self.last_date);
+            if let Some(end) = &self.data_ends {
+                let _ = write!(s, " (not checked: bank data ends {end})");
+            }
         } else {
             let _ = write!(s, "last {}", self.last_date);
         }
@@ -453,6 +534,9 @@ pub(crate) struct UncheckedFact {
 pub(crate) enum BankSection {
     /// No store: nothing imported yet.
     NoStore { path: String },
+    /// The subject has no sheet: no counterparty or ref to link a series
+    /// by, and index facts are not compared with the bank.
+    NoSheet,
     /// The store exists but could not be read.
     Unavailable { error: String },
     /// Series linked to the subject and their checks.
@@ -479,6 +563,13 @@ pub(crate) struct CardView {
     /// Values a higher-level fact beat (a user note the letter contradicts).
     pub overridden: Vec<Overridden>,
     pub bank: BankSection,
+    /// What index entries hold for the subject, under "checked beats
+    /// indexed" (docs/INDEX.md).
+    pub index: IndexPicture,
+    /// What of the index could not be read (`index: not read: ...`); shown
+    /// on the card, never cut.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub index_notes: Vec<String>,
     /// The vocabulary the card was read with; it decides which facts are payments.
     #[serde(skip)]
     pub vocab: Vocabulary,
@@ -525,7 +616,9 @@ pub(crate) struct Resolved {
 pub(crate) enum BankInput {
     NoStore(String),
     Unavailable(String),
-    Open(Arc<BankData>),
+    /// The bookings and the store's acknowledgements (they decide which
+    /// accounts are closed, and so where each series' data ends).
+    Open(Arc<BankData>, Vec<Acknowledgement>),
 }
 
 /// Read the store (from the cache when unchanged).
@@ -533,27 +626,110 @@ pub(crate) fn bank_input(ctx: &Ctx<'_>) -> BankInput {
     match ctx.bank() {
         Ok(BankState::Missing(p)) => BankInput::NoStore(display(&p)),
         Err(e) => BankInput::Unavailable(e),
-        Ok(BankState::Open(bank)) => BankInput::Open(bank.data),
+        Ok(BankState::Open(bank)) => match bank.acknowledgements() {
+            Ok(acks) => BankInput::Open(bank.data, acks),
+            Err(e) => BankInput::Unavailable(e),
+        },
     }
 }
 
-/// Build the card for `subject`. An unknown subject is an error naming the
+/// Build the card for `subject`: the sheets' card, what the index holds
+/// for the subject and the bank cross-check. A subject that only index
+/// entries name gets a card too. An unknown subject is an error naming the
 /// closest keys; the bank is read only once the subject is known.
 pub(crate) fn build(ctx: &Ctx<'_>, subject: &str, as_of: NaiveDate) -> Result<CardView, String> {
     let fb = ctx.facts()?;
-    let card = resolve(&fb, subject)?;
-    Ok(assemble(card, as_of, &bank_input(ctx)))
+    // An index that cannot be read leaves the card to the sheets, and the
+    // card says so.
+    let view = crate::index::index_view(ctx);
+    let index_subjects: Vec<String> = view
+        .index
+        .subjects()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let resolved = match index_only(&fb, &index_subjects, subject) {
+        Some(key) => Resolved::empty(&key, &fb),
+        None => resolve(&fb, subject, &index_subjects).map_err(|e| {
+            if view.notes.is_empty() {
+                e
+            } else {
+                format!("{e}\n{}", view.notes.join("\n"))
+            }
+        })?,
+    };
+    let picture = view.index.picture(
+        &resolved.card.subject,
+        (!resolved.card.sheets.is_empty()).then_some(&resolved.card),
+        &resolved.vocab,
+        |e| view.mark(e),
+    );
+    let mut card = assemble(resolved, picture, as_of, &bank_input(ctx));
+    card.index_notes = view.notes;
+    Ok(card)
+}
+
+/// The key of `subject` (any case) when no sheet names it and an index
+/// entry does.
+fn index_only(fb: &FactBase, index_subjects: &[String], subject: &str) -> Option<String> {
+    let s = subject.trim().to_lowercase();
+    let in_sheets = fb.subjects().iter().any(|x| x.subject.to_lowercase() == s)
+        || fb
+            .load_issues()
+            .iter()
+            .any(|f| f.subject.as_deref().is_some_and(|x| x.to_lowercase() == s));
+    if in_sheets {
+        return None;
+    }
+    index_subjects
+        .iter()
+        .find(|k| k.as_str() == subject.trim())
+        .or_else(|| index_subjects.iter().find(|k| k.to_lowercase() == s))
+        .cloned()
+}
+
+impl Resolved {
+    /// A subject no sheet names: an empty card, filled by the index.
+    fn empty(subject: &str, fb: &FactBase) -> Resolved {
+        Resolved {
+            card: SubjectCard {
+                subject: subject.to_string(),
+                subject_type: None,
+                counterparties: Vec::new(),
+                facts: Vec::new(),
+                refs: Vec::new(),
+                open_deadlines: Vec::new(),
+                sheets: Vec::new(),
+                conflicts: Vec::new(),
+                issues: Vec::new(),
+            },
+            overridden: Vec::new(),
+            other_refs: Vec::new(),
+            others: Vec::new(),
+            vocab: fb.vocabulary().clone(),
+        }
+    }
 }
 
 /// The facts crate's card for `subject` (any case) with the values its facts
-/// beat, or an error that names the closest keys or the load problems.
-pub(crate) fn resolve(fb: &FactBase, subject: &str) -> Result<Resolved, String> {
+/// beat, or an error that names the closest keys (of sheets and of the
+/// index, `index_subjects`) or the load problems.
+pub(crate) fn resolve(
+    fb: &FactBase,
+    subject: &str,
+    index_subjects: &[String],
+) -> Result<Resolved, String> {
     let subject = subject.trim();
-    let keys: Vec<(String, Vec<String>)> = fb
+    let mut keys: Vec<(String, Vec<String>)> = fb
         .subjects()
         .into_iter()
         .map(|s| (s.subject, s.counterparties))
         .collect();
+    for k in index_subjects {
+        if !keys.iter().any(|(x, _)| x == k) {
+            keys.push((k.clone(), Vec::new()));
+        }
+    }
     // Keys are lowercase; accept any case.
     let key = keys
         .iter()
@@ -662,8 +838,14 @@ fn other_subjects(fb: &FactBase, key: &str, other_refs: &[OtherRef]) -> Vec<Othe
     by_subject.into_values().collect()
 }
 
-/// Add timing to the deadlines and the bank cross-check to a card.
-pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -> CardView {
+/// Add timing to the deadlines, the index picture and the bank cross-check
+/// to a card.
+pub(crate) fn assemble(
+    resolved: Resolved,
+    index: IndexPicture,
+    as_of: NaiveDate,
+    bank: &BankInput,
+) -> CardView {
     let Resolved {
         card,
         overridden,
@@ -688,11 +870,14 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         })
         .collect();
     let bank = match bank {
+        _ if card.sheets.is_empty() => BankSection::NoSheet,
         BankInput::NoStore(path) => BankSection::NoStore { path: path.clone() },
         BankInput::Unavailable(error) => BankSection::Unavailable {
             error: error.clone(),
         },
-        BankInput::Open(data) => cross_check(&card, &other_refs, &others, data, as_of, &vocab),
+        BankInput::Open(data, acks) => {
+            cross_check(&card, &other_refs, &others, data, acks, as_of, &vocab)
+        }
     };
     CardView {
         as_of,
@@ -700,6 +885,8 @@ pub(crate) fn assemble(resolved: Resolved, as_of: NaiveDate, bank: &BankInput) -
         deadlines,
         overridden,
         bank,
+        index,
+        index_notes: Vec::new(),
         vocab,
     }
 }
@@ -1286,6 +1473,7 @@ fn cross_check(
     other_refs: &[OtherRef],
     others: &[OtherSubject],
     data: &BankData,
+    acks: &[Acknowledgement],
     as_of: NaiveDate,
     vocab: &Vocabulary,
 ) -> BankSection {
@@ -1293,6 +1481,10 @@ fn cross_check(
     let Linking { links, elsewhere } = link_series(card, other_refs, &detection.series, &data.txns);
     let facts = payment_facts(&card.facts, vocab);
     let as_of_date = Date::parse_iso(&as_of.to_string()).ok();
+    // Where each series' data ends, as the findings see it: nothing due
+    // after that is shown as lapsed.
+    let horizon = as_of_date.map(|d| data.horizon(d, acks));
+    let end_of = |s: &Series| horizon.as_ref().and_then(|h| h.series_end(&s.id));
     let closed = subject_closed(card);
     let latest_booking = data.latest_booking().map(|d| d.to_string());
     if links.is_empty() && !elsewhere.is_empty() {
@@ -1364,7 +1556,7 @@ fn cross_check(
     let mut series = Vec::new();
     for l in &links {
         let s = l.series;
-        let view = SeriesView::of(s, as_of_date);
+        let view = SeriesView::of_with(s, as_of_date, end_of(s));
         let view = if closed {
             view.without_projection()
         } else {
@@ -1843,34 +2035,84 @@ impl CardView {
         order
     }
 
-    /// The compact text card (see the module docs for the format). All
-    /// facts are shown while the card stays within [`CARD_BUDGET`]
-    /// characters; above it facts are kept in [`Self::fact_priority`] order
-    /// until the budget is reached (open questions always), and a line says
-    /// how many were left out.
+    /// The compact text card (see the module docs for the format). Every
+    /// part is shown while the card stays within [`CARD_BUDGET`] characters
+    /// (each index group and the deadlines up to their caps). Above it the
+    /// parts survive in this order: sheet facts by [`Self::fact_priority`]
+    /// (open questions always), then the `differs` lines, then deadlines
+    /// (earliest first), then indexed facts, then files. Each cut is
+    /// counted on a line of its own; the index notes (`index: not read`)
+    /// are never cut.
     pub(crate) fn render_text(&self) -> String {
-        let all: Vec<bool> = vec![true; self.card.facts.len()];
-        let full = self.render_with(&all);
-        if full.chars().count() <= CARD_BUDGET {
-            return full;
+        let all = self.shown_all();
+        let text = self.render_with(&all);
+        if text.chars().count() <= CARD_BUDGET {
+            return text;
         }
-        let mut keep: Vec<bool> = vec![false; self.card.facts.len()];
-        let mut best = self.render_with(&keep);
+        let fits = |sh: &Shown| self.render_with(sh).chars().count() <= CARD_BUDGET;
+        // Sheet facts first, with nothing else shown.
+        let mut sh = Shown {
+            facts: vec![false; self.card.facts.len()],
+            differs: 0,
+            deadlines: 0,
+            idx: 0,
+            files: 0,
+        };
         for i in self.fact_priority() {
-            keep[i] = true;
-            let text = self.render_with(&keep);
-            if text.chars().count() > CARD_BUDGET && !open_question(&self.card.facts[i]) {
+            sh.facts[i] = true;
+            if !fits(&sh) && !open_question(&self.card.facts[i]) {
+                sh.facts[i] = false;
                 break;
             }
-            best = text;
         }
-        best
+        // Then each group in turn, as far as the budget goes.
+        let groups: [fn(&mut Shown) -> &mut usize; 4] = [
+            |s| &mut s.differs,
+            |s| &mut s.deadlines,
+            |s| &mut s.idx,
+            |s| &mut s.files,
+        ];
+        let mut caps = all;
+        for g in groups {
+            let cap = *g(&mut caps);
+            while *g(&mut sh) < cap {
+                *g(&mut sh) += 1;
+                if !fits(&sh) {
+                    *g(&mut sh) -= 1;
+                    break;
+                }
+            }
+        }
+        self.render_with(&sh)
     }
 
-    /// The card with the facts marked in `keep`.
-    fn render_with(&self, keep: &[bool]) -> String {
+    /// Everything, each group up to its cap.
+    fn shown_all(&self) -> Shown {
+        let differs = self
+            .index
+            .differs
+            .iter()
+            .filter(|d| !d.per_document)
+            .count();
+        Shown {
+            facts: vec![true; self.card.facts.len()],
+            differs: differs.min(MAX_CARD_DIFFERS),
+            deadlines: (self.deadlines.len() + self.index.deadlines.len()).min(MAX_CARD_DEADLINES),
+            idx: self.index.facts.len().min(MAX_CARD_INDEXED),
+            files: self.index.files.len().min(MAX_CARD_FILES),
+        }
+    }
+
+    /// The card with the parts `sh` names.
+    fn render_with(&self, sh: &Shown) -> String {
+        let keep = &sh.facts;
         let c = &self.card;
-        let mut s = format!("{} | {}", c.subject, c.counterparties.join(", "));
+        let cps = if c.sheets.is_empty() {
+            "no sheet; known from index entries only".to_string()
+        } else {
+            c.counterparties.join(", ")
+        };
+        let mut s = format!("{} | {cps}", c.subject);
         if !c.refs.is_empty() {
             let refs: Vec<String> = c
                 .refs
@@ -1881,6 +2123,9 @@ impl CardView {
         }
         let mut s = one_line(&s);
         s.push('\n');
+        for n in &self.index_notes {
+            let _ = writeln!(s, "{}", one_line(n));
+        }
         let mut idle: Vec<String> = Vec::new();
         let hidden = keep.iter().filter(|k| !**k).count();
         for sheet in &c.sheets {
@@ -1923,27 +2168,8 @@ impl CardView {
         if !idle.is_empty() {
             let _ = writeln!(s, "other sheets: {}", idle.join(", "));
         }
-        if !self.deadlines.is_empty() {
-            let _ = writeln!(s, "deadlines:");
-            for d in &self.deadlines {
-                let action = d
-                    .action
-                    .as_deref()
-                    .map(|a| format!(" - {}", one_line(a)))
-                    .unwrap_or_default();
-                let status = match d.sheet_status {
-                    Some(Status::Open) | None => String::new(),
-                    Some(st) => format!(" [sheet {st}]"),
-                };
-                let _ = writeln!(
-                    s,
-                    "  {} {}: {}{action}{status}",
-                    d.date,
-                    timing(d.days_until),
-                    one_line(&d.what)
-                );
-            }
-        }
+        self.render_index(&mut s, sh);
+        self.render_deadlines(&mut s, sh.deadlines);
         if !c.issues.is_empty() {
             let _ = writeln!(s, "issues:");
             for i in &c.issues {
@@ -1958,11 +2184,194 @@ impl CardView {
         s
     }
 
+    /// Sheet and index deadlines together, by date; the first `keep`, and
+    /// a line that counts the rest and how many of them are overdue.
+    fn render_deadlines(&self, s: &mut String, keep: usize) {
+        let mut lines: Vec<(NaiveDate, String)> = Vec::new();
+        for d in &self.deadlines {
+            let action = d
+                .action
+                .as_deref()
+                .map(|a| format!(" - {}", short(&one_line(a), DEADLINE_TEXT_CHARS)))
+                .unwrap_or_default();
+            let status = match d.sheet_status {
+                Some(Status::Open) | None => String::new(),
+                Some(st) => format!(" [sheet {st}]"),
+            };
+            lines.push((
+                d.date,
+                format!(
+                    "  {} {}: {}{action}{status}",
+                    d.date,
+                    timing(d.days_until),
+                    short(&one_line(&d.what), DEADLINE_TEXT_CHARS)
+                ),
+            ));
+        }
+        for d in &self.index.deadlines {
+            let action = d
+                .action
+                .as_deref()
+                .map(|a| format!(" - {}", short(&one_line(a), DEADLINE_TEXT_CHARS)))
+                .unwrap_or_default();
+            lines.push((
+                d.date,
+                format!(
+                    "  {} {}: {}{action} {}",
+                    d.date,
+                    timing((d.date - self.as_of).num_days()),
+                    short(&one_line(&d.what), DEADLINE_TEXT_CHARS),
+                    indexed_tag(&d.file, None, d.mark)
+                ),
+            ));
+        }
+        // A stable sort keeps sheet deadlines ahead of index ones on a date.
+        lines.sort_by_key(|(date, _)| *date);
+        if lines.is_empty() {
+            return;
+        }
+        let _ = writeln!(s, "deadlines:");
+        let total = lines.len();
+        let mut overdue_cut = 0;
+        for (i, (date, l)) in lines.into_iter().enumerate() {
+            if i < keep {
+                let _ = writeln!(s, "{l}");
+            } else if date < self.as_of {
+                overdue_cut += 1;
+            }
+        }
+        if keep < total {
+            let overdue = if overdue_cut > 0 {
+                format!(", {overdue_cut} of them overdue")
+            } else {
+                String::new()
+            };
+            let _ = writeln!(
+                s,
+                "... {} more deadlines{overdue} (format json for all)",
+                total - keep
+            );
+        }
+    }
+
+    /// The index part: the values that differ from a checked fact (the
+    /// first `sh.differs`), the indexed facts (the first `sh.idx`) and the
+    /// files (the first `sh.files`). Values and `where` are shortened;
+    /// marks and tags are always whole.
+    fn render_index(&self, s: &mut String, sh: &Shown) {
+        let p = &self.index;
+        let differs: Vec<&IndexDiffers> = p.differs.iter().filter(|d| !d.per_document).collect();
+        if !p.facts.is_empty() || !differs.is_empty() {
+            let _ = writeln!(
+                s,
+                "indexed (read from files by a session; not checked, not compared with the bank):"
+            );
+            for d in differs.iter().take(sh.differs) {
+                let i = &d.indexed;
+                let at = i
+                    .location
+                    .as_deref()
+                    .map(|w| format!(" ({})", short(&one_line(w), WHERE_CHARS)))
+                    .unwrap_or_default();
+                let mut line = format!(
+                    "{}: {}{at} says {}{}; differs from the checked {} ({})",
+                    d.key,
+                    i.file,
+                    value_with_unit(&i.value, i.unit.as_deref()),
+                    level_tag(i.level, None),
+                    value_with_unit(&d.checked.value, d.checked.unit.as_deref()),
+                    d.checked.sheet
+                );
+                if !i.mark.is_current() {
+                    let _ = write!(line, " [{}]", i.mark.as_str());
+                }
+                let _ = writeln!(s, "  {}", one_line(&line));
+            }
+            if sh.differs < differs.len() {
+                let _ = writeln!(
+                    s,
+                    "... {} more indexed values that differ from a checked fact (format json for all)",
+                    differs.len() - sh.differs
+                );
+            }
+            for f in p.facts.iter().take(sh.idx) {
+                let mut line = format!(
+                    "{} = {}{} {}",
+                    f.key,
+                    value_with_unit(&f.side.value, f.side.unit.as_deref()),
+                    level_tag(f.side.level, f.note.as_deref()),
+                    indexed_tag(&f.side.file, f.side.location.as_deref(), f.side.mark)
+                );
+                if let Some(sheet) = &f.sheet_unknown {
+                    let _ = write!(line, " (sheet {sheet} says unknown)");
+                }
+                for o in &f.others {
+                    let _ = write!(
+                        line,
+                        " ({} says {}{})",
+                        o.file,
+                        value_with_unit(&o.value, o.unit.as_deref()),
+                        level_tag(o.level, None)
+                    );
+                }
+                let _ = writeln!(s, "  {}", one_line(&line));
+            }
+            if sh.idx < p.facts.len() {
+                let _ = writeln!(
+                    s,
+                    "... {} more indexed facts (format json for all)",
+                    p.facts.len() - sh.idx
+                );
+            }
+        }
+        if p.files.is_empty() {
+            return;
+        }
+        if sh.files > 0 {
+            let _ = writeln!(s, "files (newest first):");
+        }
+        for f in p.files.iter().take(sh.files) {
+            let date = f.doc_date.map(|d| format!(", {d}")).unwrap_or_default();
+            let mark = match (f.mark, &f.skip) {
+                (EntryMark::Gone, _) => {
+                    let n = f.facts;
+                    let what = if n == 1 { "fact" } else { "facts" };
+                    format!(" [gone; {n} {what} not shown]")
+                }
+                (EntryMark::Current, None) => String::new(),
+                (EntryMark::Current, Some(why)) => {
+                    format!(" [skip: {}]", short(&one_line(why), 60))
+                }
+                (m, _) => format!(" [{}]", m.as_str()),
+            };
+            let line = format!(
+                "{} ({}{date}): {}{mark}",
+                f.path,
+                f.kind,
+                short(&one_line(&f.summary), FILE_SUMMARY_CHARS)
+            );
+            let _ = writeln!(s, "  {}", one_line(&line));
+        }
+        if sh.files < p.files.len() {
+            let _ = writeln!(
+                s,
+                "... {} more files (format json for all)",
+                p.files.len() - sh.files
+            );
+        }
+    }
+
     pub(crate) fn render_bank(&self, s: &mut String) {
         let cps = one_line(&self.card.counterparties.join(", "));
         match &self.bank {
             BankSection::NoStore { .. } => {
                 let _ = writeln!(s, "bank: no bank data imported");
+            }
+            BankSection::NoSheet => {
+                let _ = writeln!(
+                    s,
+                    "bank: not cross-checked; no sheet gives a counterparty or ref for this subject"
+                );
             }
             BankSection::Unavailable { error } => {
                 let _ = writeln!(s, "bank: unavailable ({})", short(error, ISSUE_CHARS));
@@ -2203,7 +2612,7 @@ mod tests {
                 })
             })
             .collect();
-        let bank = BankInput::Open(Arc::new(BankData::new(c.txns)));
+        let bank = BankInput::Open(Arc::new(BankData::new(c.txns)), Vec::new());
         assemble(
             Resolved {
                 card: c.card,
@@ -2212,6 +2621,7 @@ mod tests {
                 others: c.subjects,
                 vocab: Vocabulary::standard().unwrap(),
             },
+            IndexPicture::default(),
             c.as_of,
             &bank,
         )
@@ -2310,7 +2720,13 @@ mod tests {
         let fb = ctx.facts().unwrap();
         let bank = bank_input(&ctx);
         let card = |subject: &str| {
-            assemble(resolve(&fb, subject).unwrap(), d("2026-12-04"), &bank).render_text()
+            assemble(
+                resolve(&fb, subject, &[]).unwrap(),
+                IndexPicture::default(),
+                d("2026-12-04"),
+                &bank,
+            )
+            .render_text()
         };
         let mut sizes: Vec<(usize, String)> = fb
             .subjects()
@@ -2351,6 +2767,224 @@ mod tests {
             }
         }
         c
+    }
+
+    /// An index picture of `facts` indexed facts, one differs line and
+    /// `files` files, all long.
+    fn big_picture(facts: usize, files: usize) -> IndexPicture {
+        use europenny_facts::{IndexFile, IndexedFact, IndexedSide, Scope};
+        let side = |file: &str, v: &str| IndexedSide {
+            file: file.into(),
+            value: Value::Text(v.into()),
+            unit: None,
+            level: Level::User,
+            location: Some("a heading of the ledger".into()),
+            mark: EntryMark::Current,
+        };
+        IndexPicture {
+            facts: (0..facts)
+                .map(|i| IndexedFact {
+                    key: format!("indexed_detail_{i:02}"),
+                    written_as: None,
+                    side: side(
+                        &format!("notes/ledger-{i:02}.md"),
+                        "a long free-text value from a note",
+                    ),
+                    note: None,
+                    scope: Scope::Subject,
+                    doc_date: None,
+                    indexed: None,
+                    others: vec![],
+                    sheet_unknown: None,
+                })
+                .collect(),
+            differs: vec![IndexDiffers {
+                key: "monthly_fee".into(),
+                checked: Side {
+                    sheet: "2026-01-05-case-sheet".into(),
+                    value: Value::Text("9.90".into()),
+                    unit: Some("EUR".into()),
+                    level: Level::Document,
+                },
+                indexed: side("notes/abo.md", "12.90"),
+                per_document: false,
+            }],
+            deadlines: vec![],
+            files: (0..files)
+                .map(|i| IndexFile {
+                    path: format!("notes/ledger-{i:02}.md"),
+                    kind: "ledger".into(),
+                    title: "Ledger".into(),
+                    summary: "A ledger kept by the person, with many lines of payments and notes about them".into(),
+                    doc_date: europenny_facts::parse_iso_date(&format!("2026-0{}-01", i % 9 + 1)),
+                    indexed: None,
+                    mark: EntryMark::Current,
+                    skip: None,
+                    facts: 1,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_index_part_gives_way_first_and_says_so() {
+        let c = card_cases::lapsed();
+        let mut v = case_view(c);
+        let sheet_only = v.render_text();
+        v.index = big_picture(30, 12);
+        let text = v.render_text();
+        eprintln!("{} characters:\n{text}", text.chars().count());
+        assert!(text.chars().count() <= CARD_BUDGET, "{text}");
+        // The sheet facts and the bank part are all still there.
+        assert!(text.contains("  monthly_fee = 9.90 EUR\n"), "{text}");
+        assert!(text.contains("Beispielblatt Verlag: monthly"), "{text}");
+        assert!(sheet_only.lines().all(|l| text.contains(l)), "{text}");
+        // The differs line is never dropped; the cuts are counted.
+        assert!(
+            text.contains("monthly_fee: notes/abo.md (a heading of the ledger) says 12.90 [user]; differs from the checked 9.90 EUR (2026-01-05-case-sheet)"),
+            "{text}"
+        );
+        // Files give way first, then indexed facts; each cut is counted.
+        assert!(
+            text.contains("... 12 more files (format json for all)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("more indexed facts (format json for all)"),
+            "{text}"
+        );
+        assert_eq!(text.matches("  notes/ledger-").count(), 0, "{text}");
+        assert!(!text.contains("files (newest first):"), "{text}");
+        // A small picture is shown whole.
+        v.index = big_picture(2, 2);
+        let text = v.render_text();
+        assert!(
+            !text.contains("more files") && !text.contains("more indexed"),
+            "{text}"
+        );
+        assert!(text.contains("  indexed_detail_01 = a long free-text value from a note [user] [indexed: notes/ledger-01.md, a heading of the ledger]\n"), "{text}");
+    }
+
+    /// Checked facts survive first, then `differs`, then deadlines, then
+    /// indexed facts, then files; every group has a cap and says what it
+    /// cut, and an overdue deadline that is cut is counted as overdue.
+    #[test]
+    fn the_card_budget_keeps_checked_facts_then_differs_then_deadlines() {
+        let c = card_cases::lapsed();
+        let mut v = case_view(c);
+        let sheet_only = v.render_text();
+        let mut p = big_picture(20, 6);
+        let one = p.differs[0].clone();
+        p.differs = (0..20)
+            .map(|i| {
+                let mut d = one.clone();
+                d.key = format!("fee_{i:02}");
+                d
+            })
+            .collect();
+        p.deadlines = (0..30)
+            .map(|i| europenny_facts::IndexDeadline {
+                date: v.as_of + chrono::Duration::days(i - 20),
+                what: format!("a long reminder from a ledger that needs doing, number {i:02}"),
+                action: Some("write to the landlord and keep a copy".into()),
+                file: "notes/ledger-00.md".into(),
+                mark: EntryMark::Unchecked(europenny_facts::Unchecked::BehindLink),
+            })
+            .collect();
+        v.index = p;
+        v.index_notes = vec!["index: 2 index problems (entries that could not be read or are invalid); see index_todo".into()];
+        let text = v.render_text();
+        eprintln!("{} characters:\n{text}", text.chars().count());
+        assert!(text.chars().count() <= CARD_BUDGET, "{text}");
+        // Every checked fact and the bank part survive.
+        assert!(sheet_only.lines().all(|l| text.contains(l)), "{text}");
+        // The note is never cut.
+        assert!(text.contains("\nindex: 2 index problems"), "{text}");
+        // Files and indexed facts went first, entirely.
+        assert!(
+            text.contains("... 6 more files (format json for all)"),
+            "{text}"
+        );
+        assert!(
+            text.contains("... 20 more indexed facts (format json for all)"),
+            "{text}"
+        );
+        // Deadlines went before differs; what is cut is counted.
+        assert!(text.contains("more deadlines"), "{text}");
+        let shown_differs = text.matches("; differs from the checked").count();
+        assert!((1..=MAX_CARD_DIFFERS).contains(&shown_differs), "{text}");
+        assert!(
+            text.contains(&format!(
+                "... {} more indexed values that differ from a checked fact",
+                20 - shown_differs
+            )),
+            "{text}"
+        );
+        // A shown deadline keeps its mark whole; overdue ones come first.
+        if text.contains("[indexed: notes/ledger-00.md") {
+            assert!(text.contains("unchecked (behind a link)]"), "{text}");
+        }
+        // Without the bulk, deadlines are capped and the overdue cut counted.
+        let mut v2 = case_view(card_cases::lapsed());
+        v2.index.deadlines = v
+            .index
+            .deadlines
+            .iter()
+            .map(|d| europenny_facts::IndexDeadline {
+                what: "call".into(),
+                action: None,
+                ..d.clone()
+            })
+            .collect();
+        let text = v2.render_text();
+        assert_eq!(
+            text.matches("[indexed: notes/ledger-00.md, unchecked (behind a link)]")
+                .count(),
+            MAX_CARD_DEADLINES,
+            "{text}"
+        );
+        assert!(
+            text.contains("... 22 more deadlines, 12 of them overdue (format json for all)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn an_unknown_on_the_sheet_shows_the_indexed_value_beside_it() {
+        let mut v = case_view(card_cases::lapsed());
+        let mut p = big_picture(1, 0);
+        p.differs.clear();
+        p.facts[0].sheet_unknown = Some("2026-01-05-case-sheet".into());
+        v.index = p;
+        let text = v.render_text();
+        assert!(
+            text.contains("  indexed_detail_00 = a long free-text value from a note [user] [indexed: notes/ledger-00.md, a heading of the ledger] (sheet 2026-01-05-case-sheet says unknown)\n"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn indexed_tag_names_file_where_and_mark() {
+        assert_eq!(
+            indexed_tag("auto/CAR-LEDGER.md", None, EntryMark::Current),
+            "[indexed: auto/CAR-LEDGER.md]"
+        );
+        assert_eq!(
+            indexed_tag("auto/CAR-LEDGER.md", Some("Rates"), EntryMark::Stale),
+            "[indexed: auto/CAR-LEDGER.md, Rates, stale]"
+        );
+        assert_eq!(
+            indexed_tag("a.md", Some(" "), EntryMark::OutOfScope),
+            "[indexed: a.md, out of scope]"
+        );
+        assert_eq!(
+            indexed_tag(
+                "a.md",
+                None,
+                EntryMark::Unchecked(europenny_facts::Unchecked::Unreadable)
+            ),
+            "[indexed: a.md, unchecked (cannot be read)]"
+        );
     }
 
     #[test]
@@ -2915,6 +3549,37 @@ mod tests {
     }
 
     #[test]
+    fn a6b_no_lapse_after_the_bank_data_ends() {
+        // The store's bookings end with the newspaper's last debit: a missed
+        // debit cannot be told from data not yet imported.
+        let text = case_text(card_cases::lapsed_beyond_the_data());
+        assert!(
+            text.contains(
+                "collected by the payee, last 2026-05-05, next 2026-06-05 (not checked: bank data ends 2026-05-05)\n    agrees: monthly_fee = booked 9.90 EUR\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("no booking since") && !text.contains("was due"),
+            "{text}"
+        );
+        // The view itself: past by the date, not lapsed, the end named.
+        let det = BankData::new(card_cases::lapsed_beyond_the_data().txns);
+        let s = &det.detection().series[0];
+        let as_of = Date::parse_iso("2026-12-04").ok();
+        let end = Date::parse_iso("2026-05-05").ok();
+        let v = SeriesView::of_with(s, as_of, end);
+        assert!(!v.lapsed);
+        assert_eq!(v.data_ends.as_deref(), Some("2026-05-05"));
+        // With the data reaching past the due date it lapses as before.
+        let v = SeriesView::of_with(s, as_of, Date::parse_iso("2026-11-30").ok());
+        assert!(v.lapsed && v.data_ends.is_none());
+        // Not yet past the grace: nothing to say either way.
+        let v = SeriesView::of_with(s, Date::parse_iso("2026-06-06").ok(), end);
+        assert!(!v.lapsed && v.data_ends.is_none());
+    }
+
+    #[test]
     fn a7_no_silence() {
         let text = case_text(card_cases::german_key());
         eprintln!("A7 german:\n{text}");
@@ -3030,18 +3695,18 @@ mod tests {
             message: "YAML does not parse".into(),
         };
         let fb = FactBase::from_sheets(vec![], vec![issue]);
-        let err = resolve(&fb, "lost").err().unwrap();
+        let err = resolve(&fb, "lost", &[]).err().unwrap();
         assert_eq!(
             err,
             "subject `lost` has no readable sheet:\n  2026-01-01-x-bad: YAML does not parse"
         );
-        let err = resolve(&fb, "nothing").err().unwrap();
+        let err = resolve(&fb, "nothing", &[]).err().unwrap();
         assert_eq!(err, "unknown subject `nothing`; closest: lost");
         let empty = FactBase::from_sheets(vec![], vec![]);
-        let err = resolve(&empty, "x").err().unwrap();
+        let err = resolve(&empty, "x", &[]).err().unwrap();
         assert_eq!(err, "unknown subject `x`; there are no subjects");
         // An echoed subject stays on one line.
-        let err = resolve(&empty, "x\neuropenny: forged").err().unwrap();
+        let err = resolve(&empty, "x\neuropenny: forged", &[]).err().unwrap();
         assert_eq!(
             err,
             "unknown subject `x / europenny: forged`; there are no subjects"
@@ -3052,7 +3717,7 @@ mod tests {
     fn other_subjects_refs_are_collected() {
         let env = env();
         let fb = env.ctx().facts().unwrap();
-        let r = resolve(&fb, "gym-beispiel-fitness").unwrap();
+        let r = resolve(&fb, "gym-beispiel-fitness", &[]).unwrap();
         assert!(
             r.other_refs
                 .iter()
@@ -3271,6 +3936,7 @@ mod tests {
             &[],
             &[],
             data,
+            &[],
             d("2026-12-04"),
             &Vocabulary::standard().unwrap(),
         ) else {

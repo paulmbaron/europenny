@@ -4,18 +4,259 @@
 //! arguments, applies the unattended profile's limit on index writes and
 //! renders text or JSON. See docs/INDEX.md.
 
-use europenny_intake::{
-    DEFAULT_TODO_LIMIT, INDEX_GUIDE, IntakeError, TodoOptions, check_entry, index_todo, write_entry,
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use chrono::NaiveDate;
+use europenny_facts::{
+    Entry, EntryMark, IndexBase, IndexDue, Severity, Unchecked, index_root_problem,
 };
-use serde::Deserialize;
+use europenny_intake::{
+    DEFAULT_TODO_LIMIT, EntryChecker, EntryState, INDEX_GUIDE, IndexTodo, IntakeError, TodoOptions,
+    check_entry, coverage_fingerprint, index_todo, write_entry,
+};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use crate::context::{Ctx, INDEX_RUN_LIMIT, ToolProfile};
 use crate::intake::MAX_DRAFT_CHARS;
+use crate::text::{one_line, short, timing};
 use crate::tools::{Format, ToolDef, format_of, schema, to_json};
 
 /// Most files `index_todo` lists.
 const MAX_TODO_LIMIT: usize = 200;
+
+/// The index as one call reads it: the entries, the checker that compares
+/// them with their files, and what could not be read. Every reading tool
+/// shows `notes` whenever there are any, so an index that did not load
+/// never looks like an empty one.
+pub(crate) struct IndexView {
+    /// The entries; empty when the index could not be read.
+    pub index: Arc<IndexBase>,
+    /// `None` when the index settings cannot be read: then no entry is
+    /// compared with its file, and each is `unchecked`.
+    pub checker: Option<EntryChecker>,
+    /// `index: not read: <reason>`, `index: N entries could not be read`,
+    /// `index: files not compared with their entries: <reason>`.
+    pub notes: Vec<String>,
+    /// True when the index itself could not be read.
+    pub not_read: bool,
+}
+
+impl IndexView {
+    /// How `e` compares with its file. Reads only.
+    pub(crate) fn mark(&self, e: &Entry) -> EntryMark {
+        entry_mark(self.checker.as_ref(), &self.index, e)
+    }
+}
+
+/// Read the index for one call; never fails, says what it could not read.
+pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
+    let mut notes = Vec::new();
+    let mut not_read = false;
+    let index = match ctx.index() {
+        Ok(i) => i,
+        Err(e) => {
+            not_read = true;
+            notes.push(format!(
+                "index: not read: {}",
+                short(e.trim_start_matches("cannot read the index: "), 200)
+            ));
+            Arc::new(IndexBase::default())
+        }
+    };
+    if let Some(why) = index_root_problem(&ctx.settings.data_dir) {
+        not_read = true;
+        notes.push(format!("index: not read: {}", short(&why, 200)));
+    } else {
+        let failed = index
+            .issues()
+            .iter()
+            .filter(|f| f.severity == Severity::Error)
+            .count();
+        if failed > 0 {
+            notes.push(format!(
+                "index: {failed} index problems (entries that could not be read or are invalid); see index_todo"
+            ));
+        }
+    }
+    let checker = if not_read {
+        None
+    } else {
+        let cfg = ctx.settings.intake();
+        let made = match ctx.facts() {
+            Ok(fb) => EntryChecker::with_base(&cfg, &fb),
+            Err(_) => EntryChecker::new(&cfg),
+        };
+        match made {
+            Ok(c) => Some(c),
+            Err(e) => {
+                notes.push(format!(
+                    "index: files not compared with their entries: {}",
+                    short(&e.to_string(), 200)
+                ));
+                None
+            }
+        }
+    };
+    IndexView {
+        index,
+        checker,
+        notes,
+        not_read,
+    }
+}
+
+/// How `entry` compares with its file, for a card or a list. Reads only.
+/// Without a checker (the index settings cannot be read) nothing is
+/// compared: `unchecked`, never `stale`.
+pub(crate) fn entry_mark(
+    checker: Option<&EntryChecker>,
+    index: &IndexBase,
+    e: &Entry,
+) -> EntryMark {
+    let Some(c) = checker else {
+        return EntryMark::Unchecked(Unchecked::NoSettings);
+    };
+    match c.state(index, e) {
+        EntryState::Unchanged => EntryMark::Current,
+        EntryState::Changed => EntryMark::Stale,
+        EntryState::Gone => EntryMark::Gone,
+        EntryState::OutOfScope => EntryMark::OutOfScope,
+        EntryState::Unchecked(why) => EntryMark::Unchecked(why),
+        _ => EntryMark::Unchecked(Unchecked::Unreadable),
+    }
+}
+
+/// The coverage of the data folder without writing or reading any file:
+/// `index todo` in report-only mode (no stamp refreshed, no lock, no run
+/// log line, no file hashed), kept for the server run while
+/// `coverage_fingerprint` (names, sizes and times only) stays the same.
+pub(crate) fn coverage_report(ctx: &Ctx<'_>) -> Result<Arc<IndexTodo>, String> {
+    let cfg = ctx.settings.intake();
+    let key = coverage_fingerprint(&cfg).map_err(|e| e.to_string())?;
+    ctx.run.coverage(&key, || {
+        index_todo(
+            &cfg,
+            &TodoOptions {
+                limit: 1,
+                report_only: true,
+                ..TodoOptions::default()
+            },
+        )
+        .map_err(|e| e.to_string())
+    })
+}
+
+/// What a negative answer (no hits, no deadlines) did not look at, from the
+/// cached coverage and the index view: files not indexed yet, entries
+/// stale, files the walk could not observe, and what of the index could
+/// not be read. Empty when everything was looked at.
+pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView) -> Vec<String> {
+    let mut parts: Vec<String> = view.notes.iter().map(|n| short(n, 160)).collect();
+    if view.not_read {
+        return parts;
+    }
+    match coverage_report(ctx) {
+        Ok(todo) => {
+            let t = &todo.total;
+            if t.unindexed > 0 {
+                parts.push(format!("{} files not indexed yet", t.unindexed));
+            }
+            if t.stale > 0 {
+                parts.push(format!("{} files changed since they were indexed", t.stale));
+            }
+            let unseen: usize = todo.not_covered.iter().map(|g| g.count).sum();
+            if unseen > 0 {
+                parts.push(format!(
+                    "{unseen} files or folders not observable (links, unreadable, hidden or outside the roots)"
+                ));
+            }
+        }
+        Err(e) => parts.push(format!("index coverage unknown: {}", short(&e, 120))),
+    }
+    parts
+}
+
+/// An entry deadline with how its entry compares with its file.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct MarkedDue {
+    #[serde(flatten)]
+    pub due: IndexDue,
+    pub mark: EntryMark,
+}
+
+/// The index side of `deadlines` and `overview`: open entry deadlines
+/// overdue or due within the window, each marked; those of entries whose
+/// file is gone are counted, not listed.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub(crate) struct IndexDues {
+    pub items: Vec<MarkedDue>,
+    /// Deadlines left out because their entry's file is gone.
+    pub gone_not_shown: usize,
+    /// Entries whose deadlines may be incomplete (a misspelled field).
+    pub entries_with_deadline_risk: Vec<String>,
+    /// What could not be read (`index: not read: ...`); shown with the list.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
+}
+
+impl IndexDues {
+    pub(crate) fn overdue(&self) -> usize {
+        self.items.iter().filter(|d| d.due.overdue).count()
+    }
+}
+
+/// Entry deadlines for `deadlines` and `overview`. Reads only; an
+/// unreadable index is an `error`, not a failure of the caller.
+pub(crate) fn index_dues(view: &IndexView, as_of: NaiveDate, within_days: i64) -> IndexDues {
+    let idx = &view.index;
+    let mut out = IndexDues {
+        notes: view.notes.clone(),
+        entries_with_deadline_risk: idx
+            .deadline_risks()
+            .iter()
+            .map(|r| r.path.clone())
+            .collect(),
+        ..IndexDues::default()
+    };
+    // One mark per entry, however many deadlines it has.
+    let mut marks: std::collections::HashMap<String, EntryMark> = std::collections::HashMap::new();
+    for due in idx.due_deadlines(as_of, within_days) {
+        let mark = *marks
+            .entry(due.file.clone())
+            .or_insert_with(|| idx.get(&due.file).map_or(EntryMark::Gone, |e| view.mark(e)));
+        if mark == EntryMark::Gone {
+            out.gone_not_shown += 1;
+        } else {
+            out.items.push(MarkedDue { due, mark });
+        }
+    }
+    out
+}
+
+/// One line of an entry deadline: `<date> <timing> [<subject>] <what>`, the
+/// action when `full`, and `(indexed: <file>, stale)`.
+pub(crate) fn due_line(d: &MarkedDue, full: bool) -> String {
+    let e = &d.due;
+    let mut s = format!(
+        "{} {} [{}] {}",
+        e.date,
+        timing(e.days_until),
+        e.subject.as_deref().unwrap_or("no subject"),
+        one_line(&e.what)
+    );
+    if full && let Some(a) = &e.action {
+        let _ = write!(s, " - {}", one_line(a));
+    }
+    let mark = if d.mark == EntryMark::Current {
+        String::new()
+    } else {
+        format!(", {}", d.mark.as_str())
+    };
+    let _ = write!(s, " (indexed: {}{mark})", e.file);
+    one_line(&s)
+}
 
 /// The index tools' definitions.
 pub(crate) fn definitions() -> Vec<ToolDef> {
@@ -29,12 +270,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_todo",
-            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first, then unindexed, grouped by folder with size and extension; what the walk could not see, and orphan entries whose file is gone. Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line.",
+            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first, then unindexed, grouped by folder with size and extension; what the walk could not see, and orphan entries whose file is gone. Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs from its stamps counts as stale, unread.",
             input_schema: schema(
                 json!({
                     "root": {"type": "string", "maxLength": 256, "description": "Only this top-level folder."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TODO_LIMIT, "description": "Most files listed; default 40."},
                     "verify": {"type": "boolean", "description": "Read and hash every indexed file instead of trusting size and modification time; in a cloud folder this downloads online-only files."},
+                    "report_only": {"type": "boolean", "description": "Report coverage and write nothing: no stamp is refreshed, no run log line written."},
                 }),
                 &[],
             ),
@@ -67,6 +309,7 @@ pub(crate) struct TodoArgs {
     root: Option<String>,
     limit: Option<usize>,
     verify: Option<bool>,
+    report_only: Option<bool>,
     format: Option<String>,
 }
 
@@ -96,6 +339,10 @@ pub(crate) fn index_todo_tool(ctx: &Ctx<'_>, a: TodoArgs) -> Result<String, Stri
             root: a.root.as_deref().map(str::trim).filter(|r| !r.is_empty()),
             limit,
             verify: a.verify.unwrap_or(false),
+            // A read-only server never writes: always report only (the
+            // profile refuses `report_only: false` before this runs).
+            report_only: a.report_only.unwrap_or(false)
+                || ctx.settings.profile == ToolProfile::ReadOnly,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -160,6 +407,35 @@ mod tests {
     use crate::context::{INDEX_RUN_LIMIT, ToolProfile};
     use crate::tools::{Offer, call_tool, listed_tool_definitions, offer};
 
+    /// The coverage is computed once per server run while no name, size or
+    /// time changes; a change computes it again.
+    #[test]
+    fn the_coverage_is_kept_for_the_run_until_a_file_changes() {
+        let e = env();
+        let ctx = e.ctx();
+        let a = super::coverage_report(&ctx).unwrap();
+        let b = super::coverage_report(&ctx).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        std::fs::write(e.settings.data_dir.join("wohnen/NEU.md"), "new\n").unwrap();
+        let c = super::coverage_report(&ctx).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        assert_eq!(c.total.files, a.total.files + 1);
+    }
+
+    #[test]
+    fn without_a_checker_an_entry_is_unchecked_never_stale() {
+        let text =
+            std::fs::read_to_string(fixtures().join("intake/drafts/index-car-ledger.md")).unwrap();
+        let entry = europenny_facts::parse_entry(&text, None, &europenny_facts::Config::default())
+            .entry
+            .unwrap();
+        let idx = europenny_facts::IndexBase::default();
+        assert_eq!(
+            super::entry_mark(None, &idx, &entry),
+            europenny_facts::EntryMark::Unchecked(europenny_facts::Unchecked::NoSettings)
+        );
+    }
+
     fn args(v: Value) -> Map<String, Value> {
         match v {
             Value::Object(m) => m,
@@ -177,13 +453,26 @@ mod tests {
         for n in names {
             assert_eq!(offer(ToolProfile::Full, n), Some(Offer::Yes), "{n}");
             assert_eq!(offer(ToolProfile::Unattended, n), Some(Offer::Yes), "{n}");
+        }
+        // Read-only: index_todo only in its report-only form, the others not.
+        let writing = ["index_guide", "index_check", "index_write"];
+        for n in writing {
             assert_eq!(offer(ToolProfile::ReadOnly, n), Some(Offer::No), "{n}");
         }
-        let ro: Vec<&str> = listed_tool_definitions(ToolProfile::ReadOnly)
-            .iter()
-            .map(|d| d.name)
-            .collect();
-        assert!(names.iter().all(|n| !ro.contains(n)), "{ro:?}");
+        assert_eq!(
+            offer(ToolProfile::ReadOnly, "index_todo"),
+            Some(Offer::Reading)
+        );
+        let ro = listed_tool_definitions(ToolProfile::ReadOnly);
+        let ro_names: Vec<&str> = ro.iter().map(|d| d.name).collect();
+        assert!(
+            writing.iter().all(|n| !ro_names.contains(n)),
+            "{ro_names:?}"
+        );
+        let todo = ro.iter().find(|d| d.name == "index_todo").unwrap();
+        assert!(todo.input_schema["properties"].get("report_only").is_none());
+        assert!(todo.input_schema["properties"].get("verify").is_none());
+        assert!(todo.input_schema["properties"].get("root").is_some());
         let mut e = env();
         e.settings.profile = ToolProfile::ReadOnly;
         let out = call_tool(&e.ctx(), "index_guide", None);
@@ -192,8 +481,9 @@ mod tests {
             "{}",
             out.text
         );
-        // A read-only server never refreshes stamps: index_todo is refused
-        // even when an entry's file was only touched.
+        // A read-only server never refreshes stamps and never reads a file:
+        // index_todo reports only, and a touched file counts as changed by
+        // size or time.
         e.settings.profile = ToolProfile::Full;
         let a = args(serde_json::json!({"draft": draft("index-car-ledger.md")}));
         assert!(!call_tool(&e.ctx(), "index_write", Some(&a)).is_error);
@@ -210,9 +500,49 @@ mod tests {
             .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600))
             .unwrap();
         e.settings.profile = ToolProfile::ReadOnly;
+        let journal = e.settings.data_dir.join("_europenny/journal.jsonl");
+        let journal_before = std::fs::read(&journal).ok();
         let out = call_tool(&e.ctx(), "index_todo", None);
-        assert!(out.is_error && out.text.contains("not available"));
+        assert!(!out.is_error, "{}", out.text);
+        assert!(
+            out.text.contains(
+                "1 entries changed since indexing by size or time; not read (report only)"
+            ),
+            "{}",
+            out.text
+        );
         assert_eq!(std::fs::read(&entry).unwrap(), before);
+        assert_eq!(std::fs::read(&journal).ok(), journal_before);
+        // Reading every file is refused too.
+        let a = args(serde_json::json!({"verify": true}));
+        let out = call_tool(&e.ctx(), "index_todo", Some(&a));
+        assert!(
+            out.is_error
+                && out
+                    .text
+                    .starts_with("verify is not available: this server runs read-only"),
+            "{}",
+            out.text
+        );
+        // Asking it to write is refused before anything runs.
+        let a = args(serde_json::json!({"report_only": false}));
+        let out = call_tool(&e.ctx(), "index_todo", Some(&a));
+        assert!(
+            out.is_error
+                && out
+                    .text
+                    .starts_with("report_only: false is not available: this server runs read-only"),
+            "{}",
+            out.text
+        );
+        let a = args(serde_json::json!({"report_only": true}));
+        assert!(!call_tool(&e.ctx(), "index_todo", Some(&a)).is_error);
+        assert_eq!(std::fs::read(&entry).unwrap(), before);
+        // The full profile refreshes the stamps, as before.
+        e.settings.profile = ToolProfile::Full;
+        let out = call_tool(&e.ctx(), "index_todo", None);
+        assert!(out.text.contains("time stamps refreshed"), "{}", out.text);
+        assert_ne!(std::fs::read(&entry).unwrap(), before);
     }
 
     #[test]

@@ -1,0 +1,518 @@
+//! The reading side of the index through the tools: the card merge, the
+//! `files` tool, search, deadlines and overview, on a temporary copy of the
+//! synthetic fixtures. Entries are written with `index_write`, never added
+//! as fixtures, so the fixture counts stay as they are.
+
+use serde_json::{Map, Value, json};
+
+use crate::context::ToolProfile;
+use crate::context::testutil::{Env, env, fixtures};
+use crate::tools::call_tool;
+
+fn args(v: Value) -> Map<String, Value> {
+    match v {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    }
+}
+
+fn call(e: &Env, name: &str, v: Value) -> String {
+    let out = call_tool(&e.ctx(), name, Some(&args(v)));
+    assert!(!out.is_error, "{name}: {}", out.text);
+    out.text
+}
+
+fn draft(name: &str) -> String {
+    std::fs::read_to_string(fixtures().join("intake").join("drafts").join(name)).unwrap()
+}
+
+/// The fixture copy with the car ledger entry (its monthly rate given as
+/// `rate`) and the research folder entry under the subject `subject`.
+fn indexed(rate: &str, subject: &str) -> Env {
+    let e = env();
+    let ledger = draft("index-car-ledger.md").replace("635.10", rate);
+    call(&e, "index_write", json!({"draft": ledger}));
+    let folder = draft("index-recherche.md")
+        .replace("subjects: [lease-4711]", &format!("subjects: [{subject}]"));
+    call(&e, "index_write", json!({"draft": folder}));
+    e
+}
+
+/// Append a line to the car ledger: its entry turns stale.
+fn edit_ledger(e: &Env) {
+    let p = e.settings.data_dir.join("auto/CAR-LEDGER.md");
+    let mut text = std::fs::read_to_string(&p).unwrap();
+    text.push_str("\n- one more synthetic line\n");
+    std::fs::write(&p, text).unwrap();
+}
+
+#[test]
+fn the_card_merges_the_index_checked_beats_indexed() {
+    let e = indexed("640.00", "lease-4711");
+    let text = call(&e, "subject", json!({"subject": "lease-4711"}));
+    // The checked value stays; the indexed one is a differs line.
+    assert!(
+        text.contains("  monthly_rate = 635.10 EUR DISPUTED"),
+        "{text}"
+    );
+    assert!(text.contains(
+        "indexed (read from files by a session; not checked, not compared with the bank):\n  monthly_rate: auto/CAR-LEDGER.md (Rates) says 640.00 EUR [user]; differs from the checked 635.10 EUR (2026-03-20-beispiel-leasing-bestaetigung)\n  odometer = 23400 km [user] [indexed: auto/CAR-LEDGER.md, Mileage]\n"
+    ), "{text}");
+    assert!(
+        text.contains(
+            "files (newest first):\n  auto/CAR-LEDGER.md (ledger, 2026-11-30): Lease rate"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("  auto/recherche/ (research): Two synthetic"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "  2027-03-01 in 87d: Service due - Book the workshop [indexed: auto/CAR-LEDGER.md]\n"
+        ),
+        "{text}"
+    );
+    // An agreeing value is no line at all.
+    let same = indexed("635.10", "lease-4711");
+    let text = call(&same, "subject", json!({"subject": "lease-4711"}));
+    assert!(!text.contains("monthly_rate: auto/"), "{text}");
+    assert!(!text.contains("monthly_rate = 635.10 EUR [user]"), "{text}");
+    // JSON carries the whole picture.
+    let v: Value = serde_json::from_str(&call(
+        &e,
+        "subject",
+        json!({"subject": "lease-4711", "format": "json"}),
+    ))
+    .unwrap();
+    assert_eq!(v["index"]["facts"][0]["key"], "odometer");
+    assert_eq!(v["index"]["facts"][0]["where"], "Mileage");
+    assert_eq!(v["index"]["facts"][0]["mark"], "current");
+    assert_eq!(
+        v["index"]["differs"][0]["indexed"]["file"],
+        "auto/CAR-LEDGER.md"
+    );
+    assert_eq!(v["index"]["files"].as_array().unwrap().len(), 2);
+
+    // The file changed: its facts and deadlines are marked stale.
+    edit_ledger(&e);
+    let text = call(&e, "subject", json!({"subject": "lease-4711"}));
+    assert!(
+        text.contains(
+            "  odometer = 23400 km [user] [indexed: auto/CAR-LEDGER.md, Mileage, stale]\n"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("(ledger, 2026-11-30): Lease rate"), "{text}");
+    assert!(
+        text.contains("history. [stale]\n") || text.contains("... [stale]\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Book the workshop [indexed: auto/CAR-LEDGER.md, stale]"),
+        "{text}"
+    );
+
+    // The file is gone: named as gone, its facts not shown as current.
+    std::fs::remove_file(e.settings.data_dir.join("auto/CAR-LEDGER.md")).unwrap();
+    let text = call(&e, "subject", json!({"subject": "lease-4711"}));
+    assert!(!text.contains("odometer = 23400"), "{text}");
+    assert!(!text.contains("Service due"), "{text}");
+    assert!(!text.contains("says 640.00"), "{text}");
+    assert!(text.contains("[gone; 2 facts not shown]"), "{text}");
+}
+
+#[test]
+fn a_subject_only_the_index_knows_gets_a_card() {
+    let e = indexed("635.10", "bike-2027");
+    let text = call(&e, "subject", json!({"subject": "BIKE-2027"}));
+    assert!(
+        text.starts_with("bike-2027 | no sheet; known from index entries only\nfiles (newest first):\n  auto/recherche/ (research): Two synthetic"),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "bank: not cross-checked; no sheet gives a counterparty or ref for this subject"
+        ),
+        "{text}"
+    );
+    // The closest keys include index subjects.
+    let out = call_tool(&e.ctx(), "subject", Some(&args(json!({"subject": "bike"}))));
+    assert!(
+        out.is_error && out.text.contains("bike-2027"),
+        "{}",
+        out.text
+    );
+}
+
+#[test]
+fn files_lists_counts_pages_and_one_entry() {
+    let e = indexed("640.00", "lease-4711");
+    let text = call(&e, "files", json!({}));
+    assert_eq!(
+        text,
+        "3 index entries in 2 roots; give folder, subject, kind or query to list them, path for one\n  auto: 2\n  wohnen: 1 (1 gone)\n"
+    );
+    let text = call(&e, "files", json!({"folder": "auto"}));
+    assert_eq!(
+        text,
+        "2 index entries match, showing 1 to 2 (path | kind | title | date | state):\nauto/CAR-LEDGER.md | ledger | Car ledger | 2026-11-30 | current\nauto/recherche/ | research | Lease offers | no date | current\n"
+    );
+    let text = call(&e, "files", json!({"subject": "lease-4711", "limit": 1}));
+    assert!(text.ends_with("... 1 more; next offset 1\n"), "{text}");
+    let text = call(
+        &e,
+        "files",
+        json!({"subject": "lease-4711", "limit": 1, "offset": 1}),
+    );
+    assert!(
+        text.contains("auto/recherche/ |") && !text.contains("more;"),
+        "{text}"
+    );
+    let text = call(&e, "files", json!({"kind": "ledger", "query": "mileage"}));
+    assert!(text.starts_with("1 index entries match"), "{text}");
+    let text = call(&e, "files", json!({"query": "nothing-like-this"}));
+    assert!(text.starts_with("no index entry matches"), "{text}");
+    let text = call(&e, "files", json!({"path": "auto/CAR-LEDGER.md"}));
+    assert!(
+        text.starts_with("auto/CAR-LEDGER.md (ledger): Car ledger\nstate: current; indexed "),
+        "{text}"
+    );
+    assert!(text.contains("facts:\n  monthly_rate = 640.00 EUR [user] (where: Rates)\n  odometer = 23400 km [user] (where: Mileage)\n"), "{text}");
+    assert!(
+        text.contains("deadlines:\n  2027-03-01 Service due - Book the workshop\n"),
+        "{text}"
+    );
+    let out = call_tool(
+        &e.ctx(),
+        "files",
+        Some(&args(json!({"path": "auto/none.md"}))),
+    );
+    assert!(
+        out.is_error && out.text.starts_with("no index entry for"),
+        "{}",
+        out.text
+    );
+    let out = call_tool(&e.ctx(), "files", Some(&args(json!({"limit": 0}))));
+    assert!(
+        out.is_error && out.text.contains("limit must be 1 to 200"),
+        "{}",
+        out.text
+    );
+    // JSON: paging fields and states.
+    let v: Value = serde_json::from_str(&call(
+        &e,
+        "files",
+        json!({"folder": "auto", "limit": 1, "format": "json"}),
+    ))
+    .unwrap();
+    assert_eq!(v["total"], 2);
+    assert_eq!(v["more"], 1);
+    assert_eq!(v["next_offset"], 1);
+    assert_eq!(v["entries"][0]["state"], "current");
+    // Stale after an edit.
+    edit_ledger(&e);
+    let text = call(&e, "files", json!({"kind": "ledger"}));
+    assert!(text.contains("| 2026-11-30 | stale\n"), "{text}");
+    let text = call(&e, "files", json!({}));
+    assert!(text.contains("  auto: 2 (1 stale)\n"), "{text}");
+}
+
+#[test]
+fn files_and_the_report_only_todo_serve_a_read_only_server() {
+    let mut e = indexed("640.00", "lease-4711");
+    e.settings.profile = ToolProfile::ReadOnly;
+    let before = snapshot(&e.settings.data_dir);
+    let text = call(&e, "files", json!({"folder": "auto"}));
+    assert!(text.starts_with("2 index entries match"), "{text}");
+    let text = call(&e, "index_todo", json!({}));
+    assert!(text.starts_with("index: 3 of 5 files covered"), "{text}");
+    let text = call(&e, "overview", json!({}));
+    assert!(
+        text.contains("\nindex: 3 of 5 files covered, 0 stale, 1 orphans\n"),
+        "{text}"
+    );
+    assert_eq!(snapshot(&e.settings.data_dir), before);
+}
+
+#[test]
+fn search_finds_entries_and_names_their_origin() {
+    let e = indexed("640.00", "lease-4711");
+    let text = call(&e, "search", json!({"query": "odometer"}));
+    assert_eq!(
+        text,
+        "2 hits for \"odometer\"\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\n"
+    );
+    // A value that differs from the checked one says so and is not current.
+    let text = call(&e, "search", json!({"query": "640"}));
+    assert!(
+        text.contains(
+            "(differs from the checked 635.10 EUR in 2026-03-20-beispiel-leasing-bestaetigung)"
+        ),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&call(
+        &e,
+        "search",
+        json!({"query": "640", "format": "json"}),
+    ))
+    .unwrap();
+    assert_eq!(v["hits"][0]["origin"], "index");
+    assert_eq!(v["hits"][0]["kind"], "file");
+    assert_eq!(v["hits"][0]["current"], false);
+    // The same value as the sheet ranks below the sheet hits on a tie and
+    // says so; sheet and bank hits name their origin.
+    let same = indexed("635.10", "lease-4711");
+    let v: Value = serde_json::from_str(&call(
+        &same,
+        "search",
+        json!({"query": "monthly_rate 635.10", "format": "json"}),
+    ))
+    .unwrap();
+    let hits = v["hits"].as_array().unwrap();
+    let index_hit = hits.iter().find(|h| h["origin"] == "index").unwrap();
+    assert!(
+        index_hit["snippet"]
+            .as_str()
+            .unwrap()
+            .ends_with("(same value as 2026-03-20-beispiel-leasing-bestaetigung)"),
+        "{index_hit}"
+    );
+    assert!(hits.iter().any(|h| h["origin"] == "sheet"));
+    let v: Value = serde_json::from_str(&call(
+        &same,
+        "search",
+        json!({"query": "fitness", "format": "json"}),
+    ))
+    .unwrap();
+    assert!(
+        v["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["origin"] == "bank")
+    );
+    // A stale entry is not current and says so.
+    edit_ledger(&e);
+    let text = call(&e, "search", json!({"query": "odometer 23400"}));
+    assert!(text.contains("(where: Mileage) [stale]"), "{text}");
+}
+
+#[test]
+fn deadlines_and_overview_include_the_index() {
+    let e = indexed("640.00", "lease-4711");
+    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    assert!(
+        text.starts_with(
+            "deadlines as of 2026-12-04: 1 overdue, 5 due within 120 days (1 from index entries)\n"
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains("\n2027-03-01 in 87d [lease-4711] Service due - Book the workshop (indexed: auto/CAR-LEDGER.md)\n"),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&call(
+        &e,
+        "deadlines",
+        json!({"within_days": 120, "format": "json"}),
+    ))
+    .unwrap();
+    assert_eq!(v["indexed"]["items"][0]["file"], "auto/CAR-LEDGER.md");
+    assert_eq!(v["indexed"]["items"][0]["mark"], "current");
+    // Not within the default 30 days: the sheet list is as before.
+    let text = call(&e, "deadlines", json!({}));
+    assert!(!text.contains("indexed:"), "{text}");
+    let text = call(&e, "overview", json!({"as_of": "2027-02-15"}));
+    assert!(
+        text.contains("deadlines: 5 overdue, 1 due within 30 days (1 from index entries)\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nindex: 3 of 5 files covered, 0 stale, 1 orphans\n"),
+        "{text}"
+    );
+    // A stale entry's deadline is listed, marked stale; a gone one is counted.
+    edit_ledger(&e);
+    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    assert!(
+        text.contains("(indexed: auto/CAR-LEDGER.md, stale)"),
+        "{text}"
+    );
+    std::fs::remove_file(e.settings.data_dir.join("auto/CAR-LEDGER.md")).unwrap();
+    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    assert!(!text.contains("Service due"), "{text}");
+    assert!(
+        text.contains(
+            "note: 1 deadline of index entries whose file is gone are not shown; see index_todo"
+        ),
+        "{text}"
+    );
+}
+
+#[test]
+fn overview_stays_within_its_budget() {
+    for as_of in ["2026-12-04", "2027-02-15", "2027-06-30"] {
+        let e = indexed("640.00", "lease-4711");
+        let text = call(&e, "overview", json!({"as_of": as_of}));
+        assert!(
+            text.chars().count() <= crate::tools::OVERVIEW_BUDGET,
+            "{as_of}: {} characters\n{text}",
+            text.chars().count()
+        );
+    }
+}
+
+/// An index that cannot be read is named on the card, in deadlines, files,
+/// search and overview; it never looks like an empty index.
+#[test]
+fn an_unreadable_index_is_named_by_every_reading_tool() {
+    let e = indexed("640.00", "lease-4711");
+    // The index folder of the test's own copy becomes a file.
+    let dir = e.settings.data_dir.join("_europenny/index");
+    std::fs::remove_dir_all(&dir).unwrap();
+    std::fs::write(&dir, "not a folder\n").unwrap();
+    let card = call(&e, "subject", json!({"subject": "lease-4711"}));
+    assert!(card.contains("\nindex: not read: "), "{card}");
+    assert!(card.contains("is not a folder"), "{card}");
+    assert!(card.contains("  monthly_rate = 635.10 EUR"), "{card}");
+    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    assert!(text.contains("\nindex: not read: "), "{text}");
+    let text = call(&e, "files", json!({"folder": "auto"}));
+    assert!(text.starts_with("index: not read: "), "{text}");
+    let v: Value = serde_json::from_str(&call(&e, "files", json!({"format": "json"}))).unwrap();
+    assert!(
+        v["index_notes"][0]
+            .as_str()
+            .unwrap()
+            .starts_with("index: not read: "),
+        "{v}"
+    );
+    let text = call(&e, "overview", json!({}));
+    assert!(text.contains("\nindex: not read: "), "{text}");
+    let text = call(&e, "search", json!({"query": "Service due"}));
+    assert!(
+        text.contains("(index not searched: index: not read: "),
+        "{text}"
+    );
+}
+
+/// Index settings that cannot be read leave every entry unchecked, never
+/// stale, and say why.
+#[test]
+fn unreadable_index_settings_leave_entries_unchecked() {
+    let e = indexed("640.00", "lease-4711");
+    std::fs::write(
+        e.settings.data_dir.join("_europenny/europenny.toml"),
+        "[index\nroots = \n",
+    )
+    .unwrap();
+    let text = call(&e, "files", json!({"path": "auto/CAR-LEDGER.md"}));
+    assert!(
+        text.starts_with("index: files not compared with their entries: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("state: unchecked (index settings cannot be read);"),
+        "{text}"
+    );
+    let card = call(&e, "subject", json!({"subject": "lease-4711"}));
+    assert!(
+        card.contains(
+            "[indexed: auto/CAR-LEDGER.md, Mileage, unchecked (index settings cannot be read)]"
+        ),
+        "{card}"
+    );
+    assert!(!card.contains("stale"), "{card}");
+}
+
+/// Sheets that cannot be read do not hide entry deadlines; a list with
+/// nothing in it says what was not looked at.
+#[test]
+fn deadlines_list_entry_deadlines_when_no_sheet_can_be_read() {
+    fn spoil(dir: &std::path::Path) {
+        for d in std::fs::read_dir(dir).unwrap() {
+            let p = d.unwrap().path();
+            if p.is_dir() {
+                spoil(&p);
+            } else if p.parent().is_some_and(|x| x.ends_with("akten"))
+                && p.extension().is_some_and(|x| x == "md")
+            {
+                std::fs::write(&p, "no frontmatter\n").unwrap();
+            }
+        }
+    }
+    let e = indexed("640.00", "lease-4711");
+    spoil(&e.settings.data_dir);
+    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    assert!(
+        text.starts_with("sheets were found but none could be read; their deadlines are missing\ndeadlines from index entries as of 2026-12-04: 0 overdue, 1 due within 120 days\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("2027-03-01 in 87d [lease-4711] Service due - Book the workshop (indexed: auto/CAR-LEDGER.md)"),
+        "{text}"
+    );
+    // Overdue ones too.
+    let text = call(&e, "deadlines", json!({"as_of": "2027-04-01"}));
+    assert!(
+        text.contains("0 due within 30 days") && text.contains("1 overdue"),
+        "{text}"
+    );
+    // Nothing at all: the answer says what it did not look at.
+    let bare = env();
+    spoil(&bare.settings.data_dir);
+    let text = call(&bare, "deadlines", json!({}));
+    assert!(
+        text.contains("\nnot looked at: 5 files not indexed yet"),
+        "{text}"
+    );
+}
+
+/// A search that finds nothing says what it did not search and where the
+/// bank data ends.
+#[test]
+fn a_search_without_hits_says_what_it_did_not_look_at() {
+    let e = env();
+    let text = call(&e, "search", json!({"query": "zyxwvut"}));
+    assert!(
+        text.starts_with("0 hits for \"zyxwvut\"\nnot searched or behind: 5 files not indexed yet; bank data ends 2026-11-30\n"),
+        "{text}"
+    );
+    let v: Value = serde_json::from_str(&call(
+        &e,
+        "search",
+        json!({"query": "zyxwvut", "format": "json"}),
+    ))
+    .unwrap();
+    assert_eq!(v["not_looked_at"][0], "5 files not indexed yet");
+    // A search with hits carries no such line.
+    let text = call(&e, "search", json!({"query": "Leasing"}));
+    assert!(!text.contains("not searched or behind"), "{text}");
+}
+
+/// Every file below `dir` with its bytes and modification time.
+fn snapshot(
+    dir: &std::path::Path,
+) -> std::collections::BTreeMap<String, (Vec<u8>, std::time::SystemTime)> {
+    fn walk(
+        root: &std::path::Path,
+        dir: &std::path::Path,
+        out: &mut std::collections::BTreeMap<String, (Vec<u8>, std::time::SystemTime)>,
+    ) {
+        for e in std::fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                walk(root, &p, out);
+            } else {
+                let rel = p.strip_prefix(root).unwrap().to_string_lossy().to_string();
+                let modified = std::fs::metadata(&p).unwrap().modified().unwrap();
+                out.insert(rel, (std::fs::read(&p).unwrap(), modified));
+            }
+        }
+    }
+    let mut out = std::collections::BTreeMap::new();
+    walk(dir, dir, &mut out);
+    out
+}

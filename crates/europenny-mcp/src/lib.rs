@@ -23,7 +23,10 @@ mod card;
 mod card_cases;
 mod context;
 mod error;
+mod files;
 mod index;
+#[cfg(test)]
+mod index_reading_tests;
 mod intake;
 mod search;
 mod server;
