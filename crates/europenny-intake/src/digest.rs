@@ -106,6 +106,10 @@ pub struct Digest {
     /// has read the digest that shows them.
     pub unattended_decisions: Vec<String>,
     pub unattended_decisions_total: usize,
+    /// Projects created since (run log lines `project_set created`), with
+    /// title, goal, who created them and the session: listed until the
+    /// person has read the digest that shows them.
+    pub new_projects: Vec<String>,
     pub inbox_files: usize,
     pub unreviewed: usize,
     /// The cut-off of this digest: where it read the run log to, with a
@@ -271,6 +275,7 @@ impl Digest {
             && self.filed.is_empty()
             && self.decisions.is_empty()
             && self.unattended_decisions.is_empty()
+            && self.new_projects.is_empty()
     }
 
     /// The lines per list that keep the text below [`DIGEST_TARGET_CHARS`]
@@ -344,6 +349,7 @@ impl Digest {
                 &self.unattended_decisions,
                 self.unattended_decisions_total,
             ),
+            ("new projects", &self.new_projects, self.new_projects.len()),
         ] {
             if total == 0 {
                 continue;
@@ -404,6 +410,12 @@ struct Marker {
 fn marker(data_dir: &Path) -> Option<Marker> {
     let text = std::fs::read_to_string(data_dir.join(MARKER_FILE)).ok()?;
     serde_json::from_str(&text).ok()
+}
+
+/// Up to when the person read the digest last (the newest run log time it
+/// covered), or `None` when no digest was marked read.
+pub fn digest_read_until(data_dir: &Path) -> Option<String> {
+    marker(data_dir).map(|m| m.read_until)
 }
 
 /// The sheets these run log entries show filed (after the marker's time
@@ -910,6 +922,17 @@ pub fn digest(
             decisions.push(line);
         }
     }
+    // Projects sessions set up since, the newest first.
+    let new_projects: Vec<String> = journal
+        .entries
+        .iter()
+        .rev()
+        .filter(|e| e.op == "project_set" && e.outcome == "created" && after(e))
+        .map(|e| match &e.detail {
+            Some(d) => one_line(d),
+            None => e.ids.join(" "),
+        })
+        .collect();
     let inbox_files = crate::inbox::list_inbox(cfg, &base)
         .map(|l| l.total_files)
         .unwrap_or(0);
@@ -962,6 +985,7 @@ pub fn digest(
         decisions,
         unattended_decisions_total: unattended_decisions.len(),
         unattended_decisions,
+        new_projects,
         inbox_files,
         unreviewed: base
             .sheets()
@@ -1217,8 +1241,10 @@ pub(crate) mod tests {
         let base = cfg.load_base().unwrap();
         let late = crate::review::find_sheet(&base, LATE).unwrap();
         assert!(!late.reviewed.is_reviewed());
+        assert!(digest_read_until(cfg.require_data().unwrap()).is_none());
         // Marked read up to the first digest: the late sheet is still new.
         let marked = mark_read(&cfg, &seen.read_until).unwrap();
+        assert!(digest_read_until(cfg.require_data().unwrap()).is_some());
         assert_eq!(marked.filed, 3);
         let next = digest(&cfg, &opts(), &[]).unwrap();
         let ids: Vec<&str> = next.filed.iter().map(|f| f.id.as_str()).collect();

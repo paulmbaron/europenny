@@ -401,6 +401,7 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
     let many = europenny_sessions::Coverage {
         registered: 99_999,
         unread: 99_999,
+        partly_read: 99_999,
         unread_since: Some("2026-12-01T00:00:00Z".to_string()),
         gone_unread: 99_999,
         refused: 99_999,
@@ -410,6 +411,7 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
     let none = europenny_sessions::Coverage {
         registered: 0,
         unread: 0,
+        partly_read: 0,
         unread_since: None,
         gone_unread: 0,
         refused: 0,
@@ -428,6 +430,26 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         europenny_bank::broken_proof_text(99, &"x".repeat(120), d("2026-10-01"), d("2026-10-31"));
     let upgrade = europenny_bank::upgrade_note_text(2);
     let bank = (worst(&held) + worst(&broken)).max(worst(&upgrade));
+    // The projects line: active names cut at its line length, or the one
+    // line for a registry that does not parse.
+    let names: Vec<String> = (0..99).map(|i| format!("project-number-{i:02}")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let fitted = crate::sessions::fit_names(&names, crate::tools::LIST_LINE);
+    assert!(
+        fitted.chars().count() <= crate::tools::LIST_LINE,
+        "{fitted}"
+    );
+    let broken_registry = {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("_europenny")).unwrap();
+        std::fs::write(tmp.path().join("_europenny/projects.md"), "## Not A Slug\n").unwrap();
+        europenny_sessions::projects_overview_line(tmp.path()).unwrap()
+    };
+    assert!(
+        broken_registry.contains("does not parse"),
+        "{broken_registry}"
+    );
+    let projects = worst(&fitted).max(worst(&broken_registry));
     let listed = |l: &str| {
         l.len() > 11
             && l.starts_with("  ")
@@ -439,7 +461,7 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         let text = call(&e, "overview", json!({"as_of": as_of}));
         let present: usize = text
             .lines()
-            .filter(|l| l.starts_with("sessions:"))
+            .filter(|l| l.starts_with("sessions:") || l.starts_with("projects:"))
             .map(|l| l.chars().count() + 1)
             .sum();
         let cut: usize = text
@@ -448,7 +470,7 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
             .map(|l| l.chars().count() + 1)
             .sum();
         let more = "  ... 99 more findings; see findings".len() + 1;
-        let total = text.chars().count() - present - cut + more + sessions + bank;
+        let total = text.chars().count() - present - cut + more + sessions + projects + bank;
         assert!(
             total <= crate::tools::OVERVIEW_BUDGET,
             "{as_of}: {total} characters at most\n{text}"

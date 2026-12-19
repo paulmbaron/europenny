@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{SessionError, io_err};
 use crate::names::{root_problem, session_id_problem, transcript_path_problem};
-use crate::transcript::{Probe, probe};
+use crate::transcript::{Probe, probe, read_transcript_file_at};
 
 /// The folder below `_europenny` that holds everything of this crate.
 pub const SESSIONS_DIR: &str = "sessions";
@@ -103,6 +103,13 @@ pub struct QueueEntry {
     /// The stamp that note was bound to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noted_stamp: Option<String>,
+    /// How far the last note read: bytes of the transcript, and the last
+    /// typed position within them. A session that grew beyond is new
+    /// again, partly read: from the next position on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_position: Option<usize>,
     /// The stamp the sweep last looked at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub probed: Option<String>,
@@ -338,6 +345,18 @@ pub fn mark(data_dir: &Path, input: &[u8], now: &str, own: bool) -> Result<PathB
         .map_err(SessionError::refused)?;
     let bytes = serde_json::to_vec(&m).map_err(|e| SessionError::refused(e.to_string()))?;
     write_new(&dir, &m.session_id, &bytes)
+}
+
+/// The one line `session mark` prints for a session that starts (hook event
+/// `SessionStart`), so the running session knows its own id; `None` for
+/// every other event and under the reading run's variable (`own`).
+pub fn start_line(m: &SpoolMark, own: bool) -> Option<String> {
+    (!own && m.event.as_deref() == Some("SessionStart")).then(|| {
+        format!(
+            "europenny: this chat is session {}; record what the person decides with session_note (session_guide).",
+            m.session_id
+        )
+    })
 }
 
 /// The prefix of a spool file still being written.
@@ -594,6 +613,8 @@ pub fn register(
             reason: None,
             noted: None,
             noted_stamp: None,
+            read_bytes: None,
+            read_position: None,
             probed: None,
             source: source.to_string(),
         });
@@ -611,7 +632,9 @@ pub fn register(
     let Some(s) = st else {
         return Registered::None;
     };
-    let older = e.size.is_some_and(|old| s.size < old);
+    // A hook's mark may be older than what is known; the sweep's own look
+    // is the file as it is now, so a smaller size there is a shrink.
+    let older = source != "sweep" && e.size.is_some_and(|old| s.size < old);
     if older || e.stamp.as_deref() == Some(s.stamp.as_str()) {
         return Registered::None;
     }
@@ -739,7 +762,8 @@ impl QueueView {
         let unread = self.unread();
         Coverage {
             registered: self.entries.len(),
-            unread: unread.len(),
+            unread: unread.iter().filter(|e| !partly_read(e)).count(),
+            partly_read: unread.iter().filter(|e| partly_read(e)).count(),
             unread_since: unread.iter().map(|e| newest(e).to_string()).min(),
             gone_unread: gone_unread(&self.entries),
             refused: self.refused().len(),
@@ -767,7 +791,156 @@ pub fn tmp_is_young(modified: Option<std::time::SystemTime>, now: std::time::Sys
 /// True when a session went away before a note read all of it: never
 /// noted, or grown since its note.
 pub fn gone_before_read(e: &QueueEntry) -> bool {
-    e.state == State::Gone && (e.noted.is_none() || e.noted_stamp != e.stamp)
+    e.state == State::Gone
+        && (e.noted.is_none()
+            || match e.read_bytes {
+                Some(r) => e.size.is_some_and(|s| s > r),
+                None => e.noted_stamp != e.stamp,
+            })
+}
+
+/// True when a session was noted up to a point and has grown since: new
+/// again, from the position after [`QueueEntry::read_position`] on.
+pub fn partly_read(e: &QueueEntry) -> bool {
+    e.state.is_unread() && e.noted.is_some() && e.read_bytes.is_some()
+}
+
+/// What a transcript holds beyond the part its notes read, decided on the
+/// transcript as read now. A pure decision.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Beyond {
+    /// No typed message of the person beyond the noted part (no whole line,
+    /// or only the assistant and tool lines): nothing to note.
+    Nothing,
+    /// Typed messages beyond it: the session has an unread part.
+    Typed,
+    /// The noted part is not what it was: the transcript was rewritten or
+    /// shrank, so positions may have changed.
+    Rewritten,
+}
+
+/// Why a session's positions are not trusted: said by the digest, the queue
+/// and a refused note alike.
+pub const REWRITTEN: &str = "this transcript was rewritten since it was noted: positions may have changed; earlier records are kept";
+
+/// The part of the transcript the notes of an entry read: its length and
+/// hash, when the entry carries them (a note of the current form).
+pub fn noted_part(e: &QueueEntry) -> Option<(u64, String)> {
+    let (n, h) = crate::transcript::parse_stamp(e.noted_stamp.as_deref()?)?;
+    (e.read_bytes == Some(n)).then_some((n, h))
+}
+
+/// What lies beyond `n` bytes hashed `hash` in `t`, which was read with
+/// `n` among its marks.
+pub fn beyond_noted(t: &crate::transcript::Transcript, n: u64, hash: &str) -> Beyond {
+    if t.hash_at(n) != Some(hash) {
+        Beyond::Rewritten
+    } else if t.messages.iter().any(|m| m.end > n) {
+        Beyond::Typed
+    } else {
+        Beyond::Nothing
+    }
+}
+
+/// Settle an entry on what lies beyond its noted part: with nothing typed
+/// beyond, it is read and the read part reaches as far as `t` was read;
+/// typed messages beyond leave it new with an unread part; a rewritten one
+/// is new with the reason. A pure decision on the entry.
+pub fn settle_beyond(e: &mut QueueEntry, t: &crate::transcript::Transcript, b: Beyond) {
+    match b {
+        Beyond::Nothing => {
+            e.state = State::Read;
+            e.reason = None;
+            if e.read_bytes.is_none_or(|r| t.read_bytes > r) {
+                e.read_bytes = Some(t.read_bytes);
+                e.noted_stamp = Some(t.stamp());
+            }
+            e.read_position = t.messages.last().map(|m| m.position).or(e.read_position);
+        }
+        Beyond::Typed => {
+            e.state = State::New;
+            e.reason = None;
+        }
+        Beyond::Rewritten => {
+            e.state = State::New;
+            e.reason = Some(REWRITTEN.to_string());
+        }
+    }
+}
+
+/// The transcript `<id>.jsonl` directly inside a project folder of one of
+/// `roots` (no deeper; links are not followed), with its stat.
+pub fn find_in_roots(roots: &[String], id: &str) -> Option<(PathBuf, Stat)> {
+    if session_id_problem(id).is_some() {
+        return None;
+    }
+    let name = format!("{id}.jsonl");
+    for root in roots {
+        if root_problem(root).is_some() {
+            continue;
+        }
+        let plain_dir = |p: &Path| {
+            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        };
+        if !plain_dir(Path::new(root)) {
+            continue;
+        }
+        let Ok(projects) = std::fs::read_dir(root) else {
+            continue;
+        };
+        for p in projects.filter_map(Result::ok) {
+            if !plain_dir(&p.path()) {
+                continue;
+            }
+            let f = p.path().join(&name);
+            if let Some(st) = stat(&f) {
+                return Some((f, st));
+            }
+        }
+    }
+    None
+}
+
+/// Register a session no hook has reported yet (a running one: its end
+/// hook has not run) from the configured roots, under the write lock with
+/// a run log line. `Ok(None)` when no root holds `<id>.jsonl`.
+pub fn register_from_roots(
+    data_dir: &Path,
+    id: &str,
+    now: &str,
+) -> Result<Option<QueueEntry>, SessionError> {
+    let cfg = sessions_config(data_dir)?;
+    let Some((path, st)) = find_in_roots(&cfg.roots, id) else {
+        return Ok(None);
+    };
+    let shown = path.to_string_lossy().into_owned();
+    if let Some(l) = link_on_the_way(&shown, &cfg.roots) {
+        return Err(SessionError::refused(format!(
+            "the transcript path passes through a link ({l}); it is not read"
+        )));
+    }
+    let lock = JournalLock::acquire(data_dir)?;
+    let mut l = load_locked(&lock)?;
+    if l.queue.entries.iter().all(|e| e.session_id != id) {
+        register(
+            &mut l.queue.entries,
+            id,
+            &shown,
+            None,
+            Some(&st),
+            now,
+            "lookup",
+        );
+        store_locked(&lock, &l)?;
+        let _ = lock.note(
+            &JournalEntry::new("session_register", "lookup")
+                .id(id.to_string())
+                .path(QUEUE_FILE, "")
+                .detail("found in a transcript root by its id; no hook had reported it yet"),
+        );
+    }
+    Ok(l.queue.entries.into_iter().find(|e| e.session_id == id))
 }
 
 /// Sessions whose transcript went away before any note read them.
@@ -781,8 +954,11 @@ fn gone_unread(entries: &[QueueEntry]) -> usize {
 pub struct Coverage {
     /// Sessions in the queue.
     pub registered: usize,
-    /// Not yet read (new or unreadable).
+    /// Never read (new or unreadable, no note yet).
     pub unread: usize,
+    /// Noted up to a point and grown since by typed messages: sessions
+    /// with unread parts. Not counted in `unread`.
+    pub partly_read: usize,
     pub unread_since: Option<String>,
     /// Gone before any note read them: what they held is not in the record.
     pub gone_unread: usize,
@@ -798,10 +974,11 @@ impl Coverage {
     /// The line about unread sessions, or `None`.
     pub fn unread_line(&self) -> Option<String> {
         let oldest = self.unread_since.as_deref()?;
-        (self.unread > 0).then(|| {
+        (self.unread + self.partly_read > 0).then(|| {
             format!(
-                "sessions: {} registered and not yet read, the oldest from {}; the record may be behind there - see session_queue",
+                "sessions: {} unread, {} with unread parts (noted up to a message, typed messages since), the oldest from {}; the record may be behind there - see session_queue",
                 self.unread,
+                self.partly_read,
                 oldest.get(..10).unwrap_or(oldest)
             )
         })
@@ -994,6 +1171,9 @@ pub struct SweepReport {
     pub added: usize,
     /// Read, unreadable or gone sessions that changed and are new again.
     pub back_to_new: usize,
+    /// Grown since their note without a typed message of the person:
+    /// read again with no note needed.
+    pub read_without_note: usize,
     pub gone: usize,
     pub unreadable: usize,
     /// Transcripts found in the roots.
@@ -1036,6 +1216,12 @@ impl SweepReport {
             self.unreadable,
             self.unread
         );
+        if self.read_without_note > 0 {
+            s.push_str(&format!(
+                "  {} grown since their note without a typed message of the person: read, no note needed\n",
+                self.read_without_note
+            ));
+        }
         if self.skipped_names > 0 {
             s.push_str(&format!(
                 "  {} files in the roots have no session id as their name and were left out\n",
@@ -1238,17 +1424,15 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
                 Ok(m) => {
                     let st = stat_of(&m);
                     if e.state == State::Gone || e.stamp.as_deref() != Some(st.stamp.as_str()) {
-                        let grown = e.size.is_none_or(|s| st.size >= s);
-                        if grown {
-                            if e.state != State::New {
-                                rep.back_to_new += 1;
-                            }
-                            e.size = Some(st.size);
-                            e.modified.clone_from(&st.modified);
-                            e.stamp = Some(st.stamp.clone());
-                            e.state = State::New;
-                            e.reason = None;
+                        // Grown or shrunk: looked at again below.
+                        if e.state != State::New {
+                            rep.back_to_new += 1;
                         }
+                        e.size = Some(st.size);
+                        e.modified.clone_from(&st.modified);
+                        e.stamp = Some(st.stamp.clone());
+                        e.state = State::New;
+                        e.reason = None;
                     }
                 }
             }
@@ -1257,6 +1441,30 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
         if e.state == State::New && e.probed != e.stamp && budget > 0 {
             if std::fs::symlink_metadata(path).is_ok_and(|m| europenny_intake::not_local(&m)) {
                 rep.not_local += 1;
+                continue;
+            }
+            // Noted before: what lies beyond the noted part. Without a
+            // typed message there it needs no note and is read again.
+            if let Some((n, h)) = noted_part(e) {
+                let size = e.size.unwrap_or(0);
+                if size > budget {
+                    continue;
+                }
+                budget -= size;
+                if let Ok(t) = read_transcript_file_at(path, size, Some(&e.session_id), &[n]) {
+                    let b = beyond_noted(&t, n, &h);
+                    settle_beyond(e, &t, b);
+                    if b == Beyond::Nothing {
+                        rep.read_without_note += 1;
+                        let was_read = before
+                            .iter()
+                            .any(|x| x.session_id == e.session_id && x.state == State::Read);
+                        if was_read {
+                            rep.back_to_new = rep.back_to_new.saturating_sub(1);
+                        }
+                    }
+                }
+                e.probed.clone_from(&e.stamp);
                 continue;
             }
             let look = PROBE_BYTES.min(budget);
@@ -1295,10 +1503,11 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
         let entry = JournalEntry::new("session_sweep", "ok")
             .path(QUEUE_FILE, "")
             .detail(format!(
-                "{} marks folded, {} added, {} new again, {} gone, {} unreadable, {} not yet read{}",
+                "{} marks folded, {} added, {} new again, {} read without a note, {} gone, {} unreadable, {} not yet read{}",
                 rep.folded,
                 rep.added,
                 rep.back_to_new,
+                rep.read_without_note,
                 rep.gone,
                 rep.unreadable,
                 rep.unread,
@@ -1337,6 +1546,16 @@ mod tests {
         let m = parse_hook_input(ok.to_string().as_bytes(), "T").unwrap();
         assert_eq!(m.session_id, "s1");
         assert_eq!(m.event.as_deref(), Some("SessionEnd"));
+        assert!(start_line(&m, false).is_none(), "only at the start");
+        let start = serde_json::json!({"session_id": "s1", "transcript_path": p, "hook_event_name": "SessionStart"});
+        let ms = parse_hook_input(start.to_string().as_bytes(), "T").unwrap();
+        assert_eq!(
+            start_line(&ms, false).as_deref(),
+            Some(
+                "europenny: this chat is session s1; record what the person decides with session_note (session_guide)."
+            )
+        );
+        assert!(start_line(&ms, true).is_none(), "not in a reading run");
         assert_eq!(m.marked, "T");
         for bad in [
             "".to_string(),
@@ -1516,7 +1735,7 @@ mod tests {
         assert!(
             v.unread_line()
                 .unwrap()
-                .contains("1 registered and not yet read")
+                .contains("1 unread, 0 with unread parts")
         );
         assert!(v.find("s1").is_some());
         assert_eq!(v.read_count(), 0);
@@ -1592,6 +1811,7 @@ mod tests {
         let c = Coverage {
             registered: 5,
             unread: 2,
+            partly_read: 1,
             unread_since: Some("2026-12-01T00:00:00Z".into()),
             gone_unread: 1,
             refused: 1,
@@ -1600,7 +1820,7 @@ mod tests {
         };
         let l = c.lines().join("\n");
         assert!(
-            l.contains("2 registered and not yet read, the oldest from 2026-12-01"),
+            l.contains("sessions: 2 unread, 1 with unread parts (noted up to a message, typed messages since), the oldest from 2026-12-01"),
             "{l}"
         );
         assert!(l.contains("1 gone before they were read"), "{l}");

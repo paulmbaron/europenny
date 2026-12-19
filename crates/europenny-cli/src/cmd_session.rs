@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
-use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, mark, now_text, sweep};
+use europenny_sessions::{
+    MAX_HOOK_INPUT, RUN_ENV, mark, now_text, parse_hook_input, start_line, sweep,
+};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -60,6 +62,11 @@ enum Cmd {
         /// Report what the sweep would fold, register and move; change nothing
         #[arg(long)]
         dry_run: bool,
+    },
+    /// How to note a session: procedure, fields, quote rules, areas.
+    Guide {
+        #[command(flatten)]
+        common: Common,
     },
     /// Sessions not yet read, newest first.
     Queue {
@@ -108,6 +115,9 @@ struct DecisionsCli {
     /// Also superseded and rejected records
     #[arg(long)]
     all: bool,
+    /// Without --area: every record of every area, not one line per area
+    #[arg(long, conflicts_with = "area")]
+    all_areas: bool,
 }
 
 #[derive(Parser)]
@@ -207,11 +217,22 @@ pub fn run_mark(args: &[String]) -> i32 {
         eprintln!("europenny session mark: stdin could not be read ({e}); nothing was registered");
         return 0;
     }
-    if let Err(e) = mark(&data, &input, &now_text(), own) {
-        eprintln!(
+    let now = now_text();
+    match mark(&data, &input, &now, own) {
+        Ok(_) => {
+            // A starting session learns its own id: one line on stdout,
+            // which the client shows the session.
+            if let Some(l) = parse_hook_input(&input, &now)
+                .ok()
+                .and_then(|m| start_line(&m, own))
+            {
+                println!("{l}");
+            }
+        }
+        Err(e) => eprintln!(
             "europenny session mark: {}; nothing was registered",
             europenny_facts::one_line(&e.to_string())
-        );
+        ),
     }
     0
 }
@@ -234,6 +255,7 @@ fn exec(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Guide { common } => via_tool(&common, "session_guide", Map::new()),
         Cmd::Queue { common, limit } => {
             let mut a = Map::new();
             if let Some(l) = limit {
@@ -299,6 +321,142 @@ pub fn run(args: &[String]) -> i32 {
     }
 }
 
+#[derive(Parser)]
+#[command(
+    name = "europenny projects",
+    about = "The person's active projects; parked and done ones with --all"
+)]
+struct ProjectsCli {
+    #[command(flatten)]
+    common: Common,
+    /// Also parked and done projects
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "europenny project",
+    about = "The card of one project, or `project set` to create or change one"
+)]
+struct ProjectCli {
+    #[command(flatten)]
+    common: Common,
+    /// The project's slug
+    slug: String,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "europenny project set",
+    about = "Create a project or change its fields; parking, finishing and reopening only from the person's own shell"
+)]
+struct ProjectSetCli {
+    #[command(flatten)]
+    common: Common,
+    /// kebab-case, for example car-purchase
+    slug: String,
+    #[arg(long)]
+    title: Option<String>,
+    /// One line: what the project is for
+    #[arg(long)]
+    goal: Option<String>,
+    /// active, parked or done
+    #[arg(long)]
+    state: Option<String>,
+    /// Where its files live (repeatable; replaces the list); compared as a
+    /// string, never read
+    #[arg(long = "where", value_name = "PATH")]
+    where_: Vec<String>,
+    /// Clear the list of paths
+    #[arg(long, conflicts_with = "where_")]
+    no_where: bool,
+    /// With --state parked or done: why, for example "not a project"
+    #[arg(long)]
+    reason: Option<String>,
+    /// An existing project a new one resembles and is different from
+    /// (repeatable)
+    #[arg(long = "distinct-from", value_name = "SLUG")]
+    distinct_from: Vec<String>,
+    /// The session that creates it
+    #[arg(long)]
+    session: Option<String>,
+}
+
+fn report(name: &str, result: Result<Result<i32>, clap::Error>) -> i32 {
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(e)) => {
+            eprintln!("{name}: {e:#}");
+            1
+        }
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() { 2 } else { 0 }
+        }
+    }
+}
+
+/// `europenny projects [--all]`.
+pub fn run_projects(args: &[String]) -> i32 {
+    let argv = std::iter::once("europenny projects".to_string()).chain(args.iter().cloned());
+    report(
+        "europenny projects",
+        ProjectsCli::try_parse_from(argv).map(|c| {
+            let mut a = Map::new();
+            if c.all {
+                a.insert("all".into(), json!(true));
+            }
+            via_tool(&c.common, "projects", a)
+        }),
+    )
+}
+
+/// `europenny project <slug>` and `europenny project set <slug> ...`.
+pub fn run_project(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("set") {
+        let argv =
+            std::iter::once("europenny project set".to_string()).chain(args[1..].iter().cloned());
+        return report(
+            "europenny project set",
+            ProjectSetCli::try_parse_from(argv).map(|c| {
+                // Under the reading run's variable the profile is unattended:
+                // the tool creates and adds context, and refuses parking,
+                // finishing and reopening.
+                let mut a = Map::new();
+                a.insert("slug".into(), json!(c.slug));
+                if !c.distinct_from.is_empty() {
+                    a.insert("distinct_from".into(), json!(c.distinct_from));
+                }
+                for (k, v) in [
+                    ("title", &c.title),
+                    ("goal", &c.goal),
+                    ("state", &c.state),
+                    ("reason", &c.reason),
+                    ("session", &c.session),
+                ] {
+                    if let Some(v) = v {
+                        a.insert(k.into(), json!(v));
+                    }
+                }
+                if !c.where_.is_empty() || c.no_where {
+                    a.insert("where".into(), json!(c.where_));
+                }
+                via_tool(&c.common, "project_set", a)
+            }),
+        );
+    }
+    let argv = std::iter::once("europenny project".to_string()).chain(args.iter().cloned());
+    report(
+        "europenny project",
+        ProjectCli::try_parse_from(argv).map(|c| {
+            let mut a = Map::new();
+            a.insert("slug".into(), json!(c.slug));
+            via_tool(&c.common, "project", a)
+        }),
+    )
+}
+
 /// `europenny decisions [--area a] [--all]` and `europenny decisions confirm`.
 pub fn run_decisions(args: &[String]) -> i32 {
     let result = if args.first().map(String::as_str) == Some("confirm") {
@@ -324,6 +482,9 @@ pub fn run_decisions(args: &[String]) -> i32 {
             }
             if c.all {
                 a.insert("all".into(), json!(true));
+            }
+            if c.all_areas {
+                a.insert("all_areas".into(), json!(true));
             }
             via_tool(&c.common, "decisions", a)
         })
@@ -359,5 +520,27 @@ mod tests {
         assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d"]).is_err());
         assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d", "--yes", "--no"]).is_err());
         assert!(DecisionsCli::try_parse_from(["d", "--data", "d", "--area", "x", "--all"]).is_ok());
+        assert!(DecisionsCli::try_parse_from(["d", "--data", "d", "--all-areas"]).is_ok());
+        assert!(
+            DecisionsCli::try_parse_from(["d", "--data", "d", "--area", "x", "--all-areas"])
+                .is_err()
+        );
+        assert!(
+            ProjectSetCli::try_parse_from([
+                "p",
+                "x",
+                "--data",
+                "d",
+                "--state",
+                "done",
+                "--reason",
+                "not a project",
+                "--distinct-from",
+                "y",
+                "--session",
+                "s1"
+            ])
+            .is_ok()
+        );
     }
 }

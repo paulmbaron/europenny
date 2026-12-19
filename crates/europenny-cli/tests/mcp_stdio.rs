@@ -147,8 +147,9 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    // Main's 30 and the 6 bank tools offered; 5 are held back.
-    assert_eq!(names.len(), 36, "{names:?}");
+    // The 34 of sessions and projects and the 6 bank tools offered; 5 are
+    // held back.
+    assert_eq!(names.len(), 40, "{names:?}");
     assert!(!names.contains(&"bookings_write"));
     for want in ["overview", "subject", "findings", "search", "ack_finding"] {
         assert!(names.contains(&want), "{names:?}");
@@ -395,7 +396,7 @@ fn read_only_server_hides_and_refuses_writing_tools() {
         .collect();
     // files and the report-only index_todo are read-only tools too, and the
     // four reading bank tools.
-    assert_eq!(names.len(), 22, "{names:?}");
+    assert_eq!(names.len(), 25, "{names:?}");
     assert!(names.contains(&"files") && names.contains(&"index_todo"));
     for hidden in [
         "booking_retire",

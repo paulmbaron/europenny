@@ -19,9 +19,11 @@ fn main() {
         Some("digest") => cmd_intake::run_digest(&args[1..]),
         Some("session") => cmd_session::run(&args[1..]),
         Some("decisions") => cmd_session::run_decisions(&args[1..]),
+        Some("projects") => cmd_session::run_projects(&args[1..]),
+        Some("project") => cmd_session::run_project(&args[1..]),
         _ => {
             eprintln!(
-                "usage: europenny <facts|bank|intake|index|digest|session|decisions|mcp> ..."
+                "usage: europenny <facts|bank|intake|index|digest|session|decisions|projects|project|mcp> ..."
             );
             2
         }

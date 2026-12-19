@@ -54,8 +54,9 @@ pub enum ToolProfile {
     /// The tools that only read; the digest without `mark_read`.
     ReadOnly,
     /// What an unattended intake run needs: reading, checking, writing
-    /// sheets (up to the run limit), pulling and noting; never reviewing,
-    /// acknowledging, recovering or marking the digest read.
+    /// sheets (up to the run limit), pulling and noting, noting sessions and
+    /// setting up projects; never reviewing, acknowledging, recovering,
+    /// confirming a decision, closing a project or marking the digest read.
     Unattended,
 }
 

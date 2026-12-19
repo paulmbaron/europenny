@@ -15,6 +15,7 @@
 //! messages are found by a weaker rule and it is marked `no_typed_marker`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
@@ -83,6 +84,10 @@ pub struct TypedMessage {
     pub reply_chars: usize,
     /// Files the assistant wrote or edited in this turn.
     pub files: Vec<String>,
+    /// The byte offset just after the line of this message: a note may
+    /// quote it only when it lies within the part of the file it is bound to.
+    #[serde(skip)]
+    pub end: u64,
 }
 
 impl TypedMessage {
@@ -506,6 +511,9 @@ pub struct ReadStats {
     pub buffer_peak: usize,
     /// Bytes read.
     pub bytes: u64,
+    /// The file ended in a line the client is still writing; it was left
+    /// out.
+    pub unfinished_tail: bool,
 }
 
 /// A transcript as read.
@@ -513,6 +521,16 @@ pub struct ReadStats {
 pub struct Transcript {
     pub format: TranscriptFormat,
     pub messages: Vec<TypedMessage>,
+    /// How many bytes were read: up to the end of the last whole line (an
+    /// unfinished last line that does not parse is left out: the client is
+    /// writing it).
+    pub read_bytes: u64,
+    /// SHA-256 of those bytes, the first [`STAMP_HASH_HEX`] hex digits.
+    pub read_hash: String,
+    /// The same of the first bytes at each length asked for that the file
+    /// reaches, wherever it falls.
+    #[serde(skip)]
+    pub prefix_hashes: Vec<(u64, String)>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
@@ -529,6 +547,131 @@ impl Transcript {
             .checked_sub(1)
             .and_then(|i| self.messages.get(i))
             .filter(|m| m.position == position)
+    }
+
+    /// The stamp a note is bound to: the bytes read and their hash.
+    pub fn stamp(&self) -> String {
+        format!("{}:{}", self.read_bytes, self.read_hash)
+    }
+
+    /// The hash of the first `n` bytes, when `n` was asked for and the file
+    /// reaches it.
+    pub fn hash_at(&self, n: u64) -> Option<&str> {
+        self.prefix_hashes
+            .iter()
+            .find(|(m, _)| *m == n)
+            .map(|(_, h)| h.as_str())
+    }
+}
+
+/// How many hex digits of SHA-256 a stamp carries.
+pub const STAMP_HASH_HEX: usize = 20;
+
+/// A stamp taken apart: the bytes read and the hash of them. `None` when it
+/// is not of the form `<bytes>:<hex>`. A pure decision on the string.
+pub fn parse_stamp(stamp: &str) -> Option<(u64, String)> {
+    let (n, h) = stamp.trim().split_once(':')?;
+    let n: u64 = n.parse().ok()?;
+    (h.len() == STAMP_HASH_HEX && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| (n, h.to_ascii_lowercase()))
+}
+
+fn hex_of(h: &sha2::Sha256) -> String {
+    use sha2::Digest as _;
+    let d = h.clone().finalize();
+    let mut s = String::new();
+    for b in d.iter() {
+        let _ = write!(s, "{b:02x}");
+    }
+    s.truncate(STAMP_HASH_HEX);
+    s
+}
+
+/// A reader that hashes and counts what is consumed, while it is read: no
+/// second pass over the file.
+struct Hashing<R> {
+    inner: R,
+    hasher: sha2::Sha256,
+    count: u64,
+    last: Option<u8>,
+    /// Lengths to take the hash of the bytes before, wherever they fall,
+    /// ascending; the next one not reached yet; the hashes taken.
+    marks: Vec<u64>,
+    next_mark: usize,
+    hashes: Vec<(u64, String)>,
+}
+
+impl<R: BufRead> Hashing<R> {
+    fn new(inner: R, marks: &[u64]) -> Self {
+        use sha2::Digest as _;
+        let hasher = sha2::Sha256::new();
+        let mut marks = marks.to_vec();
+        marks.sort_unstable();
+        marks.dedup();
+        let mut hashes = Vec::new();
+        let mut next_mark = 0;
+        if marks.first() == Some(&0) {
+            hashes.push((0, hex_of(&hasher)));
+            next_mark = 1;
+        }
+        Hashing {
+            inner,
+            hasher,
+            count: 0,
+            last: None,
+            marks,
+            next_mark,
+            hashes,
+        }
+    }
+}
+
+impl<R: BufRead> std::io::Read for Hashing<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = {
+            let avail = self.fill_buf()?;
+            let n = avail.len().min(buf.len());
+            buf[..n].copy_from_slice(&avail[..n]);
+            n
+        };
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Hashing<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        self.inner.fill_buf()
+    }
+
+    fn consume(&mut self, amt: usize) {
+        use sha2::Digest as _;
+        if amt > 0
+            && let Ok(b) = self.inner.fill_buf()
+        {
+            let mut s = &b[..amt.min(b.len())];
+            self.last = s.last().copied();
+            // Split at each mark, so that its hash is taken wherever it
+            // falls in a chunk.
+            while let Some(&m) = self.marks.get(self.next_mark) {
+                let Some(k) = m
+                    .checked_sub(self.count)
+                    .and_then(|k| usize::try_from(k).ok())
+                    .filter(|k| *k <= s.len())
+                else {
+                    break;
+                };
+                let (a, rest) = s.split_at(k);
+                self.hasher.update(a);
+                self.count += a.len() as u64;
+                self.hashes.push((m, hex_of(&self.hasher)));
+                self.next_mark += 1;
+                s = rest;
+            }
+            self.hasher.update(s);
+            self.count += s.len() as u64;
+        }
+        self.inner.consume(amt);
     }
 }
 
@@ -588,7 +731,12 @@ pub(crate) fn read_line_bounded<R: BufRead>(
                 buf.extend_from_slice(&chunk[..take]);
             }
         }
-        r.consume(if done { take + 1 } else { take });
+        // The line break apart: where a line ends is known with and
+        // without it.
+        r.consume(take);
+        if done {
+            r.consume(1);
+        }
         if done {
             return Ok(if too_long {
                 LineRead::TooLong
@@ -696,6 +844,8 @@ struct Candidate {
     reply: Option<String>,
     reply_chars: usize,
     files: Vec<String>,
+    /// The byte offset just after its line.
+    end: u64,
 }
 
 /// True when the text begins with an injected tag such as
@@ -858,6 +1008,8 @@ pub(crate) fn utc(ts: &str) -> Option<String> {
 #[derive(Debug, Default)]
 struct Builder {
     candidates: Vec<Candidate>,
+    /// The byte offset just after the line being read.
+    at: u64,
     any_origin: bool,
     any_user: bool,
     any_parsed: bool,
@@ -1061,6 +1213,7 @@ impl Builder {
             reply: None,
             reply_chars: 0,
             files: Vec::new(),
+            end: self.at,
         });
     }
 
@@ -1184,6 +1337,7 @@ impl Builder {
                     reply: c.reply,
                     reply_chars: c.reply_chars,
                     files: c.files,
+                    end: c.end,
                 });
             } else if let Some(prev) = messages.last_mut() {
                 if c.reply.is_some() {
@@ -1206,6 +1360,9 @@ impl Builder {
             first_time: self.first_time,
             last_time: self.last_time,
             stats,
+            read_bytes: 0,
+            read_hash: String::new(),
+            prefix_hashes: Vec::new(),
         })
     }
 }
@@ -1220,29 +1377,72 @@ pub fn read_transcript<R: std::io::Read>(
     max_line: usize,
     session: Option<&str>,
 ) -> Result<Transcript, TranscriptError> {
-    let mut r = BufReader::with_capacity(64 * 1024, reader.take(limit));
+    read_transcript_at(reader, limit, max_line, session, &[])
+}
+
+/// [`read_transcript`], and the hash of the first bytes at each of the
+/// lengths `marks` that the file reaches (what a note checks its stamp against). Bytes are
+/// hashed as they are read. An unfinished last line (no line break at the
+/// end) that does not parse is counted as a line but not read: the client
+/// is still writing it, and it is not part of `read_bytes`.
+pub fn read_transcript_at<R: std::io::Read>(
+    reader: R,
+    limit: u64,
+    max_line: usize,
+    session: Option<&str>,
+    marks: &[u64],
+) -> Result<Transcript, TranscriptError> {
+    let mut r = Hashing::new(
+        BufReader::with_capacity(64 * 1024, reader.take(limit)),
+        marks,
+    );
     let mut buf: Vec<u8> = Vec::new();
     let mut b = Builder {
         expected: session.map(str::to_string),
         ..Builder::default()
     };
     loop {
+        let saved = (r.hasher.clone(), r.count);
         let got = read_line_bounded(&mut r, &mut buf, max_line)?;
         b.stats.buffer_peak = b.stats.buffer_peak.max(buf.capacity());
+        let whole = r.last == Some(b'\n');
+        let unfinished =
+            |buf: &[u8]| !whole && serde_json::from_slice::<serde::de::IgnoredAny>(buf).is_err();
         match got {
             LineRead::Eof => break,
+            LineRead::TooLong if !whole => {
+                (r.hasher, r.count) = saved;
+                b.stats.lines += 1;
+                b.stats.unfinished_tail = true;
+                break;
+            }
+            LineRead::Line if unfinished(&buf) => {
+                (r.hasher, r.count) = saved;
+                b.stats.lines += 1;
+                b.stats.unfinished_tail = true;
+                break;
+            }
             LineRead::TooLong => {
                 b.stats.lines += 1;
                 b.stats.too_long += 1;
             }
             LineRead::Line => {
                 b.stats.lines += 1;
-                b.stats.bytes += buf.len() as u64 + 1;
+                b.stats.bytes += buf.len() as u64 + u64::from(whole);
+                // A message ends where its line ends, the line break left
+                // out: the same whether the break was written yet or not.
+                b.at = r.count - u64::from(whole);
                 b.line(&buf);
             }
         }
     }
-    b.finish()
+    let (read_bytes, read_hash) = (r.count, hex_of(&r.hasher));
+    let prefix_hashes = std::mem::take(&mut r.hashes);
+    let mut t = b.finish()?;
+    t.read_bytes = read_bytes;
+    t.read_hash = read_hash;
+    t.prefix_hashes = prefix_hashes;
+    Ok(t)
 }
 
 /// Read the transcript at `path` up to `limit` bytes. A link is refused:
@@ -1252,13 +1452,30 @@ pub fn read_transcript_file(
     limit: u64,
     session: Option<&str>,
 ) -> Result<Transcript, TranscriptError> {
+    read_transcript_file_at(path, limit, session, &[])
+}
+
+/// [`read_transcript_file`] with the hashes of the first bytes at `marks`
+/// (see [`read_transcript_at`]).
+pub fn read_transcript_file_at(
+    path: &Path,
+    limit: u64,
+    session: Option<&str>,
+    marks: &[u64],
+) -> Result<Transcript, TranscriptError> {
     let meta = std::fs::symlink_metadata(path)?;
     if meta.file_type().is_symlink() || !meta.is_file() {
         return Err(TranscriptError::Unreadable(
             "it is a link or not a regular file; links are not followed".into(),
         ));
     }
-    read_transcript(std::fs::File::open(path)?, limit, MAX_LINE_BYTES, session)
+    read_transcript_at(
+        std::fs::File::open(path)?,
+        limit,
+        MAX_LINE_BYTES,
+        session,
+        marks,
+    )
 }
 
 /// What a short look at a transcript found.
@@ -1454,6 +1671,7 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            end: 0,
         };
         assert!(m.holds_quote("Mein Satz."));
         assert!(!m.holds_quote("FREMDER TEXT"));
@@ -1575,6 +1793,7 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            end: 0,
         }
     }
 
@@ -1849,5 +2068,91 @@ pub(crate) mod tests {
             t.messages[1].asked.as_deref(),
             Some("Soll ich ihn k\u{fc}ndigen?\nErledigt.")
         );
+    }
+}
+
+#[cfg(test)]
+mod stamp_tests {
+    use super::tests::typed;
+    use super::*;
+
+    /// The stamp is the bytes read and their hash; a later read with the
+    /// same prefix gives the same hash at that length.
+    #[test]
+    fn the_stamp_binds_to_a_prefix_hashed_while_reading() {
+        let a = typed("eins", "2026-12-10T09:00:00Z") + "\n";
+        let b = typed("zwei", "2026-12-10T09:01:00Z") + "\n";
+        let t1 = read_transcript_at(a.as_bytes(), u64::MAX, MAX_LINE_BYTES, None, &[]).unwrap();
+        assert_eq!(t1.read_bytes, a.len() as u64);
+        let (n, h) = parse_stamp(&t1.stamp()).unwrap();
+        assert_eq!(n, a.len() as u64);
+        assert_eq!(h.len(), STAMP_HASH_HEX);
+        let grown = format!("{a}{b}");
+        let t2 =
+            read_transcript_at(grown.as_bytes(), u64::MAX, MAX_LINE_BYTES, None, &[n]).unwrap();
+        assert_eq!(t2.hash_at(n), Some(h.as_str()));
+        // A message ends where its line ends, the line break left out.
+        assert_eq!(t2.messages[0].end, n - 1);
+        assert_eq!(t2.messages[1].end, grown.len() as u64 - 1);
+        // Anywhere, also within a line: the hash of that many bytes.
+        let t3 = read_transcript_at(
+            grown.as_bytes(),
+            u64::MAX,
+            MAX_LINE_BYTES,
+            None,
+            &[n - 1, n],
+        )
+        .unwrap();
+        let cut = read_transcript_at(
+            &a.as_bytes()[..a.len() - 1],
+            u64::MAX,
+            MAX_LINE_BYTES,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(cut.read_bytes, n - 1, "a whole last line without a break");
+        assert_eq!(t3.hash_at(n - 1), Some(cut.read_hash.as_str()));
+        assert_eq!(t3.hash_at(n), Some(h.as_str()), "two marks in one read");
+        // Beyond the file: no hash.
+        let t6 =
+            read_transcript_at(a.as_bytes(), u64::MAX, MAX_LINE_BYTES, None, &[n + 5]).unwrap();
+        assert!(t6.hash_at(n + 5).is_none());
+        // An unfinished last line is left out; a whole one without a line
+        // break is read.
+        let half = format!("{a}{}", &b[..10]);
+        let t4 = read_transcript_at(half.as_bytes(), u64::MAX, MAX_LINE_BYTES, None, &[]).unwrap();
+        assert_eq!(t4.read_bytes, a.len() as u64);
+        assert!(t4.stats.unfinished_tail);
+        assert_eq!(t4.read_hash, t1.read_hash);
+        let no_break = format!("{a}{}", b.trim_end());
+        let t5 =
+            read_transcript_at(no_break.as_bytes(), u64::MAX, MAX_LINE_BYTES, None, &[]).unwrap();
+        assert_eq!(t5.messages.len(), 2);
+        assert!(!t5.stats.unfinished_tail);
+        assert_eq!(t5.read_bytes, no_break.len() as u64, "in the read length");
+        // Its line break and a next line arrive: the stamp still holds and
+        // the message lies within it.
+        let later = format!("{no_break}\n{}", typed("drei", "2026-12-10T09:02:00Z"));
+        let t7 = read_transcript_at(
+            later.as_bytes(),
+            u64::MAX,
+            MAX_LINE_BYTES,
+            None,
+            &[t5.read_bytes],
+        )
+        .unwrap();
+        assert_eq!(t7.hash_at(t5.read_bytes), Some(t5.read_hash.as_str()));
+        assert_eq!(t7.messages[1].end, t5.read_bytes);
+        assert_eq!(t7.messages.len(), 3);
+        for bad in [
+            "",
+            "12",
+            "12:xyz",
+            "x:0123456789abcdef0123",
+            "120-1765357200.0",
+        ] {
+            assert!(parse_stamp(bad).is_none(), "{bad}");
+        }
     }
 }

@@ -10,9 +10,12 @@ use serde::Serialize;
 
 use crate::error::SessionError;
 use crate::names::transcript_path_problem;
-use crate::queue::{State, queue_view, stat};
+use crate::queue::{
+    Beyond, REWRITTEN, Stat, State, beyond_noted, noted_part, now_text, queue_view,
+    register_from_roots, stat,
+};
 use crate::transcript::{
-    ReadStats, Transcript, TranscriptError, TranscriptFormat, TypedMessage, read_transcript_file,
+    ReadStats, Transcript, TranscriptError, TranscriptFormat, TypedMessage, read_transcript_file_at,
 };
 
 /// The most characters of one page.
@@ -36,6 +39,8 @@ pub struct DigestTurn {
     pub reply: Option<String>,
     pub reply_chars: usize,
     pub files: Vec<String>,
+    /// Read by an earlier note: what it held is in the record already.
+    pub noted: bool,
 }
 
 /// A digest page.
@@ -71,6 +76,9 @@ pub struct DigestRequest {
     pub position: Option<usize>,
     /// With `position`: characters to skip.
     pub offset: Option<usize>,
+    /// A session not in the queue is looked for in the transcript roots
+    /// and registered (not in the read-only profile).
+    pub register: bool,
 }
 
 fn cut(s: &str, from: usize, max: usize) -> (String, usize) {
@@ -80,7 +88,7 @@ fn cut(s: &str, from: usize, max: usize) -> (String, usize) {
     (shown, more)
 }
 
-fn turn(m: &TypedMessage, offset: usize, max: usize) -> DigestTurn {
+fn turn(m: &TypedMessage, offset: usize, max: usize, noted_up_to: usize) -> DigestTurn {
     let (text, more) = cut(&m.display(), offset, max);
     let reply = m.reply.as_ref().map(|r| cut(r, 0, REPLY_CHARS).0);
     DigestTurn {
@@ -92,6 +100,7 @@ fn turn(m: &TypedMessage, offset: usize, max: usize) -> DigestTurn {
         reply,
         reply_chars: m.reply_chars,
         files: m.files.clone(),
+        noted: m.position <= noted_up_to,
     }
 }
 
@@ -108,7 +117,11 @@ impl DigestTurn {
                 )
             })
             .unwrap_or_default();
-        let mut s = format!("[{}]{when} the person wrote:\n", self.position);
+        let mut s = format!(
+            "[{}]{when}{} the person wrote:\n",
+            self.position,
+            if self.noted { " (already noted)" } else { "" }
+        );
         if self.offset > 0 {
             let _ = writeln!(s, "  (from character {})", self.offset);
         }
@@ -148,12 +161,12 @@ impl DigestTurn {
 }
 
 /// The pages of a transcript, newest first: the turns of each page.
-fn paginate(t: &Transcript) -> Vec<Vec<DigestTurn>> {
+fn paginate(t: &Transcript, noted_up_to: usize) -> Vec<Vec<DigestTurn>> {
     let mut pages: Vec<Vec<DigestTurn>> = Vec::new();
     let mut cur: Vec<DigestTurn> = Vec::new();
     let mut used = 0;
     for m in t.messages.iter().rev() {
-        let d = turn(m, 0, MESSAGE_CHARS);
+        let d = turn(m, 0, MESSAGE_CHARS, noted_up_to);
         let n = d.render().chars().count();
         if !cur.is_empty() && used + n > PAGE_CHARS {
             pages.push(std::mem::take(&mut cur));
@@ -176,11 +189,15 @@ pub fn session_digest(
     req: DigestRequest,
 ) -> Result<SessionDigest, SessionError> {
     let view = queue_view(data_dir)?;
-    let Some(e) = view.find(session) else {
-        return Err(SessionError::refused(format!(
-            "the session `{}` is not in the queue; session_queue lists the registered ones",
-            europenny_facts::one_line(session)
-        )));
+    let found;
+    let e = match view.find(session) {
+        Some(e) => e,
+        None if req.register => {
+            found = register_from_roots(data_dir, session, &now_text())?
+                .ok_or_else(|| not_registered(session, true))?;
+            &found
+        }
+        None => return Err(not_registered(session, false)),
     };
     if e.state == State::Own {
         return Err(SessionError::refused(
@@ -195,8 +212,25 @@ pub fn session_digest(
                 .unwrap_or("outside the transcript roots")
         )));
     }
-    let (t, stamp) = read_queued(&e.session_id, &e.transcript)?;
+    let part = noted_part(e);
+    let marks: Vec<u64> = part.iter().map(|(n, _)| *n).collect();
+    let (t, _) = read_queued_at(&e.session_id, &e.transcript, &marks)?;
+    let stamp = t.stamp();
+    let rewritten = part
+        .as_ref()
+        .is_some_and(|(n, h)| beyond_noted(&t, *n, h) == Beyond::Rewritten);
     let mut notes = Vec::new();
+    if rewritten {
+        notes.push(format!(
+            "{REWRITTEN}; nothing is shown as already noted, and a note on it needs reread: true (full profile)"
+        ));
+    }
+    if t.stats.unfinished_tail {
+        notes.push(
+            "the last line is still being written: it is left out, and not part of the stamp"
+                .to_string(),
+        );
+    }
     if t.format == TranscriptFormat::NoTypedMarker {
         notes.push("older format: no user line carries a typed-message marker, so typed messages are guessed; everything noted from this session is stored as a proposal for the person to confirm".to_string());
     }
@@ -225,10 +259,36 @@ pub fn session_digest(
             t.stats.too_long
         ));
     }
-    if let Some(n) = &e.noted {
+    // A hint, never an assignment: the working folder lies in a project's
+    // `where`, by comparing path strings.
+    if let Some(cwd) = &t.cwd {
+        let ps = crate::project::read_projects(data_dir).unwrap_or_default();
+        let data = data_dir.to_string_lossy();
+        for slug in crate::project::cwd_projects(&ps, cwd, &data) {
+            notes.push(format!(
+                "cwd matches project {slug}: its area projects/{slug} may fit what was said here; decide from the content"
+            ));
+        }
+    }
+    let noted_up_to = if rewritten {
+        0
+    } else {
+        e.read_position.unwrap_or(0)
+    };
+    if let (Some(n), false) = (&e.noted, rewritten) {
+        let p = noted_up_to;
         notes.push(format!(
-            "noted before on {}; a new note adds what is new and keeps every record (one it no longer states is marked, not removed)",
-            n.get(..10).unwrap_or(n)
+            "noted before on {} up to message {p}; {}",
+            n.get(..10).unwrap_or(n),
+            if p < t.messages.len() {
+                format!(
+                    "a note now covers messages {} to {}; the records of messages up to {p} stay as they are",
+                    p + 1,
+                    t.messages.len()
+                )
+            } else {
+                "no typed message since: nothing to note".to_string()
+            }
         ));
     }
     let (turns, page, pages, position) = match req.position {
@@ -240,14 +300,14 @@ pub fn session_digest(
                 ))
             })?;
             (
-                vec![turn(m, req.offset.unwrap_or(0), PAGE_CHARS)],
+                vec![turn(m, req.offset.unwrap_or(0), PAGE_CHARS, noted_up_to)],
                 1,
                 1,
                 Some(p),
             )
         }
         None => {
-            let mut all = paginate(&t);
+            let mut all = paginate(&t, noted_up_to);
             let pages = all.len();
             let page = req.page.unwrap_or(1);
             if page == 0 || page > pages {
@@ -279,9 +339,27 @@ pub fn session_digest(
     })
 }
 
-/// Read the transcript of a queued session as it is now: the transcript
-/// and its stamp. Unreadable is an error that names the reason.
-pub(crate) fn read_queued(session: &str, path: &str) -> Result<(Transcript, String), SessionError> {
+/// Why a session is not there: not registered, and how to register it.
+pub(crate) fn not_registered(session: &str, looked: bool) -> SessionError {
+    SessionError::refused(format!(
+        "the session `{}` is not registered{}; a hook (session mark) or europenny session sweep registers it, and session_digest or session_note outside the read-only profile looks for it in the transcript roots",
+        europenny_facts::one_line(session),
+        if looked {
+            ", and no transcript root holds it"
+        } else {
+            ""
+        }
+    ))
+}
+
+/// Read the transcript of a queued session as it is now, up to the size
+/// stat gave before the read (returned too), with the hashes of its first
+/// bytes at `marks`. Unreadable is an error that names the reason.
+pub(crate) fn read_queued_at(
+    session: &str,
+    path: &str,
+    marks: &[u64],
+) -> Result<(Transcript, Stat), SessionError> {
     let unreadable = |reason: String| SessionError::Unreadable {
         session: session.to_string(),
         reason,
@@ -291,8 +369,8 @@ pub(crate) fn read_queued(session: &str, path: &str) -> Result<(Transcript, Stri
     }
     let st = stat(Path::new(path))
         .ok_or_else(|| unreadable("the transcript is gone, a link or not a regular file".into()))?;
-    match read_transcript_file(Path::new(path), st.size, Some(session)) {
-        Ok(t) => Ok((t, st.stamp)),
+    match read_transcript_file_at(Path::new(path), st.size, Some(session), marks) {
+        Ok(t) => Ok((t, st)),
         Err(TranscriptError::Unreadable(r)) => Err(unreadable(r)),
         Err(TranscriptError::Io(e)) => Err(unreadable(format!("it cannot be read: {e}"))),
     }
@@ -485,7 +563,19 @@ mod tests {
         let e = session_digest(&data, "nope", DigestRequest::default())
             .unwrap_err()
             .to_string();
-        assert!(e.contains("not in the queue"), "{e}");
+        assert!(e.contains("is not registered"), "{e}");
+        // Looked for in the roots: none configured here, so still not there.
+        let e = session_digest(
+            &data,
+            "nope",
+            DigestRequest {
+                register: true,
+                ..Default::default()
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("no transcript root holds it"), "{e}");
     }
 
     #[test]

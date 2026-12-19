@@ -21,18 +21,29 @@ use europenny_facts::{FactBase, Level, Value};
 use europenny_intake::{IntakeConfig, JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
-use crate::digest::read_queued;
+use crate::digest::{not_registered, read_queued_at};
 use crate::error::SessionError;
-use crate::names::{areas, session_id_problem, topic_problem};
-use crate::notefile::{NoteLog, NoteResolution, SessionNote, render_area_log};
+use crate::names::{session_id_problem, topic_problem};
+use crate::notefile::{
+    NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
+    render_note_file,
+};
+use crate::project::{
+    GENERAL_AREA, NewProject, PROJECT_AREA_PREFIX, Project, all_areas, apply_set, journal_project,
+    log_file_name, read_projects, store_projects, tell_line, unknown_project,
+};
 use crate::queue::{
-    Coverage, QUEUE_FILE, SESSIONS_DIR, State, load_locked, queue_view, read_own_file, register,
-    stat, store_locked,
+    Beyond, Coverage, QUEUE_FILE, REWRITTEN, SESSIONS_DIR, State, beyond_noted, load_locked,
+    noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
 };
 use crate::record::{
     DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, parse, record_id, render, settle,
 };
-use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat};
+use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
+
+/// Named once in a refused note: where the draft format is explained.
+pub const GUIDE_HINT: &str =
+    "session_guide (europenny session guide) explains the note's fields and the quote rules";
 
 /// The most resolutions or log entries of one note.
 pub const MAX_ITEMS: usize = 20;
@@ -103,6 +114,14 @@ pub struct NoteDraft {
     /// The reading session's own id: never queued for reading.
     #[serde(default)]
     pub reader_session: Option<String>,
+    /// Cover the whole transcript again, from the first message (full
+    /// profile only): a record of the session it no longer states is
+    /// marked.
+    #[serde(default)]
+    pub reread: bool,
+    /// Projects this note opens, to note into them in the same call.
+    #[serde(default)]
+    pub new_projects: Vec<NewProject>,
 }
 
 /// One record that changed with a note or an answer.
@@ -192,6 +211,9 @@ pub struct NoteOutcome {
     /// Files written, relative to the data folder.
     pub written: Vec<String>,
     pub warnings: Vec<String>,
+    /// Projects the note set up; the session tells the person.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub created_projects: Vec<Project>,
 }
 
 impl NoteOutcome {
@@ -224,6 +246,9 @@ impl NoteOutcome {
         let _ = writeln!(s, "written: {}", self.written.join(", "));
         for w in &self.warnings {
             let _ = writeln!(s, "warning: {}", europenny_facts::one_line(w));
+        }
+        for p in &self.created_projects {
+            let _ = writeln!(s, "{}", tell_line(p));
         }
         s
     }
@@ -323,6 +348,9 @@ pub fn draft_problems(d: &NoteDraft) -> Vec<String> {
     }
     if !d.nothing && d.resolutions.is_empty() && d.log.is_empty() {
         p.push("give resolutions, log, or nothing: true".into());
+    }
+    if d.new_projects.len() > MAX_ITEMS {
+        p.push(format!("at most {MAX_ITEMS} new projects"));
     }
     if d.resolutions.len() > MAX_ITEMS || d.log.len() > MAX_ITEMS {
         p.push(format!(
@@ -425,8 +453,9 @@ fn note_path(data: &Path, session: &str) -> std::path::PathBuf {
         .join(format!("{session}.md"))
 }
 
-/// Every note, and how many could not be read.
-fn read_notes(data: &Path) -> (Vec<SessionNote>, usize) {
+/// Every block of every note file that still speaks (see
+/// [`current_blocks`]), and how many files could not be read.
+pub(crate) fn read_notes(data: &Path) -> (Vec<SessionNote>, usize) {
     let dir = data.join("_europenny").join(SESSIONS_DIR).join(NOTES_DIR);
     let mut out = Vec::new();
     let mut bad = 0;
@@ -441,9 +470,9 @@ fn read_notes(data: &Path) -> (Vec<SessionNote>, usize) {
         match read_own_file(&e.path())
             .ok()
             .flatten()
-            .map(|t| SessionNote::parse(&t))
+            .map(|t| parse_note_file(&t))
         {
-            Some(Ok(n)) => out.push(n),
+            Some(Ok(blocks)) => out.extend(current_blocks(blocks)),
             _ => bad += 1,
         }
     }
@@ -613,30 +642,27 @@ fn quote_problem(
     Ok(context)
 }
 
-/// The stage a note reached; a failure names it, and sending the same note
+/// Every stage a note can reach, in order; the projects only when the note
+/// opens one. A failure names the stages stored, and sending the same note
 /// again finishes it.
-const STAGES: [&str; 4] = [
-    "the session note",
-    "the decision records",
-    "the area logs",
-    "the queue",
-];
-
-fn stage_err(done: usize, e: SessionError) -> SessionError {
+fn stage_err(stages: &[&str], done: usize, e: SessionError) -> SessionError {
     let reached = if done == 0 {
         "nothing was stored".to_string()
     } else {
-        format!("stored: {}", STAGES[..done].join(", "))
+        format!("stored: {}", stages[..done].join(", "))
     };
     SessionError::refused(format!(
         "{reached}; not stored: {} ({e}). Send the same note again to finish it: nothing is stored twice",
-        STAGES[done..].join(", ")
+        stages[done..].join(", ")
     ))
 }
 
 /// Check and store one session's note. See the module docs. `by` is the
-/// profile of the run: an unattended run may not send `nothing: true` for a
-/// session that has records.
+/// profile of the run. A note covers the typed messages after the ones the
+/// session's notes read before, up to its stamp; it leaves the records and
+/// log lines of earlier messages as they are. `reread: true` (full profile
+/// only) covers the transcript from the start again: then a record of the
+/// session the note no longer states is marked, never removed.
 pub fn note_session(
     cfg: &IntakeConfig,
     d: &NoteDraft,
@@ -645,7 +671,13 @@ pub fn note_session(
 ) -> Result<NoteOutcome, SessionError> {
     let data = cfg.require_data()?.to_path_buf();
     let mut problems = draft_problems(d);
+    if d.reread && by == By::Unattended {
+        problems.push(
+            "reread: true covers the whole transcript again and may mark records: only a run of the full profile sends it".into(),
+        );
+    }
     if !problems.is_empty() {
+        problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
     let view = queue_view(&data)?;
@@ -664,38 +696,116 @@ pub fn note_session(
             )));
         }
         Some(e) => e.clone(),
-        None => {
-            return Err(SessionError::refused(format!(
-                "the session `{}` is not in the queue; session_queue lists the registered ones",
-                d.session
-            )));
-        }
+        // A running session no hook has reported yet: found by its id.
+        None => register_from_roots(&data, &d.session, now)?
+            .ok_or_else(|| not_registered(&d.session, true))?,
     };
-    let (t, stamp) = read_queued(&d.session, &entry.transcript)?;
-    if stamp != d.stamp.trim() {
+    // The note is bound to the part of the transcript the digest read: the
+    // file may have grown since (a running session grows with every tool
+    // call), but those bytes must be unchanged. Checked under the lock.
+    let Some((bound, hash)) = parse_stamp(&d.stamp) else {
         return Err(SessionError::refused(format!(
-            "the transcript has changed since the digest you read (stamp given {}, now {stamp}); read session_digest again and note from that",
+            "the stamp {} is not one session_digest gives (<bytes>:<hash>); read session_digest again and note from that. {GUIDE_HINT}",
             europenny_facts::one_line(&d.stamp)
         )));
+    };
+    let stamp = format!("{bound}:{hash}");
+    let lock = JournalLock::acquire(&data)?;
+    let part = noted_part(&entry);
+    let mut marks = vec![bound];
+    marks.extend(part.as_ref().map(|(n, _)| *n));
+    let (t, st) = read_queued_at(&d.session, &entry.transcript, &marks)?;
+    if t.read_bytes < bound || t.hash_at(bound) != Some(hash.as_str()) {
+        return Err(SessionError::refused(format!(
+            "the transcript has changed since the digest you read: its first {bound} bytes are not the ones the stamp was taken from (now {} bytes); read session_digest again and note from that",
+            t.read_bytes
+        )));
     }
-    let existing = read_records(&data)?;
-    if d.nothing && by == By::Unattended && existing.iter().any(|r| r.session == d.session) {
-        return Err(SessionError::refused(
-            "nothing: true for a session that has records is refused in the unattended profile; records are never removed by a note, the person rejects them",
-        ));
+    if let Some((n, h)) = &part
+        && !d.reread
+    {
+        if beyond_noted(&t, *n, h) == Beyond::Rewritten {
+            return Err(SessionError::refused(format!(
+                "{REWRITTEN}. Read session_digest again and send the note with reread: true, covering the whole transcript (full profile)"
+            )));
+        }
+        if bound < *n {
+            return Err(SessionError::refused(format!(
+                "the stamp is older than the last note of this session, which read up to message {}; read session_digest again and note from that",
+                entry.read_position.unwrap_or(0)
+            )));
+        }
     }
-    let known = areas(cfg);
+    // The range this note covers: after what earlier notes read, up to
+    // the last typed message within the stamp.
+    let after = if d.reread {
+        0
+    } else {
+        entry.read_position.unwrap_or(0)
+    };
+    let to = t
+        .messages
+        .iter()
+        .filter(|m| m.end <= bound)
+        .map(|m| m.position)
+        .max()
+        .unwrap_or(0);
+    let note_name = format!("{}.md", d.session);
+    let earlier_blocks = match read_own_file(&note_path(&data, &d.session))? {
+        None => Vec::new(),
+        Some(text) => parse_note_file(&text).map_err(|e| {
+            SessionError::refused(format!(
+                "_europenny/{SESSIONS_DIR}/{NOTES_DIR}/{note_name} does not have the shape europenny writes ({e}); it is not overwritten - undo the hand edit or move the file away"
+            ))
+        })?,
+    };
+    // Projects the note opens, checked like project_set.
+    let mut projects = read_projects(&data)?;
+    let data_text = data.to_string_lossy().into_owned();
+    let mut created: Vec<String> = Vec::new();
+    for np in &d.new_projects {
+        let slug = np.slug.trim();
+        let same = |p: &&Project| {
+            p.slug == slug
+                && p.title == europenny_facts::one_line(np.title.trim())
+                && p.session.as_deref() == Some(d.session.as_str())
+        };
+        if projects.iter().any(|p| same(&p)) {
+            // Sent again: this session created it already.
+            continue;
+        }
+        if projects.iter().any(|p| p.slug == slug) {
+            problems.push(format!(
+                "new_projects: the project `{slug}` exists already; note into projects/{slug} without declaring it"
+            ));
+            continue;
+        }
+        match apply_set(
+            &mut projects,
+            &np.as_set(Some(&d.session)),
+            now,
+            by,
+            &data_text,
+        ) {
+            Ok(_) => created.push(slug.to_string()),
+            Err(ps) => problems.extend(ps.into_iter().map(|e| format!("new_projects {slug}: {e}"))),
+        }
+    }
+    let projects_folder = crate::names::areas(cfg).iter().any(|a| a == "projects");
+    let known = all_areas(cfg, &projects);
     let area_problem = |a: &str| {
-        (!known.iter().any(|k| k == a)).then(|| {
-            format!(
-                "`{}` is not an area of this data folder; areas: {}",
+        (!known.iter().any(|k| k == a)).then(|| match a.strip_prefix(PROJECT_AREA_PREFIX) {
+            Some(slug) => unknown_project(slug, &projects),
+            None => format!(
+                "`{}` is not an area of this data folder; areas: {}{}",
                 europenny_facts::one_line(a),
-                if known.is_empty() {
-                    "none".to_string()
+                known.join(", "),
+                if projects_folder {
+                    " (the top folder named projects is not a role: projects/<slug> are the project areas)"
                 } else {
-                    known.join(", ")
+                    ""
                 }
-            )
+            ),
         })
     };
     let older = t.format == TranscriptFormat::NoTypedMarker;
@@ -716,9 +826,22 @@ pub fn note_session(
                     .into(),
             );
         }
-        let msg = t.message(r.position);
+        let msg = t.message(r.position).filter(|m| m.end <= bound);
         let mut context: Context = (None, None);
         match msg {
+            _ if r.position <= after => problems.push(format!(
+                "{at}: message {} was noted before: the notes of this session reach message {after}, and a note covers the messages after it; its records stay as they are{}",
+                r.position,
+                if by == By::Full {
+                    " (to note the whole transcript again, send reread: true)"
+                } else {
+                    ""
+                }
+            )),
+            None if t.message(r.position).is_some() => problems.push(format!(
+                "{at}: message {} lies beyond the part of the transcript the digest read; read session_digest again to quote it",
+                r.position
+            )),
             None => problems.push(format!(
                 "{at}: there is no typed message at position {}; this transcript has {}",
                 r.position,
@@ -775,22 +898,14 @@ pub fn note_session(
         problems.push("two resolutions name the same topic and position; give each once".into());
     }
     if !problems.is_empty() {
+        problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
 
-    // Store, under the lock, after checking that nothing moved meanwhile.
-    let lock = JournalLock::acquire(&data)?;
-    if stat(Path::new(&entry.transcript)).map(|s| s.stamp) != Some(stamp.clone()) {
-        return Err(SessionError::refused(
-            "the transcript changed while the note was checked; read session_digest again",
-        ));
-    }
+    // Store, under the lock taken before the transcript was read.
     let mut l = load_locked(&lock)?;
     let mut all = read_records(&data)?;
     let before: BTreeMap<String, Record> = all.iter().map(|r| (r.id.clone(), r.clone())).collect();
-    // A note never removes or changes a record: a known one is left alone
-    // (a record the note states again loses its not-in-latest-note mark),
-    // a new one is added, one the note no longer states is marked.
     let stated_now: BTreeSet<String> = records.iter().map(|r| r.id.clone()).collect();
     // A rejection keeps out any later record of the same message, whatever
     // its topic, and the same statement from any session; the same
@@ -825,8 +940,14 @@ pub fn note_session(
         new_ids.insert(r.id.clone());
         all.push(r);
     }
-    for r in all.iter_mut().filter(|r| r.session == d.session) {
-        r.not_in_latest_note = !stated_now.contains(&r.id);
+    // A note never removes or changes a record of messages it does not
+    // cover. A re-read covers them again: a record it no longer states is
+    // marked, one it states again loses the mark.
+    for r in all
+        .iter_mut()
+        .filter(|r| r.session == d.session && r.position > after && r.position <= to)
+    {
+        r.not_in_latest_note = d.reread && !stated_now.contains(&r.id);
     }
     settle(&mut all);
     let cs = changes(&before, &all, &new_ids, by);
@@ -840,6 +961,9 @@ pub fn note_session(
         noted: now.to_string(),
         nothing: d.nothing,
         reader_session: d.reader_session.clone(),
+        after_position: after,
+        to_position: Some(to),
+        reread: d.reread,
         resolutions: all
             .iter()
             .filter(|r| r.session == d.session && stated_now.contains(&r.id))
@@ -874,28 +998,44 @@ pub fn note_session(
             })
             .collect(),
     };
-    let old_note = read_own_file(&note_path(&data, &d.session))
-        .ok()
-        .flatten()
-        .and_then(|t| SessionNote::parse(&t).ok());
-    let mut touched: BTreeSet<String> = note.areas().into_iter().collect();
-    if let Some(o) = &old_note {
-        touched.extend(o.areas());
+    // One block per note, appended; the same note sent again (its stage
+    // failed before the queue moved on) replaces its own block only.
+    let mut blocks = earlier_blocks;
+    let resent = blocks.last().is_some_and(|b| {
+        b.stamp == note.stamp && b.after_position == note.after_position && b.reread == note.reread
+    });
+    if resent {
+        blocks.pop();
     }
+    let mut touched: BTreeSet<String> = note.areas().into_iter().collect();
+    if d.reread || resent {
+        // Blocks a re-read covers leave the logs.
+        for b in &blocks {
+            touched.extend(b.areas());
+        }
+    }
+    blocks.push(note);
     // Records of other sessions whose state changed show in their area's log.
     for c in &cs {
         touched.insert(c.area.clone());
     }
     touched.retain(|a| known.contains(a));
 
-    // Stage 1: the note. Stage 2: the records, with their run log lines.
-    // Stage 3: the area logs. Stage 4: the queue. Each stage can be done
-    // again: a second send of the same note finds the records it added and
-    // adds nothing twice.
+    let mut stages: Vec<&str> = Vec::new();
+    if !created.is_empty() {
+        stages.push("the projects");
+    }
+    stages.extend([
+        "the session note",
+        "the decision records",
+        "the area logs",
+        "the queue",
+    ]);
     let mut written = Vec::new();
+    let mut warnings = Vec::new();
     // A failure names the stage in the answer and in the run log.
     let fail = |done: usize, e: SessionError| -> SessionError {
-        let err = stage_err(done, e);
+        let err = stage_err(&stages, done, e);
         let _ = lock.note(
             &JournalEntry::new("session_note", if done == 0 { "failed" } else { "partial" })
                 .id(d.session.clone())
@@ -903,46 +1043,79 @@ pub fn note_session(
         );
         err
     };
-    let note_name = format!("{}.md", d.session);
+    let mut done = 0;
+    let mut created_projects: Vec<Project> = Vec::new();
+    if !created.is_empty() {
+        store_projects(&lock, &projects).map_err(|e| fail(done, e))?;
+        written.push(crate::project::PROJECTS_FILE.to_string());
+        for p in projects.iter().filter(|p| created.contains(&p.slug)) {
+            warnings.extend(journal_project(&lock, "created", p));
+            created_projects.push(p.clone());
+        }
+        done += 1;
+    }
     lock.replace_tool_file(
         &[SESSIONS_DIR, NOTES_DIR],
         &note_name,
-        note.render().as_bytes(),
+        render_note_file(&blocks).as_bytes(),
     )
-    .map_err(|e| fail(0, e.into()))?;
+    .map_err(|e| fail(done, e.into()))?;
     written.push(format!("_europenny/{SESSIONS_DIR}/{NOTES_DIR}/{note_name}"));
+    done += 1;
     lock.replace_tool_file(&[], DECISIONS_NAME, render(&all).as_bytes())
-        .map_err(|e| fail(1, e.into()))?;
+        .map_err(|e| fail(done, e.into()))?;
     written.push(DECISIONS_FILE.to_string());
-    let mut warnings = journal_changes(&lock, &d.session, &cs);
+    done += 1;
+    warnings.extend(journal_changes(&lock, &d.session, &cs));
     let (notes, unreadable) = read_notes(&data);
     for a in &touched {
-        let name = format!("{a}.md");
+        let name = log_file_name(a);
         lock.replace_tool_file(
             &[SESSIONS_DIR, LOGS_DIR],
             &name,
             render_area_log(a, &notes, unreadable).as_bytes(),
         )
-        .map_err(|e| fail(2, e.into()))?;
+        .map_err(|e| fail(done, e.into()))?;
         written.push(format!("_europenny/{SESSIONS_DIR}/{LOGS_DIR}/{name}"));
     }
+    done += 1;
     if let Some(e) = l
         .queue
         .entries
         .iter_mut()
         .find(|e| e.session_id == d.session)
     {
-        let st = stat(Path::new(&entry.transcript));
-        e.state = State::Read;
+        // Typed messages beyond the bound: the session keeps an unread
+        // part. None (only the assistant's lines, or a line still being
+        // written): it is read as far as it was read now.
+        let typed_beyond = t.messages.iter().any(|m| m.end > bound);
+        e.state = if typed_beyond {
+            State::New
+        } else {
+            State::Read
+        };
         e.reason = None;
         e.noted = Some(now.to_string());
-        e.noted_stamp = Some(stamp.clone());
-        e.probed = Some(stamp.clone());
-        if let Some(s) = st {
-            e.size = Some(s.size);
-            e.modified = s.modified;
-            e.stamp = Some(s.stamp);
+        if typed_beyond || t.read_bytes <= bound {
+            e.read_bytes = Some(bound);
+            e.noted_stamp = Some(stamp.clone());
+        } else {
+            e.read_bytes = Some(t.read_bytes);
+            e.noted_stamp = Some(t.stamp());
         }
+        let reach = e.read_bytes.unwrap_or(bound);
+        e.read_position = t
+            .messages
+            .iter()
+            .filter(|m| m.end <= reach)
+            .map(|m| m.position)
+            .max();
+        // The stat taken before the transcript was read: a later write
+        // changes it, and the sweep looks again.
+        e.size = Some(st.size);
+        e.modified = st.modified.clone();
+        e.probed = Some(st.stamp.clone());
+        e.stamp = Some(st.stamp.clone());
     }
     if let Some(r) = &d.reader_session {
         register(&mut l.queue.entries, r, "", None, None, now, "note");
@@ -951,7 +1124,7 @@ pub fn note_session(
             e.reason = Some("the reading run's own session".into());
         }
     }
-    warnings.extend(store_locked(&lock, &l).map_err(|e| fail(3, e))?);
+    warnings.extend(store_locked(&lock, &l).map_err(|e| fail(done, e))?);
     written.push(QUEUE_FILE.to_string());
     let count = |w: &str| cs.iter().filter(|c| c.what == w).count();
     warnings.extend(
@@ -959,7 +1132,10 @@ pub fn note_session(
             &JournalEntry::new("session_note", if d.nothing { "nothing" } else { "ok" })
                 .id(d.session.clone())
                 .detail(format!(
-                    "{} recorded, {} superseded, {} proposed, {} not in this note; by {}; areas: {}",
+                    "messages {} to {}{}: {} recorded, {} superseded, {} proposed, {} not in this note; by {}; areas: {}",
+                    after + 1,
+                    to,
+                    if d.reread { " (re-read)" } else { "" },
                     count("recorded"),
                     count("superseded") + count("superseded_on_arrival"),
                     count("proposed"),
@@ -980,6 +1156,7 @@ pub fn note_session(
         not_added,
         written,
         warnings,
+        created_projects,
     })
 }
 
@@ -1125,6 +1302,9 @@ pub fn list_decisions(
     let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
     let coverage = queue_view(data)?.coverage(roots);
     let mine = |r: &&Record| area.is_none_or(|a| r.area == a);
+    // `general` first, then the areas in order.
+    let mut records = records;
+    records.sort_by_key(|r| r.area != GENERAL_AREA);
     let pick = |s: &[RecordState]| -> Vec<Record> {
         records
             .iter()
@@ -1152,6 +1332,88 @@ pub fn list_decisions(
         },
         coverage,
     })
+}
+
+/// One area or project that has records, for `decisions` without an area.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AreaSummary {
+    pub area: String,
+    pub current: usize,
+    pub proposed: usize,
+    /// The date of the newest record: when it was said, else recorded.
+    pub newest: Option<String>,
+}
+
+/// `decisions` without an area: one line per area and project with
+/// records, `general` first.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DecisionSummary {
+    pub areas: Vec<AreaSummary>,
+    /// Where the record of chats may be behind.
+    pub coverage: Coverage,
+}
+
+/// The summary of every area that has records: counts of current records
+/// and proposals and the newest date; the records themselves need an area.
+pub fn decision_summary(data: &Path) -> Result<DecisionSummary, SessionError> {
+    if !data.is_dir() {
+        return Err(SessionError::DataNotFound(europenny_intake::shown(data)));
+    }
+    let records = read_records(data)?;
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let coverage = queue_view(data)?.coverage(roots);
+    let mut by: BTreeMap<(bool, String), AreaSummary> = BTreeMap::new();
+    for r in &records {
+        let s = by
+            .entry((r.area != GENERAL_AREA, r.area.clone()))
+            .or_insert_with(|| AreaSummary {
+                area: r.area.clone(),
+                current: 0,
+                proposed: 0,
+                newest: None,
+            });
+        match r.state {
+            RecordState::Current => s.current += 1,
+            RecordState::Proposed => s.proposed += 1,
+            _ => {}
+        }
+        let when = r.stated.as_deref().unwrap_or(&r.recorded);
+        let day = when.get(..10).unwrap_or(when).to_string();
+        if s.newest.as_ref().is_none_or(|n| day > *n) {
+            s.newest = Some(day);
+        }
+    }
+    Ok(DecisionSummary {
+        areas: by.into_values().collect(),
+        coverage,
+    })
+}
+
+impl DecisionSummary {
+    pub fn render_text(&self) -> String {
+        let mut s = String::new();
+        if self.areas.is_empty() {
+            s.push_str("no decisions recorded\n");
+        } else {
+            s.push_str(
+                "decisions by area; give area for its records (all_areas for every record):\n",
+            );
+        }
+        for a in &self.areas {
+            let _ = writeln!(
+                s,
+                "  {}: {} current, {} proposed, newest {}",
+                a.area,
+                a.current,
+                a.proposed,
+                a.newest.as_deref().unwrap_or("unknown")
+            );
+        }
+        for l in self.coverage.lines() {
+            let _ = writeln!(s, "{l}");
+        }
+        s
+    }
 }
 
 /// A quote shorter than this is shown with what the assistant asked.

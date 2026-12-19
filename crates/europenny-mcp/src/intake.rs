@@ -1276,6 +1276,10 @@ mod tests {
             "session_digest",
             "session_note",
             "decisions",
+            "session_guide",
+            "projects",
+            "project",
+            "project_set",
         ];
         want.sort_unstable();
         assert_eq!(listed, want);

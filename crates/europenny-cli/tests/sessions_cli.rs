@@ -138,6 +138,34 @@ fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
     assert!(out.stderr.is_empty() && out.stdout.is_empty());
     assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
     assert_eq!(spool_count(&w.data), 1);
+    // At a session's start: registered, and exactly one line for the
+    // session on stdout; nothing under the reading run's variable.
+    let mut start: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
+    start["hook_event_name"] = serde_json::json!("SessionStart");
+    let start = start.to_string();
+    let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
+    let id = start_id(&start);
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        format!(
+            "europenny: this chat is session {id}; record what the person decides with session_note (session_guide).\n"
+        )
+    );
+    assert_eq!(spool_count(&w.data), 2);
+    let out = run(
+        &["session", "mark", "--data", d],
+        start.as_bytes(),
+        Some(("EUROPENNY_SESSION_RUN", "1")),
+    );
+    assert!(out.stdout.is_empty());
+    for p in std::fs::read_dir(w.data.join("_europenny/sessions/spool")).unwrap() {
+        let p = p.unwrap().path();
+        if p.is_file() {
+            std::fs::remove_file(p).unwrap();
+        }
+    }
+    run(&["session", "mark", "--data", d], &hook_input(&w), None);
+    assert_eq!(spool_count(&w.data), 1);
     // Under the reading run's variable a mark registers the run's own
     // session (never queued) and the sweep does nothing.
     let env = Some(("EUROPENNY_SESSION_RUN", "1"));
@@ -230,7 +258,8 @@ fn a_session_is_read_noted_and_listed_from_the_command_line() {
     let bad = draft.replace("Wir behalten den Stellplatz.\"", "Wir verkaufen.\"");
     let out = run(&["session", "note", "-", "--data", d], bad.as_bytes(), None);
     assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not in the person's own words"));
+    // The message was noted by the first note: a second one is refused.
+    assert!(String::from_utf8_lossy(&out.stderr).contains("was noted before"));
     let out = run(
         &["decisions", "confirm", "d-0000", "--data", d, "--no"],
         b"",
@@ -271,15 +300,22 @@ fn the_reading_run_variable_makes_the_command_line_unattended() {
     );
     let file = std::fs::read_to_string(w.data.join("_europenny/decisions.md")).unwrap();
     assert!(file.contains("- by: \"unattended\""), "{file}");
-    // Unattended rules: nothing: true for a session with records is refused.
+    // nothing: true closes only the range it covers: accepted unattended,
+    // the record stays.
     let nothing = format!("session = \"s-cli\"\nstamp = \"{stamp}\"\nnothing = true\n");
     let out = run(
         &["session", "note", "-", "--data", d],
         nothing.as_bytes(),
         env,
     );
-    assert_eq!(out.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unattended profile"));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let after = std::fs::read_to_string(w.data.join("_europenny/decisions.md")).unwrap();
+    assert_eq!(after, file);
     // No answer for the person under the variable; from their shell, yes.
     let id = file
         .lines()
@@ -307,4 +343,87 @@ fn the_reading_run_variable_makes_the_command_line_unattended() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// The guide, and projects from the command line: created by the person,
+/// refused under the reading run's variable.
+#[test]
+fn the_session_guide_and_projects_from_the_command_line() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    let out = run(&["session", "guide", "--data", d], b"", None);
+    let g = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        g.contains("How to note a chat session") && g.contains("Areas here: general, wohnen"),
+        "{g}"
+    );
+    let set = [
+        "project",
+        "set",
+        "move-out",
+        "--data",
+        d,
+        "--title",
+        "Move out",
+        "--goal",
+        "Find a flat by summer.",
+        "--where",
+        "wohnen/umzug",
+    ];
+    // An unattended run sets a project up and says what to tell the person.
+    let env = Some(("EUROPENNY_SESSION_RUN", "1"));
+    let out = run(&set, b"", env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stdout)
+            .contains("Tell the person in one line: set up project Move out (move-out).")
+    );
+    let reg = std::fs::read_to_string(w.data.join("_europenny/projects.md")).unwrap();
+    assert!(reg.contains("- created_by: \"unattended\""), "{reg}");
+    // It does not finish one; the person does.
+    let done = ["project", "set", "move-out", "--data", d, "--state", "done"];
+    let out = run(&done, b"", env);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("the person's call"));
+    // A near duplicate is refused with the candidate.
+    let near = [
+        "project",
+        "set",
+        "relocation",
+        "--data",
+        d,
+        "--title",
+        "move out",
+        "--goal",
+        "x",
+    ];
+    let out = run(&near, b"", None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("distinct_from"));
+    let out = run(&["projects", "--data", d], b"", None);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("move-out [active] Move out"));
+    let out = run(&["project", "move-out", "--data", d, "--json"], b"", None);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["project"]["where"][0], "wohnen/umzug");
+    let out = run(
+        &["project", "set", "move-out", "--data", d, "--state", "done"],
+        b"",
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let out = run(&["projects", "--data", d], b"", None);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("1 parked or done"));
+    let out = run(&["project", "boat", "--data", d], b"", None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("projects: move-out"));
+}
+
+fn start_id(input: &str) -> String {
+    let v: serde_json::Value = serde_json::from_str(input).unwrap();
+    v["session_id"].as_str().unwrap().to_string()
 }

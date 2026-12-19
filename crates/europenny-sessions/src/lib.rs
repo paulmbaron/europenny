@@ -18,9 +18,11 @@
 
 mod digest;
 mod error;
+mod guide;
 mod names;
 mod note;
 mod notefile;
+mod project;
 mod queue;
 mod record;
 mod transcript;
@@ -30,22 +32,36 @@ pub use digest::{
     session_digest,
 };
 pub use error::SessionError;
+pub use guide::{SESSION_GUIDE, session_guide};
 pub use names::{
     MAX_SESSION_CHARS, MAX_TOPIC_CHARS, areas, is_network_or_device, root_problem,
     session_id_problem, topic_problem, transcript_path_problem,
 };
 pub use note::{
-    By, Change, ConfirmOutcome, DecisionList, LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS,
-    MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, ResolutionDraft, Scalar,
-    UNATTENDED_MARK, agrees, confirm, draft_problems, list_decisions, note_session, read_records,
+    AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
+    LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
+    NoteOutcome, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary,
+    draft_problems, list_decisions, note_session, read_records,
 };
-pub use notefile::{NoteLog, NoteResolution, SessionNote, render_area_log};
+pub use notefile::{
+    NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
+    render_note_file,
+};
+pub use project::{
+    CARD_LOG_BLOCKS, GENERAL_AREA, LogBlock, MAX_WHERE, NewProject, PROJECT_AREA_PREFIX,
+    PROJECTS_FILE, Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState,
+    alike, all_areas, cwd_projects, list_projects, log_file_name, normalised,
+    overview_line as projects_overview_line, parse_projects, project_card, read_projects,
+    render_projects, resembling, set_project, slug_problem, tell_line, unknown_project,
+    where_problem,
+};
 pub use queue::{
-    Coverage, MAX_HOOK_INPUT, QUEUE_FILE, QueueEntry, QueueFile, QueueView, RUN_ENV, Registered,
-    SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig, Spool, SpoolMark, Stat, State,
-    SweepReport, below_root, coverage, gone_before_read, link_on_the_way, mark, newest, now_text,
-    parse_hook_input, queue_view, read_queue, read_spool, register, sessions_config, spool_waiting,
-    stat, stat_of, sweep, tmp_is_young,
+    Beyond, Coverage, MAX_HOOK_INPUT, QUEUE_FILE, QueueEntry, QueueFile, QueueView, REWRITTEN,
+    RUN_ENV, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig, Spool,
+    SpoolMark, Stat, State, SweepReport, below_root, beyond_noted, coverage, find_in_roots,
+    gone_before_read, link_on_the_way, mark, newest, noted_part, now_text, parse_hook_input,
+    partly_read, queue_view, read_queue, read_spool, register, register_from_roots,
+    sessions_config, settle_beyond, spool_waiting, start_line, stat, stat_of, sweep, tmp_is_young,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,
@@ -53,9 +69,10 @@ pub use record::{
 };
 pub use transcript::{
     ABBREVIATIONS, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES, MAX_MESSAGE_CHARS,
-    MAX_REPLY_CHARS, Probe, QuoteCheck, ReadStats, SHORT_QUOTE_CHARS, Segment, Transcript,
-    TranscriptError, TranscriptFormat, TypedMessage, WHOLE_MESSAGE_CHARS, boundary, collapse,
-    ends_with_mark, probe, read_transcript, read_transcript_file, segments_of, sentences,
+    MAX_REPLY_CHARS, Probe, QuoteCheck, ReadStats, SHORT_QUOTE_CHARS, STAMP_HASH_HEX, Segment,
+    Transcript, TranscriptError, TranscriptFormat, TypedMessage, WHOLE_MESSAGE_CHARS, boundary,
+    collapse, ends_with_mark, parse_stamp, probe, read_transcript, read_transcript_at,
+    read_transcript_file, read_transcript_file_at, segments_of, sentences,
 };
 
 #[cfg(test)]

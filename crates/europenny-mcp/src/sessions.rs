@@ -5,8 +5,9 @@
 use std::fmt::Write as _;
 
 use europenny_sessions::{
-    By, DigestRequest, LogDraft, NoteDraft, ResolutionDraft, confirm, coverage, list_decisions,
-    note_session, queue_view, session_digest, sessions_config,
+    By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, ResolutionDraft, confirm,
+    coverage, decision_summary, list_decisions, list_projects, note_session, project_card,
+    queue_view, session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -21,7 +22,7 @@ const DEFAULT_QUEUE_LIMIT: usize = 30;
 const MAX_QUEUE_LIMIT: usize = 200;
 
 pub(crate) fn definitions() -> Vec<ToolDef> {
-    let area = json!({"type": "string", "maxLength": 64, "description": "An area: a top-level folder of the data folder (a vault or an index root)."});
+    let area = json!({"type": "string", "maxLength": 80, "description": "An area: a role (a top-level folder: a vault or an index root), projects/<slug> for a project, or general for what belongs to neither."});
     vec![
         ToolDef {
             name: "session_queue",
@@ -34,7 +35,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "session_digest",
-            description: "The compact text of one queued session's transcript, from the end backwards in pages: the person's typed messages in full with their position, the assistant's last text of each turn shortened, the files written; no tool output, no thinking. Pasted and injected text shows as a note and is never the person's words. Gives the stamp session_note needs. Reads only.",
+            description: "The compact text of one queued session's transcript, from the end backwards in pages: the person's typed messages in full with their position, the assistant's last text of each turn shortened, the files written; no tool output, no thinking. Pasted and injected text shows as a note and is never the person's words. Gives the stamp session_note needs. A running session not yet registered is found in the transcript roots by its id and registered (not in the read-only profile).",
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "maxLength": 100, "description": "The session id, as session_queue lists it."},
@@ -48,12 +49,25 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "session_note",
-            description: "Store what one read session holds: resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. A note never removes a record; one it no longer states is marked. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md and _europenny/sessions/ (note, area logs, queue).",
+            description: "Store what one read session holds: resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are. new_projects sets up projects in the same call. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "maxLength": 100, "description": "The session read."},
                     "stamp": {"type": "string", "maxLength": 80, "description": "The stamp line of the digest you read; a transcript changed since is refused."},
-                    "nothing": {"type": "boolean", "description": "The session held nothing durable."},
+                    "nothing": {"type": "boolean", "description": "The messages this note covers hold nothing durable."},
+                    "reread": {"type": "boolean", "description": "Cover the whole transcript again from the first message (full profile only); a record of the session it no longer states is marked, never removed."},
+                    "new_projects": {"type": "array", "maxItems": 20, "items": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["slug", "title", "goal"],
+                        "properties": {
+                            "slug": {"type": "string", "maxLength": 60, "description": "kebab-case, for example car-purchase."},
+                            "title": {"type": "string", "maxLength": 120},
+                            "goal": {"type": "string", "maxLength": 300, "description": "One line: what it is for."},
+                            "where": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 400}},
+                            "distinct_from": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 60}, "description": "Existing projects it resembles and is different from."}
+                        }
+                    }, "description": "Projects the person took on, set up by this note so it can note into projects/<slug> at once."},
                     "resolutions": {"type": "array", "maxItems": 20, "items": {
                         "type": "object",
                         "additionalProperties": false,
@@ -90,15 +104,58 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "decisions",
-            description: "What the person decided, stated or answered in past sessions, per area: the current records with the person's quote, date and session (the summary is the reading session's, the quote is what counts), then proposals waiting for the person; with all: true also superseded and rejected ones. Call it with the area of the conversation before advising there; a current decision is not reopened. Says how many sessions are not yet read, or that none are collected. Reads only.",
+            description: "What the person decided, stated or answered in past sessions, per area: the current records with the person's quote, date and session (the summary is the reading session's, the quote is what counts), then proposals waiting for the person; with all: true also superseded and rejected ones. Call it with the area of the conversation before advising there; a current decision is not reopened. Without an area: one line per area with counts and the newest date. Says how many sessions are not yet read, or that none are collected. Reads only.",
             input_schema: schema(
                 json!({
                     "area": area,
                     "all": {"type": "boolean", "description": "Also superseded and rejected records."},
+                    "all_areas": {"type": "boolean", "description": "Without an area: the records of every area instead of one line per area."},
                 }),
                 &[],
             ),
             read_only: true,
+        },
+        ToolDef {
+            name: "session_guide",
+            description: "How to note a chat session: the procedure, the note's fields with a worked example, the quote rules, what becomes a proposal, and the areas of this data folder. Read it before the first session_note. Reads only.",
+            input_schema: schema(json!({}), &[]),
+            read_only: true,
+        },
+        ToolDef {
+            name: "projects",
+            description: "The person's active projects (something worked on for a while: a purchase, a move, a build), one line each; with all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>. Reads only.",
+            input_schema: schema(
+                json!({"all": {"type": "boolean", "description": "Also parked and done projects."}}),
+                &[],
+            ),
+            read_only: true,
+        },
+        ToolDef {
+            name: "project",
+            description: "The card of one project: title, goal, state, dates, where its files live, its current decisions with quotes, proposals waiting, the newest session log blocks with what is open. Call it before advising on the project. Reads only.",
+            input_schema: schema(
+                json!({"slug": {"type": "string", "maxLength": 80, "description": "The project's slug, as projects lists it."}}),
+                &["slug"],
+            ),
+            read_only: true,
+        },
+        ToolDef {
+            name: "project_set",
+            description: "Create a project or change its title, goal, state (active, parked, done) or where (paths of its files, compared as strings, never read). When the person takes on something new, set it up without asking and tell them in one line. A project resembling an existing one is refused with the candidates unless distinct_from names them. Parking, finishing (reason \"not a project\" for an unwanted one) and reopening only in the full profile. Nothing is deleted. Changes _europenny/projects.md.",
+            input_schema: schema(
+                json!({
+                    "slug": {"type": "string", "maxLength": 60, "description": "kebab-case, for example car-purchase."},
+                    "title": {"type": "string", "maxLength": 120},
+                    "goal": {"type": "string", "maxLength": 300, "description": "One line: what the project is for."},
+                    "state": {"type": "string", "enum": ["active", "parked", "done"]},
+                    "where": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 400}, "description": "Folders in the data folder (relative) or absolute paths elsewhere; replaces the list."},
+                    "reason": {"type": "string", "maxLength": 300, "description": "With parked or done: why."},
+                    "distinct_from": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 60}, "description": "Existing projects a new one resembles and is different from."},
+                    "session": {"type": "string", "maxLength": 100, "description": "Your own session id, kept with a new project."},
+                }),
+                &["slug"],
+            ),
+            read_only: false,
         },
         ToolDef {
             name: "decision_confirm",
@@ -144,6 +201,10 @@ pub(crate) struct NoteArgs {
     #[serde(default)]
     log: Vec<LogDraft>,
     reader_session: Option<String>,
+    #[serde(default)]
+    reread: bool,
+    #[serde(default)]
+    new_projects: Vec<NewProject>,
     format: Option<String>,
 }
 
@@ -152,6 +213,7 @@ pub(crate) struct NoteArgs {
 pub(crate) struct DecisionsArgs {
     area: Option<String>,
     all: Option<bool>,
+    all_areas: Option<bool>,
     format: Option<String>,
 }
 
@@ -185,6 +247,7 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         return to_json(&json!({
             "unread": unread.iter().take(limit).collect::<Vec<_>>(),
             "unread_total": unread.len(),
+            "partly_read": cov.partly_read,
             "gone": gone.iter().take(limit).collect::<Vec<_>>(),
             "gone_before_read": cov.gone_unread,
             "refused": refused.iter().take(limit).collect::<Vec<_>>(),
@@ -199,8 +262,9 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         }));
     }
     let mut s = format!(
-        "{} sessions not yet read ({} registered, {} read, {} gone, {} of them before they were read)\n",
-        unread.len(),
+        "{} sessions unread, {} with unread parts ({} registered, {} read, {} gone, {} of them before they were read)\n",
+        cov.unread,
+        cov.partly_read,
         v.entries.len(),
         v.read_count(),
         gone.len(),
@@ -215,6 +279,13 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
             size(e.size),
             e.state.as_str()
         );
+        if europenny_sessions::partly_read(e) {
+            let _ = write!(
+                s,
+                ", unread part: noted up to message {}, new from there",
+                e.read_position.unwrap_or(0)
+            );
+        }
         if let Some(r) = &e.reason {
             let _ = write!(s, ": {}", one_line(r));
         }
@@ -263,7 +334,7 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         let _ = writeln!(s, "note: {} registrations are being written", v.in_progress);
     }
     for l in cov.lines() {
-        if !l.contains("not yet read") {
+        if Some(&l) != cov.unread_line().as_ref() {
             let _ = writeln!(s, "{l}");
         }
     }
@@ -291,6 +362,7 @@ pub(crate) fn session_digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String
             page: a.page,
             position: a.position,
             offset: a.offset,
+            register: ctx.settings.profile != ToolProfile::ReadOnly,
         },
     )
     .map_err(|e| e.to_string())?;
@@ -309,6 +381,8 @@ pub(crate) fn session_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String>
         resolutions: a.resolutions,
         log: a.log,
         reader_session: a.reader_session.map(|r| r.trim().to_string()),
+        reread: a.reread,
+        new_projects: a.new_projects,
     };
     let by = match ctx.settings.profile {
         ToolProfile::Unattended => By::Unattended,
@@ -325,6 +399,13 @@ pub(crate) fn session_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String>
 pub(crate) fn decisions(ctx: &Ctx<'_>, a: DecisionsArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
     let area = a.area.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    if area.is_none() && !a.all_areas.unwrap_or(false) {
+        let sum = decision_summary(&ctx.settings.data_dir).map_err(|e| e.to_string())?;
+        return match format {
+            Format::Json => to_json(&sum),
+            Format::Text => Ok(sum.render_text()),
+        };
+    }
     let l = list_decisions(&ctx.settings.data_dir, area, a.all.unwrap_or(false))
         .map_err(|e| e.to_string())?;
     match format {
@@ -350,6 +431,119 @@ pub(crate) fn decision_confirm(ctx: &Ctx<'_>, a: ConfirmArgs) -> Result<String, 
         Format::Json => to_json(&out),
         Format::Text => Ok(out.render_text()),
     }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SessionGuideArgs {
+    format: Option<String>,
+}
+
+pub(crate) fn session_guide_tool(ctx: &Ctx<'_>, a: SessionGuideArgs) -> Result<String, String> {
+    let g = session_guide(&ctx.settings.intake()).map_err(|e| e.to_string())?;
+    match format_of(a.format.as_deref())? {
+        Format::Json => to_json(&json!({"guide": g})),
+        Format::Text => Ok(g),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectsArgs {
+    all: Option<bool>,
+    format: Option<String>,
+}
+
+pub(crate) fn projects_tool(ctx: &Ctx<'_>, a: ProjectsArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let l =
+        list_projects(&ctx.settings.data_dir, a.all.unwrap_or(false)).map_err(|e| e.to_string())?;
+    match format {
+        Format::Json => to_json(&l),
+        Format::Text => Ok(l.render_text()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectArgs {
+    slug: String,
+    format: Option<String>,
+}
+
+pub(crate) fn project_tool(ctx: &Ctx<'_>, a: ProjectArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let c = project_card(&ctx.settings.data_dir, &a.slug).map_err(|e| e.to_string())?;
+    match format {
+        Format::Json => to_json(&c),
+        Format::Text => Ok(c.render_text()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProjectSetArgs {
+    slug: String,
+    title: Option<String>,
+    goal: Option<String>,
+    state: Option<String>,
+    #[serde(rename = "where")]
+    where_: Option<Vec<String>>,
+    reason: Option<String>,
+    #[serde(default)]
+    distinct_from: Vec<String>,
+    session: Option<String>,
+    format: Option<String>,
+}
+
+pub(crate) fn project_set_tool(ctx: &Ctx<'_>, a: ProjectSetArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let set = ProjectSet {
+        slug: a.slug,
+        title: a.title,
+        goal: a.goal,
+        state: a.state,
+        where_: a.where_,
+        reason: a.reason,
+        distinct_from: a.distinct_from,
+        session: a.session,
+    };
+    let by = match ctx.settings.profile {
+        ToolProfile::Unattended => By::Unattended,
+        _ => By::Full,
+    };
+    let out = set_project(&ctx.settings.data_dir, &set, &ctx.now, by).map_err(|e| e.to_string())?;
+    match format {
+        Format::Json => to_json(&out),
+        Format::Text => Ok(out.render_text()),
+    }
+}
+
+/// The overview's line about projects: the active ones by name, cut with
+/// "N more" past `max` characters; `None` when there are none; one line
+/// when the registry does not parse.
+pub(crate) fn projects_line(ctx: &Ctx<'_>, max: usize) -> Option<String> {
+    let Ok(l) = list_projects(&ctx.settings.data_dir, false) else {
+        return europenny_sessions::projects_overview_line(&ctx.settings.data_dir);
+    };
+    let names: Vec<&str> = l.projects.iter().map(|p| p.slug.as_str()).collect();
+    (!names.is_empty()).then(|| fit_names(&names, max))
+}
+
+/// "projects: N active: a, b" within `max` characters: names dropped from
+/// the end, then "N more; see projects". A pure decision.
+pub(crate) fn fit_names(names: &[&str], max: usize) -> String {
+    let head = format!("projects: {} active: ", names.len());
+    for keep in (1..=names.len()).rev() {
+        let mut s = format!("{head}{}", names[..keep].join(", "));
+        if keep < names.len() {
+            s.push_str(&format!(", ... {} more; see projects", names.len() - keep));
+        }
+        if s.chars().count() <= max {
+            return s;
+        }
+    }
+    format!("projects: {} active; see projects", names.len())
 }
 
 /// The overview's lines about chat sessions: not collected, not yet read,
@@ -436,7 +630,7 @@ mod tests {
         );
         let q = call(&s, "session_queue", json!({}));
         assert!(
-            !q.is_error && q.text.contains("1 sessions not yet read"),
+            !q.is_error && q.text.contains("1 sessions unread, 0 with unread parts"),
             "{}",
             q.text
         );
@@ -476,6 +670,56 @@ mod tests {
         europenny_sessions::sweep(&data, "2026-12-18T10:00:00.000Z", false).unwrap();
         let ov = call(&s, "overview", json!({}));
         assert!(!ov.text.contains("sessions:"), "{}", ov.text);
+        // The session goes on: partly read, from the next message on.
+        let mut f = std::fs::OpenOptions::new().append(true).open(&t).unwrap();
+        std::io::Write::write_all(
+            &mut f,
+            format!(
+                "\n{}\n",
+                typed("Und der Keller bleibt auch.", "2026-12-10T10:00:00Z")
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        drop(f);
+        europenny_sessions::sweep(&data, "2026-12-18T11:00:00.000Z", false).unwrap();
+        let q = call(&s, "session_queue", json!({}));
+        assert!(
+            q.text.contains("0 sessions unread, 1 with unread parts")
+                && q.text.contains("unread part: noted up to message 1"),
+            "{}",
+            q.text
+        );
+        let qj: Value =
+            serde_json::from_str(&call(&s, "session_queue", json!({"format": "json"})).text)
+                .unwrap();
+        assert_eq!(qj["partly_read"], 1);
+        let ov = call(&s, "overview", json!({}));
+        assert!(
+            ov.text.contains("0 unread, 1 with unread parts"),
+            "{}",
+            ov.text
+        );
+        // Without an area: one line per area, and the coverage.
+        let l = call(&s, "decisions", json!({}));
+        assert!(
+            l.text
+                .contains("  wohnen: 1 current, 0 proposed, newest 2026-12-10")
+                && !l.text.contains("Wir bleiben"),
+            "{}",
+            l.text
+        );
+        assert!(
+            l.text.contains("0 unread, 1 with unread parts"),
+            "{}",
+            l.text
+        );
+        let l = call(&s, "decisions", json!({"all_areas": true}));
+        assert!(
+            l.text.contains("Wir bleiben noch ein Jahr hier."),
+            "{}",
+            l.text
+        );
         let c = call(
             &s,
             "decision_confirm",
@@ -507,5 +751,188 @@ mod tests {
         assert_eq!(size(Some(10)), "1 KB");
         assert_eq!(size(Some(3 * 1024 * 1024)), "3.0 MB");
         assert_eq!(size(None), "size unknown");
+    }
+}
+
+#[cfg(test)]
+mod project_tests {
+    use super::*;
+    use crate::context::{BankCache, ServerRun, Settings, ToolProfile};
+    use crate::tools::{call_tool, listed_tool_definitions};
+    use serde_json::{Map, Value};
+
+    fn call(s: &Settings, name: &str, args: Value) -> crate::tools::ToolOutput {
+        let cache = BankCache::new();
+        let run = ServerRun::new();
+        let ctx = Ctx {
+            settings: s,
+            today: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
+            now: "2026-12-19T10:00:00Z".into(),
+            cache: &cache,
+            run: &run,
+        };
+        let map = match args {
+            Value::Object(m) => m,
+            _ => Map::new(),
+        };
+        call_tool(&ctx, name, Some(&map))
+    }
+
+    #[test]
+    fn projects_guide_and_profiles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("auto/akten")).unwrap();
+        let mut s = Settings::new(&data);
+        s.db_path = tmp.path().join("missing.db");
+        // No project: no overview line.
+        let ov = call(&s, "overview", json!({}));
+        assert!(!ov.text.contains("projects:"), "{}", ov.text);
+        let g = call(&s, "session_guide", json!({}));
+        assert!(
+            !g.is_error && g.text.contains("Areas here: general, auto"),
+            "{}",
+            g.text
+        );
+        // Read-only never creates or changes a project.
+        s.profile = ToolProfile::ReadOnly;
+        let e = call(
+            &s,
+            "project_set",
+            json!({"slug": "car-purchase", "title": "Next car", "goal": "Choose it."}),
+        );
+        assert!(e.is_error && e.text.contains("not available"), "{}", e.text);
+        assert!(!call(&s, "session_guide", json!({})).is_error);
+        assert!(!call(&s, "projects", json!({})).is_error);
+        let names: Vec<&str> = listed_tool_definitions(ToolProfile::ReadOnly)
+            .iter()
+            .map(|d| d.name)
+            .collect();
+        assert!(names.contains(&"project") && !names.contains(&"project_set"));
+        // Unattended sets one up and says what to tell the person; it does
+        // not finish one.
+        s.profile = ToolProfile::Unattended;
+        let c = call(
+            &s,
+            "project_set",
+            json!({"slug": "boat-trip", "title": "Boat trip", "goal": "Plan the boat trip.", "session": "s-u"}),
+        );
+        assert!(
+            !c.is_error
+                && c.text
+                    .contains("Tell the person in one line: set up project Boat trip (boat-trip)."),
+            "{}",
+            c.text
+        );
+        let e = call(
+            &s,
+            "project_set",
+            json!({"slug": "boat-trip", "state": "done"}),
+        );
+        assert!(
+            e.is_error && e.text.contains("the person's call"),
+            "{}",
+            e.text
+        );
+        let p = call(&s, "projects", json!({}));
+        assert!(
+            p.text
+                .contains("[new: not yet in a digest the person read]"),
+            "{}",
+            p.text
+        );
+        s.profile = ToolProfile::Full;
+        let c = call(
+            &s,
+            "project_set",
+            json!({"slug": "car-purchase", "title": "Next car", "goal": "Choose the next car.", "where": ["auto/next"]}),
+        );
+        assert!(
+            !c.is_error && c.text.contains("created project car-purchase"),
+            "{}",
+            c.text
+        );
+        assert!(
+            call(
+                &s,
+                "project_set",
+                json!({"slug": "../x", "title": "x", "goal": "y"})
+            )
+            .is_error
+        );
+        let l = call(&s, "projects", json!({}));
+        assert!(
+            l.text.contains("car-purchase [active] Next car"),
+            "{}",
+            l.text
+        );
+        let card = call(&s, "project", json!({"slug": "car-purchase"}));
+        assert!(
+            card.text.contains("goal: Choose the next car.")
+                && card.text.contains("where: auto/next"),
+            "{}",
+            card.text
+        );
+        let e = call(&s, "project", json!({"slug": "boat"}));
+        assert!(
+            e.is_error && e.text.contains("projects: boat-trip, car-purchase"),
+            "{}",
+            e.text
+        );
+        let ov = call(&s, "overview", json!({}));
+        assert!(
+            ov.text
+                .contains("projects: 2 active: boat-trip, car-purchase"),
+            "{}",
+            ov.text
+        );
+        let ovj: Value =
+            serde_json::from_str(&call(&s, "overview", json!({"format": "json"})).text).unwrap();
+        assert_eq!(
+            ovj["projects"],
+            "projects: 2 active: boat-trip, car-purchase"
+        );
+        call(
+            &s,
+            "project_set",
+            json!({"slug": "car-purchase", "state": "done"}),
+        );
+        call(
+            &s,
+            "project_set",
+            json!({"slug": "boat-trip", "state": "done", "reason": "not a project"}),
+        );
+        let ov = call(&s, "overview", json!({}));
+        assert!(!ov.text.contains("projects:"), "{}", ov.text);
+        assert!(
+            call(&s, "projects", json!({"all": true}))
+                .text
+                .contains("ended 2026-12-19: not a project")
+        );
+        assert!(
+            call(&s, "projects", json!({"all": true}))
+                .text
+                .contains("[done]")
+        );
+        // The names line is cut with "N more".
+        assert_eq!(fit_names(&["a", "b"], 100), "projects: 2 active: a, b");
+        let cut = fit_names(&["alpha-project", "beta-project", "gamma-project"], 60);
+        assert!(
+            cut.ends_with("alpha-project, ... 2 more; see projects") && cut.chars().count() <= 60,
+            "{cut}"
+        );
+        // A registry that does not parse is one overview line.
+        std::fs::write(data.join("_europenny/projects.md"), "## Not A Slug\n").unwrap();
+        let ov = call(&s, "overview", json!({}));
+        assert!(
+            ov.text
+                .contains("projects: _europenny/projects.md does not parse"),
+            "{}",
+            ov.text
+        );
+        // Tool counts per profile.
+        assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), 40);
+        assert_eq!(listed_tool_definitions(ToolProfile::ReadOnly).len(), 25);
+        assert_eq!(listed_tool_definitions(ToolProfile::Unattended).len(), 35);
     }
 }
