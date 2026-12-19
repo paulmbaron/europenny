@@ -51,6 +51,12 @@ The tool holds no model provider and no key. A scheduled run without a person is
   _europenny/europenny.db           derived store, never committed
 ```
 
+### What is kept as a file and what in the database
+- **Records for the person are plain files:** fact sheets, index entries, decisions, the project registry, session notes. They are readable without the tool and versioned with git (vision principle 9). The price is that the tool has to make file writes safe itself: the write lock, the run log, a new file renamed into place.
+- **The tool's own working state belongs in SQLite:** bookings, coverage, held rows, import records. Nobody is meant to read it as text, and the database gives transactions, an atomic schema upgrade and read-only opening without code of ours.
+- New working state goes into the database from here on. The session queue is still a text file; it works and stays until there is a reason to touch it.
+- No second engine. An analytical database would not replace the rules that make up the bank layer (which column is the amount, when two rows are one booking, what a balance proves), and it would add a large native build.
+
 ## Crates
 | Crate | Milestone | Job |
 |---|---|---|
