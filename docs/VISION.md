@@ -10,6 +10,8 @@ The memory of a personal assistant for one person's papers and money: it knows w
 ## The picture
 A good personal assistant does not start from documents. They start from the person. This person rents a flat, so there is a lease, a rent that leaves the account every month and a utility statement once a year. This person has a job, so there is a contract, a payslip and a tax certificate in February. Everything else hangs off these few simple basics, and whatever cannot be traced back to them does not belong in the tool.
 
+Beside the standing roles there is what the person is working on for a while: a move, a purchase, a job change, a wedding, something they are building. A project has a goal, a state and an end. What was decided in it, what was done and what is open belong to it, the way follow-ups belong to their area, and a project that is finished or parked falls silent. Decisions that belong nowhere, such as how the person wants to be worked with, have one general place.
+
 The assistant is on the person's side. They know what was decided and do not reopen it, remember what was already asked and do not ask twice, and bring something up when it fits the conversation, with the reason it matters.
 
 europenny gives an AI session that footing. The session does the reading, the thinking and the talking. The tool keeps, checks and finds.
@@ -32,6 +34,7 @@ Each principle ends with the question a reviewer asks of a change.
 
 ## What it is not
 - Not an advisor. Advice, judgement and conversation are the session's work.
+- Not a task manager. A project carries its goal, its decisions and a log of what was done and what is open. It has no task list, priorities or schedule of its own.
 - Not accounting or budgeting software, and not a document management system with its own viewer.
 - Not a service. Nothing is hosted, nothing phones home.
 - Not an agent of the person towards others. It never sends, pays, cancels or signs.
