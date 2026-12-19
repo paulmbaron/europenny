@@ -113,6 +113,8 @@ pub struct ParsedRow {
     pub account_name: Option<String>,
     /// Booking date.
     pub booking_date: Date,
+    /// Value date, when the profile maps a column for it.
+    pub value_date: Option<Date>,
     /// Signed amount in minor units; negative is a debit.
     pub amount_minor: i64,
     /// ISO currency code.
@@ -133,6 +135,10 @@ pub struct ParsedRow {
     pub subcategory: Option<String>,
     /// Card use timestamp as exported, for card payments.
     pub card_time: Option<String>,
+    /// The running balance after this booking, when the export has one.
+    pub balance_minor: Option<i64>,
+    /// The bank's own transaction id, when the profile maps one.
+    pub bank_id: Option<String>,
     /// The original line as it appeared in the file.
     pub raw: String,
 }

@@ -44,8 +44,9 @@ impl EuropennyServer {
     /// idempotence hints. `sheet_write` moves files out of the inbox,
     /// `inbox_pull` out of the drop folders, `inbox_note` appends a line:
     /// none is idempotent. `sheet_write`, `sheet_review`, `intake_recover`
-    /// and `inbox_pull` change or remove existing files and are marked
-    /// destructive so a client may ask the person first.
+    /// and `inbox_pull` change or remove existing files, and the person's own
+    /// bank commands change what counts: all are marked destructive so a
+    /// client may ask the person first.
     pub fn tools() -> Vec<Tool> {
         to_tools(tool_definitions())
     }
@@ -84,7 +85,14 @@ fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
                 .read_only(d.read_only)
                 .destructive(matches!(
                     d.name,
-                    "sheet_write" | "sheet_review" | "intake_recover" | "inbox_pull"
+                    "sheet_write"
+                        | "sheet_review"
+                        | "intake_recover"
+                        | "inbox_pull"
+                        | "profile_write"
+                        | "booking_retire"
+                        | "booking_restore"
+                        | "held_accept"
                 ))
                 .idempotent(!matches!(
                     d.name,
@@ -179,7 +187,8 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        assert_eq!(tools.len(), 30);
+        // Main's 30 and the 6 bank tools offered (5 are held back).
+        assert_eq!(tools.len(), 36);
         let ack = tools.iter().find(|t| t.name == "ack_finding").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -201,24 +210,51 @@ mod tests {
             digest.annotations.as_ref().unwrap().destructive_hint,
             Some(false)
         );
-        // Read-only servers list 18: the writing tools are hidden; index_todo
-        // is listed in its report-only form, as read-only.
+        // Read-only servers list 22 (main's 18 and 4 reading bank tools):
+        // the writing tools are hidden; index_todo is listed in its
+        // report-only form, as read-only.
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            30
+            36
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();
-        assert_eq!(listed.len(), 18);
+        assert_eq!(listed.len(), 22);
         assert!(
             listed
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
-        // Unattended servers list the 26 of the unattended run.
+        // Unattended servers list the 31 of the unattended run (main's 26
+        // and 5 bank tools).
         settings.profile = crate::context::ToolProfile::Unattended;
-        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 26);
+        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 31);
+        // The held-back tools keep their annotations for when they are
+        // offered.
+        let tools = to_tools(crate::tools::every_definition());
+        for (name, destructive, idempotent) in [
+            ("profile_write", true, true),
+            ("bank_import", false, true),
+            ("bookings_write", false, true),
+            ("bookings_check", false, true),
+            ("booking_retire", true, true),
+            ("held_accept", true, true),
+            ("bank_status", false, true),
+        ] {
+            let a = tools
+                .iter()
+                .find(|t| t.name == name)
+                .unwrap()
+                .annotations
+                .clone()
+                .unwrap();
+            assert_eq!(
+                (a.destructive_hint, a.idempotent_hint),
+                (Some(destructive), Some(idempotent)),
+                "{name}"
+            );
+        }
         for (name, read_only) in [
             ("index_check", true),
             ("index_stat", true),

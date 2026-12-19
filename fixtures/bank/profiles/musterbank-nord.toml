@@ -1,0 +1,27 @@
+# Synthetic: Musterbank Nord Beispiel eG, Girokonto export. Windows-1252, three
+# lines before the header, decimal comma, negative amounts are debits, no
+# account column.
+name = "musterbank-nord"
+delimiter = ";"
+skip_lines = 3
+encoding = "windows-1252"
+date_format = "dd.mm.yyyy"
+currency = "EUR"
+default_account = "DE00210000000099887766"
+
+[amount]
+decimal_separator = ","
+thousands_separator = "."
+
+[columns]
+booking_date = "Buchungstag"
+amount = "Betrag (EUR)"
+payee = "Auftraggeber/Empfänger"
+purpose = "Verwendungszweck"
+kind = "Buchungsart"
+
+[kinds]
+"Lastschrift" = "direct_debit"
+"Gutschrift" = "credit"
+"Dauerauftrag" = "standing_order"
+"Kartenzahlung" = "card"

@@ -1,0 +1,26 @@
+# Synthetic: Harbour Bank current account export. UTF-8 with BOM, ISO
+# dates, decimal point, thousands comma, positive amounts are debits.
+name = "harbour"
+delimiter = ","
+date_format = "yyyy-mm-dd"
+currency = "EUR"
+
+[amount]
+decimal_separator = "."
+thousands_separator = ","
+sign = "positive_is_debit"
+
+[columns]
+booking_date = "Date"
+amount = "Amount"
+payee = "Description"
+purpose = "Reference"
+kind = "Type"
+account_id = "Account"
+
+[kinds]
+"DD" = "direct_debit"
+"CR" = "credit"
+"SO" = "standing_order"
+"CARD" = "card"
+"INT" = "interest"

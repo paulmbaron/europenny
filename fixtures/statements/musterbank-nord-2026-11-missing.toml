@@ -1,0 +1,17 @@
+# Synthetic: the November statement of the Musterbank Nord account. A booking was missed: it
+# does not add up by 12.30.
+account = "Girokonto Musterbank Nord"
+account_id = "DE00 2100 0000 0099 8877 66"
+from = "2026-11-01"
+to = "2026-11-30"
+opening_balance = 250000
+closing_balance = 438180
+balances_at = "page 1 top: alter Kontostand; page 1 bottom: neuer Kontostand"
+balance_by = "booking_date"
+source = "finanzen/akten/musterbank-nord-auszug-2026-11.pdf"
+bookings = [
+  { date = "2026-11-02", amount = -4990, counterparty = "Beispiel Fitness GmbH", purpose = "Mitglied 4711 Beitrag 11/2026", kind = "direct_debit" },
+  { date = "2026-11-02", amount = 315000, counterparty = "Muster Arbeitgeber AG", purpose = "Gehalt November", kind = "credit" },
+  { date = "2026-11-05", amount = -112000, counterparty = "Vermietung Seeblick GbR", purpose = "Miete November Whg 3", kind = "standing_order" },
+  { date = "2026-11-20", amount = -8600, counterparty = "Stromwerk Beispiel", purpose = "Abschlag November Vertrag 55120", kind = "direct_debit" },
+]

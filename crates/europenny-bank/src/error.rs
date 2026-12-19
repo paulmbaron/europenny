@@ -45,6 +45,11 @@ pub enum BankError {
     #[error("store schema version {found} is newer than this build supports ({supported})")]
     SchemaTooNew { found: i64, supported: i64 },
 
+    /// A write was refused before anything changed; the text says why and
+    /// what to do instead.
+    #[error("{0}")]
+    Refused(String),
+
     /// A value read back from the store is not valid.
     #[error("store holds an invalid value: {0}")]
     Corrupt(String),

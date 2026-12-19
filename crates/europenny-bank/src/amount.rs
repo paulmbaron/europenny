@@ -84,6 +84,42 @@ impl AmountFormat {
     }
 }
 
+/// Currencies without minor units.
+const NO_MINOR: [&str; 10] = [
+    "JPY", "KRW", "ISK", "CLP", "VND", "PYG", "UGX", "XOF", "XAF", "RWF",
+];
+/// Currencies with three minor digits.
+const THREE_MINOR: [&str; 7] = ["BHD", "KWD", "OMR", "JOD", "TND", "LYD", "IQD"];
+/// Currencies with two minor digits.
+const TWO_MINOR: [&str; 30] = [
+    "EUR", "USD", "GBP", "CHF", "SEK", "NOK", "DKK", "PLN", "CZK", "HUF", "RON", "BGN", "CAD",
+    "AUD", "NZD", "CNY", "HKD", "SGD", "TRY", "ZAR", "INR", "BRL", "MXN", "RSD", "UAH", "THB",
+    "ILS", "AED", "SAR", "TWD",
+];
+
+/// The digits of one major unit of `currency` (an ISO code): 2 for EUR and
+/// most, 0 for JPY and the like, 3 for the few that have them; `None` for
+/// a currency not in the table, whose profile must say `minor_digits`.
+/// The one table of it.
+pub fn currency_minor_digits(currency: &str) -> Option<u8> {
+    let c = currency.trim();
+    if TWO_MINOR.contains(&c) {
+        Some(2)
+    } else if NO_MINOR.contains(&c) {
+        Some(0)
+    } else if THREE_MINOR.contains(&c) {
+        Some(3)
+    } else {
+        None
+    }
+}
+
+/// `minor` as a decimal in the digits of `currency` (two when the
+/// currency is not in the table).
+pub fn format_amount(minor: i64, currency: &str) -> String {
+    format_minor(minor, currency_minor_digits(currency).unwrap_or(2))
+}
+
 fn strip_currency<'a>(mut s: &'a str, symbols: &[String]) -> &'a str {
     loop {
         let before = s;
@@ -268,6 +304,17 @@ mod tests {
         let mut fmt = de();
         fmt.minor_digits = 9;
         assert!(fmt.validate().is_err());
+    }
+
+    #[test]
+    fn minor_digits_follow_the_currency() {
+        assert_eq!(currency_minor_digits("EUR"), Some(2));
+        assert_eq!(currency_minor_digits("JPY"), Some(0));
+        assert_eq!(currency_minor_digits("KWD"), Some(3));
+        assert_eq!(currency_minor_digits("XYZ"), None);
+        assert_eq!(format_amount(-1234, "JPY"), "-1234");
+        assert_eq!(format_amount(-4990, "EUR"), "-49.90");
+        assert_eq!(format_amount(1234, "KWD"), "1.234");
     }
 
     #[test]

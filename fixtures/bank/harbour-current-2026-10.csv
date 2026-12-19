@@ -1,0 +1,6 @@
+﻿Date,Description,Reference,Type,Amount,Account
+2026-10-01,Beispiel Fitness GmbH,Member 4711,DD,49.90,44556677
+2026-10-02,Muster Arbeitgeber AG,Salary October,CR,"-3,150.00",44556677
+2026-10-06,Harbour Lettings Ltd,Rent Flat 3,SO,"1,120.00",44556677
+2026-10-15,Corner Shop,Card 15 Oct,CARD,7.45,44556677
+2026-10-28,Harbour Bank,Interest,INT,-0.12,44556677

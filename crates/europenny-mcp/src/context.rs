@@ -11,8 +11,8 @@ use std::time::SystemTime;
 use chrono::NaiveDate;
 use europenny_bank::{
     Acknowledgement, BankError, DataHorizon, Date, Detection, Finding, FindingsConfig,
-    ImportRecord, SCHEMA_VERSION, Store, Transaction, data_horizon_with, detect_series,
-    findings_with,
+    ImportRecord, SCHEMA_VERSION, Store, Transaction, UncheckedPeriod, data_horizon_with,
+    detect_series, findings_with,
 };
 use europenny_facts::{Config, FactBase, IndexBase, index_fingerprint};
 use europenny_intake::IndexTodo;
@@ -275,6 +275,8 @@ type Key = (Date, u64);
 #[derive(Debug, Default)]
 pub(crate) struct BankData {
     pub txns: Vec<Transaction>,
+    /// Periods read from statements without printed balances.
+    pub periods: Vec<UncheckedPeriod>,
     detection: OnceLock<Detection>,
     /// Findings with acknowledgements applied, per `as_of` and
     /// acknowledgements (they decide which accounts are closed).
@@ -318,6 +320,12 @@ impl BankData {
         }
     }
 
+    /// With the store's periods that are not balance-checked.
+    pub fn with_periods(mut self, periods: Vec<UncheckedPeriod>) -> Self {
+        self.periods = periods;
+        self
+    }
+
     /// The recurring series of all bookings, detected once.
     pub fn detection(&self) -> &Detection {
         self.detection.get_or_init(|| detect_series(&self.txns))
@@ -339,6 +347,7 @@ impl BankData {
                 as_of,
                 &FindingsConfig::default(),
                 acks,
+                &self.periods,
             )
         })
     }
@@ -353,6 +362,7 @@ impl BankData {
                 as_of,
                 &FindingsConfig::default(),
                 acks,
+                &self.periods,
             )
         })
     }
@@ -392,7 +402,7 @@ impl BankCache {
     fn get_or_load(
         &self,
         key: StoreKey,
-        load: impl FnOnce() -> Result<Vec<Transaction>, String>,
+        load: impl FnOnce() -> Result<BankData, String>,
     ) -> Result<Arc<BankData>, String> {
         let mut slot = lock(&self.slot);
         if let Some((k, data)) = slot.as_ref()
@@ -400,7 +410,7 @@ impl BankCache {
         {
             return Ok(Arc::clone(data));
         }
-        let data = Arc::new(BankData::new(load()?));
+        let data = Arc::new(load()?);
         *slot = Some((key, Arc::clone(&data)));
         Ok(data)
     }
@@ -416,6 +426,9 @@ impl BankCache {
 pub(crate) struct Bank {
     pub store: Store,
     pub data: Arc<BankData>,
+    /// For an older store: what is not shown until a writing command
+    /// upgrades it.
+    pub upgrade_note: Option<String>,
 }
 
 impl Bank {
@@ -476,6 +489,10 @@ pub(crate) fn no_bank_message(path: &Path) -> String {
     )
 }
 
+/// The oldest schema a reading tool answers from: version 2 has the
+/// acknowledgements; it is read without statement periods.
+pub(crate) const MIN_READ_VERSION: i64 = 2;
+
 /// The sentence for a store of an older schema: reading never migrates.
 pub(crate) fn older_schema_message(path: &Path, version: i64) -> String {
     format!(
@@ -521,13 +538,18 @@ impl Ctx<'_> {
 
     /// The bank store opened for writing, for the one tool that writes to
     /// it, `ack_finding`, which holds the data folder's write lock: an older
-    /// schema is migrated, and the versions come back (from, to) for its run
-    /// log line. Never creates the store.
-    pub(crate) fn bank_for_writing(&self) -> Result<(BankState, Option<(i64, i64)>), String> {
+    /// schema is copied beside it and migrated, and the run log line of that
+    /// upgrade comes back. Never creates the store.
+    pub(crate) fn bank_for_writing(
+        &self,
+    ) -> Result<(BankState, Option<europenny_intake::JournalEntry>), String> {
         self.open_bank_store(true)
     }
 
-    fn open_bank_store(&self, write: bool) -> Result<(BankState, Option<(i64, i64)>), String> {
+    fn open_bank_store(
+        &self,
+        write: bool,
+    ) -> Result<(BankState, Option<europenny_intake::JournalEntry>), String> {
         let path = &self.settings.db_path;
         if !path.exists() {
             return Ok((BankState::Missing(path.clone()), None));
@@ -548,15 +570,22 @@ impl Ctx<'_> {
         let version = read.schema_version().map_err(|e| unreadable(&e))?;
         let mut migrated = None;
         let store = if write {
+            // The same checks as every bank write: a file directly in
+            // `<data>/_europenny/`; `Store::open` refuses a link or a
+            // second name.
+            if let Some(p) = crate::bank_tools::store_path_problem(&self.settings.data_dir, path) {
+                return Err(p);
+            }
             drop(read);
             let store = Store::open(path).map_err(|e| cannot_open(&e))?;
-            if version < SCHEMA_VERSION {
-                migrated = Some((version, SCHEMA_VERSION));
-            }
+            migrated = crate::bank_tools::migration_of(&store);
             store
-        } else if version < SCHEMA_VERSION {
+        } else if version < MIN_READ_VERSION {
+            // Without the acknowledgements table its findings would show
+            // what the person acknowledged: refused, not guessed.
             return Err(older_schema_message(path, version));
         } else {
+            // Version 2 reads as it is; `upgrade_note` names what it lacks.
             read
         };
         let meta = std::fs::metadata(path).map_err(|e| unreadable(&e))?;
@@ -568,9 +597,19 @@ impl Ctx<'_> {
             imports: store.imports().map_err(|e| unreadable(&e))?.len(),
         };
         let data = self.cache.get_or_load(key, || {
-            store.transactions(None, None).map_err(|e| unreadable(&e))
+            let txns = store.transactions(None, None).map_err(|e| unreadable(&e))?;
+            let periods = store.unchecked_periods().map_err(|e| unreadable(&e))?;
+            Ok(BankData::new(txns).with_periods(periods))
         })?;
-        Ok((BankState::Open(Bank { store, data }), migrated))
+        let upgrade_note = store.upgrade_note();
+        Ok((
+            BankState::Open(Bank {
+                store,
+                data,
+                upgrade_note,
+            }),
+            migrated,
+        ))
     }
 
     /// `as_of` from an argument, else today.
@@ -664,10 +703,12 @@ pub(crate) mod testutil {
     /// acknowledgement writes the copy's run log, never the fixtures).
     pub fn env() -> Env {
         let tmp = tempfile::tempdir().unwrap();
-        let db = tmp.path().join("europenny.db");
-        import_fixtures(&db);
         let data = tmp.path().join("data");
         copy_data(&fixtures().join("data"), &data);
+        // Where the server keeps it: writes go only there.
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        let db = data.join("_europenny").join("europenny.db");
+        import_fixtures(&db);
         let mut settings = Settings::new(data);
         settings.db_path = db;
         Env {
@@ -792,6 +833,26 @@ mod tests {
             run: &crate::context::ServerRun::new(),
         };
         assert!(ctx.bank().err().unwrap().contains("is not a file"));
+    }
+
+    /// An empty store file is "no bank data" and stays empty: reading never
+    /// creates a schema.
+    #[test]
+    fn an_empty_store_file_is_no_bank_data() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut settings = Settings::new(fixtures().join("data"));
+        settings.db_path = tmp.path().join("europenny.db");
+        std::fs::write(&settings.db_path, b"").unwrap();
+        let cache = BankCache::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: d("2026-12-04"),
+            now: String::new(),
+            cache: &cache,
+            run: &crate::context::ServerRun::new(),
+        };
+        assert!(matches!(ctx.bank(), Ok(BankState::Missing(_))));
+        assert_eq!(std::fs::metadata(&settings.db_path).unwrap().len(), 0);
     }
 
     #[test]

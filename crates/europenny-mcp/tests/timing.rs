@@ -47,7 +47,15 @@ fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Durat
 #[test]
 fn tools_answer_quickly_on_a_large_store() {
     let tmp = tempfile::tempdir().unwrap();
-    let db = tmp.path().join("europenny.db");
+    // A copy: an acknowledgement writes the data folder's run log and the
+    // store, which lies where the server keeps it.
+    let data = tmp.path().join("data");
+    copy_tree(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data"),
+        &data,
+    );
+    std::fs::create_dir_all(data.join("_europenny")).unwrap();
+    let db = data.join("_europenny").join("europenny.db");
     let rows = synth::history();
     assert!(rows.len() > 2000, "{}", rows.len());
     {
@@ -56,12 +64,6 @@ fn tools_answer_quickly_on_a_large_store() {
             .import(&rows, "synthetic.csv", "2026-12-01T07:00:00Z")
             .unwrap();
     }
-    // A copy: an acknowledgement writes the data folder's run log.
-    let data = tmp.path().join("data");
-    copy_tree(
-        &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data"),
-        &data,
-    );
     let settings = || {
         let mut s = Settings::new(&data);
         s.db_path = db.clone();

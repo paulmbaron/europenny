@@ -31,34 +31,73 @@
 //! "as of" date for findings come from the caller.
 
 mod amount;
+pub mod coverage;
 mod csv_import;
 mod date;
+mod encoding;
 mod error;
 mod findings;
+pub mod matching;
 mod model;
 mod normalize;
+mod probe;
 mod profile;
+mod profile_check;
+mod profile_store;
 mod query;
 mod recurring;
+mod running;
+mod statement;
 mod store;
 #[cfg(test)]
 mod testutil;
 
-pub use amount::{AmountFormat, SignConvention, format_minor, parse_amount};
-pub use csv_import::parse_csv;
+pub use amount::{
+    AmountFormat, SignConvention, currency_minor_digits, format_amount, format_minor, parse_amount,
+};
+pub use coverage::{
+    CoverageInterval, CoverageRow, CoverageState, Firmness, coverage_on, coverage_state,
+    merge_coverage,
+};
+pub use csv_import::{
+    CsvRead, RefusedRow, RepeatedBankId, bank_id_problem, looks_like_status, parse_csv,
+    parse_csv_full, parse_csv_lenient, repeated_bank_ids,
+};
 pub use date::{Date, days_in_month};
+pub use encoding::{Encoding, decode_single_byte};
 pub use error::{BankError, Result};
 pub use findings::{
-    Acknowledgement, DataHorizon, Finding, FindingKind, FindingsConfig, Severity, UNCHECKED_LISTED,
-    UncheckedPayment, apply_acknowledgements, data_horizon, data_horizon_with, finding_id,
-    findings, findings_with, series_findings,
+    Acknowledgement, DataHorizon, Finding, FindingKind, FindingsConfig, PeriodNote, Severity,
+    UNCHECKED_LISTED, UncheckedPayment, UncheckedPeriod, apply_acknowledgements, data_horizon,
+    data_horizon_with, finding_id, findings, findings_with, masked_account, series_findings,
 };
+pub use matching::{account_resembles, default_account_problem};
 pub use model::{Direction, ParsedRow, Transaction, TxKind};
 pub use normalize::{normalize_iban, normalize_payee};
-pub use profile::{BUILTIN_PROFILES, Columns, Profile};
+pub use probe::{DelimiterCandidate, PROBE_LINE_CHARS, PROBE_LINES, Probe, mask_numbers, probe};
+pub use profile::{BUILTIN_PROFILES, Columns, Profile, RowOrder};
+pub use profile_check::{
+    AccountCount, DateCheck, ProfileCheck, SampleRow, check_profile, check_profile_as_of,
+    date_check,
+};
+pub use profile_store::{
+    EUROPENNY_DIR, MAX_PROFILE_NAME, PROFILES_DIR, ProfileOutcome, ProfileSource, ProfileWritten,
+    check_profile_text, named_profile, profile_name_problem, stored_profile_path,
+    stored_profile_rel, stored_profiles, temp_profile_name, write_profile,
+};
 pub use query::{CounterpartyQuery, CounterpartyReport, DirectionTotal, counterparty_report};
 pub use recurring::{
     AmountKind, Cadence, Candidate, Detection, Initiator, MIN_OCCURRENCES, MatchQuality,
     Occurrence, ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
 };
-pub use store::{ImportRecord, ImportReport, SCHEMA_VERSION, Store};
+pub use running::{BalanceBreak, BalanceStretch, RunningBalance, check_running_balance};
+pub use statement::{
+    Balance, BalanceBy, BookingCandidate, CHECK_LISTED, DraftBooking, KnownBooking, ProvenBy,
+    StatementCheck, StatementDraft, StatementRecord, StoredBooking, UndecidedLine, account_shown,
+    check_statement, parse_statement_draft, source_path_problem,
+};
+pub use store::{
+    AccountStatus, BankStatus, BookingDetail, BookingSource, HeldAccepted, HeldRow, ImportPlan,
+    ImportRecord, ImportReport, Overlap, OverlapState, RetiredBooking, SCHEMA_VERSION,
+    StatementWritten, Store, backup_name, broken_proof_text, held_line, upgrade_note_text,
+};

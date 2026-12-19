@@ -147,7 +147,9 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    assert_eq!(names.len(), 30, "{names:?}");
+    // Main's 30 and the 6 bank tools offered; 5 are held back.
+    assert_eq!(names.len(), 36, "{names:?}");
+    assert!(!names.contains(&"bookings_write"));
     for want in ["overview", "subject", "findings", "search", "ack_finding"] {
         assert!(names.contains(&want), "{names:?}");
     }
@@ -391,15 +393,22 @@ fn read_only_server_hides_and_refuses_writing_tools() {
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
-    // files and the report-only index_todo are read-only tools too.
-    assert_eq!(names.len(), 18, "{names:?}");
+    // files and the report-only index_todo are read-only tools too, and the
+    // four reading bank tools.
+    assert_eq!(names.len(), 22, "{names:?}");
     assert!(names.contains(&"files") && names.contains(&"index_todo"));
     for hidden in [
+        "booking_retire",
+        "booking_restore",
+        "held_accept",
         "sheet_write",
         "sheet_review",
         "ack_finding",
         "inbox_pull",
         "inbox_note",
+        "profile_write",
+        "bank_import",
+        "bookings_write",
     ] {
         assert!(!names.contains(&hidden), "{names:?}");
     }

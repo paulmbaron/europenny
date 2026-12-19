@@ -117,6 +117,9 @@ impl Out {
             category: None,
             subcategory: None,
             card_time: None,
+            balance_minor: None,
+            value_date: None,
+            bank_id: None,
             raw,
         });
     }

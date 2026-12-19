@@ -23,5 +23,6 @@ serde_json = "1"
 toml = "1.2"
 
 [dev-dependencies]
+europenny-bank = { path = "../europenny-bank", features = ["test-support"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 tempfile = "3"

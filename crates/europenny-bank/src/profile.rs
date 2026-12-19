@@ -9,10 +9,11 @@
 //! delimiter = ","
 //! quote = '"'
 //! strip_bom = true
-//! skip_lines = 0                 # lines before the header row
+//! encoding = "utf-8"             # or "windows-1252", "iso-8859-1"
+//! skip_lines = 0                # lines before the header row
 //! date_format = "dd.mm.yyyy"
 //! currency = "EUR"
-//! default_account = "giro"       # used when there is no account column
+//! default_account = "DE00300000000012345678"  # IBAN or number; when there is no account column
 //!
 //! [amount]
 //! decimal_separator = ","
@@ -64,10 +65,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::amount::AmountFormat;
 use crate::date::Date;
+use crate::encoding::Encoding;
 use crate::error::{BankError, Result};
 use crate::model::TxKind;
 
@@ -110,6 +112,18 @@ pub struct Columns {
     /// Card use timestamp.
     #[serde(default)]
     pub card_time: Option<String>,
+    /// The running balance after each booking. With `order` it checks
+    /// every row ([`crate::check_running_balance`]).
+    #[serde(default)]
+    pub balance: Option<String>,
+    /// The value date, in the profile's date format. A statement that
+    /// balances by value date places the row by it.
+    #[serde(default)]
+    pub value_date: Option<String>,
+    /// The bank's own transaction id. When mapped, it alone identifies a
+    /// booking between exports; nothing else is compared.
+    #[serde(default)]
+    pub bank_id: Option<String>,
 }
 
 /// One bank's CSV export format.
@@ -127,6 +141,10 @@ pub struct Profile {
     /// Remove a leading UTF-8 byte order mark when present.
     #[serde(default = "default_true")]
     pub strip_bom: bool,
+    /// Text encoding of the file: `utf-8` (default), `windows-1252` or
+    /// `iso-8859-1`.
+    #[serde(default)]
+    pub encoding: Encoding,
     /// Lines to skip before the header row.
     #[serde(default)]
     pub skip_lines: usize,
@@ -145,6 +163,40 @@ pub struct Profile {
     /// Mapping from the bank's type label to a kind.
     #[serde(default)]
     pub kinds: BTreeMap<String, TxKind>,
+    /// The order of the rows in the file: `oldest_first` or
+    /// `newest_first`. Needed to check a running balance; without it rows
+    /// of one day cannot be put in order.
+    #[serde(default)]
+    pub order: Option<RowOrder>,
+    /// A column that says whether a row is booked yet, with
+    /// `pending_values`: rows whose cell is one of them are pending and
+    /// never stored (they arrive when booked).
+    #[serde(default)]
+    pub status_column: Option<String>,
+    /// The cell values of `status_column` that mean pending, compared
+    /// case-insensitively after trimming.
+    #[serde(default)]
+    pub pending_values: Vec<String>,
+}
+
+/// The order of the rows in an export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RowOrder {
+    /// The oldest booking first.
+    OldestFirst,
+    /// The newest booking first.
+    NewestFirst,
+}
+
+impl RowOrder {
+    /// The name in a profile.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RowOrder::OldestFirst => "oldest_first",
+            RowOrder::NewestFirst => "newest_first",
+        }
+    }
 }
 
 fn default_delimiter() -> char {
@@ -166,8 +218,37 @@ fn default_currency() -> String {
 impl Profile {
     /// Parse and validate a profile from TOML text.
     pub fn from_toml_str(text: &str) -> Result<Profile> {
-        let profile: Profile =
+        let mut profile: Profile =
             toml::from_str(text).map_err(|e| BankError::Profile(e.to_string()))?;
+        // The digits of a unit follow the currency: a profile that states
+        // others is refused, one that states none takes the table's.
+        let stated = toml::from_str::<toml::Table>(text)
+            .ok()
+            .and_then(|t| {
+                t.get("amount")
+                    .and_then(|a| a.get("minor_digits"))
+                    .and_then(toml::Value::as_integer)
+            })
+            .map(|d| u8::try_from(d).unwrap_or(u8::MAX));
+        match (
+            crate::amount::currency_minor_digits(&profile.currency),
+            stated,
+        ) {
+            (Some(t), Some(s)) if s != t => {
+                return Err(BankError::Profile(format!(
+                    "{}: minor_digits = {s} contradicts the currency {}, which has {t}; leave minor_digits out",
+                    profile.name, profile.currency
+                )));
+            }
+            (Some(t), _) => profile.amount.minor_digits = t,
+            (None, None) => {
+                return Err(BankError::Profile(format!(
+                    "{}: the currency {} is not in europenny's table of minor units; say how many digits one unit has with minor_digits in [amount]",
+                    profile.name, profile.currency
+                )));
+            }
+            (None, Some(_)) => {}
+        }
         profile.validate()?;
         Ok(profile)
     }
@@ -198,6 +279,13 @@ impl Profile {
 
     fn validate(&self) -> Result<()> {
         let bad = |m: &str| Err(BankError::Profile(format!("{}: {m}", self.name)));
+        if self.status_column.is_some() != !self.pending_values.is_empty()
+            || self.pending_values.iter().any(|v| v.trim().is_empty())
+        {
+            return bad(
+                "status_column and pending_values go together, and no pending value is empty",
+            );
+        }
         if self.name.trim().is_empty() {
             return Err(BankError::Profile("profile name is empty".to_string()));
         }
@@ -222,6 +310,24 @@ impl Profile {
             if col.trim().is_empty() {
                 return bad(&format!("column {label} is empty"));
             }
+        }
+        let has_column = self
+            .columns
+            .account_id
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty());
+        match &self.default_account {
+            Some(a) => {
+                if let Some(p) = crate::matching::default_account_problem(a) {
+                    return bad(&p);
+                }
+            }
+            None if !has_column => {
+                return bad(
+                    "no account: map an account_id column or give default_account (the IBAN or the account number); without one the rows of every bank would share one account",
+                );
+            }
+            None => {}
         }
         self.amount.validate()
     }
@@ -286,6 +392,7 @@ mod tests {
         name = "mini"
         delimiter = ";"
         date_format = "yyyy-mm-dd"
+        default_account = "DE00300000000012345678"
         [amount]
         decimal_separator = "."
         [columns]
@@ -293,6 +400,66 @@ mod tests {
         amount = "Amount"
         payee = "Name"
     "#;
+
+    /// Third review, item 5: every profile names where the account comes
+    /// from, and a default account is an IBAN or a number, never a label.
+    #[test]
+    fn a_profile_needs_an_account_and_a_default_is_no_label() {
+        let none = MINIMAL.replace("default_account = \"DE00300000000012345678\"", "");
+        let e = Profile::from_toml_str(&none).unwrap_err().to_string();
+        assert!(e.contains("no account"), "{e}");
+        let column = format!("{none}\naccount_id = \"Konto\"\n");
+        assert!(Profile::from_toml_str(&column).is_ok());
+        for label in ["giro", "Girokonto", "12345", "DE00 x"] {
+            let p = MINIMAL.replace("DE00300000000012345678", label);
+            let e = Profile::from_toml_str(&p).unwrap_err().to_string();
+            assert!(e.contains("not a label"), "{label}: {e}");
+        }
+        for ok in ["123456", "DE00 3000 0000 0012 3456 78"] {
+            let p = MINIMAL.replace("DE00300000000012345678", ok);
+            assert!(Profile::from_toml_str(&p).is_ok(), "{ok}");
+        }
+    }
+
+    /// Verification round, item 3: the digits of a unit follow the
+    /// currency.
+    /// Verification round 6, item 1a: a status column comes with its
+    /// pending values.
+    #[test]
+    fn a_status_column_needs_pending_values() {
+        let with = MINIMAL.replace(
+            "date_format",
+            "status_column = \"Status\"\npending_values = [\"Vorgemerkt\"]\ndate_format",
+        );
+        let p = Profile::from_toml_str(&with).unwrap();
+        assert_eq!(p.status_column.as_deref(), Some("Status"));
+        let alone = MINIMAL.replace("date_format", "status_column = \"Status\"\ndate_format");
+        assert!(Profile::from_toml_str(&alone).is_err());
+        let empty = with.replace("[\"Vorgemerkt\"]", "[\" \"]");
+        assert!(Profile::from_toml_str(&empty).is_err());
+    }
+
+    #[test]
+    fn minor_digits_are_tied_to_the_currency() {
+        let four = MINIMAL.replace(
+            "decimal_separator = \".\"",
+            "decimal_separator = \".\"\n        minor_digits = 4",
+        );
+        let e = Profile::from_toml_str(&four).unwrap_err().to_string();
+        assert!(e.contains("contradicts the currency EUR"), "{e}");
+        let yen = MINIMAL.replace("date_format", "currency = \"JPY\"\n        date_format");
+        assert_eq!(Profile::from_toml_str(&yen).unwrap().amount.minor_digits, 0);
+        let odd = MINIMAL.replace("date_format", "currency = \"XYZ\"\n        date_format");
+        assert!(Profile::from_toml_str(&odd).is_err());
+        let said = odd.replace(
+            "decimal_separator = \".\"",
+            "decimal_separator = \".\"\n        minor_digits = 1",
+        );
+        assert_eq!(
+            Profile::from_toml_str(&said).unwrap().amount.minor_digits,
+            1
+        );
+    }
 
     #[test]
     fn minimal_profile_uses_defaults() {
@@ -328,9 +495,8 @@ mod tests {
 
     #[test]
     fn load_from_file() {
-        let dir =
-            std::env::temp_dir().join(format!("europenny-bank-profile-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let guard = tempfile::tempdir().unwrap();
+        let dir = guard.path();
         let path = dir.join("mini.toml");
         std::fs::write(&path, MINIMAL).unwrap();
         let p = Profile::load(&path).unwrap();
@@ -339,6 +505,5 @@ mod tests {
             Profile::load(&dir.join("missing.toml")),
             Err(BankError::Io { .. })
         ));
-        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

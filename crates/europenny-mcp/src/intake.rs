@@ -1267,6 +1267,11 @@ mod tests {
             "index_check",
             "index_write",
             "files",
+            "statement_guide",
+            "statement_probe",
+            "profile_check",
+            "bank_import",
+            "bank_status",
             "session_queue",
             "session_digest",
             "session_note",
@@ -1286,6 +1291,17 @@ mod tests {
                 out.text.starts_with(&format!(
                     "{name} is not available: this server runs the unattended profile"
                 )),
+                "{name}: {}",
+                out.text
+            );
+        }
+        // The held-back tools: refused in every profile, nothing changed.
+        for name in crate::tools::HELD_BACK {
+            let out = call(&ctx, name, json!({}));
+            assert!(out.is_error);
+            assert!(
+                out.text
+                    .starts_with(&format!("{name} is not offered to sessions yet")),
                 "{name}: {}",
                 out.text
             );

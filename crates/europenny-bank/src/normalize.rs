@@ -154,6 +154,12 @@ pub(crate) fn purpose_shape(purpose: &str) -> String {
         .join(" ")
 }
 
+/// The folded words of `s` (lowercase, umlauts folded, punctuation as
+/// spaces), in order.
+pub(crate) fn fold_tokens(s: &str) -> Vec<String> {
+    fold(s).split_whitespace().map(str::to_string).collect()
+}
+
 /// Remove spaces and uppercase an IBAN. Returns `None` for an empty value.
 pub fn normalize_iban(iban: &str) -> Option<String> {
     let s: String = iban
@@ -240,6 +246,15 @@ mod tests {
             Some("DE00123456780000000001")
         );
         assert_eq!(normalize_iban(" "), None);
+    }
+
+    #[test]
+    fn tokens_fold() {
+        assert_eq!(
+            fold_tokens("Miete 10/2026, Größe"),
+            ["miete", "10", "2026", "groesse"]
+        );
+        assert!(fold_tokens(" .,").is_empty());
     }
 
     #[test]

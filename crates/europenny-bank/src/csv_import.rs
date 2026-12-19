@@ -12,10 +12,14 @@
 //! when the file ends inside a quoted field. The error names the line where
 //! the quote opened.
 
+use std::borrow::Cow;
+
+use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::amount::parse_amount;
 use crate::date::Date;
+use crate::encoding::{Encoding, decode_single_byte};
 use crate::error::{BankError, Result};
 use crate::model::ParsedRow;
 use crate::normalize::{collapse_ws, normalize_iban};
@@ -36,6 +40,10 @@ struct ColumnIndex {
     category: Option<usize>,
     subcategory: Option<usize>,
     card_time: Option<usize>,
+    balance: Option<usize>,
+    value_date: Option<usize>,
+    bank_id: Option<usize>,
+    status: Option<usize>,
 }
 
 fn find_column(headers: &[String], name: &str) -> Option<usize> {
@@ -73,7 +81,37 @@ impl ColumnIndex {
             category: optional(&c.category)?,
             subcategory: optional(&c.subcategory)?,
             card_time: optional(&c.card_time)?,
+            balance: optional(&c.balance)?,
+            value_date: optional(&c.value_date)?,
+            bank_id: optional(&c.bank_id)?,
+            status: optional(&profile.status_column)?,
         })
+    }
+}
+
+impl ColumnIndex {
+    /// The columns the profile maps.
+    fn mapped(&self) -> Vec<usize> {
+        [
+            Some(self.booking_date),
+            Some(self.amount),
+            Some(self.payee),
+            self.iban,
+            self.purpose,
+            self.kind,
+            self.account_id,
+            self.account_name,
+            self.category,
+            self.subcategory,
+            self.card_time,
+            self.balance,
+            self.value_date,
+            self.bank_id,
+            self.status,
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 
@@ -184,9 +222,82 @@ fn non_empty(s: &str) -> Option<String> {
     if t.is_empty() { None } else { Some(t) }
 }
 
-/// Parse a CSV export. `bytes` must be UTF-8.
+/// A row the profile could not read, with its line and the reason.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RefusedRow {
+    /// Line number in the file (1-based).
+    pub line: u64,
+    /// Why the row was refused.
+    pub reason: String,
+}
+
+/// What a lenient read of an export gives: the rows that parse and the
+/// rows that do not.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CsvRead {
+    /// Rows that parse, in file order.
+    pub rows: Vec<ParsedRow>,
+    /// Rows refused, in file order.
+    pub refused: Vec<RefusedRow>,
+    /// Rows whose account cell was empty and took the one account every
+    /// other row of the file names.
+    pub accounts_filled: usize,
+    /// Rows the profile's status column marks as pending: not read.
+    pub pending: usize,
+    /// Columns the profile does not map whose values look like a status
+    /// (few distinct values, one of them in most rows), for a note.
+    pub status_like: Vec<String>,
+}
+
+/// Whether a column's values look like a booking status: from five
+/// rows, two or three distinct non-empty values, the commonest in at least
+/// four rows of five. A pure decision on the cells.
+pub fn looks_like_status(values: &[&str]) -> bool {
+    let cells: Vec<String> = values
+        .iter()
+        .map(|v| v.trim().to_lowercase())
+        .filter(|v| !v.is_empty())
+        .collect();
+    if cells.len() < 5 || cells.len() * 5 < values.len() * 4 {
+        return false;
+    }
+    let mut distinct = cells.clone();
+    distinct.sort();
+    distinct.dedup();
+    let top = distinct
+        .iter()
+        .map(|d| cells.iter().filter(|c| *c == d).count())
+        .max()
+        .unwrap_or(0);
+    (2..=3).contains(&distinct.len()) && top * 5 >= cells.len() * 4
+}
+
+/// [`parse_csv`] with what the read decided besides the rows (how many
+/// empty account cells took the file's one account).
+pub fn parse_csv_full(bytes: &[u8], profile: &Profile) -> Result<CsvRead> {
+    read_csv(bytes, profile, false)
+}
+
+/// Parse a CSV export in the profile's encoding (UTF-8 unless the profile
+/// says otherwise). The first row that does not parse fails the whole file.
 pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
-    let text = std::str::from_utf8(bytes).map_err(|e| {
+    read_csv(bytes, profile, false).map(|r| r.rows)
+}
+
+/// Parse a CSV export as [`parse_csv`] does, but collect the rows whose
+/// date or amount does not parse instead of failing on the first. What
+/// breaks the file as a whole (encoding, header, a stray quote) is still
+/// an error. Writes nothing; for checking a profile.
+pub fn parse_csv_lenient(bytes: &[u8], profile: &Profile) -> Result<CsvRead> {
+    read_csv(bytes, profile, true)
+}
+
+/// The text of an export in the profile's encoding.
+fn decode<'a>(bytes: &'a [u8], profile: &Profile) -> Result<Cow<'a, str>> {
+    if profile.encoding != Encoding::Utf8 {
+        return Ok(Cow::Owned(decode_single_byte(bytes, profile.encoding)));
+    }
+    std::str::from_utf8(bytes).map(Cow::Borrowed).map_err(|e| {
         let valid = bytes.get(..e.valid_up_to()).unwrap_or_default();
         BankError::Csv {
             line: 1 + valid.iter().filter(|b| **b == b'\n').count() as u64,
@@ -195,7 +306,12 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
                 e.valid_up_to()
             ),
         }
-    })?;
+    })
+}
+
+fn read_csv(bytes: &[u8], profile: &Profile, lenient: bool) -> Result<CsvRead> {
+    let decoded = decode(bytes, profile)?;
+    let text: &str = &decoded;
     let mut text = if profile.strip_bom {
         text.strip_prefix(BOM).unwrap_or(text)
     } else {
@@ -239,6 +355,14 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
     };
     let mut lines = LineCounter::new(line_offset + 1);
     let mut rows = Vec::new();
+    let mut refused = Vec::new();
+    let mut pending = 0usize;
+    let mut cells: Vec<Vec<String>> = vec![Vec::new(); headers.len()];
+    let pending_values: Vec<String> = profile
+        .pending_values
+        .iter()
+        .map(|v| v.trim().to_lowercase())
+        .collect();
     let mut record = csv::StringRecord::new();
     loop {
         let more = match reader.read_record(&mut record) {
@@ -275,24 +399,57 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
             continue;
         }
         let field = |i: usize| record.get(i).unwrap_or("");
+        for (i, column) in cells.iter_mut().enumerate() {
+            column.push(field(i).to_string());
+        }
+        if let Some(s) = cols.status
+            && pending_values.contains(&field(s).trim().to_lowercase())
+        {
+            pending += 1;
+            continue;
+        }
         let opt = |i: Option<usize>| i.and_then(|i| non_empty(field(i)));
         let row_err = |e: BankError| BankError::Csv {
             line,
             reason: e.to_string(),
         };
 
-        let booking_date =
-            Date::parse_with(field(cols.booking_date), &profile.date_format).map_err(row_err)?;
-        let amount_minor = parse_amount(field(cols.amount), &profile.amount).map_err(row_err)?;
+        let parsed = Date::parse_with(field(cols.booking_date), &profile.date_format)
+            .and_then(|d| parse_amount(field(cols.amount), &profile.amount).map(|a| (d, a)));
+        let (booking_date, amount_minor) = match parsed {
+            Ok(v) => v,
+            Err(e) if lenient => {
+                refused.push(RefusedRow {
+                    line,
+                    reason: e.to_string(),
+                });
+                continue;
+            }
+            Err(e) => return Err(row_err(e)),
+        };
+        let bank_id = opt(cols.bank_id);
+        if cols.bank_id.is_some()
+            && let Some(reason) = bank_id_problem(bank_id.as_deref())
+        {
+            if lenient {
+                refused.push(RefusedRow { line, reason });
+                continue;
+            }
+            return Err(BankError::Csv { line, reason });
+        }
         let kind_raw = opt(cols.kind);
+        // An empty cell is decided after the read: see below.
         let account = opt(cols.account_id)
             .or_else(|| profile.default_account.clone())
-            .unwrap_or_else(|| "unknown".to_string());
+            .unwrap_or_default();
         rows.push(ParsedRow {
             line,
             account,
             account_name: opt(cols.account_name),
             booking_date,
+            value_date: cols
+                .value_date
+                .and_then(|i| Date::parse_with(field(i), &profile.date_format).ok()),
             amount_minor,
             currency: profile.currency.clone(),
             payee: collapse_ws(field(cols.payee)),
@@ -303,10 +460,208 @@ pub fn parse_csv(bytes: &[u8], profile: &Profile) -> Result<Vec<ParsedRow>> {
             category: opt(cols.category),
             subcategory: opt(cols.subcategory),
             card_time: opt(cols.card_time),
+            balance_minor: cols
+                .balance
+                .and_then(|i| parse_amount(field(i), &profile.amount).ok()),
+            bank_id,
             raw,
         });
     }
-    Ok(rows)
+    // Empty account cells take the account when every other row of the
+    // file names the same one; otherwise the rows cannot be placed.
+    let empty: Vec<u64> = rows
+        .iter()
+        .filter(|r| r.account.is_empty())
+        .map(|r| r.line)
+        .collect();
+    let mut accounts_filled = 0;
+    if let Some(first) = empty.first() {
+        let mut named: Vec<String> = rows
+            .iter()
+            .filter(|r| !r.account.is_empty())
+            .map(|r| r.account.clone())
+            .collect();
+        named.sort();
+        named.dedup();
+        if let [only] = named.as_slice() {
+            for r in rows.iter_mut().filter(|r| r.account.is_empty()) {
+                r.account.clone_from(only);
+            }
+            accounts_filled = empty.len();
+        } else {
+            let reason = format!(
+                "the account cell is empty on line(s) {} and the file names {} account(s), so the rows cannot be placed: fill the cells, or give default_account in the profile",
+                empty
+                    .iter()
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                named.len()
+            );
+            if !lenient {
+                return Err(BankError::Csv {
+                    line: *first,
+                    reason,
+                });
+            }
+            for line in &empty {
+                refused.push(RefusedRow {
+                    line: *line,
+                    reason: reason.clone(),
+                });
+            }
+            rows.retain(|r| !r.account.is_empty());
+            refused.sort_by_key(|r| r.line);
+        }
+    }
+    // A bank id that names more than one booking of an account would make
+    // every later row look stored: the file is refused, or in a check those
+    // rows are refused, each with the value (masked) and the count.
+    let repeats = repeated_bank_ids(&rows);
+    if let Some(first) = repeats.first() {
+        if !lenient {
+            return Err(BankError::Csv {
+                line: first.lines[0],
+                reason: first.reason(),
+            });
+        }
+        for r in &repeats {
+            for line in &r.lines {
+                refused.push(RefusedRow {
+                    line: *line,
+                    reason: r.reason(),
+                });
+            }
+        }
+        rows.retain(|row| !repeats.iter().any(|r| r.lines.contains(&row.line)));
+        refused.sort_by_key(|r| r.line);
+    }
+    let mapped = cols.mapped();
+    let status_like = headers
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !mapped.contains(i))
+        .filter(|(i, _)| {
+            let v: Vec<&str> = cells[*i].iter().map(String::as_str).collect();
+            looks_like_status(&v)
+        })
+        .map(|(_, h)| h.clone())
+        .collect();
+    Ok(CsvRead {
+        rows,
+        refused,
+        accounts_filled,
+        pending,
+        status_like,
+    })
+}
+
+/// Values banks put in an id column when they have no id: never an id of
+/// one booking. Compared without case, spaces, hyphens, underscores,
+/// slashes and dots.
+const PLACEHOLDER_IDS: [&str; 10] = [
+    "notprovided",
+    "nonref",
+    "none",
+    "null",
+    "na",
+    "keine",
+    "keineangabe",
+    "unknown",
+    "nichtangegeben",
+    "undefined",
+];
+
+/// Why `id`, the value of a mapped bank id column, cannot identify a
+/// booking: empty, or a placeholder such as `NOTPROVIDED`, `NONREF` or
+/// only zeros. A pure decision on the string.
+pub fn bank_id_problem(id: Option<&str>) -> Option<String> {
+    let advice = "map no bank_id, or a column that names each booking once";
+    let Some(id) = id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(format!(
+            "the bank id is empty; with bank_id mapped every row needs its own id: {advice}"
+        ));
+    };
+    let plain: String = id
+        .chars()
+        .filter(|c| !matches!(c, ' ' | '-' | '_' | '/' | '.'))
+        .flat_map(char::to_lowercase)
+        .collect();
+    let placeholder = plain.is_empty()
+        || plain.chars().all(|c| c == '0')
+        || PLACEHOLDER_IDS.contains(&plain.as_str());
+    placeholder.then(|| {
+        format!(
+            "the bank id {:?} is a placeholder, not the id of one booking: {advice}",
+            short_id(id)
+        )
+    })
+}
+
+/// A bank id as shown: numbers of seven or more digits masked, at most 24
+/// characters.
+fn short_id(id: &str) -> String {
+    let masked = crate::probe::mask_numbers(id);
+    if masked.chars().count() > 24 {
+        let head: String = masked.chars().take(21).collect();
+        format!("{head}...")
+    } else {
+        masked
+    }
+}
+
+/// A bank id that more than one row of one account carries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepeatedBankId {
+    /// The account, masked.
+    pub account: String,
+    /// The id, masked.
+    pub id: String,
+    /// The lines that carry it, in file order.
+    pub lines: Vec<u64>,
+}
+
+impl RepeatedBankId {
+    /// The refusal, with the value and the count.
+    pub fn reason(&self) -> String {
+        format!(
+            "the bank id {:?} appears {} times in account {} (lines {}); a bank id must name one booking: map no bank_id, or a column that names each booking once",
+            self.id,
+            self.lines.len(),
+            self.account,
+            self.lines
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// Every bank id that more than one row of the same account carries, in
+/// order of first appearance.
+pub fn repeated_bank_ids(rows: &[ParsedRow]) -> Vec<RepeatedBankId> {
+    let mut seen: Vec<(&str, &str, Vec<u64>)> = Vec::new();
+    for r in rows {
+        let Some(id) = r.bank_id.as_deref() else {
+            continue;
+        };
+        match seen
+            .iter_mut()
+            .find(|(a, i, _)| *a == r.account.as_str() && *i == id)
+        {
+            Some((_, _, lines)) => lines.push(r.line),
+            None => seen.push((&r.account, id, vec![r.line])),
+        }
+    }
+    seen.into_iter()
+        .filter(|(_, _, lines)| lines.len() > 1)
+        .map(|(a, i, lines)| RepeatedBankId {
+            account: crate::findings::masked_account(a),
+            id: short_id(i),
+            lines,
+        })
+        .collect()
 }
 
 impl ParsedRow {
@@ -316,7 +671,14 @@ impl ParsedRow {
     /// purpose, the bank's type label and the card timestamp, each with
     /// whitespace collapsed. Excluded: the bank's category columns and the
     /// account name, which a bank may change between exports.
+    ///
+    /// A row with the bank's own transaction id is identified by the
+    /// account and that id alone: nothing else is compared.
     pub fn content_hash(&self) -> String {
+        if let Some(id) = &self.bank_id {
+            let digest = Sha256::digest(["bank-id", &self.account, id].join("\u{1f}").as_bytes());
+            return digest.iter().map(|b| format!("{b:02x}")).collect();
+        }
         let parts = [
             "v1",
             &self.account,
@@ -352,6 +714,24 @@ mod tests {
             s.push_str("\r\n");
         }
         s.into_bytes()
+    }
+
+    #[test]
+    fn a_bank_id_alone_identifies_the_booking() {
+        let data = csv(&[
+            "SEPA-Lastschrift,01.10.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag,,1234567890,Girokonto,Freizeit,Sport,",
+        ]);
+        let row = parse_csv(&data, &c24()).unwrap().remove(0);
+        let plain = row.content_hash();
+        let mut a = row.clone();
+        a.bank_id = Some("TX-0001".into());
+        let mut b = a.clone();
+        b.payee = "BEISPIEL FITNESS".into();
+        b.purpose = None;
+        assert_ne!(a.content_hash(), plain);
+        assert_eq!(a.content_hash(), b.content_hash());
+        b.bank_id = Some("TX-0002".into());
+        assert_ne!(a.content_hash(), b.content_hash());
     }
 
     #[test]
@@ -419,18 +799,40 @@ mod tests {
 
     #[test]
     fn blank_rows_are_ignored_and_missing_bom_is_fine() {
-        let text = format!("{HEADER}\n,,,,,,,,,,,,,\nKartenzahlung,03.10.2026,,\"-1,00 €\",X\n");
+        let text = format!(
+            "{HEADER}\n,,,,,,,,,,,,,\nKartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890\n"
+        );
         let rows = parse_csv(text.as_bytes(), &c24()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line, 3);
-        assert_eq!(rows[0].account, "unknown");
+        // Third review, item 5: an empty account cell is refused, never
+        // the shared account "unknown".
+        assert_eq!(rows[0].account, "1234567890");
+        let empty = format!("{HEADER}\nKartenzahlung,03.10.2026,,\"-1,00 €\",X\n");
+        let e = parse_csv(empty.as_bytes(), &c24()).unwrap_err().to_string();
+        assert!(e.contains("account cell is empty on line(s) 2"), "{e}");
+        // Verification round, item 5: with one account named by the other
+        // rows, an empty cell takes it and is counted.
+        let one = format!(
+            "{HEADER}\nKartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890\nKartenzahlung,04.10.2026,,\"-2,00 €\",Y\n"
+        );
+        let read = parse_csv_full(one.as_bytes(), &c24()).unwrap();
+        assert_eq!(read.accounts_filled, 1);
+        assert!(read.rows.iter().all(|r| r.account == "1234567890"));
+        let two = format!(
+            "{HEADER}\nKartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890\nKartenzahlung,04.10.2026,,\"-2,00 €\",Y,,,,,9876543210\nKartenzahlung,05.10.2026,,\"-3,00 €\",Z\n"
+        );
+        let e = parse_csv(two.as_bytes(), &c24()).unwrap_err().to_string();
+        assert!(e.contains("line(s) 4") && e.contains("2 account(s)"), "{e}");
+        let lenient = parse_csv_lenient(two.as_bytes(), &c24()).unwrap();
+        assert_eq!((lenient.rows.len(), lenient.refused.len()), (2, 1));
     }
 
     #[test]
     fn bad_rows_name_their_line() {
         let data = csv(&[
-            "Kartenzahlung,03.10.2026,,\"-1,00 €\",X",
-            "Kartenzahlung,32.10.2026,,\"-1,00 €\",X",
+            "Kartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890",
+            "Kartenzahlung,32.10.2026,,\"-1,00 €\",X,,,,,1234567890",
         ]);
         match parse_csv(&data, &c24()) {
             Err(BankError::Csv { line, reason }) => {
@@ -439,19 +841,19 @@ mod tests {
             }
             other => panic!("expected a CSV error, got {other:?}"),
         }
-        let data = csv(&["Kartenzahlung,03.10.2026,,\"-1,0,0 €\",X"]);
+        let data = csv(&["Kartenzahlung,03.10.2026,,\"-1,0,0 €\",X,,,,,1234567890"]);
         assert!(parse_csv(&data, &c24()).is_err());
     }
 
     #[test]
     fn error_in_a_late_row_names_the_right_line() {
-        let good = "Kartenzahlung,03.10.2026,,\"-1,00 €\",X";
+        let good = "Kartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890";
         // A quoted purpose with a line break shifts every later line by one.
         let multiline =
             "SEPA-Lastschrift,02.10.2026,,\"-2,00 €\",Y,DE00123,,\"Zeile eins\nZeile zwei\",,1,G";
         let mut lines: Vec<&str> = vec![multiline];
         lines.extend(std::iter::repeat_n(good, 5_000));
-        lines.push("Kartenzahlung,03.10.2026,,\"kaputt\",X");
+        lines.push("Kartenzahlung,03.10.2026,,\"kaputt\",X,,,,,1234567890");
         lines.extend(std::iter::repeat_n(good, 10));
         match parse_csv(&csv(&lines), &c24()) {
             // Header line 1, multiline record lines 2 and 3, then 5000 rows.
@@ -467,10 +869,10 @@ mod tests {
     #[test]
     fn unclosed_quote_does_not_swallow_rows() {
         let lines = [
-            "Kartenzahlung,03.10.2026,,\"-1,00 €\",Erster",
+            "Kartenzahlung,03.10.2026,,\"-1,00 €\",Erster,,,,,1234567890",
             "Kartenzahlung,04.10.2026,,\"-2,00 €\",\"Zweiter ohne Ende",
-            "Kartenzahlung,05.10.2026,,\"-3,00 €\",Dritter",
-            "Kartenzahlung,06.10.2026,,\"-4,00 €\",Vierter",
+            "Kartenzahlung,05.10.2026,,\"-3,00 €\",Dritter,,,,,1234567890",
+            "Kartenzahlung,06.10.2026,,\"-4,00 €\",Vierter,,,,,1234567890",
         ];
         match parse_csv(&csv(&lines), &c24()) {
             Err(BankError::Csv { line, reason }) => {
@@ -481,7 +883,7 @@ mod tests {
         }
         // The same on the last row, where the quote runs to the end of the file.
         let last = [
-            "Kartenzahlung,03.10.2026,,\"-1,00 €\",Erster",
+            "Kartenzahlung,03.10.2026,,\"-1,00 €\",Erster,,,,,1234567890",
             "Kartenzahlung,04.10.2026,,\"-2,00 €\",\"Letzter ohne Ende",
         ];
         match parse_csv(&csv(&last), &c24()) {
@@ -492,22 +894,22 @@ mod tests {
             other => panic!("expected a CSV error, got {other:?}"),
         }
         // A quote inside an unquoted field is a plain character.
-        let inner = ["Kartenzahlung,03.10.2026,,\"-1,00 €\",Cafe 5\" Eck"];
+        let inner = ["Kartenzahlung,03.10.2026,,\"-1,00 €\",Cafe 5\" Eck,,,,,1234567890"];
         assert_eq!(
             parse_csv(&csv(&inner), &c24()).unwrap()[0].payee,
             "Cafe 5\" Eck"
         );
         // A real multi-line purpose that does not look like a row imports.
         let ok = [
-            "Kartenzahlung,03.10.2026,,\"-1,00 €\",\"Zeile eins\n04.10.2026 Zeile zwei\"",
-            "Kartenzahlung,05.10.2026,,\"-3,00 €\",Dritter",
+            "Kartenzahlung,03.10.2026,,\"-1,00 €\",\"Zeile eins\n04.10.2026 Zeile zwei\",,,,,1234567890",
+            "Kartenzahlung,05.10.2026,,\"-3,00 €\",Dritter,,,,,1234567890",
         ];
         assert_eq!(parse_csv(&csv(&ok), &c24()).unwrap().len(), 2);
     }
 
     #[test]
     fn encoding_and_empty_file_errors() {
-        let mut data = csv(&["Kartenzahlung,03.10.2026,,\"-1,00 €\",X"]);
+        let mut data = csv(&["Kartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890"]);
         data.extend_from_slice(b"Kartenzahlung,04.10.2026,,\"-1,00 \xff\",X\n");
         match parse_csv(&data, &c24()) {
             Err(BankError::Csv { line, reason }) => {
@@ -541,7 +943,7 @@ mod tests {
             delimiter = ";"
             skip_lines = 2
             date_format = "yyyy-mm-dd"
-            default_account = "giro"
+            default_account = "DE00300000000012345678"
             [amount]
             decimal_separator = "."
             sign = "positive_is_debit"
@@ -556,9 +958,63 @@ mod tests {
         let rows = parse_csv(text.as_bytes(), &profile).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].amount_minor, -1_250);
-        assert_eq!(rows[0].account, "giro");
+        assert_eq!(rows[0].account, "DE00300000000012345678");
         assert_eq!(rows[0].line, 4);
         assert_eq!(rows[0].raw, "2026-10-01;12.50;Shop");
+    }
+
+    #[test]
+    fn lenient_read_collects_bad_rows() {
+        let data = csv(&[
+            "Kartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890",
+            "Kartenzahlung,32.10.2026,,\"-1,00 €\",Y,,,,,1234567890",
+            "Kartenzahlung,04.10.2026,,\"kaputt\",Z,,,,,1234567890",
+            "Kartenzahlung,05.10.2026,,\"-3,00 €\",W,,,,,1234567890",
+        ]);
+        let read = parse_csv_lenient(&data, &c24()).unwrap();
+        assert_eq!(read.rows.len(), 2);
+        assert_eq!(
+            read.refused.iter().map(|r| r.line).collect::<Vec<_>>(),
+            [3, 4]
+        );
+        assert!(read.refused[0].reason.contains("32.10.2026"));
+        // The strict read fails on the first of them, as before.
+        assert!(matches!(
+            parse_csv(&data, &c24()),
+            Err(BankError::Csv { line: 3, .. })
+        ));
+        // File-level problems stay errors.
+        assert!(parse_csv_lenient(b"", &c24()).is_err());
+        assert!(parse_csv_lenient(b"Datum,Betrag\n", &c24()).is_err());
+    }
+
+    #[test]
+    fn windows_1252_export_reads_through_its_profile() {
+        let profile = Profile::from_toml_str(
+            r#"
+            name = "ansi"
+            delimiter = ";"
+            encoding = "windows-1252"
+            date_format = "dd.mm.yyyy"
+            default_account = "DE00300000000012345678"
+            [amount]
+            decimal_separator = ","
+            [columns]
+            booking_date = "Datum"
+            amount = "Betrag"
+            payee = "Empfänger"
+            "#,
+        )
+        .unwrap();
+        let bytes = b"Datum;Betrag;Empf\xe4nger\n01.10.2026;-12,50;M\xfcller \x80 Laden\n";
+        let rows = parse_csv(bytes, &profile).unwrap();
+        assert_eq!(rows[0].payee, "Müller € Laden");
+        assert_eq!(rows[0].amount_minor, -1_250);
+        // Read as UTF-8 the same bytes are refused with the hint.
+        let mut utf8 = profile.clone();
+        utf8.encoding = Encoding::Utf8;
+        let err = parse_csv(bytes, &utf8).unwrap_err().to_string();
+        assert!(err.contains("UTF-8"), "{err}");
     }
 
     #[test]

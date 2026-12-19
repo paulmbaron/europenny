@@ -1,0 +1,27 @@
+# Synthetic: Musterbank Sued Beispiel export. Tab separated, dd/mm/yyyy,
+# decimal point, apostrophe thousands, debits with a trailing minus, the
+# balance after each row.
+name = "musterbank-sued"
+order = "oldest_first"
+delimiter = "\t"
+date_format = "dd/mm/yyyy"
+currency = "EUR"
+
+[amount]
+decimal_separator = "."
+thousands_separator = "'"
+
+[columns]
+booking_date = "Buchung"
+amount = "Betrag"
+payee = "Empfaenger"
+purpose = "Text"
+kind = "Art"
+account_id = "IBAN Konto"
+balance = "Saldo"
+
+[kinds]
+"LSV" = "direct_debit"
+"Gutschrift" = "credit"
+"Dauerauftrag" = "standing_order"
+"Karte" = "card"

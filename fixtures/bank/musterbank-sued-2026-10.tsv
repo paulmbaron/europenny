@@ -1,0 +1,5 @@
+Buchung	Empfaenger	Text	Art	Betrag	IBAN Konto	Saldo
+01/10/2026	Beispiel Fitness GmbH	Mitglied 4711	LSV	49.90-	DE00700000000011223344	950.10
+02/10/2026	Muster Arbeitgeber AG	Lohn Oktober	Gutschrift	3'150.00	DE00700000000011223344	4'100.10
+05/10/2026	Vermietung Seeblick GbR	Miete Oktober	Dauerauftrag	1'120.00-	DE00700000000011223344	2'980.10
+13/10/2026	Bergkiosk	Karte	Karte	7.45-	DE00700000000011223344	2'972.65

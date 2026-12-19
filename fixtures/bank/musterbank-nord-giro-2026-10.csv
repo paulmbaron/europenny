@@ -1,0 +1,9 @@
+Kontoumsätze Girokonto Musterbank Nord Beispiel eG
+Konto;DE00 2100 0000 0099 8877 66
+Zeitraum;01.10.2026 bis 31.10.2026
+Buchungstag;Valuta;Auftraggeber/Empfänger;Verwendungszweck;Buchungsart;Betrag (EUR)
+01.10.2026;01.10.2026;Beispiel Fitness GmbH;Mitglied 4711 Beitrag 10/2026;Lastschrift;-49,90
+02.10.2026;02.10.2026;Muster Arbeitgeber AG;Gehalt Oktober;Gutschrift;3.150,00
+05.10.2026;05.10.2026;Vermietung Seeblick GbR;Miete Oktober Whg 3;Dauerauftrag;-1.120,00
+12.10.2026;12.10.2026;Bäckerei Körner;Kartenzahlung 12.10.;Kartenzahlung;-7,45
+20.10.2026;20.10.2026;Stromwerk Beispiel;Abschlag Oktober Vertrag 55120;Lastschrift;-86,00

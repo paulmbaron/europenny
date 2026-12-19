@@ -1,0 +1,11 @@
+# Synthetic: a December screenshot of the Musterbank Nord account's bookings,
+# without printed balances. It is stored as not balance-checked.
+account = "Girokonto Musterbank Nord"
+account_id = "DE00 2100 0000 0099 8877 66"
+from = "2026-12-01"
+to = "2026-12-15"
+source = "finanzen/akten/musterbank-nord-umsaetze-2026-12.png"
+bookings = [
+  { date = "2026-12-02", amount = 315000, counterparty = "Muster Arbeitgeber AG", purpose = "Gehalt Dezember", kind = "credit" },
+  { date = "2026-12-05", amount = -112000, counterparty = "Vermietung Seeblick GbR", purpose = "Miete Dezember Whg 3", kind = "standing_order" },
+]

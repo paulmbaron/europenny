@@ -25,7 +25,7 @@ use crate::text::{money, one_line, short, timing};
 /// The `instructions` field of the initialize result.
 pub const INSTRUCTIONS: &str = "europenny holds one person's paperwork as checked facts (one fact sheet per document, grouped by subject: a contract or relationship) and their bank bookings. Answer from these tools instead of guessing or asking for documents.
 Every fact has a level: document (read from the paper) beats user (stated by the person) beats estimate (inferred). Cards show the level only when it is not document: [user], [est: inputs]. A fact marked DISPUTED, a sheet marked UNREVIEWED and a value shown as unknown must be reported as such, never as settled. MISMATCH is a firm claim; 'differs' and 'possible match' are leads to check.
-Start with overview. Use subject for anything about one contract or relationship; it also cross-checks payment facts with the bank, which is the ground truth for amounts. Use findings and deadlines for what needs attention; subjects, search, recurring and counterparty to look things up. Bank data is only as fresh as the last import; overview gives its dates. Pass format: \"json\" for structured data. Call ack_finding only after the person confirmed the item is dealt with.
+Start with overview. Use subject for anything about one contract or relationship; it also cross-checks payment facts with the bank, which is the ground truth for amounts. Use findings and deadlines for what needs attention; subjects, search, recurring and counterparty to look things up. Bank data ends at its last import (dates: overview, bank_status). Before importing, read statement_guide. Pass format: \"json\" for structured data. Call ack_finding only after the person confirmed the item is dealt with.
 files lists indexed, unchecked files, marked [indexed: <file>].
 To file a new document, read intake_guide first and follow its procedure.
 Before advising in an area, call decisions for it.
@@ -42,7 +42,7 @@ const SHORT_ID: usize = 8;
 /// Length of a full finding id.
 const ID_CHARS: usize = 16;
 /// Longest string argument, except `note`.
-const MAX_ARG_CHARS: usize = 256;
+pub(crate) const MAX_ARG_CHARS: usize = 256;
 /// Longest `note`.
 const MAX_NOTE_CHARS: usize = 500;
 /// Longest text answer, in characters; longer lists are cut at a line.
@@ -162,8 +162,36 @@ pub(crate) fn schema(props: Value, required: &[&str]) -> Value {
     })
 }
 
-/// All tools with their argument schemas.
+/// The bank tools of the booking-list way (a statement read from a PDF,
+/// photo or paper): built and tested, not offered to sessions in any
+/// profile until coverage gives statements balance anchors
+/// (`docs/STATEMENTS.md`, status). The CLI keeps its commands.
+pub const HELD_BACK: [&str; 5] = [
+    "bookings_check",
+    "bookings_write",
+    "booking_retire",
+    "booking_restore",
+    "held_accept",
+];
+
+/// Why a held-back tool is refused, whatever the profile.
+fn held_back_message(name: &str) -> String {
+    format!(
+        "{name} is not offered to sessions yet: bookings read from a statement without a CSV export wait for balance anchors (docs/STATEMENTS.md); nothing was changed. Ask the bank's site for a CSV export and use bank_import"
+    )
+}
+
+/// The tools offered to sessions, with their argument schemas: every tool
+/// except the [`HELD_BACK`] ones.
 pub fn tool_definitions() -> Vec<ToolDef> {
+    every_definition()
+        .into_iter()
+        .filter(|d| !HELD_BACK.contains(&d.name))
+        .collect()
+}
+
+/// Every tool the code has, held back or not.
+pub(crate) fn every_definition() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "overview",
@@ -275,6 +303,7 @@ pub fn tool_definitions() -> Vec<ToolDef> {
     .chain(crate::intake::definitions())
     .chain(crate::index::definitions())
     .chain(std::iter::once(crate::files::definition()))
+    .chain(crate::bank_tools::definitions())
     .chain(crate::sessions::definitions())
     .collect()
 }
@@ -295,8 +324,10 @@ pub enum Offer {
 
 /// The one table that decides which tool each profile offers: tool, then
 /// `read-only`, then `unattended`. The `full` profile offers every tool.
+/// The [`HELD_BACK`] tools keep their rows for when they are offered; until
+/// then no profile lists them.
 /// A test checks that every tool is in it exactly once.
-pub const PROFILE_TABLE: [(&str, Offer, Offer); 30] = {
+pub const PROFILE_TABLE: [(&str, Offer, Offer); 41] = {
     use Offer::{Limited, No, Reading, Yes};
     [
         ("overview", Yes, Yes),
@@ -326,6 +357,21 @@ pub const PROFILE_TABLE: [(&str, Offer, Offer); 30] = {
         // Unattended: up to the index run limit, counted by the tool itself.
         ("index_write", No, Yes),
         ("files", Yes, Yes),
+        ("statement_guide", Yes, Yes),
+        ("statement_probe", Yes, Yes),
+        ("profile_check", Yes, Yes),
+        // Unattended: profiles are written only with a person present.
+        ("profile_write", No, No),
+        // Unattended: with a built-in or stored profile only; it takes no
+        // profile text.
+        ("bank_import", No, Yes),
+        ("bookings_check", Yes, Yes),
+        ("bookings_write", No, No),
+        ("bank_status", Yes, Yes),
+        // The person's own commands: never unattended, never read-only.
+        ("booking_retire", No, No),
+        ("booking_restore", No, No),
+        ("held_accept", No, No),
         ("session_queue", Yes, Yes),
         ("session_digest", Yes, Yes),
         // Unattended: notes are stored; a proposal stays open.
@@ -525,6 +571,7 @@ fn check_lengths(tool: &str, args: Option<&Map<String, Value>>) -> Result<(), St
         let max = match k.as_str() {
             "note" => MAX_NOTE_CHARS,
             "draft" => crate::intake::MAX_DRAFT_CHARS,
+            "profile_toml" => crate::bank_tools::MAX_PROFILE_CHARS,
             _ => MAX_ARG_CHARS,
         };
         let strings: Vec<&String> = match v {
@@ -574,7 +621,16 @@ fn parse<T: DeserializeOwned>(tool: &str, args: Option<&Map<String, Value>>) -> 
 /// results flagged as errors; this never panics on input. A missing data
 /// folder makes every tool an error that names the folder.
 pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> ToolOutput {
-    let known = tool_definitions().iter().any(|t| t.name == name);
+    if HELD_BACK.contains(&name) {
+        return ToolOutput::error(held_back_message(name));
+    }
+    run_tool(ctx, name, args)
+}
+
+/// [`call_tool`] without the held-back refusal: the tests of the held-back
+/// tools run them through every other check.
+pub(crate) fn run_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> ToolOutput {
+    let known = every_definition().iter().any(|t| t.name == name);
     if known && !ctx.settings.data_dir.is_dir() {
         return ToolOutput::error(no_data_message(&ctx.settings.data_dir));
     }
@@ -627,6 +683,29 @@ fn dispatch(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> Too
         "index_check" => parse(name, args).and_then(|a| crate::index::index_check(ctx, a)),
         "index_write" => parse(name, args).and_then(|a| crate::index::index_write(ctx, a)),
         "files" => parse(name, args).and_then(|a| crate::files::files(ctx, a)),
+        "statement_guide" => {
+            parse(name, args).and_then(|a| crate::bank_tools::statement_guide(ctx, a))
+        }
+        "statement_probe" => {
+            parse(name, args).and_then(|a| crate::bank_tools::statement_probe(ctx, a))
+        }
+        "profile_check" => parse(name, args).and_then(|a| crate::bank_tools::profile_check(ctx, a)),
+        "profile_write" => parse(name, args).and_then(|a| crate::bank_tools::profile_write(ctx, a)),
+        "bank_import" => parse(name, args).and_then(|a| crate::bank_tools::bank_import(ctx, a)),
+        "bookings_check" => {
+            parse(name, args).and_then(|a| crate::bank_tools::bookings_check(ctx, a))
+        }
+        "bookings_write" => {
+            parse(name, args).and_then(|a| crate::bank_tools::bookings_write(ctx, a))
+        }
+        "bank_status" => parse(name, args).and_then(|a| crate::bank_tools::bank_status(ctx, a)),
+        "booking_retire" => {
+            parse(name, args).and_then(|a| crate::bank_tools::booking_retire(ctx, a))
+        }
+        "booking_restore" => {
+            parse(name, args).and_then(|a| crate::bank_tools::booking_restore(ctx, a))
+        }
+        "held_accept" => parse(name, args).and_then(|a| crate::bank_tools::held_accept(ctx, a)),
         "session_queue" => parse(name, args).and_then(|a| crate::sessions::session_queue(ctx, a)),
         "session_digest" => {
             parse(name, args).and_then(|a| crate::sessions::session_digest_tool(ctx, a))
@@ -793,7 +872,8 @@ fn bank_summary(bank: &Bank, as_of: NaiveDate) -> Result<Value, String> {
     let by = |sev: Severity| current.iter().filter(|f| f.severity == sev).count();
     let last_import = bank.last_import()?;
     let h = bank.horizon(date)?;
-    Ok(json!({
+    let store_lines = bank.store.overview_lines().map_err(|e| e.to_string())?;
+    let mut v = json!({
         "state": "ok",
         "transactions": bank.txns().len(),
         "latest_booking": bank.latest_booking().map(|d| d.to_string()),
@@ -808,7 +888,14 @@ fn bank_summary(bank: &Bank, as_of: NaiveDate) -> Result<Value, String> {
             "line": h.line(),
         },
         "top_findings": current.iter().take(5).map(|f| finding_line(f)).collect::<Vec<_>>(),
-    }))
+        "upgrade_note": bank.upgrade_note,
+    });
+    // Held rows, retired bookings, a proof that no longer holds: only when
+    // there are any, so the overview of a store without them is unchanged.
+    if !store_lines.is_empty() {
+        v["store"] = json!(store_lines);
+    }
+    Ok(v)
 }
 
 fn finding_line(f: &Finding) -> String {
@@ -942,6 +1029,16 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
             )));
             if let Some(line) = b["horizon"]["line"].as_str() {
                 out.push(OvLine::keep(format!("  {line}")));
+            }
+            // Warning lines: the overview's trimming never cuts them.
+            if let Some(note) = b["upgrade_note"].as_str() {
+                out.push(OvLine::keep(format!("  {}", short(note, LONG_LINE))));
+            }
+            for line in b["store"].as_array().into_iter().flatten() {
+                out.push(OvLine::keep(format!(
+                    "  {}",
+                    short(line.as_str().unwrap_or_default(), LONG_LINE)
+                )));
             }
             for line in b["top_findings"].as_array().into_iter().flatten() {
                 out.push(OvLine::listed(
@@ -1353,15 +1450,21 @@ fn findings(ctx: &Ctx<'_>, a: FindingsArgs) -> Result<String, String> {
         .filter(|f| f.historic && f.acknowledged.is_none())
         .count();
     let acknowledged = list.iter().filter(|f| f.acknowledged.is_some()).count();
+    let store_lines = bank.store.status_lines().map_err(|e| e.to_string())?;
     if format == Format::Json {
-        return to_json(&json!({
+        let mut v = json!({
             "as_of": as_of,
             "latest_booking": bank.latest_booking().map(|d| d.to_string()),
             "findings": shown,
             "historic": historic,
             "acknowledged": acknowledged,
             "horizon": horizon.as_ref(),
-        }));
+            "upgrade_note": bank.upgrade_note,
+        });
+        if !store_lines.is_empty() {
+            v["store"] = json!(store_lines);
+        }
+        return to_json(&v);
     }
     let mut s = format!("findings as of {as_of}: {}", shown.len());
     let mut hidden = Vec::new();
@@ -1385,6 +1488,12 @@ fn findings(ctx: &Ctx<'_>, a: FindingsArgs) -> Result<String, String> {
     );
     if let Some(line) = horizon.line() {
         let _ = writeln!(s, "{line}");
+    }
+    if let Some(note) = &bank.upgrade_note {
+        let _ = writeln!(s, "{note}");
+    }
+    for l in &store_lines {
+        let _ = writeln!(s, "{}", one_line(l));
     }
     for f in shown {
         let _ = writeln!(s, "{}", finding_line(f));
@@ -1768,14 +1877,11 @@ fn ack_finding(ctx: &Ctx<'_>, a: AckArgs) -> Result<String, String> {
         BankState::Missing(_) => return Err(no_bank_message(&ctx.settings.db_path)),
         BankState::Open(b) => b,
     };
-    if let Some((from, to)) = migrated {
+    if let Some(entry) = migrated {
         ctx.cache.invalidate();
         warnings.extend(
             journal
-                .append(
-                    &europenny_intake::JournalEntry::new("bank_migrate", "ok")
-                        .detail(format!("bank store schema {from} to {to}")),
-                )
+                .append(&entry)
                 .err()
                 .map(|e| europenny_intake::journal_warning("bank_migrate", &e)),
         );
@@ -2056,6 +2162,12 @@ mod tests {
                 "index_check",
                 "index_write",
                 "files",
+                "statement_guide",
+                "statement_probe",
+                "profile_check",
+                "profile_write",
+                "bank_import",
+                "bank_status",
                 "session_queue",
                 "session_digest",
                 "session_note",
@@ -2063,6 +2175,13 @@ mod tests {
                 "decision_confirm"
             ]
         );
+        // The held-back tools exist, are refused in every profile and are
+        // listed by none.
+        let every: Vec<&str> = every_definition().iter().map(|d| d.name).collect();
+        assert_eq!(every.len(), defs.len() + HELD_BACK.len());
+        for name in HELD_BACK {
+            assert!(every.contains(&name) && !names.contains(&name), "{name}");
+        }
         for d in &defs {
             assert_eq!(d.input_schema["type"], "object", "{}", d.name);
             assert_eq!(d.input_schema["properties"]["format"]["enum"][1], "json");
@@ -2105,7 +2224,10 @@ mod tests {
             .iter()
             .map(|d| d.name)
             .collect();
-        assert_eq!(listed.len(), defs.len() - 12);
+        // Hidden: main's 12 and the writing bank tools profile_write and
+        // bank_import.
+        assert_eq!(listed.len(), defs.len() - 14);
+        assert!(INSTRUCTIONS.contains("statement_guide"));
         assert!(listed.contains(&"files") && listed.contains(&"index_todo"));
         assert!(!listed.contains(&"index_stat"));
         assert!(!listed.contains(&"intake_recover"));
@@ -2754,7 +2876,7 @@ mod tests {
     /// and the table names no tool that does not exist.
     #[test]
     fn every_tool_is_classified_in_the_profile_table() {
-        let defs = tool_definitions();
+        let defs = every_definition();
         for d in &defs {
             let n = PROFILE_TABLE
                 .iter()
@@ -2868,14 +2990,11 @@ mod read_only_bank {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         std::fs::create_dir_all(data.join("v/akten")).unwrap();
-        let db = tmp.path().join("old.db");
-        drop(europenny_bank::Store::open(&db).unwrap());
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute_batch(
-                "DROP TABLE acknowledgements; DELETE FROM schema_migrations WHERE version = 2;",
-            )
-            .unwrap();
+        // Inside the data folder: the bank tools write only there.
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        let db = data.join("_europenny/old.db");
+        // A store as the version-1 build wrote it.
+        europenny_bank::Store::create_at_version(&db, 1).unwrap();
         let before = std::fs::read(&db).unwrap();
         let run = crate::context::ServerRun::new();
         let cache = BankCache::new();
@@ -2917,7 +3036,7 @@ mod read_only_bank {
         assert!(a.text.contains("no finding id"), "{}", a.text);
         let log = std::fs::read_to_string(data.join("_europenny/journal.jsonl")).unwrap();
         assert!(log.contains("bank_migrate"), "{log}");
-        assert!(log.contains("schema 1 to 2"), "{log}");
+        assert!(log.contains("schema 1 to 3"), "{log}");
         let f = call_tool(&ctx, "findings", None);
         assert!(!f.is_error, "{}", f.text);
         // Not a store: its own state, left unchanged.

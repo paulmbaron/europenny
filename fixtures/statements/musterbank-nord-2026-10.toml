@@ -1,0 +1,18 @@
+# Synthetic: the October statement of the Musterbank Nord account, read from a
+# PDF. Every booking is also in musterbank-nord-giro-2026-10.csv.
+account = "Girokonto Musterbank Nord"
+account_id = "DE00 2100 0000 0099 8877 66"
+from = "2026-10-01"
+to = "2026-10-31"
+opening_balance = 61335
+closing_balance = 250000
+balances_at = "page 1 top: alter Kontostand; page 1 bottom: neuer Kontostand"
+balance_by = "booking_date"
+source = "finanzen/akten/musterbank-nord-auszug-2026-10.pdf"
+bookings = [
+  { date = "2026-10-01", amount = -4990, counterparty = "BEISPIEL FITNESS GMBH", purpose = "Mitglied 4711 Beitrag 10/2026", kind = "direct_debit" },
+  { date = "2026-10-02", amount = 315000, counterparty = "Muster Arbeitgeber AG", purpose = "Gehalt Oktober", kind = "credit" },
+  { date = "2026-10-05", amount = -112000, counterparty = "Vermietung Seeblick GbR", purpose = "Miete Oktober Whg 3", kind = "standing_order" },
+  { date = "2026-10-12", amount = -745, counterparty = "Baeckerei Koerner", purpose = "Kartenzahlung 12.10.", kind = "card" },
+  { date = "2026-10-20", amount = -8600, counterparty = "Stromwerk Beispiel", purpose = "Abschlag Oktober Vertrag 55120", kind = "direct_debit" },
+]

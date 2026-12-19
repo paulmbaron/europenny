@@ -389,6 +389,73 @@ fn overview_stays_within_its_budget() {
     }
 }
 
+/// The lines the trimming never cuts, all present at their longest: the
+/// bank's held and broken-proof lines (a statement path of 120
+/// characters) or, on an older store, its upgrade note (the two never
+/// stand together), and every sessions line. The fixture overview's kept
+/// lines with them, its listed findings cut to one "more" line, stay
+/// within the budget.
+#[test]
+fn overview_keeps_every_coverage_line_within_its_budget() {
+    let worst = |line: &str| line.chars().count().min(300) + 3;
+    let many = europenny_sessions::Coverage {
+        registered: 99_999,
+        unread: 99_999,
+        unread_since: Some("2026-12-01T00:00:00Z".to_string()),
+        gone_unread: 99_999,
+        refused: 99_999,
+        waiting: 99_999,
+        roots: 99,
+    };
+    let none = europenny_sessions::Coverage {
+        registered: 0,
+        unread: 0,
+        unread_since: None,
+        gone_unread: 0,
+        refused: 0,
+        waiting: 0,
+        roots: 0,
+    };
+    let sessions = [many.lines(), none.lines()]
+        .iter()
+        .map(|ls| ls.iter().map(|l| worst(l)).sum::<usize>())
+        .max()
+        .unwrap();
+    // The texts the overview shows, from the functions that make them.
+    let held = europenny_bank::held_line(99_999);
+    let d = |s: &str| europenny_bank::Date::parse_iso(s).unwrap();
+    let broken =
+        europenny_bank::broken_proof_text(99, &"x".repeat(120), d("2026-10-01"), d("2026-10-31"));
+    let upgrade = europenny_bank::upgrade_note_text(2);
+    let bank = (worst(&held) + worst(&broken)).max(worst(&upgrade));
+    let listed = |l: &str| {
+        l.len() > 11
+            && l.starts_with("  ")
+            && l[2..10].chars().all(|c| c.is_ascii_hexdigit())
+            && l.as_bytes()[10] == b' '
+    };
+    for as_of in ["2026-12-04", "2027-02-15", "2027-06-30"] {
+        let e = indexed("640.00", "lease-4711");
+        let text = call(&e, "overview", json!({"as_of": as_of}));
+        let present: usize = text
+            .lines()
+            .filter(|l| l.starts_with("sessions:"))
+            .map(|l| l.chars().count() + 1)
+            .sum();
+        let cut: usize = text
+            .lines()
+            .filter(|l| listed(l))
+            .map(|l| l.chars().count() + 1)
+            .sum();
+        let more = "  ... 99 more findings; see findings".len() + 1;
+        let total = text.chars().count() - present - cut + more + sessions + bank;
+        assert!(
+            total <= crate::tools::OVERVIEW_BUDGET,
+            "{as_of}: {total} characters at most\n{text}"
+        );
+    }
+}
+
 /// An index that cannot be read is named on the card, in deadlines, files,
 /// search and overview; it never looks like an empty index.
 #[test]

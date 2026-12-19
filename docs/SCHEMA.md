@@ -156,6 +156,45 @@ A folder entry covers every in-scope file below the folder that has no entry of 
 
 The entry check runs the vocabulary on the facts, each read under the subject type the sheets of its subject give: an alias and a value that does not fit its key's kind are warnings, keys outside the vocabulary and a `kind` outside the standard list are information. Index findings never change the exit code of `europenny facts check`.
 
+## Bank store
+SQLite, by default `<data>/_europenny/europenny.db`. `schema_migrations` lists the applied migrations. `Store::open`, used only by writing commands under the data folder's write lock, applies the missing ones in one transaction (the run log gets a `bank_migrate` line) and refuses a store from a newer build. `Store::open_read_only`, used by every reading path, opens with SQLite's read-only flags and changes nothing: an older store is read as it is, and what it lacks is named in a line. A migration is never edited once released.
+
+| Version | Name | What it does |
+|---|---|---|
+| 1 | initial | `transactions` (one row per booking, id `<content hash>-<ordinal>`) and `imports` (one row per import: file, time, rows read, new, skipped, first and last date) |
+| 2 | acknowledgements | `acknowledgements` (finding id, note, time); recomputes the normalized payee |
+| 3 | statements | `statements` (account, account name, period, currency, opening and closing balance in minor units or empty, `balance_checked`, `balance_by`, source file and its SHA-256, time, bookings and how many were new, the draft as given, `proof_broken_at` and `proof_broken_reason`); `imports` gains `source_sha256` (the file's SHA-256, where the import recorded it); `transactions` gains `statement_id` (empty for CSV rows), `value_date`, `bank_id`, `retired_at` and `retired_reason`; `coverage`, `booking_sources` and `held_rows` (below) |
+
+Before an older store is upgraded, `Store::open` copies its file beside it as `<name>.v<old>.bak` (by exclusive create; an existing name is never written and `<name>.v<old>-2.bak` and so on are tried; a failed copy stops the upgrade), under the write lock, and the `bank_migrate` run log line names the copy. Migration 3 leaves every booking, import and acknowledgement as it is, creates `statements`, `coverage` and `held_rows` empty, and gives every stored booking one `booking_sources` row (origin `legacy`, noted as the first source as kept before). Not released yet, so it was extended in place during B1; a store that records version 3 but lacks a table or column of its final form was written by an earlier development build and is refused with that message. The migration test builds a store as versions 1 and 2 wrote it, reads it read-only (nothing changes, the file stays at its version), then opens it for writing and checks bookings, acknowledgements and the legacy sources.
+
+`booking_sources` keeps every source of a booking: `transaction_id` (empty for a held row not yet accepted), `origin` (`csv`, `statement`, `legacy`), `import_id`, `statement_id`, `line`, `source_file`, the booking's date, value date, amount, currency, counterparty, purpose and raw text as that source gave them, a `note` and `recorded_at`. A retired booking keeps its row in `transactions` with `retired_at` and `retired_reason` (the person's words); it is left out of every reading and count. Only the person retires or restores one (`booking_retire`, `europenny bank retire`); a statement never does.
+
+`held_rows` keeps an export row that was not stored: the import and source row, file and line, account, dates, amount, currency, texts, kind, bank id and raw text, `reason`, `candidates` (stored bookings it probably is), `statement_id` (the balance-checked statement whose period it falls in), `held_at`, and once the person accepted it `accepted_at` and `transaction_id`. Accepting stores the booking and sets `balance_checked` to 0 on every statement whose period it falls in, with `proof_broken_at` and `proof_broken_reason`.
+
+**What "balance-checked" means.** A statement is stored with `balance_checked` = 1 when both printed balances were given and its bookings add up from one to the other; the store then holds exactly its lines as the live bookings of the account in its period (by `balance_by`). That proves the period's sum and that no booking is missing or doubled in it. It does not prove each line: errors that cancel out, a wrong date inside the period, and a balance computed instead of read all pass, and it says nothing outside the period or about other accounts.
+
+`coverage` holds one row per account and source: `account`, `period_from`, `period_to`, `firmness` (`balance_checked`, `export`, `not_balance_checked`), `last_day_partial`, `running_balance_consistent`, `source_file`, `profile` (a CSV import's profile name), `statement_id`, `import_id`, `recorded_at`. A CSV import covers, for each account, that account's own first to last booking in the file with firmness `export`, the last day marked possibly partial; the days strictly inside a stretch whose running balance is consistent are a second `export` row with `running_balance_consistent` set (a fact about the file; nothing from a CSV is `balance_checked` until anchors exist); a statement covers its period. It is not filled in for imports made before version 3 (their rows do not say exactly which accounts a file held). See `docs/STATEMENTS.md`.
+
+## Bank profile
+A profile describes one bank's CSV export, as TOML: `name`, `delimiter`, `quote`, `strip_bom`, `encoding` (`utf-8` default, `windows-1252`, `iso-8859-1`), `skip_lines` (lines before the header), `date_format` (a pattern with `dd`, `mm`, `yyyy`), `currency`, `default_account` (when no column names the account); `[amount]` with `decimal_separator`, `thousands_separator`, `currency_symbols`, `minor_digits`, `sign` (`negative_is_debit` or `positive_is_debit`); `order` (`oldest_first` or `newest_first`, the row order, needed to check a running balance); `status_column` with `pending_values` (cells that mark a row as not yet booked: never stored); `[columns]` with the header names of `booking_date`, `amount`, `payee` (required) and `value_date`, `iban`, `purpose`, `kind`, `account_id`, `account_name`, `category`, `subcategory`, `card_time`, `balance` (the balance after the row), `bank_id` (the bank's transaction id; with it, account and id alone identify a booking); `[kinds]` mapping bank labels to kinds. Stored profiles live at `<data>/_europenny/profiles/<name>.toml`; the name is lowercase letters, digits and hyphens and equals the file's `name`. The kinds and their meaning are in `crates/europenny-bank/src/profile.rs`.
+
+## Statement booking list
+What a session read from a statement, as TOML:
+
+| Field | Required | Type | Meaning |
+|---|---|---|---|
+| `account` | yes | string | A name for the account the person recognises |
+| `account_id` | yes | string | The account's IBAN or number as printed; spaces are ignored. Missing, or fitting several stored accounts, is an error |
+| `currency` | no | string | Default `EUR` |
+| `from`, `to` | yes | date | The statement period |
+| `opening_balance`, `closing_balance` | no | integer | As printed, in minor units; without both the statement is not balance-checked |
+| `balances_at` | with balances | string | Where the balances are printed, for example `page 1 top; page 2 bottom` |
+| `balance_by` | no | string | `booking_date` or `value_date`: which date the statement sums by; absent is booking date, with a warning |
+| `source` | yes | string | The statement file's path inside the data folder |
+| `bookings` | no | list | One table per booking, below |
+
+A booking: `date` (required), `value_date`, `amount` (required, integer minor units with sign, negative is money leaving: `-49.90` is written `-4990`; a decimal is refused), `counterparty` (required, not empty), `purpose`, `iban` (the counterparty's), `kind` (required, a profile kind), `same_as` (the id of the live stored booking this line is: same account, amount and currency, at most two days from the line, not named by another line, not a line of another balance-checked statement), `new` (`true`: none of the stored bookings). Unknown fields are refused, and `supersedes` is refused with a hint: a statement cannot retire a stored booking. Example: `fixtures/statements/`.
+
 ## Session files
 What the session tools keep (`docs/SESSIONS.md`). Every file is generated by europenny below `_europenny/`, written as a new file renamed into place under the write lock, and read strictly: a line that does not fit is an error naming the line, never skipped silently. Times are UTC, RFC 3339.
 

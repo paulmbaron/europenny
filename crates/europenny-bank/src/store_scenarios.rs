@@ -1,0 +1,2065 @@
+//! The ways a booking could be lost or stored twice, one test each, every
+//! one asserting the safe outcome. Invented bank and account, stores in
+//! memory or in a temporary directory.
+
+use super::*;
+use crate::amount::SignConvention;
+use crate::csv_import::parse_csv;
+use crate::statement::parse_statement_draft;
+use crate::store::OverlapState;
+
+const ACCOUNT: &str = "DE00100000001234567890";
+const HEADER: &str = "Buchung;Valuta;Betrag;Name;Zweck;Art;Konto";
+const HEADER_ID: &str = "Buchung;Valuta;Betrag;Name;Zweck;Art;Konto;Id";
+
+/// The invented Testbank export, with or without its transaction id
+/// column, and a label mapping that `rename` can change.
+fn profile(with_id: bool, debit_label: &str) -> Profile {
+    let id = if with_id { "bank_id = \"Id\"\n" } else { "" };
+    Profile::from_toml_str(&format!(
+        r#"
+name = "testbank"
+delimiter = ";"
+date_format = "dd.mm.yyyy"
+currency = "EUR"
+[amount]
+decimal_separator = ","
+thousands_separator = "."
+[columns]
+booking_date = "Buchung"
+value_date = "Valuta"
+amount = "Betrag"
+payee = "Name"
+purpose = "Zweck"
+kind = "Art"
+account_id = "Konto"
+{id}
+[kinds]
+"{debit_label}" = "direct_debit"
+"Karte" = "card"
+"Gutschrift" = "credit"
+"#
+    ))
+    .unwrap()
+}
+
+fn export(p: &Profile, lines: &[&str]) -> Vec<ParsedRow> {
+    let header = if p.columns.bank_id.is_some() {
+        HEADER_ID
+    } else {
+        HEADER
+    };
+    let mut s = format!("{header}\n");
+    for l in lines {
+        s.push_str(l);
+        s.push('\n');
+    }
+    parse_csv(s.as_bytes(), p).unwrap()
+}
+
+/// One export line: booking date, value date, amount, name, purpose,
+/// label, account; with `id`, the bank's id appended.
+fn line(
+    date: &str,
+    value: &str,
+    amount: &str,
+    name: &str,
+    label: &str,
+    id: Option<&str>,
+) -> String {
+    let mut s = format!("{date};{value};{amount};{name};;{label};{ACCOUNT}");
+    if let Some(id) = id {
+        s.push(';');
+        s.push_str(id);
+    }
+    s
+}
+
+/// A booking list for the account: `balanced` prints an opening balance of
+/// 1,000.00 and the closing balance the lines add up to.
+fn statement(
+    from: &str,
+    to: &str,
+    balanced: bool,
+    by: &str,
+    lines: &[(&str, Option<&str>, i64, &str)],
+) -> String {
+    let sum: i64 = lines.iter().map(|l| l.2).sum();
+    let balances = if balanced {
+        format!(
+            "opening_balance = 100000\nclosing_balance = {}\nbalances_at = \"Seite 1 oben und unten\"\n",
+            100_000 + sum
+        )
+    } else {
+        String::new()
+    };
+    let mut s = format!(
+        "account = \"Girokonto\"\naccount_id = \"{ACCOUNT}\"\nfrom = \"{from}\"\nto = \"{to}\"\n{balances}balance_by = \"{by}\"\nsource = \"finanzen/akten/auszug-{from}.pdf\"\nbookings = [\n"
+    );
+    for (date, value, amount, name) in lines {
+        let v = value
+            .map(|v| format!(", value_date = \"{v}\""))
+            .unwrap_or_default();
+        s.push_str(&format!(
+            "  {{ date = \"{date}\"{v}, amount = {amount}, counterparty = \"{name}\", kind = \"other\" }},\n"
+        ));
+    }
+    s.push_str("]\n");
+    s
+}
+
+/// `text` with its balances moved to start at `open` (to continue the
+/// previous statement).
+fn reopened(text: &str, open: i64) -> String {
+    let closing: i64 = text
+        .lines()
+        .find_map(|l| l.strip_prefix("closing_balance = "))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(100_000);
+    text.replace(
+        "opening_balance = 100000",
+        &format!("opening_balance = {open}"),
+    )
+    .replace(
+        &format!("closing_balance = {closing}"),
+        &format!("closing_balance = {}", closing - 100_000 + open),
+    )
+}
+
+fn draft(text: &str) -> StatementDraft {
+    parse_statement_draft(text).unwrap()
+}
+
+fn live(store: &Store) -> usize {
+    store.transactions(None, None).unwrap().len()
+}
+
+fn id_of(store: &Store, date: &str, amount: i64) -> String {
+    store
+        .transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.booking_date.to_string() == date && t.amount_minor == amount)
+        .map(|t| t.id)
+        .unwrap()
+}
+
+const GYM: (&str, Option<&str>, i64, &str) = ("2026-10-01", None, -4990, "Beispiel Fitness");
+const RENT: (&str, Option<&str>, i64, &str) = ("2026-10-02", None, -112_000, "Vermietung Seeblick");
+const SHOP: (&str, Option<&str>, i64, &str) = ("2026-10-20", None, -1200, "Kiosk Beispiel");
+
+fn october_export() -> Vec<String> {
+    vec![
+        line(
+            "01.10.2026",
+            "01.10.2026",
+            "-49,90",
+            "Beispiel Fitness GmbH",
+            "Lastschrift",
+            None,
+        ),
+        line(
+            "02.10.2026",
+            "02.10.2026",
+            "-1.120,00",
+            "Vermietung Seeblick GbR",
+            "Lastschrift",
+            None,
+        ),
+        line(
+            "20.10.2026",
+            "20.10.2026",
+            "-12,00",
+            "Kiosk Beispiel",
+            "Karte",
+            None,
+        ),
+    ]
+}
+
+fn refs(v: &[String]) -> Vec<&str> {
+    v.iter().map(String::as_str).collect()
+}
+
+#[test]
+fn one_page_of_a_two_page_statement_after_a_csv_loses_nothing() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(
+            &export(&p, &refs(&october_export())),
+            "okt.csv",
+            Some(&p),
+            "t1",
+        )
+        .unwrap();
+    // Page 1 only: no closing balance on it, one of the three bookings.
+    let page = statement("2026-10-01", "2026-10-31", false, "booking_date", &[GYM]);
+    let c = store.check_statement(&draft(&page)).unwrap();
+    assert!(c.can_write(), "{:?}", c.errors);
+    assert_eq!(
+        (
+            c.already_stored_count,
+            c.new_count,
+            c.not_on_statement_count
+        ),
+        (1, 0, 2)
+    );
+    assert!(
+        c.warnings
+            .iter()
+            .any(|w| w.contains("proves nothing about completeness"))
+    );
+    let w = store.write_statement(&draft(&page), None, "t2").unwrap();
+    assert!(!w.balance_checked);
+    // Nothing lost, nothing stored twice, the period is not proven.
+    assert_eq!(live(&store), 3);
+    assert_eq!(store.unchecked_periods().unwrap().len(), 1);
+    assert!(store.held().unwrap().is_empty());
+}
+
+#[test]
+fn a_booking_at_a_month_boundary_by_value_date_in_both_directions() {
+    // Booked on 31 October, value date 1 November.
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[
+            GYM,
+            (
+                "2026-10-31",
+                Some("2026-11-01"),
+                -2500,
+                "Tankstelle Beispiel",
+            ),
+        ],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    // November balances by value date: the booking lies in its period by
+    // value date, but October proves it; it is not missing from November.
+    let nov = reopened(
+        &statement(
+            "2026-11-01",
+            "2026-11-30",
+            true,
+            "value_date",
+            &[("2026-11-03", None, -3000, "Apotheke")],
+        ),
+        92510,
+    );
+    let c = store.check_statement(&draft(&nov)).unwrap();
+    assert!(c.can_write(), "{:?}", c.errors);
+    assert_eq!(c.not_on_statement_count, 0);
+    store.write_statement(&draft(&nov), None, "t2").unwrap();
+    assert_eq!(live(&store), 3);
+
+    // Booked on 1 November, value date 31 October, the other way round.
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "value_date",
+        &[
+            GYM,
+            (
+                "2026-11-01",
+                Some("2026-10-31"),
+                -2500,
+                "Tankstelle Beispiel",
+            ),
+        ],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let nov = reopened(
+        &statement(
+            "2026-11-01",
+            "2026-11-30",
+            true,
+            "booking_date",
+            &[("2026-11-03", None, -3000, "Apotheke")],
+        ),
+        92510,
+    );
+    let c = store.check_statement(&draft(&nov)).unwrap();
+    assert!(c.can_write(), "{:?}", c.errors);
+    store.write_statement(&draft(&nov), None, "t2").unwrap();
+    // The export brings the same booking with its value date: October's,
+    // by value date, so it pairs and is neither held nor stored twice.
+    let p = profile(false, "Lastschrift");
+    let r = store
+        .import_with_profile(
+            &export(
+                &p,
+                &[&line(
+                    "01.11.2026",
+                    "31.10.2026",
+                    "-25,00",
+                    "TANKSTELLE BEISPIEL 0815",
+                    "Karte",
+                    None,
+                )],
+            ),
+            "nov.csv",
+            Some(&p),
+            "t3",
+        )
+        .unwrap();
+    assert_eq!((r.imported, r.from_statements, r.held.len()), (0, 1, 0));
+    assert_eq!(live(&store), 3);
+}
+
+#[test]
+fn the_same_export_after_the_bank_changed_its_ids() {
+    let p = profile(true, "Lastschrift");
+    let first: Vec<String> = october_export()
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{l};A-{i}"))
+        .collect();
+    let again: Vec<String> = october_export()
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{l};B-{i}"))
+        .collect();
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(&export(&p, &refs(&first)), "a.csv", Some(&p), "t1")
+        .unwrap();
+    let plan = store.import_plan(&export(&p, &refs(&again))).unwrap();
+    assert_eq!((plan.another_form, plan.new), (3, 0));
+    let r = store
+        .import_with_profile(&export(&p, &refs(&again)), "b.csv", Some(&p), "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.another_form), (0, 3));
+    assert_eq!(live(&store), 3);
+    let id = id_of(&store, "2026-10-01", -4990);
+    assert_eq!(store.sources_of(&id).unwrap().len(), 2);
+}
+
+#[test]
+fn the_same_export_after_the_profile_gained_a_bank_id() {
+    let mut store = Store::open_in_memory().unwrap();
+    let plain = profile(false, "Lastschrift");
+    store
+        .import_with_profile(
+            &export(&plain, &refs(&october_export())),
+            "a.csv",
+            Some(&plain),
+            "t1",
+        )
+        .unwrap();
+    let with_id = profile(true, "Lastschrift");
+    let lines: Vec<String> = october_export()
+        .iter()
+        .enumerate()
+        .map(|(i, l)| format!("{l};X-{i}"))
+        .collect();
+    let r = store
+        .import_with_profile(
+            &export(&with_id, &refs(&lines)),
+            "b.csv",
+            Some(&with_id),
+            "t2",
+        )
+        .unwrap();
+    assert_eq!((r.imported, r.another_form), (0, 3));
+    assert_eq!(live(&store), 3);
+}
+
+#[test]
+fn the_same_export_after_a_reworded_kind_label() {
+    let mut store = Store::open_in_memory().unwrap();
+    let old = profile(false, "Lastschrift");
+    store
+        .import_with_profile(
+            &export(&old, &refs(&october_export())),
+            "a.csv",
+            Some(&old),
+            "t1",
+        )
+        .unwrap();
+    let new = profile(false, "SEPA-Lastschrift");
+    let lines: Vec<String> = october_export()
+        .iter()
+        .map(|l| l.replace(";Lastschrift;", ";SEPA-Lastschrift;"))
+        .collect();
+    let r = store
+        .import_with_profile(&export(&new, &refs(&lines)), "b.csv", Some(&new), "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.another_form), (0, 2));
+    assert_eq!(r.skipped_duplicates, 3);
+    assert_eq!(live(&store), 3);
+}
+
+#[test]
+fn a_csv_date_one_day_off_at_the_period_edge() {
+    let p = profile(false, "Lastschrift");
+    let kiosk_nov = line(
+        "01.11.2026",
+        "01.11.2026",
+        "-12,00",
+        "Kiosk Beispiel",
+        "Karte",
+        None,
+    );
+    // CSV first: the export dates it 1 November, the statement 31 October.
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(&export(&p, &[&kiosk_nov]), "nov.csv", Some(&p), "t1")
+        .unwrap();
+    let id = id_of(&store, "2026-11-01", -1200);
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, ("2026-10-31", None, -1200, "Kiosk Beispiel")],
+    );
+    let c = store.check_statement(&draft(&oct)).unwrap();
+    assert!(!c.can_write());
+    assert_eq!(c.undecided.len(), 1);
+    assert_eq!(c.undecided[0].candidates[0].id, id);
+    let decided = oct.replace(
+        "counterparty = \"Kiosk Beispiel\", kind = \"other\" }",
+        &format!("counterparty = \"Kiosk Beispiel\", kind = \"other\", same_as = \"{id}\" }}"),
+    );
+    let w = store.write_statement(&draft(&decided), None, "t2").unwrap();
+    assert_eq!((w.imported, w.already_stored), (1, 1));
+    assert_eq!(live(&store), 2);
+    // November does not miss it: October proves it.
+    let nov = reopened(
+        &statement(
+            "2026-11-01",
+            "2026-11-30",
+            true,
+            "booking_date",
+            &[("2026-11-03", None, -3000, "Apotheke")],
+        ),
+        93810,
+    );
+    assert!(store.check_statement(&draft(&nov)).unwrap().can_write());
+
+    // Statement first: the export row a day later is held, not stored twice.
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .write_statement(
+            &draft(&statement(
+                "2026-10-01",
+                "2026-10-31",
+                true,
+                "booking_date",
+                &[GYM, ("2026-10-31", None, -1200, "Kiosk Beispiel")],
+            )),
+            None,
+            "t1",
+        )
+        .unwrap();
+    let r = store
+        .import_with_profile(&export(&p, &[&kiosk_nov]), "nov.csv", Some(&p), "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.held.len()), (0, 1));
+    assert_eq!(live(&store), 2);
+}
+
+#[test]
+fn same_as_pointing_at_last_months_rent_is_refused() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(
+            &export(
+                &p,
+                &[&line(
+                    "02.09.2026",
+                    "02.09.2026",
+                    "-1.120,00",
+                    "Vermietung Seeblick GbR",
+                    "Lastschrift",
+                    None,
+                )],
+            ),
+            "sep.csv",
+            Some(&p),
+            "t1",
+        )
+        .unwrap();
+    let september = id_of(&store, "2026-09-02", -112_000);
+    let oct = statement("2026-10-01", "2026-10-31", true, "booking_date", &[RENT]).replace(
+        "kind = \"other\" }",
+        &format!("kind = \"other\", same_as = \"{september}\" }}"),
+    );
+    let c = store.check_statement(&draft(&oct)).unwrap();
+    assert!(
+        c.errors.iter().any(|e| e.contains("30 days from the line")),
+        "{:?}",
+        c.errors
+    );
+    assert!(store.write_statement(&draft(&oct), None, "t2").is_err());
+    assert_eq!(live(&store), 1);
+    assert!(store.statements().unwrap().is_empty());
+}
+
+#[test]
+fn a_draft_that_still_carries_supersedes_is_refused_with_the_hint() {
+    let text = format!(
+        "{}supersedes = [{{ id = \"x\", reason = \"y\" }}]\n",
+        statement("2026-10-01", "2026-10-31", true, "booking_date", &[GYM])
+    );
+    let e = parse_statement_draft(&text).unwrap_err().to_string();
+    assert!(e.contains("supersedes is no longer part"), "{e}");
+    assert!(e.contains("booking_retire"), "{e}");
+}
+
+#[test]
+fn retire_and_restore() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(
+            &export(&p, &refs(&october_export())),
+            "okt.csv",
+            Some(&p),
+            "t1",
+        )
+        .unwrap();
+    let kiosk = id_of(&store, "2026-10-20", -1200);
+    assert!(store.retire(&kiosk, "  ", "t2").is_err());
+    let r = store
+        .retire(&kiosk, "doppelt gebucht, sagt die Bank", "t2")
+        .unwrap();
+    assert_eq!(r.reason, "doppelt gebucht, sagt die Bank");
+    assert_eq!(live(&store), 2);
+    assert_eq!(store.count().unwrap(), 3);
+    assert!(store.retire(&kiosk, "again", "t3").is_err());
+    let retired = store.retired().unwrap();
+    assert_eq!((retired.len(), retired[0].retired_at.as_str()), (1, "t2"));
+    assert_eq!(store.status().unwrap().retired.len(), 1);
+    assert!(
+        store
+            .status_lines()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("1 booking(s) retired"))
+    );
+    store.restore(&kiosk).unwrap();
+    assert_eq!(live(&store), 3);
+    assert!(store.retired().unwrap().is_empty());
+    assert!(store.restore(&kiosk).is_err());
+}
+
+#[test]
+fn a_booking_a_balance_checked_statement_proves_cannot_be_retired() {
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, RENT],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let gym = id_of(&store, "2026-10-01", -4990);
+    let e = store.retire(&gym, "falsch", "t2").unwrap_err().to_string();
+    assert!(e.contains("auszug-2026-10-01.pdf"), "{e}");
+    assert!(e.contains("cannot be retired"), "{e}");
+    assert_eq!(live(&store), 2);
+}
+
+#[test]
+fn a_reversal_pair_left_off_a_balanced_statement_is_held_then_accepted() {
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, RENT],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let p = profile(false, "Lastschrift");
+    let mut lines = october_export();
+    lines.truncate(2);
+    lines.push(line(
+        "10.10.2026",
+        "10.10.2026",
+        "-20,00",
+        "Beispiel Versand",
+        "Karte",
+        None,
+    ));
+    lines.push(line(
+        "10.10.2026",
+        "10.10.2026",
+        "20,00",
+        "Beispiel Versand Storno",
+        "Gutschrift",
+        None,
+    ));
+    let r = store
+        .import_with_profile(&export(&p, &refs(&lines)), "okt.csv", Some(&p), "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.from_statements, r.held.len()), (0, 2, 2));
+    assert_eq!(live(&store), 2);
+    let held = store.held().unwrap();
+    assert_eq!(held.len(), 2);
+    assert!(
+        store
+            .status_lines()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("2 export row(s) held"))
+    );
+    // The person accepts both: stored, and October is no longer proven.
+    let a = store.accept_held(held[0].id, "t3").unwrap();
+    assert_eq!(a.proof_broken.len(), 1);
+    let b = store.accept_held(held[1].id, "t4").unwrap();
+    assert!(b.proof_broken.is_empty());
+    assert!(store.accept_held(held[1].id, "t5").is_err());
+    assert_eq!(live(&store), 4);
+    let st = &store.statements().unwrap()[0];
+    assert!(!st.balance_checked);
+    assert!(
+        st.proof_broken
+            .as_deref()
+            .unwrap_or("")
+            .contains("the proven sum no longer holds")
+    );
+    assert_eq!(store.unchecked_periods().unwrap().len(), 1);
+    assert!(
+        store
+            .status_lines()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("no longer holds"))
+    );
+    let account = &store.status().unwrap().accounts[0];
+    assert!(
+        account
+            .coverage
+            .iter()
+            .all(|c| c.firmness != Firmness::BalanceChecked)
+    );
+    // The export again: everything is known, nothing held again.
+    let r = store
+        .import_with_profile(&export(&p, &refs(&lines)), "okt.csv", Some(&p), "t6")
+        .unwrap();
+    assert_eq!((r.imported, r.held.len()), (0, 0));
+    assert!(store.held().unwrap().is_empty());
+}
+
+#[test]
+fn two_overlapping_statements() {
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, SHOP],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let mid = statement(
+        "2026-10-15",
+        "2026-11-14",
+        true,
+        "booking_date",
+        &[SHOP, ("2026-11-02", None, -112_000, "Vermietung Seeblick")],
+    );
+    let w = store.write_statement(&draft(&mid), None, "t2").unwrap();
+    assert_eq!((w.imported, w.already_stored), (1, 1));
+    assert_eq!(live(&store), 3);
+    // An overlapping statement that does not show a booking both periods
+    // hold is refused, not written.
+    let short = statement(
+        "2026-10-15",
+        "2026-11-14",
+        true,
+        "booking_date",
+        &[("2026-11-02", None, -112_000, "Vermietung Seeblick")],
+    )
+    .replace("2026-10-15.pdf", "2026-10-15-b.pdf");
+    let c = store.check_statement(&draft(&short)).unwrap();
+    assert_eq!(c.not_on_statement_count, 1);
+    assert!(store.write_statement(&draft(&short), None, "t3").is_err());
+    assert_eq!(live(&store), 3);
+}
+
+#[test]
+fn the_same_statement_twice_stores_nothing_the_second_time() {
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, RENT, SHOP],
+    );
+    let first = store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let again = store.write_statement(&draft(&oct), None, "t2").unwrap();
+    assert_eq!(
+        (again.imported, again.statement_id),
+        (0, first.statement_id)
+    );
+    assert_eq!(live(&store), 3);
+    assert_eq!(store.statements().unwrap().len(), 1);
+}
+
+#[test]
+fn a_statement_for_a_sub_period_of_an_earlier_one() {
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, RENT, SHOP],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let part = statement("2026-10-10", "2026-10-25", true, "booking_date", &[SHOP]);
+    let w = store.write_statement(&draft(&part), None, "t2").unwrap();
+    assert_eq!((w.imported, w.already_stored), (0, 1));
+    assert_eq!(live(&store), 3);
+    // A sub-period list that misses a booking the larger one holds is refused.
+    let empty = statement("2026-10-10", "2026-10-25", true, "booking_date", &[])
+        .replace("2026-10-10.pdf", "2026-10-10-b.pdf");
+    assert!(store.write_statement(&draft(&empty), None, "t3").is_err());
+}
+
+#[test]
+fn two_accounts_in_one_csv() {
+    let p = profile(false, "Lastschrift");
+    let other = "DE00100000009999999999";
+    let lines = [
+        line(
+            "01.10.2026",
+            "01.10.2026",
+            "-49,90",
+            "Beispiel Fitness GmbH",
+            "Lastschrift",
+            None,
+        ),
+        line(
+            "01.10.2026",
+            "01.10.2026",
+            "-49,90",
+            "Beispiel Fitness GmbH",
+            "Lastschrift",
+            None,
+        )
+        .replace(ACCOUNT, other),
+    ];
+    let mut store = Store::open_in_memory().unwrap();
+    let r = store
+        .import_with_profile(&export(&p, &refs(&lines)), "a.csv", Some(&p), "t1")
+        .unwrap();
+    assert_eq!(r.imported, 2);
+    // The statement of one account neither pairs with nor misses the other's.
+    let oct = statement("2026-10-01", "2026-10-31", true, "booking_date", &[GYM]);
+    let c = store.check_statement(&draft(&oct)).unwrap();
+    assert!(c.can_write(), "{:?}", c.errors);
+    assert_eq!((c.already_stored_count, c.not_on_statement_count), (1, 0));
+    store.write_statement(&draft(&oct), None, "t2").unwrap();
+    let r = store
+        .import_with_profile(&export(&p, &refs(&lines)), "a.csv", Some(&p), "t3")
+        .unwrap();
+    assert_eq!((r.imported, r.another_form, r.held.len()), (0, 0, 0));
+    assert_eq!(live(&store), 2);
+    assert_eq!(store.status().unwrap().accounts.len(), 2);
+}
+
+#[test]
+fn a_hard_linked_store_is_not_opened_for_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("europenny.db");
+    drop(Store::open(&db).unwrap());
+    std::fs::hard_link(&db, tmp.path().join("second-name.db")).unwrap();
+    let e = Store::open(&db)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("2 names"), "{e}");
+    // Reading is still possible.
+    assert!(Store::open_read_only(&db).unwrap().is_some());
+}
+
+#[test]
+fn an_earlier_form_of_schema_three_is_named() {
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL);",
+    )
+    .unwrap();
+    for (v, name, sql) in MIGRATIONS.iter().filter(|m| m.0 <= 2) {
+        conn.execute_batch(sql).unwrap();
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (?1, ?2)",
+            params![v, name],
+        )
+        .unwrap();
+    }
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name) VALUES (3, 'statements')",
+        [],
+    )
+    .unwrap();
+    let e = Store::init(conn)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("lacks the table booking_sources"), "{e}");
+    assert!(e.contains("earlier development build"), "{e}");
+}
+
+#[test]
+fn status_shows_coverage_held_retired_and_sources() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(
+            &export(&p, &refs(&october_export())),
+            "okt.csv",
+            Some(&p),
+            "t1",
+        )
+        .unwrap();
+    let s = store.status().unwrap();
+    assert_eq!(s.accounts.len(), 1);
+    let a = &s.accounts[0];
+    assert_eq!((a.bookings, a.legacy), (3, false));
+    assert_eq!(
+        a.data_ends.map(|d| d.to_string()).as_deref(),
+        Some("2026-10-20")
+    );
+    assert_eq!(a.coverage[0].firmness, Firmness::Export);
+    let json = serde_json::to_string(&s).unwrap();
+    assert!(!json.contains("1234567890"), "{json}");
+    let gym = id_of(&store, "2026-10-01", -4990);
+    let d = store.booking(&gym).unwrap().unwrap();
+    assert_eq!(d.sources.len(), 1);
+    assert_eq!(
+        d.value_date.map(|v| v.to_string()).as_deref(),
+        Some("2026-10-01")
+    );
+    let json = serde_json::to_string(&d).unwrap();
+    assert!(!json.contains("1234567890"), "{json}");
+    assert!(store.booking("nope").unwrap().is_none());
+}
+
+/// The assertions of the former `links.rs` test, on the one link check
+/// left (`check_writable`): a missing file and a file with one name pass, a
+/// second name is refused, also on a journal beside an existing store.
+#[test]
+fn a_store_file_or_journal_with_a_second_name_is_refused() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("europenny.db");
+    assert!(check_writable(&db).is_ok(), "a missing file is fine");
+    std::fs::write(&db, b"x").unwrap();
+    assert!(check_writable(&db).is_ok());
+    let other = tmp.path().join("other-name.db");
+    std::fs::hard_link(&db, &other).unwrap();
+    let e = check_writable(&db).unwrap_err().to_string();
+    assert!(e.contains("2 names"), "{e}");
+    // A journal with a second name beside an existing store.
+    let tmp2 = tempfile::tempdir().unwrap();
+    let db2 = tmp2.path().join("europenny.db");
+    drop(Store::open(&db2).unwrap());
+    let journal = sibling(&db2, "-journal");
+    std::fs::write(&journal, b"j").unwrap();
+    assert!(check_writable(&journal).is_ok());
+    std::fs::hard_link(&journal, tmp2.path().join("elsewhere")).unwrap();
+    let e = Store::open(&db2)
+        .err()
+        .map(|e| e.to_string())
+        .unwrap_or_default();
+    assert!(e.contains("-journal") && e.contains("2 names"), "{e}");
+    assert_eq!(
+        [
+            sibling(Path::new("a/b.db"), "-journal"),
+            sibling(Path::new("a/b.db"), "-wal")
+        ],
+        [
+            std::path::PathBuf::from("a/b.db-journal"),
+            std::path::PathBuf::from("a/b.db-wal")
+        ]
+    );
+}
+
+#[test]
+fn an_older_store_is_created_as_an_older_build_wrote_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("old.db");
+    Store::create_at_version(&db, 1).unwrap();
+    assert!(
+        Store::create_at_version(&db, 1).is_err(),
+        "never over a file"
+    );
+    let ro = Store::open_read_only(&db).unwrap().unwrap();
+    assert_eq!(ro.schema_version().unwrap(), 1);
+    assert!(ro.acknowledgements().is_err(), "version 1 has none");
+    drop(ro);
+    let up = Store::open(&db).unwrap();
+    assert_eq!(up.migrated_from(), Some(1));
+    assert_eq!(up.schema_version().unwrap(), SCHEMA_VERSION);
+}
+
+/// An export file of the Testbank with its id column.
+fn id_file(lines: &[String]) -> String {
+    let mut s = format!("{HEADER_ID}\n");
+    for l in lines {
+        s.push_str(l);
+        s.push('\n');
+    }
+    s
+}
+
+/// Third review, item 1: a mandate reference mapped as `bank_id` repeats
+/// across real payments; the later ones were reported "already there" and
+/// lost. Now a repeating id, a placeholder and an empty id are refused,
+/// and what the dry run calls new is what the import stores.
+#[test]
+fn a_repeating_or_placeholder_bank_id_is_refused_and_the_dry_run_equals_the_import() {
+    let p = profile(true, "Lastschrift");
+    let gym =
+        |date: &str, id: &str| line(date, date, "-49,90", "Fitnessclub", "Lastschrift", Some(id));
+    let repeat = id_file(&[
+        gym("01.10.2026", "MANDATE-77"),
+        gym("01.11.2026", "MANDATE-77"),
+    ]);
+    let e = parse_csv(repeat.as_bytes(), &p).unwrap_err().to_string();
+    assert!(e.contains("\"MANDATE-77\" appears 2 times"), "{e}");
+    assert!(e.contains("ending 7890") && !e.contains(ACCOUNT), "{e}");
+    let empty = Store::open_in_memory().unwrap();
+    let c = crate::profile_check::check_profile(repeat.as_bytes(), &p, Some(&empty)).unwrap();
+    assert_eq!((c.refused_count, c.rows_parsed), (2, 0));
+    assert!(!c.imports_cleanly());
+    for bad in ["NOTPROVIDED", "not provided", "NONREF", "0000", ""] {
+        let t = id_file(&[gym("01.10.2026", bad)]);
+        let e = parse_csv(t.as_bytes(), &p).unwrap_err().to_string();
+        assert!(
+            e.contains("placeholder") || e.contains("empty"),
+            "{bad}: {e}"
+        );
+    }
+    // Real ids: the dry run's count of new rows is what the import stores.
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import(&export(&p, &[&gym("01.09.2026", "TX-1")]), "a.csv", "t")
+        .unwrap();
+    let file = id_file(&[
+        gym("01.09.2026", "TX-1"),
+        gym("01.10.2026", "TX-2"),
+        gym("01.11.2026", "TX-3"),
+    ]);
+    let c = crate::profile_check::check_profile(file.as_bytes(), &p, Some(&store)).unwrap();
+    let plan = c.store.unwrap();
+    assert_eq!((plan.already_stored, plan.new), (1, 2));
+    let report = store
+        .import(&parse_csv(file.as_bytes(), &p).unwrap(), "b.csv", "t")
+        .unwrap();
+    assert_eq!(report.imported, plan.new);
+    let mut dates: Vec<String> = store
+        .transactions(None, None)
+        .unwrap()
+        .iter()
+        .map(|t| t.booking_date.to_string())
+        .collect();
+    dates.sort();
+    assert_eq!(dates, ["2026-09-01", "2026-10-01", "2026-11-01"]);
+}
+
+/// Third review, item 1: a stored booking and a row with the same bank id
+/// but another amount are not one booking; the import is refused with both
+/// amounts and the store is as before.
+#[test]
+fn a_bank_id_with_another_amount_is_not_the_same_booking() {
+    let p = profile(true, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let first = line(
+        "01.10.2026",
+        "01.10.2026",
+        "-49,90",
+        "Fitnessclub",
+        "Lastschrift",
+        Some("TX-1"),
+    );
+    store.import(&export(&p, &[&first]), "a.csv", "t").unwrap();
+    let before: Vec<String> = store
+        .transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    let other = line(
+        "01.11.2026",
+        "01.11.2026",
+        "-12,00",
+        "Kiosk",
+        "Karte",
+        Some("TX-1"),
+    );
+    let e = store
+        .import(&export(&p, &[&other]), "b.csv", "t")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("TX-1") && e.contains("-4990") && e.contains("-1200"),
+        "{e}"
+    );
+    let after: Vec<String> = store
+        .transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(after, before);
+    assert_eq!(store.imports().unwrap().len(), 1);
+    // A row planned as new whose id is stored is an error, never a skip.
+    let row = &export(&p, &[&first])[0];
+    let e = insert_row(&store.conn, row, &row.content_hash(), 0, "c.csv", "t", None)
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("planned as a new booking"), "{e}");
+}
+
+/// Third review, item 5: an export that names the stored account in
+/// another form (a masked number, the last digits) would make a second
+/// account. The check says so, the import refuses it; an account of its
+/// own is imported.
+#[test]
+fn an_account_in_another_form_is_named_not_split() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let gym = line(
+        "01.10.2026",
+        "01.10.2026",
+        "-49,90",
+        "Fitnessclub",
+        "Lastschrift",
+        None,
+    );
+    store.import(&export(&p, &[&gym]), "a.csv", "t").unwrap();
+    let before: Vec<String> = store
+        .transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    for other in ["****4567890", "567890", "DE00 **** **** 1234 5678 90"] {
+        let file = format!("{HEADER}\n01.11.2026;01.11.2026;-12,00;Kiosk;;Karte;{other}\n");
+        let c = crate::profile_check::check_profile(file.as_bytes(), &p, Some(&store)).unwrap();
+        assert_eq!(c.account_problems.len(), 1, "{other}");
+        assert!(
+            c.account_problems[0].contains("ending 7890"),
+            "{:?}",
+            c.account_problems
+        );
+        assert!(!c.imports_cleanly(), "{other}");
+        let e = store
+            .import(&parse_csv(file.as_bytes(), &p).unwrap(), "b.csv", "t")
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("name the account in the profile"), "{e}");
+        let after: Vec<String> = store
+            .transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(after, before, "{other}");
+    }
+    // The stored account in its own form, and another bank's account.
+    for (acct, n) in [(ACCOUNT, 2), ("DE00999900000000000001", 3)] {
+        let file = format!("{HEADER}\n0{n}.11.2026;0{n}.11.2026;-12,00;Kiosk;;Karte;{acct}\n");
+        let c = crate::profile_check::check_profile(file.as_bytes(), &p, Some(&store)).unwrap();
+        assert!(
+            c.account_problems.is_empty() && c.imports_cleanly(),
+            "{acct}"
+        );
+        store
+            .import(&parse_csv(file.as_bytes(), &p).unwrap(), "c.csv", "t")
+            .unwrap();
+        assert_eq!(live(&store), n);
+    }
+    assert!(crate::matching::account_resembles("****7890", ACCOUNT));
+    assert!(!crate::matching::account_resembles("1234567890", ACCOUNT));
+    assert!(!crate::matching::account_resembles(
+        "DE00999900000000000001",
+        ACCOUNT
+    ));
+}
+
+/// Third review, item 3: the same held row came from two exports (two
+/// names, or one name with other content) and could be accepted twice.
+/// Now it is held once; a row that is an equal live booking in another
+/// form is refused on accept; each import records its file's hash.
+#[test]
+fn the_same_held_row_from_two_exports_is_held_and_accepted_once() {
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, RENT],
+    );
+    store.write_statement(&draft(&oct), None, "t1").unwrap();
+    let p = profile(false, "Lastschrift");
+    let mut lines = october_export();
+    lines.truncate(2);
+    let parcel = |purpose: &str| {
+        format!("10.10.2026;10.10.2026;-20,00;Beispiel Versand;{purpose};Karte;{ACCOUNT}")
+    };
+    lines.push(parcel(""));
+    let rows = export(&p, &refs(&lines));
+    for (name, sha) in [("okt.csv", "aa"), ("okt-2.csv", "bb"), ("okt.csv", "cc")] {
+        let r = store
+            .import_file(&rows, name, sha, Some(&p), "t2", None)
+            .unwrap();
+        assert_eq!((r.imported, r.held.len()), (0, 1), "{name}");
+    }
+    assert_eq!(store.held().unwrap().len(), 1);
+    let shas: Vec<Option<String>> = store
+        .imports()
+        .unwrap()
+        .into_iter()
+        .filter(|i| i.source_file.ends_with(".csv"))
+        .map(|i| i.source_sha256)
+        .collect();
+    assert_eq!(
+        shas,
+        [Some("aa".into()), Some("bb".into()), Some("cc".into())]
+    );
+    // The bank rewords the purpose in a later export: a second held row of
+    // the same booking.
+    let mut reworded = lines.clone();
+    reworded[2] = parcel("Paket 4711");
+    store
+        .import_file(
+            &export(&p, &refs(&reworded)),
+            "okt-3.csv",
+            "dd",
+            Some(&p),
+            "t3",
+            None,
+        )
+        .unwrap();
+    let held = store.held().unwrap();
+    assert_eq!(held.len(), 2);
+    let stored = store.accept_held(held[0].id, "t4").unwrap();
+    assert_eq!(live(&store), 3);
+    let e = store.accept_held(held[1].id, "t5").unwrap_err().to_string();
+    assert!(
+        e.contains("equal booking") && e.contains(&stored.transaction_id),
+        "{e}"
+    );
+    let parcels: Vec<String> = store
+        .transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.payee == "Beispiel Versand")
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(parcels, [stored.transaction_id]);
+    assert_eq!(store.held().unwrap().len(), 1, "the refused one stays held");
+}
+
+/// The sum of the live bookings each statement has as a line, by statement.
+fn linked_sums(store: &Store) -> Vec<(i64, i64)> {
+    let mut sums: Vec<(i64, i64)> = store
+        .statements()
+        .unwrap()
+        .iter()
+        .map(|s| (s.id, 0))
+        .collect();
+    for t in store.transactions(None, None).unwrap() {
+        let mut seen = Vec::new();
+        for src in store.sources_of(&t.id).unwrap() {
+            if let Some(st) = src.statement_id
+                && !seen.contains(&st)
+            {
+                seen.push(st);
+                if let Some(s) = sums.iter_mut().find(|s| s.0 == st) {
+                    s.1 += t.amount_minor;
+                }
+            }
+        }
+    }
+    sums
+}
+
+/// Third review, item 2: a booking that October's statement has as a line
+/// through `same_as` across the edge (dated 1 November) was paired again
+/// by date and amount with a second real payment on November's statement,
+/// which was then never stored while both read "balance-checked". Now a
+/// booking proven by another statement never pairs, and the second
+/// payment is stored; each proven period adds up.
+#[test]
+fn a_booking_proven_by_one_statement_is_never_the_line_of_the_next() {
+    let p = profile(false, "Lastschrift");
+    let kiosk_nov = line(
+        "01.11.2026",
+        "01.11.2026",
+        "-12,00",
+        "Kiosk Beispiel",
+        "Karte",
+        None,
+    );
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(&export(&p, &[&kiosk_nov]), "nov.csv", Some(&p), "t1")
+        .unwrap();
+    let edge = id_of(&store, "2026-11-01", -1200);
+    let oct = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, ("2026-10-31", None, -1200, "Kiosk Beispiel")],
+    )
+    .replace(
+        "counterparty = \"Kiosk Beispiel\", kind = \"other\" }",
+        &format!("counterparty = \"Kiosk Beispiel\", kind = \"other\", same_as = \"{edge}\" }}"),
+    );
+    store.write_statement(&draft(&oct), None, "t2").unwrap();
+    // November has its own payment at the kiosk on 1 November.
+    let nov = reopened(
+        &statement(
+            "2026-11-01",
+            "2026-11-30",
+            true,
+            "booking_date",
+            &[
+                ("2026-11-01", None, -1200, "Kiosk Beispiel"),
+                ("2026-11-03", None, -3000, "Apotheke"),
+            ],
+        ),
+        93810,
+    );
+    let c = store.check_statement(&draft(&nov)).unwrap();
+    assert!(c.can_write(), "{:?}", c.errors);
+    let w = store.write_statement(&draft(&nov), None, "t3").unwrap();
+    assert_eq!((w.imported, w.already_stored), (2, 0));
+    // Live: the gym, the edge booking, November's own kiosk payment, the
+    // pharmacy.
+    let mut live_now: Vec<(String, i64)> = store
+        .transactions(None, None)
+        .unwrap()
+        .into_iter()
+        .map(|t| (t.booking_date.to_string(), t.amount_minor))
+        .collect();
+    live_now.sort();
+    assert_eq!(
+        live_now,
+        [
+            ("2026-10-01".to_string(), -4990),
+            ("2026-11-01".to_string(), -1200),
+            ("2026-11-01".to_string(), -1200),
+            ("2026-11-03".to_string(), -3000),
+        ]
+    );
+    let statements = store.statements().unwrap();
+    assert!(statements.iter().all(|s| s.balance_checked));
+    for (id, sum) in linked_sums(&store) {
+        let s = statements.iter().find(|s| s.id == id).unwrap();
+        assert_eq!(
+            sum,
+            s.closing_minor.unwrap() - s.opening_minor.unwrap(),
+            "{}",
+            s.source_file
+        );
+    }
+    // The other order: November proves the booking of 1 November, and
+    // October may not take it across the edge.
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import_with_profile(&export(&p, &[&kiosk_nov]), "nov.csv", Some(&p), "t1")
+        .unwrap();
+    let edge = id_of(&store, "2026-11-01", -1200);
+    let nov_alone = statement(
+        "2026-11-01",
+        "2026-11-30",
+        true,
+        "booking_date",
+        &[("2026-11-01", None, -1200, "Kiosk Beispiel")],
+    );
+    store
+        .write_statement(&draft(&nov_alone), None, "t2")
+        .unwrap();
+    let oct_edge = statement(
+        "2026-10-01",
+        "2026-10-31",
+        true,
+        "booking_date",
+        &[GYM, ("2026-10-31", None, -1200, "Kiosk Beispiel")],
+    )
+    .replace(
+        "counterparty = \"Kiosk Beispiel\", kind = \"other\" }",
+        &format!("counterparty = \"Kiosk Beispiel\", kind = \"other\", same_as = \"{edge}\" }}"),
+    );
+    assert!(
+        store
+            .write_statement(&draft(&oct_edge), None, "t3")
+            .is_err()
+    );
+    assert_eq!(live(&store), 1);
+    assert_eq!(store.statements().unwrap().len(), 1);
+}
+
+/// Third review, item 6: a row of a retired booking is counted as
+/// "retired, not stored", not as already there; it stays retired.
+#[test]
+fn a_reimported_row_of_a_retired_booking_stays_retired() {
+    let p = profile(false, "Lastschrift");
+    let rows = export(&p, &refs(&october_export()));
+    let mut store = Store::open_in_memory().unwrap();
+    store.import(&rows, "okt.csv", "t1").unwrap();
+    let kiosk = id_of(&store, "2026-10-20", -1200);
+    store.retire(&kiosk, "doppelt", "t2").unwrap();
+    let r = store.import(&rows, "okt.csv", "t3").unwrap();
+    assert_eq!(
+        (r.imported, r.skipped_duplicates, r.retired_not_stored),
+        (0, 2, 1)
+    );
+    assert_eq!(live(&store), 2);
+    assert_eq!(store.retired().unwrap().len(), 1);
+    // The overview names no retired booking; status and findings do.
+    assert!(store.overview_lines().unwrap().is_empty());
+    assert_eq!(store.status_lines().unwrap().len(), 1);
+}
+
+/// Third review, item 6: before an older store is upgraded its file is
+/// copied beside it by exclusive create; an existing copy is never
+/// written, the next name is taken; with no free name the upgrade stops.
+#[test]
+fn an_upgrade_keeps_a_copy_of_the_older_store() {
+    assert_eq!(backup_name("europenny.db", 2, 1), "europenny.db.v2.bak");
+    assert_eq!(backup_name("europenny.db", 2, 3), "europenny.db.v2-3.bak");
+    let tmp = tempfile::tempdir().unwrap();
+    let db = tmp.path().join("bank.db");
+    Store::create_at_version(&db, 2).unwrap();
+    let before = std::fs::read(&db).unwrap();
+    std::fs::write(tmp.path().join("bank.db.v2.bak"), b"an earlier copy").unwrap();
+    let store = Store::open(&db).unwrap();
+    assert_eq!(store.migrated_from(), Some(2));
+    let copy = store.backup_path().unwrap().to_path_buf();
+    assert_eq!(copy, tmp.path().join("bank.db.v2-2.bak"));
+    assert_eq!(std::fs::read(&copy).unwrap(), before);
+    assert_eq!(
+        std::fs::read(tmp.path().join("bank.db.v2.bak")).unwrap(),
+        b"an earlier copy"
+    );
+    drop(store);
+    // A current store is not copied again.
+    assert!(Store::open(&db).unwrap().backup_path().is_none());
+    // No free name: the upgrade does not happen.
+    let full = tmp.path().join("full");
+    std::fs::create_dir(&full).unwrap();
+    let old = full.join("bank.db");
+    Store::create_at_version(&old, 2).unwrap();
+    for n in 1..=99 {
+        std::fs::write(full.join(backup_name("bank.db", 2, n)), b"x").unwrap();
+    }
+    let e = Store::open(&old).err().unwrap().to_string();
+    assert!(e.contains("was not upgraded"), "{e}");
+    let ro = Store::open_read_only(&old).unwrap().unwrap();
+    assert_eq!(ro.schema_version().unwrap(), 2);
+}
+
+/// An October export of five bookings, 01.10 to 31.10.
+fn five_october() -> Vec<String> {
+    [
+        (
+            "01.10.2026",
+            "-49,90",
+            "Beispiel Fitness GmbH",
+            "Lastschrift",
+        ),
+        ("05.10.2026", "-10,00", "Laden Alpha", "Karte"),
+        ("10.10.2026", "-20,00", "Laden Beta", "Karte"),
+        ("15.10.2026", "-30,00", "Laden Gamma", "Karte"),
+        ("31.10.2026", "-40,00", "Laden Delta", "Karte"),
+    ]
+    .iter()
+    .map(|(d, a, n, k)| line(d, d, a, n, k, None))
+    .collect()
+}
+
+/// Verification round, item 1: a profile replaced to fix the sign reads
+/// the same bank differently. Inside the range both cover, the file has
+/// rows the store lacks and lacks bookings the store has: refused before
+/// anything is stored, with the closest pairs side by side; the dry run
+/// says the same; only the person's acceptance stores them.
+#[test]
+fn readings_that_disagree_in_a_stored_range_are_refused() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let rows = export(&p, &refs(&five_october()));
+    store.import(&rows, "okt.csv", "t1").unwrap();
+    let mut flipped = profile(false, "Lastschrift");
+    flipped.amount.sign = SignConvention::PositiveIsDebit;
+    let again = export(&flipped, &refs(&five_october()));
+    let e = store
+        .import(&again, "okt-neu.csv", "t2")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("of 3 stored bookings in the file's range, 0 are matched")
+            && e.contains("3 rows of the file match nothing")
+            && e.contains("read this range differently")
+            && e.contains("stored against file: 2026-10-05 -10.00 Laden Alpha | line 3 2026-10-05 10.00 Laden Alpha"),
+        "{e}"
+    );
+    assert_eq!(live(&store), 5);
+    assert_eq!(store.imports().unwrap().len(), 1);
+    let o = store.overlaps(&again).unwrap();
+    assert_eq!(
+        (o.len(), o[0].stored, o[0].matched, o[0].unmatched_rows),
+        (1, 3, 0, 3)
+    );
+    assert!(o[0].disagrees());
+    let text = format!(
+        "Buchung;Valuta;Betrag;Name;Zweck;Art;Konto\n{}\n",
+        five_october().join("\n")
+    );
+    let check =
+        crate::profile_check::check_profile(text.as_bytes(), &flipped, Some(&store)).unwrap();
+    assert!(!check.imports_cleanly());
+    assert_eq!(check.overlaps, o);
+    // The person's acceptance (command line only) stores the file.
+    let r = store
+        .import_file_accepting_mismatch(&again, "okt-neu.csv", "abc", Some(&flipped), "t3", None)
+        .unwrap();
+    assert!(r.mismatch_accepted);
+    assert_eq!(r.imported, 5);
+    assert!(
+        r.notes()
+            .iter()
+            .any(|n| n.starts_with("accepted by the person"))
+    );
+    assert_eq!(live(&store), 10);
+}
+
+/// Verification round, item 1: rows dated inside a range already
+/// imported, while every stored booking of that range is in the file, are
+/// late bookings: stored and counted.
+#[test]
+fn late_bookings_inside_an_imported_range_are_stored_and_counted() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import(&export(&p, &refs(&october_export())), "okt.csv", "t1")
+        .unwrap();
+    let mut later = october_export();
+    later.push(line(
+        "10.10.2026",
+        "10.10.2026",
+        "-7,50",
+        "Bäckerei Beispiel",
+        "Karte",
+        None,
+    ));
+    later.push(line(
+        "25.10.2026",
+        "25.10.2026",
+        "-3,00",
+        "Kiosk Zwei",
+        "Karte",
+        None,
+    ));
+    let r = store
+        .import(&export(&p, &refs(&later)), "okt-spaet.csv", "t2")
+        .unwrap();
+    assert_eq!(
+        (
+            r.imported,
+            r.skipped_duplicates,
+            r.late_rows,
+            r.missing_in_file
+        ),
+        (2, 3, 1, 0)
+    );
+    assert!(r.notes()[0].starts_with("1 rows dated inside a range that was already imported"));
+    assert_eq!(live(&store), 5);
+    assert!(!id_of(&store, "2026-10-10", -750).is_empty());
+}
+
+/// Verification round, item 1: a filtered export lacks stored bookings
+/// of its own range. Nothing in that range changes; its rows outside the
+/// range are stored, and the report names what the file lacks.
+#[test]
+fn a_filtered_export_changes_nothing_in_its_range() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let all = five_october();
+    store
+        .import(&export(&p, &refs(&all)), "okt.csv", "t1")
+        .unwrap();
+    let filtered = vec![
+        all[0].clone(),
+        all[2].clone(),
+        all[4].clone(),
+        line(
+            "03.11.2026",
+            "03.11.2026",
+            "-8,00",
+            "Laden Epsilon",
+            "Karte",
+            None,
+        ),
+    ];
+    let rows = export(&p, &refs(&filtered));
+    let o = store.overlaps(&rows).unwrap();
+    assert_eq!(
+        (o[0].stored, o[0].matched, o[0].missing, o[0].unmatched_rows),
+        (3, 1, 2, 0)
+    );
+    assert!(!o[0].disagrees());
+    let r = store.import(&rows, "gefiltert.csv", "t2").unwrap();
+    assert_eq!(
+        (r.imported, r.skipped_duplicates, r.missing_in_file),
+        (1, 3, 2)
+    );
+    assert!(r.notes()[0].contains("the file lacks 2 stored bookings of its own date range"));
+    assert_eq!(live(&store), 6);
+    assert!(store.retired().unwrap().is_empty());
+}
+
+/// Verification round, item 2: a column that repeats across monthly files
+/// (a mandate reference) is no bank id. November's row meets October's
+/// booking with the same amount a month away: the import is refused with
+/// the hint to remove bank_id; nothing is lost or stored.
+#[test]
+fn a_bank_id_that_repeats_across_files_is_refused() {
+    let p = profile(true, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let oct = line(
+        "01.10.2026",
+        "01.10.2026",
+        "-49,90",
+        "Beispiel Fitness",
+        "Lastschrift",
+        Some("M-2026-77"),
+    );
+    store.import(&export(&p, &[&oct]), "okt.csv", "t1").unwrap();
+    let nov = line(
+        "01.11.2026",
+        "01.11.2026",
+        "-49,90",
+        "Beispiel Fitness",
+        "Lastschrift",
+        Some("M-2026-77"),
+    );
+    let e = store
+        .import(&export(&p, &[&nov]), "nov.csv", "t2")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("it is no booking id") && e.contains("remove bank_id from the profile"),
+        "{e}"
+    );
+    assert_eq!(live(&store), 1);
+    assert_eq!(store.imports().unwrap().len(), 1);
+    // The same booking a day later in the next export is the same booking.
+    let shifted = line(
+        "02.10.2026",
+        "02.10.2026",
+        "-49,90",
+        "Beispiel Fitness",
+        "Lastschrift",
+        Some("M-2026-77"),
+    );
+    let r = store
+        .import(&export(&p, &[&shifted]), "okt2.csv", "t3")
+        .unwrap();
+    assert_eq!((r.imported, r.skipped_duplicates), (0, 1));
+    assert_eq!(live(&store), 1);
+}
+
+/// Verification round, item 3: the digits of a unit follow the currency;
+/// a yen export is stored in whole yen.
+#[test]
+fn a_yen_export_is_stored_in_whole_units() {
+    let text = "name = \"yenbank\"\ndelimiter = \";\"\ndate_format = \"dd.mm.yyyy\"\ncurrency = \"JPY\"\ndefault_account = \"1234567890\"\n[amount]\ndecimal_separator = \",\"\nthousands_separator = \".\"\n[columns]\nbooking_date = \"Datum\"\namount = \"Betrag\"\npayee = \"Name\"\n";
+    let p = Profile::from_toml_str(text).unwrap();
+    assert_eq!(p.amount.minor_digits, 0);
+    let rows = parse_csv(
+        "Datum;Betrag;Name\n01.10.2026;-1.234;Laden\n".as_bytes(),
+        &p,
+    )
+    .unwrap();
+    let mut store = Store::open_in_memory().unwrap();
+    store.import(&rows, "yen.csv", "t").unwrap();
+    let t = store.transactions(None, None).unwrap();
+    assert_eq!((t[0].amount_minor, t[0].currency.as_str()), (-1234, "JPY"));
+    let four = text.replace(
+        "thousands_separator = \".\"\n",
+        "thousands_separator = \".\"\nminor_digits = 4\n",
+    );
+    assert!(Profile::from_toml_str(&four).is_err());
+}
+
+/// Verification rounds 5 and 6, item 4: a date more than a day after the
+/// person's local today (day and month read the wrong way round) refuses
+/// the import; nothing is stored. The local date decides, not the UTC
+/// date of the import time, and one day is slack.
+#[test]
+fn a_future_date_refuses_the_import() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let on = |d: &str| export(&p, &[&line(d, d, "-1,00", "Kiosk", "Karte", None)]);
+    let e = store
+        .import(&on("06.12.2026"), "dez.csv", "2026-12-04T08:00:00Z")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("dated after 2026-12-05, first line 2"), "{e}");
+    assert_eq!(live(&store), 0);
+    assert!(store.imports().unwrap().is_empty());
+    // 00:30 local on 2026-12-05 is still 2026-12-04 in UTC: a booking of
+    // the local today is stored, and so is one of the day after.
+    let today = Date::parse_iso("2026-12-05").ok();
+    let r = store
+        .import_file(
+            &on("05.12.2026"),
+            "a.csv",
+            "aa",
+            None,
+            "2026-12-04T23:30:00Z",
+            today,
+        )
+        .unwrap();
+    assert_eq!(r.imported, 1);
+    let r = store
+        .import_file(
+            &on("06.12.2026"),
+            "b.csv",
+            "bb",
+            None,
+            "2026-12-04T23:30:00Z",
+            today,
+        )
+        .unwrap();
+    assert_eq!(r.imported, 1);
+    assert!(
+        store
+            .import_file(
+                &on("07.12.2026"),
+                "c.csv",
+                "cc",
+                None,
+                "2026-12-04T23:30:00Z",
+                today
+            )
+            .is_err()
+    );
+    assert_eq!(live(&store), 2);
+}
+
+/// Verification round, item 5: an empty account cell takes the one
+/// account the other rows name; both rows are stored on it.
+#[test]
+fn an_empty_account_cell_takes_the_files_one_account() {
+    let p = profile(false, "Lastschrift");
+    let text = format!(
+        "{HEADER}\n{}\n03.10.2026;03.10.2026;-5,00;Kiosk;;Karte;\n",
+        line(
+            "01.10.2026",
+            "01.10.2026",
+            "-49,90",
+            "Beispiel Fitness",
+            "Lastschrift",
+            None
+        )
+    );
+    let read = crate::csv_import::parse_csv_full(text.as_bytes(), &p).unwrap();
+    assert_eq!(read.accounts_filled, 1);
+    let mut store = Store::open_in_memory().unwrap();
+    store.import(&read.rows, "okt.csv", "t").unwrap();
+    let t = store.transactions(None, None).unwrap();
+    assert_eq!(t.len(), 2);
+    assert!(t.iter().all(|t| t.account == ACCOUNT));
+}
+
+/// Verification round, item 6: a retired booking whose row comes back in
+/// another form (a reworded label) stays retired and is counted as
+/// "retired, not stored", never stored anew.
+#[test]
+fn a_retired_booking_in_another_form_stays_retired() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import(&export(&p, &refs(&october_export())), "okt.csv", "t1")
+        .unwrap();
+    let kiosk = id_of(&store, "2026-10-20", -1200);
+    store.retire(&kiosk, "doppelt", "t2").unwrap();
+    let mut reworded = october_export();
+    reworded[2] = reworded[2].replace(";Karte;", ";Kartenzahlung;");
+    let r = store
+        .import(&export(&p, &refs(&reworded)), "okt-neu.csv", "t3")
+        .unwrap();
+    assert_eq!(
+        (r.imported, r.skipped_duplicates, r.retired_not_stored),
+        (0, 2, 1)
+    );
+    assert_eq!(live(&store), 2);
+    assert_eq!(store.retired().unwrap().len(), 1);
+}
+
+/// Verification round 6, item 1a: rows the status column marks as
+/// pending are never stored, and counted; a column that looks like a
+/// status is named when the profile maps none.
+#[test]
+fn pending_rows_are_never_stored() {
+    let mut p = profile(false, "Lastschrift");
+    p.status_column = Some("Status".to_string());
+    p.pending_values = vec!["Vorgemerkt".to_string()];
+    let mut text = format!("{HEADER};Status\n");
+    for (d, a, n, s) in [
+        ("01.10.2026", "-49,90", "Beispiel Fitness", "gebucht"),
+        ("02.10.2026", "-1.120,00", "Vermietung Seeblick", "gebucht"),
+        ("03.10.2026", "-5,00", "Kiosk", "gebucht"),
+        ("04.10.2026", "-6,00", "Kiosk", "gebucht"),
+        ("05.10.2026", "-7,00", "Kiosk", "gebucht"),
+        ("06.10.2026", "-12,34", "KARTE*SHOP", " vorgemerkt "),
+    ] {
+        text.push_str(&line(d, d, a, n, "Karte", None));
+        text.push(';');
+        text.push_str(s);
+        text.push('\n');
+    }
+    let read = crate::csv_import::parse_csv_full(text.as_bytes(), &p).unwrap();
+    assert_eq!((read.rows.len(), read.pending), (5, 1));
+    let mut store = Store::open_in_memory().unwrap();
+    let mut r = store.import(&read.rows, "okt.csv", "t").unwrap();
+    r.pending_skipped = read.pending;
+    assert!(
+        r.notes()
+            .iter()
+            .any(|n| n == "1 pending rows not stored; they arrive when booked")
+    );
+    assert_eq!(live(&store), 5);
+    let c = crate::profile_check::check_profile(text.as_bytes(), &p, None).unwrap();
+    assert_eq!(c.pending_rows, 1);
+    // Without the mapping the column is named in a note, nothing more.
+    let plain = profile(false, "Lastschrift");
+    let c = crate::profile_check::check_profile(text.as_bytes(), &plain, None).unwrap();
+    assert_eq!(c.rows_parsed, 6);
+    assert!(
+        c.notes.iter().any(|n| n.contains("the column \"Status\"")),
+        "{:?}",
+        c.notes
+    );
+}
+
+/// A store with the October export of five bookings.
+fn october_store(p: &Profile) -> Store {
+    let mut store = Store::open_in_memory().unwrap();
+    store
+        .import(&export(p, &refs(&five_october())), "okt.csv", "t1")
+        .unwrap();
+    store
+}
+
+/// Verification round 6, item 1b: a pending card payment stored in the
+/// last days arrives booked a day later under another payee. The row is
+/// held as probably that booking, never stored twice and never refused;
+/// the person links it and nothing new is stored.
+#[test]
+fn a_redated_booking_in_the_tail_is_held_then_linked() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let mut first = october_export();
+    first.push(line(
+        "30.10.2026",
+        "30.10.2026",
+        "-12,34",
+        "KARTE*SHOP",
+        "Karte",
+        None,
+    ));
+    store
+        .import(&export(&p, &refs(&first)), "okt.csv", "t1")
+        .unwrap();
+    let pending = id_of(&store, "2026-10-30", -1234);
+    let next = [
+        line(
+            "28.10.2026",
+            "28.10.2026",
+            "-5,00",
+            "Laden Neu",
+            "Karte",
+            None,
+        ),
+        line(
+            "31.10.2026",
+            "31.10.2026",
+            "-12,34",
+            "Shop Beispiel GmbH",
+            "Karte",
+            None,
+        ),
+        line(
+            "05.11.2026",
+            "05.11.2026",
+            "-7,00",
+            "Laden November",
+            "Karte",
+            None,
+        ),
+    ];
+    let r = store
+        .import(&export(&p, &refs(&next)), "nov.csv", "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.held.len()), (2, 1));
+    assert!(
+        r.held[0].reason.starts_with(&format!(
+            "probably the stored booking {pending} under another date or wording"
+        )),
+        "{}",
+        r.held[0].reason
+    );
+    assert_eq!(live(&store), 6);
+    // Linking takes another amount nowhere; the right one adds a source.
+    let held = store.held().unwrap()[0].id;
+    let gym = id_of(&store, "2026-10-01", -4990);
+    assert!(store.link_held(held, &gym, "t3").is_err());
+    let before = store.sources_of(&pending).unwrap().len();
+    let l = store.link_held(held, &pending, "t3").unwrap();
+    assert_eq!(l.transaction_id, pending);
+    assert!(store.held().unwrap().is_empty());
+    assert_eq!(live(&store), 6);
+    assert_eq!(store.sources_of(&pending).unwrap().len(), before + 1);
+}
+
+/// Verification round 6, item 1b: a booking in the middle of an imported
+/// range, re-dated by a day and reworded, is held; the overlap rule counts
+/// it on neither side, so the import is not refused.
+#[test]
+fn a_redated_booking_in_the_middle_is_held_not_refused() {
+    let p = profile(false, "Lastschrift");
+    let mut store = october_store(&p);
+    let mut again = five_october();
+    again[2] = line(
+        "11.10.2026",
+        "11.10.2026",
+        "-20,00",
+        "Laden Beta GmbH",
+        "Karte",
+        None,
+    );
+    let r = store
+        .import(&export(&p, &refs(&again)), "okt-2.csv", "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.skipped_duplicates, r.held.len()), (0, 4, 1));
+    let o = &r.overlaps[0];
+    assert_eq!(
+        (o.stored, o.matched, o.missing, o.unmatched_rows),
+        (3, 3, 0, 0)
+    );
+    assert_eq!(live(&store), 5);
+}
+
+/// Verification round 6, item 1b: two real payments of the same amount on
+/// consecutive days are both stored: the stored one pairs exactly, the
+/// other has no stored booking left to be.
+#[test]
+fn two_equal_payments_on_consecutive_days_are_both_stored() {
+    let p = profile(false, "Lastschrift");
+    let mut store = october_store(&p);
+    let mut more = five_october();
+    more.insert(
+        2,
+        line(
+            "06.10.2026",
+            "06.10.2026",
+            "-10,00",
+            "Laden Alpha",
+            "Karte",
+            None,
+        ),
+    );
+    let r = store
+        .import(&export(&p, &refs(&more)), "okt-2.csv", "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.held.len(), r.late_rows), (1, 0, 1));
+    assert_eq!(live(&store), 6);
+}
+
+/// Verification round 6, item 1b: a row with two stored candidates is
+/// matched to neither; the overlap rule then sees the two readings
+/// disagree, and nothing is stored or held.
+#[test]
+fn an_ambiguous_redate_is_not_matched() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let mut first = five_october();
+    first.insert(
+        3,
+        line(
+            "11.10.2026",
+            "11.10.2026",
+            "-20,00",
+            "Laden Zeta",
+            "Karte",
+            None,
+        ),
+    );
+    store
+        .import(&export(&p, &refs(&first)), "okt.csv", "t1")
+        .unwrap();
+    let mut again = five_october();
+    again[2] = line(
+        "10.10.2026",
+        "10.10.2026",
+        "-20,00",
+        "Laden Omega",
+        "Karte",
+        None,
+    );
+    let e = store
+        .import(&export(&p, &refs(&again)), "okt-2.csv", "t2")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("read this range differently"), "{e}");
+    assert_eq!(live(&store), 6);
+    assert!(store.held().unwrap().is_empty());
+}
+
+/// Verification round 6, item 2: the overlap rule says per account when
+/// it could not compare.
+#[test]
+fn the_overlap_rule_says_when_it_cannot_compare() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let r = store
+        .import(&export(&p, &refs(&october_export())), "okt.csv", "t1")
+        .unwrap();
+    assert_eq!(r.overlaps[0].state, OverlapState::NothingStored);
+    assert!(
+        r.notes()
+            .iter()
+            .any(|n| n.ends_with("nothing stored yet for this account"))
+    );
+    let nov = [line(
+        "05.11.2026",
+        "05.11.2026",
+        "-7,00",
+        "Laden",
+        "Karte",
+        None,
+    )];
+    let r = store
+        .import(&export(&p, &refs(&nov)), "nov.csv", "t2")
+        .unwrap();
+    assert!(
+        r.notes()
+            .iter()
+            .any(|n| n.ends_with("overlap with stored bookings: none"))
+    );
+    let edge = [
+        line("04.11.2026", "04.11.2026", "-3,00", "Laden", "Karte", None),
+        line("05.11.2026", "05.11.2026", "-7,00", "Laden", "Karte", None),
+        line("09.11.2026", "09.11.2026", "-4,00", "Laden", "Karte", None),
+    ];
+    let r = store
+        .import(&export(&p, &refs(&edge)), "nov-2.csv", "t3")
+        .unwrap();
+    assert_eq!(r.overlaps[0].state, OverlapState::TooShort { days: 2 });
+    assert!(
+        r.notes()
+            .iter()
+            .any(|n| n.ends_with("overlap with stored bookings too short to compare (2 days)"))
+    );
+    assert_eq!(live(&store), 6);
+}
+
+/// Verification round 6, item 3: a bank id with an empty payee is the same
+/// booking when the file comes again; a reworded payee is a note, not a
+/// refusal. (A reference repeating a month later stays refused:
+/// `a_bank_id_that_repeats_across_files_is_refused`.)
+#[test]
+fn a_bank_id_pairs_whatever_the_payee() {
+    let p = profile(true, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
+    let fee = line(
+        "30.10.2026",
+        "30.10.2026",
+        "-2,50",
+        "",
+        "Entgelt",
+        Some("TX-9"),
+    );
+    let gym = line(
+        "01.10.2026",
+        "01.10.2026",
+        "-49,90",
+        "Beispiel Fitness",
+        "Lastschrift",
+        Some("TX-1"),
+    );
+    store
+        .import(&export(&p, &[&fee, &gym]), "okt.csv", "t1")
+        .unwrap();
+    let r = store
+        .import(&export(&p, &[&fee, &gym]), "okt.csv", "t2")
+        .unwrap();
+    assert_eq!((r.imported, r.skipped_duplicates), (0, 2));
+    let reworded = line(
+        "02.10.2026",
+        "02.10.2026",
+        "-49,90",
+        "BEISPIEL SPORTSTUDIO",
+        "Lastschrift",
+        Some("TX-1"),
+    );
+    let r = store
+        .import(&export(&p, &[&reworded]), "okt-3.csv", "t3")
+        .unwrap();
+    assert_eq!((r.imported, r.skipped_duplicates), (0, 1));
+    assert!(
+        r.pairing_notes[0].contains("taken as the same booking"),
+        "{:?}",
+        r.pairing_notes
+    );
+    assert_eq!(live(&store), 2);
+}
+
+/// Verification round 6, items 1a and 5: the status-likeness of a column
+/// is a pure decision on its cells; a dry run on an older store gives
+/// upper bounds and never announces a refusal.
+#[test]
+fn status_columns_and_older_store_figures() {
+    use crate::csv_import::looks_like_status;
+    let booked = ["gebucht"; 9];
+    let mut cells: Vec<&str> = booked.to_vec();
+    cells.push("vorgemerkt");
+    assert!(looks_like_status(&cells));
+    assert!(!looks_like_status(&booked));
+    assert!(!looks_like_status(&["a", "b", "c", "d", "e"]));
+    assert!(!looks_like_status(&["x", "x", "y"]));
+    let o = Overlap {
+        account: "ending 7890".to_string(),
+        state: OverlapState::Compared,
+        from: Date::parse_iso("2026-10-02").ok(),
+        to: Date::parse_iso("2026-10-28").ok(),
+        stored: 3,
+        matched: 0,
+        missing: 3,
+        unmatched_rows: 3,
+        closest: Vec::new(),
+        missing_ids: Vec::new(),
+        upper_bound: true,
+    };
+    assert!(!o.disagrees());
+    assert!(o.sentence().contains("these figures are an upper bound"));
+    assert!(
+        Overlap {
+            upper_bound: false,
+            ..o
+        }
+        .disagrees()
+    );
+}

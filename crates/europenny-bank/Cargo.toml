@@ -16,6 +16,10 @@ toml = "1.2"
 [target.'cfg(windows)'.dependencies]
 winapi-util = "0.1.11"
 
+[features]
+# `Store::create_at_version`, for the tests of other crates only.
+test-support = []
+
 [dev-dependencies]
 serde_json = "1.0"
 tempfile = "3"

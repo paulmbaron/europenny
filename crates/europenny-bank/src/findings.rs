@@ -113,7 +113,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::amount::format_minor;
 use crate::date::Date;
 use crate::model::{Direction, Transaction, TxKind};
 use crate::recurring::{
@@ -344,6 +343,44 @@ pub fn finding_id(series_id: &str, kind: FindingKind, anchor: &str) -> String {
     digest.iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
+/// A period of one account whose bookings came from a statement without
+/// printed balances: they cannot be proven complete. Within it, missing
+/// and stopped payments of the series on that account are not reported,
+/// and its bookings do not move the horizon past the day before it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize)]
+pub struct UncheckedPeriod {
+    /// The account identifier (never shown in full).
+    #[serde(skip)]
+    pub account: String,
+    /// First day.
+    pub from: Date,
+    /// Last day.
+    pub to: Date,
+}
+
+impl UncheckedPeriod {
+    /// True when `date` on `account` lies in this period.
+    pub fn covers(&self, account: &str, date: Date) -> bool {
+        self.from <= date
+            && date <= self.to
+            && crate::matching::same_account(&self.account, account)
+    }
+}
+
+/// An unchecked period as the horizon reports it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct PeriodNote {
+    /// The account as shown: its name, else the end of its number.
+    pub account: String,
+    /// First day.
+    pub from: Date,
+    /// Last day.
+    pub to: Date,
+}
+
+/// Most unchecked periods the horizon line names.
+const PERIODS_LISTED: usize = 3;
+
 /// What the bookings up to a date can tell: the newest booking per account
 /// and in the whole store. A payment due after the horizon of its series
 /// cannot be missing, because the store has no data for that time.
@@ -360,16 +397,23 @@ struct Known<'a> {
 }
 
 impl<'a> Known<'a> {
-    fn new(txns: &[&'a Transaction]) -> Known<'a> {
+    /// A booking inside a period of its account that is not balance-checked
+    /// tells the horizon only that data reaches the day before the period:
+    /// what lies in the period is not proven complete.
+    fn new(txns: &[&'a Transaction], periods: &[UncheckedPeriod]) -> Known<'a> {
         let mut accounts: HashMap<&str, (Date, Option<&str>)> = HashMap::new();
         let mut account_of = HashMap::with_capacity(txns.len());
         for t in txns {
             let name = t.account_name.as_deref();
-            let entry = accounts
-                .entry(t.account.as_str())
-                .or_insert((t.booking_date, name));
-            if t.booking_date >= entry.0 {
-                *entry = (t.booking_date, name.or(entry.1));
+            let known = periods
+                .iter()
+                .filter(|p| p.covers(&t.account, t.booking_date))
+                .map(|p| p.from.add_days(-1))
+                .min()
+                .unwrap_or(t.booking_date);
+            let entry = accounts.entry(t.account.as_str()).or_insert((known, name));
+            if known >= entry.0 {
+                *entry = (known, name.or(entry.1));
             }
             account_of.insert(t.id.as_str(), t.account.as_str());
         }
@@ -437,6 +481,12 @@ impl<'a> Known<'a> {
             None => account_label(account),
         }
     }
+}
+
+/// How an account identifier is shown anywhere: "ending" and its last four
+/// characters, never the whole number (as `stale_account` shows it).
+pub fn masked_account(account: &str) -> String {
+    account_label(account)
 }
 
 /// "ending" and the last four characters of an account identifier.
@@ -579,6 +629,7 @@ fn stale_accounts(
     known: &Known<'_>,
     unchecked: &[SeriesUnchecked<'_, '_>],
     lagging: &[&str],
+    periods: &[UncheckedPeriod],
     out: &mut Vec<Finding>,
 ) {
     for &account in lagging {
@@ -620,6 +671,16 @@ fn stale_accounts(
             "None of them was booked on any other account since, so they may have stopped."
         };
         let label = known.label(account);
+        // Bookings after `since` that only a statement without balances
+        // gives: there are bookings, but none proven complete.
+        let what = if periods
+            .iter()
+            .any(|p| p.to > since && crate::matching::same_account(&p.account, account))
+        {
+            "no balance-checked bookings"
+        } else {
+            "no bookings"
+        };
         let mut f = Draft {
             series_id: account_series_id(account),
             counterparty: format!("account {label}"),
@@ -632,7 +693,7 @@ fn stale_accounts(
             severity: Severity::Warning,
             historic: false,
             message: format!(
-                "account {label}: no bookings since {since}; {n} expected {} cannot be checked: {listed} {elsewhere} Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data.",
+                "account {label}: {what} since {since}; {n} expected {} cannot be checked: {listed} {elsewhere} Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data.",
                 if n == 1 { "payment" } else { "payments" }
             ),
         }
@@ -687,7 +748,7 @@ pub fn findings(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> Vec<
     let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
     let groups = group_refs(&upto);
     let detection = detect_groups(&groups);
-    findings_from(&upto, &groups, &detection, as_of, cfg, &HashSet::new())
+    findings_from(&upto, &groups, &detection, as_of, cfg, &HashSet::new(), &[])
 }
 
 /// One expected payment the store cannot check: it falls due after the
@@ -735,6 +796,11 @@ pub struct DataHorizon {
     pub unchecked_count: usize,
     /// The first [`UNCHECKED_LISTED`] of them, oldest first.
     pub unchecked: Vec<UncheckedPayment>,
+    /// Periods of accounts read from statements without printed balances,
+    /// up to `as_of` (also before the history window): missing and stopped
+    /// payments are not reported there. Left out of the JSON when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_balance_checked: Vec<PeriodNote>,
     /// The horizon of every detected series, by series id: the newest
     /// booking its payments can be checked against (see the module docs),
     /// never after `as_of`. Left out of JSON.
@@ -751,8 +817,19 @@ impl DataHorizon {
 
     /// One line for the reader when expected payments cannot be checked, for
     /// example "bank data ends 2026-12-02; 2 payments expected since then
-    /// cannot be checked."; `None` when there are none.
+    /// cannot be checked."; with periods that are not balance-checked, a
+    /// sentence naming them; `None` when there is nothing to say.
     pub fn line(&self) -> Option<String> {
+        let base = self.unchecked_line();
+        let periods = self.periods_line();
+        match (base, periods) {
+            (Some(b), Some(p)) => Some(format!("{b} {p}")),
+            (b, None) => b,
+            (None, p) => p,
+        }
+    }
+
+    fn unchecked_line(&self) -> Option<String> {
         let n = self.unchecked_count;
         let since = self.unchecked_since.filter(|_| n > 0)?;
         let ends = match self.data_ends {
@@ -765,6 +842,25 @@ impl DataHorizon {
             "{ends}; {n} {payments} expected since then cannot be checked."
         ))
     }
+
+    fn periods_line(&self) -> Option<String> {
+        let p = &self.not_balance_checked;
+        if p.is_empty() {
+            return None;
+        }
+        let mut named: Vec<String> = p
+            .iter()
+            .take(PERIODS_LISTED)
+            .map(|n| format!("{} {} to {}", n.account, n.from, n.to))
+            .collect();
+        if p.len() > PERIODS_LISTED {
+            named.push(format!("and {} more", p.len() - PERIODS_LISTED));
+        }
+        Some(format!(
+            "Not balance-checked (statements without printed balances): {}; missing or stopped payments are not reported there.",
+            named.join(", ")
+        ))
+    }
 }
 
 /// Where the bank data ends as of `as_of` and which expected payments fall
@@ -772,7 +868,7 @@ impl DataHorizon {
 pub fn data_horizon(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> DataHorizon {
     let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
     let detection = detect_groups(&group_refs(&upto));
-    horizon_from(&upto, &detection, as_of, cfg, &HashSet::new())
+    horizon_from(&upto, &detection, as_of, cfg, &HashSet::new(), &[])
 }
 
 /// [`data_horizon`] reusing series already detected, under the same
@@ -780,22 +876,25 @@ pub fn data_horizon(txns: &[Transaction], as_of: Date, cfg: &FindingsConfig) -> 
 /// the payments of an account acknowledged as closed are checked against
 /// the store, so they are not counted here. `detection` must be
 /// [`detect_series`](crate::detect_series) of `txns`; when a booking lies
-/// after `as_of`, series are detected again.
+/// after `as_of`, series are detected again. `periods` are the store's
+/// [`UncheckedPeriod`]s (see [`findings_with`]); they are named in
+/// `not_balance_checked`.
 pub fn data_horizon_with(
     txns: &[Transaction],
     detection: &Detection,
     as_of: Date,
     cfg: &FindingsConfig,
     acks: &[Acknowledgement],
+    periods: &[UncheckedPeriod],
 ) -> DataHorizon {
     let acked = acked_ids(acks);
     if txns.iter().any(|t| t.booking_date > as_of) {
         let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
         let detection = detect_groups(&group_refs(&upto));
-        return horizon_from(&upto, &detection, as_of, cfg, &acked);
+        return horizon_from(&upto, &detection, as_of, cfg, &acked, periods);
     }
     let all: Vec<&Transaction> = txns.iter().collect();
-    horizon_from(&all, detection, as_of, cfg, &acked)
+    horizon_from(&all, detection, as_of, cfg, &acked, periods)
 }
 
 fn acked_ids(acks: &[Acknowledgement]) -> HashSet<&str> {
@@ -808,8 +907,9 @@ fn horizon_from(
     as_of: Date,
     cfg: &FindingsConfig,
     acked: &HashSet<&str>,
+    periods: &[UncheckedPeriod],
 ) -> DataHorizon {
-    let mut known = Known::new(upto);
+    let mut known = Known::new(upto, periods);
     let lagging = lagging_accounts(&known, &unchecked_series(&known, detection, as_of, cfg));
     let closed = closed_accounts(&known, &lagging, acked);
     known.closed.extend(closed);
@@ -841,6 +941,21 @@ fn horizon_from(
     let unchecked_since = unchecked.iter().map(|u| u.data_ends).min();
     let unchecked_count = unchecked.len();
     unchecked.truncate(UNCHECKED_LISTED);
+    // Every period up to `as_of`, also one before the history window: the
+    // findings that look further back are suppressed there too.
+    let not_balance_checked = periods
+        .iter()
+        .filter(|p| p.from <= as_of)
+        .map(|p| PeriodNote {
+            account: known
+                .accounts
+                .keys()
+                .find(|a| crate::matching::same_account(a, &p.account))
+                .map_or_else(|| account_label(&p.account), |a| known.label(a)),
+            from: p.from,
+            to: p.to,
+        })
+        .collect();
     let series_ends = detection
         .series
         .iter()
@@ -852,8 +967,33 @@ fn horizon_from(
         unchecked_since,
         unchecked_count,
         unchecked,
+        not_balance_checked,
         series_ends,
     }
+}
+
+/// Leave out what an unchecked period cannot support: a missing payment
+/// (or gap) expected inside a period of the series' account, and a stopped
+/// series whose every missed payment falls inside such periods.
+fn drop_unproven(
+    known: &Known<'_>,
+    s: &Series,
+    periods: &[UncheckedPeriod],
+    list: &mut Vec<Finding>,
+) {
+    let Some(account) = known.account(s) else {
+        return;
+    };
+    let unproven = |d: Date| periods.iter().any(|p| p.covers(account, d));
+    list.retain(|f| match f.kind {
+        FindingKind::MissingPayment => !f.expected_date.is_some_and(unproven),
+        FindingKind::StoppedSeries => {
+            let n = i64::try_from(f.outstanding_count.unwrap_or(0)).unwrap_or(i64::MAX);
+            let first = s.last_slot() + 1;
+            !(first..first.saturating_add(n.min(1000))).all(|k| unproven(slot_expected(s, k)))
+        }
+        _ => true,
+    });
 }
 
 /// [`findings`] reusing series already detected, with the person's
@@ -865,25 +1005,35 @@ fn horizon_from(
 /// The acknowledgements also decide which accounts are closed: once the
 /// `stale_account` finding of an account is acknowledged, the series on it
 /// are checked against the newest booking in the store, so a payment that
-/// really stopped is reported as such. With no acknowledgements the result
-/// equals [`findings`].
+/// really stopped is reported as such. With no acknowledgements and no
+/// periods the result equals [`findings`].
+///
+/// `periods` are the store's periods that are not balance-checked
+/// ([`crate::Store::unchecked_periods`]): bookings inside one move the
+/// horizon of their account and of the store only to the day before it
+/// (what follows is not proven complete, so it is unchecked and counted by
+/// [`data_horizon_with`], or the account is a `stale_account`), and a
+/// missing payment or gap expected inside one, on the account of the
+/// series, is not reported, nor a stopped series all of whose missed
+/// payments fall inside such periods.
 pub fn findings_with(
     txns: &[Transaction],
     detection: &Detection,
     as_of: Date,
     cfg: &FindingsConfig,
     acks: &[Acknowledgement],
+    periods: &[UncheckedPeriod],
 ) -> Vec<Finding> {
     let acked = acked_ids(acks);
     let mut list = if txns.iter().any(|t| t.booking_date > as_of) {
         let upto: Vec<&Transaction> = txns.iter().filter(|t| t.booking_date <= as_of).collect();
         let groups = group_refs(&upto);
         let detection = detect_groups(&groups);
-        findings_from(&upto, &groups, &detection, as_of, cfg, &acked)
+        findings_from(&upto, &groups, &detection, as_of, cfg, &acked, periods)
     } else {
         let all: Vec<&Transaction> = txns.iter().collect();
         let groups = group_refs(&all);
-        findings_from(&all, &groups, detection, as_of, cfg, &acked)
+        findings_from(&all, &groups, detection, as_of, cfg, &acked, periods)
     };
     apply_acknowledgements(&mut list, acks);
     list
@@ -896,19 +1046,23 @@ fn findings_from(
     as_of: Date,
     cfg: &FindingsConfig,
     acked: &HashSet<&str>,
+    periods: &[UncheckedPeriod],
 ) -> Vec<Finding> {
-    let mut known = Known::new(upto);
+    let mut known = Known::new(upto, periods);
     // Stale accounts are found with every creditor series on its account;
     // then the closed ones are measured against the store.
     let open = unchecked_series(&known, detection, as_of, cfg);
     let lagging = lagging_accounts(&known, &open);
     let mut out: Vec<Finding> = Vec::new();
-    stale_accounts(&known, &open, &lagging, &mut out);
+    stale_accounts(&known, &open, &lagging, periods, &mut out);
     let closed = closed_accounts(&known, &lagging, acked);
     known.closed.extend(closed);
     for s in &detection.series {
         let mut list = series_findings(s, as_of, known.horizon(s, as_of).0, cfg);
         note_account_lag(&known, s, as_of, &mut list);
+        if !periods.is_empty() {
+            drop_unproven(&known, s, periods, &mut list);
+        }
         out.extend(list);
     }
     unusual_charges(groups, detection, as_of, cfg, &mut out);
@@ -932,7 +1086,10 @@ pub fn apply_acknowledgements(findings: &mut [Finding], acks: &[Acknowledgement]
 }
 
 fn money(minor: i64, currency: &str) -> String {
-    format!("{} {currency}", format_minor(minor.saturating_abs(), 2))
+    format!(
+        "{} {currency}",
+        crate::amount::format_amount(minor.saturating_abs(), currency)
+    )
 }
 
 fn noun(s: &Series) -> &'static str {
@@ -1809,12 +1966,12 @@ mod tests {
         let cfg = FindingsConfig::default();
         for as_of in ["2026-01-15", "2026-05-25", "2026-09-01", "2027-06-01"] {
             assert_eq!(
-                findings_with(&txns, &detection, date(as_of), &cfg, &[]),
+                findings_with(&txns, &detection, date(as_of), &cfg, &[], &[]),
                 findings(&txns, date(as_of), &cfg),
                 "{as_of}"
             );
             assert_eq!(
-                data_horizon_with(&txns, &detection, date(as_of), &cfg, &[]),
+                data_horizon_with(&txns, &detection, date(as_of), &cfg, &[], &[]),
                 data_horizon(&txns, date(as_of), &cfg),
                 "{as_of}"
             );
@@ -1829,12 +1986,12 @@ mod tests {
         for as_of in ["2025-12-20", "2026-08-01", "2026-12-18", "2027-01-20"] {
             let list = findings(&txns, date(as_of), &cfg);
             assert_eq!(
-                findings_with(&txns, &detection, date(as_of), &cfg, &[]),
+                findings_with(&txns, &detection, date(as_of), &cfg, &[], &[]),
                 list,
                 "{as_of}"
             );
             assert_eq!(
-                data_horizon_with(&txns, &detection, date(as_of), &cfg, &[]),
+                data_horizon_with(&txns, &detection, date(as_of), &cfg, &[], &[]),
                 data_horizon(&txns, date(as_of), &cfg),
                 "{as_of}"
             );
@@ -2506,7 +2663,7 @@ mod tests {
             })
             .unwrap();
         let acks = [ack(&old.id)];
-        let list = findings_with(&txns, &detection, as_of, &cfg, &acks);
+        let list = findings_with(&txns, &detection, as_of, &cfg, &acks, &[]);
         // The account's finding stays, acknowledged; the gym debit that never
         // moved to another account is now reported as stopped, the insurance
         // as missing, and the rent is an alert again without the note.
@@ -2540,7 +2697,7 @@ mod tests {
         );
         assert!(!list.iter().any(|f| f.message.contains("has no data since")));
         // Nothing of that account is unchecked any more.
-        let h = data_horizon_with(&txns, &detection, as_of, &cfg, &acks);
+        let h = data_horizon_with(&txns, &detection, as_of, &cfg, &acks, &[]);
         assert_eq!(h.unchecked_count, 0);
         // A newer export for the account moves its data end: a new finding,
         // and the old acknowledgement no longer closes the account.
@@ -2556,7 +2713,7 @@ mod tests {
             "Altes Konto",
         ));
         let detection = crate::detect_series(&newer);
-        let list = findings_with(&newer, &detection, as_of, &cfg, &acks);
+        let list = findings_with(&newer, &detection, as_of, &cfg, &acks, &[]);
         let stale: Vec<&Finding> = list
             .iter()
             .filter(|f| {
@@ -2576,12 +2733,26 @@ mod tests {
         let mut future = txns.clone();
         future.extend(data_until(&[], "2027-02-01"));
         assert_eq!(
-            findings_with(&future, &crate::detect_series(&future), as_of, &cfg, &acks),
-            findings_with(&txns, &crate::detect_series(&txns), as_of, &cfg, &acks)
+            findings_with(
+                &future,
+                &crate::detect_series(&future),
+                as_of,
+                &cfg,
+                &acks,
+                &[]
+            ),
+            findings_with(&txns, &crate::detect_series(&txns), as_of, &cfg, &acks, &[])
         );
         assert_eq!(
-            data_horizon_with(&future, &crate::detect_series(&future), as_of, &cfg, &acks),
-            data_horizon_with(&txns, &crate::detect_series(&txns), as_of, &cfg, &acks)
+            data_horizon_with(
+                &future,
+                &crate::detect_series(&future),
+                as_of,
+                &cfg,
+                &acks,
+                &[]
+            ),
+            data_horizon_with(&txns, &crate::detect_series(&txns), as_of, &cfg, &acks, &[])
         );
     }
 
@@ -3648,5 +3819,190 @@ mod tests {
         assert_eq!(json["historic"], false);
         assert_eq!(json["initiator"], "creditor");
         assert_eq!(json["dates"][0], "2026-08-20");
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+    use crate::model::TxKind;
+    use crate::testutil::{data_until, date, monthly, refs, series, with_kind};
+
+    fn period(from: &str, to: &str) -> UncheckedPeriod {
+        UncheckedPeriod {
+            account: "9876543210".into(),
+            from: date(from),
+            to: date(to),
+        }
+    }
+
+    fn of(list: &[Finding], kind: FindingKind) -> Vec<&Finding> {
+        list.iter().filter(|f| f.kind == kind).collect()
+    }
+
+    /// A month inside the history read from a statement without balances:
+    /// its missing rent is not reported; outside it, it would be.
+    #[test]
+    fn a_gap_inside_an_unchecked_period_is_not_reported() {
+        let dates = monthly(2026, 1, 1, 12);
+        let mut kept = refs(&dates);
+        kept.retain(|d| !d.starts_with("2026-10"));
+        let txns = with_kind(
+            series(
+                &kept,
+                -95_000,
+                "Vermietung Beispiel",
+                "DE00999900000000000002",
+            ),
+            TxKind::Transfer,
+        );
+        let txns = data_until(&txns, "2026-12-10");
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-12-12");
+        let detection = crate::detect_series(&txns);
+        let plain = findings_with(&txns, &detection, as_of, &cfg, &[], &[]);
+        assert!(
+            of(&plain, FindingKind::MissingPayment)
+                .iter()
+                .any(|f| f.expected_date.is_some_and(|d| d.month() == 10)),
+            "{plain:#?}"
+        );
+        let october = [period("2026-10-01", "2026-10-31")];
+        let list = findings_with(&txns, &detection, as_of, &cfg, &[], &october);
+        assert!(
+            of(&list, FindingKind::MissingPayment).is_empty(),
+            "{list:#?}"
+        );
+        // The rest is unchanged.
+        let others = |l: &[Finding]| -> Vec<String> {
+            l.iter()
+                .filter(|f| f.kind != FindingKind::MissingPayment)
+                .map(|f| f.id.clone())
+                .collect()
+        };
+        assert_eq!(others(&list), others(&plain));
+        // Another account's period changes nothing.
+        let elsewhere = [UncheckedPeriod {
+            account: "1111222233".into(),
+            ..october[0].clone()
+        }];
+        assert_eq!(
+            findings_with(&txns, &detection, as_of, &cfg, &[], &elsewhere),
+            plain
+        );
+        // The horizon names the period.
+        let h = data_horizon_with(&txns, &detection, as_of, &cfg, &[], &october);
+        assert_eq!(h.not_balance_checked.len(), 1);
+        assert_eq!(h.not_balance_checked[0].account, "ending 3210");
+        assert_eq!(
+            h.line().unwrap_or_default(),
+            "Not balance-checked (statements without printed balances): ending 3210 2026-10-01 to 2026-10-31; missing or stopped payments are not reported there."
+        );
+        // A period long before the history window is named too.
+        let old = [period("2019-01-01", "2019-01-31")];
+        let h = data_horizon_with(&txns, &detection, as_of, &cfg, &[], &old);
+        assert_eq!(h.not_balance_checked.len(), 1);
+        assert_eq!(h.not_balance_checked[0].from.to_string(), "2019-01-01");
+        let plain_h = data_horizon_with(&txns, &detection, as_of, &cfg, &[], &[]);
+        assert!(plain_h.not_balance_checked.is_empty());
+        assert!(
+            serde_json::to_value(&plain_h)
+                .unwrap()
+                .get("not_balance_checked")
+                .is_none()
+        );
+    }
+
+    /// The data of the account ends with a statement without balances: what
+    /// is due inside it cannot be checked, so the debit is not reported as
+    /// stopped, and the horizon counts it as unchecked.
+    #[test]
+    fn an_unchecked_tail_ends_the_horizon_before_it() {
+        let dates = monthly(2026, 1, 5, 9);
+        let txns = series(
+            &refs(&dates),
+            -2_400,
+            "Beispiel Turnhalle e.V.",
+            "DE00454500000000000045",
+        );
+        let txns = data_until(&txns, "2026-12-01");
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-12-18");
+        let detection = crate::detect_series(&txns);
+        let plain = findings_with(&txns, &detection, as_of, &cfg, &[], &[]);
+        assert_eq!(
+            of(&plain, FindingKind::StoppedSeries).len(),
+            1,
+            "{plain:#?}"
+        );
+        let tail = [period("2026-10-01", "2026-12-15")];
+        let list = findings_with(&txns, &detection, as_of, &cfg, &[], &tail);
+        assert!(
+            of(&list, FindingKind::StoppedSeries).is_empty(),
+            "{list:#?}"
+        );
+        assert!(
+            of(&list, FindingKind::MissingPayment).is_empty(),
+            "{list:#?}"
+        );
+        let h = data_horizon_with(&txns, &detection, as_of, &cfg, &[], &tail);
+        assert_eq!(h.data_ends, Some(date("2026-09-30")));
+        assert!(h.unchecked_count >= 2, "{h:#?}");
+        let line = h.line().unwrap_or_default();
+        assert!(line.starts_with("bank data ends 2026-09-30;"), "{line}");
+        assert!(line.contains("Not balance-checked"), "{line}");
+    }
+
+    #[test]
+    fn periods_cover_dates_of_their_account() {
+        let p = period("2026-10-01", "2026-10-31");
+        assert!(p.covers("9876543210", date("2026-10-01")));
+        assert!(p.covers("DE00100000009876543210", date("2026-10-31")));
+        assert!(!p.covers("9876543210", date("2026-11-01")));
+        assert!(!p.covers("1111222233", date("2026-10-05")));
+        assert_eq!(masked_account("DE00100000009876543210"), "ending 3210");
+    }
+
+    /// An account that lags because its newest data is unchecked says so.
+    #[test]
+    fn a_stale_account_with_unchecked_bookings_says_balance_checked() {
+        let dates = monthly(2026, 1, 5, 9);
+        let mut txns = series(
+            &refs(&dates),
+            -2_400,
+            "Beispiel Turnhalle e.V.",
+            "DE00454500000000000045",
+        );
+        txns.push(crate::testutil::tx(
+            "2026-11-20",
+            -100,
+            "Unchecked Laden",
+            None,
+            "x",
+        ));
+        let mut other = data_until(&[], "2026-12-15");
+        other[0].account = "5555666677".into();
+        txns.extend(other);
+        let cfg = FindingsConfig::default();
+        let as_of = date("2026-12-18");
+        let detection = crate::detect_series(&txns);
+        let plain = findings_with(&txns, &detection, as_of, &cfg, &[], &[]);
+        let tail = [period("2026-10-01", "2026-11-30")];
+        let list = findings_with(&txns, &detection, as_of, &cfg, &[], &tail);
+        let stale = of(&list, FindingKind::StaleAccount);
+        assert_eq!(stale.len(), 1, "{list:#?}");
+        assert!(
+            stale[0]
+                .message
+                .starts_with("account ending 3210: no balance-checked bookings since 2026-09-30;"),
+            "{}",
+            stale[0].message
+        );
+        assert!(
+            of(&plain, FindingKind::StaleAccount)
+                .iter()
+                .all(|f| f.message.contains(": no bookings since")),
+            "{plain:#?}"
+        );
     }
 }

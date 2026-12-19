@@ -18,6 +18,7 @@
 //!
 //! Nothing but protocol messages is written to stdout.
 
+mod bank_tools;
 mod card;
 #[cfg(test)]
 mod card_cases;
@@ -34,6 +35,11 @@ mod sessions;
 mod text;
 mod tools;
 
+pub use bank_tools::{
+    in_inbox, migrate_entry, migration_of, render_accepted, render_booking, render_probe,
+    render_profile_check, render_running, render_statement_check, render_status, render_written,
+    reserved_path_problem,
+};
 pub use context::{
     BankCache, Ctx, DEFAULT_RUN_LIMIT, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
     ToolProfile,
