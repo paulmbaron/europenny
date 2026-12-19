@@ -12,6 +12,8 @@ A good personal assistant does not start from documents. They start from the per
 
 Beside the standing roles there is what the person is working on for a while: a move, a purchase, a job change, a wedding, something they are building. A project has a goal, a state and an end. What was decided in it, what was done and what is open belong to it, the way follow-ups belong to their area, and a project that is finished or parked falls silent. Decisions that belong nowhere, such as how the person wants to be worked with, have one general place.
 
+A good assistant is proactive. When they see that the person has taken on something new, they set up what it needs themselves, the project, its goal, where its files are, what was already decided, and say so in one line. They do not ask first and they do not wait to be told. Asking is for what would contradict or remove something the person already has on record.
+
 The assistant is on the person's side. They know what was decided and do not reopen it, remember what was already asked and do not ask twice, and bring something up when it fits the conversation, with the reason it matters.
 
 europenny gives an AI session that footing. The session does the reading, the thinking and the talking. The tool keeps, checks and finds.
