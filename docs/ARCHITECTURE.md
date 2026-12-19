@@ -59,6 +59,7 @@ The tool holds no model provider and no key. A scheduled run without a person is
 | `europenny-cli` | M1 | The `europenny` binary |
 | `europenny-mcp` | M2 | MCP server over facts, subjects and books |
 | `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; an unattended run is a headless session against the unattended profile |
+| `europenny-sessions` | D1 | Register chat sessions (hook spool, sweep), read transcripts line by line, check and store session notes; decisions with quotes, proposals, area logs (`docs/SESSIONS.md`) |
 | `europenny-mail` | later, if needed | Mail connectors that drop attachments into the inbox and sort out noise by rule (sender, headers). Not built; decided when a user needs it |
 | `europenny-pack-de` | M4 | German pack |
 

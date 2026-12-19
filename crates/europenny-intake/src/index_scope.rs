@@ -136,7 +136,7 @@ pub const TODO_STAMP_MAX_BYTES: u64 = 256 * 1024;
 /// offline, recall-on-open or recall-on-data-access attributes: a cloud
 /// placeholder that reading would download). False where that cannot be
 /// told; the size limit decides there.
-pub(crate) fn not_local(meta: &std::fs::Metadata) -> bool {
+pub fn not_local(meta: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;

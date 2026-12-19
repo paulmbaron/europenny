@@ -1,0 +1,1682 @@
+//! Registering sessions: the spool a hook writes to, the queue the sweep
+//! folds it into, and the transcript roots the sweep lists.
+//!
+//! `mark` takes no lock and reads no transcript: it writes one small spool
+//! file with exclusive create and ends. Everything else runs under the
+//! data folder's write lock: the sweep folds the spool into the queue,
+//! lists the configured roots for transcripts the hook missed and takes a
+//! short look at new ones; a note folds the spool too before it acts.
+//! Reading tools fold the spool in memory and write nothing.
+
+use std::path::{Path, PathBuf};
+
+use europenny_intake::{JournalEntry, JournalLock};
+use serde::{Deserialize, Serialize};
+
+use crate::error::{SessionError, io_err};
+use crate::names::{root_problem, session_id_problem, transcript_path_problem};
+use crate::transcript::{Probe, probe};
+
+/// The folder below `_europenny` that holds everything of this crate.
+pub const SESSIONS_DIR: &str = "sessions";
+/// The queue, relative to the data folder.
+pub const QUEUE_FILE: &str = "_europenny/sessions/queue.jsonl";
+const QUEUE_NAME: &str = "queue.jsonl";
+const SPOOL_DIR: &str = "spool";
+/// The environment variable a reading run sets: `session mark` and
+/// `session sweep` then do nothing.
+pub const RUN_ENV: &str = "EUROPENNY_SESSION_RUN";
+/// The most bytes of hook input `mark` reads.
+pub const MAX_HOOK_INPUT: usize = 64 * 1024;
+/// The most bytes the sweep reads of one new transcript to decide whether
+/// it is one at all.
+const PROBE_BYTES: u64 = 4 * 1024 * 1024;
+/// The most bytes one sweep reads for such looks in all.
+const PROBE_TOTAL: u64 = 64 * 1024 * 1024;
+/// The largest spool file read.
+const MAX_SPOOL_BYTES: u64 = 64 * 1024;
+
+/// Where a registered session stands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    /// Registered, not read yet (or grown since it was read).
+    New,
+    /// A session noted it.
+    Read,
+    /// It cannot be read as a transcript: `reason` says why.
+    Unreadable,
+    /// The transcript is no longer at its path.
+    Gone,
+    /// The reading run's own session: never queued for reading.
+    Own,
+    /// A hook named a transcript outside the configured roots: never read.
+    Refused,
+}
+
+impl State {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            State::New => "new",
+            State::Read => "read",
+            State::Unreadable => "unreadable",
+            State::Gone => "gone",
+            State::Own => "own",
+            State::Refused => "refused",
+        }
+    }
+
+    /// New or unreadable: a place where the record may be behind.
+    pub fn is_unread(self) -> bool {
+        matches!(self, State::New | State::Unreadable)
+    }
+}
+
+/// One line of the queue.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct QueueEntry {
+    pub session_id: String,
+    /// The transcript path as the hook or the sweep gave it.
+    pub transcript: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// When it was first registered.
+    pub first_seen: String,
+    /// When a hook or the sweep last registered it.
+    pub last_marked: String,
+    /// Size of the transcript when last registered.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+    /// Modification time of the transcript then (RFC 3339, UTC).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified: Option<String>,
+    /// Size and time in one: what a note is bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<String>,
+    pub state: State,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    /// When a session last noted it; kept when it goes back to new.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted: Option<String>,
+    /// The stamp that note was bound to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noted_stamp: Option<String>,
+    /// The stamp the sweep last looked at.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probed: Option<String>,
+    /// `hook`, `sweep` or `note`: who registered it first.
+    pub source: String,
+}
+
+/// Size and time of a transcript as stat gives them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stat {
+    pub size: u64,
+    pub modified: Option<String>,
+    /// `<size>-<seconds>.<nanoseconds>`.
+    pub stamp: String,
+}
+
+/// The stat of a regular file, not following a link; `None` for anything
+/// else or when it cannot be read.
+pub fn stat(path: &Path) -> Option<Stat> {
+    let m = std::fs::symlink_metadata(path).ok()?;
+    (m.is_file() && !m.file_type().is_symlink()).then(|| stat_of(&m))
+}
+
+/// The stat of metadata already read.
+pub fn stat_of(m: &std::fs::Metadata) -> Stat {
+    let t = m.modified().ok();
+    let since = t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+    Stat {
+        size: m.len(),
+        modified: t.map(|t| {
+            chrono::DateTime::<chrono::Utc>::from(t)
+                .format("%Y-%m-%dT%H:%M:%SZ")
+                .to_string()
+        }),
+        stamp: match since {
+            Some(d) => format!("{}-{}.{:09}", m.len(), d.as_secs(), d.subsec_nanos()),
+            None => format!("{}-0", m.len()),
+        },
+    }
+}
+
+/// What a hook wrote: one registration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SpoolMark {
+    pub session_id: String,
+    pub transcript: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub event: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    pub marked: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub modified: Option<String>,
+    #[serde(default)]
+    pub stamp: Option<String>,
+    /// Written while `EUROPENNY_SESSION_RUN` was set: the reading run's own
+    /// session, registered as `own` and never queued for reading.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// Why the transcript is not registered for reading (a path outside
+    /// the configured roots). Such a transcript is never read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refused: Option<String>,
+}
+
+/// The time format of the queue: sorts as text.
+pub fn now_text() -> String {
+    chrono::Utc::now()
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string()
+}
+
+/// The registration in a hook's JSON (`session_id`, `transcript_path`,
+/// `cwd`, `hook_event_name`, `reason`; unknown fields ignored), or why it
+/// is not one. A pure decision on the bytes.
+pub fn parse_hook_input(input: &[u8], now: &str) -> Result<SpoolMark, String> {
+    if input.len() > MAX_HOOK_INPUT {
+        return Err(format!(
+            "the hook input is longer than {MAX_HOOK_INPUT} bytes"
+        ));
+    }
+    let v: serde_json::Value =
+        serde_json::from_slice(input).map_err(|e| format!("the hook input is not JSON: {e}"))?;
+    let obj = v.as_object().ok_or("the hook input is not a JSON object")?;
+    let text = |k: &str| {
+        obj.get(k).and_then(serde_json::Value::as_str).map(|s| {
+            europenny_facts::one_line(s)
+                .chars()
+                .take(200)
+                .collect::<String>()
+        })
+    };
+    let raw = |k: &str| {
+        obj.get(k)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    let id = raw("session_id").ok_or("the hook input has no session_id")?;
+    if let Some(p) = session_id_problem(&id) {
+        return Err(p);
+    }
+    let path = raw("transcript_path").ok_or("the hook input has no transcript_path")?;
+    if let Some(p) = transcript_path_problem(&path) {
+        return Err(p);
+    }
+    Ok(SpoolMark {
+        session_id: id,
+        transcript: path,
+        cwd: raw("cwd").filter(|c| !c.chars().any(char::is_control)),
+        event: text("hook_event_name"),
+        reason: text("reason"),
+        marked: now.to_string(),
+        size: None,
+        modified: None,
+        stamp: None,
+        own: false,
+        refused: None,
+    })
+}
+
+/// True when `path` lies below one of `roots`, compared component by
+/// component (case-insensitively on Windows), without touching the disk.
+/// A path with `.` or `..` components is never below a root. A pure
+/// decision on strings.
+pub fn below_root(path: &str, roots: &[String]) -> bool {
+    use std::path::Component;
+    let comps = |p: &str| -> Option<Vec<String>> {
+        let mut out = Vec::new();
+        for c in Path::new(p).components() {
+            match c {
+                Component::CurDir | Component::ParentDir => return None,
+                Component::RootDir => out.push("/".to_string()),
+                Component::Prefix(x) => out.push(x.as_os_str().to_string_lossy().into_owned()),
+                Component::Normal(x) => out.push(x.to_string_lossy().into_owned()),
+            }
+        }
+        Some(out)
+    };
+    let same = |a: &str, b: &str| {
+        if cfg!(windows) {
+            a.eq_ignore_ascii_case(b)
+        } else {
+            a == b
+        }
+    };
+    let Some(p) = comps(path) else {
+        return false;
+    };
+    roots.iter().any(|r| {
+        root_problem(r).is_none()
+            && comps(r).is_some_and(|rc| {
+                !rc.is_empty() && p.len() > rc.len() && rc.iter().zip(&p).all(|(a, b)| same(a, b))
+            })
+    })
+}
+
+/// The first link (a symbolic link or a junction) on the way from the
+/// root that holds `path` down to `path`, the root included; `None` when
+/// there is none or `path` is below no root. Stops at the first part that
+/// does not exist.
+pub fn link_on_the_way(path: &str, roots: &[String]) -> Option<String> {
+    let root = roots
+        .iter()
+        .filter(|r| below_root(path, std::slice::from_ref(*r)))
+        .max_by_key(|r| Path::new(r.as_str()).components().count())?;
+    let depth = Path::new(root.as_str()).components().count();
+    let mut cur = PathBuf::new();
+    for (i, c) in Path::new(path).components().enumerate() {
+        cur.push(c.as_os_str());
+        if i + 1 < depth {
+            continue;
+        }
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.file_type().is_symlink() => return Some(europenny_intake::shown(&cur)),
+            Ok(_) => {}
+            Err(_) => return None,
+        }
+    }
+    None
+}
+
+/// Register a session from a hook's JSON: one spool file, written under a
+/// temporary name and renamed into place, so a sweep never sees it half
+/// written and nothing existing is ever written. Takes no lock and reads
+/// no transcript (only its size and time, and only below a configured
+/// root: another path is recorded as refused and never looked at). With
+/// `own` (the reading run's variable is set) the session is registered as
+/// the reading run's own. The spool file written.
+pub fn mark(data_dir: &Path, input: &[u8], now: &str, own: bool) -> Result<PathBuf, SessionError> {
+    let mut m = parse_hook_input(input, now).map_err(SessionError::refused)?;
+    if !data_dir.is_dir() {
+        return Err(SessionError::DataNotFound(europenny_intake::shown(
+            data_dir,
+        )));
+    }
+    m.own = own;
+    if !own {
+        match sessions_config(data_dir) {
+            Ok(c) if below_root(&m.transcript, &c.roots) => {
+                if let Some(l) = link_on_the_way(&m.transcript, &c.roots) {
+                    m.refused = Some(format!(
+                        "the transcript path passes through a link ({l}), which may lead outside the transcript root; it is not read"
+                    ));
+                } else if let Some(s) = stat(Path::new(&m.transcript)) {
+                    m.size = Some(s.size);
+                    m.modified = s.modified;
+                    m.stamp = Some(s.stamp);
+                }
+            }
+            Ok(c) if c.roots.is_empty() => {
+                m.refused = Some(
+                    "no transcript root is configured ([sessions] roots in _europenny/europenny.toml); the transcript is not read".into(),
+                );
+            }
+            Ok(_) => {
+                m.refused = Some(
+                    "the transcript path is not below a configured transcript root; it is not read"
+                        .into(),
+                );
+            }
+            Err(e) => {
+                m.refused = Some(format!(
+                    "the settings cannot be read ({e}); the transcript is not read"
+                ));
+            }
+        }
+    }
+    let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR, SPOOL_DIR])
+        .map_err(SessionError::refused)?;
+    let bytes = serde_json::to_vec(&m).map_err(|e| SessionError::refused(e.to_string()))?;
+    write_new(&dir, &m.session_id, &bytes)
+}
+
+/// The prefix of a spool file still being written.
+pub const SPOOL_TMP_PREFIX: &str = ".tmp-";
+/// How long a temporary spool file is left alone as one being written.
+const SPOOL_TMP_GRACE: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Write `bytes` as a new spool file in `dir`: first under a temporary name
+/// made with exclusive create, then renamed to a fresh final name that does
+/// not exist. A name that exists (a link included) is never opened.
+fn write_new(dir: &Path, id: &str, bytes: &[u8]) -> Result<PathBuf, SessionError> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let short: String = id.chars().take(36).collect();
+    for _ in 0..16 {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{nanos}-{}-{n}-{short}.json", std::process::id());
+        let tmp = dir.join(format!("{SPOOL_TMP_PREFIX}{name}"));
+        let path = dir.join(&name);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(mut f) => {
+                let r = f.write_all(bytes).and_then(|()| f.sync_all());
+                drop(f);
+                let r = r.and_then(|()| {
+                    if std::fs::symlink_metadata(&path).is_ok() {
+                        Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists))
+                    } else {
+                        std::fs::rename(&tmp, &path)
+                    }
+                });
+                if let Err(e) = r {
+                    let _ = std::fs::remove_file(&tmp);
+                    return Err(io_err(&path)(e));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io_err(&tmp)(e)),
+        }
+    }
+    Err(SessionError::refused(
+        "no free spool file name after 16 tries",
+    ))
+}
+
+/// The queue as read: its entries and the lines that did not parse (kept
+/// as they are when the queue is written again, and reported).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueFile {
+    pub entries: Vec<QueueEntry>,
+    pub bad_lines: Vec<String>,
+}
+
+/// A plain file's text below the tool folder: `None` when missing; a link
+/// is refused.
+pub(crate) fn read_own_file(path: &Path) -> Result<Option<String>, SessionError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(io_err(path)(e)),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+            return Err(SessionError::refused(format!(
+                "{} is a link or not a regular file; it is not read",
+                europenny_intake::shown(path)
+            )));
+        }
+        Ok(_) => {}
+    }
+    std::fs::read_to_string(path)
+        .map(Some)
+        .map_err(io_err(path))
+}
+
+fn queue_path(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("_europenny")
+        .join(SESSIONS_DIR)
+        .join(QUEUE_NAME)
+}
+
+/// Read the queue; a missing queue is empty.
+pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
+    let mut q = QueueFile::default();
+    let Some(text) = read_own_file(&queue_path(data_dir))? else {
+        return Ok(q);
+    };
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        match serde_json::from_str::<QueueEntry>(line) {
+            Ok(e) if session_id_problem(&e.session_id).is_none() => q.entries.push(e),
+            _ => q.bad_lines.push(line.to_string()),
+        }
+    }
+    Ok(q)
+}
+
+/// The queue as text, one line per entry, then the lines kept as they were.
+fn queue_text(q: &QueueFile) -> Result<String, SessionError> {
+    let mut s = String::new();
+    for e in &q.entries {
+        s.push_str(&serde_json::to_string(e).map_err(|e| SessionError::refused(e.to_string()))?);
+        s.push('\n');
+    }
+    for l in &q.bad_lines {
+        s.push_str(l);
+        s.push('\n');
+    }
+    Ok(s)
+}
+
+/// The spool as read: the marks with their file names, the names of files
+/// that are not marks (moved to `spool/bad/` by the next write), the
+/// files still being written and the entries left alone (links, folders).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Spool {
+    pub marks: Vec<(String, SpoolMark)>,
+    pub bad: Vec<String>,
+    /// Temporary files younger than a minute: a mark being written.
+    pub in_progress: usize,
+    /// Links and folders in the spool: never read, moved or removed.
+    pub left: usize,
+}
+
+/// The folder below `_europenny/sessions/spool` that bad files go to.
+pub const SPOOL_BAD_DIR: &str = "bad";
+
+fn spool_dir(data_dir: &Path) -> PathBuf {
+    data_dir
+        .join("_europenny")
+        .join(SESSIONS_DIR)
+        .join(SPOOL_DIR)
+}
+
+/// The entries of the spool folder (names only), without reading any:
+/// what the overview counts. A missing folder is empty; the `bad` folder
+/// and temporary files are not counted.
+pub fn spool_waiting(data_dir: &Path) -> usize {
+    std::fs::read_dir(spool_dir(data_dir)).map_or(0, |rd| {
+        rd.filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name();
+                let n = n.to_string_lossy();
+                n != SPOOL_BAD_DIR && !n.starts_with(SPOOL_TMP_PREFIX)
+            })
+            .count()
+    })
+}
+
+/// Read the spool folder; a missing one is empty. Links and folders in it
+/// are left alone and counted; a temporary file younger than a minute is a
+/// mark being written and is left alone too.
+pub fn read_spool(data_dir: &Path) -> Result<Spool, SessionError> {
+    let dir = spool_dir(data_dir);
+    let mut s = Spool::default();
+    match std::fs::symlink_metadata(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(s),
+        Err(e) => return Err(io_err(&dir)(e)),
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            return Err(SessionError::refused(format!(
+                "{} is a link or not a folder; it is not read",
+                europenny_intake::shown(&dir)
+            )));
+        }
+        Ok(_) => {}
+    }
+    let mut names: Vec<(String, PathBuf)> = std::fs::read_dir(&dir)
+        .map_err(io_err(&dir))?
+        .filter_map(Result::ok)
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path()))
+        .collect();
+    names.sort();
+    for (name, path) in names {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            if name != SPOOL_BAD_DIR {
+                s.left += 1;
+            }
+            continue;
+        }
+        if name.starts_with(SPOOL_TMP_PREFIX) {
+            let young = tmp_is_young(meta.modified().ok(), std::time::SystemTime::now());
+            if young {
+                s.in_progress += 1;
+            } else {
+                s.bad.push(name);
+            }
+            continue;
+        }
+        let mark = (meta.len() <= MAX_SPOOL_BYTES)
+            .then(|| std::fs::read(&path).ok())
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<SpoolMark>(&b).ok())
+            .filter(|m| {
+                session_id_problem(&m.session_id).is_none()
+                    && transcript_path_problem(&m.transcript).is_none()
+            });
+        match mark {
+            Some(m) if name.ends_with(".json") => s.marks.push((name, m)),
+            _ => s.bad.push(name),
+        }
+    }
+    Ok(s)
+}
+
+/// What registering a transcript changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Registered {
+    None,
+    Added,
+    /// Known, with a new size or time.
+    Updated,
+    /// It was read, unreadable or gone and has changed: new again.
+    BackToNew,
+}
+
+/// Register `id` at `transcript` with what stat said, at `when`, by
+/// `source`. A pure decision on the entries: a new id is added as new; a
+/// known one takes the newer size and time, and goes back to new when it
+/// was read, unreadable or gone (a read session keeps its earlier note).
+/// The reading run's own session stays its own. An older registration
+/// (a smaller size) changes nothing but the time.
+#[allow(clippy::too_many_arguments)]
+pub fn register(
+    entries: &mut Vec<QueueEntry>,
+    id: &str,
+    transcript: &str,
+    cwd: Option<&str>,
+    st: Option<&Stat>,
+    when: &str,
+    source: &str,
+) -> Registered {
+    let Some(e) = entries.iter_mut().find(|e| e.session_id == id) else {
+        entries.push(QueueEntry {
+            session_id: id.to_string(),
+            transcript: transcript.to_string(),
+            cwd: cwd.map(str::to_string),
+            first_seen: when.to_string(),
+            last_marked: when.to_string(),
+            size: st.map(|s| s.size),
+            modified: st.and_then(|s| s.modified.clone()),
+            stamp: st.map(|s| s.stamp.clone()),
+            state: State::New,
+            reason: None,
+            noted: None,
+            noted_stamp: None,
+            probed: None,
+            source: source.to_string(),
+        });
+        return Registered::Added;
+    };
+    if when > e.last_marked.as_str() {
+        e.last_marked = when.to_string();
+    }
+    if e.cwd.is_none() {
+        e.cwd = cwd.map(str::to_string);
+    }
+    if e.state == State::Own {
+        return Registered::None;
+    }
+    let Some(s) = st else {
+        return Registered::None;
+    };
+    let older = e.size.is_some_and(|old| s.size < old);
+    if older || e.stamp.as_deref() == Some(s.stamp.as_str()) {
+        return Registered::None;
+    }
+    e.transcript = transcript.to_string();
+    e.size = Some(s.size);
+    e.modified.clone_from(&s.modified);
+    e.stamp = Some(s.stamp.clone());
+    if matches!(
+        e.state,
+        State::Read | State::Unreadable | State::Gone | State::Refused
+    ) {
+        e.state = State::New;
+        e.reason = None;
+        Registered::BackToNew
+    } else {
+        Registered::Updated
+    }
+}
+
+/// Fold spool marks into the entries, oldest mark first. A mark of the
+/// reading run makes its session `own`; a refused mark registers the
+/// session as `refused` unless it is known otherwise.
+fn fold(entries: &mut Vec<QueueEntry>, marks: &[(String, SpoolMark)]) -> usize {
+    let mut sorted: Vec<&SpoolMark> = marks.iter().map(|(_, m)| m).collect();
+    sorted.sort_by(|a, b| a.marked.cmp(&b.marked));
+    let mut changed = 0;
+    for m in sorted {
+        let st = match (m.size, &m.stamp, &m.refused, m.own) {
+            (Some(size), Some(stamp), None, false) => Some(Stat {
+                size,
+                modified: m.modified.clone(),
+                stamp: stamp.clone(),
+            }),
+            _ => None,
+        };
+        let c = register(
+            entries,
+            &m.session_id,
+            &m.transcript,
+            m.cwd.as_deref(),
+            st.as_ref(),
+            &m.marked,
+            "hook",
+        );
+        if c != Registered::None {
+            changed += 1;
+        }
+        let Some(e) = entries.iter_mut().find(|e| e.session_id == m.session_id) else {
+            continue;
+        };
+        if m.own && e.state != State::Own {
+            e.state = State::Own;
+            e.reason = Some("the reading run's own session (EUROPENNY_SESSION_RUN was set)".into());
+            changed += 1;
+        } else if let Some(r) = &m.refused
+            && e.stamp.is_none()
+            && matches!(e.state, State::New | State::Unreadable)
+        {
+            e.state = State::Refused;
+            e.reason = Some(r.clone());
+            changed += 1;
+        }
+    }
+    changed
+}
+
+/// The queue with the spool folded in, in memory: what reading tools show.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct QueueView {
+    pub entries: Vec<QueueEntry>,
+    /// Marks in the spool that no sweep has folded yet.
+    pub pending_marks: usize,
+    pub bad_lines: usize,
+    /// Spool files that are not marks (moved to `spool/bad/` by the next
+    /// write), and links or folders left in the spool.
+    pub bad_spool: usize,
+    /// Marks still being written.
+    pub in_progress: usize,
+    /// Files in `spool/bad/`: kept for a look, never read again.
+    pub bad_kept: usize,
+}
+
+impl QueueView {
+    pub fn find(&self, id: &str) -> Option<&QueueEntry> {
+        self.entries.iter().find(|e| e.session_id == id)
+    }
+
+    fn with_state(&self, s: State) -> Vec<&QueueEntry> {
+        let mut v: Vec<&QueueEntry> = self.entries.iter().filter(|e| e.state == s).collect();
+        v.sort_by(|a, b| newest(b).cmp(newest(a)));
+        v
+    }
+
+    /// Sessions not yet read (new or unreadable), newest first.
+    pub fn unread(&self) -> Vec<&QueueEntry> {
+        let mut v: Vec<&QueueEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.state.is_unread())
+            .collect();
+        v.sort_by(|a, b| newest(b).cmp(newest(a)));
+        v
+    }
+
+    /// Sessions whose transcript is gone, newest first.
+    pub fn gone(&self) -> Vec<&QueueEntry> {
+        self.with_state(State::Gone)
+    }
+
+    /// Sessions a hook named outside the configured roots, newest first.
+    pub fn refused(&self) -> Vec<&QueueEntry> {
+        self.with_state(State::Refused)
+    }
+
+    /// How many are read.
+    pub fn read_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| e.state == State::Read)
+            .count()
+    }
+
+    /// The counts every coverage line is made of.
+    pub fn coverage(&self, roots: usize) -> Coverage {
+        let unread = self.unread();
+        Coverage {
+            registered: self.entries.len(),
+            unread: unread.len(),
+            unread_since: unread.iter().map(|e| newest(e).to_string()).min(),
+            gone_unread: gone_unread(&self.entries),
+            refused: self.refused().len(),
+            waiting: self.pending_marks,
+            roots,
+        }
+    }
+
+    /// The unread count and the date of the oldest unread one; `None` when
+    /// nothing is unread.
+    pub fn unread_line(&self) -> Option<String> {
+        self.coverage(1).unread_line()
+    }
+}
+
+/// True when a temporary spool file may still be being written: its time
+/// is known, not in the future, and less than [`SPOOL_TMP_GRACE`] ago. A
+/// pure decision.
+pub fn tmp_is_young(modified: Option<std::time::SystemTime>, now: std::time::SystemTime) -> bool {
+    modified
+        .and_then(|t| now.duration_since(t).ok())
+        .is_some_and(|age| age < SPOOL_TMP_GRACE)
+}
+
+/// True when a session went away before a note read all of it: never
+/// noted, or grown since its note.
+pub fn gone_before_read(e: &QueueEntry) -> bool {
+    e.state == State::Gone && (e.noted.is_none() || e.noted_stamp != e.stamp)
+}
+
+/// Sessions whose transcript went away before any note read them.
+fn gone_unread(entries: &[QueueEntry]) -> usize {
+    entries.iter().filter(|e| gone_before_read(e)).count()
+}
+
+/// Where the record of chats may be behind: the counts behind the lines of
+/// `overview`, `decisions` and `session_queue`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct Coverage {
+    /// Sessions in the queue.
+    pub registered: usize,
+    /// Not yet read (new or unreadable).
+    pub unread: usize,
+    pub unread_since: Option<String>,
+    /// Gone before any note read them: what they held is not in the record.
+    pub gone_unread: usize,
+    /// Named by a hook outside the configured roots: never read.
+    pub refused: usize,
+    /// Registrations in the spool waiting for a sweep.
+    pub waiting: usize,
+    /// Transcript roots configured.
+    pub roots: usize,
+}
+
+impl Coverage {
+    /// The line about unread sessions, or `None`.
+    pub fn unread_line(&self) -> Option<String> {
+        let oldest = self.unread_since.as_deref()?;
+        (self.unread > 0).then(|| {
+            format!(
+                "sessions: {} registered and not yet read, the oldest from {}; the record may be behind there - see session_queue",
+                self.unread,
+                oldest.get(..10).unwrap_or(oldest)
+            )
+        })
+    }
+
+    /// Every line worth saying, in a fixed order; empty when every
+    /// registered session is read and nothing is waiting.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.registered == 0 && self.waiting == 0 {
+            out.push(if self.roots == 0 {
+                "sessions: no session is registered: no hook has reported and no transcript root is configured, so decisions from chats are not being collected".to_string()
+            } else {
+                format!(
+                    "sessions: no session is registered yet; {} transcript root(s) configured, run europenny session sweep",
+                    self.roots
+                )
+            });
+        }
+        out.extend(self.unread_line());
+        if self.gone_unread > 0 {
+            out.push(format!(
+                "sessions: {} gone before they were read; what they held is not in the record",
+                self.gone_unread
+            ));
+        }
+        if self.refused > 0 {
+            out.push(format!(
+                "sessions: {} named by a hook outside the transcript roots, not read - see session_queue",
+                self.refused
+            ));
+        }
+        if self.waiting > 0 {
+            out.push(format!(
+                "sessions: {} registrations waiting for a sweep",
+                self.waiting
+            ));
+        }
+        out
+    }
+}
+
+/// The coverage without reading the spool's files: the queue, the number
+/// of spool entries and the configured roots. What `overview` uses on
+/// every call.
+pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
+    if !data_dir.is_dir() {
+        return Err(SessionError::DataNotFound(europenny_intake::shown(
+            data_dir,
+        )));
+    }
+    let q = read_queue(data_dir)?;
+    let roots = sessions_config(data_dir).map_or(0, |c| c.roots.len());
+    let view = QueueView {
+        entries: q.entries,
+        pending_marks: spool_waiting(data_dir),
+        ..QueueView::default()
+    };
+    Ok(view.coverage(roots))
+}
+
+/// The time a session is sorted by: its transcript's time, else when it
+/// was last registered.
+pub fn newest(e: &QueueEntry) -> &str {
+    e.modified.as_deref().unwrap_or(&e.last_marked)
+}
+
+fn bad_kept(data_dir: &Path) -> usize {
+    std::fs::read_dir(spool_dir(data_dir).join(SPOOL_BAD_DIR)).map_or(0, |rd| rd.count())
+}
+
+/// The queue with the spool folded in, without writing anything.
+pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
+    if !data_dir.is_dir() {
+        return Err(SessionError::DataNotFound(europenny_intake::shown(
+            data_dir,
+        )));
+    }
+    let q = read_queue(data_dir)?;
+    let spool = read_spool(data_dir)?;
+    let mut entries = q.entries;
+    fold(&mut entries, &spool.marks);
+    Ok(QueueView {
+        entries,
+        pending_marks: spool.marks.len(),
+        bad_lines: q.bad_lines.len(),
+        bad_spool: spool.bad.len() + spool.left,
+        in_progress: spool.in_progress,
+        bad_kept: bad_kept(data_dir),
+    })
+}
+
+/// The queue under the held lock, with the spool folded in, and the spool
+/// files that were folded (removed after the queue is written).
+pub(crate) struct Locked {
+    pub queue: QueueFile,
+    pub consumed: Vec<String>,
+    pub bad_spool: Vec<String>,
+    pub folded: usize,
+    pub left: usize,
+    pub in_progress: usize,
+}
+
+pub(crate) fn load_locked(lock: &JournalLock) -> Result<Locked, SessionError> {
+    load(lock.data_dir())
+}
+
+/// The queue with the spool folded in, and what to do with the spool files.
+fn load(data: &Path) -> Result<Locked, SessionError> {
+    let mut queue = read_queue(data)?;
+    let spool = read_spool(data)?;
+    let folded = fold(&mut queue.entries, &spool.marks);
+    Ok(Locked {
+        queue,
+        consumed: spool.marks.into_iter().map(|(n, _)| n).collect(),
+        bad_spool: spool.bad,
+        folded,
+        left: spool.left,
+        in_progress: spool.in_progress,
+    })
+}
+
+/// Write the queue under the held lock; then remove the spool files this
+/// run folded into it (only those, only after the queue is written) and
+/// move the spool files that are not marks to `spool/bad/` (never
+/// deleted). A crash between the steps folds the same marks again next
+/// time, which changes nothing.
+pub(crate) fn store_locked(lock: &JournalLock, l: &Locked) -> Result<Vec<String>, SessionError> {
+    lock.replace_tool_file(
+        &[SESSIONS_DIR],
+        QUEUE_NAME,
+        queue_text(&l.queue)?.as_bytes(),
+    )?;
+    let mut warnings = Vec::new();
+    for name in &l.consumed {
+        if let Err(e) = lock.remove_tool_file(&[SESSIONS_DIR, SPOOL_DIR], name) {
+            warnings.push(format!("the spool file {name} was not removed: {e}"));
+        }
+    }
+    for name in &l.bad_spool {
+        if let Err(e) = lock.move_tool_file(
+            &[SESSIONS_DIR, SPOOL_DIR],
+            name,
+            &[SESSIONS_DIR, SPOOL_DIR, SPOOL_BAD_DIR],
+        ) {
+            warnings.push(format!(
+                "the spool file {name} was not moved to spool/bad: {e}"
+            ));
+        }
+    }
+    Ok(warnings)
+}
+
+/// `[sessions]` of `europenny.toml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionsConfig {
+    /// Folders the client keeps transcripts in, one project folder each.
+    #[serde(default)]
+    pub roots: Vec<String>,
+}
+
+/// Read `[sessions]` of `<data>/_europenny/europenny.toml`; missing means
+/// no roots. A file that does not parse is refused with the reason.
+pub fn sessions_config(data_dir: &Path) -> Result<SessionsConfig, SessionError> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        sessions: Option<SessionsConfig>,
+    }
+    let path = data_dir.join("_europenny").join("europenny.toml");
+    let Some(text) = read_own_file(&path)? else {
+        return Ok(SessionsConfig::default());
+    };
+    let f: File = toml::from_str(&text).map_err(|e| {
+        SessionError::refused(format!(
+            "_europenny/europenny.toml [sessions]: {}",
+            europenny_facts::one_line(e.to_string().trim())
+        ))
+    })?;
+    Ok(f.sessions.unwrap_or_default())
+}
+
+/// What a sweep did.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct SweepReport {
+    /// Marks of the spool folded into the queue.
+    pub folded: usize,
+    /// Sessions the roots listing added.
+    pub added: usize,
+    /// Read, unreadable or gone sessions that changed and are new again.
+    pub back_to_new: usize,
+    pub gone: usize,
+    pub unreadable: usize,
+    /// Transcripts found in the roots.
+    pub listed: usize,
+    /// Files in the roots whose name is not a session id.
+    pub skipped_names: usize,
+    /// Roots that could not be listed, with the reason.
+    pub warnings: Vec<String>,
+    /// Queue lines that do not parse (kept), spool files that are not marks
+    /// (moved to `spool/bad/`), links or folders left in the spool.
+    pub bad_queue_lines: usize,
+    pub bad_spool: usize,
+    pub left_in_spool: usize,
+    /// Marks still being written: left for the next sweep.
+    pub in_progress: usize,
+    /// Transcripts whose attributes say they are not stored on this
+    /// machine: not probed.
+    pub not_local: usize,
+    /// True for `--dry-run`: nothing was written.
+    pub dry_run: bool,
+    pub changed: bool,
+    /// Sessions not yet read after the sweep.
+    pub unread: usize,
+}
+
+impl SweepReport {
+    pub fn render_text(&self) -> String {
+        let mut s = format!(
+            "{}: {} marks folded, {} transcripts listed, {} added, {} new again, {} gone, {} unreadable; {} not yet read\n",
+            if self.dry_run {
+                "sweep, dry run (nothing written); it would do"
+            } else {
+                "sweep"
+            },
+            self.folded,
+            self.listed,
+            self.added,
+            self.back_to_new,
+            self.gone,
+            self.unreadable,
+            self.unread
+        );
+        if self.skipped_names > 0 {
+            s.push_str(&format!(
+                "  {} files in the roots have no session id as their name and were left out\n",
+                self.skipped_names
+            ));
+        }
+        if self.bad_queue_lines > 0 {
+            s.push_str(&format!(
+                "  warning: {} queue lines do not parse; they are kept as they are\n",
+                self.bad_queue_lines
+            ));
+        }
+        if self.bad_spool > 0 {
+            s.push_str(&format!(
+                "  warning: {} spool files were not registrations; {} to spool/bad/ (kept, not read again)\n",
+                self.bad_spool,
+                if self.dry_run { "they would be moved" } else { "moved" }
+            ));
+        }
+        if self.left_in_spool > 0 {
+            s.push_str(&format!(
+                "  warning: {} links or folders in the spool are left alone\n",
+                self.left_in_spool
+            ));
+        }
+        if self.in_progress > 0 {
+            s.push_str(&format!(
+                "  {} registrations are being written; the next sweep takes them\n",
+                self.in_progress
+            ));
+        }
+        if self.not_local > 0 {
+            s.push_str(&format!(
+                "  {} transcripts not local, not probed\n",
+                self.not_local
+            ));
+        }
+        for w in &self.warnings {
+            s.push_str(&format!("  warning: {}\n", europenny_facts::one_line(w)));
+        }
+        s
+    }
+}
+
+/// List one root: each project folder directly in it, each `.jsonl` file
+/// directly in a project folder. Links are not followed.
+fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> {
+    let mut out = Vec::new();
+    if let Some(p) = root_problem(root) {
+        rep.warnings.push(p);
+        return out;
+    }
+    let path = Path::new(root);
+    match std::fs::symlink_metadata(path) {
+        Err(e) => {
+            rep.warnings
+                .push(format!("the root {root} cannot be listed: {e}"));
+            return out;
+        }
+        Ok(m) if m.file_type().is_symlink() => {
+            rep.warnings.push(format!(
+                "the root {root} is a link; links are not followed, so it is not listed"
+            ));
+            return out;
+        }
+        Ok(m) if !m.is_dir() => {
+            rep.warnings
+                .push(format!("the root {root} is not a folder"));
+            return out;
+        }
+        Ok(_) => {}
+    }
+    let Ok(projects) = std::fs::read_dir(path) else {
+        rep.warnings
+            .push(format!("the root {root} cannot be listed"));
+        return out;
+    };
+    for p in projects.filter_map(Result::ok) {
+        let plain_dir = std::fs::symlink_metadata(p.path())
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        if !plain_dir {
+            continue;
+        }
+        let Ok(files) = std::fs::read_dir(p.path()) else {
+            continue;
+        };
+        for f in files.filter_map(Result::ok) {
+            let fp = f.path();
+            let jsonl = fp
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+            if !jsonl {
+                continue;
+            }
+            let Ok(m) = std::fs::symlink_metadata(&fp) else {
+                continue;
+            };
+            if !m.is_file() || m.file_type().is_symlink() {
+                continue;
+            }
+            let stem = fp
+                .file_stem()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if session_id_problem(&stem).is_some() {
+                rep.skipped_names += 1;
+                continue;
+            }
+            out.push((stem, fp, stat_of(&m)));
+        }
+    }
+    out
+}
+
+/// Fold the spool into the queue, register transcripts in the configured
+/// roots that the queue misses or that changed, mark the ones that are gone,
+/// and take a short look at new ones. Under the write lock; one run log
+/// line when anything changed. With `dry_run` no lock is taken and nothing
+/// is written: the report says what the sweep would fold, register and
+/// move. A transcript whose attributes say it is not stored on this
+/// machine is not probed. The caller checks [`RUN_ENV`].
+pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, SessionError> {
+    if !data_dir.is_dir() {
+        return Err(SessionError::DataNotFound(europenny_intake::shown(
+            data_dir,
+        )));
+    }
+    let cfg = sessions_config(data_dir)?;
+    let lock = if dry_run {
+        None
+    } else {
+        Some(JournalLock::acquire(data_dir)?)
+    };
+    let mut l = load(data_dir)?;
+    let mut rep = SweepReport {
+        folded: l.folded,
+        bad_queue_lines: l.queue.bad_lines.len(),
+        bad_spool: l.bad_spool.len(),
+        left_in_spool: l.left,
+        in_progress: l.in_progress,
+        dry_run,
+        ..SweepReport::default()
+    };
+    let before = l.queue.entries.clone();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for root in &cfg.roots {
+        for (id, path, st) in list_root(root, &mut rep) {
+            rep.listed += 1;
+            seen.insert(id.clone());
+            let shown = path.to_string_lossy().into_owned();
+            match register(
+                &mut l.queue.entries,
+                &id,
+                &shown,
+                None,
+                Some(&st),
+                now,
+                "sweep",
+            ) {
+                Registered::Added => rep.added += 1,
+                Registered::BackToNew => rep.back_to_new += 1,
+                Registered::Updated | Registered::None => {}
+            }
+        }
+    }
+    // The ones not listed: still there, grown, or gone.
+    let mut budget = PROBE_TOTAL;
+    for e in &mut l.queue.entries {
+        if !matches!(e.state, State::New | State::Unreadable | State::Gone) {
+            continue;
+        }
+        if let Some(p) = transcript_path_problem(&e.transcript) {
+            if e.state != State::Unreadable {
+                e.state = State::Unreadable;
+                e.reason = Some(p);
+            }
+            continue;
+        }
+        let path = Path::new(&e.transcript);
+        if !seen.contains(&e.session_id) {
+            match std::fs::symlink_metadata(path) {
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    if e.state != State::Gone {
+                        e.state = State::Gone;
+                        e.reason = Some("the transcript is no longer at its path".into());
+                    }
+                    continue;
+                }
+                Err(_) => continue,
+                Ok(m) if m.file_type().is_symlink() || !m.is_file() => {
+                    if e.state != State::Unreadable {
+                        e.state = State::Unreadable;
+                        e.reason = Some(
+                            "the transcript path is a link or not a regular file; links are not followed"
+                                .into(),
+                        );
+                    }
+                    continue;
+                }
+                Ok(m) => {
+                    let st = stat_of(&m);
+                    if e.state == State::Gone || e.stamp.as_deref() != Some(st.stamp.as_str()) {
+                        let grown = e.size.is_none_or(|s| st.size >= s);
+                        if grown {
+                            if e.state != State::New {
+                                rep.back_to_new += 1;
+                            }
+                            e.size = Some(st.size);
+                            e.modified.clone_from(&st.modified);
+                            e.stamp = Some(st.stamp.clone());
+                            e.state = State::New;
+                            e.reason = None;
+                        }
+                    }
+                }
+            }
+        }
+        // A short look at a new one, once per stamp.
+        if e.state == State::New && e.probed != e.stamp && budget > 0 {
+            if std::fs::symlink_metadata(path).is_ok_and(|m| europenny_intake::not_local(&m)) {
+                rep.not_local += 1;
+                continue;
+            }
+            let look = PROBE_BYTES.min(budget);
+            budget = budget.saturating_sub(e.size.unwrap_or(0).min(look));
+            match probe(path, look) {
+                Probe::Readable | Probe::Undecided => {}
+                Probe::Unreadable(r) => {
+                    e.state = State::Unreadable;
+                    e.reason = Some(r);
+                }
+            }
+            e.probed.clone_from(&e.stamp);
+        }
+    }
+    rep.gone = l
+        .queue
+        .entries
+        .iter()
+        .filter(|e| e.state == State::Gone)
+        .count();
+    rep.unreadable = l
+        .queue
+        .entries
+        .iter()
+        .filter(|e| e.state == State::Unreadable)
+        .count();
+    rep.unread = l
+        .queue
+        .entries
+        .iter()
+        .filter(|e| e.state.is_unread())
+        .count();
+    rep.changed = l.queue.entries != before || !l.consumed.is_empty() || !l.bad_spool.is_empty();
+    if let (true, Some(lock)) = (rep.changed, &lock) {
+        rep.warnings.extend(store_locked(lock, &l)?);
+        let entry = JournalEntry::new("session_sweep", "ok")
+            .path(QUEUE_FILE, "")
+            .detail(format!(
+                "{} marks folded, {} added, {} new again, {} gone, {} unreadable, {} not yet read{}",
+                rep.folded,
+                rep.added,
+                rep.back_to_new,
+                rep.gone,
+                rep.unreadable,
+                rep.unread,
+                if rep.bad_spool > 0 {
+                    format!(", {} spool files that were not registrations moved to spool/bad", rep.bad_spool)
+                } else {
+                    String::new()
+                }
+            ));
+        rep.warnings.extend(lock.note(&entry));
+    }
+    Ok(rep)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    pub fn abs(tmp: &Path, name: &str) -> String {
+        tmp.join(name).to_string_lossy().into_owned()
+    }
+
+    fn st(size: u64, stamp: &str) -> Stat {
+        Stat {
+            size,
+            modified: Some("2026-12-10T10:00:00Z".into()),
+            stamp: stamp.into(),
+        }
+    }
+
+    #[test]
+    fn hook_input_is_checked_as_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let p = abs(tmp.path(), "s1.jsonl");
+        let ok = serde_json::json!({"session_id": "s1", "transcript_path": p, "cwd": "/x", "hook_event_name": "SessionEnd", "reason": "exit", "extra": [1]});
+        let m = parse_hook_input(ok.to_string().as_bytes(), "T").unwrap();
+        assert_eq!(m.session_id, "s1");
+        assert_eq!(m.event.as_deref(), Some("SessionEnd"));
+        assert_eq!(m.marked, "T");
+        for bad in [
+            "".to_string(),
+            "not json".into(),
+            "[1]".into(),
+            "{}".into(),
+            serde_json::json!({"session_id": "s1"}).to_string(),
+            serde_json::json!({"session_id": "../x", "transcript_path": p}).to_string(),
+            serde_json::json!({"session_id": "s1", "transcript_path": "rel.jsonl"}).to_string(),
+            serde_json::json!({"session_id": 5, "transcript_path": p}).to_string(),
+        ] {
+            assert!(parse_hook_input(bad.as_bytes(), "T").is_err(), "{bad}");
+        }
+        assert!(parse_hook_input(&vec![b' '; MAX_HOOK_INPUT + 1], "T").is_err());
+        assert!(parse_hook_input(&[0xff, 0xfe], "T").is_err());
+    }
+
+    #[test]
+    fn registering_is_a_pure_decision() {
+        let mut q = Vec::new();
+        assert_eq!(
+            register(
+                &mut q,
+                "a",
+                "/t/a.jsonl",
+                None,
+                Some(&st(10, "10-1")),
+                "T1",
+                "hook"
+            ),
+            Registered::Added
+        );
+        assert_eq!(
+            register(
+                &mut q,
+                "a",
+                "/t/a.jsonl",
+                None,
+                Some(&st(10, "10-1")),
+                "T2",
+                "hook"
+            ),
+            Registered::None
+        );
+        assert_eq!(q[0].last_marked, "T2");
+        assert_eq!(
+            register(
+                &mut q,
+                "a",
+                "/t/a.jsonl",
+                None,
+                Some(&st(20, "20-2")),
+                "T3",
+                "sweep"
+            ),
+            Registered::Updated
+        );
+        // Read, then grown: new again, the note kept.
+        q[0].state = State::Read;
+        q[0].noted = Some("N".into());
+        assert_eq!(
+            register(
+                &mut q,
+                "a",
+                "/t/a.jsonl",
+                None,
+                Some(&st(30, "30-3")),
+                "T4",
+                "sweep"
+            ),
+            Registered::BackToNew
+        );
+        assert_eq!(q[0].state, State::New);
+        assert_eq!(q[0].noted.as_deref(), Some("N"));
+        // An older registration changes nothing.
+        q[0].state = State::Read;
+        assert_eq!(
+            register(
+                &mut q,
+                "a",
+                "/t/a.jsonl",
+                None,
+                Some(&st(20, "20-2")),
+                "T5",
+                "hook"
+            ),
+            Registered::None
+        );
+        assert_eq!(q[0].state, State::Read);
+        // Without a stat: no change of state.
+        assert_eq!(
+            register(&mut q, "a", "/t/a.jsonl", None, None, "T6", "hook"),
+            Registered::None
+        );
+        // The reading run's own stays its own.
+        q[0].state = State::Own;
+        assert_eq!(
+            register(
+                &mut q,
+                "a",
+                "/t/a.jsonl",
+                None,
+                Some(&st(99, "99-9")),
+                "T7",
+                "hook"
+            ),
+            Registered::None
+        );
+        assert_eq!(q[0].state, State::Own);
+        assert!(State::New.is_unread() && State::Unreadable.is_unread());
+        assert!(!State::Read.is_unread() && !State::Own.is_unread());
+        assert_eq!(State::Gone.as_str(), "gone");
+    }
+
+    #[test]
+    fn mark_writes_one_new_spool_file_and_the_view_folds_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("root/p")).unwrap();
+        std::fs::write(
+            data.join("_europenny/europenny.toml"),
+            format!(
+                "[sessions]\nroots = [\"{}\"]\n",
+                abs(tmp.path(), "root").replace('\\', "/")
+            ),
+        )
+        .unwrap();
+        let t = abs(tmp.path(), "root/p/s1.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        let input = serde_json::json!({"session_id": "s1", "transcript_path": t}).to_string();
+        let p1 = mark(&data, input.as_bytes(), "2026-12-10T10:00:00.000Z", false).unwrap();
+        let p2 = mark(&data, input.as_bytes(), "2026-12-10T10:00:01.000Z", false).unwrap();
+        assert_ne!(p1, p2);
+        assert!(p1.starts_with(data.join("_europenny/sessions/spool")));
+        // No temporary file is left behind.
+        assert!(
+            std::fs::read_dir(data.join("_europenny/sessions/spool"))
+                .unwrap()
+                .all(|e| !e
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(SPOOL_TMP_PREFIX))
+        );
+        assert_eq!(spool_waiting(&data), 2);
+        // Outside the roots: refused, the file not even looked at.
+        let outside = abs(tmp.path(), "elsewhere/s2.jsonl");
+        let input2 =
+            serde_json::json!({"session_id": "s2", "transcript_path": outside}).to_string();
+        mark(&data, input2.as_bytes(), "2026-12-10T10:00:02.000Z", false).unwrap();
+        let v = queue_view(&data).unwrap();
+        let r = v.find("s2").unwrap();
+        assert_eq!(r.state, State::Refused);
+        assert!(r.size.is_none());
+        assert!(r.reason.as_deref().unwrap().contains("not below"), "{r:?}");
+        assert_eq!(v.refused().len(), 1);
+        assert!(!v.unread().iter().any(|e| e.session_id == "s2"));
+        // The reading run's own mark: own, never queued.
+        let input3 = serde_json::json!({"session_id": "s3", "transcript_path": t}).to_string();
+        mark(&data, input3.as_bytes(), "2026-12-10T10:00:03.000Z", true).unwrap();
+        let v = queue_view(&data).unwrap();
+        assert_eq!(v.find("s3").unwrap().state, State::Own);
+        for p in std::fs::read_dir(data.join("_europenny/sessions/spool")).unwrap() {
+            let p = p.unwrap().path();
+            if std::fs::read_to_string(&p).unwrap().contains("\"s2\"")
+                || std::fs::read_to_string(&p).unwrap().contains("\"s3\"")
+            {
+                std::fs::remove_file(p).unwrap();
+            }
+        }
+        let v = queue_view(&data).unwrap();
+        assert_eq!(v.pending_marks, 2);
+        assert_eq!(v.entries.len(), 1);
+        assert_eq!(v.entries[0].size, Some(1));
+        assert_eq!(v.unread().len(), 1);
+        assert!(
+            v.unread_line()
+                .unwrap()
+                .contains("1 registered and not yet read")
+        );
+        assert!(v.find("s1").is_some());
+        assert_eq!(v.read_count(), 0);
+        assert!(v.gone().is_empty());
+        // Nothing was written but the spool.
+        assert!(!data.join(QUEUE_FILE).exists());
+        assert!(mark(&tmp.path().join("missing"), input.as_bytes(), "T", false).is_err());
+        assert!(mark(&data, b"{", "T", false).is_err());
+    }
+
+    /// Item 8: a transcript path is accepted only below a configured root,
+    /// decided on the strings alone.
+    #[test]
+    fn below_a_root_is_a_decision_on_strings() {
+        let base = if cfg!(windows) { "C:" } else { "" };
+        let at = |p: &str| format!("{base}{p}");
+        let roots = vec![at("/model/projects")];
+        assert!(below_root(&at("/model/projects/p/s.jsonl"), &roots));
+        assert!(!below_root(&at("/model/projects"), &roots));
+        assert!(!below_root(&at("/model/projects-x/s.jsonl"), &roots));
+        assert!(!below_root(&at("/model/projects/../etc/s.jsonl"), &roots));
+        assert!(!below_root(&at("/elsewhere/s.jsonl"), &roots));
+        assert!(!below_root(&at("/model/projects/p/s.jsonl"), &[]));
+        assert!(!below_root("/a/s.jsonl", &["relative".to_string()]));
+        if cfg!(windows) {
+            let w = vec!["C:/Model/Projects".to_string()];
+            assert!(below_root("c:\\model\\projects\\p\\s.jsonl", &w));
+            assert!(!below_root("D:\\model\\projects\\p\\s.jsonl", &w));
+        }
+    }
+
+    /// Item 5: the coverage lines, including when nothing is collected.
+    #[test]
+    fn a_future_temp_file_is_old_and_a_grown_gone_session_is_unread() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert!(tmp_is_young(Some(now - Duration::from_secs(5)), now));
+        assert!(!tmp_is_young(Some(now - Duration::from_secs(61)), now));
+        assert!(
+            !tmp_is_young(Some(now + Duration::from_secs(3600)), now),
+            "future: old"
+        );
+        assert!(!tmp_is_young(None, now));
+        let mut e: QueueEntry = serde_json::from_value(serde_json::json!({
+            "session_id": "s1", "transcript": "/t/s1.jsonl", "first_seen": "2026-12-01T00:00:00Z",
+            "last_marked": "2026-12-01T00:00:00Z", "state": "gone", "source": "sweep",
+            "stamp": "10-1.0", "noted": "2026-12-02T00:00:00Z", "noted_stamp": "10-1.0"
+        }))
+        .unwrap();
+        assert!(!gone_before_read(&e), "read whole, then gone");
+        e.stamp = Some("20-2.0".into());
+        assert!(gone_before_read(&e), "grown after the note, then gone");
+        e.noted = None;
+        assert!(gone_before_read(&e));
+        e.state = State::New;
+        assert!(!gone_before_read(&e));
+    }
+
+    #[test]
+    fn coverage_lines_say_when_nothing_is_collected() {
+        let none = Coverage::default();
+        assert_eq!(
+            none.lines(),
+            [
+                "sessions: no session is registered: no hook has reported and no transcript root is configured, so decisions from chats are not being collected"
+            ]
+        );
+        let roots = Coverage {
+            roots: 1,
+            ..Coverage::default()
+        };
+        assert!(roots.lines()[0].contains("no session is registered yet"));
+        let c = Coverage {
+            registered: 5,
+            unread: 2,
+            unread_since: Some("2026-12-01T00:00:00Z".into()),
+            gone_unread: 1,
+            refused: 1,
+            waiting: 3,
+            roots: 1,
+        };
+        let l = c.lines().join("\n");
+        assert!(
+            l.contains("2 registered and not yet read, the oldest from 2026-12-01"),
+            "{l}"
+        );
+        assert!(l.contains("1 gone before they were read"), "{l}");
+        assert!(l.contains("1 named by a hook outside"), "{l}");
+        assert!(l.contains("3 registrations waiting for a sweep"), "{l}");
+        let read = Coverage {
+            registered: 5,
+            roots: 1,
+            ..Coverage::default()
+        };
+        assert!(read.lines().is_empty());
+        let tmp = tempfile::tempdir().unwrap();
+        assert_eq!(coverage(tmp.path()).unwrap(), Coverage::default());
+        assert!(coverage(&tmp.path().join("missing")).is_err());
+    }
+
+    #[test]
+    fn the_queue_round_trips_and_keeps_bad_lines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        std::fs::create_dir_all(data.join("_europenny/sessions")).unwrap();
+        let mut q = Vec::new();
+        register(
+            &mut q,
+            "a",
+            "/t/a.jsonl",
+            Some("/w"),
+            Some(&st(1, "1-1")),
+            "T",
+            "hook",
+        );
+        let qf = QueueFile {
+            entries: q,
+            bad_lines: vec!["{torn".into()],
+        };
+        std::fs::write(data.join(QUEUE_FILE), queue_text(&qf).unwrap()).unwrap();
+        assert_eq!(read_queue(data).unwrap(), qf);
+        assert_eq!(
+            read_queue(&tmp.path().join("nowhere")).unwrap(),
+            QueueFile::default()
+        );
+    }
+
+    #[test]
+    fn config_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        assert_eq!(sessions_config(d).unwrap(), SessionsConfig::default());
+        std::fs::create_dir_all(d.join("_europenny")).unwrap();
+        std::fs::write(
+            d.join("_europenny/europenny.toml"),
+            "[index]\nroots = []\n[sessions]\nroots = [\"/x\"]\n",
+        )
+        .unwrap();
+        assert_eq!(sessions_config(d).unwrap().roots, ["/x"]);
+        std::fs::write(
+            d.join("_europenny/europenny.toml"),
+            "[sessions]\nbogus = 1\n",
+        )
+        .unwrap();
+        assert!(sessions_config(d).is_err());
+        let r = SweepReport {
+            skipped_names: 1,
+            bad_queue_lines: 1,
+            bad_spool: 1,
+            warnings: vec!["w".into()],
+            ..SweepReport::default()
+        };
+        let t = r.render_text();
+        assert!(
+            t.contains("no session id") && t.contains("warning: w"),
+            "{t}"
+        );
+        let s = stat_of(&std::fs::metadata(d.join("_europenny/europenny.toml")).unwrap());
+        assert!(s.stamp.starts_with(&format!("{}-", s.size)));
+        assert!(stat(d).is_none());
+        assert!(now_text().ends_with('Z'));
+    }
+}

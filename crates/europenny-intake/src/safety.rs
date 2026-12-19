@@ -372,6 +372,75 @@ pub(crate) fn tool_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
     }
 }
 
+/// The folder `<data>/_europenny/<segs...>`, made folder by folder when
+/// missing. Every folder on the way must be a plain folder (not a link, a
+/// junction or a file), each segment a plain name, and the canonical result
+/// must lie inside the canonical `_europenny`: nothing the tool writes there
+/// lands anywhere else. Takes no lock; creating a folder that a concurrent
+/// call created first is fine.
+pub fn tool_subdir(data_dir: &Path, segs: &[&str]) -> Result<PathBuf, String> {
+    let base = tool_dir(data_dir).map_err(|e| e.to_string())?;
+    let mut cur = base.clone();
+    for seg in segs {
+        if let Some(p) = plain_name_problem("a folder of europenny", seg, MAX_VAULT_CHARS) {
+            return Err(p);
+        }
+        cur.push(seg);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(format!(
+                    "{} is a link, a junction or a file; europenny writes its own files only into a plain folder",
+                    shown(&cur)
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                match std::fs::create_dir(&cur) {
+                    Ok(()) => {}
+                    // Made meanwhile by a concurrent call: checked below.
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        if is_link(&cur) || !cur.is_dir() {
+                            return Err(format!("{} is a link, a junction or a file", shown(&cur)));
+                        }
+                    }
+                    Err(e) => return Err(format!("{}: {e}", shown(&cur))),
+                }
+            }
+            Err(e) => return Err(format!("{}: {e}", shown(&cur))),
+        }
+    }
+    let canon_base = std::fs::canonicalize(&base).map_err(|e| format!("{}: {e}", shown(&base)))?;
+    canonical_inside(&canon_base, &cur).map_err(|_| {
+        format!(
+            "{} does not lie inside {}; nothing is written there",
+            shown(&cur),
+            shown(&base)
+        )
+    })?;
+    Ok(cur)
+}
+
+/// Why `name` is not a plain file name for a file of europenny's own: the
+/// rules of ids and vault names, at most [`MAX_ID_CHARS`] characters.
+pub(crate) fn file_name_problem(name: &str) -> Option<String> {
+    plain_name_problem("a file of europenny", name, MAX_ID_CHARS)
+}
+
+/// Give the file `name` in `dir` (a folder [`tool_subdir`] returned) the
+/// content `bytes`, as a new file renamed over the old name; never written
+/// through an existing file, a link or a hard link.
+pub(crate) fn replace_tool_file(dir: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    if let Some(p) = file_name_problem(name) {
+        return Err(p);
+    }
+    let path = dir.join(name);
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{} is a folder", shown(&path)));
+    }
+    replace_with_new_file(&path, bytes, || Ok(())).map_err(|e| format!("{}: {e}", shown(&path)))?;
+    Ok(path)
+}
+
 /// A path for messages: forward slashes.
 pub fn shown(p: &Path) -> String {
     let s = p.display().to_string();
@@ -597,6 +666,45 @@ mod tests {
         std::fs::remove_dir(data.join("_europenny")).unwrap();
         std::fs::write(data.join("_europenny"), "a file").unwrap();
         assert!(tool_dir(&data).is_err());
+    }
+
+    /// Folders below `_europenny` are made one by one, never through a link
+    /// or a file; names must be plain.
+    #[test]
+    fn tool_subfolders_are_plain_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let d = tool_subdir(&data, &["sessions", "spool"]).unwrap();
+        assert_eq!(d, data.join("_europenny").join("sessions").join("spool"));
+        assert!(d.is_dir());
+        // Again: the folders exist, nothing changes.
+        assert_eq!(tool_subdir(&data, &["sessions", "spool"]).unwrap(), d);
+        for bad in ["..", "a/b", "", "c:x"] {
+            assert!(tool_subdir(&data, &[bad]).is_err(), "{bad}");
+        }
+        // A file in the way.
+        std::fs::write(data.join("_europenny").join("afile"), "x").unwrap();
+        assert!(tool_subdir(&data, &["afile", "x"]).is_err());
+        // A junction in the way: nothing is made behind it.
+        let elsewhere = tmp.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        assert!(crate::testutil::dir_link(
+            &data.join("_europenny").join("linked"),
+            &elsewhere
+        ));
+        let e = tool_subdir(&data, &["linked", "spool"]).unwrap_err();
+        assert!(e.contains("link"), "{e}");
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        // A file written beside a hard link replaces the name only.
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        std::fs::hard_link(&paper, d.join("q.jsonl")).unwrap();
+        replace_tool_file(&d, "q.jsonl", b"new").unwrap();
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        assert_eq!(std::fs::read_to_string(d.join("q.jsonl")).unwrap(), "new");
+        assert!(replace_tool_file(&d, "../x", b"new").is_err());
+        assert!(file_name_problem("ok.json").is_none());
     }
 
     /// A file is written through only when it is a regular file with one

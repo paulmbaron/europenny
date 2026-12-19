@@ -1,0 +1,363 @@
+//! `europenny session ...` and `europenny decisions ...`: register chat
+//! sessions (hooks), read one, note what it held, list and answer the
+//! decisions. See docs/SESSIONS.md.
+//!
+//! `mark` and `sweep` call `europenny_sessions` directly. When
+//! `EUROPENNY_SESSION_RUN` is set, `mark` registers the session as the
+//! reading run's own (never queued) and `sweep` does nothing. `mark` never fails a hook: whatever goes wrong, it writes one
+//! line to stderr and exits 0. The other commands run the MCP tools'
+//! handlers, so the CLI and the server give the same text and JSON.
+
+use std::io::{IsTerminal as _, Read as _};
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use clap::{Args, Parser, Subcommand};
+use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
+use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, mark, now_text, sweep};
+use serde_json::{Map, Value, json};
+
+#[derive(Parser)]
+#[command(
+    name = "europenny session",
+    about = "Chat sessions: register (hooks), read, note what the person decided"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Args, Clone)]
+struct Common {
+    /// The data folder
+    #[arg(long)]
+    data: PathBuf,
+    /// Name of the inbox folder inside the data folder
+    #[arg(long, default_value = "eingang")]
+    inbox: String,
+    /// Name of the folder inside each vault that holds the sheets
+    #[arg(long, default_value = "akten")]
+    sheets_dir: String,
+    /// Name accepted as the `user` level (repeatable)
+    #[arg(long = "user-alias", value_name = "NAME")]
+    user_alias: Vec<String>,
+    /// Machine-readable output
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Fold the hooks' registrations into the queue and register transcripts
+    /// in the [sessions] roots that the queue misses or that grew; prints
+    /// nothing unless --report. Does nothing when EUROPENNY_SESSION_RUN is set.
+    Sweep {
+        #[command(flatten)]
+        common: Common,
+        /// Print what the sweep did
+        #[arg(long)]
+        report: bool,
+        /// Report what the sweep would fold, register and move; change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Sessions not yet read, newest first.
+    Queue {
+        #[command(flatten)]
+        common: Common,
+        /// Most sessions listed
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+    /// The compact text of one queued session, newest first, in pages.
+    Digest {
+        #[command(flatten)]
+        common: Common,
+        /// The session id
+        session: String,
+        /// Page 1 is the newest
+        #[arg(long)]
+        page: Option<usize>,
+        /// One typed message in full
+        #[arg(long)]
+        position: Option<usize>,
+        /// With --position: characters to skip
+        #[arg(long)]
+        offset: Option<usize>,
+    },
+    /// Check and store a session's note from a TOML draft (a file, or - for stdin).
+    Note {
+        #[command(flatten)]
+        common: Common,
+        /// The draft file, or - for stdin
+        draft: String,
+    },
+}
+
+#[derive(Parser)]
+#[command(
+    name = "europenny decisions",
+    about = "What the person decided, per area; proposals waiting for their answer"
+)]
+struct DecisionsCli {
+    #[command(flatten)]
+    common: Common,
+    /// Only this area
+    #[arg(long)]
+    area: Option<String>,
+    /// Also superseded and rejected records
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Parser)]
+#[command(
+    name = "europenny decisions confirm",
+    about = "The person's yes or no to a record; only on their explicit word"
+)]
+struct ConfirmCli {
+    #[command(flatten)]
+    common: Common,
+    /// The proposal's id, or a unique start of at least 4 characters
+    id: String,
+    /// The person said yes
+    #[arg(long, conflicts_with = "no", required_unless_present = "no")]
+    yes: bool,
+    /// The person said no
+    #[arg(long)]
+    no: bool,
+}
+
+fn settings(c: &Common) -> Settings {
+    let mut s = Settings::new(&c.data);
+    // The reading run's variable marks an unattended run: its notes are
+    // stored as such, under the unattended rules, and it cannot answer for
+    // the person. A person's own shell does not set it.
+    if in_reading_run() {
+        s.profile = ToolProfile::Unattended;
+    }
+    s.sheets_dir = c.sheets_dir.clone();
+    s.user_aliases = c.user_alias.clone();
+    s.inbox_dir = c.inbox.clone();
+    s
+}
+
+/// Run a tool handler with `--json` as its format and print its answer.
+fn via_tool(c: &Common, name: &str, mut args: Map<String, Value>) -> Result<i32> {
+    let settings = settings(c);
+    let cache = BankCache::new();
+    let run = ServerRun::new();
+    let ctx = Ctx {
+        settings: &settings,
+        today: chrono::Local::now().date_naive(),
+        now: now_text(),
+        cache: &cache,
+        run: &run,
+    };
+    if c.json {
+        args.insert("format".into(), json!("json"));
+    }
+    let out = call_tool(&ctx, name, Some(&args));
+    if out.is_error {
+        bail!("{}", out.text.trim_end());
+    }
+    if c.json {
+        let v: Value = serde_json::from_str(&out.text)?;
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!("{}", out.text);
+    }
+    Ok(0)
+}
+
+/// True when a reading run set [`RUN_ENV`].
+fn in_reading_run() -> bool {
+    std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// `session mark --data <folder>`: the hook. Always exits 0; a problem is
+/// one line on stderr. Arguments are read by hand so that even a bad
+/// command line never fails the hook.
+pub fn run_mark(args: &[String]) -> i32 {
+    // Under the reading run's variable the session is registered as the
+    // run's own, so neither the sweep nor a later hook queues it.
+    let own = in_reading_run();
+    let data = match args {
+        [flag, d] if flag == "--data" => PathBuf::from(d),
+        _ => {
+            eprintln!(
+                "europenny session mark: usage: europenny session mark --data <folder> (hook JSON on stdin); nothing was registered"
+            );
+            return 0;
+        }
+    };
+    let stdin = std::io::stdin();
+    if stdin.is_terminal() {
+        eprintln!(
+            "europenny session mark: reads the hook's JSON from stdin; nothing was registered"
+        );
+        return 0;
+    }
+    let mut input = Vec::new();
+    if let Err(e) = stdin
+        .lock()
+        .take(MAX_HOOK_INPUT as u64 + 1)
+        .read_to_end(&mut input)
+    {
+        eprintln!("europenny session mark: stdin could not be read ({e}); nothing was registered");
+        return 0;
+    }
+    if let Err(e) = mark(&data, &input, &now_text(), own) {
+        eprintln!(
+            "europenny session mark: {}; nothing was registered",
+            europenny_facts::one_line(&e.to_string())
+        );
+    }
+    0
+}
+
+fn exec(cli: Cli) -> Result<i32> {
+    match cli.cmd {
+        Cmd::Sweep {
+            common,
+            report,
+            dry_run,
+        } => {
+            if in_reading_run() {
+                return Ok(0);
+            }
+            let rep = sweep(&common.data, &now_text(), dry_run)?;
+            if common.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if report || dry_run {
+                print!("{}", rep.render_text());
+            }
+            Ok(0)
+        }
+        Cmd::Queue { common, limit } => {
+            let mut a = Map::new();
+            if let Some(l) = limit {
+                a.insert("limit".into(), json!(l));
+            }
+            via_tool(&common, "session_queue", a)
+        }
+        Cmd::Digest {
+            common,
+            session,
+            page,
+            position,
+            offset,
+        } => {
+            let mut a = Map::new();
+            a.insert("session".into(), json!(session));
+            for (k, v) in [("page", page), ("position", position), ("offset", offset)] {
+                if let Some(v) = v {
+                    a.insert(k.into(), json!(v));
+                }
+            }
+            via_tool(&common, "session_digest", a)
+        }
+        Cmd::Note { common, draft } => {
+            let text = if draft == "-" {
+                let mut s = String::new();
+                std::io::stdin()
+                    .read_to_string(&mut s)
+                    .context("reading the draft from stdin")?;
+                s
+            } else {
+                std::fs::read_to_string(&draft)
+                    .with_context(|| format!("reading the draft {draft}"))?
+            };
+            let v: Value = toml::from_str(&text).context("the draft is not TOML")?;
+            let Value::Object(mut a) = v else {
+                bail!("the draft is not a TOML table");
+            };
+            a.remove("format");
+            via_tool(&common, "session_note", a)
+        }
+    }
+}
+
+/// `europenny session <command>`.
+pub fn run(args: &[String]) -> i32 {
+    if args.first().map(String::as_str) == Some("mark") {
+        return run_mark(&args[1..]);
+    }
+    let argv = std::iter::once("europenny session".to_string()).chain(args.iter().cloned());
+    match Cli::try_parse_from(argv) {
+        Ok(cli) => match exec(cli) {
+            Ok(code) => code,
+            Err(e) => {
+                eprintln!("europenny session: {e:#}");
+                1
+            }
+        },
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() { 2 } else { 0 }
+        }
+    }
+}
+
+/// `europenny decisions [--area a] [--all]` and `europenny decisions confirm`.
+pub fn run_decisions(args: &[String]) -> i32 {
+    let result = if args.first().map(String::as_str) == Some("confirm") {
+        let argv = std::iter::once("europenny decisions confirm".to_string())
+            .chain(args[1..].iter().cloned());
+        ConfirmCli::try_parse_from(argv).map(|c| {
+            if in_reading_run() {
+                return Err(anyhow::anyhow!(
+                    "refused: {RUN_ENV} is set, which marks an unattended reading run; only the person answers for a record, from their own shell"
+                ));
+            }
+            let mut a = Map::new();
+            a.insert("id".into(), json!(c.id));
+            a.insert("answer".into(), json!(if c.yes { "yes" } else { "no" }));
+            via_tool(&c.common, "decision_confirm", a)
+        })
+    } else {
+        let argv = std::iter::once("europenny decisions".to_string()).chain(args.iter().cloned());
+        DecisionsCli::try_parse_from(argv).map(|c| {
+            let mut a = Map::new();
+            if let Some(ar) = &c.area {
+                a.insert("area".into(), json!(ar));
+            }
+            if c.all {
+                a.insert("all".into(), json!(true));
+            }
+            via_tool(&c.common, "decisions", a)
+        })
+    };
+    match result {
+        Ok(Ok(code)) => code,
+        Ok(Err(e)) => {
+            eprintln!("europenny decisions: {e:#}");
+            1
+        }
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() { 2 } else { 0 }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mark_with_a_bad_command_line_still_exits_zero() {
+        assert_eq!(run_mark(&[]), 0);
+        assert_eq!(run_mark(&["--nope".into()]), 0);
+    }
+
+    #[test]
+    fn commands_parse() {
+        assert!(Cli::try_parse_from(["s", "sweep", "--data", "d", "--report"]).is_ok());
+        assert!(Cli::try_parse_from(["s", "digest", "abc", "--data", "d", "--page", "2"]).is_ok());
+        assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d", "--yes"]).is_ok());
+        assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d"]).is_err());
+        assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d", "--yes", "--no"]).is_err());
+        assert!(DecisionsCli::try_parse_from(["d", "--data", "d", "--area", "x", "--all"]).is_ok());
+    }
+}

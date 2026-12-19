@@ -30,6 +30,7 @@ mod index_reading_tests;
 mod intake;
 mod search;
 mod server;
+mod sessions;
 mod text;
 mod tools;
 

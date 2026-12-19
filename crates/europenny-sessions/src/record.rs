@@ -1,0 +1,515 @@
+//! The decision records: `_europenny/decisions.md`.
+//!
+//! One block per record: a `## <id>` heading, then one `- key: value` line
+//! per field, each value a JSON value (strings quoted), in a fixed order.
+//! Readable as markdown, parsed strictly: a line the format does not know
+//! stops the write, so a hand edit is never overwritten silently.
+//!
+//! A record is identified by (session, position, topic) and is never
+//! removed: a later note leaves it alone, the person can reject it. Records
+//! compete per (area, topic): of those that are not rejected and not
+//! waiting for the person, the one stated latest (the time of its own
+//! typed message, then position, then session id) is `current`, the
+//! others are `superseded`. The states are worked out again on every
+//! write, so the order in which sessions are read does not matter.
+
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use serde::{Deserialize, Serialize};
+
+/// The file, relative to the data folder.
+pub const DECISIONS_FILE: &str = "_europenny/decisions.md";
+pub(crate) const DECISIONS_NAME: &str = "decisions.md";
+
+/// What was stated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Kind {
+    Decision,
+    Fact,
+    Answer,
+}
+
+impl Kind {
+    pub fn parse(s: &str) -> Option<Kind> {
+        match s.trim() {
+            "decision" => Some(Kind::Decision),
+            "fact" => Some(Kind::Fact),
+            "answer" => Some(Kind::Answer),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Kind::Decision => "decision",
+            Kind::Fact => "fact",
+            Kind::Answer => "answer",
+        }
+    }
+}
+
+/// Where a record stands; worked out from all records.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecordState {
+    Current,
+    Superseded,
+    /// Waiting for the person's yes or no.
+    Proposed,
+    /// The person said no.
+    Rejected,
+}
+
+impl RecordState {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RecordState::Current => "current",
+            RecordState::Superseded => "superseded",
+            RecordState::Proposed => "proposed",
+            RecordState::Rejected => "rejected",
+        }
+    }
+}
+
+/// One record.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    #[serde(skip)]
+    pub id: String,
+    pub area: String,
+    pub topic: String,
+    pub kind: Kind,
+    pub state: RecordState,
+    /// The reading session's summary in its own words, third person. Not
+    /// the person's words: the quote is what counts.
+    pub text: String,
+    /// The person's exact words: whole sentences or the whole message.
+    pub quote: String,
+    /// The sentence directly before the quote in the same typed message,
+    /// taken by the tool (at most 200 characters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before: Option<String>,
+    /// The sentence directly after the quote in the same typed message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after: Option<String>,
+    /// The end of the assistant's text right before the message, taken
+    /// from the transcript: what a short answer answers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked: Option<String>,
+    pub session: String,
+    /// Other sessions that hold the same statement (same quote, same message
+    /// time): a forked or copied transcript. One statement, one record.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<String>,
+    /// The typed message the quote comes from.
+    pub position: usize,
+    /// The time of that typed message (RFC 3339, UTC): what orders
+    /// records. `None` when the line had none; such a record is proposed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stated: Option<String>,
+    /// When it was recorded.
+    pub recorded: String,
+    /// The transcript format it was read from.
+    pub format: String,
+    /// The profile of the run that wrote it: `full` or `unattended`.
+    pub by: String,
+    /// Why it waits for the person's word before it counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposal_reason: Option<String>,
+    /// When the person said yes to it (decision_confirm only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed: Option<String>,
+    /// When the person said no to it (decision_confirm only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected: Option<String>,
+    /// The latest note of its session no longer contains it. It stays.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub not_in_latest_note: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+}
+
+/// The fields in the order they are written.
+const ORDER: [&str; 25] = [
+    "area",
+    "topic",
+    "kind",
+    "state",
+    "text",
+    "quote",
+    "before",
+    "after",
+    "asked",
+    "session",
+    "also_in",
+    "position",
+    "stated",
+    "recorded",
+    "format",
+    "by",
+    "proposal_reason",
+    "confirmed",
+    "rejected",
+    "not_in_latest_note",
+    "subject",
+    "key",
+    "value",
+    "unit",
+    "superseded_by",
+];
+
+/// The id of a record: `d-` and ten hex digits over session, position and
+/// topic, so the same statement read again keeps its id.
+pub fn record_id(session: &str, position: usize, topic: &str) -> String {
+    let h = europenny_facts::sha256_hex(format!("{session}\n{position}\n{topic}").as_bytes());
+    format!("d-{}", h.get(..10).unwrap_or(&h))
+}
+
+impl Record {
+    /// True when `other` states the same as this record: the same quote,
+    /// whitespace collapsed, from a message with the same time.
+    pub fn same_statement(&self, other: &Record) -> bool {
+        self.stated.is_some()
+            && self.stated == other.stated
+            && crate::transcript::collapse(&self.quote) == crate::transcript::collapse(&other.quote)
+    }
+
+    /// True when this rejected record keeps `new` out: the same session
+    /// and message whatever the topic, or the same statement from any
+    /// session.
+    pub fn blocks(&self, new: &Record) -> bool {
+        self.rejected.is_some()
+            && ((self.session == new.session && self.position == new.position)
+                || self.same_statement(new))
+    }
+
+    /// True when it competes: not rejected, and not waiting for the
+    /// person's yes.
+    pub fn counts(&self) -> bool {
+        self.rejected.is_none() && (self.proposal_reason.is_none() || self.confirmed.is_some())
+    }
+
+    /// The time it is ordered by: its message's time, else (a confirmed
+    /// record without one) the time of the person's yes.
+    pub fn when(&self) -> &str {
+        self.stated
+            .as_deref()
+            .or(self.confirmed.as_deref())
+            .unwrap_or("")
+    }
+}
+
+/// The order of statements: stated, then position, then session.
+fn later(a: &Record, b: &Record) -> Ordering {
+    (a.when(), a.position, a.session.as_str()).cmp(&(b.when(), b.position, b.session.as_str()))
+}
+
+/// Work out every record's state from all records: per (area, topic) the
+/// latest record that counts is current, the others that count are
+/// superseded; rejected ones are rejected, waiting ones proposed.
+pub fn settle(records: &mut [Record]) {
+    let mut latest: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for (i, r) in records.iter().enumerate() {
+        if !r.counts() {
+            continue;
+        }
+        let k = (r.area.clone(), r.topic.clone());
+        match latest.get(&k) {
+            Some(&j) if later(&records[j], r) != Ordering::Less => {}
+            _ => {
+                latest.insert(k, i);
+            }
+        }
+    }
+    let winners: BTreeMap<(String, String), String> = latest
+        .iter()
+        .map(|(k, &i)| (k.clone(), records[i].id.clone()))
+        .collect();
+    for r in records.iter_mut() {
+        if r.rejected.is_some() {
+            r.state = RecordState::Rejected;
+            r.superseded_by = None;
+        } else if !r.counts() {
+            r.state = RecordState::Proposed;
+            r.superseded_by = None;
+        } else {
+            let w = winners.get(&(r.area.clone(), r.topic.clone()));
+            if w == Some(&r.id) {
+                r.state = RecordState::Current;
+                r.superseded_by = None;
+            } else {
+                r.state = RecordState::Superseded;
+                r.superseded_by = w.cloned();
+            }
+        }
+    }
+    records.sort_by(|a, b| {
+        (a.area.as_str(), a.topic.as_str())
+            .cmp(&(b.area.as_str(), b.topic.as_str()))
+            .then_with(|| later(b, a))
+    });
+}
+
+/// The file's text.
+pub fn render(records: &[Record]) -> String {
+    let mut s = String::from(
+        "# Decisions\n\nGenerated by europenny from session notes (session_note, decision_confirm); do not edit by hand. One block per record, each value in JSON. A record is current, superseded (a later statement replaced it), proposed (waiting for the person) or rejected (the person said no). No record is ever removed; text is the reading session's summary, quote the person's words.\n",
+    );
+    for r in records {
+        let _ = write!(s, "\n## {}\n", r.id);
+        let v = serde_json::to_value(r).unwrap_or_default();
+        for k in ORDER {
+            if let Some(x) = v.get(k) {
+                let _ = writeln!(s, "- {k}: {x}");
+            }
+        }
+    }
+    s
+}
+
+/// Parse the file strictly: the line number and the reason of the first
+/// line that does not fit the format.
+pub fn parse(text: &str) -> Result<Vec<Record>, String> {
+    let mut out: Vec<Record> = Vec::new();
+    let mut cur: Option<(String, serde_json::Map<String, serde_json::Value>, usize)> = None;
+    let finish = |c: (String, serde_json::Map<String, serde_json::Value>, usize),
+                  out: &mut Vec<Record>|
+     -> Result<(), String> {
+        let (id, map, line) = c;
+        let mut r: Record = serde_json::from_value(serde_json::Value::Object(map))
+            .map_err(|e| format!("line {line}: the record {id} is not complete: {e}"))?;
+        r.id = id;
+        if out.iter().any(|o| o.id == r.id) {
+            return Err(format!("line {line}: the record {} appears twice", r.id));
+        }
+        out.push(r);
+        Ok(())
+    };
+    for (i, line) in text.lines().enumerate() {
+        let n = i + 1;
+        if let Some(id) = line.strip_prefix("## ") {
+            if let Some(c) = cur.take() {
+                finish(c, &mut out)?;
+            }
+            let id = id.trim();
+            let ok = id.strip_prefix("d-").is_some_and(|h| {
+                h.len() == 10 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            });
+            if !ok {
+                return Err(format!(
+                    "line {n}: `{id}` is not a record id (d- and ten hex digits)"
+                ));
+            }
+            cur = Some((id.to_string(), serde_json::Map::new(), n));
+            continue;
+        }
+        let Some((_, map, _)) = cur.as_mut() else {
+            // The title and the note above the first record.
+            continue;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Some((k, v)) = line.strip_prefix("- ").and_then(|l| l.split_once(": ")) else {
+            return Err(format!("line {n}: not a `- key: value` line"));
+        };
+        if !ORDER.contains(&k) {
+            return Err(format!("line {n}: unknown field `{k}`"));
+        }
+        let v: serde_json::Value = serde_json::from_str(v)
+            .map_err(|e| format!("line {n}: the value of {k} is not JSON: {e}"))?;
+        if map.insert(k.to_string(), v).is_some() {
+            return Err(format!("line {n}: {k} appears twice"));
+        }
+    }
+    if let Some(c) = cur.take() {
+        finish(c, &mut out)?;
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    pub fn rec(session: &str, stated: &str, position: usize, area: &str, topic: &str) -> Record {
+        Record {
+            id: record_id(session, position, topic),
+            area: area.into(),
+            topic: topic.into(),
+            kind: Kind::Decision,
+            state: RecordState::Current,
+            text: format!("The person decided {topic}."),
+            quote: "we do it \"next\" year\nreally".into(),
+            before: None,
+            after: None,
+            asked: None,
+            session: session.into(),
+            also_in: Vec::new(),
+            position,
+            stated: Some(stated.into()),
+            recorded: "2026-12-18T10:00:00.000Z".into(),
+            format: "origin".into(),
+            by: "full".into(),
+            proposal_reason: None,
+            confirmed: None,
+            rejected: None,
+            not_in_latest_note: false,
+            subject: None,
+            key: None,
+            value: None,
+            unit: None,
+            superseded_by: None,
+        }
+    }
+
+    #[test]
+    fn the_latest_statement_is_current_whatever_the_order() {
+        let old = rec("s-old", "2026-12-01T10:00:00.000Z", 3, "wohnen", "rent");
+        let new = rec("s-new", "2026-12-09T10:00:00.000Z", 1, "wohnen", "rent");
+        let other = rec("s-old", "2026-12-01T10:00:00.000Z", 4, "auto", "lease");
+        for order in [
+            vec![old.clone(), new.clone(), other.clone()],
+            vec![new.clone(), other.clone(), old.clone()],
+        ] {
+            let mut rs = order;
+            settle(&mut rs);
+            let get = |id: &str| rs.iter().find(|r| r.id == id).unwrap().clone();
+            assert_eq!(get(&new.id).state, RecordState::Current);
+            assert_eq!(get(&old.id).state, RecordState::Superseded);
+            assert_eq!(get(&old.id).superseded_by.as_deref(), Some(new.id.as_str()));
+            assert_eq!(get(&other.id).state, RecordState::Current);
+        }
+        // A waiting proposal changes nothing; confirmed, it competes.
+        let mut prop = rec("s-late", "2026-12-15T10:00:00.000Z", 1, "wohnen", "rent");
+        prop.proposal_reason = Some("the sheet differs".into());
+        let mut rs = vec![old.clone(), new.clone(), prop.clone()];
+        settle(&mut rs);
+        assert_eq!(
+            rs.iter().find(|r| r.id == prop.id).unwrap().state,
+            RecordState::Proposed
+        );
+        assert_eq!(
+            rs.iter().find(|r| r.id == new.id).unwrap().state,
+            RecordState::Current
+        );
+        for r in &mut rs {
+            if r.id == prop.id {
+                r.confirmed = Some("2026-12-16T10:00:00Z".into());
+            }
+        }
+        settle(&mut rs);
+        assert_eq!(
+            rs.iter().find(|r| r.id == prop.id).unwrap().state,
+            RecordState::Current
+        );
+        for r in &mut rs {
+            if r.id == prop.id {
+                r.rejected = Some("2026-12-17T10:00:00Z".into());
+            }
+        }
+        settle(&mut rs);
+        assert_eq!(
+            rs.iter().find(|r| r.id == prop.id).unwrap().state,
+            RecordState::Rejected
+        );
+        assert_eq!(
+            rs.iter().find(|r| r.id == new.id).unwrap().state,
+            RecordState::Current
+        );
+        // Same session end: the later position wins.
+        let a = rec("s", "2026-12-01T10:00:00.000Z", 1, "x", "t");
+        let b = rec("s", "2026-12-01T10:00:00.000Z", 2, "x", "t");
+        let mut rs = vec![b.clone(), a.clone()];
+        settle(&mut rs);
+        assert_eq!(rs[0].id, b.id);
+        assert_eq!(rs[0].state, RecordState::Current);
+    }
+
+    #[test]
+    fn a_rejection_blocks_the_same_message_and_the_same_statement() {
+        let mut no = rec("s1", "2026-12-01T10:00:00.000Z", 3, "wohnen", "rent");
+        let same_msg = rec("s1", "2026-12-01T10:00:00.000Z", 3, "wohnen", "other-topic");
+        let fork = rec("s1-fork", "2026-12-01T10:00:00.000Z", 7, "auto", "lease");
+        let other = rec("s1", "2026-12-01T10:05:00.000Z", 4, "wohnen", "rent");
+        assert!(!no.blocks(&same_msg), "not rejected yet");
+        assert!(no.same_statement(&fork) && !no.same_statement(&other));
+        no.rejected = Some("2026-12-02T10:00:00Z".into());
+        assert!(no.blocks(&same_msg) && no.blocks(&fork) && !no.blocks(&other));
+        let mut untimed = fork.clone();
+        untimed.stated = None;
+        assert!(!untimed.same_statement(&untimed.clone()));
+    }
+
+    #[test]
+    fn the_file_round_trips() {
+        let mut a = rec("s1", "2026-12-01T10:00:00.000Z", 3, "wohnen", "rent");
+        a.kind = Kind::Fact;
+        a.subject = Some("lease-1".into());
+        a.key = Some("rent".into());
+        a.value = Some("910.00".into());
+        a.unit = Some("EUR".into());
+        a.proposal_reason = Some("the sheet says 900.00 EUR".into());
+        a.asked = Some("...soll ich das notieren?".into());
+        a.not_in_latest_note = true;
+        a.by = "unattended".into();
+        a.before = Some("Vorher.".into());
+        a.after = Some("Nachher.".into());
+        a.also_in = vec!["s1-fork".into()];
+        let b = rec("s2", "2026-12-02T10:00:00.000Z", 1, "auto", "lease-end");
+        let mut rs = vec![a, b];
+        settle(&mut rs);
+        let text = render(&rs);
+        assert!(
+            text.contains("- quote: \"we do it \\\"next\\\" year\\nreally\""),
+            "{text}"
+        );
+        assert_eq!(parse(&text).unwrap(), rs);
+        assert_eq!(parse("# Decisions\n\nnote\n").unwrap(), vec![]);
+        // Strict: hand edits stop the write.
+        for (bad, why) in [
+            (text.replace("- area: \"auto\"", "- area: auto"), "not JSON"),
+            (
+                text.replace("- kind: \"decision\"", "- mood: \"x\""),
+                "unknown field",
+            ),
+            (
+                text.replace("- kind: \"decision\"", "kind: decision"),
+                "not a `- key",
+            ),
+            (text.replace("## d-", "## x-"), "not a record id"),
+            (text.replace("- kind: \"decision\"\n", ""), "not complete"),
+            (
+                format!(
+                    "{text}{}",
+                    text.lines().skip(3).collect::<Vec<_>>().join("\n")
+                ),
+                "twice",
+            ),
+        ] {
+            let e = parse(&bad).unwrap_err();
+            assert!(e.contains(why), "{why}: {e}");
+        }
+        assert_eq!(Kind::parse("answer"), Some(Kind::Answer));
+        assert_eq!(Kind::parse("wish"), None);
+        assert_eq!(Kind::Fact.as_str(), "fact");
+        assert_eq!(RecordState::Rejected.as_str(), "rejected");
+        assert!(text.contains("- not_in_latest_note: true"), "{text}");
+        assert!(!text.contains("- not_in_latest_note: false"), "{text}");
+        assert_eq!(record_id("s", 1, "t"), record_id("s", 1, "t"));
+        assert_ne!(record_id("s", 1, "t"), record_id("s", 2, "t"));
+        assert_ne!(record_id("s", 1, "t"), record_id("s", 1, "u"));
+    }
+}

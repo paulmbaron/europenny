@@ -6,6 +6,7 @@ mod cmd_facts;
 mod cmd_index;
 mod cmd_intake;
 mod cmd_mcp;
+mod cmd_session;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -16,8 +17,12 @@ fn main() {
         Some("index") => cmd_index::run(&args[1..]),
         Some("mcp") => cmd_mcp::run(&args[1..]),
         Some("digest") => cmd_intake::run_digest(&args[1..]),
+        Some("session") => cmd_session::run(&args[1..]),
+        Some("decisions") => cmd_session::run_decisions(&args[1..]),
         _ => {
-            eprintln!("usage: europenny <facts|bank|intake|index|digest|mcp> ...");
+            eprintln!(
+                "usage: europenny <facts|bank|intake|index|digest|session|decisions|mcp> ..."
+            );
             2
         }
     };

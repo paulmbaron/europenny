@@ -9,6 +9,7 @@ repository.workspace = true
 europenny-facts = { path = "../europenny-facts" }
 europenny-bank = { path = "../europenny-bank" }
 europenny-intake = { path = "../europenny-intake" }
+europenny-sessions = { path = "../europenny-sessions" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock", "serde"] }
 # Pinned to the version whose API was read for this crate. Default features are
 # off: no macros (tools are dispatched by hand) and no chrono feature.

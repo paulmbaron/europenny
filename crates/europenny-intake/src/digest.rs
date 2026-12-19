@@ -97,6 +97,15 @@ pub struct Digest {
     pub filed: Vec<FiledLine>,
     /// All sheets filed since; `filed` may be cut ([`Digest::capped`]).
     pub filed_total: usize,
+    /// What session notes changed in the decision records since: recorded,
+    /// superseded, proposed, confirmed (run log lines of `decision`).
+    pub decisions: Vec<String>,
+    pub decisions_total: usize,
+    /// The same, for changes an unattended run made (run log id
+    /// `by:unattended`): listed under their own heading until the person
+    /// has read the digest that shows them.
+    pub unattended_decisions: Vec<String>,
+    pub unattended_decisions_total: usize,
     pub inbox_files: usize,
     pub unreviewed: usize,
     /// The cut-off of this digest: where it read the run log to, with a
@@ -258,7 +267,10 @@ impl Digest {
 
     /// True when nothing needs the person and nothing new was filed.
     pub fn is_quiet(&self) -> bool {
-        self.needs_you.is_empty() && self.filed.is_empty()
+        self.needs_you.is_empty()
+            && self.filed.is_empty()
+            && self.decisions.is_empty()
+            && self.unattended_decisions.is_empty()
     }
 
     /// The lines per list that keep the text below [`DIGEST_TARGET_CHARS`]
@@ -285,6 +297,8 @@ impl Digest {
             s.lines.truncate(cap);
         }
         d.filed.truncate((cap * 2).max(1));
+        d.decisions.truncate((cap * 2).max(1));
+        d.unattended_decisions.truncate((cap * 2).max(1));
         d.read_until = self.cutoff_for(cap);
         d.cut = None;
         d
@@ -317,6 +331,30 @@ impl Digest {
             }
             if self.filed_total > n {
                 let _ = writeln!(s, "  ... {} more", self.filed_total - n);
+            }
+        }
+        for (title, lines, total) in [
+            (
+                "decisions from sessions",
+                &self.decisions,
+                self.decisions_total,
+            ),
+            (
+                "decisions written by an unattended run, not yet seen by the person",
+                &self.unattended_decisions,
+                self.unattended_decisions_total,
+            ),
+        ] {
+            if total == 0 {
+                continue;
+            }
+            let _ = writeln!(s, "\n{title} ({total}):");
+            let n = (cap * 2).max(1).min(lines.len());
+            for l in lines.iter().take(n) {
+                let _ = writeln!(s, "  - {l}");
+            }
+            if total > n {
+                let _ = writeln!(s, "  ... {} more; see decisions", total - n);
             }
         }
         let _ = writeln!(
@@ -545,6 +583,78 @@ fn section(title: &str, lines: Vec<String>) -> Option<Section> {
     })
 }
 
+/// The records of `_europenny/decisions.md` (format: docs/SCHEMA.md,
+/// written by the sessions crate) recorded after the cut-off whose id has
+/// no run log line in this digest: (id, line, written by an unattended
+/// run). A file that is missing or does not parse gives nothing here; the
+/// decisions tool reports it.
+fn unlogged_decisions(
+    root: &Path,
+    after: &dyn Fn(&str) -> bool,
+    logged: &HashSet<String>,
+) -> Vec<(String, String, bool)> {
+    let path = root.join("_europenny").join("decisions.md");
+    let ok =
+        std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink());
+    let Some(text) = ok.then(|| std::fs::read_to_string(&path).ok()).flatten() else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut blocks: Vec<(String, BTreeMap<String, serde_json::Value>)> = Vec::new();
+    for line in text.lines() {
+        if let Some(id) = line.strip_prefix("## ") {
+            blocks.push((id.trim().to_string(), BTreeMap::new()));
+        } else if let (Some((_, map)), Some((k, v))) = (
+            blocks.last_mut(),
+            line.strip_prefix("- ").and_then(|l| l.split_once(": ")),
+        ) && let Ok(v) = serde_json::from_str(v)
+        {
+            map.insert(k.to_string(), v);
+        }
+    }
+    for (id, m) in blocks.into_iter().rev() {
+        let s = |k: &str| m.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
+        let recorded = s("recorded");
+        if recorded.is_empty() || !after(&recorded) || logged.contains(&id) {
+            continue;
+        }
+        let stated = s("stated");
+        let mut line = format!(
+            "{} {id} {}/{}: \"{}\" ({}, session {})",
+            if s("state") == "proposed" {
+                "proposed"
+            } else {
+                "recorded"
+            },
+            s("area"),
+            s("topic"),
+            one_line(&s("quote")),
+            stated.get(..10).unwrap_or(if stated.is_empty() {
+                "no time"
+            } else {
+                &stated
+            }),
+            s("session")
+        );
+        for (k, label) in [
+            ("before", "after the sentence"),
+            ("after", "before the sentence"),
+        ] {
+            let v = s(k);
+            if !v.is_empty() {
+                let _ = write!(line, " {label} \"{}\"", one_line(&v));
+            }
+        }
+        let _ = write!(
+            line,
+            "; summary by the reading session: {} (listed from the records: its run log line is missing)",
+            one_line(&s("text"))
+        );
+        out.push((id, line, s("by") == "unattended"));
+    }
+    out
+}
+
 /// Make the digest. `bank` are the bank findings as of `as_of` (empty when
 /// there is no store); those at warning or alert that are neither
 /// acknowledged nor historic need the person.
@@ -761,6 +871,45 @@ pub fn digest(
             }
         }
     }
+    // What session notes changed in the decision records, newest first;
+    // what an unattended run changed (the sessions crate marks it with the
+    // id `by:unattended`) apart.
+    let mut decisions: Vec<String> = Vec::new();
+    let mut unattended_decisions: Vec<String> = Vec::new();
+    let mut logged: HashSet<String> = HashSet::new();
+    for e in journal
+        .entries
+        .iter()
+        .rev()
+        .filter(|e| e.op == "decision" && after(e))
+    {
+        logged.extend(e.ids.iter().cloned());
+        let line = match &e.detail {
+            Some(d) => one_line(d),
+            None => format!("{} {}", e.outcome, e.ids.join(" ")),
+        };
+        if e.ids.iter().any(|i| i == "by:unattended") {
+            unattended_decisions.push(line);
+        } else {
+            decisions.push(line);
+        }
+    }
+    // A record whose run log line was lost (the log could not be written
+    // after the record was) is listed from the records themselves.
+    let after_time = |t: &str| {
+        if strict {
+            t > bound.as_str()
+        } else {
+            t >= bound.as_str()
+        }
+    };
+    for (_, line, unattended) in unlogged_decisions(root, &after_time, &logged) {
+        if unattended {
+            unattended_decisions.push(line);
+        } else {
+            decisions.push(line);
+        }
+    }
     let inbox_files = crate::inbox::list_inbox(cfg, &base)
         .map(|l| l.total_files)
         .unwrap_or(0);
@@ -809,6 +958,10 @@ pub fn digest(
         needs_you,
         filed_total: filed.len(),
         filed,
+        decisions_total: decisions.len(),
+        decisions,
+        unattended_decisions_total: unattended_decisions.len(),
+        unattended_decisions,
         inbox_files,
         unreviewed: base
             .sheets()
@@ -1381,6 +1534,96 @@ pub(crate) mod tests {
         assert_eq!(capped.needs_you.last().unwrap().total, 40);
         assert_eq!(capped.render_text(), big.render_text());
         assert_eq!(capped.filed_total, big.filed_total);
+    }
+
+    /// Every change a session note made to the decision records (recorded,
+    /// superseded, proposed) is listed in the next digest, newest first, and
+    /// not again once the digest is read.
+    #[test]
+    fn a_record_whose_log_line_was_lost_is_listed_from_the_records() {
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        let g = digest(&cfg, &opts(), &[]).unwrap();
+        mark_read(&cfg, &g.read_until).unwrap();
+        let block = |id: &str, by: &str, recorded: &str| {
+            format!(
+                "\n## {id}\n- area: \"wohnen\"\n- topic: \"stay\"\n- state: \"current\"\n- text: \"Stays.\"\n- quote: \"Wir bleiben noch ein Jahr hier.\"\n- before: \"Lange ueberlegt.\"\n- session: \"s-x\"\n- stated: \"2026-12-10T09:00:00.000Z\"\n- recorded: \"{recorded}\"\n- by: \"{by}\"\n"
+            )
+        };
+        std::fs::write(
+            root.join("_europenny/decisions.md"),
+            format!(
+                "# Decisions\n{}{}{}",
+                block("d-00000000aa", "full", "2999-01-01T00:00:00.000Z"),
+                block("d-00000000bb", "unattended", "2999-01-01T00:00:00.000Z"),
+                block("d-00000000cc", "full", "2000-01-01T00:00:00.000Z"),
+            ),
+        )
+        .unwrap();
+        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        assert_eq!(g2.decisions_total, 1, "{g2:?}");
+        assert!(g2.decisions[0].starts_with("recorded d-00000000aa wohnen/stay: \"Wir bleiben noch ein Jahr hier.\" (2026-12-10, session s-x) after the sentence \"Lange ueberlegt.\""), "{g2:?}");
+        assert!(g2.decisions[0].contains("its run log line is missing"));
+        assert_eq!(g2.unattended_decisions_total, 1);
+        // With its run log line, the record is listed once, from the log.
+        {
+            let lock = crate::journal::JournalLock::acquire(root).unwrap();
+            assert!(
+                lock.note(
+                    &JournalEntry::new("decision", "recorded")
+                        .id("d-00000000aa")
+                        .detail("recorded d-00000000aa from the log")
+                )
+                .is_none()
+            );
+        }
+        let g3 = digest(&cfg, &opts(), &[]).unwrap();
+        assert_eq!(g3.decisions, ["recorded d-00000000aa from the log"]);
+    }
+
+    #[test]
+    fn decision_changes_are_listed_until_read() {
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        let g = digest(&cfg, &opts(), &[]).unwrap();
+        mark_read(&cfg, &g.read_until).unwrap();
+        {
+            let lock = crate::journal::JournalLock::acquire(root).unwrap();
+            for (what, line) in [
+                ("recorded", "recorded d-1 wohnen/stay: The person stays."),
+                (
+                    "superseded",
+                    "superseded d-0 wohnen/stay: The person moves. (replaced by d-1)",
+                ),
+            ] {
+                assert!(
+                    lock.note(&JournalEntry::new("decision", what).id("d-x").detail(line))
+                        .is_none()
+                );
+            }
+            let un = JournalEntry::new("decision", "recorded")
+                .id("d-y")
+                .id("by:unattended")
+                .detail("recorded d-y auto/lease: summary: Keeps the car.");
+            assert!(lock.note(&un).is_none());
+        }
+        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        assert!(!g2.is_quiet());
+        assert_eq!(g2.decisions_total, 2);
+        assert!(g2.decisions[0].starts_with("superseded d-0"), "{g2:?}");
+        let text = g2.render_text();
+        assert!(text.contains("decisions from sessions (2):"), "{text}");
+        assert!(text.contains("  - recorded d-1 wohnen/stay"), "{text}");
+        assert_eq!(g2.unattended_decisions_total, 1);
+        assert!(
+            text.contains("decisions written by an unattended run, not yet seen by the person (1):\n  - recorded d-y"),
+            "{text}"
+        );
+        mark_read(&cfg, &g2.read_until).unwrap();
+        let g3 = digest(&cfg, &opts(), &[]).unwrap();
+        assert!(g3.decisions.is_empty() && g3.decisions_total == 0);
+        assert!(g3.unattended_decisions.is_empty());
+        assert!(!g3.render_text().contains("decisions from sessions"));
     }
 }
 

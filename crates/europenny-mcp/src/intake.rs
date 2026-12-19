@@ -1267,10 +1267,19 @@ mod tests {
             "index_check",
             "index_write",
             "files",
+            "session_queue",
+            "session_digest",
+            "session_note",
+            "decisions",
         ];
         want.sort_unstable();
         assert_eq!(listed, want);
-        for name in ["sheet_review", "ack_finding", "intake_recover"] {
+        for name in [
+            "sheet_review",
+            "ack_finding",
+            "intake_recover",
+            "decision_confirm",
+        ] {
             let out = call(&ctx, name, json!({}));
             assert!(out.is_error);
             assert!(

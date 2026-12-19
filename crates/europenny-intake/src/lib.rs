@@ -48,7 +48,7 @@ pub use inbox::{
 pub use index_scope::{
     Counts, Coverage, DEFAULT_TODO_LIMIT, EntryChecker, EntryState, FileStatus, Gap, IndexScope,
     IndexState, IndexTodo, OPEN_ITEMS, RootCounts, TodoFile, TodoGroup, TodoOptions, clutter_name,
-    coverage, coverage_fingerprint, index_todo,
+    coverage, coverage_fingerprint, index_todo, not_local,
 };
 pub use index_write::{
     EntryCheck, EntryWritten, INDEX_GUIDE, PruneReport, SourceStamp, check_entry, index_stat,
@@ -69,7 +69,7 @@ pub use review::{
 };
 pub use safety::{
     MAX_ID_CHARS, MAX_VAULT_CHARS, canonical_inside, check_folder_setting, check_id, check_vault,
-    is_link, plain_segments, shown, spelling_on_disk,
+    is_link, plain_segments, shown, spelling_on_disk, tool_subdir,
 };
 pub use suggest::{
     MAX_SUGGESTIONS, PayeeSeries, Strength, SubjectMatch, payee_series, suggest_subjects,

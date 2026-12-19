@@ -326,10 +326,12 @@ dependencies = [
  "europenny-facts",
  "europenny-intake",
  "europenny-mcp",
+ "europenny-sessions",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
+ "toml",
 ]
 
 [[package]]
@@ -371,6 +373,7 @@ dependencies = [
  "europenny-bank",
  "europenny-facts",
  "europenny-intake",
+ "europenny-sessions",
  "rmcp",
  "rusqlite",
  "rust_decimal",
@@ -379,6 +382,21 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "europenny-sessions"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "europenny-facts",
+ "europenny-intake",
+ "rust_decimal",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "toml",
 ]
 
 [[package]]

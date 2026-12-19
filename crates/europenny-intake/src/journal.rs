@@ -28,7 +28,9 @@ pub struct JournalEntry {
     /// When the operation ended: RFC 3339, UTC, microseconds.
     pub time: String,
     /// `pull`, `sheet_write`, `review`, `review_all_clean`, `deadline_done`,
-    /// `recover`, `bank_import`, `bank_ack`, `bank_unack`, `bank_migrate`, `inbox_note`, `digest_mark_read`.
+    /// `recover`, `bank_import`, `bank_ack`, `bank_unack`, `bank_migrate`, `inbox_note`, `digest_mark_read`,
+    /// `session_sweep`, `session_note`, `decision` (one per change to the
+    /// decision records, listed by the digest), `decision_confirm`.
     pub op: String,
     /// Sheet ids, finding ids or import names the operation concerns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -359,6 +361,113 @@ impl JournalLock {
     pub fn append(&self, entry: &JournalEntry) -> Result<(), IntakeError> {
         append(&self.lock, &self.data_dir, entry)
     }
+
+    /// Append one line; a failure comes back as a warning line, the
+    /// operation itself stands.
+    pub fn note(&self, entry: &JournalEntry) -> Option<String> {
+        note(&self.lock, &self.data_dir, entry)
+    }
+
+    /// The data folder this lock is held for.
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// Give `<data>/_europenny/<segs...>/<name>` the content `bytes` under
+    /// the held lock: the folders are made one by one and never through a
+    /// link, and the file is a new file renamed over the old name, so
+    /// nothing is ever written through an existing file, a link or a hard
+    /// link. The path written.
+    pub fn replace_tool_file(
+        &self,
+        segs: &[&str],
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, IntakeError> {
+        self.lock
+            .verify("tool-file")
+            .map_err(IntakeError::from_lock)?;
+        let dir = crate::safety::tool_subdir(&self.data_dir, segs)
+            .map_err(|e| IntakeError::Refused(vec![e]))?;
+        crate::safety::replace_tool_file(&dir, name, bytes)
+            .map_err(|e| IntakeError::Refused(vec![e]))
+    }
+
+    /// Remove the file `<data>/_europenny/<segs...>/<name>` under the held
+    /// lock: only a regular file (a link is refused, a folder too), only
+    /// below the tool's own folder. True when it was there and is gone.
+    pub fn remove_tool_file(&self, segs: &[&str], name: &str) -> Result<bool, IntakeError> {
+        self.lock
+            .verify("tool-file")
+            .map_err(IntakeError::from_lock)?;
+        let dir = crate::safety::tool_subdir(&self.data_dir, segs)
+            .map_err(|e| IntakeError::Refused(vec![e]))?;
+        if let Some(p) = crate::safety::file_name_problem(name) {
+            return Err(IntakeError::Refused(vec![p]));
+        }
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(io_err(&path)(e)),
+            Ok(m) if m.is_file() && !m.file_type().is_symlink() => {
+                std::fs::remove_file(&path).map_err(io_err(&path))?;
+                Ok(true)
+            }
+            Ok(_) => Err(IntakeError::Refused(vec![format!(
+                "{} is a link or a folder; it is not removed",
+                crate::safety::shown(&path)
+            )])),
+        }
+    }
+
+    /// Move the file `<data>/_europenny/<from...>/<name>` into
+    /// `<data>/_europenny/<to...>/` under the held lock, keeping its name
+    /// (with `.1`, `.2`, ... added when the name is taken there). Only a
+    /// regular file is moved, never a link or a folder; nothing is
+    /// deleted or overwritten. The new path.
+    pub fn move_tool_file(
+        &self,
+        from: &[&str],
+        name: &str,
+        to: &[&str],
+    ) -> Result<PathBuf, IntakeError> {
+        self.lock
+            .verify("tool-file")
+            .map_err(IntakeError::from_lock)?;
+        if let Some(p) = crate::safety::file_name_problem(name) {
+            return Err(IntakeError::Refused(vec![p]));
+        }
+        let src_dir = crate::safety::tool_subdir(&self.data_dir, from)
+            .map_err(|e| IntakeError::Refused(vec![e]))?;
+        let src = src_dir.join(name);
+        let m = std::fs::symlink_metadata(&src).map_err(io_err(&src))?;
+        if !m.is_file() || m.file_type().is_symlink() {
+            return Err(IntakeError::Refused(vec![format!(
+                "{} is a link or a folder; it is not moved",
+                crate::safety::shown(&src)
+            )]));
+        }
+        let dst_dir = crate::safety::tool_subdir(&self.data_dir, to)
+            .map_err(|e| IntakeError::Refused(vec![e]))?;
+        for n in 0..100 {
+            let dst = if n == 0 {
+                dst_dir.join(name)
+            } else {
+                dst_dir.join(format!("{name}.{n}"))
+            };
+            match std::fs::symlink_metadata(&dst) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::rename(&src, &dst).map_err(io_err(&src))?;
+                    return Ok(dst);
+                }
+                Err(e) => return Err(io_err(&dst)(e)),
+                Ok(_) => {}
+            }
+        }
+        Err(IntakeError::Refused(vec![format!(
+            "no free name for {name} in the destination folder"
+        )]))
+    }
 }
 
 /// The data folder of a bank store at `<data>/_europenny/<file>`, where its
@@ -534,6 +643,63 @@ mod tests {
         let j = JournalLock::acquire(&data2).unwrap();
         assert!(j.append(&JournalEntry::new("pull", "ok")).is_err());
         assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+    }
+
+    /// Files of the tool's own folder: written as new files, removed only
+    /// when they are plain files below `_europenny`.
+    #[test]
+    fn tool_files_are_replaced_and_removed_under_the_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        std::fs::create_dir(&root).unwrap();
+        let j = JournalLock::acquire(&root).unwrap();
+        assert_eq!(j.data_dir(), root.as_path());
+        let p = j
+            .replace_tool_file(&["sessions"], "queue.jsonl", b"a\n")
+            .unwrap();
+        assert_eq!(p, root.join("_europenny/sessions/queue.jsonl"));
+        assert_eq!(std::fs::read(&p).unwrap(), b"a\n");
+        j.replace_tool_file(&["sessions"], "queue.jsonl", b"b\n")
+            .unwrap();
+        assert_eq!(std::fs::read(&p).unwrap(), b"b\n");
+        assert!(j.remove_tool_file(&["sessions"], "queue.jsonl").unwrap());
+        assert!(!j.remove_tool_file(&["sessions"], "queue.jsonl").unwrap());
+        assert!(
+            j.remove_tool_file(&["sessions"], "../journal.jsonl")
+                .is_err()
+        );
+        std::fs::create_dir(root.join("_europenny/sessions/sub")).unwrap();
+        assert!(j.remove_tool_file(&["sessions"], "sub").is_err());
+        // Moving: kept, never overwritten, folders refused.
+        j.replace_tool_file(&["sessions", "spool"], "x.json", b"1")
+            .unwrap();
+        let m = j
+            .move_tool_file(
+                &["sessions", "spool"],
+                "x.json",
+                &["sessions", "spool", "bad"],
+            )
+            .unwrap();
+        assert_eq!(m, root.join("_europenny/sessions/spool/bad/x.json"));
+        j.replace_tool_file(&["sessions", "spool"], "x.json", b"2")
+            .unwrap();
+        let m2 = j
+            .move_tool_file(
+                &["sessions", "spool"],
+                "x.json",
+                &["sessions", "spool", "bad"],
+            )
+            .unwrap();
+        assert!(m2.ends_with("x.json.1"));
+        assert_eq!(std::fs::read(&m).unwrap(), b"1");
+        assert_eq!(std::fs::read(&m2).unwrap(), b"2");
+        assert!(j.move_tool_file(&["sessions"], "sub", &["x"]).is_err());
+        assert!(
+            j.move_tool_file(&["sessions", "spool"], "gone.json", &["x"])
+                .is_err()
+        );
+        assert!(j.note(&JournalEntry::new("pull", "ok")).is_none());
+        assert_eq!(read_journal(&root).unwrap().entries.len(), 1);
     }
 
     #[test]
