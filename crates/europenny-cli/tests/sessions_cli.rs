@@ -360,6 +360,7 @@ fn the_session_guide_and_projects_from_the_command_line() {
     let set = [
         "project",
         "set",
+        "--create",
         "move-out",
         "--data",
         d,
@@ -386,7 +387,9 @@ fn the_session_guide_and_projects_from_the_command_line() {
     let reg = std::fs::read_to_string(w.data.join("_europenny/projects.md")).unwrap();
     assert!(reg.contains("- created_by: \"unattended\""), "{reg}");
     // It does not finish one; the person does.
-    let done = ["project", "set", "move-out", "--data", d, "--state", "done"];
+    let done = [
+        "project", "set", "--change", "move-out", "--data", d, "--state", "done",
+    ];
     let out = run(&done, b"", env);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("the person's call"));
@@ -394,6 +397,7 @@ fn the_session_guide_and_projects_from_the_command_line() {
     let near = [
         "project",
         "set",
+        "--create",
         "relocation",
         "--data",
         d,
@@ -411,11 +415,63 @@ fn the_session_guide_and_projects_from_the_command_line() {
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
     assert_eq!(v["project"]["where"][0], "wohnen/umzug");
     let out = run(
-        &["project", "set", "move-out", "--data", d, "--state", "done"],
+        &[
+            "project", "set", "--change", "move-out", "--data", d, "--state", "done",
+        ],
         b"",
         None,
     );
     assert_eq!(out.status.code(), Some(0));
+    // No action: clap refuses; create on an existing slug is refused.
+    let out = run(
+        &["project", "set", "move-out", "--data", d, "--goal", "x"],
+        b"",
+        None,
+    );
+    assert_eq!(out.status.code(), Some(2));
+    let out = run(&set, b"", None);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("exists already"));
+    // A candidate held back from an unattended run, dismissed by the person.
+    let cand = [
+        "project",
+        "set",
+        "--create",
+        "relocation",
+        "--data",
+        d,
+        "--title",
+        "move out",
+        "--goal",
+        "x",
+        "--quote",
+        "Wir ziehen vielleicht um.",
+    ];
+    let out = run(&cand, b"", env);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out.stdout).contains("candidate"));
+    let dismiss = [
+        "project",
+        "set",
+        "--dismiss",
+        "relocation",
+        "--data",
+        d,
+        "--reason",
+        "no",
+    ];
+    assert_eq!(run(&dismiss, b"", env).status.code(), Some(1));
+    assert_eq!(run(&dismiss, b"", None).status.code(), Some(0));
+    let c = std::fs::read_to_string(w.data.join("_europenny/project-candidates.md")).unwrap();
+    assert!(
+        c.contains("- state: \"dismissed\"") && c.contains("Wir ziehen vielleicht um."),
+        "{c}"
+    );
     let out = run(&["projects", "--data", d], b"", None);
     assert!(String::from_utf8_lossy(&out.stdout).contains("1 parked or done"));
     let out = run(&["project", "boat", "--data", d], b"", None);

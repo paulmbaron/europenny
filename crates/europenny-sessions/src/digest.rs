@@ -181,8 +181,10 @@ fn paginate(t: &Transcript, noted_up_to: usize) -> Vec<Vec<DigestTurn>> {
     pages
 }
 
-/// The digest of a queued session's transcript. Reads only: nothing is
-/// written, no lock is taken.
+/// The digest of a queued session's transcript. It reads the transcript
+/// and writes nothing to it; a session not in the queue is registered from
+/// the roots (`register`: under the write lock, one queue line and a run
+/// log line), otherwise nothing is written and no lock is taken.
 pub fn session_digest(
     data_dir: &Path,
     session: &str,

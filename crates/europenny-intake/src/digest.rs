@@ -30,6 +30,85 @@ pub const MARKER_FILE: &str = "_europenny/digest-read.json";
 pub const DIGEST_TARGET_CHARS: usize = 2_500;
 /// Deadlines due within this many days need the person.
 const DEADLINE_DAYS: i64 = 14;
+/// The most lines each list of project events (new, changed, candidates)
+/// and of rewritten sessions shows; the rest is carried to the next digest.
+pub const EVENT_LIST_CAP: usize = 20;
+
+/// One line of a list the person sees in full: a project set up, changed or
+/// held back as a candidate, or a session rewritten since it was noted.
+/// `section` is `new`, `changed`, `candidate` or `rewritten`; `id` is the
+/// project's or candidate's slug, or the session id.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Event {
+    pub section: String,
+    pub id: String,
+    pub line: String,
+}
+
+/// The sections of [`Event`], in the order the digest lists them, with
+/// their headings and where the rest is.
+const EVENT_SECTIONS: [(&str, &str, &str); 4] = [
+    ("new", "new projects", "projects"),
+    ("changed", "changed projects", "projects"),
+    (
+        "candidate",
+        "project candidates (held back, not set up)",
+        "projects all: true",
+    ),
+    (
+        "rewritten",
+        "sessions rewritten since they were noted: an attended session re-reads them (reread: true)",
+        "session_queue",
+    ),
+];
+
+/// The events these run log entries hold, oldest first: `project_set`
+/// created or changed, `project_candidate` recorded, `session_rewritten`.
+pub fn events_of(entries: &[JournalEntry], after: impl Fn(&JournalEntry) -> bool) -> Vec<Event> {
+    entries
+        .iter()
+        .filter(|e| after(e))
+        .filter_map(|e| {
+            let section = match (e.op.as_str(), e.outcome.as_str()) {
+                ("project_set", "created") => "new",
+                ("project_set", "changed") => "changed",
+                ("project_candidate", "recorded") => "candidate",
+                ("session_rewritten", _) => "rewritten",
+                _ => return None,
+            };
+            Some(Event {
+                section: section.to_string(),
+                id: e.ids.first().cloned().unwrap_or_default(),
+                line: match &e.detail {
+                    Some(d) => one_line(d),
+                    None => e.ids.join(" "),
+                },
+            })
+        })
+        .collect()
+}
+
+/// The events a digest shows (the first [`EVENT_LIST_CAP`] of each section:
+/// the carried ones first, then the fresh ones, oldest first) and the rest,
+/// which the marker carries to the next digest. A pure decision.
+pub fn split_events(carried: &[Event], fresh: Vec<Event>) -> (Vec<Event>, Vec<Event>) {
+    let (mut shown, mut rest) = (Vec::new(), Vec::new());
+    for (section, _, _) in EVENT_SECTIONS {
+        let all = carried
+            .iter()
+            .cloned()
+            .chain(fresh.iter().cloned())
+            .filter(|e| e.section == section);
+        for (i, e) in all.enumerate() {
+            if i < EVENT_LIST_CAP {
+                shown.push(e);
+            } else {
+                rest.push(e);
+            }
+        }
+    }
+    (shown, rest)
+}
 
 /// Which filed sheets the digest lists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,10 +185,13 @@ pub struct Digest {
     /// has read the digest that shows them.
     pub unattended_decisions: Vec<String>,
     pub unattended_decisions_total: usize,
-    /// Projects created since (run log lines `project_set created`), with
-    /// title, goal, who created them and the session: listed until the
-    /// person has read the digest that shows them.
-    pub new_projects: Vec<String>,
+    /// Projects set up, projects changed, candidates held back and sessions
+    /// rewritten since the last read digest, each list in full up to
+    /// [`EVENT_LIST_CAP`] lines (the rest comes in the next digest): listed
+    /// until the person has read the digest that shows them.
+    pub events: Vec<Event>,
+    /// Per section, how many there are in all (shown and carried).
+    pub event_totals: BTreeMap<String, usize>,
     pub inbox_files: usize,
     pub unreviewed: usize,
     /// The cut-off of this digest: where it read the run log to, with a
@@ -275,7 +357,7 @@ impl Digest {
             && self.filed.is_empty()
             && self.decisions.is_empty()
             && self.unattended_decisions.is_empty()
-            && self.new_projects.is_empty()
+            && self.events.is_empty()
     }
 
     /// The lines per list that keep the text below [`DIGEST_TARGET_CHARS`]
@@ -349,7 +431,6 @@ impl Digest {
                 &self.unattended_decisions,
                 self.unattended_decisions_total,
             ),
-            ("new projects", &self.new_projects, self.new_projects.len()),
         ] {
             if total == 0 {
                 continue;
@@ -361,6 +442,25 @@ impl Digest {
             }
             if total > n {
                 let _ = writeln!(s, "  ... {} more; see decisions", total - n);
+            }
+        }
+        for (section, title, see) in EVENT_SECTIONS {
+            let total = self.event_totals.get(section).copied().unwrap_or(0);
+            if total == 0 {
+                continue;
+            }
+            let _ = writeln!(s, "\n{title} ({total}):");
+            let mut n = 0;
+            for e in self.events.iter().filter(|e| e.section == section) {
+                let _ = writeln!(s, "  - {}", e.line);
+                n += 1;
+            }
+            if total > n {
+                let _ = writeln!(
+                    s,
+                    "  ... {} more, in the next digest once this one is marked read; see {see}",
+                    total - n
+                );
             }
         }
         let _ = writeln!(
@@ -405,6 +505,9 @@ struct Marker {
     /// Inbox notes that were open then.
     #[serde(default)]
     notes: Vec<NoteLine>,
+    /// Events not shown for the cap: carried to the next digest.
+    #[serde(default)]
+    events: Vec<Event>,
 }
 
 fn marker(data_dir: &Path) -> Option<Marker> {
@@ -416,6 +519,23 @@ fn marker(data_dir: &Path) -> Option<Marker> {
 /// covered), or `None` when no digest was marked read.
 pub fn digest_read_until(data_dir: &Path) -> Option<String> {
     marker(data_dir).map(|m| m.read_until)
+}
+
+/// The ids of one section of [`Event`]s the person has not seen: carried
+/// by the last read digest, or logged after it. `None` when no digest was
+/// ever marked read (or the run log cannot be read): nothing counts as seen.
+pub fn digest_unseen(data_dir: &Path, section: &str) -> Option<Vec<String>> {
+    let m = marker(data_dir)?;
+    let (j, _) = read_journal_since(data_dir, m.offset).ok()?;
+    let fresh = events_of(&j.entries, |e| e.time > m.read_until);
+    Some(
+        m.events
+            .iter()
+            .chain(fresh.iter())
+            .filter(|e| e.section == section)
+            .map(|e| e.id.clone())
+            .collect(),
+    )
 }
 
 /// The sheets these run log entries show filed (after the marker's time
@@ -922,17 +1042,17 @@ pub fn digest(
             decisions.push(line);
         }
     }
-    // Projects sessions set up since, the newest first.
-    let new_projects: Vec<String> = journal
-        .entries
-        .iter()
-        .rev()
-        .filter(|e| e.op == "project_set" && e.outcome == "created" && after(e))
-        .map(|e| match &e.detail {
-            Some(d) => one_line(d),
-            None => e.ids.join(" "),
-        })
-        .collect();
+    // Projects set up, changed and held back, and rewritten sessions: in
+    // full up to the cap, the ones carried from the last read digest first.
+    let carried_events: Vec<Event> = match (&opts.since, &m) {
+        (Since::Last, Some(m)) => m.events.clone(),
+        _ => Vec::new(),
+    };
+    let (events, rest) = split_events(&carried_events, events_of(&journal.entries, after));
+    let mut event_totals: BTreeMap<String, usize> = BTreeMap::new();
+    for e in events.iter().chain(rest.iter()) {
+        *event_totals.entry(e.section.clone()).or_default() += 1;
+    }
     let inbox_files = crate::inbox::list_inbox(cfg, &base)
         .map(|l| l.total_files)
         .unwrap_or(0);
@@ -985,7 +1105,8 @@ pub fn digest(
         decisions,
         unattended_decisions_total: unattended_decisions.len(),
         unattended_decisions,
-        new_projects,
+        events,
+        event_totals,
         inbox_files,
         unreviewed: base
             .sheets()
@@ -1044,6 +1165,16 @@ pub fn mark_read(cfg: &IntakeConfig, until: &str) -> Result<MarkRead, IntakeErro
         .max()
         .or(after)
         .unwrap_or_else(now_stamp);
+    // The events the digest at this cut-off showed are seen; the rest is
+    // carried, so the "new" mark moves only for what was shown.
+    let old_events = old.as_ref().map(|m| m.events.clone()).unwrap_or_default();
+    let old_until = old.as_ref().map(|m| m.read_until.clone());
+    let (_, events) = split_events(
+        &old_events,
+        events_of(&j.entries, |e| {
+            old_until.as_deref().is_none_or(|t| e.time.as_str() > t)
+        }),
+    );
     let carried = old.map(|m| m.notes).unwrap_or_default();
     let until = until.trim().to_string();
     let m = Marker {
@@ -1054,6 +1185,7 @@ pub fn mark_read(cfg: &IntakeConfig, until: &str) -> Result<MarkRead, IntakeErro
             .into_iter()
             .take(MAX_CARRIED_NOTES)
             .collect(),
+        events,
     };
     let path = root.join(MARKER_FILE);
     crate::safety::tool_dir(root).map_err(io_err(&path))?;
@@ -1650,6 +1782,83 @@ pub(crate) mod tests {
         assert!(g3.decisions.is_empty() && g3.decisions_total == 0);
         assert!(g3.unattended_decisions.is_empty());
         assert!(!g3.render_text().contains("decisions from sessions"));
+    }
+
+    #[test]
+    fn events_are_listed_twenty_at_a_time_and_carried() {
+        let ev = |section: &str, i: usize| Event {
+            section: section.into(),
+            id: format!("p-{i:02}"),
+            line: format!("line {i}"),
+        };
+        // Pure: the carried ones first, the cap per section.
+        let fresh: Vec<Event> = (0..25)
+            .map(|i| ev("new", i))
+            .chain([ev("changed", 0)])
+            .collect();
+        let (shown, rest) = split_events(&[ev("new", 99)], fresh);
+        assert_eq!(
+            shown.iter().filter(|e| e.section == "new").count(),
+            EVENT_LIST_CAP
+        );
+        assert_eq!(shown[0].id, "p-99");
+        assert_eq!(rest.len(), 6);
+        assert!(shown.iter().any(|e| e.section == "changed"));
+        // From the run log: the sections by op and outcome.
+        let entries = [
+            JournalEntry::new("project_set", "created")
+                .id("a")
+                .detail("A"),
+            JournalEntry::new("project_set", "changed").id("b"),
+            JournalEntry::new("project_candidate", "recorded")
+                .id("c")
+                .detail("C"),
+            JournalEntry::new("project_candidate", "dismissed").id("c"),
+            JournalEntry::new("session_rewritten", "ok").id("s"),
+        ];
+        let got: Vec<(String, String)> = events_of(&entries, |_| true)
+            .into_iter()
+            .map(|e| (e.section, e.line))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("new".to_string(), "A".to_string()),
+                ("changed".into(), "b".into()),
+                ("candidate".into(), "C".into()),
+                ("rewritten".into(), "s".into())
+            ]
+        );
+        // Through the marker: what a digest did not show stays unseen.
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        assert!(digest_unseen(root, "new").is_none(), "no digest read yet");
+        {
+            let lock = crate::journal::JournalLock::acquire(root).unwrap();
+            for i in 0..22 {
+                let e = JournalEntry::new("project_set", "created")
+                    .id(format!("p-{i:02}"))
+                    .detail(format!("Project {i}"));
+                assert!(lock.note(&e).is_none());
+            }
+        }
+        let g = digest(&cfg, &opts(), &[]).unwrap();
+        assert_eq!(g.events.len(), EVENT_LIST_CAP);
+        assert_eq!(g.event_totals.get("new"), Some(&22));
+        let text = g.render_text();
+        assert!(
+            text.contains("new projects (22):") && text.contains("  ... 2 more"),
+            "{text}"
+        );
+        mark_read(&cfg, &g.read_until).unwrap();
+        assert_eq!(digest_unseen(root, "new").unwrap(), ["p-20", "p-21"]);
+        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        assert!(
+            g2.render_text()
+                .contains("new projects (2):\n  - Project 20\n  - Project 21")
+        );
+        mark_read(&cfg, &g2.read_until).unwrap();
+        assert!(digest_unseen(root, "new").unwrap().is_empty());
     }
 }
 

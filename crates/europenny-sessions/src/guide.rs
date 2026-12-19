@@ -37,7 +37,7 @@ Quotes:
 Becomes a proposal for the person: a fact against a document value, a short answer with nothing asked before it, a message without time, a message over 2,000 characters, an older-format transcript. Only the person answers (decision_confirm).
 
 Areas: the roles (folders and index roots; a top folder named projects is not one), projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
-Projects: a goal and an end, more than one chat or step (a purchase, a move, a build). Not a one-off answer, not a standing role such as insurance or tax: those are areas. When the person takes one on, set it up without asking, in the note (new_projects = [{slug, title, goal, where}]) or with project_set, and tell them in one line. One resembling an existing project is refused with the candidates: note into it, or resend with distinct_from. An unwanted one the person sets to done with the reason \"not a project\"; nothing is deleted.";
+Projects: a goal and an end, more than one chat or step (a purchase, a move, a build). Not a one-off answer, not a standing role such as insurance or tax: those are areas. When the person takes one on, set it up without asking (note new_projects = [{slug, title, goal, where}], or project_set action create; change edits) and tell them in one line. One resembling a project is refused: note into it, or (attended) resend with distinct_from. Unattended runs fill only empty fields; one held back becomes a candidate, its notes go to general. An unwanted one the person sets to done with the reason \"not a project\"; nothing is deleted.";
 
 /// The most characters of the whole guide.
 const GUIDE_MAX_CHARS: usize = 3_000;
@@ -83,6 +83,8 @@ mod tests {
             "no date or priority",
             "set it up without asking",
             "\"not a project\"",
+            "action create",
+            "becomes a candidate",
         ] {
             assert!(SESSION_GUIDE.contains(want), "{want}");
         }
@@ -105,6 +107,8 @@ mod tests {
                 created_by: None,
                 session: None,
                 end_reason: None,
+                distinct_from: Vec::new(),
+                history: Vec::new(),
             })
             .collect();
         std::fs::create_dir_all(tmp.path().join("_europenny")).unwrap();

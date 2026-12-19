@@ -52,6 +52,10 @@ pub enum State {
     Own,
     /// A hook named a transcript outside the configured roots: never read.
     Refused,
+    /// Noted before, and the part its notes read is not what it was: the
+    /// transcript was rewritten or shrank. Only an attended session re-reads
+    /// it (`reread: true`); not counted as unread.
+    Rewritten,
 }
 
 impl State {
@@ -63,6 +67,7 @@ impl State {
             State::Gone => "gone",
             State::Own => "own",
             State::Refused => "refused",
+            State::Rewritten => "rewritten",
         }
     }
 
@@ -303,6 +308,17 @@ pub fn link_on_the_way(path: &str, roots: &[String]) -> Option<String> {
 /// `own` (the reading run's variable is set) the session is registered as
 /// the reading run's own. The spool file written.
 pub fn mark(data_dir: &Path, input: &[u8], now: &str, own: bool) -> Result<PathBuf, SessionError> {
+    mark_start(data_dir, input, now, own).map(|(p, _)| p)
+}
+
+/// [`mark`], and the line a starting session is told ([`start_line`]):
+/// none when the transcript was refused.
+pub fn mark_start(
+    data_dir: &Path,
+    input: &[u8],
+    now: &str,
+    own: bool,
+) -> Result<(PathBuf, Option<String>), SessionError> {
     let mut m = parse_hook_input(input, now).map_err(SessionError::refused)?;
     if !data_dir.is_dir() {
         return Err(SessionError::DataNotFound(europenny_intake::shown(
@@ -344,14 +360,15 @@ pub fn mark(data_dir: &Path, input: &[u8], now: &str, own: bool) -> Result<PathB
     let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR, SPOOL_DIR])
         .map_err(SessionError::refused)?;
     let bytes = serde_json::to_vec(&m).map_err(|e| SessionError::refused(e.to_string()))?;
-    write_new(&dir, &m.session_id, &bytes)
+    let path = write_new(&dir, &m.session_id, &bytes)?;
+    Ok((path, start_line(&m, own)))
 }
 
 /// The one line `session mark` prints for a session that starts (hook event
 /// `SessionStart`), so the running session knows its own id; `None` for
 /// every other event and under the reading run's variable (`own`).
 pub fn start_line(m: &SpoolMark, own: bool) -> Option<String> {
-    (!own && m.event.as_deref() == Some("SessionStart")).then(|| {
+    (!own && m.refused.is_none() && m.event.as_deref() == Some("SessionStart")).then(|| {
         format!(
             "europenny: this chat is session {}; record what the person decides with session_note (session_guide).",
             m.session_id
@@ -767,6 +784,7 @@ impl QueueView {
             unread_since: unread.iter().map(|e| newest(e).to_string()).min(),
             gone_unread: gone_unread(&self.entries),
             refused: self.refused().len(),
+            rewritten: self.with_state(State::Rewritten).len(),
             waiting: self.pending_marks,
             roots,
         }
@@ -846,7 +864,8 @@ pub fn beyond_noted(t: &crate::transcript::Transcript, n: u64, hash: &str) -> Be
 /// Settle an entry on what lies beyond its noted part: with nothing typed
 /// beyond, it is read and the read part reaches as far as `t` was read;
 /// typed messages beyond leave it new with an unread part; a rewritten one
-/// is new with the reason. A pure decision on the entry.
+/// has its own state, `rewritten`, with the reason. A pure decision on the
+/// entry.
 pub fn settle_beyond(e: &mut QueueEntry, t: &crate::transcript::Transcript, b: Beyond) {
     match b {
         Beyond::Nothing => {
@@ -863,7 +882,7 @@ pub fn settle_beyond(e: &mut QueueEntry, t: &crate::transcript::Transcript, b: B
             e.reason = None;
         }
         Beyond::Rewritten => {
-            e.state = State::New;
+            e.state = State::Rewritten;
             e.reason = Some(REWRITTEN.to_string());
         }
     }
@@ -964,6 +983,9 @@ pub struct Coverage {
     pub gone_unread: usize,
     /// Named by a hook outside the configured roots: never read.
     pub refused: usize,
+    /// Rewritten since they were noted: an attended session re-reads them.
+    /// Not counted in `unread`.
+    pub rewritten: usize,
     /// Registrations in the spool waiting for a sweep.
     pub waiting: usize,
     /// Transcript roots configured.
@@ -1003,6 +1025,12 @@ impl Coverage {
             out.push(format!(
                 "sessions: {} gone before they were read; what they held is not in the record",
                 self.gone_unread
+            ));
+        }
+        if self.rewritten > 0 {
+            out.push(format!(
+                "sessions: {} rewritten since they were noted: an attended session re-reads them (session_digest, then session_note with reread: true)",
+                self.rewritten
             ));
         }
         if self.refused > 0 {
@@ -1197,6 +1225,9 @@ pub struct SweepReport {
     pub changed: bool,
     /// Sessions not yet read after the sweep.
     pub unread: usize,
+    /// Sessions found rewritten since their note by this sweep: listed once
+    /// in the digest (run log `session_rewritten`).
+    pub rewritten: Vec<String>,
 }
 
 impl SweepReport {
@@ -1216,6 +1247,12 @@ impl SweepReport {
             self.unreadable,
             self.unread
         );
+        if !self.rewritten.is_empty() {
+            s.push_str(&format!(
+                "  {} rewritten since their note: an attended session re-reads them (reread: true)\n",
+                self.rewritten.len()
+            ));
+        }
         if self.read_without_note > 0 {
             s.push_str(&format!(
                 "  {} grown since their note without a typed message of the person: read, no note needed\n",
@@ -1454,6 +1491,9 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
                 if let Ok(t) = read_transcript_file_at(path, size, Some(&e.session_id), &[n]) {
                     let b = beyond_noted(&t, n, &h);
                     settle_beyond(e, &t, b);
+                    if b == Beyond::Rewritten {
+                        rep.rewritten.push(e.session_id.clone());
+                    }
                     if b == Beyond::Nothing {
                         rep.read_without_note += 1;
                         let was_read = before
@@ -1518,6 +1558,17 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
                 }
             ));
         rep.warnings.extend(lock.note(&entry));
+        for id in &rep.rewritten {
+            rep.warnings.extend(
+                lock.note(
+                    &JournalEntry::new("session_rewritten", "ok")
+                        .id(id.clone())
+                        .detail(format!(
+                            "session {id}: {REWRITTEN}; an attended session re-reads it (session_digest, then session_note with reread: true)"
+                        )),
+                ),
+            );
+        }
     }
     Ok(rep)
 }
@@ -1815,6 +1866,7 @@ mod tests {
             unread_since: Some("2026-12-01T00:00:00Z".into()),
             gone_unread: 1,
             refused: 1,
+            rewritten: 0,
             waiting: 3,
             roots: 1,
         };

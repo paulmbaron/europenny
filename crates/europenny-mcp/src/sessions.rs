@@ -5,8 +5,8 @@
 use std::fmt::Write as _;
 
 use europenny_sessions::{
-    By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, ResolutionDraft, confirm,
-    coverage, decision_summary, list_decisions, list_projects, note_session, project_card,
+    By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, ResolutionDraft, SetAction,
+    confirm, coverage, decision_summary, list_decisions, list_projects, note_session, project_card,
     queue_view, session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
@@ -141,9 +141,10 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project_set",
-            description: "Create a project or change its title, goal, state (active, parked, done) or where (paths of its files, compared as strings, never read). When the person takes on something new, set it up without asking and tell them in one line. A project resembling an existing one is refused with the candidates unless distinct_from names them. Parking, finishing (reason \"not a project\" for an unwanted one) and reopening only in the full profile. Nothing is deleted. Changes _europenny/projects.md.",
+            description: "action create sets up a project (refused when the slug exists), change changes its title, goal, state (active, parked, done) or where (paths of its files, compared as strings, never read), dismiss drops a held-back candidate (full profile). When the person takes on something new, set it up without asking and tell them in one line. One resembling an existing project is refused unless distinct_from names it (full profile only). Unattended: fills empty fields only, never parks, finishes or reopens, and past 5 projects the person has not seen it records a candidate instead. Nothing is deleted. Changes _europenny/projects.md.",
             input_schema: schema(
                 json!({
+                    "action": {"type": "string", "enum": ["create", "change", "dismiss"], "description": "create a new one (or set up a candidate), change one that exists, dismiss a candidate."},
                     "slug": {"type": "string", "maxLength": 60, "description": "kebab-case, for example car-purchase."},
                     "title": {"type": "string", "maxLength": 120},
                     "goal": {"type": "string", "maxLength": 300, "description": "One line: what the project is for."},
@@ -152,8 +153,9 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                     "reason": {"type": "string", "maxLength": 300, "description": "With parked or done: why."},
                     "distinct_from": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 60}, "description": "Existing projects a new one resembles and is different from."},
                     "session": {"type": "string", "maxLength": 100, "description": "Your own session id, kept with a new project."},
+                    "quote": {"type": "string", "maxLength": 500, "description": "The person's words that prompted a new project, shown in the digest."},
                 }),
-                &["slug"],
+                &["action", "slug"],
             ),
             read_only: false,
         },
@@ -248,6 +250,7 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
             "unread": unread.iter().take(limit).collect::<Vec<_>>(),
             "unread_total": unread.len(),
             "partly_read": cov.partly_read,
+            "rewritten": cov.rewritten,
             "gone": gone.iter().take(limit).collect::<Vec<_>>(),
             "gone_before_read": cov.gone_unread,
             "refused": refused.iter().take(limit).collect::<Vec<_>>(),
@@ -483,6 +486,7 @@ pub(crate) fn project_tool(ctx: &Ctx<'_>, a: ProjectArgs) -> Result<String, Stri
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ProjectSetArgs {
+    action: String,
     slug: String,
     title: Option<String>,
     goal: Option<String>,
@@ -493,12 +497,20 @@ pub(crate) struct ProjectSetArgs {
     #[serde(default)]
     distinct_from: Vec<String>,
     session: Option<String>,
+    quote: Option<String>,
     format: Option<String>,
 }
 
 pub(crate) fn project_set_tool(ctx: &Ctx<'_>, a: ProjectSetArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
+    let action = SetAction::parse(&a.action).ok_or_else(|| {
+        format!(
+            "action must be create, change or dismiss, got {:?}",
+            one_line(&a.action)
+        )
+    })?;
     let set = ProjectSet {
+        action,
         slug: a.slug,
         title: a.title,
         goal: a.goal,
@@ -507,6 +519,7 @@ pub(crate) fn project_set_tool(ctx: &Ctx<'_>, a: ProjectSetArgs) -> Result<Strin
         reason: a.reason,
         distinct_from: a.distinct_from,
         session: a.session,
+        quote: a.quote,
     };
     let by = match ctx.settings.profile {
         ToolProfile::Unattended => By::Unattended,
@@ -799,7 +812,7 @@ mod project_tests {
         let e = call(
             &s,
             "project_set",
-            json!({"slug": "car-purchase", "title": "Next car", "goal": "Choose it."}),
+            json!({"action": "create", "slug": "car-purchase", "title": "Next car", "goal": "Choose it."}),
         );
         assert!(e.is_error && e.text.contains("not available"), "{}", e.text);
         assert!(!call(&s, "session_guide", json!({})).is_error);
@@ -815,7 +828,7 @@ mod project_tests {
         let c = call(
             &s,
             "project_set",
-            json!({"slug": "boat-trip", "title": "Boat trip", "goal": "Plan the boat trip.", "session": "s-u"}),
+            json!({"action": "create", "slug": "boat-trip", "title": "Boat trip", "goal": "Plan the boat trip.", "session": "s-u"}),
         );
         assert!(
             !c.is_error
@@ -827,7 +840,7 @@ mod project_tests {
         let e = call(
             &s,
             "project_set",
-            json!({"slug": "boat-trip", "state": "done"}),
+            json!({"action": "change", "slug": "boat-trip", "state": "done"}),
         );
         assert!(
             e.is_error && e.text.contains("the person's call"),
@@ -845,7 +858,7 @@ mod project_tests {
         let c = call(
             &s,
             "project_set",
-            json!({"slug": "car-purchase", "title": "Next car", "goal": "Choose the next car.", "where": ["auto/next"]}),
+            json!({"action": "create", "slug": "car-purchase", "title": "Next car", "goal": "Choose the next car.", "where": ["auto/next"]}),
         );
         assert!(
             !c.is_error && c.text.contains("created project car-purchase"),
@@ -856,7 +869,7 @@ mod project_tests {
             call(
                 &s,
                 "project_set",
-                json!({"slug": "../x", "title": "x", "goal": "y"})
+                json!({"action": "create", "slug": "../x", "title": "x", "goal": "y"})
             )
             .is_error
         );
@@ -892,15 +905,83 @@ mod project_tests {
             ovj["projects"],
             "projects: 2 active: boat-trip, car-purchase"
         );
-        call(
+        // action is required; create on an existing slug and change on a
+        // missing one are refused; a change answers with old and new.
+        let e = call(
             &s,
             "project_set",
-            json!({"slug": "car-purchase", "state": "done"}),
+            json!({"slug": "car-purchase", "goal": "x"}),
+        );
+        assert!(e.is_error && e.text.contains("action"), "{}", e.text);
+        let e = call(
+            &s,
+            "project_set",
+            json!({"action": "create", "slug": "car-purchase", "title": "Next car", "goal": "x"}),
+        );
+        assert!(
+            e.is_error && e.text.contains("exists already"),
+            "{}",
+            e.text
+        );
+        let e = call(
+            &s,
+            "project_set",
+            json!({"action": "change", "slug": "boat", "goal": "x"}),
+        );
+        assert!(
+            e.is_error && e.text.contains("no project boat"),
+            "{}",
+            e.text
+        );
+        let c = call(
+            &s,
+            "project_set",
+            json!({"action": "change", "slug": "car-purchase", "goal": "Buy it by March."}),
+        );
+        assert!(
+            !c.is_error
+                && c.text
+                    .contains("goal \"Choose the next car.\" -> \"Buy it by March.\""),
+            "{}",
+            c.text
+        );
+        // A candidate the person dismisses; nothing is deleted.
+        s.profile = ToolProfile::Unattended;
+        let c = call(
+            &s,
+            "project_set",
+            json!({"action": "create", "slug": "car-buying", "title": "Next car", "goal": "x"}),
+        );
+        assert!(!c.is_error && c.text.contains("candidate"), "{}", c.text);
+        let e = call(
+            &s,
+            "project_set",
+            json!({"action": "dismiss", "slug": "car-buying"}),
+        );
+        assert!(e.is_error, "{}", e.text);
+        s.profile = ToolProfile::Full;
+        let l = call(&s, "projects", json!({}));
+        assert!(l.text.contains("car-buying"), "{}", l.text);
+        let d = call(
+            &s,
+            "project_set",
+            json!({"action": "dismiss", "slug": "car-buying", "reason": "the same as car-purchase"}),
+        );
+        assert!(!d.is_error && d.text.contains("dismissed"), "{}", d.text);
+        assert!(
+            std::fs::read_to_string(data.join("_europenny/project-candidates.md"))
+                .unwrap()
+                .contains("- state: \"dismissed\"")
         );
         call(
             &s,
             "project_set",
-            json!({"slug": "boat-trip", "state": "done", "reason": "not a project"}),
+            json!({"action": "change", "slug": "car-purchase", "state": "done"}),
+        );
+        call(
+            &s,
+            "project_set",
+            json!({"action": "change", "slug": "boat-trip", "state": "done", "reason": "not a project"}),
         );
         let ov = call(&s, "overview", json!({}));
         assert!(!ov.text.contains("projects:"), "{}", ov.text);

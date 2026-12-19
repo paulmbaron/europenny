@@ -14,9 +14,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
-use europenny_sessions::{
-    MAX_HOOK_INPUT, RUN_ENV, mark, now_text, parse_hook_input, start_line, sweep,
-};
+use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, mark_start, now_text, sweep};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -218,14 +216,12 @@ pub fn run_mark(args: &[String]) -> i32 {
         return 0;
     }
     let now = now_text();
-    match mark(&data, &input, &now, own) {
-        Ok(_) => {
+    match mark_start(&data, &input, &now, own) {
+        Ok((_, line)) => {
             // A starting session learns its own id: one line on stdout,
-            // which the client shows the session.
-            if let Some(l) = parse_hook_input(&input, &now)
-                .ok()
-                .and_then(|m| start_line(&m, own))
-            {
+            // which the client shows the session; none for a refused
+            // transcript.
+            if let Some(l) = line {
                 println!("{l}");
             }
         }
@@ -349,11 +345,22 @@ struct ProjectCli {
 #[derive(Parser)]
 #[command(
     name = "europenny project set",
-    about = "Create a project or change its fields; parking, finishing and reopening only from the person's own shell"
+    about = "Create a project (--create), change its fields (--change) or dismiss a held-back candidate (--dismiss); parking, finishing, reopening and dismissing only from the person's own shell",
+    group(clap::ArgGroup::new("action").required(true).args(["create", "change", "dismiss"]))
 )]
 struct ProjectSetCli {
     #[command(flatten)]
     common: Common,
+    /// Set up a new project, or one held back as a candidate; refused when
+    /// the slug exists
+    #[arg(long)]
+    create: bool,
+    /// Change a project that exists
+    #[arg(long)]
+    change: bool,
+    /// Dismiss a candidate (recorded, nothing deleted)
+    #[arg(long)]
+    dismiss: bool,
     /// kebab-case, for example car-purchase
     slug: String,
     #[arg(long)]
@@ -381,6 +388,9 @@ struct ProjectSetCli {
     /// The session that creates it
     #[arg(long)]
     session: Option<String>,
+    /// The person's words that prompted a new project, shown in the digest
+    #[arg(long)]
+    quote: Option<String>,
 }
 
 fn report(name: &str, result: Result<Result<i32>, clap::Error>) -> i32 {
@@ -424,6 +434,14 @@ pub fn run_project(args: &[String]) -> i32 {
                 // the tool creates and adds context, and refuses parking,
                 // finishing and reopening.
                 let mut a = Map::new();
+                let action = if c.change {
+                    "change"
+                } else if c.dismiss {
+                    "dismiss"
+                } else {
+                    "create"
+                };
+                a.insert("action".into(), json!(action));
                 a.insert("slug".into(), json!(c.slug));
                 if !c.distinct_from.is_empty() {
                     a.insert("distinct_from".into(), json!(c.distinct_from));
@@ -434,6 +452,7 @@ pub fn run_project(args: &[String]) -> i32 {
                     ("state", &c.state),
                     ("reason", &c.reason),
                     ("session", &c.session),
+                    ("quote", &c.quote),
                 ] {
                     if let Some(v) = v {
                         a.insert(k.into(), json!(v));
@@ -528,6 +547,7 @@ mod tests {
         assert!(
             ProjectSetCli::try_parse_from([
                 "p",
+                "--change",
                 "x",
                 "--data",
                 "d",
@@ -538,9 +558,18 @@ mod tests {
                 "--distinct-from",
                 "y",
                 "--session",
-                "s1"
+                "s1",
+                "--quote",
+                "q"
             ])
             .is_ok()
         );
+        // Exactly one action.
+        assert!(ProjectSetCli::try_parse_from(["p", "x", "--data", "d"]).is_err());
+        assert!(
+            ProjectSetCli::try_parse_from(["p", "--create", "--dismiss", "x", "--data", "d"])
+                .is_err()
+        );
+        assert!(ProjectSetCli::try_parse_from(["p", "--dismiss", "x", "--data", "d"]).is_ok());
     }
 }

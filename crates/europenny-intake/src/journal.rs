@@ -30,7 +30,10 @@ pub struct JournalEntry {
     /// `pull`, `sheet_write`, `review`, `review_all_clean`, `deadline_done`,
     /// `recover`, `bank_import`, `bank_ack`, `bank_unack`, `bank_migrate`, `inbox_note`, `digest_mark_read`,
     /// `session_sweep`, `session_note`, `decision` (one per change to the
-    /// decision records, listed by the digest), `decision_confirm`.
+    /// decision records, listed by the digest), `decision_confirm`,
+    /// `project_set` (`created` or `changed`), `project_candidate`
+    /// (`recorded` or `dismissed`), `session_rewritten`: the digest lists
+    /// these four by id, from the line's `detail`.
     pub op: String,
     /// Sheet ids, finding ids or import names the operation concerns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

@@ -40,28 +40,31 @@ pub use names::{
 pub use note::{
     AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
     LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
-    NoteOutcome, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary,
-    draft_problems, list_decisions, note_session, read_records,
+    NoteOutcome, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, candidate_topic, confirm,
+    decision_summary, draft_problems, list_decisions, note_session, read_records,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
     render_note_file,
 };
 pub use project::{
-    CARD_LOG_BLOCKS, GENERAL_AREA, LogBlock, MAX_WHERE, NewProject, PROJECT_AREA_PREFIX,
+    CANDIDATES_FILE, CARD_LOG_BLOCKS, Candidate, CandidateState, DistinctFrom, FieldChange,
+    GENERAL_AREA, Likeness, LogBlock, MAX_WHERE, NOT_A_PROJECT, NewProject, PROJECT_AREA_PREFIX,
     PROJECTS_FILE, Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState,
-    alike, all_areas, cwd_projects, list_projects, log_file_name, normalised,
-    overview_line as projects_overview_line, parse_projects, project_card, read_projects,
-    render_projects, resembling, set_project, slug_problem, tell_line, unknown_project,
-    where_problem,
+    Resemblance, SetAction, UNATTENDED_UNSEEN_MAX, alike, all_areas, cwd_projects, likeness,
+    list_projects, log_file_name, normalised, overview_line as projects_overview_line,
+    parse_candidates, parse_projects, project_card, read_candidates, read_projects,
+    render_candidates, render_projects, resembling, set_project, slug_problem, tell_changed_line,
+    tell_line, unknown_project, where_problem,
 };
 pub use queue::{
     Beyond, Coverage, MAX_HOOK_INPUT, QUEUE_FILE, QueueEntry, QueueFile, QueueView, REWRITTEN,
     RUN_ENV, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig, Spool,
     SpoolMark, Stat, State, SweepReport, below_root, beyond_noted, coverage, find_in_roots,
-    gone_before_read, link_on_the_way, mark, newest, noted_part, now_text, parse_hook_input,
-    partly_read, queue_view, read_queue, read_spool, register, register_from_roots,
-    sessions_config, settle_beyond, spool_waiting, start_line, stat, stat_of, sweep, tmp_is_young,
+    gone_before_read, link_on_the_way, mark, mark_start, newest, noted_part, now_text,
+    parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
+    register_from_roots, sessions_config, settle_beyond, spool_waiting, start_line, stat, stat_of,
+    sweep, tmp_is_young,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,

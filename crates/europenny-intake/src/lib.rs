@@ -33,8 +33,9 @@ mod testutil;
 
 pub use config::{DEFAULT_MAX_ORIGINAL_MB, IntakeConfig};
 pub use digest::{
-    DIGEST_TARGET_CHARS, Digest, DigestOptions, FiledLine, MARKER_FILE, MarkRead, Section, Since,
-    digest, digest_read_until, mark_read,
+    DIGEST_TARGET_CHARS, Digest, DigestOptions, EVENT_LIST_CAP, Event, FiledLine, MARKER_FILE,
+    MarkRead, Section, Since, digest, digest_read_until, digest_unseen, events_of, mark_read,
+    split_events,
 };
 pub use draft::{DraftCheck, Problem, check_draft};
 pub use drop::{
