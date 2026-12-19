@@ -1,4 +1,4 @@
-//! Writes the synthetic c24 fixtures in `fixtures/bank/`.
+//! Writes the synthetic Musterbank West fixtures in `fixtures/bank/`.
 //!
 //! Run with `cargo run -p europenny-bank --example gen_fixtures -- fixtures/bank`.
 //! Everything is invented: the person, the counterparties, the IBANs (all
@@ -474,16 +474,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     g.rows
         .sort_by(|a, b| b.date.cmp(&a.date).then(b.seq.cmp(&a.seq)));
 
-    let header = "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung";
+    let header = "Vorgang,Datum,Kartenzeit,Betrag,Gegenseite,IBAN,BIC,Zweck,Notiz,Konto,Kontobezeichnung,Rubrik,Unterrubrik,Bargeld";
     let exports = [
         (
-            "c24-2025-10-to-2026-08.csv",
+            "musterbank-west-2025-10-to-2026-08.csv",
             ymd(2025, 10, 1),
             ymd(2026, 8, 31),
             false,
         ),
         (
-            "c24-2026-07-to-2026-11.csv",
+            "musterbank-west-2026-07-to-2026-11.csv",
             ymd(2026, 7, 1),
             ymd(2026, 11, 30),
             true,

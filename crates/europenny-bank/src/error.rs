@@ -17,8 +17,10 @@ pub enum BankError {
     #[error("invalid profile: {0}")]
     Profile(String),
 
-    /// No built-in profile has this name.
-    #[error("unknown built-in profile {0:?}")]
+    /// No profile of this name is installed in the data folder.
+    #[error(
+        "no profile {0:?} is installed in the data folder; install one with `europenny bank profile-install` (examples in the repository's profiles/ folder) or write one with profile_write"
+    )]
     UnknownProfile(String),
 
     /// The export holds no data at all.
@@ -49,6 +51,11 @@ pub enum BankError {
     /// what to do instead.
     #[error("{0}")]
     Refused(String),
+
+    /// An import stored nothing: its report says what it would have done
+    /// and every refusal (`refusals`).
+    #[error("nothing was imported: {}", .0.refusals.join("; "))]
+    ImportRefused(Box<crate::store::ImportReport>),
 
     /// A value read back from the store is not valid.
     #[error("store holds an invalid value: {0}")]

@@ -361,7 +361,7 @@ pub const PROFILE_TABLE: [(&str, Offer, Offer); 45] = {
         ("profile_check", Yes, Yes),
         // Unattended: profiles are written only with a person present.
         ("profile_write", No, No),
-        // Unattended: with a built-in or stored profile only; it takes no
+        // Unattended: with an installed profile only; it takes no
         // profile text.
         ("bank_import", No, Yes),
         ("bookings_check", Yes, Yes),

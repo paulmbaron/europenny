@@ -1,4 +1,4 @@
-﻿Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung
+﻿Vorgang,Datum,Kartenzeit,Betrag,Gegenseite,IBAN,BIC,Zweck,Notiz,Konto,Kontobezeichnung,Rubrik,Unterrubrik,Bargeld
 SEPA-Überweisung,30.11.2026,,"3193,67 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 11/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
 Kartenzahlung,26.11.2026,25.11.2026 15:16,"-95,00 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
 Kartenzahlung,23.11.2026,21.11.2026 12:57,"-14,61 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,

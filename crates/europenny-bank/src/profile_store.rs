@@ -4,7 +4,7 @@
 //! names are accepted is decided by [`profile_name_problem`], a pure function
 //! on the string: lowercase ASCII letters, digits and hyphens, 1 to 40
 //! characters, starting with a letter or digit and not ending with a hyphen,
-//! never a Windows device name, never the name of a built-in profile. The
+//! never a Windows device name. The
 //! path is built from the checked name only, so no path part can reach it.
 //!
 //! [`write_profile`] never deletes a file. It refuses to replace a different
@@ -17,7 +17,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::error::{BankError, Result};
-use crate::profile::{BUILTIN_PROFILES, Profile};
+use crate::profile::Profile;
 
 /// The folder of the data folder that europenny owns.
 pub const EUROPENNY_DIR: &str = "_europenny";
@@ -60,11 +60,6 @@ pub fn profile_name_problem(name: &str) -> Option<String> {
             "{name:?} is reserved by Windows; choose another name"
         ));
     }
-    if BUILTIN_PROFILES.contains(&name) {
-        return Some(format!(
-            "{name:?} is a built-in profile; a stored profile cannot replace it, choose another name"
-        ));
-    }
     None
 }
 
@@ -86,40 +81,28 @@ pub fn stored_profile_path(data_dir: &Path, name: &str) -> Result<PathBuf> {
         .join(format!("{name}.toml")))
 }
 
-/// Where a profile came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ProfileSource {
-    /// Embedded in the binary.
-    Builtin,
-    /// Stored in the data folder.
-    Stored,
-}
-
-/// A built-in profile, or one stored in `data_dir`, by name.
-pub fn named_profile(name: &str, data_dir: Option<&Path>) -> Result<(Profile, ProfileSource)> {
+/// The profile stored in `data_dir` under `name`. A name that is not
+/// installed is refused with the installed names and where profiles come
+/// from (`europenny bank profile-install`, the repository's `profiles/`
+/// folder, or `profile_write`).
+pub fn named_profile(name: &str, data_dir: Option<&Path>) -> Result<Profile> {
     let name = name.trim();
-    if BUILTIN_PROFILES.contains(&name) {
-        return Ok((Profile::builtin(name)?, ProfileSource::Builtin));
-    }
-    let known = || {
-        let mut all: Vec<String> = BUILTIN_PROFILES.iter().map(|s| s.to_string()).collect();
-        if let Some(d) = data_dir {
-            all.extend(stored_profiles(d));
-        }
-        all.join(", ")
-    };
     let Some(data) = data_dir else {
         return Err(BankError::UnknownProfile(name.to_string()));
     };
     let path = stored_profile_path(data, name)?;
     if !path.is_file() {
+        let known = stored_profiles(data);
         return Err(BankError::Profile(format!(
-            "no profile {name:?}; known: {}",
-            known()
+            "no profile {name:?} is installed (installed: {}); install one with `europenny bank profile-install <folder>` from the repository's profiles/ folder, or write one with profile_write",
+            if known.is_empty() {
+                "none".to_string()
+            } else {
+                known.join(", ")
+            }
         )));
     }
-    Ok((Profile::load(&path)?, ProfileSource::Stored))
+    Profile::load(&path)
 }
 
 /// Names of the profiles stored in `data_dir`, sorted. Files whose name is
@@ -212,7 +195,7 @@ fn real_dir(dir: &Path) -> Result<()> {
 }
 
 /// Store `text` as the profile `name` in `data_dir`. The caller holds the
-/// data folder's write lock. Refused: a bad name, a built-in name, a text
+/// data folder's write lock. Refused: a bad name, a text
 /// that does not parse or names another profile, and a different stored
 /// profile of that name unless `replace`. The same text again changes
 /// nothing. Nothing is ever deleted.
@@ -244,31 +227,15 @@ pub fn write_profile(
     }
     let target = dir.join(format!("{name}.toml"));
     let sha256 = sha256_hex(text.as_bytes());
-    let outcome = match std::fs::symlink_metadata(&target) {
-        Err(_) => ProfileOutcome::Created,
-        Ok(m) if !m.is_file() || m.file_type().is_symlink() => {
-            return Err(BankError::Refused(format!(
-                "{rel} exists and is not a plain file; nothing was written"
-            )));
-        }
-        Ok(_) => {
-            let old = std::fs::read(&target).map_err(io(&target))?;
-            if old == text.as_bytes() {
-                return Ok(ProfileWritten {
-                    name: name.to_string(),
-                    path: rel,
-                    sha256,
-                    outcome: ProfileOutcome::Unchanged,
-                });
-            }
-            if !replace {
-                return Err(BankError::Refused(format!(
-                    "a different profile {name:?} is stored at {rel}; give replace to overwrite it, or choose another name"
-                )));
-            }
-            ProfileOutcome::Replaced
-        }
-    };
+    let outcome = existing_outcome(&target, text, name, &rel, replace)?;
+    if outcome == ProfileOutcome::Unchanged {
+        return Ok(ProfileWritten {
+            name: name.to_string(),
+            path: rel,
+            sha256,
+            outcome,
+        });
+    }
     // A fresh temporary file, never an existing one: `create_new` fails
     // when the name exists, so nothing is written through a link someone
     // placed there. The rename then replaces the directory entry of the
@@ -305,14 +272,210 @@ pub fn write_profile(
     })
 }
 
+/// What a write of `text` to `target` would do: create, leave unchanged,
+/// replace (only with `replace`), or refuse.
+fn existing_outcome(
+    target: &Path,
+    text: &str,
+    name: &str,
+    rel: &str,
+    replace: bool,
+) -> Result<ProfileOutcome> {
+    match std::fs::symlink_metadata(target) {
+        Err(_) => Ok(ProfileOutcome::Created),
+        Ok(m) if !m.is_file() || m.file_type().is_symlink() => Err(BankError::Refused(format!(
+            "{rel} exists and is not a plain file; nothing was written"
+        ))),
+        Ok(_) => {
+            let old = std::fs::read(target).map_err(io(target))?;
+            if old == text.as_bytes() {
+                Ok(ProfileOutcome::Unchanged)
+            } else if replace {
+                Ok(ProfileOutcome::Replaced)
+            } else {
+                Err(BankError::Refused(format!(
+                    "a different profile {name:?} is stored at {rel}; give replace to overwrite it, or choose another name"
+                )))
+            }
+        }
+    }
+}
+
+/// What [`write_profile`] would do, writing and creating nothing: every
+/// check of the real write (the name, the text, the data folder, no link
+/// on the way, a different stored profile of that name without
+/// `replace`), for a dry run.
+pub fn profile_write_plan(
+    data_dir: &Path,
+    name: &str,
+    text: &str,
+    replace: bool,
+) -> Result<ProfileWritten> {
+    check_profile_text(name, text)?;
+    let rel = stored_profile_rel(name)?;
+    if !data_dir.is_dir() {
+        return Err(BankError::Refused(format!(
+            "data folder {} not found",
+            data_dir.display()
+        )));
+    }
+    let europenny = data_dir.join(EUROPENNY_DIR);
+    let dir = europenny.join(PROFILES_DIR);
+    for d in [&europenny, &dir] {
+        match std::fs::symlink_metadata(d) {
+            Ok(m) if m.file_type().is_symlink() => {
+                return Err(BankError::Refused(format!(
+                    "{} is a link; europenny writes profiles only into a real folder",
+                    d.display()
+                )));
+            }
+            Ok(m) if !m.is_dir() => {
+                return Err(BankError::Refused(format!(
+                    "{} is not a folder",
+                    d.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    let outcome = existing_outcome(&dir.join(format!("{name}.toml")), text, name, &rel, replace)?;
+    Ok(ProfileWritten {
+        name: name.to_string(),
+        path: rel,
+        sha256: sha256_hex(text.as_bytes()),
+        outcome,
+    })
+}
+
+/// A file of a profile folder that is a link: a pure decision on the
+/// names and their kinds; the first link found refuses the folder.
+pub fn linked_folder_file(entries: &[(String, bool)]) -> Option<String> {
+    entries.iter().find(|(_, link)| *link).map(|(n, _)| {
+        format!("{n:?} in the profile folder is a link; europenny reads only plain files there, it does not follow links")
+    })
+}
+
 /// The temporary file name a profile is written to before the rename:
 /// hidden, unique per process and moment, never the target's name.
 pub fn temp_profile_name(name: &str, pid: u32, nanos: u128) -> String {
     format!(".{name}.toml.{pid}-{nanos}.tmp")
 }
 
+/// The profile file of a contributed profile folder.
+pub const FOLDER_PROFILE: &str = "profile.toml";
+/// The stem of the sample export of a contributed profile folder
+/// (`sample.csv`, `sample.tsv`, ...).
+pub const FOLDER_SAMPLE_STEM: &str = "sample";
+/// The expected dry-run report of a contributed profile folder.
+pub const FOLDER_EXPECTED: &str = "expected.txt";
+
+/// The files of a contributed profile folder, by name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProfileFolder {
+    /// The profile ([`FOLDER_PROFILE`]).
+    pub profile: String,
+    /// The synthetic sample export in the bank's layout.
+    pub sample: String,
+    /// The expected report of a dry run on the sample, when present.
+    pub expected: Option<String>,
+}
+
+/// Which files of a folder make it a profile folder: a pure decision on
+/// the file names. Required: `profile.toml` and exactly one
+/// `sample.<ext>`; `expected.txt` is optional for installing and required
+/// by the repository's own test. Anything else is refused, so that a
+/// folder with more in it is looked at before it is installed.
+pub fn profile_folder_files(names: &[String]) -> std::result::Result<ProfileFolder, String> {
+    let has = |n: &str| names.iter().any(|x| x == n);
+    if !has(FOLDER_PROFILE) {
+        return Err(format!("the folder has no {FOLDER_PROFILE}"));
+    }
+    let samples: Vec<&String> = names
+        .iter()
+        .filter(|n| {
+            n.split_once('.')
+                .is_some_and(|(stem, ext)| stem == FOLDER_SAMPLE_STEM && !ext.is_empty())
+        })
+        .collect();
+    let [sample] = samples.as_slice() else {
+        return Err(format!(
+            "the folder needs exactly one sample export ({FOLDER_SAMPLE_STEM}.csv or the like), it has {}",
+            samples.len()
+        ));
+    };
+    if let Some(other) = names
+        .iter()
+        .find(|n| *n != FOLDER_PROFILE && *n != FOLDER_EXPECTED && n != sample)
+    {
+        return Err(format!(
+            "the folder holds {other:?}; a profile folder holds {FOLDER_PROFILE}, one sample export and {FOLDER_EXPECTED}"
+        ));
+    }
+    Ok(ProfileFolder {
+        profile: FOLDER_PROFILE.to_string(),
+        sample: (*sample).clone(),
+        expected: has(FOLDER_EXPECTED).then(|| FOLDER_EXPECTED.to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn a_link_in_a_profile_folder_is_named() {
+        let plain = vec![
+            ("profile.toml".to_string(), false),
+            ("sample.csv".to_string(), false),
+        ];
+        assert_eq!(linked_folder_file(&plain), None);
+        let mut linked = plain.clone();
+        linked.push(("expected.txt".to_string(), true));
+        let e = linked_folder_file(&linked).unwrap();
+        assert!(
+            e.contains("\"expected.txt\"") && e.contains("does not follow links"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_plan_of_a_write_checks_what_the_write_checks_and_writes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let text = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/bank/profiles/musterbank-nord.toml"),
+        )
+        .unwrap();
+        let plan = profile_write_plan(data, "musterbank-nord", &text, false).unwrap();
+        assert_eq!(plan.outcome, ProfileOutcome::Created);
+        assert!(
+            !data.join(EUROPENNY_DIR).exists(),
+            "the plan creates nothing"
+        );
+        write_profile(data, "musterbank-nord", &text, false).unwrap();
+        let same = profile_write_plan(data, "musterbank-nord", &text, false).unwrap();
+        assert_eq!(same.outcome, ProfileOutcome::Unchanged);
+        let other = format!("{text}\n# changed\n");
+        let e = profile_write_plan(data, "musterbank-nord", &other, false)
+            .unwrap_err()
+            .to_string();
+        let real = write_profile(data, "musterbank-nord", &other, false)
+            .unwrap_err()
+            .to_string();
+        assert_eq!(e, real);
+        assert!(e.contains("a different profile"), "{e}");
+        assert_eq!(
+            profile_write_plan(data, "musterbank-nord", &other, true)
+                .unwrap()
+                .outcome,
+            ProfileOutcome::Replaced
+        );
+        assert!(
+            profile_write_plan(&data.join("missing"), "musterbank-nord", &text, false).is_err()
+        );
+    }
+
     #[test]
     fn temporary_names_are_unique_and_never_the_target() {
         let a = super::temp_profile_name("musterbank-nord", 42, 1);
@@ -322,12 +485,11 @@ mod tests {
         assert!(!a.ends_with(".toml"));
     }
 
-    use super::*;
-
     const BEISPIEL: &str = r#"
 name = "beispielbank"
 delimiter = ";"
 date_format = "dd.mm.yyyy"
+currency = "EUR"
 default_account = "DE00300000000012345678"
 [amount]
 decimal_separator = ","
@@ -364,7 +526,6 @@ payee = "Name"
             "con",
             "nul",
             "lpt1",
-            "c24",
             "bänk",
             "bank 1",
             long.as_str(),
@@ -372,11 +533,6 @@ payee = "Name"
             assert!(profile_name_problem(bad).is_some(), "accepted {bad:?}");
             assert!(stored_profile_rel(bad).is_err(), "{bad:?}");
         }
-        assert!(
-            profile_name_problem("c24")
-                .unwrap()
-                .contains("built-in profile")
-        );
         let p = stored_profile_path(Path::new("data"), "beispielbank").unwrap();
         assert_eq!(
             p,
@@ -389,12 +545,38 @@ payee = "Name"
     }
 
     #[test]
+    fn a_profile_folder_is_decided_by_its_file_names() {
+        let names = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let f =
+            profile_folder_files(&names(&["profile.toml", "sample.csv", "expected.txt"])).unwrap();
+        assert_eq!(
+            (f.sample.as_str(), f.expected.as_deref()),
+            ("sample.csv", Some("expected.txt"))
+        );
+        let f = profile_folder_files(&names(&["sample.tsv", "profile.toml"])).unwrap();
+        assert_eq!((f.sample.as_str(), f.expected), ("sample.tsv", None));
+        for (bad, why) in [
+            (vec!["sample.csv"], "no profile.toml"),
+            (vec!["profile.toml"], "has 0"),
+            (vec!["profile.toml", "sample.csv", "sample.tsv"], "has 2"),
+            (vec!["profile.toml", "sample"], "has 0"),
+            (
+                vec!["profile.toml", "sample.csv", "real.csv"],
+                "\"real.csv\"",
+            ),
+        ] {
+            let e = profile_folder_files(&names(&bad)).unwrap_err();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+    }
+
+    #[test]
     fn profile_text_must_name_itself() {
         assert!(check_profile_text("beispielbank", BEISPIEL).is_ok());
         let err = check_profile_text("other", BEISPIEL).unwrap_err();
         assert!(err.to_string().contains("make them equal"), "{err}");
         assert!(check_profile_text("beispielbank", "nonsense = = 1").is_err());
-        assert!(check_profile_text("c24", BEISPIEL).is_err());
+        assert!(check_profile_text("musterbank", BEISPIEL).is_err());
     }
 
     #[test]
@@ -419,21 +601,17 @@ payee = "Name"
             changed
         );
         assert_eq!(stored_profiles(data), ["beispielbank"]);
-        let (p, src) = named_profile("beispielbank", Some(data)).unwrap();
-        assert_eq!(
-            (p.columns.payee.as_str(), src),
-            ("Empfaenger", ProfileSource::Stored)
-        );
-        let (c24, src) = named_profile("c24", Some(data)).unwrap();
-        assert_eq!((c24.name.as_str(), src), ("c24", ProfileSource::Builtin));
+        let p = named_profile("beispielbank", Some(data)).unwrap();
+        assert_eq!(p.columns.payee.as_str(), "Empfaenger");
         let err = named_profile("nobank", Some(data)).unwrap_err().to_string();
-        assert!(err.contains("known: c24, beispielbank"), "{err}");
+        assert!(
+            err.contains("no profile \"nobank\" is installed (installed: beispielbank)")
+                && err.contains("profile-install")
+                && err.contains("profiles/"),
+            "{err}"
+        );
         assert!(named_profile("nobank", None).is_err());
         assert!(named_profile("../x", Some(data)).is_err());
-        // A built-in name is never stored.
-        let c24_text = BEISPIEL.replace("beispielbank", "c24");
-        assert!(write_profile(data, "c24", &c24_text, true).is_err());
-        assert!(!data.join("_europenny/profiles/c24.toml").exists());
     }
 
     #[test]

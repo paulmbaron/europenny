@@ -22,11 +22,16 @@ fn fixtures() -> PathBuf {
 }
 
 fn import(db: &Path) {
-    for name in ["c24-2025-10-to-2026-08.csv", "c24-2026-07-to-2026-11.csv"] {
+    for name in [
+        "musterbank-west-2025-10-to-2026-08.csv",
+        "musterbank-west-2026-07-to-2026-11.csv",
+    ] {
         let out = Command::new(europenny())
             .args(["bank", "import"])
             .arg(fixtures().join("bank").join(name))
-            .args(["--profile", "c24", "--db"])
+            .arg("--profile")
+            .arg(fixtures().join("bank/profiles/musterbank-west.toml"))
+            .arg("--db")
             .arg(db)
             .output()
             .expect("run import");

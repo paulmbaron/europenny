@@ -23,7 +23,7 @@ The first user is one person in Germany. The design keeps the plumbing general a
 | Persona | The person's roles (tenant, employee, car lessee, ...), the subjects under each role and the papers a person in that role normally holds, each with a state | The frame a session starts from; it stores no facts of its own. See `docs/PERSONA.md` |
 | Index | One entry per file or folder that is not a fact sheet: what it is, its subjects, the facts and deadlines it states, bound to the file by a hash | The first place a session asks; see `docs/INDEX.md`. Checked facts beat indexed ones |
 | Subjects | A relationship or affair: employer, lease, insurance policy, subscription, utility, bank account, tax year | The subject card is what the session reads |
-| Books | Normalized bank transactions, recurring series, findings; Beancount export for rustledger | Derived store in SQLite |
+| Books | Normalized bank transactions, recurring series, findings; Beancount export for rustledger | Derived store in SQLite; the booking, coverage and import report: `docs/MONEY.md` |
 | Access | CLI and an MCP server | Tools: list subjects, get subject card, search evidence, deadlines, open items, transactions |
 | Packs | Country knowledge: document types, deadline rules, tax categories | German pack first |
 
@@ -61,7 +61,7 @@ The tool holds no model provider and no key. A scheduled run without a person is
 | Crate | Milestone | Job |
 |---|---|---|
 | `europenny-facts` | M1 | Parse and validate fact sheets, find contradictions, list deadlines |
-| `europenny-bank` | M1 | Import bank CSV through profiles, store transactions, detect recurring series, produce findings |
+| `europenny-bank` | M1 | Import bank CSV through profiles and statement booking lists into one booking template with one import report (`docs/MONEY.md`; no bank in the core), store transactions, detect recurring series, produce findings |
 | `europenny-cli` | M1 | The `europenny` binary |
 | `europenny-mcp` | M2 | MCP server over facts, subjects and books |
 | `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; an unattended run is a headless session against the unattended profile |

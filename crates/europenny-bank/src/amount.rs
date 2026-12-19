@@ -22,8 +22,8 @@ pub enum SignConvention {
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct AmountFormat {
-    /// Decimal separator, for example `,`.
-    #[serde(default = "default_decimal")]
+    /// Decimal separator, for example `,` or `.`: required, the core
+    /// assumes no country.
     pub decimal_separator: char,
     /// Optional thousands separator, for example `.`. When set, groups after
     /// the first must have exactly three digits.
@@ -40,24 +40,8 @@ pub struct AmountFormat {
     pub sign: SignConvention,
 }
 
-fn default_decimal() -> char {
-    ','
-}
-
 fn default_minor_digits() -> u8 {
     2
-}
-
-impl Default for AmountFormat {
-    fn default() -> Self {
-        AmountFormat {
-            decimal_separator: default_decimal(),
-            thousands_separator: Some('.'),
-            currency_symbols: vec!["€".to_string(), "EUR".to_string()],
-            minor_digits: default_minor_digits(),
-            sign: SignConvention::NegativeIsDebit,
-        }
-    }
 }
 
 impl AmountFormat {
@@ -230,11 +214,17 @@ mod tests {
     use super::*;
 
     fn de() -> AmountFormat {
-        AmountFormat::default()
+        AmountFormat {
+            decimal_separator: ',',
+            thousands_separator: Some('.'),
+            currency_symbols: vec!["€".to_string(), "EUR".to_string()],
+            minor_digits: 2,
+            sign: SignConvention::NegativeIsDebit,
+        }
     }
 
     #[test]
-    fn parses_c24_amounts() {
+    fn parses_euro_suffix_amounts() {
         assert_eq!(parse_amount("-874,13 €", &de()).unwrap(), -87_413);
         assert_eq!(parse_amount("3499,00 €", &de()).unwrap(), 349_900);
         assert_eq!(parse_amount("-2374,13 €", &de()).unwrap(), -237_413);

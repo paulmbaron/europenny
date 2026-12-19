@@ -674,11 +674,18 @@ pub(crate) mod testutil {
     }
 
     pub fn import_fixtures(db: &std::path::Path) {
-        let profile = Profile::builtin("c24").unwrap();
+        let profile =
+            Profile::load(&fixtures().join("bank/profiles/musterbank-west.toml")).unwrap();
         let mut store = Store::open(db).unwrap();
         for (name, at) in [
-            ("c24-2025-10-to-2026-08.csv", "2026-09-01T07:00:00Z"),
-            ("c24-2026-07-to-2026-11.csv", "2026-12-01T07:00:00Z"),
+            (
+                "musterbank-west-2025-10-to-2026-08.csv",
+                "2026-09-01T07:00:00Z",
+            ),
+            (
+                "musterbank-west-2026-07-to-2026-11.csv",
+                "2026-12-01T07:00:00Z",
+            ),
         ] {
             let bytes = std::fs::read(fixtures().join("bank").join(name)).unwrap();
             let rows = parse_csv(&bytes, &profile).unwrap();
@@ -864,7 +871,7 @@ mod tests {
         };
         assert_eq!(bank.latest_booking().unwrap().to_string(), "2026-11-30");
         let last = bank.last_import().unwrap().unwrap();
-        assert_eq!(last.source_file, "c24-2026-07-to-2026-11.csv");
+        assert_eq!(last.source_file, "musterbank-west-2026-07-to-2026-11.csv");
         let list = bank.findings(bank_date(d("2026-12-04")).unwrap()).unwrap();
         assert!(list.iter().any(|f| f.counterparty.contains("Streamflix")));
     }

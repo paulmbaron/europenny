@@ -1,4 +1,4 @@
-//! Imports the synthetic c24 fixtures and checks the acceptance cases from
+//! Imports the synthetic Musterbank West fixtures and checks the acceptance cases from
 //! `docs/ARCHITECTURE.md` (1: skipped manual rent, 2: trial price rolling
 //! over, 5: count and sum of bookings to a lessor).
 
@@ -9,8 +9,8 @@ use europenny_bank::{
     Severity, Store, Transaction, counterparty_report, detect_series, findings, parse_csv,
 };
 
-const EXPORT_A: &str = "c24-2025-10-to-2026-08.csv";
-const EXPORT_B: &str = "c24-2026-07-to-2026-11.csv";
+const EXPORT_A: &str = "musterbank-west-2025-10-to-2026-08.csv";
+const EXPORT_B: &str = "musterbank-west-2026-07-to-2026-11.csv";
 
 fn fixture(name: &str) -> Vec<u8> {
     let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -24,7 +24,10 @@ fn date(s: &str) -> Date {
 }
 
 fn loaded() -> (Store, Vec<Transaction>) {
-    let profile = Profile::builtin("c24").unwrap();
+    let profile = Profile::from_toml_str(
+        &String::from_utf8(fixture("profiles/musterbank-west.toml")).unwrap(),
+    )
+    .unwrap();
     let mut store = Store::open_in_memory().unwrap();
     for name in [EXPORT_A, EXPORT_B] {
         let rows = parse_csv(&fixture(name), &profile).unwrap();
@@ -36,7 +39,10 @@ fn loaded() -> (Store, Vec<Transaction>) {
 
 #[test]
 fn overlapping_exports_import_without_duplicates() {
-    let profile = Profile::builtin("c24").unwrap();
+    let profile = Profile::from_toml_str(
+        &String::from_utf8(fixture("profiles/musterbank-west.toml")).unwrap(),
+    )
+    .unwrap();
     let mut store = Store::open_in_memory().unwrap();
     let a = store
         .import(

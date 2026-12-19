@@ -1,7 +1,7 @@
 //! Golden output of series detection and findings.
 //!
 //! Serialises every series and candidate, and every finding (historic ones
-//! included) at several "as of" dates, for the c24 fixtures and for a larger
+//! included) at several "as of" dates, for the Musterbank West fixtures and for a larger
 //! synthetic history with messy cases, and compares a SHA-256 digest of that
 //! text with the stored one. Any change in output fails this test, which is
 //! the point: speed work on detection must not change a single byte.
@@ -34,16 +34,20 @@ fn store_of(batches: &[(&str, Vec<ParsedRow>)]) -> Vec<Transaction> {
 }
 
 fn fixture_txns() -> Vec<Transaction> {
-    let profile = Profile::builtin("c24").unwrap();
-    let batches: Vec<(&str, Vec<ParsedRow>)> =
-        ["c24-2025-10-to-2026-08.csv", "c24-2026-07-to-2026-11.csv"]
-            .into_iter()
-            .map(|name| {
-                let bytes = std::fs::read(manifest().join("../../fixtures/bank").join(name))
-                    .unwrap_or_else(|e| panic!("{name}: {e}"));
-                (name, parse_csv(&bytes, &profile).unwrap())
-            })
-            .collect();
+    let profile =
+        Profile::load(&manifest().join("../../fixtures/bank/profiles/musterbank-west.toml"))
+            .unwrap();
+    let batches: Vec<(&str, Vec<ParsedRow>)> = [
+        "musterbank-west-2025-10-to-2026-08.csv",
+        "musterbank-west-2026-07-to-2026-11.csv",
+    ]
+    .into_iter()
+    .map(|name| {
+        let bytes = std::fs::read(manifest().join("../../fixtures/bank").join(name))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        (name, parse_csv(&bytes, &profile).unwrap())
+    })
+    .collect();
     store_of(&batches)
 }
 

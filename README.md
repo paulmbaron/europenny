@@ -12,7 +12,8 @@ europenny facts card <data-dir> <subject>
 europenny facts deadlines <data-dir> --within 30
 europenny facts vocab [subject-type] [--data <data-dir>]
 
-europenny bank import <export.csv> --profile c24 --db <store.db>
+europenny bank profile-install <repository>/profiles/<folder> --data <data-dir>
+europenny bank import <export.csv> --profile <name> --db <store.db>
 europenny bank recurring --db <store.db>
 europenny bank findings --db <store.db>
 europenny bank counterparty <text> --db <store.db>

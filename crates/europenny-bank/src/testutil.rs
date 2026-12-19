@@ -122,3 +122,11 @@ pub(crate) fn messy_card_subscription() -> Vec<Transaction> {
 pub(crate) fn refs(v: &[String]) -> Vec<&str> {
     v.iter().map(String::as_str).collect()
 }
+
+/// The invented fixture bank's profile, from `fixtures/bank/profiles/`.
+pub(crate) fn fixture_profile() -> crate::profile::Profile {
+    crate::profile::Profile::from_toml_str(include_str!(
+        "../../../fixtures/bank/profiles/musterbank-west.toml"
+    ))
+    .unwrap()
+}

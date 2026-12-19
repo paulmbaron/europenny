@@ -16,11 +16,12 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use europenny_bank::{
-    BUILTIN_PROFILES, Balance, BankStatus, BookingCandidate, BookingDetail, Date, EUROPENNY_DIR,
-    HeldAccepted, ImportReport, Overlap, Probe, Profile, ProfileCheck, ProfileOutcome,
-    RetiredBooking, RunningBalance, SCHEMA_VERSION, StatementCheck, StatementWritten, Store,
-    check_profile, check_profile_as_of, check_profile_text, mask_numbers, named_profile,
-    parse_csv_full, parse_statement_draft, probe, profile_name_problem, stored_profiles,
+    Balance, BankError, BankStatus, BookingCandidate, BookingDetail, CsvDryRun, Date,
+    EUROPENNY_DIR, HeldAccepted, Probe, Profile, ProfileCheck, ProfileOutcome, ReadCounts,
+    ReadImport, RetiredBooking, RunningBalance, SCHEMA_VERSION, SourceReport, StatementCheck,
+    StatementWritten, Store, check_profile_text, csv_dry_run, csv_report, import_log_detail,
+    mask_numbers, named_profile, parse_csv_lenient, parse_statement_draft, probe,
+    profile_name_problem, render_report, statement_dry_run, statement_report, stored_profiles,
     write_profile,
 };
 use europenny_intake::{
@@ -41,14 +42,14 @@ const GUIDE: &str = "europenny bank bookings: you read the file; the tool checks
 
 A CSV export of any bank
 1. statement_probe with the file (inbox path as inbox lists it, or a path in the data folder).
-2. profile_check with profile set to a known name below. It fits when no row is refused and dates and sums look right.
+2. profile_check with profile set to an installed name below. It fits when no row is refused and dates and sums look right.
 3. Else write a profile (TOML below) and profile_check it with profile_toml until no row is refused, debits are negative and every kind label is mapped. Show the person dates, sums, accounts and the running balance line.
 4. profile_write with name, the same profile_toml and file.
 5. bank_import with file and profile name. Importing twice stores nothing twice.
 
 Profile TOML
-name; delimiter; skip_lines; date_format (dd.mm.yyyy ...); encoding (utf-8, windows-1252, iso-8859-1); currency; default_account (the IBAN or account number, at least 6 digits; required when no account_id column); order = oldest_first or newest_first; status_column with pending_values = [\"...\"] (cells that mean not yet booked: those rows are never stored)
-[amount] decimal_separator, thousands_separator, sign = \"negative_is_debit\" or \"positive_is_debit\"
+name; delimiter; skip_lines; date_format (dd.mm.yyyy ...); encoding (utf-8, windows-1252, iso-8859-1); currency (required, ISO code); default_account (the IBAN or account number, at least 6 digits; required when no account_id column); order = oldest_first or newest_first; status_column with pending_values = [\"...\"] (cells that mean not yet booked: those rows are never stored); redate_days (days a pending booking may move when booked, default 7); date_order_confirmed = true only after you checked the raw rows when profile_check says day and month may be swapped
+[amount] decimal_separator (required), thousands_separator, sign = \"negative_is_debit\" or \"positive_is_debit\"
 [columns] booking_date, amount, payee (required); value_date, purpose, iban, kind, account_id, account_name, balance (balance after the row), bank_id (the bank's own transaction id, one per booking; never a mandate or end-to-end reference)
 [kinds] \"bank label\" = card, direct_debit, transfer, standing_order, credit, interest, refund, cash, returned_debit or other
 
@@ -127,7 +128,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "file": file,
-                    "profile": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "A built-in or stored profile name."},
+                    "profile": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "An installed profile name."},
                     "profile_toml": toml,
                 }),
                 &["file"],
@@ -136,7 +137,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "profile_write",
-            description: "Store a profile that profile_check passed, as <data>/_europenny/profiles/<name>.toml, so bank_import can use it by name now and later. It is checked again on the file and refused when a row is refused. name: lowercase letters, digits and hyphens, equal to the TOML's name; a built-in name cannot be used. A different stored profile of that name is replaced only with replace: true, after the person agreed.",
+            description: "Store a profile that profile_check passed, as <data>/_europenny/profiles/<name>.toml, so bank_import can use it by name now and later. It is checked again on the file and refused when a row is refused. name: lowercase letters, digits and hyphens, equal to the TOML's name. A different stored profile of that name is replaced only with replace: true, after the person agreed.",
             input_schema: schema(
                 json!({
                     "name": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "The profile's name, for example musterbank-nord-giro."},
@@ -150,11 +151,11 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "bank_import",
-            description: "Import a CSV export into the bank store with a built-in or stored profile (by name). Rows already stored, by CSV or from a statement, are not stored again, so importing twice is harmless. Run profile_check first; a file the profile does not read completely is refused.",
+            description: "Import a CSV export into the bank store with a profile installed in the data folder (by name). Rows already stored, by CSV or from a statement, are not stored again, so importing twice is harmless. Run profile_check first; a file the profile does not read completely is refused.",
             input_schema: schema(
                 json!({
                     "file": file,
-                    "profile": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "A built-in or stored profile name."},
+                    "profile": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "An installed profile name."},
                 }),
                 &["file", "profile"],
             ),
@@ -389,12 +390,12 @@ fn file_name(rel: &str) -> String {
 }
 
 fn known_profiles(ctx: &Ctx<'_>) -> String {
-    let mut all: Vec<String> = BUILTIN_PROFILES
-        .iter()
-        .map(|p| format!("{p} (built in)"))
-        .collect();
-    all.extend(stored_profiles(&ctx.settings.data_dir));
-    all.join(", ")
+    let all = stored_profiles(&ctx.settings.data_dir);
+    if all.is_empty() {
+        "none; the person installs one with `europenny bank profile-install` (examples in the repository's profiles/ folder), or write one".to_string()
+    } else {
+        all.join(", ")
+    }
 }
 
 pub(crate) fn statement_guide(ctx: &Ctx<'_>, a: GuideArgs) -> Result<String, String> {
@@ -402,7 +403,7 @@ pub(crate) fn statement_guide(ctx: &Ctx<'_>, a: GuideArgs) -> Result<String, Str
     let profiles = known_profiles(ctx);
     match format {
         Format::Json => to_json(&json!({"guide": GUIDE, "profiles": profiles})),
-        Format::Text => Ok(format!("{GUIDE}\n\nKnown profiles: {profiles}\n")),
+        Format::Text => Ok(format!("{GUIDE}\n\nInstalled profiles: {profiles}\n")),
     }
 }
 
@@ -488,9 +489,7 @@ pub(crate) fn profile_check(ctx: &Ctx<'_>, a: ProfileCheckArgs) -> Result<String
     let format = format_of(a.format.as_deref())?;
     let (profile, drafted) = match (a.profile.as_deref(), a.profile_toml.as_deref()) {
         (Some(name), None) => (
-            named_profile(name, Some(&ctx.settings.data_dir))
-                .map_err(|e| e.to_string())?
-                .0,
+            named_profile(name, Some(&ctx.settings.data_dir)).map_err(|e| e.to_string())?,
             false,
         ),
         (None, Some(toml)) => (
@@ -507,22 +506,36 @@ pub(crate) fn profile_check(ctx: &Ctx<'_>, a: ProfileCheckArgs) -> Result<String
     let (bytes, rel) = read_file(ctx, &a.file)?;
     let store = existing_store(ctx)?;
     let today = Date::parse_iso(&ctx.today.to_string()).ok();
-    let check =
-        check_profile_as_of(&bytes, &profile, store.as_ref(), today).map_err(|e| e.to_string())?;
+    // One run: the import itself on a copy of the store; the verdict,
+    // the JSON and every note come from it.
+    let dry = csv_dry_run(
+        &bytes,
+        &profile,
+        store.as_ref(),
+        &file_name(&rel),
+        &ctx.now,
+        today,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
     let name_problem = if drafted {
         profile_name_problem(&profile.name)
     } else {
         None
     };
+    let profile_refusal = dry.profile_refusal(&profile, &rel);
     match format {
         Format::Json => to_json(&json!({
             "file": rel,
-            "check": check,
-            "imports_cleanly": check.imports_cleanly(),
+            "report": dry.report,
+            "check": dry.check,
+            "imports_cleanly": dry.imports_cleanly(),
+            "date_swap_likely": dry.date_swap_likely,
+            "profile_write_refuses": profile_refusal,
             "name_problem": name_problem,
         })),
         Format::Text => {
-            let mut s = render_profile_check(&check, &rel);
+            let mut s = render_dry_run(&dry, &profile, &rel);
             if let Some(p) = name_problem {
                 let _ = writeln!(s, "name: profile_write will refuse it: {p}");
             }
@@ -531,12 +544,37 @@ pub(crate) fn profile_check(ctx: &Ctx<'_>, a: ProfileCheckArgs) -> Result<String
     }
 }
 
-/// A profile check as text, for the tool and `europenny bank profile-check`.
+/// The dry run of a CSV import as text, for `profile_check` and
+/// `europenny bank profile-check`: the import report (`docs/MONEY.md`)
+/// under the heading "dry run", then what the profile read and the
+/// verdict, both from the one run.
+pub fn render_dry_run(dry: &CsvDryRun, profile: &Profile, file: &str) -> String {
+    let mut s = dry.report.as_ref().map(render_report).unwrap_or_default();
+    s.push_str(&render_profile_check(&dry.check, file));
+    if dry.check.file_error.is_some() {
+        s.push_str("verdict: fix the profile (delimiter, skip_lines, column names, encoding) and check again\n");
+    } else if dry.imports_cleanly() {
+        s.push_str("verdict: the profile reads the whole file; the import would store it\n");
+    } else if dry.check.rows_parsed == 0 {
+        s.push_str("verdict: not yet; the profile reads no row\n");
+    } else {
+        s.push_str("verdict: not yet; the import would be refused (see outcome)\n");
+    }
+    if let Some(p) = dry.profile_refusal(profile, file)
+        && dry.imports_cleanly()
+    {
+        let _ = writeln!(s, "profile: profile_write refuses it: {}", one_line(&p));
+    }
+    s
+}
+
+/// What a profile read of a file, as text: rows and refusals, sums,
+/// unmapped labels, sample rows. The notes and the verdict are the dry
+/// run's ([`render_dry_run`]).
 pub fn render_profile_check(c: &ProfileCheck, file: &str) -> String {
     let mut s = format!("profile {} on {}: ", one_line(&c.profile), one_line(file));
     if let Some(e) = &c.file_error {
         let _ = writeln!(s, "the file is not read: {}", one_line(e));
-        s.push_str("verdict: fix the profile (delimiter, skip_lines, column names, encoding) and check again\n");
         return s;
     }
     let _ = writeln!(
@@ -549,9 +587,6 @@ pub fn render_profile_check(c: &ProfileCheck, file: &str) -> String {
     }
     if c.refused_count > c.refused.len() {
         let _ = writeln!(s, "  and {} more", c.refused_count - c.refused.len());
-    }
-    if let (Some(f), Some(l)) = (c.first_date, c.last_date) {
-        let _ = writeln!(s, "dates: {f} to {l}");
     }
     let _ = writeln!(
         s,
@@ -571,33 +606,9 @@ pub fn render_profile_check(c: &ProfileCheck, file: &str) -> String {
             .collect();
         let _ = writeln!(
             s,
-            "kind labels not mapped (stored as other): {}",
+            "kind labels not mapped (stored as other; add them to the profile's [kinds]): {}",
             list.join(", ")
         );
-    }
-    let accounts: Vec<String> = c
-        .accounts
-        .iter()
-        .map(|a| format!("{} {} rows", one_line(&a.account), a.rows))
-        .collect();
-    if !accounts.is_empty() {
-        let _ = writeln!(s, "accounts: {}", accounts.join("; "));
-    }
-    match &c.store {
-        Some(p) => {
-            let _ = writeln!(
-                s,
-                "store: {} already stored, {} under another form, {} stored from a statement, {} new, {} would be held",
-                p.already_stored, p.another_form, p.from_statements, p.new, p.held
-            );
-        }
-        None => s.push_str("store: none yet; every row would be new\n"),
-    }
-    if c.older_store {
-        s.push_str("store: at an older schema; this dry run matches rows by content only, so the count of new rows is an upper bound (the import upgrades the store and also pairs other forms)\n");
-    }
-    for o in &c.overlaps {
-        let _ = writeln!(s, "overlap: {}", one_line(&o.sentence()));
     }
     for r in &c.sample {
         let _ = writeln!(
@@ -617,26 +628,6 @@ pub fn render_profile_check(c: &ProfileCheck, file: &str) -> String {
         );
         let _ = writeln!(s, "    as in the file: {}", short(&one_line(&r.raw), 200));
     }
-    if let Some(rb) = &c.running_balance {
-        s.push_str(&render_running(rb));
-    }
-    // The running balance's own note is already above.
-    let running = c.running_balance.as_ref().map(|r| r.note.as_str());
-    for n in c.notes.iter().filter(|n| Some(n.as_str()) != running) {
-        let _ = writeln!(s, "note: {}", one_line(n));
-    }
-    for p in &c.account_problems {
-        let _ = writeln!(s, "account: {}", one_line(p));
-    }
-    if c.imports_cleanly() {
-        s.push_str("verdict: the profile reads the whole file\n");
-    } else if c.overlaps.iter().any(Overlap::disagrees) {
-        s.push_str("verdict: not yet; the file and the store read the same dates differently, and the import refuses it\n");
-    } else if c.future_rows > 0 {
-        s.push_str("verdict: not yet; rows dated in the future are refused\n");
-    } else {
-        s.push_str("verdict: not yet; no row may be refused\n");
-    }
     s
 }
 
@@ -646,19 +637,23 @@ pub(crate) fn profile_write(ctx: &Ctx<'_>, a: ProfileWriteArgs) -> Result<String
     let profile =
         check_profile_text(name, &a.profile_toml).map_err(|e| mask_numbers(&e.to_string()))?;
     let (bytes, rel) = read_file(ctx, &a.file)?;
-    let check = check_profile(&bytes, &profile, None).map_err(|e| e.to_string())?;
-    if !check.imports_cleanly() {
-        return Err(format!(
-            "the profile was not stored: on {rel} it reads {} rows and refuses {}{}; run profile_check and fix it",
-            check.rows_parsed,
-            check.refused_count,
-            check
-                .file_error
-                .as_deref()
-                .map(|e| format!(" ({})", one_line(e)))
-                .unwrap_or_default()
-        ));
+    // Every check of the import, on an empty store: the profile, not the
+    // store, is on trial.
+    let today = Date::parse_iso(&ctx.today.to_string()).ok();
+    let dry = csv_dry_run(
+        &bytes,
+        &profile,
+        None,
+        &file_name(&rel),
+        &ctx.now,
+        today,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    if let Some(p) = dry.profile_refusal(&profile, &rel) {
+        return Err(format!("the profile was not stored: {p}"));
     }
+    let check = dry.check;
     let journal = lock(ctx)?;
     let written = write_profile(
         &ctx.settings.data_dir,
@@ -711,13 +706,13 @@ pub(crate) fn bank_import(ctx: &Ctx<'_>, a: ImportArgs) -> Result<String, String
     if let Some(p) = store_path_problem(&ctx.settings.data_dir, &ctx.settings.db_path) {
         return Err(p);
     }
-    let (profile, _) =
+    let profile =
         named_profile(&a.profile, Some(&ctx.settings.data_dir)).map_err(|e| e.to_string())?;
     let (bytes, rel) = read_file(ctx, &a.file)?;
     // A parse error quotes the line, account number included: masked.
-    let read = parse_csv_full(&bytes, &profile).map_err(|e| {
+    let read = parse_csv_lenient(&bytes, &profile).map_err(|e| {
         format!(
-            "nothing was imported: profile {} does not read {rel} completely: {}; run profile_check",
+            "nothing was imported: profile {} does not read {rel}: {}; run profile_check",
             profile.name,
             one_line(&mask_numbers(&e.to_string()))
         )
@@ -730,73 +725,57 @@ pub(crate) fn bank_import(ctx: &Ctx<'_>, a: ImportArgs) -> Result<String, String
     // rows: one transaction, all or nothing.
     let sha = europenny_facts::sha256_hex(&bytes);
     let today = Date::parse_iso(&ctx.today.to_string()).ok();
-    let result = store.import_file(&read.rows, &name, &sha, Some(&profile), &ctx.now, today);
+    let result = store.import_read(&ReadImport {
+        read: &read,
+        file: &name,
+        sha256: &sha,
+        profile: &profile,
+        now: &ctx.now,
+        today,
+        accept_mismatch: false,
+    });
     ctx.cache.invalidate();
-    let mut report = result.map_err(|e| {
-        let e = e.to_string();
-        if e.starts_with("nothing was imported") {
-            e
-        } else {
-            format!("nothing was imported: {e}")
+    let report = match result {
+        Ok(r) => r,
+        // Refused: the report, with every refusal under its outcome.
+        Err(BankError::ImportRefused(r)) => {
+            let source = csv_report(&r, ReadCounts::of(&read), &sha, &profile.name, false);
+            return Err(format!(
+                "nothing was imported (see outcome)\n{}",
+                render_report(&source)
+            ));
         }
-    })?;
-    report.accounts_filled = read.accounts_filled;
-    report.pending_skipped = read.pending;
+        Err(e) => {
+            let e = e.to_string();
+            return Err(if e.starts_with("nothing was imported") {
+                e
+            } else {
+                format!("nothing was imported: {e}")
+            });
+        }
+    };
+    let source = csv_report(&report, ReadCounts::of(&read), &sha, &profile.name, false);
     let warning = log(
         &journal,
         &JournalEntry::new("bank_import", "ok")
             .id(name.clone())
             .path(rel.clone(), europenny_facts::sha256_hex(&bytes))
-            .detail(import_detail(&report)),
+            .detail(import_log_detail(&report)),
     );
     match format {
         Format::Json => to_json(&json!({
-            "profile": profile.name,
-            "report": report,
+            "report": source,
+            "held": report.held,
             "warnings": migrated.iter().chain(warning.iter()).collect::<Vec<_>>(),
         })),
         Format::Text => {
-            let mut s = render_import(&report, &profile.name);
+            let mut s = render_report(&source);
             for w in migrated.iter().chain(warning.iter()) {
                 let _ = writeln!(s, "warning: {}", one_line(w));
             }
             Ok(s)
         }
     }
-}
-
-fn import_detail(r: &ImportReport) -> String {
-    let mut s = format!(
-        "{} rows read, {} new, {} already there",
-        r.rows_read, r.imported, r.skipped_duplicates
-    );
-    if r.from_statements > 0 {
-        let _ = write!(s, " ({} from statements)", r.from_statements);
-    }
-    if r.retired_not_stored > 0 {
-        let _ = write!(s, ", {} retired, not stored", r.retired_not_stored);
-    }
-    if r.another_form > 0 {
-        let _ = write!(
-            s,
-            ", {} already in the store under another form",
-            r.another_form
-        );
-    }
-    if !r.held.is_empty() {
-        let _ = write!(s, ", {} held", r.held.len());
-    }
-    if r.late_rows > 0 {
-        let _ = write!(s, ", {} late in an imported range", r.late_rows);
-    }
-    if r.missing_in_file > 0 {
-        let _ = write!(
-            s,
-            ", the file lacks {} stored bookings of its range",
-            r.missing_in_file
-        );
-    }
-    s
 }
 
 /// The running balance check of an export as text lines.
@@ -816,57 +795,6 @@ pub fn render_running(r: &RunningBalance) -> String {
     }
     if r.break_count > r.breaks.len() {
         let _ = writeln!(s, "  and {} more breaks", r.break_count - r.breaks.len());
-    }
-    s
-}
-
-fn render_import(r: &ImportReport, profile: &str) -> String {
-    let mut s = format!(
-        "imported {} with profile {profile}: {}\n",
-        one_line(&r.source_file),
-        import_detail(r)
-    );
-    if let (Some(f), Some(l)) = (r.first_date, r.last_date) {
-        let _ = writeln!(s, "dates: {f} to {l}");
-    }
-    if !r.unknown_kinds.is_empty() {
-        let list: Vec<String> = r
-            .unknown_kinds
-            .iter()
-            .map(|(l, n)| format!("{:?} {n}", one_line(l)))
-            .collect();
-        let _ = writeln!(
-            s,
-            "kind labels not mapped (stored as other): {}",
-            list.join(", ")
-        );
-    }
-    if r.kinds_mapped > 0 {
-        let _ = writeln!(
-            s,
-            "stored rows given their kind by the profile: {}",
-            r.kinds_mapped
-        );
-    }
-    for x in &r.held {
-        let _ = writeln!(
-            s,
-            "  held {} (line {}) {} {}: {}",
-            x.id,
-            x.line,
-            x.date,
-            money(x.amount_minor),
-            one_line(&x.reason)
-        );
-    }
-    if !r.held.is_empty() {
-        s.push_str("  held rows are kept, not stored; tell the person: bank_status lists them, and accepting one is the person's own command, `europenny bank accept-held <id>`, not a session's\n");
-    }
-    for n in r.notes() {
-        let _ = writeln!(s, "note: {}", one_line(&n));
-    }
-    if let Some(rb) = &r.running_balance {
-        s.push_str(&render_running(rb));
     }
     s
 }
@@ -902,19 +830,50 @@ fn inbox_source(ctx: &Ctx<'_>, rel: &str) -> Option<String> {
 pub(crate) fn bookings_check(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
     let (draft, source) = draft_and_source(ctx, &a.draft)?;
-    let store = match existing_store(ctx)? {
-        Some(s) => s,
-        None => Store::open_in_memory().map_err(|e| e.to_string())?,
+    let store = existing_store(ctx)?;
+    let (file, sha, refusal) = match source {
+        Err(m) => (draft.source.clone(), None, Some(m)),
+        Ok((rel, sha)) => {
+            let refusal = inbox_source(ctx, &rel);
+            (rel, Some(sha), refusal)
+        }
     };
-    let mut check = store.check_statement(&draft).map_err(|e| e.to_string())?;
-    match source {
-        Err(m) => check.errors.push(m),
-        Ok((rel, _)) => check.warnings.extend(inbox_source(ctx, &rel)),
+    // One run: the write itself on a copy of the store.
+    let mut dry = statement_dry_run(
+        &draft,
+        store.as_ref(),
+        &file,
+        sha.as_deref(),
+        &ctx.now,
+        false,
+    )
+    .map_err(|e| e.to_string())?;
+    // The source checks bookings_write makes before the store.
+    if let Some(r) = refusal {
+        dry.report.add_refusal(r);
     }
+    let can_write = dry.report.outcome.stores();
     match format {
-        Format::Json => to_json(&json!({"check": check, "can_write": check.can_write()})),
-        Format::Text => Ok(render_statement_check(&check)),
+        Format::Json => {
+            to_json(&json!({"report": dry.report, "check": dry.check, "can_write": can_write}))
+        }
+        Format::Text => Ok(render_statement_dry_run(&dry.report, &dry.check)),
     }
+}
+
+/// The dry run of a statement's booking list as text, for
+/// `bookings_check` and `europenny bank bookings-check`: the import report
+/// (`docs/MONEY.md`) under the heading "dry run", then the check, and the
+/// verdict from the report's outcome.
+pub fn render_statement_dry_run(report: &SourceReport, c: &StatementCheck) -> String {
+    let mut s = render_report(report);
+    s.push_str(&render_statement_check(c));
+    s.push_str(if report.outcome.stores() {
+        "verdict: can be stored with bookings_write\n"
+    } else {
+        "verdict: not storable; fix what the outcome names and check again\n"
+    });
+    s
 }
 
 fn balance_line(b: &Balance) -> String {
@@ -1009,11 +968,6 @@ pub fn render_statement_check(c: &StatementCheck) -> String {
     for w in &c.warnings {
         let _ = writeln!(s, "warning: {}", one_line(w));
     }
-    s.push_str(if c.can_write() {
-        "verdict: can be stored with bookings_write\n"
-    } else {
-        "verdict: not storable; fix the errors and check again\n"
-    });
     s
 }
 
@@ -1033,6 +987,7 @@ pub(crate) fn bookings_write(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, Stri
     let result = store.write_statement(&draft, Some(&sha), &ctx.now);
     ctx.cache.invalidate();
     let w = result.map_err(|e| e.to_string())?;
+    let report = statement_report(&w, &rel, Some(&sha), false);
     let warning = log(
         &journal,
         &JournalEntry::new("bookings_write", "ok")
@@ -1042,6 +997,7 @@ pub(crate) fn bookings_write(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, Stri
     );
     match format {
         Format::Json => to_json(&json!({
+            "report": report,
             "statement_id": w.statement_id,
             "imported": w.imported,
             "already_stored": w.already_stored,
@@ -1050,7 +1006,8 @@ pub(crate) fn bookings_write(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, Stri
             "warnings": migrated.iter().chain(warning.iter()).collect::<Vec<_>>(),
         })),
         Format::Text => {
-            let mut s = render_written(&w, warning.as_deref());
+            let mut s = render_report(&report);
+            s.push_str(&render_written(&w, warning.as_deref()));
             if let Some(m) = migrated {
                 let _ = writeln!(s, "warning: {}", one_line(&m));
             }
@@ -1309,24 +1266,56 @@ pub fn render_status(st: &BankStatus) -> String {
         if a.legacy {
             s.push_str("  legacy: imported before coverage was recorded; import the exports again to record it\n");
         }
-        for c in &a.coverage {
-            let _ = writeln!(
-                s,
-                "  {} to {}: {}{} ({})",
-                c.from,
-                c.to,
-                c.firmness.as_str(),
-                if c.running_balance_consistent {
-                    ", running balance consistent in the export"
-                } else {
-                    ""
-                },
-                c.sources
-                    .iter()
-                    .map(|x| one_line(x))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
+        // Every stretch in date order: coverage rows and the legacy ranges
+        // that hold bookings but no coverage row.
+        let mut lines: Vec<(Date, String)> = a
+            .coverage
+            .iter()
+            .map(|c| {
+                (
+                    c.from,
+                    format!(
+                        "  {} to {}: {}{} ({})",
+                        c.from,
+                        c.to,
+                        c.firmness.as_str(),
+                        if c.running_balance_consistent {
+                            ", running balance consistent in the export"
+                        } else {
+                            ""
+                        },
+                        c.sources
+                            .iter()
+                            .map(|x| one_line(x))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+            })
+            .collect();
+        if !a.coverage.is_empty() {
+            lines.extend(a.legacy_stretches.iter().map(|l| {
+                (
+                    l.from,
+                    format!(
+                        "  {} to {}: legacy ({} booking{} imported before coverage was recorded)",
+                        l.from,
+                        l.to,
+                        l.bookings,
+                        if l.bookings == 1 { "" } else { "s" }
+                    ),
+                )
+            }));
+        }
+        lines.sort_by_key(|(d, _)| *d);
+        for (_, line) in lines {
+            let _ = writeln!(s, "{line}");
+        }
+    }
+    if !st.twins.is_empty() {
+        let _ = writeln!(s, "possible twins: {}", st.twins.len());
+        for t in &st.twins {
+            let _ = writeln!(s, "  {}", one_line(&t.sentence()));
         }
     }
     for st in &st.statements {
@@ -1543,12 +1532,21 @@ mod tests {
         assert_eq!(v["probe"]["bom"], true);
         assert_eq!(v["file"], "eingang/harbour-current-2026-10.csv");
 
-        // The built-in profile does not fit; the drafted one does.
-        let c24 = env.ok(
+        // No profile is installed yet; another bank's does not fit; the
+        // drafted one does.
+        let e = env.err(
             "profile_check",
-            json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "c24"}),
+            json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "musterbank-nord"}),
         );
-        assert!(c24.contains("verdict: fix the profile"), "{c24}");
+        assert!(
+            e.contains("is installed (installed: none)") && e.contains("profile-install"),
+            "{e}"
+        );
+        let other = env.ok(
+            "profile_check",
+            json!({"file": "musterbank-nord-giro-2026-10.csv", "profile_toml": profile_toml("harbour")}),
+        );
+        assert!(other.contains("verdict: fix the profile"), "{other}");
         let toml = profile_toml("musterbank-nord");
         let check = env.ok(
             "profile_check",
@@ -1559,8 +1557,15 @@ mod tests {
             check.contains("debits: 4, sum -1263.35 EUR; credits: 1, sum 3150.00 EUR"),
             "{check}"
         );
-        assert!(check.contains("accounts: ending 7766 5 rows"), "{check}");
-        assert!(check.contains("store: none yet"), "{check}");
+        assert!(
+            check.starts_with("dry run: nothing was written\n"),
+            "{check}"
+        );
+        assert!(check.contains("account ending 7766: read 5,"), "{check}");
+        assert!(
+            check.contains("account ending 7766: nothing stored yet for this account"),
+            "{check}"
+        );
         assert!(
             check.contains("verdict: the profile reads the whole file"),
             "{check}"
@@ -1572,13 +1577,12 @@ mod tests {
             json!({"file": "musterbank-nord-giro-2026-10.csv", "profile_toml": half}),
         );
         assert!(
-            check.contains("kind labels not mapped (stored as other): \"Kartenzahlung\" 1"),
+            check.contains("kind labels not mapped (stored as other; add them to the profile's [kinds]): \"Kartenzahlung\" 1"),
             "{check}"
         );
 
-        // Names: a pure rule, a built-in name never, the TOML's name.
+        // Names: a pure rule, the TOML's name.
         for (name, why) in [
-            ("c24", "built"),
             ("../musterbank-nord", "lowercase"),
             ("Musterbank Nord", "lowercase"),
             ("giro", "equal"),
@@ -1631,19 +1635,25 @@ mod tests {
         // Import by name, twice.
         let guide = env.ok("statement_guide", json!({}));
         assert!(
-            guide.contains("Known profiles: c24 (built in), musterbank-nord"),
+            guide.contains("Installed profiles: musterbank-nord\n"),
             "{guide}"
         );
         let imp = env.ok(
             "bank_import",
             json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "musterbank-nord"}),
         );
-        assert!(imp.contains("5 rows read, 5 new, 0 already there"), "{imp}");
+        assert!(
+            imp.contains("read 5, refused 0, pending not stored 0, already stored 0, stored under another form 0, stored from a statement 0, new 5,"),
+            "{imp}"
+        );
         let imp = env.ok(
             "bank_import",
             json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "musterbank-nord"}),
         );
-        assert!(imp.contains("5 rows read, 0 new, 5 already there"), "{imp}");
+        assert!(
+            imp.contains("read 5, refused 0, pending not stored 0, already stored 5, stored under another form 0, stored from a statement 0, new 0,"),
+            "{imp}"
+        );
         let e = env.err(
             "bank_import",
             json!({"file": "harbour-current-2026-10.csv", "profile": "musterbank-nord"}),
@@ -1654,7 +1664,7 @@ mod tests {
             json!({"file": "harbour-current-2026-10.csv", "profile": "harbor"}),
         );
         assert!(
-            e.contains("no profile \"harbor\"; known: c24, musterbank-nord"),
+            e.contains("no profile \"harbor\" is installed (installed: musterbank-nord)"),
             "{e}"
         );
         let check = env.ok(
@@ -1662,9 +1672,7 @@ mod tests {
             json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "musterbank-nord"}),
         );
         assert!(
-            check.contains(
-                "store: 5 already stored, 0 under another form, 0 stored from a statement, 0 new, 0 would be held"
-            ),
+            check.contains("already stored 5, stored under another form 0, stored from a statement 0, new 0, held 0,"),
             "{check}"
         );
         let coverage = Store::open(&env.settings.db_path)
@@ -1698,9 +1706,10 @@ mod tests {
             "bookings_check",
             json!({"draft": statement("musterbank-nord-2026-10.toml")}),
         );
+        assert!(oct.starts_with("dry run: nothing was written\n"), "{oct}");
         assert!(
-            oct.starts_with(
-                "statement Girokonto Musterbank Nord (ending 7766) 2026-10-01 to 2026-10-31: 5 bookings"
+            oct.contains(
+                "\nstatement Girokonto Musterbank Nord (ending 7766) 2026-10-01 to 2026-10-31: 5 bookings"
             ),
             "{oct}"
         );
@@ -1735,17 +1744,20 @@ mod tests {
         let nowhere = statement("musterbank-nord-2026-11.toml")
             .replace("musterbank-nord-auszug-2026-11.pdf", "fehlt.pdf");
         let c = env.ok("bookings_check", json!({"draft": nowhere}));
-        assert!(c.contains("error: source: no file"), "{c}");
+        assert!(
+            c.contains("outcome: would be refused:\n  source: no file"),
+            "{c}"
+        );
         assert!(
             env.err("bookings_write", json!({"draft": nowhere}))
                 .starts_with("nothing was stored")
         );
-        // A statement still in the inbox: a warning in the check, refused
-        // by the write.
+        // A statement still in the inbox: refused by the check (would be)
+        // and by the write, with the same text.
         let unfiled =
             statement("musterbank-nord-2026-11.toml").replace("finanzen/akten/", "eingang/");
         let c = env.ok("bookings_check", json!({"draft": unfiled}));
-        assert!(c.contains("warning: source: eingang/musterbank-nord-auszug-2026-11.pdf is still in the inbox; file it first"), "{c}");
+        assert!(c.contains("outcome: would be refused:\n  source: eingang/musterbank-nord-auszug-2026-11.pdf is still in the inbox; file it first"), "{c}");
         let e = env.err("bookings_write", json!({"draft": unfiled}));
         assert!(e.contains("is still in the inbox"), "{e}");
         // Nothing under _europenny/ is read.
@@ -1773,9 +1785,10 @@ mod tests {
             "bookings_write",
             json!({"draft": statement("musterbank-nord-2026-11.toml")}),
         );
+        assert!(w.starts_with("import: written to the store\n"), "{w}");
         assert!(
-            w.starts_with(
-                "stored statement Girokonto Musterbank Nord (ending 7766) 2026-11-01 to 2026-11-30: 5 new"
+            w.contains(
+                "\nstored statement Girokonto Musterbank Nord (ending 7766) 2026-11-01 to 2026-11-30: 5 new"
             ),
             "{w}"
         );
@@ -1900,7 +1913,8 @@ mod tests {
     fn profiles_and_paths_limit_the_writing_tools() {
         let mut env = Env::new();
         let write = json!({"name": "musterbank-nord", "profile_toml": profile_toml("musterbank-nord"), "file": "musterbank-nord-giro-2026-10.csv"});
-        let import = json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "c24"});
+        let import =
+            json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "musterbank-nord"});
         let draft = json!({"draft": statement("musterbank-nord-2026-11.toml")});
         env.settings.profile = ToolProfile::ReadOnly;
         for (name, args) in [
@@ -1927,12 +1941,21 @@ mod tests {
             env.err("bookings_write", draft.clone())
                 .contains("not available")
         );
-        // Unattended imports with an existing profile only: c24 does not
-        // read this file, so nothing is imported.
+        // Unattended imports with an installed profile only: none is
+        // installed, so nothing is imported.
         assert!(
             env.err("bank_import", import.clone())
-                .starts_with("nothing was imported")
+                .contains("is installed (installed: none)")
         );
+        assert!(!env.settings.db_path.exists());
+        assert!(env.ops().is_empty());
+        // The installed profile does not read the file: nothing imported.
+        let sued = profile_toml("musterbank-sued")
+            .replace("name = \"musterbank-sued\"", "name = \"musterbank-nord\"");
+        europenny_bank::write_profile(&env.settings.data_dir, "musterbank-nord", &sued, false)
+            .unwrap();
+        let e = env.err("bank_import", import.clone());
+        assert!(e.starts_with("nothing was imported"), "{e}");
         assert!(!env.settings.db_path.exists());
         assert!(env.ops().is_empty());
 
@@ -2088,5 +2111,50 @@ mod tests {
             assert!(!GUIDE.contains(held), "{held}");
         }
         assert!(!GUIDE.contains('\u{2013}') && !GUIDE.contains('\u{2014}'));
+    }
+
+    /// Follow-up round, items 4 and 5: the status shows legacy stretches
+    /// beside the coverage, in date order, and counts possible twins.
+    #[test]
+    fn status_shows_legacy_stretches_and_twins() {
+        let day = |s: &str| Date::parse_iso(s).unwrap();
+        let st = BankStatus {
+            accounts: vec![europenny_bank::AccountStatus {
+                account: "DE00100000001234567890".to_string(),
+                account_shown: "Girokonto ending 7890".to_string(),
+                bookings: 5,
+                data_ends: Some(day("2026-11-09")),
+                coverage: vec![europenny_bank::CoverageInterval {
+                    from: day("2026-11-03"),
+                    to: day("2026-11-08"),
+                    firmness: europenny_bank::Firmness::Export,
+                    sources: vec!["nov.csv".to_string()],
+                    running_balance_consistent: false,
+                }],
+                legacy: false,
+                legacy_stretches: vec![europenny_bank::LegacyStretch {
+                    from: day("2026-10-01"),
+                    to: day("2026-10-20"),
+                    bookings: 3,
+                }],
+            }],
+            held: Vec::new(),
+            retired: Vec::new(),
+            statements: Vec::new(),
+            upgrade_note: None,
+            twins: vec![europenny_bank::Twin {
+                phantom: "aa-0".to_string(),
+                phantom_shown: "aa-0 (2026-11-05, -12.34, Shop Beispiel)".to_string(),
+                confirmed: "bb-0".to_string(),
+                confirmed_shown: "bb-0 (2026-11-08, -12.34, Shop Beispiel)".to_string(),
+                import_id: 2,
+            }],
+        };
+        let text = render_status(&st);
+        assert!(
+            text.contains("  2026-10-01 to 2026-10-20: legacy (3 bookings imported before coverage was recorded)\n  2026-11-03 to 2026-11-08: export (nov.csv)\n"),
+            "{text}"
+        );
+        assert!(text.contains("possible twins: 1\n  aa-0 (2026-11-05, -12.34, Shop Beispiel) may be an earlier pending form of bb-0"), "{text}");
     }
 }

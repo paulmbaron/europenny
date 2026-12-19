@@ -1,13 +1,14 @@
-//! A dry run of an import with a profile draft: what it would read from a
-//! file, and what of it the store already holds. Writes nothing.
+//! What a profile reads from a file: rows, refusals, sums, labels, sample
+//! rows, the running balance. What an import would do with them is the
+//! dry run of `report.rs` (one run on a copy of the store). Writes
+//! nothing.
 
 use std::collections::BTreeMap;
 
 use serde::Serialize;
 
-use crate::csv_import::{RefusedRow, parse_csv_lenient};
+use crate::csv_import::{CsvRead, RefusedRow, parse_csv_lenient};
 use crate::date::Date;
-use crate::error::Result;
 use crate::findings::masked_account;
 use crate::model::ParsedRow;
 use crate::model::TxKind;
@@ -15,7 +16,6 @@ use crate::probe::mask_numbers;
 use crate::profile::Profile;
 use crate::running::{RunningBalance, check_running_balance};
 use crate::statement::CHECK_LISTED;
-use crate::store::{ImportPlan, Store};
 
 /// Rows shown as they were read, so the session can see the sign and the
 /// decimals came out right.
@@ -87,52 +87,17 @@ pub struct ProfileCheck {
     pub unmapped_labels: BTreeMap<String, usize>,
     /// The accounts in the file.
     pub accounts: Vec<AccountCount>,
-    /// What an import would store; none without a store.
-    pub store: Option<ImportPlan>,
     /// The first rows as read.
     pub sample: Vec<SampleRow>,
     /// The running-balance check, when the profile maps a balance column.
     pub running_balance: Option<RunningBalance>,
     /// Rows whose kind column is empty (only with a kind column).
     pub empty_kind_labels: usize,
-    /// What looks wrong without stopping the import: every amount of one
-    /// sign, empty kind labels, a running balance that does not fit.
+    /// What looks wrong in the reading without stopping the import: every
+    /// amount of one sign, empty kind labels, a balance column that does
+    /// not parse, a column that looks like a status, a currency not in
+    /// the table. They become notes of the dry run's report.
     pub notes: Vec<String>,
-    /// Accounts of the file that look like a stored account in another
-    /// form (a suffix or a masked number): the import refuses them until
-    /// the profile names the account as stored.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub account_problems: Vec<String>,
-    /// Rows the profile's status column marks as pending: never stored.
-    #[serde(skip_serializing_if = "crate::profile_check::is_zero")]
-    pub pending_rows: usize,
-    /// Rows dated after the day of the check: the import refuses them.
-    #[serde(skip_serializing_if = "crate::profile_check::is_zero")]
-    pub future_rows: usize,
-    /// The file against the store over their common date range.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub overlaps: Vec<crate::store::Overlap>,
-    /// The store is older than schema 3: the dry run matches by content
-    /// only, so its count of new rows is an upper bound.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub older_store: bool,
-}
-
-pub(crate) fn is_zero(n: &usize) -> bool {
-    *n == 0
-}
-
-impl ProfileCheck {
-    /// True when an import with this profile would read the whole file:
-    /// rows were read, none was refused and every account is clear.
-    pub fn imports_cleanly(&self) -> bool {
-        self.file_error.is_none()
-            && self.rows_parsed > 0
-            && self.refused_count == 0
-            && self.account_problems.is_empty()
-            && self.future_rows == 0
-            && !self.overlaps.iter().any(crate::store::Overlap::disagrees)
-    }
 }
 
 /// What the dates of a file say about the date format: notes, and the
@@ -144,6 +109,11 @@ pub struct DateCheck {
     pub notes: Vec<String>,
     /// Lines dated after `today`.
     pub future: Vec<u64>,
+    /// An account's dates read with day and month swapped span at most 31
+    /// days while the given reading spans more than 62, and every date
+    /// stays valid swapped: days 1 to 12 of one month written month
+    /// first. A profile is stored only with `date_order_confirmed`.
+    pub swap_likely: bool,
 }
 
 /// Check the dates of a file's rows, per account, for a day and month
@@ -163,23 +133,38 @@ pub fn date_check(rows: &[ParsedRow], today: Option<Date>) -> DateCheck {
             .filter(|r| r.account == account)
             .map(|r| r.booking_date)
             .collect();
-        let up = dates.windows(2).all(|w| w[0] <= w[1]);
-        let down = dates.windows(2).all(|w| w[0] >= w[1]);
-        if !up && !down {
+        // Only when a swap is possible (every day at most 12) and the
+        // swapped reading is more plausible: an export that is simply
+        // not sorted by booking date says nothing.
+        let Some(swapped) = swapped_dates(&dates) else {
+            continue;
+        };
+        let n = i64::try_from(dates.len()).unwrap_or(i64::MAX);
+        let (span, swapped_span) = (span_of(&dates), span_of(&swapped));
+        let much_shorter = swapped_span * 4 <= span;
+        if !ordered(&dates) && (ordered(&swapped) || much_shorter) {
             out.notes.push(format!(
-                "the dates of account {} are in no order in the file; check date_format (day and month swapped?)",
+                "the dates of account {} are in no order in the file, but read with day and month swapped they are {}; check date_format (day and month swapped?)",
+                crate::findings::masked_account(account),
+                if ordered(&swapped) {
+                    "in order".to_string()
+                } else {
+                    format!("within {swapped_span} days")
+                }
+            ));
+        } else if ordered(&dates) && n >= 3 && span > 31 * n && much_shorter {
+            out.notes.push(format!(
+                "the {n} rows of account {} span {span} days, more than a month per row, but {swapped_span} days read with day and month swapped; check date_format (day and month swapped?)",
+                crate::findings::masked_account(account)
+            ));
+        } else if swapped_span <= SWAP_SPAN && span > 2 * SWAP_SPAN {
+            out.notes.push(format!(
+                "the dates of account {} span {span} days, but {swapped_span} days read with day and month swapped (days 1 to 12 of one month written month first?); check date_format against the raw rows",
                 crate::findings::masked_account(account)
             ));
         }
-        if let (Some(first), Some(last)) = (dates.iter().min(), dates.iter().max()) {
-            let span = last.days_since(*first);
-            let n = i64::try_from(dates.len()).unwrap_or(i64::MAX);
-            if n >= 3 && span > 31 * n {
-                out.notes.push(format!(
-                    "the {n} rows of account {} span {span} days, more than a month per row; check date_format (day and month swapped?)",
-                    crate::findings::masked_account(account)
-                ));
-            }
+        if swapped_span <= SWAP_SPAN && span > 2 * SWAP_SPAN {
+            out.swap_likely = true;
         }
     }
     // One day of slack: a booking dated tomorrow by the bank's clock is
@@ -200,25 +185,52 @@ pub fn date_check(rows: &[ParsedRow], today: Option<Date>) -> DateCheck {
     out
 }
 
-/// Run an import of `bytes` with `profile` dry: see [`ProfileCheck`]. With
-/// a store, also how many rows it holds already and how many would be new.
-pub fn check_profile(
-    bytes: &[u8],
-    profile: &Profile,
-    store: Option<&Store>,
-) -> Result<ProfileCheck> {
-    check_profile_as_of(bytes, profile, store, None)
+/// The longest span (days) of one month's export read the right way.
+const SWAP_SPAN: i64 = 31;
+
+/// The dates read with day and month swapped, when every one of them can
+/// be (every day at most 12); `None` otherwise.
+fn swapped_dates(dates: &[Date]) -> Option<Vec<Date>> {
+    dates
+        .iter()
+        .map(|d| {
+            (d.day() <= 12)
+                .then(|| Date::new(d.year(), d.day(), d.month()))
+                .flatten()
+        })
+        .collect()
 }
 
-/// [`check_profile`] on the day `today`: a row dated after it is a note,
-/// and the check does not pass (the import refuses it).
-pub fn check_profile_as_of(
-    bytes: &[u8],
-    profile: &Profile,
-    store: Option<&Store>,
-    today: Option<Date>,
-) -> Result<ProfileCheck> {
-    let mut check = ProfileCheck {
+/// Non-decreasing or non-increasing in file order.
+fn ordered(dates: &[Date]) -> bool {
+    dates.windows(2).all(|w| w[0] <= w[1]) || dates.windows(2).all(|w| w[0] >= w[1])
+}
+
+/// Days from the earliest to the latest date.
+fn span_of(dates: &[Date]) -> i64 {
+    match (dates.iter().min(), dates.iter().max()) {
+        (Some(a), Some(b)) => b.days_since(*a),
+        _ => 0,
+    }
+}
+
+/// What `profile` reads from `bytes`: see [`ProfileCheck`].
+pub fn check_profile(bytes: &[u8], profile: &Profile) -> ProfileCheck {
+    match parse_csv_lenient(bytes, profile) {
+        Ok(read) => check_of_read(&read, profile),
+        Err(e) => unread(profile, &mask_numbers(&e.to_string())),
+    }
+}
+
+/// A check of a file the profile does not read at all.
+pub(crate) fn unread(profile: &Profile, error: &str) -> ProfileCheck {
+    let mut check = empty_check(profile);
+    check.file_error = Some(error.to_string());
+    check
+}
+
+fn empty_check(profile: &Profile) -> ProfileCheck {
+    ProfileCheck {
         profile: profile.name.clone(),
         file_error: None,
         rows_parsed: 0,
@@ -233,40 +245,22 @@ pub fn check_profile_as_of(
         credits: 0,
         unmapped_labels: BTreeMap::new(),
         accounts: Vec::new(),
-        store: None,
         sample: Vec::new(),
         running_balance: None,
         empty_kind_labels: 0,
         notes: Vec::new(),
-        account_problems: Vec::new(),
-        future_rows: 0,
-        pending_rows: 0,
-        overlaps: Vec::new(),
-        older_store: false,
-    };
-    let read = match parse_csv_lenient(bytes, profile) {
-        Ok(r) => r,
-        Err(e) => {
-            check.file_error = Some(mask_numbers(&e.to_string()));
-            return Ok(check);
-        }
-    };
-    let rows = read.rows;
+    }
+}
+
+/// [`check_profile`] of a file already read.
+pub(crate) fn check_of_read(read: &CsvRead, profile: &Profile) -> ProfileCheck {
+    let mut check = empty_check(profile);
+    let rows = &read.rows;
     check.rows_parsed = rows.len();
-    let dates = date_check(&rows, today);
-    check.notes.extend(dates.notes);
-    check.future_rows = dates.future.len();
     if crate::amount::currency_minor_digits(&profile.currency).is_none() {
         check.notes.push(format!(
             "the currency {} is not in europenny's table; one unit has {} minor digits as the profile says",
             profile.currency, profile.amount.minor_digits
-        ));
-    }
-    check.pending_rows = read.pending;
-    if read.pending > 0 {
-        check.notes.push(format!(
-            "{} pending rows not stored; they arrive when booked",
-            read.pending
         ));
     }
     if profile.status_column.is_none() {
@@ -277,16 +271,10 @@ pub fn check_profile_as_of(
             ));
         }
     }
-    if read.accounts_filled > 0 {
-        check.notes.push(format!(
-            "{} row(s) have an empty account cell and take the one account the other rows name",
-            read.accounts_filled
-        ));
-    }
     check.refused_count = read.refused.len();
     check.refused = read
         .refused
-        .into_iter()
+        .iter()
         .take(CHECK_LISTED)
         .map(|r| RefusedRow {
             line: r.line,
@@ -295,7 +283,7 @@ pub fn check_profile_as_of(
         .collect();
     check.first_date = rows.iter().map(|r| r.booking_date).min();
     check.last_date = rows.iter().map(|r| r.booking_date).max();
-    for r in &rows {
+    for r in rows {
         if r.amount_minor < 0 {
             check.debits_minor = check.debits_minor.saturating_add(r.amount_minor);
             check.debits += 1;
@@ -313,7 +301,7 @@ pub fn check_profile_as_of(
         }
     }
     let mut accounts: Vec<(String, Option<String>, usize)> = Vec::new();
-    for r in &rows {
+    for r in rows {
         match accounts.iter_mut().find(|a| a.0 == r.account) {
             Some(a) => {
                 a.2 += 1;
@@ -365,35 +353,15 @@ pub fn check_profile_as_of(
         ));
     }
     if profile.columns.balance.is_some() {
-        check.running_balance = check_running_balance(&rows, profile.order);
+        check.running_balance = check_running_balance(rows, profile.order);
         match &check.running_balance {
-            Some(rb) if !rb.consistent() => check.notes.push(rb.note.clone()),
+            Some(_) => {}
             None => check.notes.push(
                 "the balance column is mapped but no row has a balance that parses".to_string(),
             ),
-            Some(_) => {}
         }
     }
-    if let Some(store) = store {
-        check.account_problems = store.account_problems(&rows)?;
-        check.overlaps = store.overlaps(&rows)?;
-        check.older_store = store.schema_version()? < crate::store::SCHEMA_VERSION;
-        let plan = store.import_plan(&rows)?;
-        if plan.another_form > 0 {
-            check.notes.push(format!(
-                "{} rows already in the store under another form (a changed id, a newly mapped bank id or a reworded label); they are not stored again",
-                plan.another_form
-            ));
-        }
-        if plan.held > 0 {
-            check.notes.push(format!(
-                "{} rows would be held, not stored: they fall into a balance-checked period and are none of its bookings, or are probably a booking stored from a statement",
-                plan.held
-            ));
-        }
-        check.store = Some(plan);
-    }
-    Ok(check)
+    check
 }
 
 #[cfg(test)]
@@ -405,6 +373,7 @@ name = "musterbank-nord"
 delimiter = ";"
 skip_lines = 1
 date_format = "dd.mm.yyyy"
+currency = "EUR"
 default_account = "DE00200000000099887766"
 [amount]
 decimal_separator = ","
@@ -421,54 +390,144 @@ kind = "Art"
 
     const FILE: &str = "Export Musterbank Nord\nBuchungstag;Name;Zweck;Art;Umsatz\n01.10.2026;Beispiel Fitness;Beitrag;Lastschrift;-49,90\n02.10.2026;Arbeitgeber Muster;Gehalt;Gutschrift;2.500,00\nSumme;;;;2.450,10\n";
 
+    /// The dry run of `text` on `store` (an empty one without), today
+    /// being 2026-11-30.
+    fn dry(
+        text: &str,
+        profile: &Profile,
+        store: Option<&crate::store::Store>,
+    ) -> crate::report::CsvDryRun {
+        crate::report::csv_dry_run(
+            text.as_bytes(),
+            profile,
+            store,
+            "x.csv",
+            "2026-11-30T08:00:00Z",
+            Date::parse_iso("2026-11-30").ok(),
+            false,
+        )
+        .unwrap()
+    }
+
+    fn notes(d: &crate::report::CsvDryRun) -> Vec<String> {
+        d.report
+            .as_ref()
+            .map(|r| r.notes.clone())
+            .unwrap_or_default()
+    }
+
     /// Verification round, items 3 and 4: sample rows show the raw cells;
     /// dates in no order, too wide a span or in the future are notes, and
-    /// a future date fails the check.
+    /// a future date fails the check (the outcome of the one run).
     #[test]
     fn dates_in_no_order_or_the_future_are_named() {
         let profile = Profile::from_toml_str(PROFILE).unwrap();
         // Read as dd.mm, 01.02 / 01.03 / 02.01 is in no order and spans
         // two months over three rows: day and month swapped.
         let swapped = "Export\nBuchungstag;Name;Zweck;Art;Umsatz\n02.01.2026;A;x;Karte;-1,00\n03.01.2026;B;x;Karte;-2,00\n01.02.2026;C;x;Karte;-3,00\n02.03.2026;D;x;Karte;-4,00\n02.12.2026;E;x;Karte;-5,00\n";
-        let c = check_profile_as_of(
-            swapped.as_bytes(),
-            &profile,
-            None,
-            Date::parse_iso("2026-11-30").ok(),
-        )
-        .unwrap();
-        assert_eq!(c.future_rows, 1);
-        assert!(!c.imports_cleanly());
-        assert!(c.notes.iter().any(|n| n.contains("dated after 2026-12-01")));
+        let d = dry(swapped, &profile, None);
+        let outcome = &d.report.as_ref().unwrap().outcome;
+        assert_eq!(outcome.result, "would be refused");
         assert!(
-            c.sample[0].raw.contains("02.01.2026;A;x;Karte;-1,00"),
+            outcome.refusals[0].contains("dated after 2026-12-01"),
+            "{outcome:?}"
+        );
+        assert!(!d.imports_cleanly());
+        assert!(
+            notes(&d)
+                .iter()
+                .any(|n| n.contains("dated after 2026-12-01"))
+        );
+        assert!(
+            d.check.sample[0].raw.contains("02.01.2026;A;x;Karte;-1,00"),
             "{}",
-            c.sample[0].raw
+            d.check.sample[0].raw
         );
         let unordered = "Export\nBuchungstag;Name;Zweck;Art;Umsatz\n01.02.2026;A;x;Karte;-1,00\n01.03.2026;B;x;Karte;-2,00\n02.01.2026;C;x;Karte;-3,00\n";
-        let c = check_profile(unordered.as_bytes(), &profile, None).unwrap();
+        let d = dry(unordered, &profile, None);
         assert!(
-            c.notes.iter().any(|n| n.contains("in no order")),
+            notes(&d).iter().any(|n| n.contains("in no order")),
             "{:?}",
-            c.notes
+            notes(&d)
         );
         let rows = crate::parse_csv(unordered.as_bytes(), &profile).unwrap();
-        let d = date_check(&rows, None);
-        assert_eq!((d.notes.len(), d.future.len()), (1, 0));
-        let wide = "Export\nBuchungstag;Name;Zweck;Art;Umsatz\n01.01.2026;A;x;Karte;-1,00\n01.02.2026;B;x;Karte;-2,00\n12.12.2026;C;x;Karte;-3,00\n";
+        let dc = date_check(&rows, None);
+        assert_eq!((dc.notes.len(), dc.future.len()), (1, 0));
+        let wide = "Export\nBuchungstag;Name;Zweck;Art;Umsatz\n01.01.2026;A;x;Karte;-1,00\n01.06.2026;B;x;Karte;-2,00\n01.12.2026;C;x;Karte;-3,00\n";
         let rows = crate::parse_csv(wide.as_bytes(), &profile).unwrap();
         assert!(date_check(&rows, None).notes[0].contains("more than a month per row"));
+        // Follow-up round, item 1: an export simply not sorted by booking
+        // date says nothing: days above 12 cannot be swapped, and where
+        // they can, the swapped reading is no more plausible.
+        for unsorted in [
+            "15.10.2026;A;x;Karte;-1,00\n03.10.2026;B;x;Karte;-2,00\n28.10.2026;C;x;Karte;-3,00\n01.10.2026;D;x;Karte;-4,00\n",
+            "05.10.2026;A;x;Karte;-1,00\n02.10.2026;B;x;Karte;-2,00\n09.10.2026;C;x;Karte;-3,00\n",
+        ] {
+            let text = format!("Export\nBuchungstag;Name;Zweck;Art;Umsatz\n{unsorted}");
+            let d = dry(&text, &profile, None);
+            assert!(
+                notes(&d).iter().all(|n| !n.contains("swapped")),
+                "{:?}",
+                notes(&d)
+            );
+            assert!(!d.date_swap_likely);
+        }
+    }
+
+    /// Review item 7: days 1 to 12 of one month written month first read
+    /// as one day in each of twelve months, ordered and nothing in the
+    /// future: a note, and the dry run says the swap is likely.
+    #[test]
+    fn twelve_days_written_month_first_are_named() {
+        let profile = Profile::from_toml_str(PROFILE).unwrap();
+        let mut text = String::from("Export\nBuchungstag;Name;Zweck;Art;Umsatz\n");
+        for day in 1..=12 {
+            // 10/01, 10/02, ... written month first, read as dd.mm.
+            text.push_str(&format!("10.{day:02}.2025;A;x;Karte;-1,00\n"));
+        }
+        let rows = crate::parse_csv(text.as_bytes(), &profile).unwrap();
+        let dc = date_check(&rows, None);
+        assert!(dc.swap_likely);
+        assert!(
+            dc.notes
+                .iter()
+                .any(|n| n.contains("days 1 to 12 of one month written month first")),
+            "{:?}",
+            dc.notes
+        );
+        let d = dry(&text, &profile, None);
+        assert!(d.date_swap_likely);
+        // The import itself would store it: the note only.
+        assert!(d.imports_cleanly());
+        // Stored as a profile only once the session confirmed the order.
+        let e = d.profile_refusal(&profile, "x.csv").unwrap();
+        assert!(e.contains("date_order_confirmed = true"), "{e}");
+        let mut confirmed = profile.clone();
+        confirmed.date_order_confirmed = true;
+        assert_eq!(d.profile_refusal(&confirmed, "x.csv"), None);
+        // A file the import refuses is refused as a profile too.
+        let d = dry(FILE, &profile, None);
+        let e = d.profile_refusal(&profile, "x.csv").unwrap();
+        assert!(
+            e.contains(
+                "the import would be refused: the profile does not read the file completely"
+            ),
+            "{e}"
+        );
+        // A real October, read the right way, is no swap.
+        let october = "Export\nBuchungstag;Name;Zweck;Art;Umsatz\n01.10.2026;A;x;Karte;-1,00\n12.10.2026;B;x;Karte;-2,00\n";
+        let rows = crate::parse_csv(october.as_bytes(), &profile).unwrap();
+        assert!(!date_check(&rows, None).swap_likely);
     }
 
     #[test]
     fn dry_run_reports_counts_sums_labels_and_refusals() {
         let profile = Profile::from_toml_str(PROFILE).unwrap();
-        let c = check_profile(FILE.as_bytes(), &profile, None).unwrap();
+        let c = check_profile(FILE.as_bytes(), &profile);
         assert_eq!(c.file_error, None);
         assert_eq!(c.rows_parsed, 2);
         assert_eq!(c.refused_count, 1);
         assert_eq!(c.refused[0].line, 5);
-        assert!(!c.imports_cleanly());
         assert_eq!((c.debits, c.debits_minor), (1, -4_990));
         assert_eq!((c.credits, c.credits_minor), (1, 250_000));
         assert_eq!(c.unmapped_labels.get("Gutschrift"), Some(&1));
@@ -476,9 +535,19 @@ kind = "Art"
         assert_eq!(c.accounts[0].rows, 2);
         assert_eq!(c.first_date, Date::parse_iso("2026-10-01").ok());
         assert_eq!(c.sample[1].amount_minor, 250_000);
-        assert!(c.store.is_none());
         let json = serde_json::to_string(&c).unwrap();
         assert!(!json.contains("99887766"), "{json}");
+        // The dry run refuses the file for the refused row, in the words
+        // of the import.
+        let d = dry(FILE, &profile, None);
+        assert!(!d.imports_cleanly());
+        let outcome = &d.report.as_ref().unwrap().outcome;
+        assert!(
+            outcome.refusals[0].starts_with(
+                "the profile does not read the file completely: 1 row(s) refused, first line 5"
+            ),
+            "{outcome:?}"
+        );
     }
 
     const WITH_BALANCE: &str = "Export\nBuchungstag;Name;Zweck;Art;Umsatz;Saldo\n01.10.2026;A;x;Lastschrift;-10,00;90,00\n03.10.2026;B;x;;-20,00;70,00\n05.10.2026;C;x;Lastschrift;-5,00;65,00\n07.10.2026;D;x;Lastschrift;-5,00;60,00\n09.10.2026;E;x;Lastschrift;-1,00;58,00\n";
@@ -487,82 +556,70 @@ kind = "Art"
     fn notes_on_balance_sign_and_empty_labels() {
         let text = PROFILE.replace("kind = \"Art\"", "kind = \"Art\"\nbalance = \"Saldo\"");
         let no_order = Profile::from_toml_str(&text).unwrap();
-        let c = check_profile(WITH_BALANCE.as_bytes(), &no_order, None).unwrap();
-        assert!(c.imports_cleanly());
-        assert_eq!(c.empty_kind_labels, 1);
+        let d = dry(WITH_BALANCE, &no_order, None);
+        assert!(d.imports_cleanly());
+        assert_eq!(d.check.empty_kind_labels, 1);
+        let n = notes(&d);
+        assert!(n.iter().any(|n| n.contains("empty kind column")), "{n:?}");
         assert!(
-            c.notes.iter().any(|n| n.contains("empty kind column")),
-            "{:?}",
-            c.notes
+            n.iter().any(|n| n.contains("all 5 rows are debits")),
+            "{n:?}"
         );
         assert!(
-            c.notes.iter().any(|n| n.contains("all 5 rows are debits")),
-            "{:?}",
-            c.notes
-        );
-        assert!(
-            c.notes.iter().any(|n| n.contains("declares no row order")),
-            "{:?}",
-            c.notes
+            n.iter().any(|n| n.contains("declares no row order")),
+            "{n:?}"
         );
         let ordered = Profile::from_toml_str(&format!("order = \"oldest_first\"\n{text}")).unwrap();
-        let c = check_profile(WITH_BALANCE.as_bytes(), &ordered, None).unwrap();
-        let rb = c.running_balance.unwrap();
+        let d = dry(WITH_BALANCE, &ordered, None);
+        let rb = d.check.running_balance.clone().unwrap();
         assert_eq!(rb.break_count, 1);
         assert_eq!(rb.breaks[0].line, 7);
         assert_eq!(rb.breaks[0].difference_minor, -100);
         assert!(
-            c.notes
+            notes(&d)
                 .iter()
                 .any(|n| n.starts_with("running balance breaks at line 7")),
             "{:?}",
-            c.notes
+            notes(&d)
         );
     }
 
     #[test]
     fn a_wrong_profile_reports_the_file_error() {
         let profile = Profile::from_toml_str(&PROFILE.replace("\"Umsatz\"", "\"Betrag\"")).unwrap();
-        let c = check_profile(FILE.as_bytes(), &profile, None).unwrap();
+        let c = check_profile(FILE.as_bytes(), &profile);
         assert!(
             c.file_error.as_deref().unwrap_or("").contains("Betrag"),
             "{c:?}"
         );
         assert_eq!(c.rows_parsed, 0);
-        assert!(!c.imports_cleanly());
+        let d = dry(FILE, &profile, None);
+        assert!(!d.imports_cleanly());
+        assert!(d.report.is_none());
     }
 
     #[test]
     fn with_a_store_it_counts_what_is_there() {
         let profile = Profile::from_toml_str(PROFILE).unwrap();
         let clean = FILE.replace("Summe;;;;2.450,10\n", "");
-        let mut store = Store::open_in_memory().unwrap();
-        let c = check_profile(clean.as_bytes(), &profile, Some(&store)).unwrap();
-        assert!(c.imports_cleanly());
-        assert_eq!(
-            c.store,
-            Some(ImportPlan {
-                already_stored: 0,
-                another_form: 0,
-                from_statements: 0,
-                new: 2,
-                held: 0
-            })
-        );
+        let mut store = crate::store::Store::open_in_memory().unwrap();
+        let d = dry(&clean, &profile, Some(&store));
+        assert!(d.imports_cleanly());
+        let a = &d.report.as_ref().unwrap().accounts[0];
+        assert_eq!((a.already_stored, a.new), (0, 2));
         let rows = crate::parse_csv(clean.as_bytes(), &profile).unwrap();
         store.import(&rows[..1], "a.csv", "t").unwrap();
-        let c = check_profile(clean.as_bytes(), &profile, Some(&store)).unwrap();
-        assert_eq!(c.store.map(|p| (p.already_stored, p.new)), Some((1, 1)));
+        let d = dry(&clean, &profile, Some(&store));
+        let a = &d.report.as_ref().unwrap().accounts[0];
+        assert_eq!((a.already_stored, a.new), (1, 1));
         // The same row with the name spelled otherwise is still the same
-        // booking: counted under another form, with a note.
+        // booking: counted under another form.
         let reworded = clean.replace("Beispiel Fitness", "BEISPIEL FITNESS");
-        let c = check_profile(reworded.as_bytes(), &profile, Some(&store)).unwrap();
-        let plan = c.store.unwrap();
-        assert_eq!((plan.another_form, plan.new), (1, 1), "{:?}", c.notes);
-        assert!(
-            c.notes
-                .iter()
-                .any(|n| n.contains("1 rows already in the store under another form"))
+        let d = dry(&reworded, &profile, Some(&store));
+        let a = &d.report.as_ref().unwrap().accounts[0];
+        assert_eq!(
+            (a.stored_under_another_form.clone(), a.new),
+            (crate::report::Field::Value(1), 1)
         );
         // The dry run wrote nothing.
         assert_eq!(store.count().unwrap(), 1);

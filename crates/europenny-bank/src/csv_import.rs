@@ -701,10 +701,10 @@ mod tests {
     use super::*;
     use crate::model::TxKind;
 
-    const HEADER: &str = "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung";
+    const HEADER: &str = "Vorgang,Datum,Kartenzeit,Betrag,Gegenseite,IBAN,BIC,Zweck,Notiz,Konto,Kontobezeichnung,Rubrik,Unterrubrik,Bargeld";
 
-    fn c24() -> Profile {
-        Profile::builtin("c24").unwrap()
+    fn west() -> Profile {
+        crate::testutil::fixture_profile()
     }
 
     fn csv(rows: &[&str]) -> Vec<u8> {
@@ -721,7 +721,7 @@ mod tests {
         let data = csv(&[
             "SEPA-Lastschrift,01.10.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag,,1234567890,Girokonto,Freizeit,Sport,",
         ]);
-        let row = parse_csv(&data, &c24()).unwrap().remove(0);
+        let row = parse_csv(&data, &west()).unwrap().remove(0);
         let plain = row.content_hash();
         let mut a = row.clone();
         a.bank_id = Some("TX-0001".into());
@@ -739,7 +739,7 @@ mod tests {
         let data = csv(&[
             "SEPA-Lastschrift,01.10.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,\"Ref. 111/222 BEITRAG 10.2026\",,1234567890,Girokonto,Freizeit,Sport,",
         ]);
-        let rows = parse_csv(&data, &c24()).unwrap();
+        let rows = parse_csv(&data, &west()).unwrap();
         assert_eq!(rows.len(), 1);
         let r = &rows[0];
         assert_eq!(r.line, 2);
@@ -765,7 +765,7 @@ mod tests {
         let data = csv(&[
             "Kartenzahlung,03.10.2026,02.10.2026 18:42,\"-23,17 €\",Beispielmarkt Musterstadt,,,,,1234567890,Girokonto",
         ]);
-        let rows = parse_csv(&data, &c24()).unwrap();
+        let rows = parse_csv(&data, &west()).unwrap();
         let r = &rows[0];
         assert_eq!(r.kind, TxKind::Card);
         assert_eq!(r.iban, None);
@@ -779,7 +779,7 @@ mod tests {
         let data = csv(&[
             "SEPA-Überweisung,30.09.2026,,\"-1150,00 €\",Vermietung Lindenhof GbR,DE00999900000000000002,TESTDEFFXXX,\"Miete 10/2026, Whg. 3: Lindenweg 7\",,1234567890,Girokonto,Wohnen,Miete,",
         ]);
-        let rows = parse_csv(&data, &c24()).unwrap();
+        let rows = parse_csv(&data, &west()).unwrap();
         assert_eq!(
             rows[0].purpose.as_deref(),
             Some("Miete 10/2026, Whg. 3: Lindenweg 7")
@@ -793,7 +793,7 @@ mod tests {
         let data = csv(&[
             "SEPA-Überweisung,28.09.2026,,\"3.245,10 €\",Musterwerk Technik GmbH,DE00999900000000000003,,Gehalt 09/2026,,1234567890,Girokonto,,,",
         ]);
-        let rows = parse_csv(&data, &c24()).unwrap();
+        let rows = parse_csv(&data, &west()).unwrap();
         assert_eq!(rows[0].amount_minor, 324_510);
     }
 
@@ -802,29 +802,31 @@ mod tests {
         let text = format!(
             "{HEADER}\n,,,,,,,,,,,,,\nKartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890\n"
         );
-        let rows = parse_csv(text.as_bytes(), &c24()).unwrap();
+        let rows = parse_csv(text.as_bytes(), &west()).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].line, 3);
         // Third review, item 5: an empty account cell is refused, never
         // the shared account "unknown".
         assert_eq!(rows[0].account, "1234567890");
         let empty = format!("{HEADER}\nKartenzahlung,03.10.2026,,\"-1,00 €\",X\n");
-        let e = parse_csv(empty.as_bytes(), &c24()).unwrap_err().to_string();
+        let e = parse_csv(empty.as_bytes(), &west())
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("account cell is empty on line(s) 2"), "{e}");
         // Verification round, item 5: with one account named by the other
         // rows, an empty cell takes it and is counted.
         let one = format!(
             "{HEADER}\nKartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890\nKartenzahlung,04.10.2026,,\"-2,00 €\",Y\n"
         );
-        let read = parse_csv_full(one.as_bytes(), &c24()).unwrap();
+        let read = parse_csv_full(one.as_bytes(), &west()).unwrap();
         assert_eq!(read.accounts_filled, 1);
         assert!(read.rows.iter().all(|r| r.account == "1234567890"));
         let two = format!(
             "{HEADER}\nKartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890\nKartenzahlung,04.10.2026,,\"-2,00 €\",Y,,,,,9876543210\nKartenzahlung,05.10.2026,,\"-3,00 €\",Z\n"
         );
-        let e = parse_csv(two.as_bytes(), &c24()).unwrap_err().to_string();
+        let e = parse_csv(two.as_bytes(), &west()).unwrap_err().to_string();
         assert!(e.contains("line(s) 4") && e.contains("2 account(s)"), "{e}");
-        let lenient = parse_csv_lenient(two.as_bytes(), &c24()).unwrap();
+        let lenient = parse_csv_lenient(two.as_bytes(), &west()).unwrap();
         assert_eq!((lenient.rows.len(), lenient.refused.len()), (2, 1));
     }
 
@@ -834,7 +836,7 @@ mod tests {
             "Kartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890",
             "Kartenzahlung,32.10.2026,,\"-1,00 €\",X,,,,,1234567890",
         ]);
-        match parse_csv(&data, &c24()) {
+        match parse_csv(&data, &west()) {
             Err(BankError::Csv { line, reason }) => {
                 assert_eq!(line, 3);
                 assert!(reason.contains("32.10.2026"), "{reason}");
@@ -842,7 +844,7 @@ mod tests {
             other => panic!("expected a CSV error, got {other:?}"),
         }
         let data = csv(&["Kartenzahlung,03.10.2026,,\"-1,0,0 €\",X,,,,,1234567890"]);
-        assert!(parse_csv(&data, &c24()).is_err());
+        assert!(parse_csv(&data, &west()).is_err());
     }
 
     #[test]
@@ -855,14 +857,14 @@ mod tests {
         lines.extend(std::iter::repeat_n(good, 5_000));
         lines.push("Kartenzahlung,03.10.2026,,\"kaputt\",X,,,,,1234567890");
         lines.extend(std::iter::repeat_n(good, 10));
-        match parse_csv(&csv(&lines), &c24()) {
+        match parse_csv(&csv(&lines), &west()) {
             // Header line 1, multiline record lines 2 and 3, then 5000 rows.
             Err(BankError::Csv { line, reason }) => {
                 assert_eq!(line, 5_004, "{reason}");
             }
             other => panic!("expected a CSV error, got {other:?}"),
         }
-        let ok = parse_csv(&csv(&lines[..4]), &c24()).unwrap();
+        let ok = parse_csv(&csv(&lines[..4]), &west()).unwrap();
         assert_eq!(ok.iter().map(|r| r.line).collect::<Vec<_>>(), [2, 4, 5, 6]);
     }
 
@@ -874,7 +876,7 @@ mod tests {
             "Kartenzahlung,05.10.2026,,\"-3,00 €\",Dritter,,,,,1234567890",
             "Kartenzahlung,06.10.2026,,\"-4,00 €\",Vierter,,,,,1234567890",
         ];
-        match parse_csv(&csv(&lines), &c24()) {
+        match parse_csv(&csv(&lines), &west()) {
             Err(BankError::Csv { line, reason }) => {
                 assert_eq!(line, 3, "{reason}");
                 assert!(reason.contains("not closed"), "{reason}");
@@ -886,7 +888,7 @@ mod tests {
             "Kartenzahlung,03.10.2026,,\"-1,00 €\",Erster,,,,,1234567890",
             "Kartenzahlung,04.10.2026,,\"-2,00 €\",\"Letzter ohne Ende",
         ];
-        match parse_csv(&csv(&last), &c24()) {
+        match parse_csv(&csv(&last), &west()) {
             Err(BankError::Csv { line, reason }) => {
                 assert_eq!(line, 3, "{reason}");
                 assert!(reason.contains("not closed"), "{reason}");
@@ -896,7 +898,7 @@ mod tests {
         // A quote inside an unquoted field is a plain character.
         let inner = ["Kartenzahlung,03.10.2026,,\"-1,00 €\",Cafe 5\" Eck,,,,,1234567890"];
         assert_eq!(
-            parse_csv(&csv(&inner), &c24()).unwrap()[0].payee,
+            parse_csv(&csv(&inner), &west()).unwrap()[0].payee,
             "Cafe 5\" Eck"
         );
         // A real multi-line purpose that does not look like a row imports.
@@ -904,14 +906,14 @@ mod tests {
             "Kartenzahlung,03.10.2026,,\"-1,00 €\",\"Zeile eins\n04.10.2026 Zeile zwei\",,,,,1234567890",
             "Kartenzahlung,05.10.2026,,\"-3,00 €\",Dritter,,,,,1234567890",
         ];
-        assert_eq!(parse_csv(&csv(&ok), &c24()).unwrap().len(), 2);
+        assert_eq!(parse_csv(&csv(&ok), &west()).unwrap().len(), 2);
     }
 
     #[test]
     fn encoding_and_empty_file_errors() {
         let mut data = csv(&["Kartenzahlung,03.10.2026,,\"-1,00 €\",X,,,,,1234567890"]);
         data.extend_from_slice(b"Kartenzahlung,04.10.2026,,\"-1,00 \xff\",X\n");
-        match parse_csv(&data, &c24()) {
+        match parse_csv(&data, &west()) {
             Err(BankError::Csv { line, reason }) => {
                 assert_eq!(line, 3);
                 assert!(reason.contains("UTF-8"), "{reason}");
@@ -919,7 +921,7 @@ mod tests {
             other => panic!("expected an encoding error, got {other:?}"),
         }
         for empty in [&b""[..], "\u{feff}".as_bytes(), b"\r\n \n"] {
-            let err = parse_csv(empty, &c24()).unwrap_err();
+            let err = parse_csv(empty, &west()).unwrap_err();
             assert!(matches!(err, BankError::EmptyFile), "{err:?}");
             assert_eq!(err.to_string(), "the file is empty");
         }
@@ -928,11 +930,11 @@ mod tests {
     #[test]
     fn missing_column_and_bad_encoding() {
         let text = "Datum,Betrag\n01.10.2026,\"1,00\"\n";
-        match parse_csv(text.as_bytes(), &c24()) {
-            Err(BankError::Csv { reason, .. }) => assert!(reason.contains("Buchungsdatum")),
+        match parse_csv(text.as_bytes(), &west()) {
+            Err(BankError::Csv { reason, .. }) => assert!(reason.contains("Datum")),
             other => panic!("expected missing column, got {other:?}"),
         }
-        assert!(parse_csv(&[0xff, 0xfe, 0x00], &c24()).is_err());
+        assert!(parse_csv(&[0xff, 0xfe, 0x00], &west()).is_err());
     }
 
     #[test]
@@ -943,6 +945,7 @@ mod tests {
             delimiter = ";"
             skip_lines = 2
             date_format = "yyyy-mm-dd"
+            currency = "EUR"
             default_account = "DE00300000000012345678"
             [amount]
             decimal_separator = "."
@@ -971,7 +974,7 @@ mod tests {
             "Kartenzahlung,04.10.2026,,\"kaputt\",Z,,,,,1234567890",
             "Kartenzahlung,05.10.2026,,\"-3,00 €\",W,,,,,1234567890",
         ]);
-        let read = parse_csv_lenient(&data, &c24()).unwrap();
+        let read = parse_csv_lenient(&data, &west()).unwrap();
         assert_eq!(read.rows.len(), 2);
         assert_eq!(
             read.refused.iter().map(|r| r.line).collect::<Vec<_>>(),
@@ -980,12 +983,12 @@ mod tests {
         assert!(read.refused[0].reason.contains("32.10.2026"));
         // The strict read fails on the first of them, as before.
         assert!(matches!(
-            parse_csv(&data, &c24()),
+            parse_csv(&data, &west()),
             Err(BankError::Csv { line: 3, .. })
         ));
         // File-level problems stay errors.
-        assert!(parse_csv_lenient(b"", &c24()).is_err());
-        assert!(parse_csv_lenient(b"Datum,Betrag\n", &c24()).is_err());
+        assert!(parse_csv_lenient(b"", &west()).is_err());
+        assert!(parse_csv_lenient(b"Datum,Betrag\n", &west()).is_err());
     }
 
     #[test]
@@ -996,6 +999,7 @@ mod tests {
             delimiter = ";"
             encoding = "windows-1252"
             date_format = "dd.mm.yyyy"
+            currency = "EUR"
             default_account = "DE00300000000012345678"
             [amount]
             decimal_separator = ","
@@ -1024,7 +1028,7 @@ mod tests {
             "SEPA-Lastschrift,01.10.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag,,1234567890,Giro,Sonstiges,,",
             "SEPA-Lastschrift,01.10.2026,,\"-49,91 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag,,1234567890,Girokonto,Freizeit,Sport,",
         ]);
-        let rows = parse_csv(&data, &c24()).unwrap();
+        let rows = parse_csv(&data, &west()).unwrap();
         assert_eq!(rows[0].content_hash(), rows[1].content_hash());
         assert_ne!(rows[0].content_hash(), rows[2].content_hash());
         assert_eq!(rows[0].content_hash().len(), 64);

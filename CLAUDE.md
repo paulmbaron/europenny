@@ -14,6 +14,6 @@
 - **Code that moves, deletes or overwrites files** gets a dry-run mode before anyone tests it. Tests and manual runs name only paths inside a temporary directory the test created. Which paths the code accepts or refuses is tested as a pure decision on strings, never by pointing the real command at a drive root, a system folder, a user profile or a network path. This rule exists because a review run once destroyed real files.
 
 ## Working method
-- Work runs as coder, then reviewer, then the supervising session. A coder works only in the crates named in its brief, on its own branch, and commits there. A reviewer reads and reports; it does not edit. Every review asks the twelve questions of `docs/VISION.md` and reports each one that the change fails.
+- Work runs as coder, then reviewer, then the supervising session. A coder works only in the crates named in its brief, on its own branch, and commits there. A reviewer reads and reports; it does not edit. Every review asks the twelve questions of `docs/VISION.md` and reports each one that the change fails, and for money code also the question of `docs/MONEY.md` (f).
 - Agents do not start other agents.
 - On Windows the toolchain is at `%USERPROFILE%\.cargo\bin`. In Git Bash: `export PATH="$HOME/.cargo/bin:$PATH"`.

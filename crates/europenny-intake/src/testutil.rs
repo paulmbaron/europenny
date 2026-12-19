@@ -137,11 +137,17 @@ pub fn junction(link: &Path, target: &Path) {
 pub fn fixture_bookings() -> Vec<Transaction> {
     let tmp = tempfile::tempdir().unwrap();
     let db = tmp.path().join("europenny.db");
-    let profile = Profile::builtin("c24").unwrap();
+    let profile = Profile::load(&fixtures().join("bank/profiles/musterbank-west.toml")).unwrap();
     let mut store = Store::open(&db).unwrap();
     for (name, at) in [
-        ("c24-2025-10-to-2026-08.csv", "2026-09-01T07:00:00Z"),
-        ("c24-2026-07-to-2026-11.csv", "2026-12-01T07:00:00Z"),
+        (
+            "musterbank-west-2025-10-to-2026-08.csv",
+            "2026-09-01T07:00:00Z",
+        ),
+        (
+            "musterbank-west-2026-07-to-2026-11.csv",
+            "2026-12-01T07:00:00Z",
+        ),
     ] {
         let bytes = std::fs::read(fixtures().join("bank").join(name)).unwrap();
         let rows = parse_csv(&bytes, &profile).unwrap();

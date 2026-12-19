@@ -48,7 +48,7 @@
 //! person accepts it ([`Store::accept_held`]), which takes the
 //! balance-checked mark off the period.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -242,12 +242,18 @@ impl ImportReport {
                 self.late_rows
             ));
         }
-        if self.missing_in_file > 0 {
+        for o in self
+            .overlaps
+            .iter()
+            .filter(|o| o.missing > 0 && !o.disagrees())
+        {
             out.push(format!(
-                "the file lacks {} stored bookings of its own date range (a filtered or partial export); nothing in that range was changed",
-                self.missing_in_file
+                "the file lacks {} of its own date range (a filtered or partial export); nothing in that range was changed: {}",
+                stored_bookings_count(o.missing),
+                o.missing_shown.join("; ")
             ));
         }
+        out.extend(self.twins.iter().map(Twin::sentence));
         if self.accounts_filled > 0 {
             out.push(format!(
                 "{} rows had an empty account cell and took the one account the file names",
@@ -341,12 +347,119 @@ pub struct ImportReport {
     /// format may have day and month swapped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub date_notes: Vec<String>,
+    /// Stored bookings the file lacks beside one it confirms: probably an
+    /// earlier pending form, for the person to retire ([`Twin`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub twins: Vec<Twin>,
     /// The person accepted readings that disagree (`--accept-mismatch`).
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub mismatch_accepted: bool,
     /// Per account, the file against the store over their common range.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overlaps: Vec<Overlap>,
+    /// Per account of the file, what became of its rows.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub accounts: Vec<AccountTally>,
+    /// Why the import stores nothing (the account in another form, dates
+    /// after tomorrow, readings that disagree); empty when it stores.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub refusals: Vec<String>,
+    /// The dates read with day and month swapped are far more plausible
+    /// ([`crate::profile_check::DateCheck::swap_likely`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub date_swap_likely: bool,
+    /// The coverage recorded, one line per period: firmness, account
+    /// (masked) and dates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub firmness: Vec<String>,
+}
+
+/// What became of the rows of one account of an import.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AccountTally {
+    /// The account (never shown in full).
+    #[serde(skip)]
+    pub account: String,
+    /// The account, masked.
+    pub account_shown: String,
+    /// Rows of the account in the file.
+    pub read: usize,
+    /// Rows that are a stored booking (also one the person retired).
+    pub already_stored: usize,
+    /// Rows that are a stored booking under another form.
+    pub another_form: usize,
+    /// Rows that are a booking stored from a statement.
+    pub from_statements: usize,
+    /// Rows stored now.
+    pub new: usize,
+    /// Rows held, by reason class ([`held_class`]).
+    pub held: BTreeMap<String, usize>,
+    /// Of the new rows, those dated inside a range already imported where
+    /// the file lacks nothing (late bookings).
+    pub late: usize,
+}
+
+/// Per account of `rows`, in order of first appearance: what became of
+/// its rows.
+fn account_tallies(
+    rows: &[ParsedRow],
+    fates: &[RowFate],
+    overlaps: &[Overlap],
+) -> Vec<AccountTally> {
+    let mut out: Vec<AccountTally> = Vec::new();
+    for (row, fate) in rows.iter().zip(fates) {
+        let i = match out.iter().position(|t| t.account == row.account) {
+            Some(i) => i,
+            None => {
+                out.push(AccountTally {
+                    account: row.account.clone(),
+                    account_shown: crate::findings::masked_account(&row.account),
+                    ..AccountTally::default()
+                });
+                out.len() - 1
+            }
+        };
+        let t = &mut out[i];
+        t.read += 1;
+        match fate {
+            RowFate::Exists(_) => t.already_stored += 1,
+            RowFate::Statement(_) => t.from_statements += 1,
+            RowFate::AnotherForm(_) => t.another_form += 1,
+            RowFate::New { .. } => t.new += 1,
+            RowFate::Held {
+                reason,
+                statement_id,
+                ..
+            } => {
+                *t.held
+                    .entry(held_class(reason, *statement_id).to_string())
+                    .or_default() += 1;
+            }
+        }
+    }
+    for t in &mut out {
+        let shown = &t.account_shown;
+        t.late = overlaps
+            .iter()
+            .filter(|o| &o.account == shown && o.missing == 0)
+            .map(|o| o.unmatched_rows)
+            .sum();
+    }
+    out
+}
+
+/// The class of a held row's reason, for the import report: `statement`
+/// (inside a balance-checked statement period), `statement_booking`
+/// (probably a booking stored from a statement) or `redate` (probably a
+/// stored booking under another date or wording).
+pub fn held_class(reason: &str, statement_id: Option<i64>) -> &'static str {
+    if statement_id.is_some() || reason.starts_with("inside ") {
+        "statement"
+    } else if reason.starts_with("probably the booking") {
+        "statement_booking"
+    } else {
+        "redate"
+    }
 }
 
 /// One recorded import, as kept in the store's `imports` table.
@@ -815,6 +928,8 @@ impl Store {
             ImportRun {
                 today: None,
                 accept_mismatch: false,
+                dry: false,
+                ..ImportRun::default()
             },
         )
     }
@@ -840,18 +955,10 @@ impl Store {
             ImportRun {
                 today,
                 accept_mismatch: true,
+                dry: false,
+                ..ImportRun::default()
             },
         )
-    }
-
-    /// Per account, the file against the stored bookings over their common
-    /// date range ([`Overlap`]); for the dry run.
-    /// On a store older than schema 3 the content hash alone decides here,
-    /// so the figures are an upper bound and no refusal is announced: the
-    /// comparison runs after the upgrade.
-    pub fn overlaps(&self, rows: &[ParsedRow]) -> Result<Vec<Overlap>> {
-        let fates = plan_rows(&self.conn, rows, self.has_statements(), &mut Vec::new())?;
-        overlaps_of(&self.conn, rows, &fates, !self.has_statements())
     }
 
     /// [`Store::import_with_profile`] for a file read whole: its SHA-256 is
@@ -876,8 +983,117 @@ impl Store {
             ImportRun {
                 today,
                 accept_mismatch: false,
+                dry: false,
+                ..ImportRun::default()
             },
         )
+    }
+
+    /// What [`Store::import_file`] would do, without writing: the very
+    /// import runs on a copy of this store in memory (upgraded there when
+    /// the store is older, as the real import upgrades the file first) and
+    /// the copy is thrown away. Every refusal the real import would raise
+    /// is in the report's `refusals`, with the same text. A store larger
+    /// than [`DRY_RUN_COPY_LIMIT`] is not copied unless `allow_large`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dry_run_import(
+        &self,
+        rows: &[ParsedRow],
+        source_file: &str,
+        source_sha256: &str,
+        profile: Option<&Profile>,
+        imported_at: &str,
+        today: Option<Date>,
+        allow_large: bool,
+    ) -> Result<ImportReport> {
+        let mut copy = self.copy_in_memory(allow_large)?;
+        copy.import_rows(
+            rows,
+            source_file,
+            Some(source_sha256),
+            profile,
+            imported_at,
+            ImportRun {
+                today,
+                accept_mismatch: false,
+                dry: true,
+                ..ImportRun::default()
+            },
+        )
+    }
+
+    /// Import a CSV export read leniently. Rows the profile refused refuse
+    /// the import (in the words of [`crate::report::read_refusal`]),
+    /// beside every other refusal; then nothing is stored and the error
+    /// is [`BankError::ImportRefused`] with the whole report.
+    pub fn import_read(&mut self, i: &ReadImport<'_>) -> Result<ImportReport> {
+        self.import_rows(
+            &i.read.rows,
+            i.file,
+            Some(i.sha256),
+            Some(i.profile),
+            i.now,
+            read_run(i, false),
+        )
+    }
+
+    /// The dry run of [`Store::import_read`]: the same import on a copy of
+    /// the store in memory (see [`Store::dry_run_import`]); every refusal
+    /// is in the report.
+    pub fn dry_run_read(&self, i: &ReadImport<'_>, allow_large: bool) -> Result<ImportReport> {
+        let mut copy = self.copy_in_memory(allow_large)?;
+        copy.import_rows(
+            &i.read.rows,
+            i.file,
+            Some(i.sha256),
+            Some(i.profile),
+            i.now,
+            read_run(i, true),
+        )
+    }
+
+    /// The store's size in bytes (pages times page size).
+    pub fn size_bytes(&self) -> Result<u64> {
+        let pages: i64 = self.conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+        let size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+        Ok(u64::try_from(pages.saturating_mul(size)).unwrap_or(0))
+    }
+
+    /// What [`Store::dry_run_statement`] would do, without writing: the
+    /// real write runs on a copy of this store in memory, which is thrown
+    /// away. The check of the copy comes back with it; when the write
+    /// would be refused, its reason is the error.
+    pub fn dry_run_statement(
+        &self,
+        draft: &StatementDraft,
+        source_sha256: Option<&str>,
+        written_at: &str,
+        allow_large: bool,
+    ) -> Result<(
+        StatementCheck,
+        std::result::Result<StatementWritten, String>,
+    )> {
+        let mut copy = self.copy_in_memory(allow_large)?;
+        let check = copy.check_statement(draft)?;
+        let written = copy
+            .write_statement(draft, source_sha256, written_at)
+            .map_err(|e| e.to_string());
+        Ok((check, written))
+    }
+
+    /// A copy of this store in memory, at the current schema; nothing
+    /// done to it reaches the file. A store larger than
+    /// [`DRY_RUN_COPY_LIMIT`] is refused unless `allow_large`.
+    pub fn copy_in_memory(&self, allow_large: bool) -> Result<Store> {
+        if let Some(p) = copy_size_problem(self.size_bytes()?, allow_large) {
+            return Err(BankError::Refused(p));
+        }
+        let mut mem = Connection::open_in_memory()?;
+        {
+            let backup = rusqlite::backup::Backup::new(&self.conn, &mut mem)?;
+            backup.run_to_completion(256, std::time::Duration::ZERO, None)?;
+        }
+        Store::init(mem)
     }
 
     fn import_rows(
@@ -892,33 +1108,42 @@ impl Store {
         let ImportRun {
             today,
             accept_mismatch,
+            dry,
+            read_refusals,
+            accounts_filled,
+            pending,
         } = run;
         let tx = self.conn.transaction()?;
-        if let Some(p) = account_problems_of(&tx, rows)?.first() {
-            return Err(BankError::Refused(format!("nothing was imported: {p}")));
-        }
+        // Every refusal is collected; the import runs on to its report and
+        // is rolled back when there is one (a dry run reports them).
+        let mut refusals: Vec<String> = read_refusals;
+        refusals.extend(account_problems_of(&tx, rows)?);
         // A date more than a day after the local today is a date format
         // read the wrong way round: refused. Other doubts are notes.
         let today = today.or_else(|| imported_at.get(..10).and_then(|d| Date::parse_iso(d).ok()));
         let dates = crate::profile_check::date_check(rows, today);
         if let Some(first) = dates.future.first() {
-            return Err(BankError::Refused(format!(
-                "nothing was imported: {} row(s) are dated after {}, first line {first}; check the profile's date_format (day and month swapped?)",
+            refusals.push(format!(
+                "{} row(s) are dated after {}, first line {first}; check the profile's date_format (day and month swapped?)",
                 dates.future.len(),
                 today.map(|d| d.add_days(1).to_string()).unwrap_or_default()
-            )));
+            ));
         }
         let mut pairing_notes = Vec::new();
-        let fates = plan_rows(&tx, rows, true, &mut pairing_notes)?;
+        let redate_days =
+            profile.map_or(crate::profile::DEFAULT_REDATE_DAYS, Profile::redate_window);
+        let fates = plan_rows(&tx, rows, true, redate_days, &mut pairing_notes)?;
         // An export must contain what is stored for its own date range: two
         // readings that disagree there are refused before anything is
         // stored (the person may accept them on the command line).
-        let overlaps = overlaps_of(&tx, rows, &fates, false)?;
-        if !accept_mismatch && let Some(o) = overlaps.iter().find(|o| o.disagrees()) {
-            return Err(BankError::Refused(format!(
-                "nothing was imported: {}",
-                o.sentence()
-            )));
+        let overlaps = overlaps_of(&tx, rows, &fates)?;
+        if !accept_mismatch {
+            refusals.extend(
+                overlaps
+                    .iter()
+                    .filter(|o| o.disagrees())
+                    .map(Overlap::sentence),
+            );
         }
         let mut imported = 0usize;
         let mut ids: Vec<Option<String>> = Vec::with_capacity(rows.len());
@@ -957,6 +1182,9 @@ impl Store {
         }
         report.retired_not_stored = retired;
         report.date_notes = dates.notes;
+        report.date_swap_likely = dates.swap_likely;
+        report.accounts_filled = accounts_filled;
+        report.pending_skipped = pending;
         report.pairing_notes = pairing_notes;
         report.late_rows = overlaps
             .iter()
@@ -967,6 +1195,7 @@ impl Store {
         report.mismatch_accepted = accept_mismatch && overlaps.iter().any(Overlap::disagrees);
         report.overlaps = overlaps;
         report.skipped_duplicates = rows.len() - imported - held_count - retired;
+        report.accounts = account_tallies(rows, &fates, &report.overlaps);
         let import_id = record_import(&tx, &report, source_sha256, imported_at)?;
         let mut held_taken: Vec<i64> = Vec::new();
         for ((row, fate), id) in rows.iter().zip(&fates).zip(&ids) {
@@ -1023,6 +1252,10 @@ impl Store {
         }
         let name = profile.map(|p| p.name.as_str());
         for (account, from, to) in account_spans(rows) {
+            report.firmness.push(format!(
+                "export, account {}, {from} to {to} (the last day may be partial)",
+                crate::findings::masked_account(&account)
+            ));
             record_coverage(
                 &tx,
                 &NewCoverage {
@@ -1046,6 +1279,10 @@ impl Store {
         if let Some(rb) = &report.running_balance {
             for s in &rb.stretches {
                 if let Some((from, to)) = s.proven_days() {
+                    report.firmness.push(format!(
+                        "export with a consistent running balance, account {}, {from} to {to}",
+                        crate::findings::masked_account(&s.account)
+                    ));
                     record_coverage(
                         &tx,
                         &NewCoverage {
@@ -1065,8 +1302,62 @@ impl Store {
                 }
             }
         }
+        // A stored booking the file lacks beside one it confirms: probably
+        // an earlier pending form of it, for the person to retire.
+        let confirmed: Vec<&str> = ids.iter().flatten().map(String::as_str).collect();
+        report.twins = possible_twins_of(&tx)?
+            .into_iter()
+            .filter(|t| {
+                confirmed.contains(&t.confirmed.as_str())
+                    && !confirmed.contains(&t.phantom.as_str())
+            })
+            .collect();
+        report.refusals = refusals;
+        if !report.refusals.is_empty() {
+            // Dropped, not committed: nothing of it reaches the store.
+            drop(tx);
+            return if dry {
+                Ok(report)
+            } else {
+                Err(BankError::ImportRefused(Box::new(report)))
+            };
+        }
         tx.commit()?;
         Ok(report)
+    }
+
+    /// Pairs of live bookings where one may be an earlier pending form of
+    /// the other, or a second real payment ([`Twin`]), until one is retired or the person
+    /// keeps both ([`Store::keep_both`]). None in a store older than schema
+    /// 3.
+    pub fn possible_twins(&self) -> Result<Vec<Twin>> {
+        if !self.has_statements() {
+            return Ok(Vec::new());
+        }
+        possible_twins_of(&self.conn)
+    }
+
+    /// The person's word that the live bookings `a` and `b` are both real:
+    /// they are no longer offered as possible twins. Recorded with the time
+    /// (as an acknowledgement under `keep-both:<a>:<b>`, the ids in order);
+    /// nothing is retired or changed.
+    pub fn keep_both(&self, a: &str, b: &str, at: &str) -> Result<String> {
+        let live = stored_bookings(&self.conn, false, self.has_statements())?;
+        for id in [a, b] {
+            if !live.iter().any(|s| s.id == id) {
+                return Err(BankError::Refused(format!(
+                    "{id} is no live stored booking; nothing was recorded"
+                )));
+            }
+        }
+        if a == b {
+            return Err(BankError::Refused(
+                "give two different bookings; nothing was recorded".to_string(),
+            ));
+        }
+        let key = keep_both_key(a, b);
+        self.acknowledge(&key, Some("the person keeps both bookings"), at)?;
+        Ok(key)
     }
 
     /// Accounts of `rows` that are no stored account but look like one in
@@ -1163,20 +1454,6 @@ impl Store {
             has_bookings,
             date,
         ))
-    }
-
-    /// What [`Store::import_with_profile`] would do with `rows`, without
-    /// writing.
-    pub fn import_plan(&self, rows: &[ParsedRow]) -> Result<ImportPlan> {
-        let fates = plan_rows(&self.conn, rows, self.has_statements(), &mut Vec::new())?;
-        let count = |f: fn(&RowFate) -> bool| fates.iter().filter(|x| f(x)).count();
-        Ok(ImportPlan {
-            already_stored: count(|f| matches!(f, RowFate::Exists(_))),
-            another_form: count(|f| matches!(f, RowFate::AnotherForm(_))),
-            from_statements: count(|f| matches!(f, RowFate::Statement(_))),
-            new: count(|f| matches!(f, RowFate::New { .. })),
-            held: count(|f| matches!(f, RowFate::Held { .. })),
-        })
     }
 
     /// Every live stored booking (not retired), as the statement check
@@ -1577,21 +1854,6 @@ fn is_zero(n: &usize) -> bool {
     *n == 0
 }
 
-/// What an import would do, from [`Store::import_plan`].
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-pub struct ImportPlan {
-    /// Rows already stored with the same content.
-    pub already_stored: usize,
-    /// Rows that are a stored booking under another form.
-    pub another_form: usize,
-    /// Rows that are bookings stored from a statement.
-    pub from_statements: usize,
-    /// Rows that would be stored.
-    pub new: usize,
-    /// Rows that would be held (see [`HeldRow`]).
-    pub held: usize,
-}
-
 /// One source of a booking: a CSV row or a statement line that stated it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BookingSource {
@@ -1686,6 +1948,7 @@ fn plan_rows(
     conn: &Connection,
     rows: &[ParsedRow],
     current: bool,
+    redate_days: i64,
     notes: &mut Vec<String>,
 ) -> Result<Vec<RowFate>> {
     let mut ordinals: HashMap<String, i64> = HashMap::new();
@@ -1906,21 +2169,36 @@ fn plan_rows(
             }
         }
     }
-    hold_redates(rows, &stored, &mut claimed, &mut fates);
+    hold_redates(rows, &stored, redate_days, &mut claimed, &mut fates);
     Ok(fates)
+}
+
+/// The re-date window of two bookings of the same amount: `same_payee`
+/// days (the profile's `redate_days`, by default
+/// [`crate::profile::DEFAULT_REDATE_DAYS`]) with the same normalised
+/// payee, [`NEAR_DAYS`] with another wording.
+fn redate_window(a: &str, b: &str, same_payee: i64) -> i64 {
+    if normalize_payee(a) == normalize_payee(b) {
+        same_payee
+    } else {
+        NEAR_DAYS
+    }
 }
 
 /// A probable re-date: a row of the file that pairs with nothing and a
 /// live stored booking of its account, inside the file's own date range,
-/// that no row pairs with, of the same amount and currency and at most
-/// [`NEAR_DAYS`] days apart (the same day: another wording), matched one
-/// to one (a row with two such bookings, or a booking with two such rows,
-/// is matched to none). Such a row is held, never stored and never a
+/// that no row pairs with, of the same amount and currency, at most
+/// `redate_days` apart with the same normalised payee (the profile's, by
+/// default [`crate::profile::DEFAULT_REDATE_DAYS`]) or
+/// [`NEAR_DAYS`] with another (the kind may differ), matched one to one (a
+/// row with two such bookings, or a booking with two such rows, is
+/// matched to none). Such a row is held, never stored and never a
 /// refusal: a pending card payment booked under another date, a reworded
 /// payee.
 fn hold_redates(
     rows: &[ParsedRow],
     stored: &[StoredBooking],
+    redate_days: i64,
     claimed: &mut [bool],
     fates: &mut [RowFate],
 ) {
@@ -1944,7 +2222,8 @@ fn hold_redates(
                         && same_account(&s.account, &r.account)
                         && s.amount_minor == r.amount_minor
                         && s.currency == r.currency
-                        && s.date.days_since(r.booking_date).abs() <= NEAR_DAYS
+                        && s.date.days_since(r.booking_date).abs()
+                            <= redate_window(&s.payee, &r.payee, redate_days)
                         && inside(&r.account, s.date)
                 })
                 .collect()
@@ -2061,9 +2340,67 @@ fn account_problems_of(conn: &Connection, rows: &[ParsedRow]) -> Result<Vec<Stri
 
 /// What an import is told besides its rows: the person's local date
 /// and whether they accepted readings that disagree.
+/// The largest store a dry run copies into memory without
+/// `--allow-large`: 256 MB.
+pub const DRY_RUN_COPY_LIMIT: u64 = 256 * 1024 * 1024;
+
+/// Whether a store of `bytes` may be copied into memory for a dry run: a
+/// pure decision on the size.
+pub fn copy_size_problem(bytes: u64, allow_large: bool) -> Option<String> {
+    (bytes > DRY_RUN_COPY_LIMIT && !allow_large).then(|| {
+        format!(
+            "the store is {} MB; a dry run copies it into memory and would need about that much; above {} MB it does not run: `--allow-large` on the command line runs it anyway (the import itself needs no copy)",
+            bytes.div_ceil(1024 * 1024),
+            DRY_RUN_COPY_LIMIT / (1024 * 1024)
+        )
+    })
+}
+
+#[derive(Default)]
 struct ImportRun {
     today: Option<Date>,
     accept_mismatch: bool,
+    /// A dry run on a copy of the store: the refusals are in the report,
+    /// not raised, so that the copy shows every count.
+    dry: bool,
+    /// Refusals raised before the rows (rows the profile refused).
+    read_refusals: Vec<String>,
+    /// Rows that took the file's one account.
+    accounts_filled: usize,
+    /// Pending rows not stored.
+    pending: usize,
+}
+
+/// A CSV export read leniently, for [`Store::import_read`] and
+/// [`Store::dry_run_read`]: the one import of the command line and of a
+/// session, and its dry run.
+#[derive(Clone, Copy, Debug)]
+pub struct ReadImport<'a> {
+    /// The read.
+    pub read: &'a crate::csv_import::CsvRead,
+    /// The file's name.
+    pub file: &'a str,
+    /// The file's SHA-256.
+    pub sha256: &'a str,
+    /// The profile that read it.
+    pub profile: &'a Profile,
+    /// The time of the import.
+    pub now: &'a str,
+    /// The local today (rows after tomorrow refuse the import).
+    pub today: Option<Date>,
+    /// The person accepted readings that disagree (command line only).
+    pub accept_mismatch: bool,
+}
+
+fn read_run(i: &ReadImport<'_>, dry: bool) -> ImportRun {
+    ImportRun {
+        today: i.today,
+        accept_mismatch: i.accept_mismatch,
+        dry,
+        read_refusals: crate::report::read_refusal(i.read).into_iter().collect(),
+        accounts_filled: i.read.accounts_filled,
+        pending: i.read.pending,
+    }
 }
 
 /// Days left out at the end of the stored range: the last export may not
@@ -2098,14 +2435,14 @@ pub struct Overlap {
     /// payee with another amount).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub closest: Vec<String>,
+    /// Up to five of the stored bookings no row pairs with: id, date,
+    /// amount and payee (masked).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub missing_shown: Vec<String>,
     /// The ids of the stored bookings no row pairs with (for "check for
     /// twins" after the person accepted a mismatch).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_ids: Vec<String>,
-    /// The store is older than schema 3: the dry run matched by content
-    /// only, the figures are an upper bound and no refusal is announced.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub upper_bound: bool,
 }
 
 /// Whether an account of a file could be compared with the store.
@@ -2127,15 +2464,22 @@ impl Overlap {
     /// lacks bookings the store has, inside the same range (never on an
     /// older store's dry run).
     pub fn disagrees(&self) -> bool {
-        self.state == OverlapState::Compared
-            && !self.upper_bound
-            && self.unmatched_rows > 0
-            && self.missing > 0
+        self.state == OverlapState::Compared && self.unmatched_rows > 0 && self.missing > 0
     }
 
     /// What the comparison found, in one sentence (with the closest pairs
     /// when the readings disagree).
     pub fn sentence(&self) -> String {
+        self.sentence_with(true)
+    }
+
+    /// [`Overlap::sentence`] without what the import report has fields
+    /// of its own for (what the file lacks, late bookings).
+    pub fn comparison(&self) -> String {
+        self.sentence_with(false)
+    }
+
+    fn sentence_with(&self, tails: bool) -> String {
         let (from, to) = match (self.state, self.from, self.to) {
             (OverlapState::NothingStored, _, _) => {
                 return format!(
@@ -2162,22 +2506,20 @@ impl Overlap {
             "account {}, {from} to {to}: of {} stored bookings in the file's range, {} are matched by rows of the file; {} rows of the file match nothing",
             self.account, self.stored, self.matched, self.unmatched_rows
         );
-        if self.upper_bound {
-            s.push_str(
-                "; the store is at an older schema: the comparison runs after the upgrade, and these figures are an upper bound",
-            );
-        } else if self.disagrees() {
+        if self.disagrees() {
             s.push_str(
                 "; the file and the store read this range differently (check the sign, the date format and the payee column of the profile)",
             );
             if !self.closest.is_empty() {
                 let _ = write!(s, "; stored against file: {}", self.closest.join("; "));
             }
+        } else if !tails {
         } else if self.missing > 0 {
             let _ = write!(
                 s,
-                "; the file lacks {} stored bookings of its own date range (a filtered or partial export); nothing of it is changed",
-                self.missing
+                "; the file lacks {} of its own date range (a filtered or partial export); nothing of it is changed: {}",
+                stored_bookings_count(self.missing),
+                self.missing_shown.join("; ")
             );
         } else if self.unmatched_rows > 0 {
             let _ = write!(
@@ -2192,12 +2534,7 @@ impl Overlap {
 
 /// See [`Overlap`]. `fates` are the rows' fates from [`plan_rows`]; a
 /// held probable re-date counts on neither side.
-fn overlaps_of(
-    conn: &Connection,
-    rows: &[ParsedRow],
-    fates: &[RowFate],
-    upper_bound: bool,
-) -> Result<Vec<Overlap>> {
+fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Result<Vec<Overlap>> {
     let stored = stored_bookings(conn, false, has_current_schema(conn)?)?;
     let referenced: Vec<&str> = fates
         .iter()
@@ -2227,8 +2564,8 @@ fn overlaps_of(
             missing: 0,
             unmatched_rows: 0,
             closest: Vec::new(),
+            missing_shown: Vec::new(),
             missing_ids: Vec::new(),
-            upper_bound,
         };
         let (Some(s_from), Some(s_to)) = (
             mine.iter().map(|s| s.key.date).min(),
@@ -2297,11 +2634,172 @@ fn overlaps_of(
             missing: missing.len(),
             unmatched_rows: new_rows.len(),
             closest,
+            missing_shown: missing.iter().take(5).map(|s| booking_shown(s)).collect(),
             missing_ids: missing.iter().map(|s| s.id.clone()).collect(),
-            upper_bound,
         });
     }
     Ok(out)
+}
+
+/// Two live bookings of one account with the same amount, currency and
+/// normalised payee at most [`crate::profile::DEFAULT_REDATE_DAYS`] days apart, where an
+/// import confirms `confirmed` and covers the date of `phantom` without
+/// having it: `phantom` may be an earlier pending form of `confirmed`, or
+/// a second real payment. A lead, not a claim: only named; the person
+/// checks, then keeps both or retires one.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct Twin {
+    /// The booking the export lacks.
+    pub phantom: String,
+    /// It in one phrase: id (date, amount, payee masked).
+    pub phantom_shown: String,
+    /// The booking the export confirms.
+    pub confirmed: String,
+    /// It in one phrase.
+    pub confirmed_shown: String,
+    /// The latest import that confirms `confirmed` and lacks `phantom`.
+    pub import_id: i64,
+}
+
+impl Twin {
+    /// What it may be and what the person can do, in one sentence.
+    pub fn sentence(&self) -> String {
+        format!(
+            "{} may be an earlier pending form of {}, or a second real payment: check, then keep both: `europenny bank keep-both {} {}`, or retire it on the person's word: `europenny bank retire {} --reason ...`",
+            self.phantom_shown, self.confirmed_shown, self.phantom, self.confirmed, self.phantom
+        )
+    }
+}
+
+/// The acknowledgement key under which the person kept two bookings.
+fn keep_both_key(a: &str, b: &str) -> String {
+    let (x, y) = if a <= b { (a, b) } else { (b, a) };
+    format!("keep-both:{x}:{y}")
+}
+
+/// See [`Twin`].
+fn possible_twins_of(conn: &Connection) -> Result<Vec<Twin>> {
+    let live = stored_bookings(conn, false, true)?;
+    let mut imports_of: HashMap<String, Vec<i64>> = HashMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT transaction_id, import_id FROM booking_sources
+             WHERE transaction_id IS NOT NULL AND import_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        for row in rows {
+            let (id, import) = row?;
+            imports_of.entry(id).or_default().push(import);
+        }
+    }
+    let mut covered: Vec<(i64, String, Date, Date)> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT import_id, account, period_from, period_to FROM coverage
+             WHERE import_id IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (import, account, from, to) = row?;
+            let parse = |d: &str| {
+                Date::parse_iso(d).map_err(|_| BankError::Corrupt(format!("coverage date {d:?}")))
+            };
+            covered.push((import, account, parse(&from)?, parse(&to)?));
+        }
+    }
+    let kept: HashSet<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT finding_id FROM acknowledgements WHERE finding_id LIKE 'keep-both:%'",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<HashSet<String>>>()?
+    };
+    // Only bookings of one amount, currency and payee can be twins: they
+    // are grouped first, and pairs are compared inside a group only.
+    let mut groups: HashMap<(i64, &str, String), Vec<usize>> = HashMap::new();
+    let mut group_of: Vec<(i64, &str, String)> = Vec::with_capacity(live.len());
+    for (i, b) in live.iter().enumerate() {
+        let key = (
+            b.key.amount_minor,
+            b.key.currency.as_str(),
+            normalize_payee(&b.key.payee),
+        );
+        groups.entry(key.clone()).or_default().push(i);
+        group_of.push(key);
+    }
+    let none = Vec::new();
+    let mut out = Vec::new();
+    for (i, a) in live.iter().enumerate() {
+        let Some(group) = groups.get(&group_of[i]) else {
+            continue;
+        };
+        if group.len() < 2 {
+            continue;
+        }
+        for &j in group {
+            let b = &live[j];
+            let (ka, kb) = (&a.key, &b.key);
+            if i == j
+                || ka.date.days_since(kb.date).abs() > crate::profile::DEFAULT_REDATE_DAYS
+                || !same_account(&ka.account, &kb.account)
+                || kept.contains(&keep_both_key(&a.id, &b.id))
+            {
+                continue;
+            }
+            let of_a = imports_of.get(&a.id).unwrap_or(&none);
+            let confirming = imports_of
+                .get(&b.id)
+                .unwrap_or(&none)
+                .iter()
+                .filter(|i| !of_a.contains(i))
+                .filter(|i| {
+                    covered.iter().any(|(import, account, from, to)| {
+                        import == *i
+                            && same_account(account, &ka.account)
+                            && *from <= ka.date
+                            && ka.date <= *to
+                    })
+                })
+                .max();
+            if let Some(import_id) = confirming {
+                out.push(Twin {
+                    phantom: a.id.clone(),
+                    phantom_shown: booking_shown(a),
+                    confirmed: b.id.clone(),
+                    confirmed_shown: booking_shown(b),
+                    import_id: *import_id,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// "1 stored booking", "N stored bookings".
+fn stored_bookings_count(n: usize) -> String {
+    if n == 1 {
+        "1 stored booking".to_string()
+    } else {
+        format!("{n} stored bookings")
+    }
+}
+
+/// A stored booking in one phrase: id (date, amount, payee masked).
+fn booking_shown(s: &StoredBooking) -> String {
+    format!(
+        "{} ({}, {}, {})",
+        s.id,
+        s.key.date,
+        crate::amount::format_amount(s.key.amount_minor, &s.key.currency),
+        crate::probe::mask_numbers(&s.key.payee)
+    )
 }
 
 /// Whether the store has its current schema's tables (retired, statements).
@@ -2577,9 +3075,14 @@ fn import_report(
         accounts_filled: 0,
         pending_skipped: 0,
         pairing_notes: Vec::new(),
+        twins: Vec::new(),
         date_notes: Vec::new(),
         mismatch_accepted: false,
         overlaps: Vec::new(),
+        accounts: Vec::new(),
+        firmness: Vec::new(),
+        refusals: Vec::new(),
+        date_swap_likely: false,
     }
 }
 
@@ -2892,6 +3395,50 @@ pub struct AccountStatus {
     /// Bookings stored before coverage was recorded and nothing recorded
     /// since: its coverage is `legacy`.
     pub legacy: bool,
+    /// Date ranges that hold bookings but no coverage row (imported before
+    /// coverage was recorded), beside the covered intervals.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub legacy_stretches: Vec<LegacyStretch>,
+}
+
+/// Bookings of an account that no coverage row covers, from the first to
+/// the last of them with no covered interval in between.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct LegacyStretch {
+    /// First booking date.
+    pub from: Date,
+    /// Last booking date.
+    pub to: Date,
+    /// Bookings in it.
+    pub bookings: usize,
+}
+
+/// The stretches of `dates` (an account's booking dates) that no range of
+/// `covered` (first and last day of each coverage row, a partial last day
+/// included) covers, split wherever a covered range lies between two of
+/// them. A pure function.
+pub fn legacy_stretches(dates: &[Date], covered: &[(Date, Date)]) -> Vec<LegacyStretch> {
+    let mut loose: Vec<Date> = dates
+        .iter()
+        .copied()
+        .filter(|d| !covered.iter().any(|(f, t)| f <= d && d <= t))
+        .collect();
+    loose.sort_unstable();
+    let mut out: Vec<LegacyStretch> = Vec::new();
+    for d in loose {
+        match out.last_mut() {
+            Some(s) if !covered.iter().any(|(f, _)| s.to < *f && *f < d) => {
+                s.to = d;
+                s.bookings += 1;
+            }
+            _ => out.push(LegacyStretch {
+                from: d,
+                to: d,
+                bookings: 1,
+            }),
+        }
+    }
+    out
 }
 
 /// What the store holds and how firmly: per account its coverage and
@@ -2909,6 +3456,8 @@ pub struct BankStatus {
     /// For an older store: what is not shown until it is upgraded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub upgrade_note: Option<String>,
+    /// Possible twins: a booking an export lacks beside one it confirms.
+    pub twins: Vec<Twin>,
 }
 
 /// One booking with everything kept about it.
@@ -3188,11 +3737,21 @@ impl Store {
         for (account, name) in names {
             let mine: Vec<&Transaction> = txns.iter().filter(|t| t.account == account).collect();
             let has_rows = rows.iter().any(|r| same_account(&r.account, &account));
+            let coverage = merge_coverage(&rows, &account);
+            let dates: Vec<Date> = mine.iter().map(|t| t.booking_date).collect();
             accounts.push(AccountStatus {
                 account_shown: account_shown(name.as_deref().unwrap_or(""), &account),
                 bookings: mine.len(),
                 data_ends: mine.iter().map(|t| t.booking_date).max(),
-                coverage: merge_coverage(&rows, &account),
+                legacy_stretches: legacy_stretches(
+                    &dates,
+                    &rows
+                        .iter()
+                        .filter(|r| same_account(&r.account, &account))
+                        .map(|r| (r.from, r.to))
+                        .collect::<Vec<_>>(),
+                ),
+                coverage,
                 legacy: !mine.is_empty() && !has_rows,
                 account,
             });
@@ -3204,6 +3763,7 @@ impl Store {
             retired: self.retired()?,
             statements: self.statements()?,
             upgrade_note: self.upgrade_note(),
+            twins: self.possible_twins()?,
         })
     }
 
@@ -3806,7 +4366,7 @@ mod tests {
     use crate::csv_import::parse_csv;
     use crate::profile::Profile;
 
-    const HEADER: &str = "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung";
+    const HEADER: &str = "Vorgang,Datum,Kartenzeit,Betrag,Gegenseite,IBAN,BIC,Zweck,Notiz,Konto,Kontobezeichnung,Rubrik,Unterrubrik,Bargeld";
 
     fn rows(lines: &[&str]) -> Vec<ParsedRow> {
         let mut s = format!("\u{feff}{HEADER}\n");
@@ -3814,7 +4374,7 @@ mod tests {
             s.push_str(l);
             s.push('\n');
         }
-        parse_csv(s.as_bytes(), &Profile::builtin("c24").unwrap()).unwrap()
+        parse_csv(s.as_bytes(), &crate::testutil::fixture_profile()).unwrap()
     }
 
     const GYM_OCT: &str = "SEPA-Lastschrift,01.10.2026,,\"-49,90 €\",Beispiel Fitness GmbH,DE00123456780000000001,TESTDEFFXXX,Beitrag 10/2026,,1234567890,Girokonto,Freizeit,Sport,";
@@ -3947,7 +4507,7 @@ mod tests {
             3
         );
         // The profile learns the label: stored rows follow.
-        let mut profile = Profile::builtin("c24").unwrap();
+        let mut profile = crate::testutil::fixture_profile();
         profile
             .kinds
             .insert("Sonderbuchung".to_string(), TxKind::DirectDebit);
@@ -4114,6 +4674,68 @@ mod tests {
         store.acknowledge("x", None, "t").unwrap();
     }
 
+    /// Review item 1: on a store at schema 2 the dry run upgrades a copy
+    /// in memory and refuses what the real import (which upgrades the
+    /// file first) refuses, with the same reason text.
+    #[test]
+    fn a_dry_run_on_an_older_store_refuses_what_the_import_refuses() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("bank.db");
+        drop(legacy_store(Connection::open(&path).unwrap(), 2));
+        // The stored account 1234567890 in a masked form: refused.
+        let masked = GYM_SEP.replace(",1234567890,", ",****4567890,");
+        let file = rows(&[&masked]);
+        let dry_refusals = {
+            let ro = Store::open_read_only(&path).unwrap().unwrap();
+            assert_eq!(ro.schema_version().unwrap(), 2);
+            let d = ro
+                .dry_run_import(
+                    &file,
+                    "b.csv",
+                    "0",
+                    None,
+                    "2026-12-18T08:00:00Z",
+                    None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!(ro.schema_version().unwrap(), 2);
+            d.refusals
+        };
+        assert_eq!(dry_refusals.len(), 1, "{dry_refusals:?}");
+        assert!(dry_refusals[0].contains("ending 7890"), "{dry_refusals:?}");
+        let mut store = Store::open(&path).unwrap();
+        let e = store
+            .import_file(&file, "b.csv", "0", None, "2026-12-18T08:00:00Z", None)
+            .unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            format!("nothing was imported: {}", dry_refusals[0])
+        );
+        match e {
+            BankError::ImportRefused(r) => assert_eq!(r.refusals, dry_refusals),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(store.transactions(None, None).unwrap().len(), 1);
+    }
+
+    /// Review item 3: a store above the limit is not copied for a dry
+    /// run unless the person allows it; a pure decision on the size.
+    #[test]
+    fn the_copy_of_a_dry_run_has_a_size_limit() {
+        assert_eq!(copy_size_problem(DRY_RUN_COPY_LIMIT, false), None);
+        let p = copy_size_problem(DRY_RUN_COPY_LIMIT + 1, false).unwrap();
+        assert!(
+            p.contains("257 MB") && p.contains("above 256 MB") && p.contains("--allow-large"),
+            "{p}"
+        );
+        assert_eq!(copy_size_problem(DRY_RUN_COPY_LIMIT * 4, true), None);
+        let store = Store::open_in_memory().unwrap();
+        let size = store.size_bytes().unwrap();
+        assert!(size > 0 && size < DRY_RUN_COPY_LIMIT, "{size}");
+        assert!(store.copy_in_memory(false).is_ok());
+    }
+
     #[test]
     fn migration_three_keeps_bookings_imports_and_acknowledgements() {
         let tmp = tempfile::tempdir().unwrap();
@@ -4144,8 +4766,20 @@ mod tests {
             assert!(ro.unchecked_periods().unwrap().is_empty());
             assert!(ro.coverage_rows().unwrap().is_empty());
             assert_eq!(ro.acknowledgements().unwrap().len(), 1);
-            let plan = ro.import_plan(&rows(&[GYM_OCT, GYM_SEP])).unwrap();
-            assert_eq!((plan.already_stored, plan.new), (1, 1));
+            // The dry run upgrades a copy in memory: exact counts.
+            let plan = ro
+                .dry_run_import(
+                    &rows(&[GYM_OCT, GYM_SEP]),
+                    "dry.csv",
+                    "0",
+                    None,
+                    "2026-12-18T08:00:00Z",
+                    None,
+                    false,
+                )
+                .unwrap();
+            assert_eq!((plan.skipped_duplicates, plan.imported), (1, 1));
+            assert_eq!(ro.transactions(None, None).unwrap().len(), 1);
             let note = ro.upgrade_note().unwrap();
             assert!(
                 note.contains("schema version 2") && note.contains("europenny bank import"),
@@ -4217,7 +4851,7 @@ mod tests {
         assert_eq!(std::fs::metadata(&blank).unwrap().len(), 0);
     }
 
-    /// October on the account of the c24 rows (number 1234567890): the gym
+    /// October on the account of the fixture rows (number 1234567890): the gym
     /// debit of GYM_OCT and one card payment.
     const STATEMENT: &str = r#"
 account = "Girokonto"
@@ -4288,9 +4922,23 @@ bookings = [
             .write_statement(&draft(STATEMENT), None, "2026-11-02T08:00:00Z")
             .unwrap();
         assert_eq!(store.count().unwrap(), 2);
-        let plan = store.import_plan(&rows(&[GYM_OCT, GYM_SEP])).unwrap();
+        let plan = store
+            .dry_run_import(
+                &rows(&[GYM_OCT, GYM_SEP]),
+                "dry.csv",
+                "0",
+                None,
+                "2026-12-18T08:00:00Z",
+                None,
+                false,
+            )
+            .unwrap();
         assert_eq!(
-            (plan.from_statements, plan.new, plan.already_stored),
+            (
+                plan.from_statements,
+                plan.imported,
+                plan.skipped_duplicates - plan.from_statements
+            ),
             (1, 1, 0)
         );
         let report = store
@@ -4368,12 +5016,12 @@ bookings = [
         let other = GYM_OCT
             .replace("1234567890,Girokonto", "5555666677,Tagesgeld")
             .replace("01.10.2026", "15.10.2026");
-        let c24 = Profile::builtin("c24").unwrap();
+        let west = crate::testutil::fixture_profile();
         store
             .import_with_profile(
                 &rows(&[GYM_SEP, GYM_OCT, &other]),
                 "a.csv",
-                Some(&c24),
+                Some(&west),
                 "t1",
             )
             .unwrap();
@@ -4403,7 +5051,7 @@ bookings = [
         for r in &cov {
             assert_eq!(r.firmness, Firmness::Export);
             assert!(r.last_day_partial);
-            assert_eq!(r.profile.as_deref(), Some("c24"));
+            assert_eq!(r.profile.as_deref(), Some("musterbank-west"));
             assert!(r.import_id.is_some() && r.statement_id.is_none());
         }
         // The one-day export of the second account proves no full day.
@@ -4608,8 +5256,18 @@ bookings = [
         store
             .write_statement(&draft(STATEMENT), None, "t1")
             .unwrap();
-        let plan = store.import_plan(&rows(&[PENDING, GYM_SEP])).unwrap();
-        assert_eq!((plan.new, plan.held), (1, 1));
+        let plan = store
+            .dry_run_import(
+                &rows(&[PENDING, GYM_SEP]),
+                "dry.csv",
+                "0",
+                None,
+                "2026-12-18T08:00:00Z",
+                None,
+                false,
+            )
+            .unwrap();
+        assert_eq!((plan.imported, plan.held.len()), (1, 1));
         let r = store
             .import(&rows(&[PENDING, GYM_SEP]), "b.csv", "t2")
             .unwrap();
@@ -4675,6 +5333,7 @@ bookings = [
 name = "musterbank-sued-test"
 delimiter = ";"
 date_format = "dd.mm.yyyy"
+currency = "EUR"
 default_account = "DE00200000000011112222"
 order = "oldest_first"
 [amount]

@@ -69,8 +69,11 @@ fn each_bank_reads_through_its_profile() {
         assert_eq!(p.header_line, Some(header), "{file}: {p:#?}");
         assert_eq!(p.likely_delimiter, Some(delim), "{file}");
         let prof = profile(name);
-        let c = check_profile(&b, &prof, None).unwrap();
-        assert!(c.imports_cleanly(), "{file}: {c:#?}");
+        let d =
+            europenny_bank::csv_dry_run(&b, &prof, None, file, "2026-12-18T08:00:00Z", None, false)
+                .unwrap();
+        assert!(d.imports_cleanly(), "{file}: {d:#?}");
+        let c = check_profile(&b, &prof);
         assert!(c.unmapped_labels.is_empty(), "{file}: {c:#?}");
         assert_eq!(
             (c.debits_minor, c.credits_minor),
@@ -97,7 +100,7 @@ fn each_bank_reads_through_its_profile() {
     // A footer line is refused with its line number.
     let mut with_footer = bytes("musterbank-sued-2026-10.tsv");
     with_footer.extend_from_slice(b"Saldo\t\t\t\t1'972.65\t\n");
-    let c = check_profile(&with_footer, &profile("musterbank-sued"), None).unwrap();
+    let c = check_profile(&with_footer, &profile("musterbank-sued"));
     assert_eq!((c.rows_parsed, c.refused_count), (4, 1));
     assert_eq!(c.refused[0].line, 6);
 }

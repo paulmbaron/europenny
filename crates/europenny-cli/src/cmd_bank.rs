@@ -10,17 +10,19 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use europenny_bank::{
-    BUILTIN_PROFILES, CounterpartyQuery, DataHorizon, Date, Detection, Direction, Finding,
-    FindingKind, FindingsConfig, ImportReport, Profile, ProfileOutcome, SCHEMA_VERSION, Severity,
-    StatementDraft, Store, Transaction, check_profile, check_profile_as_of, check_profile_text,
-    counterparty_report, data_horizon_with, detect_series, findings_with, format_minor,
-    mask_numbers, named_profile, parse_csv_full, parse_statement_draft, probe,
-    profile_name_problem, stored_profile_path, stored_profiles, write_profile,
+    BankError, CounterpartyQuery, DataHorizon, Date, Detection, Direction, Finding, FindingKind,
+    FindingsConfig, Profile, ProfileOutcome, ReadCounts, ReadImport, SCHEMA_VERSION, Severity,
+    StatementDraft, Store, Transaction, check_profile_text, counterparty_report, csv_dry_run,
+    csv_report, data_horizon_with, detect_series, findings_with, format_minor, import_log_detail,
+    linked_folder_file, mask_numbers, named_profile, parse_csv_lenient, parse_statement_draft,
+    probe, profile_folder_files, profile_name_problem, profile_write_plan, render_report,
+    statement_dry_run, statement_report, stored_profile_path, stored_profiles, write_profile,
 };
 use europenny_mcp::{
-    in_inbox, render_accepted, render_booking, render_probe, render_profile_check, render_running,
-    render_statement_check, render_status, render_written, reserved_path_problem,
+    in_inbox, render_accepted, render_booking, render_dry_run, render_probe,
+    render_statement_dry_run, render_status, render_written, reserved_path_problem,
 };
+use europenny_sessions::RUN_ENV;
 use serde_json::{Value, json};
 
 /// Characters of a finding id shown in text output.
@@ -43,8 +45,8 @@ enum Command {
     Import {
         /// The CSV export.
         csv: PathBuf,
-        /// A built-in profile name (c24), a profile stored in the data folder
-        /// (see profile-write) or a path to a profile TOML file.
+        /// A profile installed in the data folder (see profile-install and
+        /// profile-write) or a path to a profile TOML file.
         #[arg(long)]
         profile: String,
         /// The SQLite store; created when missing.
@@ -72,13 +74,14 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Dry-run an import with a profile: rows read and refused, dates, sums,
-    /// unmapped labels, accounts, and what the store already holds. Writes
-    /// nothing; exit 1 when the profile does not read the whole file.
+    /// Dry-run an import with a profile: the import itself on a copy of
+    /// the store in memory, its report with every refusal, then what the
+    /// profile read. Writes nothing; exit 1 when the import would not
+    /// store the file.
     ProfileCheck {
         /// The export.
         file: PathBuf,
-        /// A built-in or stored profile name, or a path to a profile TOML file.
+        /// An installed profile name, or a path to a profile TOML file.
         #[arg(long)]
         profile: String,
         /// The SQLite store, for the already-stored count; a missing store is fine.
@@ -87,6 +90,9 @@ enum Command {
         /// The data folder whose stored profiles count; default: the store's.
         #[arg(long)]
         data: Option<PathBuf>,
+        /// Copy a store above 256 MB into memory anyway.
+        #[arg(long)]
+        allow_large: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -98,7 +104,7 @@ enum Command {
         #[arg(long)]
         data: PathBuf,
         /// The profile's name: lowercase letters, digits, hyphens; equal to
-        /// the name in the TOML; not a built-in name.
+        /// the name in the TOML.
         #[arg(long)]
         name: String,
         /// The profile TOML file.
@@ -110,6 +116,31 @@ enum Command {
         /// Replace a different stored profile of that name.
         #[arg(long)]
         replace: bool,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Install a contributed profile into <data>/_europenny/profiles/ under
+    /// the name in its TOML, after the check of profile-write on the
+    /// folder's own sample export (the import would store it). A profile
+    /// folder holds profile.toml, one sample.<ext> and expected.txt, plain
+    /// files (a link is refused, not followed); the repository's profiles/
+    /// folder holds the contributed ones.
+    ProfileInstall {
+        /// A profile folder, or the name of one inside --from.
+        source: String,
+        /// The folder of profile folders, for a name (no default).
+        #[arg(long)]
+        from: Option<PathBuf>,
+        /// The data folder.
+        #[arg(long)]
+        data: PathBuf,
+        /// Replace a different installed profile of that name.
+        #[arg(long)]
+        replace: bool,
+        /// Check and say what would be written; write nothing.
+        #[arg(long)]
+        dry_run: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -132,6 +163,9 @@ enum Command {
         /// yet filed.
         #[arg(long, default_value = "eingang")]
         inbox: String,
+        /// Copy a store above 256 MB into memory anyway.
+        #[arg(long)]
+        allow_large: bool,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -235,6 +269,20 @@ enum Command {
         /// The person's words for why it is wrong.
         #[arg(long)]
         reason: String,
+        /// The SQLite store.
+        #[arg(long)]
+        db: PathBuf,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Keep two stored bookings that `status` names as possible twins:
+    /// the person says both are real. Recorded; nothing is retired.
+    KeepBoth {
+        /// The booking the export lacks.
+        id: String,
+        /// The booking the export confirms.
+        other: String,
         /// The SQLite store.
         #[arg(long)]
         db: PathBuf,
@@ -368,23 +416,72 @@ fn parse_date(s: &str, what: &str) -> Result<Date> {
     Date::parse_iso(s).with_context(|| format!("{what} must be YYYY-MM-DD"))
 }
 
-/// A built-in profile, one stored in `data` (by its name), or a TOML file.
-fn load_profile(spec: &str, data: Option<&Path>) -> Result<Profile> {
-    if BUILTIN_PROFILES.contains(&spec) {
-        return Ok(Profile::builtin(spec)?);
+/// Where profile-install reads: `spec` itself when it is a folder, else
+/// the folder of that name inside `from`, when the name is a plain profile
+/// name (lowercase letters, digits, hyphens: no path part). A pure decision
+/// on the strings and on whether `spec` is a folder.
+fn install_folder(spec: &str, spec_is_dir: bool, from: Option<&Path>) -> Result<PathBuf> {
+    if spec_is_dir {
+        return Ok(PathBuf::from(spec));
     }
+    let Some(from) = from else {
+        bail!(
+            "{spec:?} is no folder; profiles come from the profiles folder of the europenny repository or from a session (profile_write): give the folder's path, `europenny bank profile-install <repository>/profiles/{spec} --data <data>`, or the name with `--from <repository>/profiles`"
+        );
+    };
+    if let Some(p) = profile_name_problem(spec) {
+        bail!(
+            "{spec:?} is no folder, and as the name of a folder in {}: {p}",
+            from.display()
+        );
+    }
+    Ok(from.join(spec))
+}
+
+/// Why `cmd` is refused in an unattended session run
+/// (`EUROPENNY_SESSION_RUN` set): retiring, restoring, accepting a held
+/// row, keeping two bookings and accepting a mismatch are the person's own
+/// word, from their own shell. A pure decision on the command.
+fn person_only_refusal(cmd: &Command, session_run: bool) -> Option<String> {
+    if !session_run {
+        return None;
+    }
+    let what = match cmd {
+        Command::Retire { .. } => "retires a booking",
+        Command::Restore { .. } => "restores a booking",
+        Command::AcceptHeld { same_as: None, .. } => "accepts a held row",
+        Command::AcceptHeld {
+            same_as: Some(_), ..
+        } => "links a held row to a stored booking",
+        Command::KeepBoth { .. } => "keeps two bookings as two",
+        Command::Import {
+            accept_mismatch: true,
+            ..
+        } => "accepts readings that disagree",
+        _ => return None,
+    };
+    Some(format!(
+        "refused: {RUN_ENV} is set, which marks an unattended reading run; only the person {what}, from their own shell"
+    ))
+}
+
+fn in_session_run() -> bool {
+    std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
+}
+
+/// A profile installed in `data` (by its name) or a TOML file.
+fn load_profile(spec: &str, data: Option<&Path>) -> Result<Profile> {
     if profile_name_problem(spec).is_none()
         && let Some(d) = data
         && stored_profile_path(d, spec).is_ok_and(|p| p.is_file())
     {
-        return Ok(named_profile(spec, Some(d))?.0);
+        return Ok(named_profile(spec, Some(d))?);
     }
     let path = Path::new(spec);
     if !path.exists() {
         let stored = data.map(stored_profiles).unwrap_or_default();
         bail!(
-            "profile {spec:?} is neither a built-in profile ({}), a stored profile ({}) nor an existing file",
-            BUILTIN_PROFILES.join(", "),
+            "profile {spec:?} is not installed in the data folder (installed: {}) and is no existing file; install one with `europenny bank profile-install <folder> --data <data>` from the repository's profiles/ folder",
             if stored.is_empty() {
                 "none".to_string()
             } else {
@@ -619,6 +716,9 @@ fn transaction_json(t: &europenny_bank::Transaction, raw: bool) -> Result<Value>
 }
 
 fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<i32> {
+    if let Some(r) = person_only_refusal(&cmd, in_session_run()) {
+        bail!(r);
+    }
     match cmd {
         Command::Import {
             csv,
@@ -633,7 +733,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             let bytes =
                 std::fs::read(&csv).with_context(|| format!("reading {}", csv.display()))?;
             // A parse error quotes the line, account number included: masked.
-            let read = parse_csv_full(&bytes, &profile).map_err(|e| {
+            let read = parse_csv_lenient(&bytes, &profile).map_err(|e| {
                 anyhow::anyhow!(
                     "parsing {}: {}",
                     csv.display(),
@@ -650,29 +750,34 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             // Rows, sources, coverage and the profile's kind mapping of
             // stored rows: one transaction, all or nothing.
             let sha = europenny_facts::sha256_hex(&bytes);
-            let mut report = if accept_mismatch {
-                store.import_file_accepting_mismatch(
-                    &read.rows,
-                    &name,
-                    &sha,
-                    Some(&profile),
-                    now,
-                    Some(today),
-                )?
-            } else {
-                store.import_file(&read.rows, &name, &sha, Some(&profile), now, Some(today))?
+            let result = store.import_read(&ReadImport {
+                read: &read,
+                file: &name,
+                sha256: &sha,
+                profile: &profile,
+                now,
+                today: Some(today),
+                accept_mismatch,
+            });
+            let report = match result {
+                Ok(r) => r,
+                // Refused: the report, every refusal under its outcome.
+                Err(BankError::ImportRefused(r)) => {
+                    let source = csv_report(&r, ReadCounts::of(&read), &sha, &profile.name, false);
+                    if json {
+                        let v = json!({"report": source, "held": r.held});
+                        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+                    } else {
+                        write!(out, "{}", render_report(&source))?;
+                    }
+                    for w in warnings {
+                        warn_line(Some(w), json, out)?;
+                    }
+                    return Ok(1);
+                }
+                Err(e) => return Err(e.into()),
             };
-            report.accounts_filled = read.accounts_filled;
-            report.pending_skipped = read.pending;
-            let mut detail = format!(
-                "{} rows read, {} new, {} already there",
-                report.rows_read, report.imported, report.skipped_duplicates
-            );
-            if report.mismatch_accepted {
-                detail.push_str(
-                    ", the person accepted that file and store read an overlapping range differently (--accept-mismatch)",
-                );
-            }
+            let detail = import_log_detail(&report);
             // The export by its file name only: it lies outside the data folder.
             warnings.extend(journal.journal().and_then(|j| {
                 journal_line(
@@ -683,7 +788,13 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                         .detail(detail),
                 )
             }));
-            print_import(&report, &profile.name, json, out)?;
+            let source = csv_report(&report, ReadCounts::of(&read), &sha, &profile.name, false);
+            if json {
+                let v = json!({"report": source, "held": report.held});
+                writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+            } else {
+                write!(out, "{}", render_report(&source))?;
+            }
             for w in warnings {
                 warn_line(Some(w), json, out)?;
             }
@@ -707,6 +818,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             profile,
             db,
             data,
+            allow_large,
             json,
         } => {
             let data = data_of(data, db.as_deref());
@@ -717,15 +829,32 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 Some(db) if db.is_file() => Some(open_existing(db)?),
                 _ => None,
             };
-            let check = check_profile_as_of(&bytes, &profile, store.as_ref(), Some(today))?;
             let shown = file_label(&file);
+            // One run: the import itself on a copy of the store; the
+            // verdict, the exit code, the JSON and every note come from it.
+            let dry = csv_dry_run(
+                &bytes,
+                &profile,
+                store.as_ref(),
+                &shown,
+                now,
+                Some(today),
+                allow_large,
+            )?;
             if json {
-                let v = json!({"file": shown, "check": check, "imports_cleanly": check.imports_cleanly()});
+                let v = json!({
+                    "file": shown,
+                    "report": dry.report,
+                    "check": dry.check,
+                    "imports_cleanly": dry.imports_cleanly(),
+                    "date_swap_likely": dry.date_swap_likely,
+                    "profile_write_refuses": dry.profile_refusal(&profile, &shown),
+                });
                 writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             } else {
-                write!(out, "{}", render_profile_check(&check, &shown))?;
+                write!(out, "{}", render_dry_run(&dry, &profile, &shown))?;
             }
-            Ok(i32::from(!check.imports_cleanly()))
+            Ok(i32::from(!dry.imports_cleanly()))
         }
         Command::ProfileWrite {
             data,
@@ -741,16 +870,14 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 .map_err(|e| anyhow::anyhow!("{}", mask_numbers(&e.to_string())))?;
             let bytes =
                 std::fs::read(&file).with_context(|| format!("reading {}", file.display()))?;
-            let check = check_profile(&bytes, &parsed, None)?;
-            if !check.imports_cleanly() {
-                write!(out, "{}", render_profile_check(&check, &file_label(&file)))?;
-                bail!(
-                    "the profile was not stored: it reads {} rows of {} and refuses {}",
-                    check.rows_parsed,
-                    file.display(),
-                    check.refused_count
-                );
+            // Every check of the import, on an empty store.
+            let shown = file_label(&file);
+            let dry = csv_dry_run(&bytes, &parsed, None, &shown, now, Some(today), false)?;
+            if let Some(p) = dry.profile_refusal(&parsed, &shown) {
+                write!(out, "{}", render_dry_run(&dry, &parsed, &shown))?;
+                bail!("the profile was not stored: {p}");
             }
+            let check = dry.check;
             let journal = europenny_intake::JournalLock::acquire(&data)?;
             let written = write_profile(&data, &name, &text, replace)?;
             let outcome = match written.outcome {
@@ -788,36 +915,191 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             warn_line(warning, json, out)?;
             Ok(0)
         }
+        Command::ProfileInstall {
+            source,
+            from,
+            data,
+            replace,
+            dry_run,
+            json,
+        } => {
+            let folder = install_folder(&source, Path::new(&source).is_dir(), from.as_deref())?;
+            let mut entries = Vec::new();
+            for entry in std::fs::read_dir(&folder).with_context(|| {
+                format!(
+                    "reading the profile folder {}; the repository's profiles/ folder holds the contributed ones",
+                    folder.display()
+                )
+            })? {
+                let entry = entry?;
+                // The entry's own kind: a link is not followed.
+                let link = entry.file_type()?.is_symlink();
+                entries.push((entry.file_name().to_string_lossy().into_owned(), link));
+            }
+            if let Some(p) = linked_folder_file(&entries) {
+                bail!("{p}; nothing was installed");
+            }
+            let names: Vec<String> = entries.into_iter().map(|(n, _)| n).collect();
+            let files = profile_folder_files(&names).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let text = std::fs::read_to_string(folder.join(&files.profile))
+                .with_context(|| format!("reading {}", files.profile))?;
+            let name = Profile::from_toml_str(&text)
+                .map_err(|e| anyhow::anyhow!("{}", mask_numbers(&e.to_string())))?
+                .name;
+            let parsed = check_profile_text(&name, &text)
+                .map_err(|e| anyhow::anyhow!("{}", mask_numbers(&e.to_string())))?;
+            let bytes = std::fs::read(folder.join(&files.sample))
+                .with_context(|| format!("reading {}", files.sample))?;
+            // Every check of profile-write, on an empty store.
+            let dry = csv_dry_run(
+                &bytes,
+                &parsed,
+                None,
+                &files.sample,
+                now,
+                Some(today),
+                false,
+            )?;
+            let refusal = dry.profile_refusal(&parsed, &files.sample);
+            let check = dry.check.clone();
+            if dry_run {
+                // Every check of the real run, the target included; the
+                // first refusal is the one the real run would raise.
+                let plan = match refusal {
+                    Some(p) => Err(p),
+                    None => {
+                        profile_write_plan(&data, &name, &text, replace).map_err(|e| e.to_string())
+                    }
+                };
+                let (code, line) = match &plan {
+                    Ok(w) => (
+                        0,
+                        format!(
+                            "dry run: profile {name} would be {} at {}; checked on its sample: {} rows; nothing was written",
+                            match w.outcome {
+                                ProfileOutcome::Created => "installed",
+                                ProfileOutcome::Replaced => "replaced",
+                                ProfileOutcome::Unchanged => "unchanged",
+                            },
+                            w.path,
+                            check.rows_parsed
+                        ),
+                    ),
+                    Err(e) => (
+                        1,
+                        format!(
+                            "dry run: profile {name} would be refused: {e}; nothing was written"
+                        ),
+                    ),
+                };
+                if json {
+                    let v = json!({
+                        "dry_run": true,
+                        "name": name,
+                        "plan": plan.as_ref().ok(),
+                        "refused": plan.as_ref().err(),
+                        "rows_checked": check.rows_parsed,
+                    });
+                    writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+                } else {
+                    if code != 0 {
+                        write!(out, "{}", render_dry_run(&dry, &parsed, &files.sample))?;
+                    }
+                    writeln!(out, "{line}")?;
+                }
+                return Ok(code);
+            }
+            if let Some(p) = refusal {
+                write!(out, "{}", render_dry_run(&dry, &parsed, &files.sample))?;
+                bail!("the profile was not installed: {p}");
+            }
+            let journal = europenny_intake::JournalLock::acquire(&data)?;
+            let written = write_profile(&data, &name, &text, replace)?;
+            let outcome = match written.outcome {
+                ProfileOutcome::Created => "installed",
+                ProfileOutcome::Replaced => "replaced",
+                ProfileOutcome::Unchanged => "unchanged",
+            };
+            let warning = (written.outcome != ProfileOutcome::Unchanged)
+                .then(|| {
+                    journal_line(
+                        &journal,
+                        europenny_intake::JournalEntry::new("profile_install", "ok")
+                            .id(name.clone())
+                            .path(written.path.clone(), written.sha256.clone())
+                            .detail(format!(
+                                "{outcome}; checked on its sample: {} rows",
+                                check.rows_parsed
+                            )),
+                    )
+                })
+                .flatten();
+            if json {
+                let v = json!({"written": written, "rows_checked": check.rows_parsed});
+                writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+            } else {
+                writeln!(
+                    out,
+                    "profile {name} {outcome} at {}; checked on its sample: {} rows",
+                    written.path, check.rows_parsed
+                )?;
+            }
+            warn_line(warning, json, out)?;
+            Ok(0)
+        }
         Command::BookingsCheck {
             draft,
             db,
             data,
             inbox,
+            allow_large,
             json,
         } => {
             let parsed = read_statement(&draft)?;
             let store = if db.is_file() {
-                open_existing(&db)?
+                Some(open_existing(&db)?)
             } else {
-                Store::open_in_memory()?
+                None
             };
-            let mut check = store.check_statement(&parsed)?;
-            match data_of(data, Some(&db)) {
+            // The source checks bookings-write makes before the store, in
+            // its words.
+            let (file, sha, refusal) = match data_of(data, Some(&db)) {
                 Some(d) => match statement_source(&d, &parsed.source) {
-                    Err(e) => check.errors.push(format!("source: {e}")),
-                    Ok((rel, _)) => check.warnings.extend(inbox_source(&rel, &inbox)),
+                    Err(e) => (parsed.source.clone(), None, Some(format!("source: {e}"))),
+                    Ok((rel, sha)) => {
+                        let refusal = inbox_source(&rel, &inbox);
+                        (rel, Some(sha), refusal)
+                    }
                 },
-                None => check.warnings.push(
-                    "source: not looked for; give --data, the folder it is relative to".into(),
+                None => (
+                    parsed.source.clone(),
+                    None,
+                    Some(format!(
+                        "give --data: the folder the statement's source {:?} is relative to",
+                        parsed.source
+                    )),
                 ),
+            };
+            // One run: the write itself on a copy of the store.
+            let mut dry = statement_dry_run(
+                &parsed,
+                store.as_ref(),
+                &file,
+                sha.as_deref(),
+                now,
+                allow_large,
+            )?;
+            if let Some(r) = refusal {
+                dry.report.add_refusal(r);
             }
+            let can_write = dry.report.outcome.stores();
             if json {
-                let v = json!({"check": check, "can_write": check.can_write()});
+                let v = json!({"report": dry.report, "check": dry.check, "can_write": can_write});
                 writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             } else {
-                write!(out, "{}", render_statement_check(&check))?;
+                write!(out, "{}", render_statement_dry_run(&dry.report, &dry.check))?;
             }
-            Ok(i32::from(!check.can_write()))
+            Ok(i32::from(!can_write))
         }
         Command::BookingsWrite {
             draft,
@@ -843,6 +1125,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             let mut warnings = Vec::new();
             let mut store = open_for_writing(&db, true, journal.journal(), &mut warnings)?;
             let w = store.write_statement(&parsed, Some(&sha), now)?;
+            let report = statement_report(&w, &rel, Some(&sha), false);
             let warning = journal.journal().and_then(|j| {
                 journal_line(
                     j,
@@ -861,6 +1144,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
             });
             if json {
                 let v = json!({
+                    "report": report,
                     "statement_id": w.statement_id,
                     "imported": w.imported,
                     "already_stored": w.already_stored,
@@ -869,7 +1153,12 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 });
                 writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
             } else {
-                write!(out, "{}", render_written(&w, None))?;
+                write!(
+                    out,
+                    "{}{}",
+                    render_report(&report),
+                    render_written(&w, None)
+                )?;
             }
             for w in warnings {
                 warn_line(Some(w), json, out)?;
@@ -1023,6 +1312,43 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                     r.counterparty,
                     r.reason,
                     r.id
+                )?;
+            }
+            for w in warnings {
+                warn_line(Some(w), json, out)?;
+            }
+            warn_line(warning, json, out)?;
+            Ok(0)
+        }
+        Command::KeepBoth {
+            id,
+            other,
+            db,
+            json,
+        } => {
+            open_existing(&db)?;
+            let journal = journal_lock(&db)?;
+            let mut warnings = Vec::new();
+            let store = open_for_writing(&db, false, journal.journal(), &mut warnings)?;
+            let key = store.keep_both(id.trim(), other.trim(), now)?;
+            let warning = journal.journal().and_then(|j| {
+                journal_line(
+                    j,
+                    europenny_intake::JournalEntry::new("bank_keep_both", "ok")
+                        .id(key.clone())
+                        .detail("the person keeps both bookings; no longer offered as twins"),
+                )
+            });
+            if json {
+                writeln!(
+                    out,
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"kept": [id, other], "key": key}))?
+                )?;
+            } else {
+                writeln!(
+                    out,
+                    "kept both {id} and {other}; they are no longer offered as possible twins"
                 )?;
             }
             for w in warnings {
@@ -1208,81 +1534,6 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
     }
 }
 
-fn print_import(
-    report: &ImportReport,
-    profile: &str,
-    json: bool,
-    out: &mut dyn Write,
-) -> Result<()> {
-    if json {
-        let value = json!({ "profile": profile, "report": report });
-        writeln!(out, "{}", serde_json::to_string_pretty(&value)?)?;
-        return Ok(());
-    }
-    let range = match (report.first_date, report.last_date) {
-        (Some(f), Some(l)) => format!("{f} to {l}"),
-        _ => "no bookings".to_string(),
-    };
-    writeln!(out, "{} (profile {profile})", report.source_file)?;
-    writeln!(out, "rows read:            {}", report.rows_read)?;
-    writeln!(out, "imported:             {}", report.imported)?;
-    writeln!(out, "skipped (duplicates): {}", report.skipped_duplicates)?;
-    if report.retired_not_stored > 0 {
-        writeln!(out, "retired, not stored:  {}", report.retired_not_stored)?;
-    }
-    writeln!(out, "date range:           {range}")?;
-    if report.another_form > 0 {
-        writeln!(
-            out,
-            "already in the store under another form: {}",
-            report.another_form
-        )?;
-    }
-    if !report.held.is_empty() {
-        writeln!(out, "held:                 {}", report.held.len())?;
-    }
-    if report.kinds_mapped > 0 {
-        writeln!(
-            out,
-            "stored rows given their kind by the profile: {}",
-            report.kinds_mapped
-        )?;
-    }
-    for r in &report.held {
-        writeln!(
-            out,
-            "  held {} (line {}) {} {}: {}",
-            r.id,
-            r.line,
-            r.date,
-            money(r.amount_minor),
-            r.reason
-        )?;
-    }
-    if !report.held.is_empty() {
-        writeln!(
-            out,
-            "  held rows are kept, not stored; `europenny bank status` lists them, `europenny bank accept-held <id>` stores one on the person's word"
-        )?;
-    }
-    for n in report.notes() {
-        writeln!(out, "note: {n}")?;
-    }
-    if let Some(rb) = &report.running_balance {
-        write!(out, "{}", render_running(rb))?;
-    }
-    if !report.unknown_kinds.is_empty() {
-        writeln!(
-            out,
-            "unknown type labels (stored as \"other\"; add them to the profile's [kinds]):"
-        )?;
-        for (label, count) in &report.unknown_kinds {
-            writeln!(out, "  {label:?}: {count} rows")?;
-        }
-    }
-    Ok(())
-}
-
 fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()> {
     if json {
         writeln!(out, "{}", serde_json::to_string_pretty(d)?)?;
@@ -1435,6 +1686,15 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bank")
     }
 
+    /// The invented fixture bank's profile, as a path.
+    fn west() -> String {
+        fixtures()
+            .join("profiles/musterbank-west.toml")
+            .to_str()
+            .unwrap()
+            .to_string()
+    }
+
     /// A store path inside a fresh temporary directory, removed when the
     /// guard drops.
     fn temp_db(tag: &str) -> (tempfile::TempDir, PathBuf) {
@@ -1466,14 +1726,14 @@ mod tests {
 
     fn import_both(db: &Path) -> (String, String) {
         let db = db.to_str().unwrap();
-        let a = fixtures().join("c24-2025-10-to-2026-08.csv");
-        let b = fixtures().join("c24-2026-07-to-2026-11.csv");
+        let a = fixtures().join("musterbank-west-2025-10-to-2026-08.csv");
+        let b = fixtures().join("musterbank-west-2026-07-to-2026-11.csv");
         (
             exec(&[
                 "import",
                 a.to_str().unwrap(),
                 "--profile",
-                "c24",
+                west().as_str(),
                 "--db",
                 db,
             ]),
@@ -1481,7 +1741,7 @@ mod tests {
                 "import",
                 b.to_str().unwrap(),
                 "--profile",
-                "c24",
+                west().as_str(),
                 "--db",
                 db,
             ]),
@@ -1558,7 +1818,7 @@ mod tests {
         // gym debit on the 5th that was never moved to the main account.
         let csv = db.with_file_name("old-account.csv");
         let mut text = String::from(
-            "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung\n",
+            "Vorgang,Datum,Kartenzeit,Betrag,Gegenseite,IBAN,BIC,Zweck,Notiz,Konto,Kontobezeichnung,Rubrik,Unterrubrik,Bargeld\n",
         );
         for m in 1..=9 {
             text.push_str(&format!(
@@ -1571,7 +1831,7 @@ mod tests {
             "import",
             csv.to_str().unwrap(),
             "--profile",
-            "c24",
+            west().as_str(),
             "--db",
             db,
         ]);
@@ -1616,7 +1876,7 @@ mod tests {
     fn import_lists_unknown_type_labels() {
         let (_dir_db, db) = temp_db("labels");
         let csv = db.with_file_name("labels.csv");
-        let header = "Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung";
+        let header = "Vorgang,Datum,Kartenzeit,Betrag,Gegenseite,IBAN,BIC,Zweck,Notiz,Konto,Kontobezeichnung,Rubrik,Unterrubrik,Bargeld";
         let rows = [
             "Online-Kartenzahlung,03.10.2026,,\"-9,99 €\",Musikdienst,,,,,1,Giro,,,",
             "Sonderposten,04.10.2026,,\"-1,00 €\",Bank,,,,,1,Giro,,,",
@@ -1628,12 +1888,14 @@ mod tests {
             "import",
             csv.to_str().unwrap(),
             "--profile",
-            "c24",
+            west().as_str(),
             "--db",
             db.to_str().unwrap(),
         ]);
-        assert!(text.contains("unknown type labels"), "{text}");
-        assert!(text.contains("  \"Sonderposten\": 2 rows"), "{text}");
+        assert!(
+            text.contains("kind labels not mapped (stored as other; add them to the profile's [kinds]): \"Sonderposten\" 2"),
+            "{text}"
+        );
         assert!(!text.contains("Online-Kartenzahlung"), "{text}");
         let findings = exec(&[
             "findings",
@@ -1649,12 +1911,12 @@ mod tests {
     fn import_reports_counts_and_skips_overlap() {
         let (_dir_db, db) = temp_db("import");
         let (first, second) = import_both(&db);
-        assert!(first.contains("skipped (duplicates): 0"), "{first}");
+        assert!(first.contains(", already stored 0,"), "{first}");
         assert!(
-            first.contains("date range:           2025-10-01 to 2026-08-31"),
+            first.contains("\ndate range: 2025-10-01 to 2026-08-31\n"),
             "{first}"
         );
-        assert!(!second.contains("skipped (duplicates): 0"), "{second}");
+        assert!(!second.contains(", already stored 0,"), "{second}");
         let json = exec(&["recurring", "--db", db.to_str().unwrap(), "--json"]);
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert!(v["series"].as_array().is_some_and(|s| !s.is_empty()));
@@ -1927,9 +2189,331 @@ mod tests {
         assert_eq!(run(&bad), 2);
     }
 
+    /// Item 6: every folder of the repository's profiles/ is a profile
+    /// folder whose profile reads its sample with no row refused and gives
+    /// exactly its expected dry run. Knows no profile by name. With
+    /// EUROPENNY_PROFILES_WRITE=1 it writes expected.txt instead (say why
+    /// in the commit).
+    #[test]
+    fn contributed_profiles_read_their_samples() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../profiles");
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&root).unwrap() {
+            let dir = entry.unwrap().path();
+            if !dir.is_dir() {
+                continue;
+            }
+            let names: Vec<String> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let files =
+                profile_folder_files(&names).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
+            let expected = dir.join(
+                files
+                    .expected
+                    .unwrap_or_else(|| panic!("{}: no expected.txt", dir.display())),
+            );
+            let sample = dir.join(&files.sample);
+            let profile = dir.join(&files.profile);
+            let (code, text) = try_exec(&[
+                "profile-check",
+                sample.to_str().unwrap(),
+                "--profile",
+                profile.to_str().unwrap(),
+            ])
+            .unwrap();
+            assert_eq!(code, 0, "{}: {text}", dir.display());
+            assert!(text.contains(", refused 0,"), "{}: {text}", dir.display());
+            if std::env::var_os("EUROPENNY_PROFILES_WRITE").is_some() {
+                std::fs::write(&expected, &text).unwrap();
+            }
+            let want = std::fs::read_to_string(&expected)
+                .unwrap()
+                .replace("\r\n", "\n");
+            assert_eq!(text, want, "{}", dir.display());
+            seen += 1;
+        }
+        assert!(seen > 0, "no profile folder in {}", root.display());
+    }
+
+    #[test]
+    fn install_folder_is_a_pure_decision() {
+        let from = Path::new("profiles");
+        assert_eq!(
+            install_folder("some/folder", true, Some(from)).unwrap(),
+            PathBuf::from("some/folder")
+        );
+        assert_eq!(
+            install_folder("some/folder", true, None).unwrap(),
+            PathBuf::from("some/folder")
+        );
+        assert_eq!(
+            install_folder("musterbank-west", false, Some(from)).unwrap(),
+            from.join("musterbank-west")
+        );
+        for bad in ["../x", "a/b", "a\\b", "C:", "", "Muster"] {
+            assert!(install_folder(bad, false, Some(from)).is_err(), "{bad:?}");
+        }
+        // Review item 6: a bare name without --from has no default folder.
+        let e = install_folder("de-c24", false, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("profiles folder of the europenny repository")
+                && e.contains("profile_write")
+                && e.contains("--from <repository>/profiles")
+                && e.contains("profile-install <repository>/profiles/de-c24"),
+            "{e}"
+        );
+    }
+
+    /// Review item 5: in an unattended session run the person's own
+    /// commands are refused; a pure decision on the parsed command.
+    #[test]
+    fn the_persons_own_commands_are_refused_in_a_session_run() {
+        let parse = |args: &[&str]| {
+            BankArgs::try_parse_from(std::iter::once("europenny bank").chain(args.iter().copied()))
+                .unwrap()
+                .command
+        };
+        for (args, what) in [
+            (
+                &["retire", "abc", "--reason", "x", "--db", "s.db"][..],
+                "retires a booking",
+            ),
+            (
+                &["restore", "abc", "--db", "s.db"][..],
+                "restores a booking",
+            ),
+            (
+                &["accept-held", "1", "--db", "s.db"][..],
+                "accepts a held row",
+            ),
+            (
+                &["accept-held", "1", "--same-as", "abc", "--db", "s.db"][..],
+                "links a held row",
+            ),
+            (
+                &["keep-both", "a", "b", "--db", "s.db"][..],
+                "keeps two bookings",
+            ),
+            (
+                &[
+                    "import",
+                    "x.csv",
+                    "--profile",
+                    "p",
+                    "--db",
+                    "s.db",
+                    "--accept-mismatch",
+                ][..],
+                "accepts readings that disagree",
+            ),
+        ] {
+            let cmd = parse(args);
+            let e = person_only_refusal(&cmd, true).unwrap_or_default();
+            assert!(
+                e.contains("EUROPENNY_SESSION_RUN is set") && e.contains(what),
+                "{args:?}: {e}"
+            );
+            assert_eq!(person_only_refusal(&cmd, false), None, "{args:?}");
+        }
+        // An import without --accept-mismatch is no person's word.
+        let plain = parse(&["import", "x.csv", "--profile", "p", "--db", "s.db"]);
+        assert_eq!(person_only_refusal(&plain, true), None);
+    }
+
+    /// Item 6: a profile comes from a folder like the repository's
+    /// profiles/ ones, through the check of profile-write, into the data
+    /// folder; a store that imported with the same profile text before
+    /// keeps every booking under the same id.
+    #[test]
+    fn profile_install_copies_a_checked_folder_into_the_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let folders = tmp.path().join("profiles");
+        let folder = folders.join("west");
+        std::fs::create_dir_all(&folder).unwrap();
+        let text = std::fs::read_to_string(west()).unwrap();
+        std::fs::write(folder.join("profile.toml"), &text).unwrap();
+        let sample = fixtures().join("musterbank-west-2026-07-to-2026-11.csv");
+        std::fs::copy(&sample, folder.join("sample.csv")).unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        let db = data.join("_europenny/europenny.db");
+        let (data_s, db_s, from_s) = (
+            data.to_str().unwrap(),
+            db.to_str().unwrap(),
+            folders.to_str().unwrap(),
+        );
+        // Imported first with the profile text from a file.
+        try_exec(&[
+            "import",
+            sample.to_str().unwrap(),
+            "--profile",
+            &west(),
+            "--db",
+            db_s,
+        ])
+        .unwrap();
+        let before: Vec<String> = Store::open(&db)
+            .unwrap()
+            .transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert!(!before.is_empty());
+        let installed = data.join("_europenny/profiles/musterbank-west.toml");
+        let (_, dry) = try_exec(&[
+            "profile-install",
+            "west",
+            "--from",
+            from_s,
+            "--data",
+            data_s,
+            "--dry-run",
+        ])
+        .unwrap();
+        assert!(
+            dry.starts_with("dry run: profile musterbank-west would be installed at _europenny/profiles/musterbank-west.toml"),
+            "{dry}"
+        );
+        assert!(!installed.exists());
+        // Review item 6: the dry run makes every check of the real run,
+        // an installed different profile of that name included (in a data
+        // folder of its own).
+        let data2 = tmp.path().join("data2");
+        let installed2 = data2.join("_europenny/profiles/musterbank-west.toml");
+        std::fs::create_dir_all(data2.join("_europenny/profiles")).unwrap();
+        let other_text = format!("{text}\n# another version\n");
+        std::fs::write(&installed2, &other_text).unwrap();
+        let data2_s = data2.to_str().unwrap();
+        let install2 = |more: &[&str]| {
+            let mut args = vec![
+                "profile-install",
+                "west",
+                "--from",
+                from_s,
+                "--data",
+                data2_s,
+            ];
+            args.extend_from_slice(more);
+            try_exec(&args)
+        };
+        let (code, dry) = install2(&["--dry-run"]).unwrap();
+        assert_eq!(code, 1);
+        assert!(
+            dry.contains("dry run: profile musterbank-west would be refused: a different profile \"musterbank-west\" is stored"),
+            "{dry}"
+        );
+        let real = install2(&[]).unwrap_err().to_string();
+        assert!(
+            real.contains("a different profile \"musterbank-west\" is stored"),
+            "{real}"
+        );
+        assert_eq!(std::fs::read_to_string(&installed2).unwrap(), other_text);
+        let (code, dry) = install2(&["--dry-run", "--replace"]).unwrap();
+        assert_eq!(code, 0);
+        assert!(
+            dry.starts_with("dry run: profile musterbank-west would be replaced"),
+            "{dry}"
+        );
+        assert_eq!(std::fs::read_to_string(&installed2).unwrap(), other_text);
+        let (_, w) = try_exec(&[
+            "profile-install",
+            "west",
+            "--from",
+            from_s,
+            "--data",
+            data_s,
+        ])
+        .unwrap();
+        assert!(
+            w.starts_with(
+                "profile musterbank-west installed at _europenny/profiles/musterbank-west.toml"
+            ),
+            "{w}"
+        );
+        assert_eq!(std::fs::read_to_string(&installed).unwrap(), text);
+        let (_, again) = try_exec(&[
+            "profile-install",
+            folder.to_str().unwrap(),
+            "--data",
+            data_s,
+        ])
+        .unwrap();
+        assert!(again.contains("unchanged"), "{again}");
+        // The installed profile by name: every row is stored already,
+        // under the same ids.
+        try_exec(&[
+            "import",
+            sample.to_str().unwrap(),
+            "--profile",
+            "musterbank-west",
+            "--db",
+            db_s,
+            "--data",
+            data_s,
+        ])
+        .unwrap();
+        let after: Vec<String> = Store::open(&db)
+            .unwrap()
+            .transactions(None, None)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(before, after);
+        // A folder with anything else in it, or whose sample the profile
+        // does not read, installs nothing.
+        std::fs::write(folder.join("notes.txt"), "x").unwrap();
+        let e = try_exec(&[
+            "profile-install",
+            "west",
+            "--from",
+            from_s,
+            "--data",
+            data_s,
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("\"notes.txt\""), "{e}");
+        let bad = folders.join("bad");
+        std::fs::create_dir_all(&bad).unwrap();
+        std::fs::write(
+            bad.join("profile.toml"),
+            text.replace("musterbank-west", "other-bank"),
+        )
+        .unwrap();
+        std::fs::write(bad.join("sample.csv"), "Datum,Betrag\n").unwrap();
+        assert!(try_exec(&["profile-install", "bad", "--from", from_s, "--data", data_s]).is_err());
+        assert!(!data.join("_europenny/profiles/other-bank.toml").exists());
+        assert!(
+            try_exec(&[
+                "profile-install",
+                "../west",
+                "--from",
+                from_s,
+                "--data",
+                data_s
+            ])
+            .is_err()
+        );
+    }
+
     #[test]
     fn helpers() {
-        assert_eq!(load_profile("c24", None).unwrap().name, "c24");
+        assert_eq!(load_profile(&west(), None).unwrap().name, "musterbank-west");
+        let e = load_profile("musterbank-west", None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("is not installed")
+                && e.contains("profile-install")
+                && e.contains("profiles/"),
+            "{e}"
+        );
         assert!(load_profile("no-such-profile.toml", None).is_err());
         assert!(parse_date("04.12.2026", "--as-of").is_err());
         assert_eq!(timestamp(0), "1970-01-01T00:00:00Z");
@@ -1976,7 +2560,7 @@ mod tests {
         let j = europenny_intake::read_journal(data.path()).unwrap();
         let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();
         assert_eq!(ops, ["bank_import", "bank_import", "bank_ack"]);
-        assert_eq!(j.entries[0].ids, ["c24-2025-10-to-2026-08.csv"]);
+        assert_eq!(j.entries[0].ids, ["musterbank-west-2025-10-to-2026-08.csv"]);
         assert_eq!(j.entries[0].hashes[0].len(), 64);
         assert_eq!(j.entries[2].ids, [id]);
         let (_dir_elsewhere, elsewhere) = temp_db("nolog");
@@ -2032,7 +2616,14 @@ mod tests {
         let (_, json) = try_exec(&["probe", csv_s, "--json"]).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         assert_eq!(v["probe"]["encoding"], "windows-1252");
-        let (code, _) = try_exec(&["profile-check", csv_s, "--profile", "c24"]).unwrap();
+        let harbour = fixtures().join("profiles").join("harbour.toml");
+        let (code, _) = try_exec(&[
+            "profile-check",
+            csv_s,
+            "--profile",
+            harbour.to_str().unwrap(),
+        ])
+        .unwrap();
         assert_eq!(code, 1);
         let (code, check) = try_exec(&[
             "profile-check",
@@ -2071,20 +2662,6 @@ mod tests {
             ),
             "{w}"
         );
-        assert!(
-            try_exec(&[
-                "profile-write",
-                "--data",
-                data_s,
-                "--name",
-                "c24",
-                "--profile",
-                profile.to_str().unwrap(),
-                "--file",
-                csv_s,
-            ])
-            .is_err()
-        );
         // The stored profile is found by name through the store's folder.
         let (_, imp) = try_exec(&[
             "import",
@@ -2095,7 +2672,7 @@ mod tests {
             db_s,
         ])
         .unwrap();
-        assert!(imp.contains("imported:             5"), "{imp}");
+        assert!(imp.contains(", new 5,"), "{imp}");
         let (code, _) = try_exec(&[
             "profile-check",
             csv_s,

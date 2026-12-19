@@ -36,9 +36,9 @@ mod text;
 mod tools;
 
 pub use bank_tools::{
-    in_inbox, migrate_entry, migration_of, render_accepted, render_booking, render_probe,
-    render_profile_check, render_running, render_statement_check, render_status, render_written,
-    reserved_path_problem,
+    in_inbox, migrate_entry, migration_of, render_accepted, render_booking, render_dry_run,
+    render_probe, render_profile_check, render_running, render_statement_check,
+    render_statement_dry_run, render_status, render_written, reserved_path_problem,
 };
 pub use context::{
     BankCache, Ctx, DEFAULT_RUN_LIMIT, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,

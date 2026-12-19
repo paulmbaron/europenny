@@ -1,0 +1,9 @@
+﻿Transaktionstyp,Buchungsdatum,Karteneinsatz,Betrag,Zahlungsempfänger,IBAN,BIC,Verwendungszweck,Beschreibung,Kontonummer,Kontoname,Kategorie,Unterkategorie,Bargeldabhebung
+SEPA-Überweisung,30.11.2026,,"3193,67 €",Musterwerk Technik GmbH,DE00111100000000000011,TESTDEFFXXX,Lohn/Gehalt 11/2026 Personalnr. 4455,,9876543210,Girokonto,Einkommen,Gehalt,
+Kartenzahlung,26.11.2026,25.11.2026 15:16,"-95,00 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+Kartenzahlung,23.11.2026,21.11.2026 12:57,"-14,61 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Lastschrift,20.11.2026,,"-2,99 €",Wolkenspeicher Beispiel UG,DE00999900000000000099,TESTDEFFXXX,Speicherplan 100 GB 11/2026,,9876543210,Girokonto,Kommunikation,Internet,
+SEPA-Lastschrift,20.11.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE00888800000000000088,TESTDEFFXXX,Rechnung 11/2026 Kundennr. 55443322,,9876543210,Girokonto,Kommunikation,Mobilfunk,
+Kartenzahlung,19.11.2026,17.11.2026 20:36,"-9,06 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
+Kartenzahlung,17.11.2026,16.11.2026 16:28,"-25,80 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
+SEPA-Überweisung,16.11.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,

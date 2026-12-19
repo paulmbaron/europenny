@@ -1,0 +1,21 @@
+dry run: nothing was written
+source: csv sample.csv, sha256 8bd8a190ce77, profile c24
+account ending 3210: read 8, refused 0, pending not stored 0, already stored 0, stored under another form 0, stored from a statement 0, new 8, held 0, late bookings 0
+date range: 2026-11-16 to 2026-11-30
+overlap:
+  account ending 3210: nothing stored yet for this account
+file lacks: nothing
+possible twins: none
+firmness:
+  export, account ending 3210, 2026-11-16 to 2026-11-30 (the last day may be partial)
+notes: none
+outcome: would be stored
+profile c24 on sample.csv: 8 rows read, 0 refused
+debits: 7, sum -327.45 EUR; credits: 1, sum 3193.67 EUR
+  line 2: 2026-11-30 3193.67 (credit) transfer Musterwerk Technik GmbH | Lohn/Gehalt 11/2026 Personalnr. 4455
+    as in the file: SEPA-Überweisung,30.11.2026,,"3193,67 €",Musterwerk Technik GmbH,****0011,TESTDEFFXXX,Lohn/Gehalt 11/2026 Personalnr. 4455,,****3210,Girokonto,Einkommen,Gehalt,
+  line 3: 2026-11-26 -95.00 (debit) card BEISPIELMARKT MUSTERSTADT | 
+    as in the file: Kartenzahlung,26.11.2026,25.11.2026 15:16,"-95,00 €",BEISPIELMARKT MUSTERSTADT,,,,,****3210,Girokonto,Lebensmittel,Supermarkt,
+  line 4: 2026-11-23 -14.61 (debit) card BEISPIELMARKT MUSTERSTADT | 
+    as in the file: Kartenzahlung,23.11.2026,21.11.2026 12:57,"-14,61 €",BEISPIELMARKT MUSTERSTADT,,,,,****3210,Girokonto,Lebensmittel,Supermarkt,
+verdict: the profile reads the whole file; the import would store it

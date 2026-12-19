@@ -2,10 +2,12 @@
 //!
 //! A profile names the delimiter, quote character, BOM handling, the header
 //! names of the columns europenny reads, the date pattern and the amount format.
-//! One profile, `c24`, is embedded in the binary; others load from a file.
+//! No bank is part of the core: profiles are data, stored in the data folder
+//! (`<data>/_europenny/profiles/<name>.toml`, see `profile_store.rs`); the
+//! repository's `profiles/` folder holds contributed examples.
 //!
 //! ```toml
-//! name = "c24"
+//! name = "musterbank-west"
 //! delimiter = ","
 //! quote = '"'
 //! strip_bom = true
@@ -23,21 +25,25 @@
 //! sign = "negative_is_debit"     # or "positive_is_debit"
 //!
 //! [columns]                      # header names; only the first three are required
-//! booking_date = "Buchungsdatum"
+//! booking_date = "Datum"
 //! amount = "Betrag"
-//! payee = "Zahlungsempfänger"
+//! payee = "Gegenseite"
 //! iban = "IBAN"
-//! purpose = "Verwendungszweck"
-//! kind = "Transaktionstyp"
-//! account_id = "Kontonummer"
-//! account_name = "Kontoname"
-//! category = "Kategorie"
-//! subcategory = "Unterkategorie"
-//! card_time = "Karteneinsatz"
+//! purpose = "Zweck"
+//! kind = "Vorgang"
+//! account_id = "Konto"
+//! account_name = "Kontobezeichnung"
+//! category = "Rubrik"
+//! subcategory = "Unterrubrik"
+//! card_time = "Kartenzeit"
 //!
 //! [kinds]                        # bank label to kind; unmapped labels become "other"
 //! "SEPA-Lastschrift" = "direct_debit"
 //! ```
+//!
+//! Optional, with a core default: `status_column` and `pending_values`
+//! (rows not yet booked, never stored) and `redate_days` (how many days a
+//! pending booking may move when it is booked, with the same payee; 7).
 //!
 //! Kinds and what they mean for analysis:
 //!
@@ -54,13 +60,8 @@
 //! | `returned_debit` | a direct debit that bounced | never; a `returned_debit` finding | - |
 //! | `other` | unmapped label | yes, never alert-grade | unknown |
 //!
-//! The built-in `c24` profile maps all eleven labels of that export:
-//! `Kartenzahlung`, `Online-Kartenzahlung` (card), `SEPA-Lastschrift`,
-//! `Abbuchung` (direct debit), `SEPA-Überweisung`, `Echtzeit-Überweisung`
-//! (transfer), `Gutschrift` (credit), `Rückerstattung` (refund),
-//! `Zinszahlung` (interest), `Bargeldabhebung` (cash) and
-//! `Lastschriftrückgabe` (returned debit). An import lists the labels it did
-//! not know, with row counts, so a profile can be extended.
+//! An import lists the labels a profile did not map, with row counts, so a
+//! profile can be extended.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -73,10 +74,8 @@ use crate::encoding::Encoding;
 use crate::error::{BankError, Result};
 use crate::model::TxKind;
 
-const C24_TOML: &str = include_str!("../profiles/c24.toml");
-
-/// Names of the profiles embedded in the binary.
-pub const BUILTIN_PROFILES: &[&str] = &["c24"];
+/// The default of [`Profile::redate_days`].
+pub const DEFAULT_REDATE_DAYS: i64 = 7;
 
 /// Header names of the columns europenny reads.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -150,8 +149,8 @@ pub struct Profile {
     pub skip_lines: usize,
     /// Date pattern built from `dd`, `mm`, `yyyy`, for example `dd.mm.yyyy`.
     pub date_format: String,
-    /// Currency of all amounts in the export.
-    #[serde(default = "default_currency")]
+    /// Currency of all amounts in the export (ISO code): required, the
+    /// core assumes no country.
     pub currency: String,
     /// Account used when the export has no account column or it is empty.
     #[serde(default)]
@@ -177,6 +176,19 @@ pub struct Profile {
     /// case-insensitively after trimming.
     #[serde(default)]
     pub pending_values: Vec<String>,
+    /// Days a pending booking may move when it is booked, with the same
+    /// normalised payee (a probable re-date is held, not stored twice);
+    /// [`DEFAULT_REDATE_DAYS`] when absent. A bank that books later can
+    /// say more, at most 31.
+    #[serde(default)]
+    pub redate_days: Option<i64>,
+    /// The session looked at the raw sample rows and confirmed the order
+    /// of day and month although the dates read swapped would be far
+    /// more plausible (days 1 to 12 of one month written month first):
+    /// without it `profile_write` and `profile-install` refuse such a
+    /// profile.
+    #[serde(default)]
+    pub date_order_confirmed: bool,
 }
 
 /// The order of the rows in an export.
@@ -209,10 +221,6 @@ fn default_quote() -> char {
 
 fn default_true() -> bool {
     true
-}
-
-fn default_currency() -> String {
-    "EUR".to_string()
 }
 
 impl Profile {
@@ -262,12 +270,9 @@ impl Profile {
         Profile::from_toml_str(&text)
     }
 
-    /// One of the embedded profiles, by name.
-    pub fn builtin(name: &str) -> Result<Profile> {
-        match name {
-            "c24" => Profile::from_toml_str(C24_TOML),
-            other => Err(BankError::UnknownProfile(other.to_string())),
-        }
+    /// [`Profile::redate_days`] or its default.
+    pub fn redate_window(&self) -> i64 {
+        self.redate_days.unwrap_or(DEFAULT_REDATE_DAYS)
     }
 
     /// Map the bank's type label to a kind; unknown or missing labels are `Other`.
@@ -279,6 +284,9 @@ impl Profile {
 
     fn validate(&self) -> Result<()> {
         let bad = |m: &str| Err(BankError::Profile(format!("{}: {m}", self.name)));
+        if self.redate_days.is_some_and(|d| !(0..=31).contains(&d)) {
+            return bad("redate_days is 0 to 31");
+        }
         if self.status_column.is_some() != !self.pending_values.is_empty()
             || self.pending_values.iter().any(|v| v.trim().is_empty())
         {
@@ -348,17 +356,18 @@ mod tests {
     use super::*;
     use crate::amount::SignConvention;
 
+    /// The invented fixture bank's profile (`fixtures/bank/profiles/`).
     #[test]
-    fn builtin_c24_loads() {
-        let p = Profile::builtin("c24").unwrap();
-        assert_eq!(p.name, "c24");
+    fn a_comma_separated_profile_loads() {
+        let p = crate::testutil::fixture_profile();
+        assert_eq!(p.name, "musterbank-west");
         assert_eq!(p.delimiter, ',');
         assert!(p.strip_bom);
         assert_eq!(p.date_format, "dd.mm.yyyy");
         assert_eq!(p.amount.decimal_separator, ',');
         assert_eq!(p.amount.thousands_separator, Some('.'));
         assert_eq!(p.amount.sign, SignConvention::NegativeIsDebit);
-        assert_eq!(p.columns.payee, "Zahlungsempfänger");
+        assert_eq!(p.columns.payee, "Gegenseite");
         for (label, kind) in [
             ("Kartenzahlung", TxKind::Card),
             ("Online-Kartenzahlung", TxKind::Card),
@@ -377,21 +386,29 @@ mod tests {
         assert_eq!(p.kinds.len(), 11);
         assert_eq!(p.kind_for(Some("Unbekannt")), TxKind::Other);
         assert_eq!(p.kind_for(None), TxKind::Other);
-        assert_eq!(BUILTIN_PROFILES, &["c24"]);
-    }
-
-    #[test]
-    fn unknown_builtin_is_an_error() {
-        assert!(matches!(
-            Profile::builtin("nobank"),
-            Err(BankError::UnknownProfile(_))
-        ));
+        assert_eq!(p.redate_window(), DEFAULT_REDATE_DAYS);
+        let later = MINIMAL.replace("date_format", "redate_days = 10\ndate_format");
+        assert_eq!(Profile::from_toml_str(&later).unwrap().redate_window(), 10);
+        let silly = MINIMAL.replace("date_format", "redate_days = 90\ndate_format");
+        assert!(Profile::from_toml_str(&silly).is_err());
+        assert!(
+            !Profile::from_toml_str(MINIMAL)
+                .unwrap()
+                .date_order_confirmed
+        );
+        let confirmed = MINIMAL.replace("date_format", "date_order_confirmed = true\ndate_format");
+        assert!(
+            Profile::from_toml_str(&confirmed)
+                .unwrap()
+                .date_order_confirmed
+        );
     }
 
     const MINIMAL: &str = r#"
         name = "mini"
         delimiter = ";"
         date_format = "yyyy-mm-dd"
+        currency = "EUR"
         default_account = "DE00300000000012345678"
         [amount]
         decimal_separator = "."
@@ -447,9 +464,9 @@ mod tests {
         );
         let e = Profile::from_toml_str(&four).unwrap_err().to_string();
         assert!(e.contains("contradicts the currency EUR"), "{e}");
-        let yen = MINIMAL.replace("date_format", "currency = \"JPY\"\n        date_format");
+        let yen = MINIMAL.replace("currency = \"EUR\"", "currency = \"JPY\"");
         assert_eq!(Profile::from_toml_str(&yen).unwrap().amount.minor_digits, 0);
-        let odd = MINIMAL.replace("date_format", "currency = \"XYZ\"\n        date_format");
+        let odd = MINIMAL.replace("currency = \"EUR\"", "currency = \"XYZ\"");
         assert!(Profile::from_toml_str(&odd).is_err());
         let said = odd.replace(
             "decimal_separator = \".\"",
@@ -459,6 +476,20 @@ mod tests {
             Profile::from_toml_str(&said).unwrap().amount.minor_digits,
             1
         );
+    }
+
+    /// Review of item 8: the core assumes no country; a profile states
+    /// its currency and decimal separator, and the error names the field.
+    #[test]
+    fn currency_and_decimal_separator_are_required() {
+        let e = Profile::from_toml_str(&MINIMAL.replace("currency = \"EUR\"", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("missing field `currency`"), "{e}");
+        let e = Profile::from_toml_str(&MINIMAL.replace("decimal_separator = \".\"", ""))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("missing field `decimal_separator`"), "{e}");
     }
 
     #[test]

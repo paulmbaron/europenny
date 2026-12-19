@@ -11,7 +11,7 @@
 //! ```no_run
 //! use europenny_bank::{FindingsConfig, Profile, Store, Date, findings, parse_csv};
 //! # fn main() -> Result<(), europenny_bank::BankError> {
-//! let profile = Profile::builtin("c24")?;
+//! let profile = Profile::load(std::path::Path::new("profile.toml"))?;
 //! let bytes = std::fs::read("export.csv").map_err(|source| europenny_bank::BankError::Io {
 //!     path: "export.csv".into(),
 //!     source,
@@ -46,6 +46,7 @@ mod profile_check;
 mod profile_store;
 mod query;
 mod recurring;
+mod report;
 mod running;
 mod statement;
 mod store;
@@ -75,20 +76,27 @@ pub use matching::{account_resembles, default_account_problem};
 pub use model::{Direction, ParsedRow, Transaction, TxKind};
 pub use normalize::{normalize_iban, normalize_payee};
 pub use probe::{DelimiterCandidate, PROBE_LINE_CHARS, PROBE_LINES, Probe, mask_numbers, probe};
-pub use profile::{BUILTIN_PROFILES, Columns, Profile, RowOrder};
+pub use profile::{Columns, DEFAULT_REDATE_DAYS, Profile, RowOrder};
 pub use profile_check::{
-    AccountCount, DateCheck, ProfileCheck, SampleRow, check_profile, check_profile_as_of,
-    date_check,
+    AccountCount, DateCheck, ProfileCheck, SampleRow, check_profile, date_check,
 };
 pub use profile_store::{
-    EUROPENNY_DIR, MAX_PROFILE_NAME, PROFILES_DIR, ProfileOutcome, ProfileSource, ProfileWritten,
-    check_profile_text, named_profile, profile_name_problem, stored_profile_path,
-    stored_profile_rel, stored_profiles, temp_profile_name, write_profile,
+    EUROPENNY_DIR, FOLDER_EXPECTED, FOLDER_PROFILE, FOLDER_SAMPLE_STEM, MAX_PROFILE_NAME,
+    PROFILES_DIR, ProfileFolder, ProfileOutcome, ProfileWritten, check_profile_text,
+    linked_folder_file, named_profile, profile_folder_files, profile_name_problem,
+    profile_write_plan, stored_profile_path, stored_profile_rel, stored_profiles,
+    temp_profile_name, write_profile,
 };
 pub use query::{CounterpartyQuery, CounterpartyReport, DirectionTotal, counterparty_report};
 pub use recurring::{
     AmountKind, Cadence, Candidate, Detection, Initiator, MIN_OCCURRENCES, MatchQuality,
     Occurrence, ScheduleChange, Series, SeriesClass, SeriesMatch, counterparty_key, detect_series,
+};
+pub use report::{
+    AccountReport, CsvDryRun, DateRange, Field, HeldCount, LACKS_SHOWN, NOT_APPLICABLE, Outcome,
+    ReadCounts, ReportSource, SourceReport, StatementDryRun, csv_dry_run, csv_report,
+    import_log_detail, read_refusal, render_report, statement_check_report, statement_dry_run,
+    statement_report,
 };
 pub use running::{BalanceBreak, BalanceStretch, RunningBalance, check_running_balance};
 pub use statement::{
@@ -97,7 +105,9 @@ pub use statement::{
     check_statement, parse_statement_draft, source_path_problem,
 };
 pub use store::{
-    AccountStatus, BankStatus, BookingDetail, BookingSource, HeldAccepted, HeldRow, ImportPlan,
-    ImportRecord, ImportReport, Overlap, OverlapState, RetiredBooking, SCHEMA_VERSION,
-    StatementWritten, Store, backup_name, broken_proof_text, held_line, upgrade_note_text,
+    AccountStatus, AccountTally, BankStatus, BookingDetail, BookingSource, DRY_RUN_COPY_LIMIT,
+    HeldAccepted, HeldRow, ImportRecord, ImportReport, LegacyStretch, Overlap, OverlapState,
+    ReadImport, RetiredBooking, SCHEMA_VERSION, StatementWritten, Store, Twin, backup_name,
+    broken_proof_text, copy_size_problem, held_class, held_line, legacy_stretches,
+    upgrade_note_text,
 };
