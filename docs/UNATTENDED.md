@@ -2,7 +2,7 @@
 
 A session runs on a schedule (overnight, say) with nobody to ask. It files what it can, leaves the rest, and ends with a digest the person reads later. europenny does the moving, checking and logging; the session reads the documents.
 
-The session is started against a server with the unattended profile (`europenny mcp serve --data <data-dir> --profile unattended`, see "Running it"). That profile, not the prompt, is what keeps the run within bounds: `sheet_review`, `finding_state`, `account_closed` and `intake_recover` are not offered and are refused by name, the digest's `mark_read` is refused, and `sheet_write` stops after 20 sheets per server run. The hard rules below say the same to the session, so it does not try.
+The session is started against a server with the unattended profile (`europenny mcp serve --data <data-dir> --profile unattended`, see "Running it"). That profile, not the prompt, is what keeps the run within bounds: `sheet_review`, `finding_state`, `account_closed`, `intake_recover`, `profile_write` and `decision_confirm` are not offered and are refused by name, the digest's `mark_read` is refused, `sheet_write` stops after 20 sheets per server run and `index_write` after 400 entries. The hard rules below say the same to the session, so it does not try.
 
 ## Hard rules for the session
 
@@ -44,7 +44,7 @@ A dedicated, initially empty folder is the intended drop folder; `--create` crea
 
 It refuses network and device paths, drive roots, the profiles folder and profile roots, the well-known folders directly in a profile root (Desktop, Documents, Downloads, Pictures, Music, Videos and the like) and sync roots there (OneDrive, Dropbox, iCloud, Google Drive; a dedicated subfolder below one is fine), the Windows, Program Files, ProgramData and AppData trees and the other system folders on any drive (Windows.old, Recovery, $Recycle.Bin, System Volume Information, $WinREAgent, PerfLogs, Boot, EFI), the data folder and anything containing or contained in it, a repository working tree, and a folder that is or lies under a link or junction. It lists what a pull would take from the folder now, writes the marker `.europenny-drop` into it and adds the folder with the marker's token to `<data>/_europenny/europenny.toml`. Every pull checks the marker against the configuration again; a folder without it is refused. There is no MCP tool for this.
 
-Check what a pull would do before the first run: `europenny intake pull --data <data-dir> --dry-run`. A first pull of more than 50 files needs `--max-files N` on the command line.
+Check what a pull would do before the first run: `europenny intake pull --data <data-dir> --dry-run`. A first pull of more than 50 files needs `--max-files N` on the command line. The limits live in `[intake]` of `<data>/_europenny/europenny.toml`: `max_files` (default 50) and `max_placeholders` (cloud placeholders downloaded per run, default 25); an old `drop_folders = [...]` list there is refused with the hint to run `drop-init`.
 
 ## What stays manual
 
@@ -65,8 +65,8 @@ europenny mcp serve --data <data-dir> --profile unattended [--run-limit 20]
 
 | Profile | Offers |
 |---|---|
-| `full` (default) | every tool |
-| `read-only` (also `--read-only`) | overview, subjects, subject, search, deadlines, findings, recurring, counterparty, inbox, intake_guide, subject_suggest, sheet_check, digest without `mark_read` |
-| `unattended` | the read-only set plus `sheet_write` (at most `--run-limit` sheets per server run, default 20, then "run limit reached"), `inbox_pull` and `inbox_note`; never `sheet_review`, `finding_state`, `account_closed` or `intake_recover`; the digest without `mark_read` |
+| `full` (default) | every tool that is offered at all (41; five statement tools are held back in every profile, `docs/STATEMENTS.md`) |
+| `read-only` (also `--read-only`) | overview, subjects, subject, search, deadlines, findings, recurring, counterparty, files; inbox, intake_guide, subject_suggest, sheet_check; statement_guide, statement_probe, profile_check, bank_status; session_queue, session_digest, decisions, session_guide, projects, project; the digest without `mark_read`; index_todo as a report only (no stamp refreshed, no file read) |
+| `unattended` | the read-only set, with index_todo in full, plus `sheet_write` (at most `--run-limit` sheets per server run, default 20, then "run limit reached"), `inbox_pull`, `inbox_note`, index_guide, index_stat, index_check, `index_write` (at most 400 entries per server run), `bank_import` (with an installed profile only), `session_note` and `project_set` (creates with evidence and fills empty fields; no parking, finishing or reopening); never `sheet_review`, `finding_state`, `account_closed`, `intake_recover`, `profile_write` or `decision_confirm`; the digest without `mark_read` |
 
-A tool outside the profile is missing from the tool list and refused by name if called anyway; nothing is changed. The person's review and the digest mark happen later in a session with the full profile, or on the command line.
+The table in the code is `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`; where this table and that one differ, the code is right. A tool outside the profile is missing from the tool list and refused by name if called anyway; nothing is changed. The person's review and the digest mark happen later in a session with the full profile, or on the command line.

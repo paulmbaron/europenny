@@ -1,6 +1,6 @@
 # The persona: roles first
 
-Status: design, 2026-12-18. It sits on top of the index (`docs/INDEX.md`) and the fact sheets. Milestones P1 and P2 at the end.
+Status: design only, 2026-12-18. None of it is built: there is no `persona` file format, no persona tool or command, and the packs (`crates/europenny-facts/packs/`) hold vocabulary, not roles. What exists underneath is the index (`docs/INDEX.md`), the fact sheets, the bank series and, for decisions and projects, the session records (`docs/SESSIONS.md`). Installation is the plugin of `docs/SETUP.md`; there is no `setup` command. Milestones P1 and P2 at the end.
 
 ## Why
 The most useful tool can be traced to simple basics about the person. Someone who rents has a lease and a rent that leaves the account every month; someone who works has an employer, a contract and a payslip. A good personal assistant starts there and lets everything else hang off it.
@@ -97,7 +97,7 @@ Templates are wrong at the edges (a graduated rent, employee shares, a dormant p
 
 The part that is in every chat says who the person is and holds no follow-ups. A single page was corrected after one day of use: someone doing tax research does not want to be reminded of job follow-ups. So the persona is cut in two. The overview (brief and role lines) is everywhere. Everything that asks something of the person (open papers, open questions, points worth raising, records to repair) belongs to a role, each role belongs to an area (a vault, or a named area outside the vaults), and it is shown only when that area is the topic: on the role card, on the cards of the role's subjects, and in `overview` called with `area`. `overview` without `area` lists deadlines as before, because a date is a fact about the calendar; it lists no follow-ups.
 
-A tool that has to be called is a tool that is sometimes not called, so the brief must not depend on a call. The server composes its instructions at start from the persona: the brief and one line per active role, names of roles and counterparties only, no amounts, capped at 1,500 characters. A client loads server instructions into every chat in which the server is connected, so the top-level idea of the person is there before the first message. `setup` also writes the same block, between markers it owns, into the person's standing instructions file when they agree, for chats in which the server is not connected. Amounts, dates and what is live stay behind `overview`, which reads them fresh.
+A tool that has to be called is a tool that is sometimes not called, so the brief must not depend on a call. The server composes its instructions at start from the persona: the brief and one line per active role, names of roles and counterparties only, no amounts, capped at 1,500 characters. A client loads server instructions into every chat in which the server is connected, so the top-level idea of the person is there before the first message. The installation would also write the same block, between markers it owns, into the person's standing instructions file when they agree, for chats in which the server is not connected. Amounts, dates and what is live stay behind `overview`, which reads them fresh.
 
 **3. Natural flow.** The role card (`persona` with `role`) carries at most two "worth raising" lines, chosen by rule: an expected paper in state `open` whose usual month is now or whose absence blocks a live deadline, a stale or differing record on the role's subject, a deadline inside the window. The engagement rules are part of the server instructions and the skill:
 - raise at most one such point in a conversation, and only when its area is the topic; a point from another area is never raised, however timely, unless the person asks what is open;
@@ -125,4 +125,4 @@ Case 8, for the architecture file: a session told the person a paper was not on 
 | | Contents | Crates |
 |---|---|---|
 | P1 | Persona model, check, write, `expectation_set`; roles and papers in the packs; `persona_propose`; `persona` and the persona block of `overview` | facts, intake, bank, mcp, cli |
-| P2 | Onboarding in the skill and in `setup` (roles first, then the hunt), the onboarding places, the engagement rules in the server instructions | cli, mcp, skills, docs |
+| P2 | Onboarding in the skill and the plugin (roles first, then the hunt), the onboarding places, the engagement rules in the server instructions | cli, mcp, skills, docs |

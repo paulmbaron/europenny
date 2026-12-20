@@ -6,10 +6,10 @@ A local-first personal advisor backend. It reads a person's paperwork once (mail
 The first user is one person in Germany. The design keeps the plumbing general and puts country knowledge into packs.
 
 ## Principles
-1. **Contribution must cost nothing.** A photo sent from the phone or a granted mailbox is the whole effort. Nobody learns a schema.
+1. **Contribution must cost nothing.** A photo sent from the phone or a file dropped into a folder is the whole effort. Nobody learns a schema.
 2. **Facts carry their source.** Every fact names its evidence and a level: `document` (read from the document), `user` (stated by the person), `estimate` (calculated or inferred). A higher level beats a lower one.
-3. **Contradictions are surfaced, never accumulated.** Two documents that disagree stop the intake until one supersedes the other or the person decides.
-4. **The bank is ground truth for money.** Extracted amounts are cross-checked against bookings. A fact that matches a booking is trusted more.
+3. **Contradictions are surfaced, never accumulated.** Two documents that disagree are reported when the second is filed (the write goes through and says so) and stay an open conflict on the subject until one supersedes the other or the person decides.
+4. **The bank is ground truth for money.** Extracted amounts are cross-checked against bookings, and the subject card says whether a payment fact agrees with what was booked.
 5. **Rules in the tool, understanding in the session.** The tool works by rule and makes no model call. Reading a document, extracting from it and advising are the work of the AI session that drives the tool; the tool checks and keeps what the session hands over.
 6. **Tight context.** The advising session pulls a subject card of a few hundred tokens, not documents.
 7. **Local-first, private by default.** Data stays in the person's own folder. This repository never holds personal data.
@@ -17,15 +17,15 @@ The first user is one person in Germany. The design keeps the plumbing general a
 ## Layers
 | Layer | Holds | Notes |
 |---|---|---|
-| Sources | Connectors: inbox folder (photos, PDFs), bank CSV profiles, mail (IMAP, Microsoft Graph, Gmail) | Photo intake is first-class: in Germany much of the paperwork arrives on paper |
+| Sources | Inbox folder (photos, PDFs, saved mails), drop folders pulled into it, bank CSV through profiles | Photo intake is first-class: in Germany much of the paperwork arrives on paper. Mail connectors are not built |
 | Evidence | One immutable record per source item: content hash, kind, origin, date, pointer to the original | Originals are never modified |
 | Facts | `subject.key = value` with unit, level and evidence pointer | Stored as fact sheets: markdown with YAML frontmatter, one per document, reviewable in git |
-| Persona | The person's roles (tenant, employee, car lessee, ...), the subjects under each role and the papers a person in that role normally holds, each with a state | The frame a session starts from; it stores no facts of its own. See `docs/PERSONA.md` |
+| Persona | The person's roles (tenant, employee, car lessee, ...), the subjects under each role and the papers a person in that role normally holds, each with a state | The frame a session starts from; it stores no facts of its own. Design only, not built: `docs/PERSONA.md` |
 | Index | One entry per file or folder that is not a fact sheet: what it is, its subjects, the facts and deadlines it states, bound to the file by a hash | The first place a session asks; see `docs/INDEX.md`. Checked facts beat indexed ones |
 | Subjects | A relationship or affair: employer, lease, insurance policy, subscription, utility, bank account, tax year | The subject card is what the session reads |
-| Books | Normalized bank transactions, recurring series, findings; Beancount export for rustledger | Derived store in SQLite; the booking, coverage and import report: `docs/MONEY.md` |
-| Access | CLI and an MCP server | Tools: list subjects, get subject card, search evidence, deadlines, open items, transactions |
-| Packs | Country knowledge: document types, deadline rules, tax categories | German pack first |
+| Books | Normalized bank transactions, recurring series, findings | Derived store in SQLite; the booking, coverage and import report: `docs/MONEY.md`. An export as a Beancount or hledger journal is an option kept open (`docs/PRIOR-ART.md`), not built |
+| Access | CLI and an MCP server | Tools: overview, subjects, subject card, search, deadlines, findings, bookings by counterparty, intake, index, sessions; which a server offers depends on its profile (`crates/europenny-mcp/src/tools.rs`, `PROFILE_TABLE`) |
+| Packs | Country knowledge | Built as vocabulary only: standard subject types, document types and fact keys with aliases, `crates/europenny-facts/packs/core.toml` and `de.toml` (German terms). Deadline rules, tax categories and roles are not built |
 
 ## Who does what
 | Who | Job |
@@ -60,14 +60,14 @@ The tool holds no model provider and no key. A scheduled run without a person is
 ## Crates
 | Crate | Milestone | Job |
 |---|---|---|
-| `europenny-facts` | M1 | Parse and validate fact sheets, find contradictions, list deadlines |
+| `europenny-facts` | M1 | Parse and validate fact sheets, find contradictions, list deadlines; the vocabulary packs; index entries |
 | `europenny-bank` | M1 | Import bank CSV through profiles and statement booking lists into one booking template with one import report (`docs/MONEY.md`; no bank in the core), store transactions, detect recurring series, produce findings |
 | `europenny-cli` | M1 | The `europenny` binary |
-| `europenny-mcp` | M2 | MCP server over facts, subjects and books |
+| `europenny-mcp` | M2 | MCP server over facts, subjects, books, intake, index and sessions; the subject card and the bank cross-check; search |
 | `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; an unattended run is a headless session against the unattended profile |
 | `europenny-sessions` | D1 | Register chat sessions (hook spool, sweep), read transcripts line by line, check and store session notes; decisions with quotes, proposals, area logs (`docs/SESSIONS.md`) |
-| `europenny-mail` | later, if needed | Mail connectors that drop attachments into the inbox and sort out noise by rule (sender, headers). Not built; decided when a user needs it |
-| `europenny-pack-de` | M4 | German pack |
+
+Not crates: mail connectors (attachments into the inbox, noise sorted out by rule) are not built and are decided when a user needs them. The German pack is not a crate of its own; its vocabulary is `crates/europenny-facts/packs/de.toml`, compiled into `europenny-facts`.
 
 ## Acceptance cases
 The yardstick while building: would this have helped the first user? Each case below stands for a kind of situation in which a real person was let down, told here in generic form, and must be caught by the tool.

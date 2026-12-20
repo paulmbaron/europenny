@@ -1,0 +1,69 @@
+# Design decisions
+
+The decisions that shape europenny, each with the alternative that was on the table, the reason, and what it costs. The principles they serve are in `docs/VISION.md`; the lessons they came from are in `docs/ARCHITECTURE.md`.
+
+## No model and no network inside the tool
+**Instead of:** a store that extracts, deduplicates and resolves contradictions with a model, as Graphiti and mem0 do (`docs/PRIOR-ART.md`, section 3).
+**Why:** whichever model drives the session, the folder must stay consistent. A rule can be tested and gives the same answer twice; a model call inside the tool would need a key, a provider and the network, and its mistakes could not be told from the session's. So the session reads and understands, the tool checks and keeps.
+**Cost:** the tool cannot read a document. A fact at level `document` is the session's claim about the paper; europenny checks it against other sheets, the bank, the hash of the original and, for a PDF, the page count, never against the words on the page.
+
+## Fact sheets as markdown files; SQLite only for bank bookings
+**Instead of:** one database for everything, or a graph database.
+**Why:** what the person owns (sheets, index entries, decisions, projects) must stay readable without the tool and versioned with git. Bookings, coverage and held rows are the tool's working state: nobody reads them as text, and SQLite gives transactions, schema migrations and read-only opening for free.
+**Cost:** the tool has to make file writes safe itself: the write lock, a new file renamed into place, the run log. An analytical database was also considered and left out: it would not replace the bank rules, and it would add a large native build.
+
+## Money as integer minor units
+**Instead of:** floating point, or amounts kept as text.
+**Why:** a contract and its booking are compared to the cent, and a booking's id is a hash over its fields. Bookings hold `i64` minor units with a currency code; values on fact sheets are exact decimals. Floats appear only in search scores.
+**Cost:** every source has to state its currency and decimal separator; a profile without them is refused. A fact with more than two decimals is not compared with the bank.
+
+## MISMATCH only under a strict rule
+**Instead of:** the first version, which printed `MISMATCH` whenever a fact and a booking differed.
+**Why:** a session repeats a tool result as fact, and bank payee names rarely equal the letterhead. An equal amount is evidence for a link; an unequal amount is a claim only when the link is unambiguous: equal payee name or IBAN, and this subject the only candidate. Everything else reads `differs`, `possible match` or `not compared`, with the reason (`crates/europenny-mcp/src/card.rs`).
+**Cost:** some real differences are reported only as leads, and a payee the bank abbreviates is linked only through reference numbers in the purpose. A missed check is cheap; a false one is not.
+
+## Filing all or nothing, with a manifest and an OS lock
+**Instead of:** copy the originals, then write the sheet, and clean up by hand after a failure; a lock file with a process id.
+**Why:** the caller is a model and may be careless or killed. The write plans everything first, records a manifest, stages the inbox files, copies and hashes, and commits; recovery touches only what a manifest lists. The lock is held by the operating system (`File::try_lock`), so a killed process never leaves a stale lock. Review passes found what tests had not: bytes appended during a write and a stale lock after a kill.
+**Cost:** a staging folder, a manifest format and a recovery path to maintain, and Rust 1.89 or newer. A crash at some points leaves a leftover (an empty reserved target, staged copies); the next write runs recovery first and repairs it from the manifest.
+
+## About forty MCP tools, not five
+**Instead of:** a few general tools such as read, write and query.
+**Why:** each tool is one row of `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`, classed for the read-only and the unattended profile. Splitting check from write lets a profile offer the check without the write: read-only offers `sheet_check` and `profile_check` but not `sheet_write` or `profile_write`; unattended offers `profile_check` but never `profile_write`. A general write tool could not be split that way. The code has 46 tools; five are held back and listed by no profile, so a session sees at most 41.
+**Cost:** a large surface for a session to learn. The server instructions and the guide tools (`intake_guide`, `index_guide`, `statement_guide`, `session_guide`) carry it, and the tool list itself costs context in every chat.
+
+## Profiles enforced by the server, not by instructions
+**Instead of:** telling an unattended session in its prompt what not to do.
+**Why:** a test run once moved real files through a path check everyone thought was safe. Instructions are not a boundary either. A tool the profile does not offer is missing from the tool list and refused by name if called; the writing arguments of a tool offered for reading only (the digest's `mark_read`) are refused too.
+**Cost:** three fixed profiles, not a policy language. The hard rules in `docs/UNATTENDED.md` still repeat what the server enforces, so the session does not try.
+
+## Approval is bound to what was shown
+**Instead of:** "review all clean sheets" and "mark the digest read" acting on the state at the moment of the call.
+**Why:** an unattended run may file a sheet a minute after the person read the digest. Bulk review and mark-read take the cut-off printed in the digest the person saw, with a hash over the listed sheets; anything filed later, or changed since, is not approved.
+**Cost:** the person (or the session for them) has to pass the cut-off back.
+
+## Decisions recorded only with a checked quote
+**Instead of:** the session summarising what was decided, or a second model watching the chat.
+**Why:** the assistant's text is never a source. A record needs whole sentences of a message the person typed, checked against the transcript at its position; a question is never a decision. The sentences around the quote are stored, and every new record is listed in the next digest for the person to reject (`docs/SESSIONS.md`).
+**Cost:** rules on text cannot see irony, reported speech or a condition in the next sentence; the digest is the net. Doubtful cases become proposals that wait for the person. The transcript format belongs to the client and may change.
+
+## Keyword search with in-house ranking, no embedding index
+**Instead of:** an embedding index or a vector database.
+**Why:** embeddings would put a model into the tool, and nothing so far needed one. Search is keyword search over sheets, index entries, bookings, decisions and archived chat words, ranked by BM25 written in the crate (`crates/europenny-mcp/src/rank.rs`): deterministic, umlauts folded, and a query word of five or more letters matches the start of a German compound.
+**Cost:** synonyms and other languages are missed ("Umzug" does not find "relocation"). The session has to try the words a document would use.
+
+## Bank formats as data, outside the core
+**Instead of:** a parser per bank compiled into the tool, which is how it started: one bank's CSV layout was built in.
+**Why:** the next person has another bank. A profile is a TOML file; a session can probe a new export, draft a profile and dry-run it before anything is stored, and every source gives the same import report (`docs/MONEY.md`). Contributed profiles live in `profiles/` with a synthetic sample and its expected output.
+**Cost:** one contributed profile ships. A new bank costs a session some work once. Statements read from PDF or paper are built and tested but held back until balance anchors make them checkable (`docs/STATEMENTS.md`).
+
+## A project needs two sessions or the person's word
+**Instead of:** letting a session create a project whenever a topic looks large.
+**Why:** a list of projects that a session fills on a hunch is noise. A project is created only with decision records from two different sessions, or a checked quote in which the person calls it a project. The first version compared against a session id the caller supplied, so a session could vouch for itself; now only ids the tool stamped count.
+**Cost:** an undertaking mentioned once is noted in its area and waits. Synonyms between project names are not caught.
+
+## What was built and removed again
+- **A tamper check and an undo,** built because reviewers asked. The next review found faults of their own, a false alarm after a crash among them. Removed; a separate reviewer now reads each round only for what can be left out (`docs/BUILD-METHOD.md`).
+- **The compiled-in bank profile,** replaced by installed profiles and `profile-install`.
+- **A path comparison as the drop folder's safety boundary,** replaced by an opt-in marker written on disk after a network alias of a local folder passed the comparison.
+- **A one-time renumbering of archived chats,** replaced by a sweep that archives again any session an older parser version took in.

@@ -1,6 +1,6 @@
 # The index: a first layer over every knowledge file
 
-Status: design, 2026-12-18; I1 (entries, stat, check, write, todo, prune report, guide) and I2 (reading: card, `files`, search, deadlines, overview) implemented, except the `index_differs` finding of `facts check` (rule 4) and the bank cross-check of index payment facts (rule 6). Milestones I1 to I4 at the end. Where this file and the code disagree after a milestone lands, fix this file in the same commit.
+Status: design, 2026-12-18; I1 (entries, stat, check, write, todo, prune report, guide) and I2 (reading: card, `files`, search, deadlines, overview) implemented, except the `index_differs` finding of `facts check` (rule 4) and the bank cross-check of index payment facts (rule 6). I3 changed: there is no `setup` command (see "Setup for a new person"). Milestones I1 to I4 at the end. Where this file and the code disagree after a milestone lands, fix this file in the same commit.
 
 ## Why
 Fact sheets are checked and trustworthy, and there are few of them: a sheet costs a careful intake of one formal document. A person's knowledge mostly sits elsewhere: ledgers kept in prose, notes, drafts, research folders, PDFs and photos that were never taken in.
@@ -102,7 +102,7 @@ A first layer that cannot say how complete it is will not be trusted, so the cov
 
 `index_guide` (MCP) and `index guide` (CLI) give the procedure, the fields and one example in under 3,000 characters.
 
-The upkeep rule for sessions, stated in the server instructions and the skill: a session that creates or changes a knowledge file in the data folder writes or refreshes its entry before it ends, and a session that learns a durable fact puts it in the file where it belongs and refreshes that file's entry.
+The upkeep rule for sessions, stated in `index_guide` (the server instructions and the skill do not carry it yet): a session that creates or changes a knowledge file in the data folder writes or refreshes its entry before it ends, and a session that learns a durable fact puts it in the file where it belongs and refreshes that file's entry.
 
 ## Reading
 Every reading tool compares the entries it shows with their files (`EntryChecker`, one entry at a time) and marks each `current`, `stale`, `gone`, `out of scope` or `unchecked (<reason>)`; none of them writes. When the index cannot be read, the card, `deadlines`, `files`, `search` and `overview` say `index: not read: <reason>`, so an unreadable index never looks like an empty one. Every `search` and `deadlines` answer ends with a scope line (`docs/COVERAGE.md`): the files not indexed yet, the stale ones, entries whose file is gone, what the walk could not observe, for `search` where the bank data ends, and the sources not read in full by their `read` record (a folder entry counts as a pointer for its files; its deadlines are never complete; an entry or sheet without a record counts as not read). An empty answer says `not found`, `not covered`, `not read` or `unknown`, in the order of `docs/COVERAGE.md`, "Precedence". `index todo` lists the file entries without a reading record ("no reading record: N entries; refresh with index_write (stat, read, write)"); nothing rewrites them on its own.
@@ -122,14 +122,9 @@ Every reading tool compares the entries it shows with their files (`EntryChecker
 ## Setup for a new person
 What the first user has must be what the next user gets from the repository alone.
 
-- **Server instructions.** The `instructions` text every MCP client receives names the topics (contracts, leases, rent, insurance, memberships, subscriptions, bills, tax papers, bank bookings, deadlines, and any file in the data folder), says "ask europenny first, then open the file it points to", and carries the upkeep rule. A client with no skill and no standing instructions still behaves correctly.
-- **`europenny setup --data DIR [--user-alias NAME] [--root NAME ...] [--out DIR]`** prepares a data folder: it creates `_europenny/` and the inbox when missing and writes `europenny.toml` with the index roots when there is none (an existing file is never changed; the command prints the lines to add). It then writes the agent files to `--out` (default `<data>/_europenny/agent/`):
-  - `SKILL.md`, the skill from `skills/europenny/SKILL.md` with the data folder and repository paths filled in,
-  - `CLAUDE-snippet.md`, the lines for the person's standing instructions,
-  - `mcp.md`, the registration command for Claude Code and the JSON block for other MCP clients.
-  It ends by printing the three steps that remain for the person: copy the skill, add the snippet, register the server. It writes nothing outside the data folder and the `--out` folder.
-- **The skill** covers lookups ("ask europenny first"), intake, index upkeep, the first indexing run of an existing folder, and the weekly check, which now includes `index_todo`.
-- `README.md` gets a quick start built on `setup`.
+- **Server instructions.** The `instructions` text every MCP client receives (`INSTRUCTIONS` in `crates/europenny-mcp/src/tools.rs`) says what the data is, to answer from the tools instead of guessing, which tool to start with, that `[indexed: <file>]` marks an unchecked value and that `files` lists a folder's entries. The plan to name the topics, to say "ask europenny first, then open the file it points to" and to carry the index upkeep rule there is not done yet.
+- **Installation** is the binary on PATH plus the Claude Code plugin, which registers the server and brings the skill; `docs/SETUP.md` describes it. An earlier plan for a `europenny setup` command that writes the agent files into the data folder was dropped in favour of the plugin; there is no such command.
+- **The skill** (`skills/europenny/SKILL.md`) covers intake, the weekly check and the unattended inbox run; the index procedure comes from `index_guide`.
 
 ## Found in the same comparison
 Four faults in the tools, all fixed (checked against the code with I2):
@@ -141,12 +136,12 @@ Four faults in the tools, all fixed (checked against the code with I2):
 ## Acceptance
 Case 7, added to the architecture file: the eight questions (first debit and amount of a new lease, the result of a lease settlement, current pay terms, the ten largest recurring debits, the total paid to one insurer in a year, anything odd in the bookings, all insurance contracts with their yearly cost, deadlines of the next 30 days). With the index built, each must be answerable from europenny's tools alone, opening a file only where the tool pointed to it, with no deadline missing that a file holds, at no more than half the tokens of plain file search.
 
-Synthetic tests cover the mechanics: merge order, the stale mark after a file changes, folder coverage, the coverage counts, `index_differs`, budgets, refusal of out-of-scope paths.
+Synthetic tests cover the mechanics: merge order, the stale mark after a file changes, folder coverage, the coverage counts, the card's `differs` line, budgets, refusal of out-of-scope paths.
 
 ## Milestones
 | | Contents | Crates |
 |---|---|---|
 | I1 | Entry model, stat, check, write, todo, prune report, guide; CLI `index`; MCP `index_guide`, `index_todo`, `index_stat`, `index_check`, `index_write` | facts, intake, cli, mcp |
 | I2 | Reading: card merge, `files`, search, deadlines, overview; the four faults | mcp, facts, bank, cli |
-| I3 | `setup`, server instructions, skill, README | cli, mcp, skills, docs |
+| I3 | Server instructions, skill, README; installation through the plugin (`docs/SETUP.md`) instead of a `setup` command | mcp, skills, docs |
 | I4 | First indexing run on real data outside the repository; the eight questions again | none |

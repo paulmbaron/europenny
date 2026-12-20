@@ -1,92 +1,121 @@
 # europenny
 
-A local-first personal advisor backend, written in Rust. It turns your paperwork (mail, photographed letters, PDFs, bank exports) into checked facts with a known source and serves them to an AI session over MCP, so the session can act as your secretary and advisor without re-reading documents.
+Your AI assistant reads your paperwork. europenny makes sure what it writes down holds up.
 
-**Status:** early. Done: fact sheets with an integrity check and deadlines; a vocabulary of standard fact names with freeform always allowed; bank CSV import with recurring-payment detection and findings; an MCP server with compact subject cards and a bank cross-check; document intake with all-or-nothing filing and recovery; a drop folder pull, a run log, a digest and an unattended server profile (`docs/UNATTENDED.md`). Next: a card-statement import, mail, then an embedding index.
+A local MCP server and CLI in Rust, with no network access and no model inside. It keeps one person's contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is, and their bank bookings in a local SQLite store. The assistant reads the documents; europenny checks each draft against the person's other documents and the bank, binds it to the hashed originals, files it all or nothing, and answers "not covered" instead of "nothing found" when it cannot see.
 
-## Use
+## What it catches
+
+Everything below runs on the synthetic data in `fixtures/` (invented people, banks and amounts). From the repository root, with `europenny` on PATH:
+
 ```
-europenny facts check <data-dir> [--user-alias NAME]
-europenny facts subjects <data-dir>
-europenny facts card <data-dir> <subject>
-europenny facts deadlines <data-dir> --within 30
-europenny facts vocab [subject-type] [--data <data-dir>]
-
-europenny bank profile-install <repository>/profiles/<folder> --data <data-dir>
-europenny bank import <export.csv> --profile <name> --db <store.db>
-europenny bank recurring --db <store.db>
-europenny bank findings --db <store.db>
-europenny bank counterparty <text> --db <store.db>
-europenny bank answer <finding-id> <seen|explained|skip_once|not_applicable> --db <store.db> [--words "<what the person said>"]
-europenny bank close-account <last-4> --from YYYY-MM-DD --words "<what the person said>" --db <store.db>
-europenny bank reopen-account <last-4> --words "<what the person said>" --db <store.db>
-
-europenny intake list --data <data-dir>
-europenny intake suggest --data <data-dir> --counterparty "<sender>" [--ref <number>] [--db <store.db>]
-europenny intake check <draft.md|-> --data <data-dir> [--original eingang/<file> ...] [--db <store.db>]
-europenny intake write <draft.md|-> --data <data-dir> --original eingang/<file> ... [--max-original-mb 250]
-europenny intake recover --data <data-dir>
-europenny intake review <id> --data <data-dir> [--date YYYY-MM-DD | --undo]
-europenny intake review --all-clean --data <data-dir> --until <cut-off>
-europenny intake done <id> --data <data-dir> --date YYYY-MM-DD --what "<text>"
-europenny intake drop-init <folder> --data <data-dir> [--label <name>] [--create] [--adopt-existing]
-europenny intake pull --data <data-dir> [--from <drop-folder>] [--keep-duplicates] [--dry-run] [--max-files N]
-europenny intake note eingang/<file> "<why it could not be filed>" --data <data-dir>
-
-europenny index guide
-europenny index todo --data <data-dir> [--root <folder>] [--limit 40] [--verify]
-europenny index check <entry.md|-> --data <data-dir>
-europenny index write <entry.md|-> --data <data-dir>
-europenny index stat <path> --data <data-dir>
-europenny index prune --data <data-dir>
-
-europenny digest --data <data-dir> [--since last|YYYY-MM-DD] [--mark-read --until <cut-off>] [--db <store.db>]
-
-europenny mcp serve --data <data-dir> [--db <store.db>] [--profile full|read-only|unattended] [--run-limit 20] [--max-original-mb 250]
+demo=$(mktemp -d)
+cp -r fixtures/. "$demo" && cd "$demo"
+rm -r data/defekt       # sheets broken on purpose for the tests
+europenny bank import bank/musterbank-west-2025-10-to-2026-08.csv --profile bank/profiles/musterbank-west.toml --db data/_europenny/europenny.db
+europenny bank import bank/musterbank-west-2026-07-to-2026-11.csv --profile bank/profiles/musterbank-west.toml --db data/_europenny/europenny.db
 ```
-Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_europenny/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/europenny-mcp/README.md`, the intake in `crates/europenny-intake/README.md`. A drop folder for `pull` is set up only with `europenny intake drop-init`, which refuses system, profile, network and repository folders, writes a marker into the folder and adds it to `<data-dir>/_europenny/europenny.toml`; a pull refuses any folder without that marker; every writing command appends a line to `<data-dir>/_europenny/journal.jsonl`. The index (`docs/INDEX.md`) gives every knowledge file of the data folder that is not a fact sheet one entry under `<data-dir>/_europenny/index/`: what it is, its subjects, the facts and deadlines it states, bound to the file by a hash. A session takes the file's stamp with `index stat` (MCP `index_stat`) before reading it, drafts the entry with that stamp as `source_sha256`, and `index check` and `index write` (and the MCP tools `index_check`, `index_write`) check and write it; the file itself is only read. `index todo` says how much is covered, what is stale and what is left; `index prune` lists entries whose file is gone and never deletes anything; an orphan stays and is shown as gone. Which top-level folders are indexed is set with `[index] roots` and `exclude` in `<data-dir>/_europenny/europenny.toml` (default: every top-level folder except the inbox and hidden ones). The unattended inbox run (pull, file, digest, review only what the person approved, up to the cut-off of the digest they saw) runs against a server started with `--profile unattended` and is described in `docs/UNATTENDED.md`.
 
-## Configuration
-The data folder's settings live in `<data-dir>/_europenny/europenny.toml`; every table is optional.
+Each import prints one report: rows read and refused, the overlap with what is stored (the second file repeats two months of the first; 38 rows are recognised as already stored) and how firm the coverage is.
 
-```toml
-[index]
-roots = ["auto", "wohnen"]     # top-level folders indexed; default: all but the inbox and hidden ones
-exclude = ["auto/alt"]
+**A skipped payment and a trial that grew.**
 
-[person]
-alias = ["Anna"]               # names that stand for the `user` level in facts
-
-[sessions]
-roots = ["/home/me/.client/projects"]  # transcript roots the session tools read
-archive = true                 # the default: keep the person's typed messages in _europenny/sessions/raw/
 ```
-`[sessions] archive` is on by default: every registered session's typed messages are kept in `_europenny/sessions/raw/<id>.jsonl` (everything the person typed, secrets included; wrapped pastes only as their length; up to 900 characters of the assistant's text per turn, which can repeat part of a pasted document or a tool result), so that what was decided survives the client deleting old transcripts. The archive goes wherever the data folder goes, backups and version control included. `europenny session forget <id>` removes one session's copy; `archive = false` keeps none (`docs/SESSIONS.md`).
-`[person] alias` lists the names a sheet or index entry may write as a fact's `level` when the person said it (`level: Anna`); each counts as `user`. `--user-alias NAME` (on the `facts`, `intake` and `index` commands) overrides it for one run. Without the table only `user` is a person's level, and a misspelled level is a load issue that names this setting (`docs/SCHEMA.md`, "Fact"). Drop folders add their own entries with `intake drop-init`.
+$ europenny bank findings --db data/_europenny/europenny.db --as-of 2026-12-01
+Findings as of 2026-12-01: 4 (3 not shown: 3 in history; --all shows them)
+...
+481325e5  WARNING  missing_payment   Vermietung Lindenhof GbR: the monthly payment expected around 2026-09-02 was never booked; payments resumed on 2026-10-02. Checked on account Girokonto: exported, not balance-proven.
+316b4639  WARNING  amount_change     Streamflix Digital Ltd: the monthly payment changed from 0.99 EUR to 27.49 EUR on 2026-10-12.
+...
+```
 
-Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
+**A one-cent difference between two documents.** The leasing application says 512.41 a month, the confirmation 512.40. Both are read from a document, neither replaces the other, so the check stops and asks:
 
-## Why
-- Paperwork is read once and becomes a fact with a source and a confidence level.
-- Contradictions between documents are surfaced instead of piling up.
-- Bank bookings are the ground truth: missed payments, new recurring charges and price changes are reported.
-- The advising session stays cheap and focused: it pulls a short subject card, not the documents.
+```
+$ europenny facts check data
+error: [lease-4711] monthly_rate: 2026-03-02-beispiel-leasing-antrag (document 512.41 EUR) vs 2026-03-20-beispiel-leasing-bestaetigung (document 512.40 EUR) - different values; same level (document), no supersession; needs a decision
+...
+$ europenny facts card data lease-4711
+...
+  end_date = 2029-04-17 [document; 2026-03-20-beispiel-leasing-bestaetigung; 2026-03-20]
+  monthly_rate = 512.40 EUR [document; 2026-03-20-beispiel-leasing-bestaetigung; 2026-03-20; DISPUTED]
+      competing: monthly_rate = 512.41 EUR [document; 2026-03-02-beispiel-leasing-antrag]
+...
+```
 
-## Layout
-- `docs/ARCHITECTURE.md`: layers, tiers, milestones, acceptance cases
+The end date shows the other rule: the person's notes said 2029-04-16, the letter says 2029-04-17, and the document wins.
+
+**A contract against the bank.** The subject card an assistant gets over MCP compares payment facts with the booked amounts. One request by hand:
+
+```
+$ printf '%s\n' \
+  '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"demo","version":"0"}}}' \
+  '{"jsonrpc":"2.0","method":"notifications/initialized"}' \
+  '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subject","arguments":{"subject":"gym-beispiel-fitness","as_of":"2026-12-01"}}}' \
+  | europenny mcp serve --data data | tail -n 1
+```
+
+The reply's text field, line breaks restored:
+
+```
+gym-beispiel-fitness | Beispiel Fitness GmbH
+2025-09-20-beispiel-fitness-mitgliedschaft:
+  monthly_fee = 44.90 EUR
+  ...
+bank (bookings to 2026-11-30):
+  Beispiel Fitness GmbH: monthly -49.90 EUR, collected by the payee, last 2026-11-02, next 2026-12-01
+    MISMATCH: monthly_fee 44.90 on the card, booked 49.90 EUR
+scope: subject gym-beispiel-fitness: 1 sheet, 0 index entries; 1 source with no reading record ...
+```
+
+`MISMATCH` is printed only when the payee name or IBAN links the series to this one subject. The lease card in the same data says `similar payee, not linked: Beispiel Auto Leasing GmbH; not compared: monthly_rate` instead of guessing.
+
+**Deadlines, and what stands behind the answer.**
+
+```
+$ europenny facts deadlines data --as-of 2026-12-01
+deadlines as of 2026-12-01: 1 overdue, 3 due within 30 days
+2026-11-20 OVERDUE 11d [lease-4711] Early cancellation window closes - Decide on early return and write to Beispiel Leasing (sheet 2026-03-20-beispiel-leasing-bestaetigung)
+...
+scope: all areas: 9 sheets, 0 index entries; not looked at: 5 files not indexed yet; ... 1 source read in part (2026-11-30-beispiel-hausverwaltung-nebenkosten (page 1 of 2)), 7 sources with no reading record ...: their deadlines are not known
+```
+
+The scope line is the point: a deadline list that does not say what it did not read looks complete.
+
+## Quickstart
+
+1. Put `europenny` on PATH: a release download, or `cargo install --git https://github.com/pmb0ss/europenny europenny-cli` (Rust 1.89 or newer).
+2. In Claude Code: `claude plugin marketplace add pmb0ss/europenny`, then `claude plugin install europenny@europenny`, and name your data folder.
+
+Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
+
+## How it works
+
+- **The session reads, europenny files.** The assistant reads a photo or PDF and drafts a fact sheet. europenny checks the draft (schema, vocabulary, contradictions with the subject's other sheets, payment facts against the bank, the page count of a PDF against what the draft says was read), then moves the originals and writes the sheet all or nothing, under an OS file lock, with a manifest that recovery follows after a crash.
+- **Facts carry a source and a level.** `document` beats `user` (the person said so) beats `estimate`. Two different values at the same level are a conflict until a later sheet supersedes one or the person decides.
+- **The bank decides for money.** CSV exports come in through a profile per bank layout (TOML, data, not code). europenny finds recurring series and reports missed payments, price changes, new series, duplicates and returned debits, and says where the bank data ends instead of calling a payment missing that it cannot check.
+- **Decisions only with the person's words.** A decision read from a chat is recorded only with an exact quote of a message the person typed, checked against the transcript. To keep those words after the client deletes old transcripts, europenny archives what the person typed in every registered chat into the data folder, secrets included; `[sessions] archive = false` turns that off (`docs/SESSIONS.md`).
+- **Attended and unattended runs.** `europenny mcp serve --profile full|read-only|unattended` decides which tools the server offers at all. An overnight run gets no tool to approve sheets, answer findings or repair leftovers (`docs/UNATTENDED.md`).
+- **No model, no network.** The dependency tables of `crates/*/Cargo.toml` hold no HTTP client and no model SDK; the MCP server speaks over stdin and stdout only.
+
+## What it does not prove
+
+- A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
+- A new sheet stays unreviewed until the person approves it.
+- The persona layer in `docs/PERSONA.md` is a design. None of it is built.
+- One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).
+- Reading chats relies on the Claude Code transcript format, which is internal to the client and may change. A transcript the parser cannot read is reported, never skipped silently.
+
+## Read on
+
+- `docs/VISION.md`: what the tool is for and what it must never become
+- `docs/DECISIONS.md`: the design decisions, the alternatives, what they cost
+- `docs/ARCHITECTURE.md`: layers, crates, acceptance cases, lessons
 - `docs/SCHEMA.md`: the fact sheet format and the integrity rules
-- `crates/`: the Rust workspace
-- `skills/europenny/`: a Claude Code skill for intake and the weekly check
-- `fixtures/`: synthetic test data
+- `docs/SETUP.md`: installation and configuration
+- `docs/BUILD-METHOD.md`: how it was built with coder and reviewer agents
+- `docs/README.md`: every other document, with its status
 
-## Build
-```
-cargo build --release
-cargo test --workspace
-```
+Build and test: `cargo build --release`, `cargo test --workspace`.
 
-## Privacy
-This repository holds no personal data. Your documents live in your own data folder, which europenny reads locally.
-
-## License
-MIT
+This repository holds no personal data. Licence: MIT.
