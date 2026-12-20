@@ -1231,7 +1231,7 @@ mod tests {
             "2026-01-01-a-x",
             &[],
             &[
-                "{key: leasingrate, value: 635.11, unit: EUR, level: document}",
+                "{key: leasingrate, value: 512.41, unit: EUR, level: document}",
                 "{key: ends, value: 2027-01-16, level: user}",
             ],
         );
@@ -1240,7 +1240,7 @@ mod tests {
                 "2026-02-01-b-x",
                 &["2026-01-01-a-x"],
                 &[
-                    "{key: leasingrate, value: 635.10, unit: EUR, level: document, note: \"page 2\"}",
+                    "{key: leasingrate, value: 512.40, unit: EUR, level: document, note: \"page 2\"}",
                     "{key: ends, value: 2027-01-17, level: document}",
                 ],
             ),
@@ -1252,18 +1252,18 @@ mod tests {
         let rate = card.facts.iter().find(|f| f.key == "monthly_rate").unwrap();
         assert_eq!(rate.written_as.as_deref(), Some("leasingrate"));
         assert_eq!(rate.sheet, "2026-02-01-b-x");
-        assert_eq!(rate.value.to_string(), "635.10");
+        assert_eq!(rate.value.to_string(), "512.40");
         assert_eq!(rate.note.as_deref(), Some("page 2"));
         assert!(rate.reviewed && !rate.disputed);
         assert_eq!(rate.status, Some(Status::Open));
         assert_eq!(card.open_deadlines.len(), 1);
         assert_eq!(card.sheets.len(), 2);
         assert!(card.conflicts.is_empty() && card.issues.is_empty());
-        assert!(card.render_text().contains("monthly_rate = 635.10 EUR"));
+        assert!(card.render_text().contains("monthly_rate = 512.40 EUR"));
         assert!(card.render_text().contains("; written as leasingrate]"));
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
-        assert_eq!(json["facts"][1]["value"], "635.10");
+        assert_eq!(json["facts"][1]["value"], "512.40");
         assert!(matches!(
             fb.card("nope"),
             Err(FactsError::UnknownSubject(_))
@@ -1689,12 +1689,12 @@ mod tests {
         write(
             root,
             "a/akten/2026-01-01-x-one.md",
-            &sheet("2026-01-01-x-one", "rate_pm", "635.11"),
+            &sheet("2026-01-01-x-one", "rate_pm", "512.41"),
         );
         write(
             root,
             "a/akten/2026-02-01-x-two.md",
-            &sheet("2026-02-01-x-two", "monthly_rate", "635.10"),
+            &sheet("2026-02-01-x-two", "monthly_rate", "512.40"),
         );
         // Standard vocabulary: `rate_pm` is unknown, so nothing conflicts.
         let fb = FactBase::load(root, &Config::default()).unwrap();

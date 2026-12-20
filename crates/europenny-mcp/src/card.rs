@@ -2728,7 +2728,7 @@ mod tests {
             "lease-4711 | Beispiel Leasing GmbH | refs: contract_no=BL-4711, plate=XX-AB 123\n"
         ));
         assert!(text.contains(
-            "  monthly_rate = 635.10 EUR DISPUTED vs 635.11 EUR (2026-03-02-beispiel-leasing-antrag)"
+            "  monthly_rate = 512.40 EUR DISPUTED vs 512.41 EUR (2026-03-02-beispiel-leasing-antrag)"
         ), "{text}");
         assert!(text.contains("  mileage_per_year = 13100-17099 km [est: Band derived from last three service records]"), "{text}");
         // Acceptance case 4: the letter's date beats the person's note, visibly.
@@ -3859,7 +3859,7 @@ mod tests {
         let mut yearly_note = fact("premium", "160.80", Some("EUR"));
         yearly_note.note = Some("pro Jahr".into());
         let facts = vec![
-            fact("monthly_rate", "635.10", Some("EUR")),
+            fact("monthly_rate", "512.40", Some("EUR")),
             fact("premium_yearly", "160.80", Some("€")),
             fact("rent_cold", "850", Some("EUR")),
             fact("deposit", "2550", Some("EUR")),
@@ -3910,7 +3910,7 @@ mod tests {
         assert!(key_has_date("x_2026-09-12_to_2026-11-30"));
         assert!(key_has_date("rent_20261101") && key_has_date("rent_11.2026"));
         assert!(!key_has_date("premium_2026") && !key_has_date("term_36_months"));
-        assert_eq!(p[0].minor, Ok(63510));
+        assert_eq!(p[0].minor, Ok(51240));
         assert_eq!(p[0].cadence, Some(Cadence::Monthly));
         assert_eq!(p[1].currency, "EUR");
         assert_eq!(p[1].cadence, Some(Cadence::Yearly));
@@ -4046,14 +4046,14 @@ mod tests {
         let card = card_with(
             &[],
             &["Streamflix Digital Ltd"],
-            vec![fact("monthly_fee", "1.00", Some("EUR"))],
+            vec![fact("monthly_fee", "0.99", Some("EUR"))],
         );
         let c = checks(&card, &data);
         assert!(
-            c[0].starts_with("monthly_fee 1.00 matches the amount before the change on 2026-"),
+            c[0].starts_with("monthly_fee 0.99 matches the amount before the change on 2026-"),
             "{c:?}"
         );
-        assert!(c[0].ends_with("; booked now 34.99 EUR"), "{c:?}");
+        assert!(c[0].ends_with("; booked now 27.49 EUR"), "{c:?}");
         // A yearly fact is not compared with a monthly series.
         let card = card_with(
             &[],

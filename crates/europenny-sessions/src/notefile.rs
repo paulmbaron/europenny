@@ -40,6 +40,10 @@ pub struct SessionNote {
     /// A re-read from the start: it covers what earlier blocks covered.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reread: bool,
+    /// Earlier messages (at or before `after_position`) this block adds a
+    /// record for: they had none. Written by the tool, never by a session.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub adds_earlier: Vec<usize>,
     #[serde(skip)]
     pub resolutions: Vec<NoteResolution>,
     #[serde(skip)]
@@ -84,7 +88,7 @@ pub struct NoteLog {
     pub files: Vec<String>,
 }
 
-const HEADER: [&str; 12] = [
+const HEADER: [&str; 13] = [
     "session",
     "transcript",
     "stamp",
@@ -97,6 +101,7 @@ const HEADER: [&str; 12] = [
     "after_position",
     "to_position",
     "reread",
+    "adds_earlier",
 ];
 const RESOLUTION: [&str; 12] = [
     "area",
@@ -240,14 +245,37 @@ pub fn current_blocks(blocks: Vec<SessionNote>) -> Vec<SessionNote> {
 
 impl SessionNote {
     /// The range in words: "messages 3 to 5", or "" for a note of the
-    /// earlier form.
+    /// earlier form; with the earlier messages it adds a record for
+    /// ("no new message, adds earlier message 2").
     pub fn range(&self) -> String {
-        match self.to_position {
+        let range = match self.to_position {
             Some(to) if to > self.after_position => {
                 format!("messages {} to {to}", self.after_position + 1)
             }
             Some(_) => "no new message".to_string(),
             None => String::new(),
+        };
+        if self.adds_earlier.is_empty() {
+            return range;
+        }
+        let list = self
+            .adds_earlier
+            .iter()
+            .map(usize::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let adds = format!(
+            "adds earlier message{} {list}",
+            if self.adds_earlier.len() == 1 {
+                ""
+            } else {
+                "s"
+            }
+        );
+        if range.is_empty() {
+            adds
+        } else {
+            format!("{range}, {adds}")
         }
     }
 }
@@ -374,6 +402,7 @@ pub(crate) mod tests {
             after_position: 0,
             to_position: Some(2),
             reread: false,
+            adds_earlier: Vec::new(),
             resolutions: vec![NoteResolution {
                 id: "d-0123456789".into(),
                 area: area.into(),
@@ -473,5 +502,17 @@ pub(crate) mod tests {
         let mut empty = c;
         empty.after_position = 4;
         assert_eq!(empty.range(), "no new message");
+        // A block that adds records for earlier messages says so, and keeps
+        // it through the file.
+        let mut adds = empty.clone();
+        adds.reread = false;
+        adds.adds_earlier = vec![2];
+        assert_eq!(adds.range(), "no new message, adds earlier message 2");
+        let text = render_note_file(std::slice::from_ref(&adds));
+        assert!(text.contains("- adds_earlier: [2]\n"), "{text}");
+        assert_eq!(parse_note_file(&text).unwrap(), [adds.clone()]);
+        adds.to_position = Some(6);
+        adds.adds_earlier = vec![1, 3];
+        assert_eq!(adds.range(), "messages 5 to 6, adds earlier messages 1, 3");
     }
 }

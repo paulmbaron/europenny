@@ -9,11 +9,11 @@
 //! # JSON contract (stable, for the MCP server)
 //! * Dates are `"YYYY-MM-DD"` strings. Enums are lowercase strings.
 //! * A fact value is flattened into its parent as a pair `"kind"` and `"value"`:
-//!   `"number"` with the exact decimal as a **string** (`"635.10"`, never a float),
+//!   `"number"` with the exact decimal as a **string** (`"512.40"`, never a float),
 //!   `"text"`, `"date"` or `"bool"` (a JSON boolean).
 //! * Numbers come from the scalar text as written. Text with a leading zero (`004711`),
 //!   hex, exponent form or more digits than a decimal holds stays `"text"`. `refs` are
-//!   always text. A quoted `"635.10"` and an unquoted `635.10` are the same number.
+//!   always text. A quoted `"512.40"` and an unquoted `512.40` are the same number.
 //! * `SubjectCard`: `subject`, `counterparties`, `facts[]` (`key`, `kind`, `value`,
 //!   `unit`, `level`, `note`, `sheet`, `doc_date`, `reviewed`, `status`, `disputed`,
 //!   `competing[]`, `newer_unknown`), `refs[]` (`key`, `value`, `sheet`),

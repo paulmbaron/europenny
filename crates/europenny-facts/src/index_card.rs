@@ -446,7 +446,7 @@ mod tests {
     const GONE: &str = "---\npath: old/gone.md\nkind: note\ntitle: Gone\nsummary: Was here.\nsubjects: [lease-4711]\nfacts:\n  - {key: colour, value: red, level: user}\ndeadlines:\n  - {date: 2027-01-01, what: Never shown}\n---\n";
 
     fn sheet() -> FactBase {
-        let text = "---\nid: 2026-03-20-beispiel-leasing-bestaetigung\ntitle: Lease\nvault: auto\ntype: contract\nsubject: lease-4711\nsubject_type: lease\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-03-20\nsource: mail:x\nstatus: open\nreviewed: 2026-03-21\nfacts:\n  - {key: monthly_rate, value: 635.10, unit: EUR, level: document}\n  - {key: invoice_total, value: 75.00, unit: EUR, level: document}\n---\n";
+        let text = "---\nid: 2026-03-20-beispiel-leasing-bestaetigung\ntitle: Lease\nvault: auto\ntype: contract\nsubject: lease-4711\nsubject_type: lease\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-03-20\nsource: mail:x\nstatus: open\nreviewed: 2026-03-21\nfacts:\n  - {key: monthly_rate, value: 512.40, unit: EUR, level: document}\n  - {key: invoice_total, value: 75.00, unit: EUR, level: document}\n---\n";
         let loc = crate::Location {
             vault: "auto",
             file_stem: "2026-03-20-beispiel-leasing-bestaetigung",
@@ -484,7 +484,7 @@ mod tests {
         assert_eq!(standing[0].key, "monthly_rate");
         assert_eq!(standing[0].indexed.file, "auto/CAR-LEDGER.md");
         assert_eq!(standing[0].indexed.location.as_deref(), Some("Rates"));
-        assert_eq!(standing[0].checked.value.to_string(), "635.10");
+        assert_eq!(standing[0].checked.value.to_string(), "512.40");
         // The alias `leasingrate` is read as monthly_rate under the lease type.
         assert!(
             standing
@@ -603,20 +603,20 @@ mod tests {
     fn values_agree_on_value_and_unit() {
         let n = |s: &str| Value::Number(s.parse().unwrap());
         assert!(values_agree(
-            &n("635.10"),
+            &n("512.40"),
             Some("EUR"),
-            &n("635.1"),
+            &n("512.4"),
             Some("EUR")
         ));
-        assert!(values_agree(&n("635.10"), None, &n("635.10"), Some("EUR")));
+        assert!(values_agree(&n("512.40"), None, &n("512.40"), Some("EUR")));
         assert!(!values_agree(
-            &n("635.10"),
+            &n("512.40"),
             Some("EUR"),
-            &n("635.10"),
+            &n("512.40"),
             Some("CHF")
         ));
         assert!(!values_agree(
-            &n("635.10"),
+            &n("512.40"),
             Some("EUR"),
             &n("640.00"),
             Some("EUR")

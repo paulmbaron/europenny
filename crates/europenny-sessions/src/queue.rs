@@ -128,6 +128,11 @@ pub struct QueueEntry {
     /// the sweep archives it again only when the stamp differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived: Option<String>,
+    /// The reader version ([`crate::PARSER_VERSION`]) the archive last took
+    /// it in by: the sweep takes it in again under a newer one, also when
+    /// the stamp is the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_parser: Option<u32>,
     /// The last typed position the archive holds (its latest stretch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_position: Option<usize>,
@@ -655,6 +660,7 @@ pub fn register(
             probed: None,
             source: source.to_string(),
             archived: None,
+            archived_parser: None,
             archived_position: None,
             forgotten: None,
             lost_bytes: None,

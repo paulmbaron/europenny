@@ -453,7 +453,7 @@ mod tests {
             &other,
             std::fs::read_to_string(&draft)
                 .unwrap()
-                .replace("source_sha256: 9a", "source_sha256: 8a"),
+                .replace("source_sha256: ba", "source_sha256: aa"),
         )
         .unwrap();
         let o = other.to_string_lossy().into_owned();

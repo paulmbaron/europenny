@@ -1245,7 +1245,7 @@ mod tests {
     use super::*;
     use crate::model::Value;
 
-    const GOOD: &str = "---\npath: auto/CAR-LEDGER.md\nkind: ledger\ntitle: Car ledger\nsummary: Lease payments and mileage of the Muster Kombi.\nsubjects: [lease-4711]\ndoc_date: 2026-11-30\ngenerated_by: test\nfacts:\n  - {key: monthly_rate, value: 635.10, unit: EUR, level: user, where: \"## Rates\"}\n  - {key: odometer, value: 23400, unit: km, level: user}\ndeadlines:\n  - {date: 2026-12-18, what: \"Mileage declaration\"}\n---\nNotes kept by the person.\n";
+    const GOOD: &str = "---\npath: auto/CAR-LEDGER.md\nkind: ledger\ntitle: Car ledger\nsummary: Lease payments and mileage of the Muster Kombi.\nsubjects: [lease-4711]\ndoc_date: 2026-11-30\ngenerated_by: test\nfacts:\n  - {key: monthly_rate, value: 512.40, unit: EUR, level: user, where: \"## Rates\"}\n  - {key: odometer, value: 23400, unit: km, level: user}\ndeadlines:\n  - {date: 2026-12-18, what: \"Mileage declaration\"}\n---\nNotes kept by the person.\n";
 
     fn parse(text: &str, location: Option<&str>) -> ParsedEntry {
         parse_entry(text, location, &Config::default())
@@ -1310,7 +1310,7 @@ mod tests {
         assert_eq!(e.facts[0].location.as_deref(), Some("## Rates"));
         assert_eq!(
             e.facts[0].fact.value,
-            Value::Number("635.10".parse().unwrap())
+            Value::Number("512.40".parse().unwrap())
         );
         assert_eq!(e.deadlines[0].subject.as_deref(), Some("lease-4711"));
         assert!(e.names_subject("lease-4711"));
@@ -1318,7 +1318,7 @@ mod tests {
         assert_eq!(e.sha256, None);
         let json = serde_json::to_value(&e).unwrap();
         assert_eq!(json["facts"][0]["key"], "monthly_rate");
-        assert_eq!(json["facts"][0]["value"], "635.10");
+        assert_eq!(json["facts"][0]["value"], "512.40");
         assert_eq!(json["facts"][0]["where"], "## Rates");
         assert_eq!(json["deadlines"][0]["what"], "Mileage declaration");
     }
@@ -1445,7 +1445,7 @@ mod tests {
     #[test]
     fn vocabulary_notes() {
         let base = FactBase::from_sheets(Vec::new(), Vec::new());
-        let t = "---\npath: auto/x.md\nkind: scribble\ntitle: t\nsummary: s\nsubjects: [lease-1]\nfacts:\n  - {key: monthly_rate, value: 635.10, level: user}\n  - {key: frobnication, value: 1, level: user}\n---\n";
+        let t = "---\npath: auto/x.md\nkind: scribble\ntitle: t\nsummary: s\nsubjects: [lease-1]\nfacts:\n  - {key: monthly_rate, value: 512.40, level: user}\n  - {key: frobnication, value: 1, level: user}\n---\n";
         let e = parse(t, None).entry.unwrap();
         let notes = entry_vocab_findings(&e, &base);
         let kinds: Vec<FindingKind> = notes.iter().map(|f| f.kind).collect();

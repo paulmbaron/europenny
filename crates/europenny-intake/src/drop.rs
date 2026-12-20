@@ -1099,6 +1099,7 @@ pub(crate) mod tests {
         toml_str(&p.to_string_lossy())
     }
 
+    #[cfg(windows)]
     fn fake_dirs() -> SystemDirs {
         SystemDirs {
             trees: vec![
@@ -1112,6 +1113,7 @@ pub(crate) mod tests {
         }
     }
 
+    #[cfg(windows)]
     fn refused(given: &str, canonical: &str) -> Option<String> {
         drop_path_refusal(given, canonical, r"\\?\D:\Daten\europenny", &fake_dirs())
     }

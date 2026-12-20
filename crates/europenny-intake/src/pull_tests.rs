@@ -18,7 +18,7 @@ pub(crate) fn test_cfg(root: &Path) -> IntakeConfig {
 /// A data copy and a drop folder set up for it.
 pub(crate) fn setup() -> (tempfile::TempDir, tempfile::TempDir, IntakeConfig) {
     let data = data_copy();
-    let drop = tempfile::tempdir().unwrap();
+    let drop = crate::testutil::tempdir();
     let cfg = test_cfg(data.path());
     init(&cfg, drop.path());
     (data, drop, cfg)
@@ -696,7 +696,7 @@ fn forge(cfg: &IntakeConfig, sources: &[(PathBuf, &[u8])]) -> PathBuf {
 fn recovery_deletes_only_what_a_pull_would_take() {
     let (data, drop, cfg) = setup();
     let d = drop.path();
-    let other = tempfile::tempdir().unwrap();
+    let other = crate::testutil::tempdir();
     let mut sources: Vec<(PathBuf, &[u8])> = vec![
         (d.join(".versteckt.pdf"), b"dot name"),
         (d.join("tabelle.xlsx"), b"unsupported kind"),
@@ -796,11 +796,49 @@ fn recovery_names_a_source_only_by_its_real_name() {
     assert!(!d.join("brief.pdf").exists());
 }
 
-/// The 8.3 case as a decision on names only, without the file system.
+/// A name counts as listed only in the exact spelling of the folder's
+/// listing, also on a volume that ignores case.
+#[test]
+fn a_name_is_listed_only_as_spelled() {
+    let dir = crate::testutil::tempdir();
+    put(&dir.path().join("brief.pdf"), b"x");
+    assert!(listed_as_is(dir.path(), std::ffi::OsStr::new("brief.pdf")));
+    assert!(!listed_as_is(dir.path(), std::ffi::OsStr::new("BRIEF.PDF")));
+    assert!(!listed_as_is(
+        dir.path(),
+        std::ffi::OsStr::new("brief.pdf.")
+    ));
+    assert!(!listed_as_is(
+        &dir.path().join("fehlt"),
+        std::ffi::OsStr::new("brief.pdf")
+    ));
+}
+
+/// The 8.3 case as a decision on names only, without the file system. The
+/// paths are spelled for the system the test runs on (a backslash is no
+/// separator on Unix).
 #[test]
 fn another_spelling_is_refused_as_a_decision() {
-    let real = Path::new(r"\\?\C:\drop\.versteckt-lang.pdf");
-    let why = spelling_refusal(Path::new(r"C:\drop\VERSTE~1.PDF"), real).unwrap();
+    let (given_root, real_root) = if cfg!(windows) {
+        (r"C:\", r"\\?\C:\")
+    } else {
+        ("/", "/")
+    };
+    let given = |parts: &[&str]| {
+        parts
+            .iter()
+            .fold(PathBuf::from(given_root), |p, x| p.join(x))
+    };
+    let real = |parts: &[&str]| {
+        parts
+            .iter()
+            .fold(PathBuf::from(real_root), |p, x| p.join(x))
+    };
+    let why = spelling_refusal(
+        &given(&["drop", "VERSTE~1.PDF"]),
+        &real(&["drop", ".versteckt-lang.pdf"]),
+    )
+    .unwrap();
     assert!(
         why.contains("`VERSTE~1.PDF`; its real name is `.versteckt-lang.pdf`"),
         "{why}"
@@ -811,21 +849,17 @@ fn another_spelling_is_refused_as_a_decision() {
         Some(SkipReason::Temporary)
     );
     assert_eq!(name_skip("VERSTE~1.PDF"), None);
-    for given in [
-        r"C:\drop\BRIEF.PDF",
-        r"C:\drop\brief.pdf.",
-        r"C:\drop\brief.pdf ",
-    ] {
+    for name in ["BRIEF.PDF", "brief.pdf.", "brief.pdf "] {
         assert!(
-            spelling_refusal(Path::new(given), Path::new(r"\\?\C:\drop\brief.pdf")).is_some(),
-            "{given}"
+            spelling_refusal(&given(&["drop", name]), &real(&["drop", "brief.pdf"])).is_some(),
+            "{name}"
         );
     }
     // The parent may be spelled differently: identity decides there.
     assert_eq!(
         spelling_refusal(
-            Path::new(r"C:\Daten\BEISPI~1\brief.pdf"),
-            Path::new(r"\\?\C:\Daten\beispiel-ablage\brief.pdf")
+            &given(&["Daten", "BEISPI~1", "brief.pdf"]),
+            &real(&["Daten", "beispiel-ablage", "brief.pdf"])
         ),
         None
     );
@@ -911,7 +945,7 @@ fn a_pull_needs_the_marker_europenny_wrote() {
     refused(&cfg, d, "token does not match");
     std::fs::write(root.join(crate::drop::CONFIG_FILE), &conf).unwrap();
     // A folder that is not set up, even with a copied marker.
-    let other = tempfile::tempdir().unwrap();
+    let other = crate::testutil::tempdir();
     std::fs::write(other.path().join(DROP_MARKER), &marker).unwrap();
     put(&other.path().join("fremd.pdf"), b"elsewhere");
     refused(&cfg, other.path(), "is not a drop folder set up");
@@ -956,7 +990,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
     refused(&root.join("eingang"), "contain one another");
     std::fs::create_dir(root.join("neu")).unwrap();
     refused(&root.join("neu"), "contain one another");
-    let outer = tempfile::tempdir().unwrap();
+    let outer = crate::testutil::tempdir();
     copy_tree(root, &outer.path().join("daten"));
     let inner_cfg = test_cfg(&outer.path().join("daten"));
     let e = drop_init(&inner_cfg, outer.path(), &DropInitOptions::default()).unwrap_err();
@@ -967,13 +1001,13 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
     put(&outer.path().join("datei.pdf"), b"x");
     refused(&outer.path().join("datei.pdf"), "not a folder");
     // A repository working tree, at the folder or above it.
-    let repo = tempfile::tempdir().unwrap();
+    let repo = crate::testutil::tempdir();
     std::fs::create_dir_all(repo.path().join(".git")).unwrap();
     std::fs::create_dir_all(repo.path().join("scans")).unwrap();
     refused(repo.path(), "repository working tree");
     refused(&repo.path().join("scans"), "repository working tree");
     // Set up twice, or with a marker the configuration does not name.
-    let drop = tempfile::tempdir().unwrap();
+    let drop = crate::testutil::tempdir();
     put(&drop.path().join("a.pdf"), b"a");
     let i = drop_init(&cfg, drop.path(), &labelled("scanner")).unwrap();
     assert_eq!(i.label, "scanner");
@@ -988,7 +1022,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
         e.to_string().contains("already the drop folder `scanner`"),
         "{e}"
     );
-    let other = tempfile::tempdir().unwrap();
+    let other = crate::testutil::tempdir();
     std::fs::copy(
         drop.path().join(DROP_MARKER),
         other.path().join(DROP_MARKER),
@@ -999,7 +1033,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
         e.to_string().contains("already has a .europenny-drop"),
         "{e}"
     );
-    let fresh = tempfile::tempdir().unwrap();
+    let fresh = crate::testutil::tempdir();
     let e = drop_init(&cfg, fresh.path(), &labelled("scanner")).unwrap_err();
     assert!(e.to_string().contains("is taken"), "{e}");
     let e = drop_init(&cfg, fresh.path(), &labelled("Bad Label")).unwrap_err();
@@ -1021,7 +1055,7 @@ fn drop_init_refuses_what_cannot_be_a_drop_folder() {
 fn junctions_are_never_drop_folders_and_never_followed() {
     let (data, drop, cfg) = setup();
     let d = drop.path();
-    let outer = tempfile::tempdir().unwrap();
+    let outer = crate::testutil::tempdir();
     let real = outer.path().join("echt");
     put(&real.join("innen").join("fremd.pdf"), b"behind a junction");
     let link = outer.path().join("verlinkt");
@@ -1205,7 +1239,7 @@ fn the_configuration_and_configured_pulls() {
     assert_eq!(c.max_placeholders, DEFAULT_MAX_PLACEHOLDERS);
     assert_eq!(c.max_files, DEFAULT_MAX_FILES);
     assert!(c.find(drop.path()).is_ok());
-    let other = tempfile::tempdir().unwrap();
+    let other = crate::testutil::tempdir();
     fn run(from: Option<&Path>) -> PullRun<'_> {
         PullRun {
             from,
@@ -1262,7 +1296,7 @@ fn the_configuration_and_configured_pulls() {
 fn drop_init_wants_an_empty_dedicated_folder() {
     let data = data_copy();
     let cfg = test_cfg(data.path());
-    let outer = tempfile::tempdir().unwrap();
+    let outer = crate::testutil::tempdir();
     let busy = outer.path().join("voll");
     std::fs::create_dir(&busy).unwrap();
     std::fs::create_dir(busy.join("unterordner")).unwrap();
@@ -1336,10 +1370,10 @@ fn drop_init_wants_an_empty_dedicated_folder() {
 /// inbox nor the lock files.
 #[test]
 fn a_held_back_pull_creates_no_inbox_and_no_lock() {
-    let data = tempfile::tempdir().unwrap();
+    let data = crate::testutil::tempdir();
     let root = data.path();
     let cfg = test_cfg(root);
-    let drop = tempfile::tempdir().unwrap();
+    let drop = crate::testutil::tempdir();
     init(&cfg, drop.path());
     // drop-init took the lock; start from a data folder without its files.
     for f in [crate::lock::LOCK_FILE, crate::lock::HOLDER_FILE] {
@@ -1375,7 +1409,7 @@ fn a_replaced_drop_folder_stops_every_delete() {
     let data = data_copy();
     let root = data.path();
     let cfg = test_cfg(root);
-    let outer = tempfile::tempdir().unwrap();
+    let outer = crate::testutil::tempdir();
     let d = outer.path().join("ablage");
     std::fs::create_dir(&d).unwrap();
     init(&cfg, &d);
@@ -1405,7 +1439,7 @@ fn a_replaced_drop_folder_stops_every_delete() {
     let data = data_copy();
     let root = data.path();
     let cfg = test_cfg(root);
-    let outer = tempfile::tempdir().unwrap();
+    let outer = crate::testutil::tempdir();
     let d = outer.path().join("ablage");
     std::fs::create_dir(&d).unwrap();
     init(&cfg, &d);
@@ -1455,7 +1489,7 @@ fn a_pull_warns_when_profile_checks_are_missing() {
 /// replacement (all inside the test's temp folder).
 #[test]
 fn folder_identity_is_full_and_spelling_independent() {
-    let outer = tempfile::tempdir().unwrap();
+    let outer = crate::testutil::tempdir();
     let a = outer.path().join("ordner");
     std::fs::create_dir(&a).unwrap();
     let id = crate::drop::identity(&a).unwrap();

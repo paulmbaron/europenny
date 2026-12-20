@@ -114,9 +114,11 @@ pub struct NoteDraft {
     /// The reading session's own id: never queued for reading.
     #[serde(default)]
     pub reader_session: Option<String>,
-    /// Cover the whole transcript again, from the first message (full
-    /// profile only): a record of the session it no longer states is
-    /// marked.
+    /// Replace the session's whole note (full profile only): it covers the
+    /// transcript again from the first message, a record of the session it
+    /// no longer states is marked and the earlier blocks leave the area
+    /// logs. Not for adding a missed decision: a normal note adds a record
+    /// for an earlier message that has none.
     #[serde(default)]
     pub reread: bool,
     /// Projects this note opens, to note into them in the same call.
@@ -327,7 +329,7 @@ fn scalar_text(s: &Scalar) -> Result<String, String> {
         Scalar::Int(i) => Ok(i.to_string()),
         Scalar::Bool(b) => Ok(b.to_string()),
         Scalar::Float(_) => Err(
-            "give a decimal value as text, for example \"635.10\"; a floating point number is not exact".into(),
+            "give a decimal value as text, for example \"512.40\"; a floating point number is not exact".into(),
         ),
     }
 }
@@ -748,9 +750,12 @@ fn stage_err(stages: &[&str], done: usize, e: SessionError) -> SessionError {
 /// Check and store one session's note. See the module docs. `by` is the
 /// profile of the run. A note covers the typed messages after the ones the
 /// session's notes read before, up to its stamp; it leaves the records and
-/// log lines of earlier messages as they are. `reread: true` (full profile
-/// only) covers the transcript from the start again: then a record of the
-/// session the note no longer states is marked, never removed.
+/// log lines of earlier messages as they are. In the full profile it may
+/// also add a record for an earlier message that has none, also when no
+/// message is new; the read mark does not move back. `reread: true` (full
+/// profile only) replaces the session's note: it covers the transcript from
+/// the start again, and a record of the session the note no longer states
+/// is marked, never removed.
 pub fn note_session(
     cfg: &IntakeConfig,
     d: &NoteDraft,
@@ -761,7 +766,7 @@ pub fn note_session(
     let mut problems = draft_problems(d);
     if d.reread && by == By::Unattended {
         problems.push(
-            "reread: true covers the whole transcript again and may mark records: only a run of the full profile sends it".into(),
+            "reread: true replaces the session's note and may mark records: only a run of the full profile sends it".into(),
         );
     }
     if !problems.is_empty() {
@@ -870,12 +875,6 @@ pub fn note_session(
             project_notes: Vec::new(),
         });
     }
-    if already {
-        problems.push(format!(
-            "this part of the transcript is noted already (up to message {}, stamp {stamp}): nothing new to note. Read session_digest again when the session has gone on",
-            entry.read_position.unwrap_or(0)
-        ));
-    }
     // The range this note covers: after what earlier notes read, up to
     // the last typed message within the stamp.
     let after = if d.reread {
@@ -899,6 +898,43 @@ pub fn note_session(
             ))
         })?,
     };
+    let mut all = read_records(&data)?;
+    // In the full profile a note may add a record for an earlier message,
+    // inside the part already noted, that has none (a decision an earlier
+    // note missed): checked like any other, it leaves every other record,
+    // mark and log line alone. A message that has a record is refused.
+    // The same note sent again after a failed stage finds its own records:
+    // the last block is this note's, and it added them.
+    let resent_block = earlier_blocks
+        .last()
+        .filter(|b| b.stamp == stamp && b.after_position == after && b.reread == d.reread);
+    // A record this note's own earlier send added for an earlier message.
+    let resent_own = |x: &Record| {
+        resent_block.is_some_and(|b| {
+            b.adds_earlier.contains(&x.position) && b.resolutions.iter().any(|n| n.id == x.id)
+        })
+    };
+    // The record of this session in the way of a resolution for the
+    // earlier message `pos` (under `topic`, when known), if any.
+    let in_the_way = |pos: usize, topic: Option<&str>| -> Option<&Record> {
+        all.iter().find(|x| {
+            x.session == d.session
+                && x.position == pos
+                && !(resent_own(x) && topic.is_none_or(|t| x.id == record_id(&d.session, pos, t)))
+        })
+    };
+    // A note stored from the same digest (the same stamp) that covered the
+    // earlier message `pos`: another run read what this one read and was
+    // first. Its records are what that digest showed; adding to them would
+    // record a decision twice under two topics.
+    let same_digest = |pos: usize| {
+        earlier_blocks.iter().any(|b| {
+            b.stamp == stamp && b.after_position < pos && b.to_position.is_some_and(|t| pos <= t)
+        })
+    };
+    // The earlier messages this note means to add a record for; which ones
+    // got one is settled after the store.
+    let mut adding: BTreeSet<usize> = BTreeSet::new();
     // Projects the note opens, checked like project_set: set up only with
     // evidence the tool checks. One that is not set up is no error: what
     // the note says about it goes to the role's area it names, or to
@@ -947,7 +983,8 @@ pub fn note_session(
             let own = format!("{PROJECT_AREA_PREFIX}{slug}");
             let sighted = d.resolutions.iter().any(|r| {
                 r.area.trim() == own
-                    && r.position > after
+                    && (r.position > after
+                        || (by == By::Full && in_the_way(r.position, None).is_none()))
                     && statement_holds(
                         t.message(r.position).filter(|m| m.end <= bound),
                         r.position,
@@ -1061,16 +1098,34 @@ pub fn note_session(
         }
         let msg = t.message(r.position).filter(|m| m.end <= bound);
         let mut context: Context = (None, None);
+        let earlier = r.position <= after;
+        let blocked = if earlier {
+            in_the_way(r.position, Some(&r.topic))
+        } else {
+            None
+        };
+        let raced = earlier && by == By::Full && blocked.is_none() && same_digest(r.position);
+        if earlier && by == By::Full && blocked.is_none() && !raced {
+            adding.insert(r.position);
+        }
         match msg {
-            _ if r.position <= after => problems.push(format!(
-                "{at}: message {} was noted before: the notes of this session reach message {after}, and a note covers the messages after it; its records stay as they are{}",
-                r.position,
-                if by == By::Full {
-                    " (to note the whole transcript again, send reread: true)"
-                } else {
-                    ""
-                }
+            _ if raced => problems.push(format!(
+                "{at}: message {} was noted from the same digest (stamp {stamp}) by another note, which came first; read session_digest again and note what it does not show yet",
+                r.position
             )),
+            _ if earlier && (by != By::Full || blocked.is_some()) => {
+                problems.push(format!(
+                    "{at}: message {} was noted before: the notes of this session reach message {after}, and a note covers the messages after it; its records stay as they are{}",
+                    r.position,
+                    match blocked {
+                        Some(x) if by == By::Full => format!(
+                            " (it has a record, {}: a note adds a record for an earlier message only when it has none)",
+                            x.id
+                        ),
+                        _ => String::new(),
+                    }
+                ));
+            }
             None if t.message(r.position).is_some() => problems.push(format!(
                 "{at}: message {} lies beyond the part of the transcript the digest read; read session_digest again to quote it",
                 r.position
@@ -1127,6 +1182,12 @@ pub fn note_session(
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
     }
+    if already && adding.is_empty() {
+        problems.push(format!(
+            "this part of the transcript is noted already (up to message {}, stamp {stamp}): nothing new to note. Read session_digest again when the session has gone on",
+            entry.read_position.unwrap_or(0)
+        ));
+    }
     let ids: BTreeSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
     if ids.len() != records.len() {
         problems.push("two resolutions name the same topic and position; give each once".into());
@@ -1137,7 +1198,6 @@ pub fn note_session(
     }
 
     // Store, under the lock taken before the queue was read.
-    let mut all = read_records(&data)?;
     let before: BTreeMap<String, Record> = all.iter().map(|r| (r.id.clone(), r.clone())).collect();
     let stated_now: BTreeSet<String> = records.iter().map(|r| r.id.clone()).collect();
     // A rejection keeps out any later record of the same message, whatever
@@ -1186,6 +1246,32 @@ pub fn note_session(
     }
     settle(&mut all);
     let cs = changes(&before, &all, &new_ids, by);
+    // The earlier messages this note added a record for: a record of this
+    // session that it stored now, or that the block it replaces added (the
+    // same note sent again). A statement found in another session's record
+    // adds nothing here. The last block is replaced when this note is that
+    // block sent again: by stamp, range and re-read, and, for a note with no
+    // new message, by adding at least what that block added.
+    let own_earlier = |pick: &dyn Fn(&Record) -> bool| -> BTreeSet<usize> {
+        all.iter()
+            .filter(|r| {
+                r.session == d.session
+                    && r.position <= after
+                    && !d.reread
+                    && stated_now.contains(&r.id)
+                    && pick(r)
+            })
+            .map(|r| r.position)
+            .collect()
+    };
+    let fresh = own_earlier(&|r| new_ids.contains(&r.id));
+    let with_own = own_earlier(&|r| new_ids.contains(&r.id) || resent_own(r));
+    let resent = resent_block
+        .is_some_and(|b| to > after || b.adds_earlier.iter().all(|p| with_own.contains(p)));
+    let adds_earlier = if resent { with_own } else { fresh };
+    // A record an earlier block added stays that block's when this note does
+    // not replace it: listed once, so its log line shows once.
+    let in_block = |r: &Record| r.position > after || adds_earlier.contains(&r.position);
     let note = SessionNote {
         session: d.session.clone(),
         transcript: entry.transcript.clone(),
@@ -1199,9 +1285,10 @@ pub fn note_session(
         after_position: after,
         to_position: Some(to),
         reread: d.reread,
+        adds_earlier: adds_earlier.iter().copied().collect(),
         resolutions: all
             .iter()
-            .filter(|r| r.session == d.session && stated_now.contains(&r.id))
+            .filter(|r| r.session == d.session && stated_now.contains(&r.id) && in_block(r))
             .map(|r| NoteResolution {
                 id: r.id.clone(),
                 area: r.area.clone(),
@@ -1233,11 +1320,9 @@ pub fn note_session(
             .collect(),
     };
     // One block per note, appended; the same note sent again (its stage
-    // failed before the queue moved on) replaces its own block only.
+    // failed before the queue moved on, or corrected) replaces its own
+    // block only.
     let mut blocks = earlier_blocks;
-    let resent = blocks.last().is_some_and(|b| {
-        b.stamp == note.stamp && b.after_position == note.after_position && b.reread == note.reread
-    });
     if resent {
         blocks.pop();
     }
@@ -1405,10 +1490,18 @@ pub fn note_session(
             &JournalEntry::new("session_note", if d.nothing { "nothing" } else { "ok" })
                 .id(d.session.clone())
                 .detail(format!(
-                    "messages {} to {}{}: {} recorded, {} superseded, {} proposed, {} not in this note; by {}; areas: {}",
+                    "messages {} to {}{}{}: {} recorded, {} superseded, {} proposed, {} not in this note; by {}; areas: {}",
                     after + 1,
                     to,
                     if d.reread { " (re-read)" } else { "" },
+                    if adds_earlier.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            ", adds earlier {}",
+                            adds_earlier.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+                        )
+                    },
                     count("recorded"),
                     count("superseded") + count("superseded_on_arrival"),
                     count("proposed"),
@@ -1846,11 +1939,11 @@ mod tests {
 
     #[test]
     fn values_agree_as_numbers_dates_and_text() {
-        let n = Value::Number("635.10".parse().unwrap());
-        assert!(agrees(&n, Some("EUR"), "635.1", Some("eur")));
-        assert!(agrees(&n, None, "635,10", None));
-        assert!(!agrees(&n, None, "635.11", None));
-        assert!(!agrees(&n, Some("EUR"), "635.10", Some("USD")));
+        let n = Value::Number("512.40".parse().unwrap());
+        assert!(agrees(&n, Some("EUR"), "512.4", Some("eur")));
+        assert!(agrees(&n, None, "512,40", None));
+        assert!(!agrees(&n, None, "512.41", None));
+        assert!(!agrees(&n, Some("EUR"), "512.40", Some("USD")));
         assert!(!agrees(&n, None, "viel", None));
         let d = Value::Date(chrono::NaiveDate::from_ymd_opt(2026, 12, 17).unwrap());
         assert!(agrees(&d, None, "2026-12-17", None));

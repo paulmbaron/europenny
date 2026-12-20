@@ -10,7 +10,7 @@ SEPA-Lastschrift,20.08.2026,,"-29,99 €",Funknetz Beispiel GmbH,DE0088880000000
 Kartenzahlung,17.08.2026,15.08.2026 15:57,"-30,80 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt,
 SEPA-Überweisung,17.08.2026,,"-150,00 €",Tilda Beispiel,DE00777700000000000077,TESTDEFFXXX,Rueckzahlung Darlehen,,9876543210,Girokonto,Sonstiges,Privat,
 SEPA-Lastschrift,17.08.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300000000000033,TESTDEFFXXX,Leasingrate Vertrag LV-4711/0815 08/2026,,9876543210,Girokonto,Mobilitaet,Leasing,
-SEPA-Lastschrift,12.08.2026,,"-1,00 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 08.2026,,9876543210,Girokonto,Freizeit,Streaming,
+SEPA-Lastschrift,12.08.2026,,"-0,99 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 08.2026,,9876543210,Girokonto,Freizeit,Streaming,
 Kartenzahlung,10.08.2026,08.08.2026 19:32,"-27,70 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
 Kartenzahlung,07.08.2026,05.08.2026 12:33,"-2,45 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
 Kartenzahlung,05.08.2026,04.08.2026 11:16,"-8,23 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
@@ -30,7 +30,7 @@ SEPA-Lastschrift,15.07.2026,,"-312,45 €",Beispiel Auto Leasing GmbH,DE00333300
 Kartenzahlung,14.07.2026,12.07.2026 10:03,"-13,49 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
 Kartenzahlung,13.07.2026,12.07.2026 19:10,"-47,37 €",Tankstelle Muster,,,,,9876543210,Girokonto,Mobilitaet,Tanken,
 Kartenzahlung,13.07.2026,11.07.2026 07:10,"-4,74 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei
-SEPA-Lastschrift,13.07.2026,,"-1,00 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 07.2026,,9876543210,Girokonto,Freizeit,Streaming,
+SEPA-Lastschrift,13.07.2026,,"-0,99 €",Streamflix Digital Ltd,DE00444400000000000044,TESTDEFFXXX,Streamflix Abo Kd-Nr. 99887766 07.2026,,9876543210,Girokonto,Freizeit,Streaming,
 Kartenzahlung,09.07.2026,08.07.2026 20:49,"-4,17 €",Baeckerei Kornfeld,,,,,9876543210,Girokonto,Lebensmittel,Baeckerei,
 Kartenzahlung,09.07.2026,07.07.2026 19:32,"-23,40 €",BEISPIELMARKT MUSTERSTADT,,,,,9876543210,Girokonto,Lebensmittel,Supermarkt
 SEPA-Überweisung,09.07.2026,,"-1150,00 €",Vermietung Lindenhof GbR,DE00222200000000000022,TESTDEFFXXX,"Miete 07/2026, Whg. 3: Lindenweg 7",,9876543210,Girokonto,Wohnen,Miete,

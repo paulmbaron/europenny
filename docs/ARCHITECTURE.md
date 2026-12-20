@@ -70,18 +70,18 @@ The tool holds no model provider and no key. A scheduled run without a person is
 | `europenny-pack-de` | M4 | German pack |
 
 ## Acceptance cases
-The yardstick while building: would this have helped the first user? Each case below happened and must be caught by the tool.
+The yardstick while building: would this have helped the first user? Each case below stands for a kind of situation in which a real person was let down, told here in generic form, and must be caught by the tool.
 
-1. A rent paid by manual transfer was skipped for a month and nobody noticed for four weeks. `europenny bank findings` must report a missing expected payment.
-2. A trial subscription at 1.00 rolled into 34.99 a month. Findings must report the amount change on a recurring series.
-3. A lease application said 635.11 a month and the bank's later confirmation said 635.10. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one.
-4. Notes said a contract ends on the 16th and the provider's letter says the 17th. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
-5. A lease settlement claimed 15 rents were paid. The bank store must be able to answer how many bookings went to that counterparty and their sum.
+1. A rent paid by manual transfer was skipped for a month and nobody noticed for weeks. `europenny bank findings` must report a missing expected payment.
+2. A trial subscription at a token amount rolled into a much higher monthly price. Findings must report the amount change on a recurring series.
+3. A contract application stated one monthly rate and the later confirmation a rate one cent lower. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one.
+4. Notes said a contract ends on one day and the provider's letter says the next. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
+5. A settlement claimed a number of payments had been made. The bank store must be able to answer how many bookings went to that counterparty and their sum.
 6. A cancellation deadline was missed. `europenny facts deadlines` must list what is due within a window and what is overdue.
-7. Eight everyday questions were answered once with the tools and once with plain file search, and file search won on coverage: 3 sheets against about 600 files, one deadline found where the files held twelve. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
-8. A session told the person that no lease was on file and advised on a dispute with the landlord from memory. The lease lay as two photos in an old folder outside the data folder. Starting from the role "tenant", the lease is an expected paper: the hunt finds it, or the person is asked once and the answer is recorded. Details in `docs/PERSONA.md`.
+7. A set of everyday questions was answered once with the tools and once with plain file search, and file search won on coverage: a handful of sheets against hundreds of files, and only a fraction of the deadlines the files held. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
+8. A session told the person that a paper was not on file and advised from memory, while the paper lay in a folder outside the data folder. Starting from the role it belongs to, the paper is expected: the hunt finds it, or the person is asked once and the answer is recorded. Details in `docs/PERSONA.md`.
 
-Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real two-year history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (1.00 several times, then 34.99), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
+Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (a token amount several times, then the full price), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
 
 ## Lessons from M1
 - **Who initiates a payment decides how loud a gap is.** A transfer the person makes themselves (rent) that is missing is an alert. A debit the creditor stopped collecting is a prompt to confirm a cancellation. A missing salary is an alert.

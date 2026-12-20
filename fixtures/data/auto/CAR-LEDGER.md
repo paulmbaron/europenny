@@ -3,8 +3,8 @@
 Muster Kombi, lease with Beispiel Leasing GmbH, contract 4711.
 
 ## Rates
-- 2026-04-01: first rate 635.10 EUR
-- monthly rate since then: 635.10 EUR
+- 2026-04-01: first rate 512.40 EUR
+- monthly rate since then: 512.40 EUR
 
 ## Mileage
 - 2026-06-30: 8,900 km

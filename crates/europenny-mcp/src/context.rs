@@ -121,6 +121,22 @@ pub struct ServerRun {
     chats: Mutex<europenny_sessions::ChatCache>,
 }
 
+/// Move `counter` to `f` of its value in one atomic step; false, and the
+/// counter unchanged, when `f` gives `None`. (`try_update` does this from
+/// Rust 1.95; the workspace builds from 1.89.)
+fn step(counter: &AtomicUsize, f: impl Fn(usize) -> Option<usize>) -> bool {
+    let mut now = counter.load(Ordering::SeqCst);
+    loop {
+        let Some(next) = f(now) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(now, next, Ordering::SeqCst, Ordering::SeqCst) {
+            Ok(_) => return true,
+            Err(seen) => now = seen,
+        }
+    }
+}
+
 impl ServerRun {
     /// A run with nothing written yet.
     pub fn new() -> Self {
@@ -148,18 +164,12 @@ impl ServerRun {
     /// Reserve one sheet write under `limit`: false when the run has used
     /// it up. Give it back with [`ServerRun::release`] when the write fails.
     pub fn reserve(&self, limit: usize) -> bool {
-        self.sheet_writes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .is_ok()
+        step(&self.sheet_writes, |n| (n < limit).then_some(n + 1))
     }
 
     /// Give back a reservation whose write did not happen.
     pub fn release(&self) {
-        let _ = self
-            .sheet_writes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        step(&self.sheet_writes, |n| n.checked_sub(1));
     }
 
     /// Sheets written in this run so far.
@@ -170,18 +180,12 @@ impl ServerRun {
     /// Reserve one index entry write under `limit`, as [`ServerRun::reserve`]
     /// does for sheets; give it back with [`ServerRun::release_index`].
     pub fn reserve_index(&self, limit: usize) -> bool {
-        self.index_writes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
-                (n < limit).then_some(n + 1)
-            })
-            .is_ok()
+        step(&self.index_writes, |n| (n < limit).then_some(n + 1))
     }
 
     /// Give back an index reservation whose write did not happen.
     pub fn release_index(&self) {
-        let _ = self
-            .index_writes
-            .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1));
+        step(&self.index_writes, |n| n.checked_sub(1));
     }
 
     /// The cache of the loaded index.

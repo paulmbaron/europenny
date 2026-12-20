@@ -2224,17 +2224,17 @@ mod tests {
     #[test]
     fn price_change_does_not_split_the_series() {
         let dates = monthly(2026, 4, 12, 6);
-        let mut txns = series(&refs(&dates[..3]), -100, "Streamflix Digital Ltd", IBAN);
+        let mut txns = series(&refs(&dates[..3]), -99, "Streamflix Digital Ltd", IBAN);
         txns.extend(series(
             &refs(&dates[3..]),
-            -3_499,
+            -2_749,
             "Streamflix Digital Ltd",
             IBAN,
         ));
         let s = only_series(&txns);
         assert_eq!(s.count, 6);
         assert_eq!(s.amount_kind, AmountKind::Fixed);
-        assert_eq!(s.typical_amount_minor, -3_499);
+        assert_eq!(s.typical_amount_minor, -2_749);
     }
 
     #[test]
@@ -2811,7 +2811,7 @@ mod tests {
         assert_eq!(d.series_for_counterparty("beispiel").len(), 2);
         assert!(d.series_for_counterparty("").is_empty());
 
-        // The lease application said 635.11; the bank books 635.10.
+        // The lease application said 512.41; the bank books 512.40.
         let m = d.match_series(63_511, "Beispiel Auto Leasing", 5);
         assert_eq!(m[0].series_id, id);
         assert_eq!(m[0].quality, MatchQuality::Close);
@@ -2855,7 +2855,7 @@ mod tests {
         assert_eq!(mode_latest(&[1, 2, 2]), Some(2));
         assert_eq!(mode_latest(&[]), None);
         assert_eq!(
-            classify(&[-100, -100, -100, -3_499, -3_499]),
+            classify(&[-99, -99, -99, -2_749, -2_749]),
             AmountKind::Fixed
         );
         assert_eq!(classify(&[100, 120, 90, 130, 95]), AmountKind::Variable);

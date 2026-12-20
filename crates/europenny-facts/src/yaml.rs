@@ -159,8 +159,8 @@ impl Node {
         self.raw().filter(|s| !s.is_empty()).map(str::to_string)
     }
 
-    /// Type resolution. Plain and quoted scalars resolve alike (a quoted `"635.10"`
-    /// equals the number 635.10), except that only a plain scalar can be null and a
+    /// Type resolution. Plain and quoted scalars resolve alike (a quoted `"512.40"`
+    /// equals the number 512.40), except that only a plain scalar can be null and a
     /// quoted string that looks like an invalid date stays text.
     pub(crate) fn resolve(&self) -> Option<Resolved> {
         let Node::Scalar {
@@ -242,8 +242,8 @@ mod tests {
 
     #[test]
     fn scalar_resolution() {
-        assert_eq!(res("635.10"), Resolved::Num("635.10".parse().unwrap()));
-        assert_eq!(res("\"635.10\""), Resolved::Num("635.10".parse().unwrap()));
+        assert_eq!(res("512.40"), Resolved::Num("512.40".parse().unwrap()));
+        assert_eq!(res("\"512.40\""), Resolved::Num("512.40".parse().unwrap()));
         assert_eq!(res("-67"), Resolved::Num(Decimal::from(-67)));
         assert_eq!(res("004711"), Resolved::Text("004711".into()));
         assert_eq!(res("01067"), Resolved::Text("01067".into()));

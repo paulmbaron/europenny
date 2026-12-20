@@ -226,7 +226,7 @@ mod tests {
     #[test]
     fn parses_euro_suffix_amounts() {
         assert_eq!(parse_amount("-874,13 €", &de()).unwrap(), -87_413);
-        assert_eq!(parse_amount("3499,00 €", &de()).unwrap(), 349_900);
+        assert_eq!(parse_amount("2875,00 €", &de()).unwrap(), 287_500);
         assert_eq!(parse_amount("-2374,13 €", &de()).unwrap(), -237_413);
         assert_eq!(parse_amount("-49,90\u{a0}€", &de()).unwrap(), -4_990);
         assert_eq!(parse_amount("1,00 €", &de()).unwrap(), 100);
@@ -312,7 +312,7 @@ mod tests {
         assert_eq!(format_minor(-87_413, 2), "-874.13");
         assert_eq!(format_minor(5, 2), "0.05");
         assert_eq!(format_minor(0, 2), "0.00");
-        assert_eq!(format_minor(349_900, 2), "3499.00");
+        assert_eq!(format_minor(287_500, 2), "2875.00");
         assert_eq!(format_minor(42, 0), "42");
         assert_eq!(format_minor(i64::MIN, 2), "-92233720368547758.08");
     }

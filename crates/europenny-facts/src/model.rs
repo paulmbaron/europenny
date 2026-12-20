@@ -48,7 +48,7 @@ impl fmt::Display for Level {
 }
 
 /// A scalar fact value. Numbers are exact decimals built from the text as written;
-/// `635.1` equals `635.10`. Serialised as `{"kind": "...", "value": "..."}`.
+/// `512.4` equals `512.40`. Serialised as `{"kind": "...", "value": "..."}`.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "kind", content = "value", rename_all = "lowercase")]
 #[non_exhaustive]

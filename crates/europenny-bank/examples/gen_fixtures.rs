@@ -8,7 +8,7 @@
 //! - salary, variable, around the last business day of the month
 //! - rent by manual transfer, drifting dates, September 2026 skipped
 //! - car lease debit on the 15th, April 2026 not collected by the lessor
-//! - a subscription at 1.00 for three months that rolls into 34.99
+//! - a subscription at 0.99 for three months that rolls into 27.49
 //! - a yearly liability insurance premium (two bookings)
 //! - electricity instalments 78.00, then 86.00, plus one annual bill
 //! - mobile phone, gym, a magazine that stops after May 2026
@@ -272,7 +272,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // Subscription: three trial months at 1.00, then 34.99.
+    // Subscription: three trial months at 0.99, then 27.49.
     for (i, (y, m)) in [(2026, 7), (2026, 8), (2026, 9), (2026, 10), (2026, 11)]
         .into_iter()
         .enumerate()
@@ -280,7 +280,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         g.sepa(
             ymd(y, m, 12).business(),
             LS,
-            if i < 3 { -100 } else { -3_499 },
+            if i < 3 { -99 } else { -2_749 },
             "Streamflix Digital Ltd",
             "DE00444400000000000044",
             format!("Streamflix Abo Kd-Nr. 99887766 {m:02}.{y}"),

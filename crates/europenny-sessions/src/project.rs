@@ -1,5 +1,5 @@
 //! Projects: what the person works on across sessions (a move, a job
-//! change, an engagement, something they build), beside the standing
+//! change, a renovation, something they build), beside the standing
 //! roles. Thin: a
 //! registry `_europenny/projects.md`, and `projects/<slug>` as an area for
 //! decisions and session logs. No tasks, no due dates, no reading of the
@@ -2448,12 +2448,12 @@ mod tests {
         // The year rule, both ways.
         assert_eq!(likeness("Steuer 2026", "Steuer 2027"), Likeness::Sibling);
         assert_eq!(likeness("steuer-2026", "steuer-2027"), Likeness::Sibling);
-        assert_eq!(likeness("hochzeit", "hochzeit-2027"), Likeness::Alike);
+        assert_eq!(likeness("gartenhaus", "gartenhaus-2027"), Likeness::Alike);
         assert_eq!(likeness("Steuer 2026", "steuer-2026"), Likeness::Alike);
         assert_eq!(likeness("q1-2027", "q2-2027"), Likeness::Sibling);
         // Letters a small edit apart stay alike, numbers or not.
         assert_eq!(
-            likeness("Move to Stuttgart", "move-to-stutgart"),
+            likeness("Move to Musterhausen", "move-to-musterhasen"),
             Likeness::Alike
         );
         assert_eq!(likeness("steuern 2027", "steuer 2026"), Likeness::Alike);
@@ -2462,8 +2462,8 @@ mod tests {
         assert_eq!(likeness("2026", "2027"), Likeness::Different);
         // Known misses: synonyms and another language.
         assert_eq!(likeness("Umzug", "Move"), Likeness::Different);
-        assert_eq!(likeness("Hochzeit", "Wedding"), Likeness::Different);
-        assert!(alike("hochzeit", "Hochzeit") && !alike("Steuer 2026", "Steuer 2027"));
+        assert_eq!(likeness("Gartenhaus", "Garden house"), Likeness::Different);
+        assert!(alike("gartenhaus", "Gartenhaus") && !alike("Steuer 2026", "Steuer 2027"));
         let p = |slug: &str, title: &str, w: &[&str]| Project {
             slug: slug.into(),
             title: title.into(),

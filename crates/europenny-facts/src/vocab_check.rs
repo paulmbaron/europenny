@@ -697,12 +697,12 @@ mod tests {
             sheet(
                 A,
                 "",
-                &["{key: leasingrate, value: 635.11, unit: EUR, level: document}"],
+                &["{key: leasingrate, value: 512.41, unit: EUR, level: document}"],
             ),
             sheet(
                 B,
                 "",
-                &["{key: monthly_rate, value: 635.10, unit: EUR, level: document}"],
+                &["{key: monthly_rate, value: 512.40, unit: EUR, level: document}"],
             ),
         ];
         let f = all(&s);
@@ -804,7 +804,7 @@ mod tests {
             A,
             "subject_type: lease\n",
             &[
-                "{key: monthly_rate_brutto, value: 635.10, unit: EUR, level: document}",
+                "{key: monthly_rate_brutto, value: 512.40, unit: EUR, level: document}",
                 "{key: wants_to_cancel, value: true, level: user}",
                 "{key: end_date, value: 2029-04-17, level: document}",
             ],
@@ -835,8 +835,8 @@ mod tests {
             A,
             "subject_type: lease\n",
             &[
-                "{key: monthly_rate, value: 635.10, unit: EUR, level: document}",
-                "{key: contract_rate_eur, value: 635.10, unit: EUR, level: document}",
+                "{key: monthly_rate, value: 512.40, unit: EUR, level: document}",
+                "{key: contract_rate_eur, value: 512.40, unit: EUR, level: document}",
             ],
         )];
         let f = all(&s);
@@ -845,7 +845,7 @@ mod tests {
         assert_eq!(d[0].severity, Severity::Info);
         assert_eq!(
             d[0].message,
-            "possibly the same fact under 2 names: `contract_rate_eur` and `monthly_rate` (about 635.10); if so, keep one key"
+            "possibly the same fact under 2 names: `contract_rate_eur` and `monthly_rate` (about 512.40); if so, keep one key"
         );
         // A rounding cent apart, across sheets.
         let s = [
@@ -920,8 +920,8 @@ mod tests {
             A,
             "subject_type: lease\n",
             &[
-                "{key: monthly_rate, value: 635.10, level: document}",
-                "{key: residual_value, value: 14250, unit: km, level: document}",
+                "{key: monthly_rate, value: 512.40, level: document}",
+                "{key: residual_value, value: 13870, unit: km, level: document}",
                 "{key: down_payment, value: 2026-01-01, level: document}",
                 "{key: end_date, value: soon, level: document}",
                 "{key: start_date, value: unknown, level: document}",
@@ -965,7 +965,7 @@ mod tests {
         let s = [sheet(
             A,
             "subject_type: lease\n",
-            &["{key: leasingrate, value: 635.10, level: document}"],
+            &["{key: leasingrate, value: 512.40, level: document}"],
         )];
         assert_eq!(
             of_kind(&all(&s), FindingKind::KindMismatch)[0]
@@ -987,8 +987,8 @@ mod tests {
             A,
             "subject_type: lease\n",
             &[
-                "{key: leasingrate, value: 635.10, unit: EUR, level: document}",
-                "{key: monthly_rate, value: 635.10, unit: EUR, level: document}",
+                "{key: leasingrate, value: 512.40, unit: EUR, level: document}",
+                "{key: monthly_rate, value: 512.40, unit: EUR, level: document}",
             ],
         )];
         let f = all(&s);
@@ -1001,7 +1001,7 @@ mod tests {
             A,
             "subject_type: lease\n",
             &[
-                "{key: leasingrate, value: 635.10, unit: EUR, level: document}",
+                "{key: leasingrate, value: 512.40, unit: EUR, level: document}",
                 "{key: monthly_rate, value: 599.00, unit: EUR, level: document}",
             ],
         )];
@@ -1012,7 +1012,7 @@ mod tests {
         assert_eq!(c[0].key.as_deref(), Some("monthly_rate"));
         assert_eq!(
             c[0].message,
-            "`monthly_rate` is given twice on this sheet with different values, as `leasingrate` (635.10 EUR) and `monthly_rate` (599.00 EUR); needs a decision"
+            "`monthly_rate` is given twice on this sheet with different values, as `leasingrate` (512.40 EUR) and `monthly_rate` (599.00 EUR); needs a decision"
         );
         assert!(c[0].a.is_some() && c[0].b.is_some());
         assert!(
@@ -1028,7 +1028,7 @@ mod tests {
             sheet(
                 A,
                 "subject_type: lease\n",
-                &["{key: monthly_rate, value: 635.10, unit: EUR, level: document}"],
+                &["{key: monthly_rate, value: 512.40, unit: EUR, level: document}"],
             ),
             sheet(B, "subject_type: leasing\n", &[]),
             sheet(

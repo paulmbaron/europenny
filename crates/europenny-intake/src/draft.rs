@@ -978,7 +978,7 @@ mod tests {
         let cfg = IntakeConfig::new(tmp.path());
         let base = cfg.load_base().unwrap();
         // lease-4711 has a disputed monthly_rate between the two leasing sheets.
-        let t = "---\nid: 2026-04-01-beispiel-leasing-klaerung\ntitle: Clarification\nvault: auto\ntype: letter\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-04-01\nsource: mail:synthetic-1\nstatus: open\nread: {extent: full, deadlines: checked}\nsupersedes: [2026-03-02-beispiel-leasing-antrag]\nreviewed: false\nfacts:\n  - {key: monthly_rate, value: 635.10, unit: EUR, level: document}\n---\n";
+        let t = "---\nid: 2026-04-01-beispiel-leasing-klaerung\ntitle: Clarification\nvault: auto\ntype: letter\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-04-01\nsource: mail:synthetic-1\nstatus: open\nread: {extent: full, deadlines: checked}\nsupersedes: [2026-03-02-beispiel-leasing-antrag]\nreviewed: false\nfacts:\n  - {key: monthly_rate, value: 512.40, unit: EUR, level: document}\n---\n";
         let c = check_draft(&cfg, &base, t, None, d("2026-12-04"));
         assert!(c.can_write(), "{:?}", c.blocking());
         assert!(

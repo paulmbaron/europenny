@@ -677,6 +677,55 @@ fn a_plan_continues_restarts_or_waits() {
     );
 }
 
+/// An archive taken in by an older reader is taken in again by the sweep,
+/// also when the transcript has not changed: a stretch by the newer rules,
+/// the old one kept, and once only.
+#[test]
+fn the_sweep_takes_an_archive_of_an_older_reader_in_again() {
+    let w = World::new();
+    w.transcript("s-old", &three_turns());
+    assert_eq!(w.sweep().archive.sessions, 1);
+    assert_eq!(w.entry("s-old").archived_parser, Some(PARSER_VERSION));
+    assert!(archive_order(&read_queue(&w.data).unwrap().entries).is_empty());
+    // The store as an older reader left it: the stretch of parser 0 and a
+    // queue entry without the reader version.
+    let path = archive_path(&w.data, "s-old");
+    let body = w.archive_text("s-old");
+    std::fs::write(
+        &path,
+        body.replace(&format!("\"parser\":{PARSER_VERSION}"), "\"parser\":0"),
+    )
+    .unwrap();
+    let qpath = w.data.join(QUEUE_FILE);
+    let q = std::fs::read_to_string(&qpath).unwrap();
+    let field = format!("\"archived_parser\":{PARSER_VERSION}");
+    assert!(q.contains(&field), "{q}");
+    std::fs::write(
+        &qpath,
+        q.replace(&format!("{field},"), "")
+            .replace(&format!(",{field}"), ""),
+    )
+    .unwrap();
+    assert_eq!(w.entry("s-old").archived_parser, None);
+    assert_eq!(
+        archive_order(&read_queue(&w.data).unwrap().entries),
+        ["s-old"]
+    );
+    let rep = w.sweep();
+    assert_eq!(rep.archive.sessions, 1, "{rep:?}");
+    assert_eq!(rep.archive.stretches, 1, "{rep:?}");
+    let a = w.archive("s-old");
+    assert_eq!(a.stretches.len(), 2);
+    assert_eq!(a.stretches[0].parser, 0);
+    let latest = a.latest().unwrap();
+    assert_eq!(latest.parser, PARSER_VERSION);
+    assert!(latest.reason.contains("newer rules"), "{}", latest.reason);
+    assert_eq!(latest.messages.len(), 2);
+    assert_eq!(w.entry("s-old").archived_parser, Some(PARSER_VERSION));
+    // Once only.
+    assert_eq!(w.sweep().archive.sessions, 0);
+}
+
 #[test]
 fn holds_typed_and_the_sweep_report_lines() {
     let w = World::new();

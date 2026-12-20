@@ -27,7 +27,6 @@ mod notefile;
 mod project;
 mod queue;
 mod record;
-mod renumber;
 mod transcript;
 
 pub use archive::{
@@ -79,7 +78,6 @@ pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,
     render as render_decisions, settle,
 };
-pub use renumber::{RenumberReport, renumber};
 pub use transcript::{
     ABBREVIATIONS, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES, MAX_MESSAGE_CHARS,
     MAX_REPLY_CHARS, PARSER_VERSION, Probe, QuoteCheck, ReadStats, Resume, SHORT_QUOTE_CHARS,
@@ -93,5 +91,3 @@ pub use transcript::{
 mod acceptance;
 #[cfg(test)]
 mod archive_tests;
-#[cfg(test)]
-mod renumber_tests;

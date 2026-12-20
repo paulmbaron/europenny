@@ -3032,7 +3032,7 @@ mod tests {
     #[test]
     fn several_amount_changes_are_one_finding() {
         let dates = monthly(2026, 6, 1, 7);
-        let amounts = [-100, -100, -100, -100, -3_499, -100, -3_499];
+        let amounts = [-99, -99, -99, -99, -2_749, -99, -2_749];
         let txns = amounts_series(&dates, &amounts);
         // One change that returned: a single finding with its note.
         let first = run(&txns[..6], "2026-11-20");
@@ -3050,8 +3050,8 @@ mod tests {
         let f = &list[0];
         assert_eq!(
             f.message,
-            "Beispiel Abo: 3 amount changes since 2026-10-01: 34.99 EUR on 2026-10-01, \
-             1.00 EUR on 2026-11-02, 34.99 EUR on 2026-12-01; the earlier usual amount was 1.00 EUR."
+            "Beispiel Abo: 3 amount changes since 2026-10-01: 27.49 EUR on 2026-10-01, \
+             0.99 EUR on 2026-11-02, 27.49 EUR on 2026-12-01; the earlier usual amount was 0.99 EUR."
         );
         assert_eq!(f.id, first[0].id);
         // The answer to the single change does not cover the new one.
@@ -3264,30 +3264,30 @@ mod tests {
     #[test]
     fn trial_price_rolling_over_is_an_amount_change() {
         let dates = monthly(2026, 7, 12, 5);
-        let txns = amounts_series(&dates, &[-100, -100, -100, -3_499, -3_499]);
+        let txns = amounts_series(&dates, &[-99, -99, -99, -2_749, -2_749]);
         let list = run(&txns, "2026-11-20");
         assert_eq!(
             visible(&list),
             [(FindingKind::AmountChange, Severity::Warning)]
         );
         let f = &list[0];
-        assert_eq!(f.old_amount_minor, Some(-100));
-        assert_eq!(f.new_amount_minor, Some(-3_499));
+        assert_eq!(f.old_amount_minor, Some(-99));
+        assert_eq!(f.new_amount_minor, Some(-2_749));
         assert_eq!(f.dates, [date("2026-10-12")]);
         assert_eq!(f.returned_to_usual, Some(false));
         assert!(
-            f.message.contains("from 1.00 EUR to 34.99 EUR"),
+            f.message.contains("from 0.99 EUR to 27.49 EUR"),
             "{}",
             f.message
         );
-        // Reported from the first 34.99 booking on, then history after 90 days.
+        // Reported from the first 27.49 booking on, then history after 90 days.
         assert!(
             visible(&run(&txns[..4], "2026-10-15"))
                 .contains(&(FindingKind::AmountChange, Severity::Warning))
         );
         let mut longer = txns.clone();
         let more = monthly(2026, 12, 12, 3);
-        longer.extend(amounts_series(&more, &[-3_499; 3]));
+        longer.extend(amounts_series(&more, &[-2_749; 3]));
         let late = run(&longer, "2027-02-20");
         assert!(visible(&late).is_empty());
         assert!(late.iter().all(|f| f.historic));
@@ -3381,14 +3381,14 @@ mod tests {
     fn unusual_charge_without_a_series() {
         // A newspaper trial billed by card at irregular dates.
         let bookings = [
-            ("2026-01-07", -100),
-            ("2026-02-19", -100),
+            ("2026-01-07", -99),
+            ("2026-02-19", -99),
             ("2026-03-03", -5_299),
-            ("2026-05-26", -100),
-            ("2026-06-08", -100),
-            ("2026-07-29", -3_499),
-            ("2026-08-04", -100),
-            ("2026-10-15", -3_499),
+            ("2026-05-26", -99),
+            ("2026-06-08", -99),
+            ("2026-07-29", -2_749),
+            ("2026-08-04", -99),
+            ("2026-10-15", -2_749),
         ];
         let txns: Vec<Transaction> = bookings
             .iter()
@@ -3402,7 +3402,7 @@ mod tests {
         let f = &list[0];
         assert_eq!(
             f.message,
-            "Beispielzeitung Digital charged 34.99 EUR on 2026-10-15; the usual amount is 1.00 EUR (7 earlier bookings)."
+            "Beispielzeitung Digital charged 27.49 EUR on 2026-10-15; the usual amount is 0.99 EUR (7 earlier bookings)."
         );
         assert_eq!(f.cadence, None);
         // The July charge is in the history by now (60 days).
@@ -3440,7 +3440,7 @@ mod tests {
     fn unusual_charge_is_not_reported_twice() {
         // The series reports the price change; no unusual charge on top.
         let dates = monthly(2026, 6, 12, 6);
-        let txns = amounts_series(&dates, &[-100, -100, -100, -100, -3_499, -3_499]);
+        let txns = amounts_series(&dates, &[-99, -99, -99, -99, -2_749, -2_749]);
         let list = run(&txns, "2026-11-20");
         assert_eq!(
             visible(&list),

@@ -47,9 +47,21 @@ pub fn dir_link(link: &Path, target: &Path) -> bool {
     }
 }
 
+/// A temporary folder with no link on its path: on macOS the system's temp
+/// folder lies under `/var`, a link to `/private/var`, and a drop folder
+/// under a link is refused. Windows keeps the plain path (a canonical path
+/// there carries the verbatim prefix).
+pub fn tempdir() -> tempfile::TempDir {
+    if cfg!(windows) {
+        return tempfile::tempdir().unwrap();
+    }
+    let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+    tempfile::tempdir_in(base).unwrap()
+}
+
 /// A temp copy of `fixtures/data` with `fixtures/intake/eingang` as its inbox.
 pub fn data_copy() -> tempfile::TempDir {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempdir();
     copy_tree(&fixtures().join("data"), tmp.path());
     copy_tree(
         &fixtures().join("intake").join("eingang"),

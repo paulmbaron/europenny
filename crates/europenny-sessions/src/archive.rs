@@ -644,6 +644,7 @@ pub(crate) fn take_in(
         write_lines(lock, &entry.session_id, &lines)?;
     }
     entry.archived = Some(stamp.to_string());
+    entry.archived_parser = Some(PARSER_VERSION);
     entry.archived_position = step.last_position.or(entry.archived_position);
     Ok(Some(step))
 }
@@ -673,7 +674,7 @@ pub(crate) fn take_in_locked(
     let Some(e) = q.entries.iter().find(|e| e.session_id == session) else {
         return Ok(None);
     };
-    if e.archived.as_deref() == Some(stamp) || !archiving(&sessions_config(data)?, e) {
+    if taken_in(e, Some(stamp)) || !archiving(&sessions_config(data)?, e) {
         return Ok(None);
     }
     let lock = JournalLock::acquire(data)?;
@@ -859,7 +860,9 @@ impl ArchiveSweep {
 
 /// True when the sweep should archive the entry: registered for reading,
 /// its transcript at a plain path, not deleted by the person, and its stat
-/// stamp is not the one the archive last took in.
+/// stamp is not the one the archive last took in, or the archive took it in
+/// by an older reader (a newer one cuts typed messages by newer rules: the
+/// archive gets a stretch by them).
 fn archive_due(e: &QueueEntry) -> bool {
     !matches!(
         e.state,
@@ -867,7 +870,12 @@ fn archive_due(e: &QueueEntry) -> bool {
     ) && e.forgotten.is_none()
         && transcript_path_problem(&e.transcript).is_none()
         && e.stamp.is_some()
-        && e.archived != e.stamp
+        && !taken_in(e, e.stamp.as_deref())
+}
+
+/// True when the archive took in the transcript at `stamp` by this reader.
+fn taken_in(e: &QueueEntry, stamp: Option<&str>) -> bool {
+    stamp.is_some() && e.archived.as_deref() == stamp && e.archived_parser == Some(PARSER_VERSION)
 }
 
 /// The sessions the sweep would archive, oldest transcript first (the
@@ -942,6 +950,7 @@ pub(crate) fn archive_one(
         Err(err) => {
             // Looked at: tried again when the transcript changes.
             e.archived = Some(st.stamp.clone());
+            e.archived_parser = Some(PARSER_VERSION);
             store_queue(&lock, &q)?;
             return Err(SessionError::Unreadable {
                 session: session.to_string(),
@@ -1152,6 +1161,7 @@ pub fn forget(
     if let Some(e) = entry {
         e.forgotten = Some(now.to_string());
         e.archived = None;
+        e.archived_parser = None;
         e.archived_position = None;
         if e.state == State::Archived {
             e.state = State::Gone;

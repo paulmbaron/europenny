@@ -197,8 +197,8 @@ fn acceptance_2_trial_rolling_into_full_price() {
         .collect();
     assert_eq!(change.len(), 1, "{list:#?}");
     assert_eq!(change[0].counterparty, "Streamflix Digital Ltd");
-    assert_eq!(change[0].old_amount_minor, Some(-100));
-    assert_eq!(change[0].new_amount_minor, Some(-3_499));
+    assert_eq!(change[0].old_amount_minor, Some(-99));
+    assert_eq!(change[0].new_amount_minor, Some(-2_749));
     assert_eq!(change[0].dates, [date("2026-10-12")]);
 }
 

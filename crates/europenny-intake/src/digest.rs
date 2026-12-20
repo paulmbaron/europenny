@@ -1055,16 +1055,6 @@ pub fn digest(
             decisions.push(line);
         }
     }
-    // A record whose id the one-time renumbering changed was logged under
-    // its earlier id: the renumbering's line names the new ids, so the
-    // record is not listed again as one without a log line.
-    for e in journal
-        .entries
-        .iter()
-        .filter(|e| e.op == "session_renumber")
-    {
-        logged.extend(e.ids.iter().cloned());
-    }
     // A record whose run log line was lost (the log could not be written
     // after the record was) is listed from the records themselves.
     let after_time = |t: &str| {
@@ -1796,8 +1786,18 @@ pub(crate) mod tests {
         }
         let g3 = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(g3.decisions, ["recorded d-00000000aa from the log"]);
-        // A record the one-time renumbering gave a new id is not listed
-        // again: the renumbering's line names it.
+    }
+
+    /// A run log line of an operation the tool no longer has (the one-time
+    /// `session_renumber`) is passed over quietly: no fault, no event, no
+    /// decision line, nothing in the text.
+    #[test]
+    fn a_retired_run_log_line_is_ignored_quietly() {
+        let (data, _drop, cfg) = scenario();
+        let root = data.path();
+        let g = digest(&cfg, &opts(), None).unwrap();
+        mark_read(&cfg, &g.read_until).unwrap();
+        let before = digest(&cfg, &opts(), None).unwrap();
         {
             let lock = crate::journal::JournalLock::acquire(root).unwrap();
             assert!(
@@ -1809,9 +1809,14 @@ pub(crate) mod tests {
                 .is_none()
             );
         }
-        let g4 = digest(&cfg, &opts(), None).unwrap();
-        assert_eq!(g4.unattended_decisions_total, 0, "{g4:?}");
-        assert_eq!(g4.decisions, ["recorded d-00000000aa from the log"]);
+        let after = digest(&cfg, &opts(), None).unwrap();
+        assert_eq!(after.journal_unreadable, before.journal_unreadable);
+        assert_eq!(after.decisions_total, 0, "{after:?}");
+        assert_eq!(after.unattended_decisions_total, 0, "{after:?}");
+        assert!(after.events.is_empty(), "{after:?}");
+        let text = after.render_text();
+        assert!(!text.contains("renumber"), "{text}");
+        assert!(!text.contains("s-x"), "{text}");
     }
 
     #[test]

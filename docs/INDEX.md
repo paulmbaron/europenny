@@ -5,7 +5,7 @@ Status: design, 2026-12-18; I1 (entries, stat, check, write, todo, prune report,
 ## Why
 Fact sheets are checked and trustworthy, and there are few of them: a sheet costs a careful intake of one formal document. A person's knowledge mostly sits elsewhere: ledgers kept in prose, notes, drafts, research folders, PDFs and photos that were never taken in.
 
-A comparison on the first user's data made this concrete. Eight everyday questions were answered twice, once with europenny's tools and once with plain file search. europenny held 3 sheets against about 600 files. It was half as expensive in tokens and it lost on coverage: one deadline found where the files held twelve, and a note with an outdated amount contradicted the bank without anything saying so. A session that learns the tool is usually empty stops asking it.
+A comparison on a real person's data, outside the repository, made this concrete. Eight everyday questions were answered twice, once with europenny's tools and once with plain file search. europenny held a handful of sheets against hundreds of files. It was about half as expensive in tokens and it lost on coverage: it found a fraction of the deadlines the files held, and a note with an outdated amount contradicted the bank without anything saying so. A session that learns the tool is usually empty stops asking it.
 
 The index closes that gap. It makes europenny the first place a session asks, for everything the person has on file, and it says where each answer comes from.
 

@@ -54,7 +54,7 @@ fn stamped(e: &Env, text: &str) -> String {
 /// `rate`) and the research folder entry under the subject `subject`.
 fn indexed(rate: &str, subject: &str) -> Env {
     let e = env();
-    let ledger = draft("index-car-ledger.md").replace("635.10", rate);
+    let ledger = draft("index-car-ledger.md").replace("512.40", rate);
     call(&e, "index_write", json!({"draft": ledger}));
     let folder = draft("index-recherche.md")
         .replace("subjects: [lease-4711]", &format!("subjects: [{subject}]"));
@@ -77,11 +77,11 @@ fn the_card_merges_the_index_checked_beats_indexed() {
     let text = call(&e, "subject", json!({"subject": "lease-4711"}));
     // The checked value stays; the indexed one is a differs line.
     assert!(
-        text.contains("  monthly_rate = 635.10 EUR DISPUTED"),
+        text.contains("  monthly_rate = 512.40 EUR DISPUTED"),
         "{text}"
     );
     assert!(text.contains(
-        "indexed (read from files by a session; not checked, not compared with the bank):\n  monthly_rate: auto/CAR-LEDGER.md (Rates) says 640.00 EUR [user]; differs from the checked 635.10 EUR (2026-03-20-beispiel-leasing-bestaetigung)\n  odometer = 23400 km [user] [indexed: auto/CAR-LEDGER.md, Mileage]\n"
+        "indexed (read from files by a session; not checked, not compared with the bank):\n  monthly_rate: auto/CAR-LEDGER.md (Rates) says 640.00 EUR [user]; differs from the checked 512.40 EUR (2026-03-20-beispiel-leasing-bestaetigung)\n  odometer = 23400 km [user] [indexed: auto/CAR-LEDGER.md, Mileage]\n"
     ), "{text}");
     assert!(
         text.contains(
@@ -100,10 +100,10 @@ fn the_card_merges_the_index_checked_beats_indexed() {
         "{text}"
     );
     // An agreeing value is no line at all.
-    let same = indexed("635.10", "lease-4711");
+    let same = indexed("512.40", "lease-4711");
     let text = call(&same, "subject", json!({"subject": "lease-4711"}));
     assert!(!text.contains("monthly_rate: auto/"), "{text}");
-    assert!(!text.contains("monthly_rate = 635.10 EUR [user]"), "{text}");
+    assert!(!text.contains("monthly_rate = 512.40 EUR [user]"), "{text}");
     // JSON carries the whole picture.
     let v: Value = serde_json::from_str(&call(
         &e,
@@ -150,7 +150,7 @@ fn the_card_merges_the_index_checked_beats_indexed() {
 
 #[test]
 fn a_subject_only_the_index_knows_gets_a_card() {
-    let e = indexed("635.10", "bike-2027");
+    let e = indexed("512.40", "bike-2027");
     let text = call(&e, "subject", json!({"subject": "BIKE-2027"}));
     assert!(
         text.starts_with("bike-2027 | no sheet; known from index entries only\nfiles (newest first):\n  auto/recherche/ (research): Two synthetic"),
@@ -281,7 +281,7 @@ fn search_finds_entries_and_names_their_origin() {
     let text = call(&e, "search", json!({"query": "640"}));
     assert!(
         text.contains(
-            "(differs from the checked 635.10 EUR in 2026-03-20-beispiel-leasing-bestaetigung)"
+            "(differs from the checked 512.40 EUR in 2026-03-20-beispiel-leasing-bestaetigung)"
         ),
         "{text}"
     );
@@ -296,11 +296,11 @@ fn search_finds_entries_and_names_their_origin() {
     assert_eq!(v["hits"][0]["current"], false);
     // The same value as the sheet ranks below the sheet hits on a tie and
     // says so; sheet and bank hits name their origin.
-    let same = indexed("635.10", "lease-4711");
+    let same = indexed("512.40", "lease-4711");
     let v: Value = serde_json::from_str(&call(
         &same,
         "search",
-        json!({"query": "monthly_rate 635.10", "format": "json"}),
+        json!({"query": "monthly_rate 512.40", "format": "json"}),
     ))
     .unwrap();
     let hits = v["hits"].as_array().unwrap();
@@ -585,7 +585,7 @@ fn an_unreadable_index_is_named_by_every_reading_tool() {
     let card = call(&e, "subject", json!({"subject": "lease-4711"}));
     assert!(card.contains("\nindex: not read: "), "{card}");
     assert!(card.contains("is not a folder"), "{card}");
-    assert!(card.contains("  monthly_rate = 635.10 EUR"), "{card}");
+    assert!(card.contains("  monthly_rate = 512.40 EUR"), "{card}");
     let text = call(
         &e,
         "deadlines",

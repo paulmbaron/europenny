@@ -28,7 +28,7 @@ impl World {
         std::fs::create_dir_all(root.join("project-a")).unwrap();
         std::fs::write(
             data.join("auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md"),
-            "---\nid: 2026-03-20-beispiel-leasing-bestaetigung\ntitle: Leasing confirmation\nvault: auto\ntype: confirmation\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-03-20\nsource: mail:x\nstatus: open\nreviewed: 2026-03-25\nfacts:\n  - {key: monthly_rate, value: 635.10, unit: EUR, level: document}\n---\nConfirmation.\n",
+            "---\nid: 2026-03-20-beispiel-leasing-bestaetigung\ntitle: Leasing confirmation\nvault: auto\ntype: confirmation\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-03-20\nsource: mail:x\nstatus: open\nreviewed: 2026-03-25\nfacts:\n  - {key: monthly_rate, value: 512.40, unit: EUR, level: document}\n---\nConfirmation.\n",
         )
         .unwrap();
         let w = World {
@@ -366,7 +366,7 @@ fn a_fact_against_a_document_value_becomes_a_proposal() {
     assert_eq!(list.proposed.len(), 1);
     let reason = list.proposed[0].proposal_reason.clone().unwrap();
     assert!(
-        reason.contains("635.10") && reason.contains("640.00"),
+        reason.contains("512.40") && reason.contains("640.00"),
         "{reason}"
     );
     // The person says yes: current.
@@ -402,7 +402,7 @@ fn a_fact_against_a_document_value_becomes_a_proposal() {
         &[typed("Die Rate ist jetzt 640 Euro.", &day(10, 9))],
     );
     w2.mark("s-car", &p);
-    let mut d = fact("635,10");
+    let mut d = fact("512,40");
     d["stamp"] = json!(w2.stamp("s-car"));
     let out = w2.note(d).unwrap();
     assert_eq!(out.changes[0].what, "recorded");
@@ -1922,7 +1922,7 @@ fn a_second_note_keeps_the_first_part() {
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("message 1 was noted before") && e.contains("reread: true"),
+        e.contains("message 1 was noted before") && e.contains("it has a record"),
         "{e}"
     );
     assert_eq!(note_file(&w, "s-two").len(), 2);
@@ -2176,26 +2176,26 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     let p = w.transcript(
         "s-new",
         &[typed(
-            "Wir planen den Umzug nach Stuttgart im Sommer.",
+            "Wir planen den Umzug nach Musterhausen im Sommer.",
             &day(18, 9),
         )],
     );
     w.mark("s-new", &p);
-    let area = "projects/move-stuttgart";
+    let area = "projects/move-musterhausen";
     // The move came up in earlier sessions: those records are the evidence.
     let ev = earlier(&w, "the move");
     let out = w
         .note_by(
             json!({"session": "s-new", "stamp": w.stamp("s-new"),
-                "new_projects": [{"slug": "move-stuttgart", "title": "Move to Stuttgart", "goal": "Move by summer.", "where": ["wohnen/umzug"], "evidence": ev}],
-                "resolutions": [{"area": area, "kind": "decision", "topic": "move-date", "text": "Moves in summer.", "quote": "Wir planen den Umzug nach Stuttgart im Sommer.", "position": 1}],
+                "new_projects": [{"slug": "move-musterhausen", "title": "Move to Musterhausen", "goal": "Move by summer.", "where": ["wohnen/umzug"], "evidence": ev}],
+                "resolutions": [{"area": area, "kind": "decision", "topic": "move-date", "text": "Moves in summer.", "quote": "Wir planen den Umzug nach Musterhausen im Sommer.", "position": 1}],
                 "log": [{"area": area, "done": "Set up the move."}]}),
             By::Unattended,
         )
         .unwrap();
     assert!(
         out.render_text().contains(
-            "Tell the person in one line: set up project Move to Stuttgart (move-stuttgart)."
+            "Tell the person in one line: set up project Move to Musterhausen (move-musterhausen)."
         ),
         "{}",
         out.render_text()
@@ -2227,11 +2227,11 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     let g = europenny_intake::digest(&cfg, &opts, None).unwrap();
     let text = g.render_text();
     assert!(
-        text.contains(&format!("new projects (1):\n  - set up project Move to Stuttgart (move-stuttgart): Move by summer. - by an unattended run, session s-new; from {} of earlier sessions", ev.join(", "))),
+        text.contains(&format!("new projects (1):\n  - set up project Move to Musterhausen (move-musterhausen): Move by summer. - by an unattended run, session s-new; from {} of earlier sessions", ev.join(", "))),
         "{text}"
     );
     let l = list_projects(&w.data, false).unwrap();
-    assert_eq!(l.new, ["move-stuttgart"]);
+    assert_eq!(l.new, ["move-musterhausen"]);
     assert!(
         l.render_text()
             .contains("[new: not yet in a digest the person read]")
@@ -2243,14 +2243,14 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     // Sprawl: a near title, a near slug, a path inside: refused with the
     // projects it resembles, nothing created; accepted with distinct_from.
     for v in [
-        json!({"action": "create", "slug": "relocation", "title": "move to stuttgart!", "goal": "x"}),
-        json!({"action": "create", "slug": "move-stutgart", "title": "Something", "goal": "x"}),
+        json!({"action": "create", "slug": "relocation", "title": "move to musterhausen!", "goal": "x"}),
+        json!({"action": "create", "slug": "move-musterhasen", "title": "Something", "goal": "x"}),
         json!({"action": "create", "slug": "boxes", "title": "Boxes", "goal": "x", "where": ["wohnen/umzug"]}),
     ] {
         let e = set(&w, v.clone()).unwrap_err().to_string();
         assert!(
             e.contains("nothing was created")
-                && e.contains("move-stuttgart")
+                && e.contains("move-musterhausen")
                 && e.contains("distinct_from"),
             "{v}: {e}"
         );
@@ -2274,12 +2274,12 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
             By::Unattended,
         )
     };
-    let e = un(json!({"action": "change", "slug": "move-stuttgart", "goal": "Move by August."}))
+    let e = un(json!({"action": "change", "slug": "move-musterhausen", "goal": "Move by August."}))
         .unwrap_err()
         .to_string();
     assert!(e.contains("replaces nothing"), "{e}");
     un(json!({"action": "change", "slug": "relocation", "where": ["wohnen/umzug-neu"]})).unwrap();
-    let e = un(json!({"action": "change", "slug": "move-stuttgart", "state": "done"}))
+    let e = un(json!({"action": "change", "slug": "move-musterhausen", "state": "done"}))
         .unwrap_err()
         .to_string();
     assert!(e.contains("the person's call"), "{e}");
@@ -2303,7 +2303,7 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     );
     assert_eq!(w.records().len(), 1);
     // Pure decisions on the names.
-    assert!(alike("Move to Stuttgart", "move-to-stutgart"));
+    assert!(alike("Move to Musterhausen", "move-to-musterhasen"));
     assert!(!alike("car", "boat"));
     assert!(
         resembling(
@@ -2354,6 +2354,9 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .unwrap()
     };
     let a = draft("parking", "Wir behalten den Stellplatz.", 1);
+    // Another message than a: whichever comes second has no record for its
+    // message, but the first stored it from the same digest, so it is
+    // refused all the same.
     let b = draft("cellar", "Und die Kellerbox geben wir zurueck.", 2);
     // Both wait for the lock this test holds, then go one after the other.
     let held = JournalLock::acquire(&w.data).unwrap();
@@ -2376,7 +2379,9 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .collect();
     assert_eq!((ok.len(), refused.len()), (1, 1), "{refused:?}");
     assert!(
-        refused[0].contains("was noted before") && refused[0].contains("noted already"),
+        refused[0].contains("noted from the same digest")
+            && refused[0].contains("read session_digest again")
+            && refused[0].contains("noted already"),
         "{refused:?}"
     );
     // Stored once: one block, one record, the queue at the stamp.
@@ -2407,6 +2412,299 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .unwrap();
     assert!(out.written.is_empty() && out.warnings[0].contains("noted already"));
     assert_eq!(note_file(&w, "s-race").len(), 2);
+}
+
+/// A decision an earlier note missed: in the full profile a normal note
+/// adds its record, also with no new typed message since (from a later
+/// digest; one from the same digest is refused), and leaves every other
+/// record, mark and log line alone; a message that has a record is refused,
+/// and the unattended profile keeps the refusal.
+#[test]
+fn a_note_adds_a_missed_decision_of_an_earlier_message() {
+    let w = World::new();
+    let p = w.transcript(
+        "s-miss",
+        &[
+            typed("Wir behalten den Stellplatz.", &day(18, 9)),
+            typed(
+                "Die Kellerbox geben wir zum Monatsende zurueck.",
+                &day(18, 10),
+            ),
+            typed("Das Fahrrad bleibt im Hof stehen.", &day(18, 11)),
+            typed("Den Wagen lassen wir im Fruehjahr pruefen.", &day(18, 12)),
+        ],
+    );
+    w.mark("s-miss", &p);
+    let stamp = w.stamp("s-miss");
+    let first = w
+        .note(json!({"session": "s-miss", "stamp": stamp, "resolutions": [
+            {"area": "wohnen", "kind": "decision", "topic": "parking", "text": "Keeps the parking space.", "quote": "Wir behalten den Stellplatz.", "position": 1},
+            {"area": "auto", "kind": "decision", "topic": "inspection", "text": "Inspection in spring.", "quote": "Den Wagen lassen wir im Fruehjahr pruefen.", "position": 4}],
+            "log": [{"area": "wohnen", "done": "Sorted the parking space."},
+                    {"area": "auto", "done": "Planned the inspection."}]}))
+        .unwrap();
+    assert_eq!(first.changes.len(), 2);
+    let read = |w: &World| {
+        let e = queue_view(&w.data).unwrap().find("s-miss").unwrap().clone();
+        (e.read_bytes, e.read_position, e.state)
+    };
+    let mark_before = read(&w);
+    assert_eq!(mark_before.1, Some(4));
+    let log = |area: &str| {
+        std::fs::read_to_string(w.data.join(format!("_europenny/sessions/logs/{area}.md"))).unwrap()
+    };
+    let auto_before = log("auto");
+    // From the digest the first note came from, an addition is refused: that
+    // digest's note was stored, and the two would record one decision twice.
+    let e = w
+        .note(json!({"session": "s-miss", "stamp": stamp, "resolutions": [
+            {"area": "wohnen", "kind": "decision", "topic": "cellar", "text": "Returns the cellar box.", "quote": "Die Kellerbox geben wir zum Monatsende zurueck.", "position": 2}]}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("message 2 was noted from the same digest")
+            && e.contains("read session_digest again"),
+        "{e}"
+    );
+    assert_eq!(note_file(&w, "s-miss").len(), 1);
+    // The session goes on without a typed message (an answer of the
+    // assistant): a later digest has a newer stamp.
+    append(&p, &(reply("Notiert.", &day(18, 12), None) + "\n"));
+    let later = w.stamp("s-miss");
+    assert_ne!(later, stamp);
+    // The unattended profile keeps the refusal, with no hint to re-read.
+    let missed = |by: By| {
+        w.note_by(
+            json!({"session": "s-miss", "stamp": later, "resolutions": [
+                {"area": "wohnen", "kind": "decision", "topic": "cellar", "text": "Returns the cellar box.", "quote": "Die Kellerbox geben wir zum Monatsende zurueck.", "position": 2}],
+                "log": [{"area": "wohnen", "done": "Added the cellar decision."}]}),
+            by,
+        )
+    };
+    let e = missed(By::Unattended).unwrap_err().to_string();
+    assert!(e.contains("message 2 was noted before"), "{e}");
+    assert!(
+        !e.contains("reread") && !e.contains("it has a record"),
+        "{e}"
+    );
+    // The full profile adds it, with no new message since the last note.
+    let out = missed(By::Full).unwrap();
+    assert_eq!(out.changes.len(), 1, "{:?}", out.changes);
+    assert_eq!(out.changes[0].what, "recorded");
+    let rs = w.records();
+    assert_eq!(rs.len(), 3);
+    let added = rs.iter().find(|r| r.topic == "cellar").unwrap();
+    assert_eq!((added.position, added.state), (2, RecordState::Current));
+    assert!(
+        rs.iter()
+            .all(|r| !r.not_in_latest_note && r.state == RecordState::Current)
+    );
+    // The read mark stays; the earlier block stays; the new one says what
+    // it adds.
+    let mark = read(&w);
+    assert_eq!(mark.1, mark_before.1);
+    assert!(mark.0 >= mark_before.0, "{mark:?} {mark_before:?}");
+    let blocks = note_file(&w, "s-miss");
+    assert_eq!(blocks.len(), 2);
+    assert_eq!(blocks[0].resolutions.len(), 2);
+    assert_eq!(
+        (blocks[1].after_position, blocks[1].to_position),
+        (4, Some(4))
+    );
+    assert_eq!(blocks[1].adds_earlier, [2]);
+    assert!(!blocks[1].reread);
+    // The area log gains the line; the other area's log is untouched.
+    let wohnen = log("wohnen");
+    assert!(
+        wohnen.contains("Sorted the parking space.")
+            && wohnen.contains("Added the cellar decision.")
+            && wohnen.contains("no new message, adds earlier message 2")
+            && wohnen.contains(&added.id),
+        "{wohnen}"
+    );
+    assert_eq!(log("auto"), auto_before);
+    // The same note sent again finds its own block: nothing twice.
+    missed(By::Full).unwrap();
+    assert_eq!(note_file(&w, "s-miss").len(), 2);
+    assert_eq!(w.records().len(), 3);
+    // A message that has a record is refused, under another topic too.
+    let e = w
+        .note(json!({"session": "s-miss", "stamp": later, "resolutions": [
+            {"area": "wohnen", "kind": "decision", "topic": "cellar-box", "text": "x", "quote": "Die Kellerbox geben wir zum Monatsende zurueck.", "position": 2}]}))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("message 2 was noted before") && e.contains("it has a record"),
+        "{e}"
+    );
+    // With a new message, a note covers it and adds an earlier one too;
+    // the quote rules hold for the earlier one as for any.
+    append(
+        &p,
+        &(typed("Die Garage kuendigen wir nicht.", &day(18, 13)) + "\n"),
+    );
+    let newer = w.stamp("s-miss");
+    let e = w
+        .note(json!({"session": "s-miss", "stamp": newer, "resolutions": [
+            {"area": "wohnen", "kind": "decision", "topic": "bike", "text": "x", "quote": "Das Fahrrad bleibt", "position": 3}]}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("resolution 1"), "{e}");
+    let out = w
+        .note(json!({"session": "s-miss", "stamp": newer, "resolutions": [
+            {"area": "wohnen", "kind": "decision", "topic": "bike", "text": "Bike stays in the yard.", "quote": "Das Fahrrad bleibt im Hof stehen.", "position": 3},
+            {"area": "wohnen", "kind": "decision", "topic": "garage", "text": "Keeps the garage.", "quote": "Die Garage kuendigen wir nicht.", "position": 5}]}))
+        .unwrap();
+    assert_eq!(out.changes.len(), 2, "{:?}", out.changes);
+    let blocks = note_file(&w, "s-miss");
+    assert_eq!(blocks.len(), 3);
+    assert_eq!(
+        (blocks[2].after_position, blocks[2].to_position),
+        (4, Some(5))
+    );
+    assert_eq!(blocks[2].adds_earlier, [3]);
+    assert_eq!(read(&w).1, Some(5));
+    assert_eq!(w.records().len(), 5);
+}
+
+/// Four typed messages, the first note recording message 4 in `auto`; the
+/// transcript and the note's stamp.
+fn four_noted(w: &World, session: &str) -> (PathBuf, String) {
+    let p = w.transcript(
+        session,
+        &[
+            typed("Wir behalten den Stellplatz.", &day(18, 9)),
+            typed(
+                "Die Kellerbox geben wir zum Monatsende zurueck.",
+                &day(18, 10),
+            ),
+            typed("Das Fahrrad bleibt im Hof stehen.", &day(18, 11)),
+            typed("Den Wagen lassen wir im Fruehjahr pruefen.", &day(18, 12)),
+        ],
+    );
+    w.mark(session, &p);
+    let stamp = w.stamp(session);
+    w.note(json!({"session": session, "stamp": stamp, "resolutions": [
+        {"area": "auto", "kind": "decision", "topic": "inspection", "text": "Inspection in spring.", "quote": "Den Wagen lassen wir im Fruehjahr pruefen.", "position": 4}]}))
+        .unwrap();
+    (p, stamp)
+}
+
+/// How often `id` is listed in the blocks of `session`'s note.
+fn listed(w: &World, session: &str, id: &str) -> usize {
+    note_file(w, session)
+        .iter()
+        .flat_map(|b| b.resolutions.iter())
+        .filter(|r| r.id == id)
+        .count()
+}
+
+/// A forward note whose area logs failed, sent again corrected with an
+/// addition for an earlier message, replaces its own block: message 5 is
+/// covered once.
+#[test]
+fn a_corrected_resend_with_an_addition_replaces_its_block() {
+    let w = World::new();
+    let (p, _) = four_noted(&w, "s-fix");
+    append(
+        &p,
+        &(typed("Die Garage kuendigen wir nicht.", &day(18, 13)) + "\n"),
+    );
+    let s2 = w.stamp("s-fix");
+    let garage = json!({"area": "wohnen", "kind": "decision", "topic": "garage", "text": "Keeps the garage.", "quote": "Die Garage kuendigen wir nicht.", "position": 5});
+    // The wohnen log is blocked by a folder of its name: the logs stage fails.
+    let blocker = w.data.join("_europenny/sessions/logs/wohnen.md");
+    std::fs::create_dir_all(&blocker).unwrap();
+    let e = w
+        .note(json!({"session": "s-fix", "stamp": s2, "resolutions": [garage.clone()]}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not stored: the area logs, the queue"), "{e}");
+    std::fs::remove_dir(&blocker).unwrap();
+    // Sent again, corrected: it also adds the missed message 3.
+    w.note(json!({"session": "s-fix", "stamp": s2, "resolutions": [garage,
+        {"area": "wohnen", "kind": "decision", "topic": "bike", "text": "Bike stays in the yard.", "quote": "Das Fahrrad bleibt im Hof stehen.", "position": 3}]}))
+        .unwrap();
+    let blocks = note_file(&w, "s-fix");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(
+        (blocks[1].after_position, blocks[1].to_position),
+        (4, Some(5))
+    );
+    assert_eq!(blocks[1].adds_earlier, [3]);
+    let rs = w.records();
+    assert_eq!(rs.len(), 3);
+    let garage_id = &rs.iter().find(|r| r.topic == "garage").unwrap().id;
+    assert_eq!(listed(&w, "s-fix", garage_id), 1);
+    let log = std::fs::read_to_string(&blocker).unwrap();
+    assert_eq!(log.matches(garage_id.as_str()).count(), 1, "{log}");
+}
+
+/// The earlier messages a block names are those it got a record for: a
+/// statement already recorded in another session (a fork) adds nothing,
+/// and a note that repeats its own addition and adds another replaces its
+/// block, so each record is listed once.
+#[test]
+fn a_block_names_only_the_earlier_messages_it_got_a_record_for() {
+    let w = World::new();
+    // A fork: message 1 is recorded in the original session.
+    let line = typed(
+        "Wir verlaengern den Leasingvertrag um ein Jahr.",
+        &day(10, 9),
+    );
+    let a = w.transcript("s-orig", std::slice::from_ref(&line));
+    let b = w.transcript(
+        "s-fork",
+        &[
+            line.clone(),
+            typed("Wir behalten den Stellplatz.", &day(12, 9)),
+        ],
+    );
+    w.mark("s-orig", &a);
+    w.mark("s-fork", &b);
+    w.decide(
+        "s-orig",
+        "lease",
+        "Wir verlaengern den Leasingvertrag um ein Jahr.",
+        1,
+    )
+    .unwrap();
+    w.decide("s-fork", "parking", "Wir behalten den Stellplatz.", 2)
+        .unwrap();
+    append(&b, &(reply("Notiert.", &day(12, 10), None) + "\n"));
+    let out = w
+        .note(json!({"session": "s-fork", "stamp": w.stamp("s-fork"), "resolutions": [
+            {"area": "auto", "kind": "decision", "topic": "lease-term", "text": "Extends the lease.", "quote": "Wir verlaengern den Leasingvertrag um ein Jahr.", "position": 1}]}))
+        .unwrap();
+    assert!(out.not_added[0].contains("also in this session"), "{out:?}");
+    let blocks = note_file(&w, "s-fork");
+    let last = blocks.last().unwrap();
+    assert!(last.adds_earlier.is_empty(), "{last:?}");
+    assert!(last.resolutions.is_empty(), "{last:?}");
+    assert_eq!(w.records().len(), 2);
+
+    // Its own addition repeated, with another: one block, each record once.
+    let (p, _) = four_noted(&w, "s-again");
+    append(&p, &(reply("Notiert.", &day(18, 13), None) + "\n"));
+    let s2 = w.stamp("s-again");
+    let bike = json!({"area": "wohnen", "kind": "decision", "topic": "bike", "text": "Bike stays in the yard.", "quote": "Das Fahrrad bleibt im Hof stehen.", "position": 3});
+    w.note(json!({"session": "s-again", "stamp": s2, "resolutions": [bike.clone()]}))
+        .unwrap();
+    w.note(json!({"session": "s-again", "stamp": s2, "resolutions": [bike,
+        {"area": "wohnen", "kind": "decision", "topic": "cellar", "text": "Returns the cellar box.", "quote": "Die Kellerbox geben wir zum Monatsende zurueck.", "position": 2}]}))
+        .unwrap();
+    let blocks = note_file(&w, "s-again");
+    assert_eq!(blocks.len(), 2, "{blocks:?}");
+    assert_eq!(blocks[1].adds_earlier, [2, 3]);
+    let rs = w.records();
+    let bike_id = &rs
+        .iter()
+        .find(|r| r.session == "s-again" && r.topic == "bike")
+        .unwrap()
+        .id;
+    assert_eq!(listed(&w, "s-again", bike_id), 1);
+    let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/wohnen.md")).unwrap();
+    assert_eq!(log.matches(bike_id.as_str()).count(), 1, "{log}");
 }
 
 /// Item 2: creating and changing are distinct; a change answers with old
@@ -2555,7 +2853,7 @@ fn paths_and_names_decide_what_a_new_project_resembles() {
     .unwrap();
     set(
         &w,
-        json!({"action": "create", "slug": "hochzeit", "title": "Hochzeit", "goal": "Plan the wedding."}),
+        json!({"action": "create", "slug": "gartenhaus", "title": "Gartenhaus", "goal": "Build the garden house."}),
     )
     .unwrap();
     // Another year: a different undertaking, with a note.
@@ -2574,11 +2872,11 @@ fn paths_and_names_decide_what_a_new_project_resembles() {
     // One with a number against one without: alike.
     let e = set(
         &w,
-        json!({"action": "create", "slug": "hochzeit-2027", "title": "Hochzeit 2027", "goal": "x"}),
+        json!({"action": "create", "slug": "gartenhaus-2027", "title": "Gartenhaus 2027", "goal": "x"}),
     )
     .unwrap_err()
     .to_string();
-    assert!(e.contains("resembles hochzeit"), "{e}");
+    assert!(e.contains("resembles gartenhaus"), "{e}");
     // A path inside another's folder: a note; the same path: refused.
     let out = set(
         &w,
@@ -2827,13 +3125,13 @@ fn a_project_is_set_up_when_it_comes_up_in_another_session() {
     let p3 = w.transcript(
         "s-three",
         &[typed(
-            "Die Hochzeit wird unser grosses Projekt fuer das naechste Jahr.",
+            "Das Gartenhaus wird unser grosses Projekt fuer das naechste Jahr.",
             &day(18, 11),
         )],
     );
     w.mark("s-three", &p3);
-    let said = json!({"action": "create", "slug": "wedding", "title": "Wedding", "goal": "Marry next year.", "session": "s-three",
-        "quote": "Die Hochzeit wird unser grosses Projekt fuer das naechste Jahr.", "position": 1});
+    let said = json!({"action": "create", "slug": "garden-house", "title": "Garden house", "goal": "Build it next year.", "session": "s-three",
+        "quote": "Das Gartenhaus wird unser grosses Projekt fuer das naechste Jahr.", "position": 1});
     let out = set_raw(&w, said.clone(), By::Unattended).unwrap();
     assert_eq!(out.what, "not_created");
     assert!(
@@ -2846,7 +3144,7 @@ fn a_project_is_set_up_when_it_comes_up_in_another_session() {
     );
     // A quote that fails the rules: nothing set up, no error.
     let mut wrong = said.clone();
-    wrong["quote"] = json!("Die Hochzeit wird klein.");
+    wrong["quote"] = json!("Das Gartenhaus wird klein.");
     let out = set_raw(&w, wrong, By::Full).unwrap();
     assert_eq!(out.what, "not_created");
     assert!(
@@ -2862,10 +3160,10 @@ fn a_project_is_set_up_when_it_comes_up_in_another_session() {
     let origin = out.project.unwrap().origin.unwrap();
     assert_eq!((origin.session.as_str(), origin.position), ("s-three", 1));
     assert!(
-        project_card(&w.data, "wedding")
+        project_card(&w.data, "garden-house")
             .unwrap()
             .render_text()
-            .contains("the person said \"Die Hochzeit wird unser grosses Projekt")
+            .contains("the person said \"Das Gartenhaus wird unser grosses Projekt")
     );
     // No brake: unattended runs set up every project that has evidence.
     for word in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {

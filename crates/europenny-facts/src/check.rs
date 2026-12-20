@@ -522,8 +522,8 @@ pub(crate) mod tests {
     #[test]
     fn equal_levels_conflict_is_error() {
         let s = [
-            sheet(A, &[], &[&rate("635.11")]),
-            sheet(B, &[], &[&rate("635.10")]),
+            sheet(A, &[], &[&rate("512.41")]),
+            sheet(B, &[], &[&rate("512.40")]),
         ];
         let f = run(&s);
         assert_eq!(f.len(), 1);
@@ -539,8 +539,8 @@ pub(crate) mod tests {
     #[test]
     fn numeric_equality_is_no_conflict() {
         let s = [
-            sheet(A, &[], &[&rate("635.1")]),
-            sheet(B, &[], &[&rate("\"635.10\"")]),
+            sheet(A, &[], &[&rate("512.4")]),
+            sheet(B, &[], &[&rate("\"512.40\"")]),
         ];
         assert!(run(&s).is_empty());
     }

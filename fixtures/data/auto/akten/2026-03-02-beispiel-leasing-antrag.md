@@ -14,7 +14,7 @@ reviewed: 2026-03-03
 generated_by: synthetic fixture
 tax: none
 facts:
-  - {key: monthly_rate, value: 635.11, unit: EUR, level: document, note: "Page 2, rate table"}
+  - {key: monthly_rate, value: 512.41, unit: EUR, level: document, note: "Page 2, rate table"}
   - {key: term_months, value: 36, unit: months, level: document}
   - {key: down_payment, value: 0, unit: EUR, level: document}
   - {key: end_date, value: 2029-04-16, level: user, note: "Stated by Anna from her notes"}

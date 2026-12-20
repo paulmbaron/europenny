@@ -593,6 +593,16 @@ mod tests {
         }
     }
 
+    /// A temporary folder with no link on its path (the macOS temp folder
+    /// lies under `/var`, a link, and a drop folder under a link is refused).
+    fn link_free_tempdir() -> tempfile::TempDir {
+        if cfg!(windows) {
+            return tempfile::tempdir().unwrap();
+        }
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
     fn data() -> tempfile::TempDir {
         let tmp = tempfile::tempdir().unwrap();
         copy_tree(&fixtures().join("data"), tmp.path());
@@ -780,7 +790,7 @@ mod tests {
         let tmp = data();
         let d = tmp.path().to_string_lossy().into_owned();
         let db = tmp.path().join("none.db").to_string_lossy().into_owned();
-        let drop = tempfile::tempdir().unwrap();
+        let drop = link_free_tempdir();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
         let p = drop.path().join("scan.pdf");
         std::fs::write(&p, "%PDF synthetic").unwrap();

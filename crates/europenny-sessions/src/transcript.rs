@@ -1054,24 +1054,6 @@ fn trimmed(texts: Vec<Segment>) -> (Vec<Segment>, bool) {
     (merged, cut)
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Tests only: read by the rules of parser 1, which did not count the
-    /// messages typed while the assistant worked (a store of the earlier
-    /// count is built with it).
-    pub(crate) static EARLIER_RULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-#[cfg(test)]
-fn earlier_rules() -> bool {
-    EARLIER_RULES.with(std::cell::Cell::get)
-}
-
-#[cfg(not(test))]
-fn earlier_rules() -> bool {
-    false
-}
-
 /// What a `queued_command` attachment is (a pure decision on its JSON):
 /// `None` when it is not one of the person's typed messages (a task
 /// notification or any other machine message: `commandMode` is not
@@ -1372,7 +1354,7 @@ impl Builder {
             }
             Some("user") => self.user(raw),
             Some("assistant") => self.assistant(raw),
-            Some("attachment") if !earlier_rules() => self.attachment(raw),
+            Some("attachment") => self.attachment(raw),
             _ => self.stats.skipped += 1,
         }
     }
@@ -2483,10 +2465,10 @@ pub(crate) mod tests {
         assert_eq!(msg("ja").check_quote(" "), QuoteCheck::NotFound);
         // A number's dot is no sentence end.
         let n = msg(&format!(
-            "{filler}Die Rate ist 635.10 Euro im Monat ab jetzt."
+            "{filler}Die Rate ist 512.40 Euro im Monat ab jetzt."
         ));
         assert!(matches!(
-            n.check_quote("10 Euro im Monat ab jetzt."),
+            n.check_quote("40 Euro im Monat ab jetzt."),
             QuoteCheck::NotWholeSentences { .. }
         ));
         assert_eq!(list_marker("12. x"), 4);

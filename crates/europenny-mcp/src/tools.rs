@@ -3531,7 +3531,7 @@ mod tests {
         // A change inside the 90-day window shows; an older one does not.
         let text = ok(&ctx, "recurring", json!({"filter": "streamflix"}));
         assert!(
-            text.contains("monthly -34.99 EUR (changed from 1.00 to 34.99 EUR on 2026-10-12)"),
+            text.contains("monthly -27.49 EUR (changed from 0.99 to 27.49 EUR on 2026-10-12)"),
             "{text}"
         );
         let text = ok(&ctx, "recurring", json!({"filter": "stadtwerke"}));

@@ -50,8 +50,8 @@ fn case3_rate_conflict_without_supersedes_is_error() {
     let (a, b) = (f.a.as_ref().unwrap(), f.b.as_ref().unwrap());
     assert_eq!(a.sheet, "2026-03-02-beispiel-leasing-antrag");
     assert_eq!(b.sheet, "2026-03-20-beispiel-leasing-bestaetigung");
-    assert_eq!(a.value.to_string(), "635.11");
-    assert_eq!(b.value.to_string(), "635.10");
+    assert_eq!(a.value.to_string(), "512.41");
+    assert_eq!(b.value.to_string(), "512.40");
 }
 
 #[test]
@@ -68,8 +68,8 @@ fn case3_under_two_key_names_is_a_conflict() {
         .expect("alias conflict");
     assert_eq!(conflict.key.as_deref(), Some("monthly_rate"));
     assert_eq!(conflict.severity, Severity::Error);
-    assert_eq!(conflict.a.as_ref().unwrap().value.to_string(), "635.11");
-    assert_eq!(conflict.b.as_ref().unwrap().value.to_string(), "635.10");
+    assert_eq!(conflict.a.as_ref().unwrap().value.to_string(), "512.41");
+    assert_eq!(conflict.b.as_ref().unwrap().value.to_string(), "512.40");
     assert!(
         conflict
             .message

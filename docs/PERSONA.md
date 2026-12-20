@@ -3,15 +3,15 @@
 Status: design, 2026-12-18. It sits on top of the index (`docs/INDEX.md`) and the fact sheets. Milestones P1 and P2 at the end.
 
 ## Why
-The most useful tool can be traced to simple basics about the person. "I am a renter, so there has to be a monthly rent statement somewhere. I am a worker, I have a job at X." A good personal assistant starts there and lets everything else hang off it.
+The most useful tool can be traced to simple basics about the person. Someone who rents has a lease and a rent that leaves the account every month; someone who works has an employer, a contract and a payslip. A good personal assistant starts there and lets everything else hang off it.
 
-The first user's idea, in his words, is that expectations exist so that
+Expectations exist so that
 1. agents know what to look for during onboarding,
 2. a new chat has a top-level idea of the person without hunting through clues,
 3. expectations flow through the conversation naturally, the way a person's assistant would bring something up.
 
-The idea was tried by hand on the first user's files before anything was built. Three readers wrote role sheets from his folders and bank bookings; a fourth condensed them into one page. Two results decided the design:
-- A session had told him "no lease on file" four days earlier. Starting from the role "tenant", a reader went looking for the lease and found it within minutes, as two photos in a tax folder from two years before, outside the data folder. The lease settled a dispute the earlier session had argued from memory.
+The idea was tried by hand on a real person's files, outside the repository, before anything was built: readers wrote role sheets from the folders and bank bookings, and another condensed them into one page. Two results decided the design:
+- A paper an earlier session had called missing was found within minutes once a reader started from the role it belongs to and went looking for it, in a place outside the data folder. Starting from the role finds what a search over the documents on file misses.
 - The page that worked had a fixed shape: a brief, a table of roles, and per role the standing terms, the rhythm, the expected papers each with a state, and at most two things worth raising. That shape is the schema below.
 
 ## What the persona is, and is not
@@ -34,7 +34,7 @@ roles:
   - role: tenant            # a pack role or any other word
     label: Flat, Lindenstr. 5
     counterparty: Vermietung Lindenhof GbR
-    since: 2023-04-01       # optional
+    since: 2021-09-15       # optional
     status: active          # active, ended, planned, dormant
     area: wohnen            # the vault, or a named area outside the vaults; follow-ups are shown only there
     subjects: [lease-lindenhof]          # subject keys of sheets and entries
@@ -42,7 +42,7 @@ roles:
     expectations:
       - paper: mietvertrag               # a pack paper key or free text
         state: partly                    # on_file, partly, open, asked, not_applicable, declined
-        file: wohnen/akten/2023-04-01-lindenhof-mietvertrag.md   # sheet, entry or path, when there is one
+        file: wohnen/akten/2021-09-15-lindenhof-mietvertrag.md   # sheet, entry or path, when there is one
         asked: 2026-11-20                # when the person was last asked
         note: hands over the original when found
 decisions:                  # made by the person; a session does not reopen them
@@ -50,7 +50,7 @@ decisions:                  # made by the person; a session does not reopen them
     date: 2026-11-02
     source: finanzen/BUDGET.md
 handling:                   # pointers to where the person's rules live, never copies
-  - rule: written contact, no phone calls
+  - rule: answers in short lines with the source named
     where: standing instructions
 unknown:                    # questions worth asking once, at a fitting moment
   - question: When is the next rent step?
@@ -86,7 +86,7 @@ cadence = "yearly"
 usual_months = [9, 10, 11, 12]
 ```
 
-The German pack starts with the roles the first user's sheets needed and their neighbours: tenant, owner-occupier, employee, former employee, self-employed, founder or partner in a company, car lessee, car owner, borrower, account and card holder, insured person, taxpayer, patient, partner or spouse, parent, student, subscriber and member, utility customer, shareholder. A role outside the pack is allowed and simply has no expected papers until the person or a session adds some.
+The German pack starts with common roles: tenant, owner-occupier, employee, former employee, self-employed, founder or partner in a company, car lessee, car owner, borrower, account and card holder, insured person, taxpayer, patient, partner or spouse, parent, student, subscriber and member, utility customer, shareholder. A role outside the pack is allowed and simply has no expected papers until the person or a session adds some.
 
 Templates are wrong at the edges (a graduated rent, employee shares, a dormant partnership). Therefore an expectation is a prompt and never an error: nothing in `facts check` or any exit code depends on it, and `not_applicable` is a first-class answer.
 
@@ -95,7 +95,7 @@ Templates are wrong at the edges (a graduated rent, employee shares, a dormant p
 
 **2. A new chat.** `overview` opens with the persona: the brief, then one line per active role with its instance. No amounts: the overview is loaded into every chat, including chats about something else, so pay, rent and loan figures stay on the role's own card and are read when the session is about that area. A few hundred tokens. A session that reads only this already behaves sensibly.
 
-The part that is in every chat says who the person is and holds no follow-ups. The first user corrected a single page after one day: someone doing tax research does not want to be reminded of job follow-ups. So the persona is cut in two. The overview (brief and role lines) is everywhere. Everything that asks something of the person (open papers, open questions, points worth raising, records to repair) belongs to a role, each role belongs to an area (a vault, or a named area outside the vaults), and it is shown only when that area is the topic: on the role card, on the cards of the role's subjects, and in `overview` called with `area`. `overview` without `area` lists deadlines as before, because a date is a fact about the calendar; it lists no follow-ups.
+The part that is in every chat says who the person is and holds no follow-ups. A single page was corrected after one day of use: someone doing tax research does not want to be reminded of job follow-ups. So the persona is cut in two. The overview (brief and role lines) is everywhere. Everything that asks something of the person (open papers, open questions, points worth raising, records to repair) belongs to a role, each role belongs to an area (a vault, or a named area outside the vaults), and it is shown only when that area is the topic: on the role card, on the cards of the role's subjects, and in `overview` called with `area`. `overview` without `area` lists deadlines as before, because a date is a fact about the calendar; it lists no follow-ups.
 
 A tool that has to be called is a tool that is sometimes not called, so the brief must not depend on a call. The server composes its instructions at start from the persona: the brief and one line per active role, names of roles and counterparties only, no amounts, capped at 1,500 characters. A client loads server instructions into every chat in which the server is connected, so the top-level idea of the person is there before the first message. `setup` also writes the same block, between markers it owns, into the person's standing instructions file when they agree, for chats in which the server is not connected. Amounts, dates and what is live stay behind `overview`, which reads them fresh.
 
@@ -119,7 +119,7 @@ Profiles: full offers all; unattended offers `persona`, `persona_propose` and `e
 CLI: `europenny persona show|propose|check|write|set`, each with `--json`.
 
 ## Acceptance
-Case 8, for the architecture file: a session told the person no lease was on file, and advised on a dispute from memory. With the persona, the role "tenant" names the lease as an expected paper, the hunt finds it or the person is asked once, and the answer is recorded. Synthetic tests: role proposal from a synthetic history, live terms on the role card, the two-line cap and its ranking, state changes, that an `asked` expectation is not raised again, limits, refusal of clinical keys under a health role in the pack test.
+Case 8, for the architecture file: a session told the person a paper was not on file and advised from memory. With the persona, the role the paper belongs to names it as an expected paper, the hunt finds it or the person is asked once, and the answer is recorded. Synthetic tests: role proposal from a synthetic history, live terms on the role card, the two-line cap and its ranking, state changes, that an `asked` expectation is not raised again, limits, refusal of clinical keys under a health role in the pack test.
 
 ## Milestones
 | | Contents | Crates |

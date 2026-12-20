@@ -1453,7 +1453,7 @@ mod tests {
         assert!(antrag.snippet.contains(" [superseded]"), "{hits:?}");
         assert!(hits.last() == Some(antrag), "{hits:?}");
         // The disputed lease rate carries the tag.
-        let (hits, _) = search(&fb, &txns, &query_words("monthly_rate 635"), 8);
+        let (hits, _) = search(&fb, &txns, &query_words("monthly_rate 512"), 8);
         assert!(
             hits.iter().any(|h| h.snippet.contains(" DISPUTED")),
             "{hits:?}"

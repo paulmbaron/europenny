@@ -64,13 +64,13 @@ fn outputs_stay_identical() {
     // of the fixtures names the [person] alias setting; C1: the subject
     // answer ends with its scope line; C1 review: no reading record counts
     // as not read, gone entries are not looked at, an unknown subject is no
-    // such subject); a change here
+    // such subject; publishing: the fixture amounts were invented anew); a change here
     // means an output changed.
     assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
     assert_eq!(gr, GROWN_DIGEST, "grown folder");
 }
 
-const FIXTURES_DIGEST: &str = "06e8fd1b2749eafa7ce6c3d412bb9c77751c0558984afe4c172baf4ba992effd";
+const FIXTURES_DIGEST: &str = "42b6aa7ecf1b2003ac79b9850a8683b21eddfcaf20bdc352eedbc4345431838f";
 const GROWN_DIGEST: &str = "6c26800273743c7d3f6a00cfc35258d104309286034262e217552cfe3d70d45f";
 
 fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {

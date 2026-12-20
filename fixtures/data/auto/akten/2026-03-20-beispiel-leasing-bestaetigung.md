@@ -12,9 +12,9 @@ status: open
 reviewed: 2026-03-25
 tax: none
 facts:
-  - {key: monthly_rate, value: 635.10, unit: EUR, level: document, note: "Page 1"}
+  - {key: monthly_rate, value: 512.40, unit: EUR, level: document, note: "Page 1"}
   - {key: end_date, value: 2029-04-17, level: document}
-  - {key: residual_value, value: 14250.00, unit: EUR, level: document}
+  - {key: residual_value, value: 13870.00, unit: EUR, level: document}
 deadlines:
   - {date: 2026-11-20, what: "Early cancellation window closes", action: "Decide on early return and write to Beispiel Leasing"}
   - {date: 2026-12-18, what: "Mileage declaration due", action: "Send odometer photo", done: false}

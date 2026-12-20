@@ -990,7 +990,7 @@ mod tests {
         }
     }
 
-    const GOOD: &str = "---\nid: 2026-01-01-x-y\ntitle: T\nvault: auto\ntype: contract\nsubject: s1\ncounterparty: X\ndoc_date: 2026-01-01\nsource: scans/a.pdf\nstatus: open\nreviewed: 2026-01-02\nrefs: {contract_no: 004711, zip: 01067}\nfacts:\n  - {key: rate, value: 635.10, unit: EUR, level: document}\n  - {key: ends, value: 2027-01-17, level: user}\n  - {key: band, value: \"13100-17099\", level: document}\n  - {key: delta, value: -67, level: document}\n  - {key: opt, value: none, level: document}\n  - {key: q, value: unknown, level: estimate, note: \"n\"}\n  - {key: flag, value: true, level: document}\ndeadlines:\n  - {date: 2026-02-01, what: Cancel, action: \"send letter\"}\n---\nBody text.\n";
+    const GOOD: &str = "---\nid: 2026-01-01-x-y\ntitle: T\nvault: auto\ntype: contract\nsubject: s1\ncounterparty: X\ndoc_date: 2026-01-01\nsource: scans/a.pdf\nstatus: open\nreviewed: 2026-01-02\nrefs: {contract_no: 004711, zip: 01067}\nfacts:\n  - {key: rate, value: 512.40, unit: EUR, level: document}\n  - {key: ends, value: 2027-01-17, level: user}\n  - {key: band, value: \"13100-17099\", level: document}\n  - {key: delta, value: -67, level: document}\n  - {key: opt, value: none, level: document}\n  - {key: q, value: unknown, level: estimate, note: \"n\"}\n  - {key: flag, value: true, level: document}\ndeadlines:\n  - {date: 2026-02-01, what: Cancel, action: \"send letter\"}\n---\nBody text.\n";
 
     fn cfg() -> Config {
         Config::default()
@@ -1008,9 +1008,9 @@ mod tests {
         assert_eq!(s.facts.len(), 7);
         assert_eq!(
             s.facts[0].value,
-            Value::Number(Decimal::from_str("635.10").unwrap())
+            Value::Number(Decimal::from_str("512.40").unwrap())
         );
-        assert_eq!(s.facts[0].value.to_string(), "635.10");
+        assert_eq!(s.facts[0].value.to_string(), "512.40");
         assert!(matches!(s.facts[1].value, Value::Date(_)));
         assert_eq!(s.facts[2].value, Value::Text("13100-17099".into()));
         assert_eq!(s.facts[3].value, Value::Number(Decimal::from(-67)));
@@ -1037,7 +1037,7 @@ mod tests {
 
     #[test]
     fn block_style_yaml_end_to_end() {
-        let t = "---\nid: 2026-01-01-x-y\ntitle: T\nvault: auto\ntype: Contract\nsubject: s1\ncounterparty: X\ndoc_date: 2026-01-01\nsource:\n  - a.pdf\n  - \"mail:1\"\nstatus: OPEN\nreviewed: false\nfacts:\n  - key: rate\n    value: 635.10\n    unit: EUR\n    level: document\n    note: >\n      folded\n      note\ndeadlines:\n  - date: 2026-02-01\n    what: Cancel\n    done: true\n---\n";
+        let t = "---\nid: 2026-01-01-x-y\ntitle: T\nvault: auto\ntype: Contract\nsubject: s1\ncounterparty: X\ndoc_date: 2026-01-01\nsource:\n  - a.pdf\n  - \"mail:1\"\nstatus: OPEN\nreviewed: false\nfacts:\n  - key: rate\n    value: 512.40\n    unit: EUR\n    level: document\n    note: >\n      folded\n      note\ndeadlines:\n  - date: 2026-02-01\n    what: Cancel\n    done: true\n---\n";
         let p = parse_sheet(t, &loc(), &cfg());
         assert!(p.issues.is_empty(), "{:?}", p.issues);
         let s = p.sheet.unwrap();
@@ -1053,12 +1053,12 @@ mod tests {
     #[test]
     fn numbers_compare_as_decimals_and_quotes_do_not_matter() {
         let pb = parse_sheet(GOOD, &loc(), &cfg()).sheet.unwrap();
-        for variant in ["635.1", "\"635.10\"", "635.100"] {
-            let a = GOOD.replace("value: 635.10", &format!("value: {variant}"));
+        for variant in ["512.4", "\"512.40\"", "512.400"] {
+            let a = GOOD.replace("value: 512.40", &format!("value: {variant}"));
             let pa = parse_sheet(&a, &loc(), &cfg()).sheet.unwrap();
             assert_eq!(pa.facts[0].value, pb.facts[0].value, "{variant}");
         }
-        let c = GOOD.replace("635.10", "635.11");
+        let c = GOOD.replace("512.40", "512.41");
         let pc = parse_sheet(&c, &loc(), &cfg()).sheet.unwrap();
         assert_ne!(pc.facts[0].value, pb.facts[0].value);
         let t = GOOD.replace("value: true", "value: \"true\"");
@@ -1209,8 +1209,8 @@ mod tests {
     #[test]
     fn fact_scope_is_read() {
         let t = GOOD.replace(
-            "{key: rate, value: 635.10, unit: EUR, level: document}",
-            "{key: rate, value: 635.10, unit: EUR, level: document, scope: Document}",
+            "{key: rate, value: 512.40, unit: EUR, level: document}",
+            "{key: rate, value: 512.40, unit: EUR, level: document, scope: Document}",
         );
         let p = parse_sheet(&t, &loc(), &cfg());
         assert!(p.issues.is_empty(), "{:?}", p.issues);
@@ -1275,10 +1275,10 @@ mod tests {
 
     #[test]
     fn level_aliases() {
-        let t = GOOD.replace("level: user", "level: Paul");
+        let t = GOOD.replace("level: user", "level: Anna");
         let bad = parse_sheet(&t, &loc(), &cfg());
         assert!(msgs(&bad).iter().any(|m| m.contains("unknown level")));
-        let ok = parse_sheet(&t, &loc(), &Config::default().with_user_alias("paul"));
+        let ok = parse_sheet(&t, &loc(), &Config::default().with_user_alias("anna"));
         assert!(ok.issues.is_empty());
         assert_eq!(ok.sheet.unwrap().facts[1].level, Level::User);
     }

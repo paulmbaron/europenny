@@ -65,7 +65,7 @@ Limits: 60 facts, 30 deadlines, 16 KB; at a limit say more: true or more: false 
 Example
 ---
 path: auto/CAR-LEDGER.md
-source_sha256: 9a5d7fc1a4fb210176418c161ee14a313071a0fff35c00803e66d75d944da944
+source_sha256: ba24ce862d0c11249442798f2c043feab3c899a0d3e6e8e64f4de5bcb82941e2
 read: {extent: full, deadlines: checked}
 kind: ledger
 title: Car ledger
@@ -73,7 +73,7 @@ summary: Lease rate, mileage and workshop visits since 2026. Open it for the pay
 subjects: [lease-4711]
 doc_date: 2026-11-30
 facts:
-  - {key: monthly_rate, value: 635.10, unit: EUR, level: user, where: \"Rates\"}
+  - {key: monthly_rate, value: 512.40, unit: EUR, level: user, where: \"Rates\"}
   - {key: odometer, value: 23400, unit: km, level: user, where: \"last line\"}
 deadlines:
   - {date: 2027-03-01, what: \"Service due\", action: \"Book the workshop\"}

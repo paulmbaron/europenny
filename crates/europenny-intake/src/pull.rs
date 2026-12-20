@@ -1537,6 +1537,11 @@ pub(crate) fn spelling_refusal(given: &Path, real: &Path) -> Option<String> {
     })
 }
 
+/// True when `dir` lists an entry named exactly `name`, byte for byte.
+fn listed_as_is(dir: &Path, name: &std::ffi::OsStr) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|mut it| it.any(|e| e.is_ok_and(|e| e.file_name() == name)))
+}
+
 /// The rules a pull applies to a file of a drop folder, on its real name
 /// and metadata: why a pull would not take it.
 fn take_refusal(name: &str, meta: &std::fs::Metadata) -> Option<String> {
@@ -1584,6 +1589,14 @@ fn checked_source(source: &Path, drops: &[(PathBuf, (u64, u128))]) -> Result<Pat
     let (Some(name), Some(real_parent)) = (real.file_name(), real.parent()) else {
         return Err("not a plain absolute path".into());
     };
+    // Where the canonical path keeps the spelling it was given (a volume
+    // that ignores case, off Windows), the folder's listing tells.
+    if !listed_as_is(real_parent, name) {
+        return Err(format!(
+            "named by another spelling (`{}`), which a pull never writes",
+            one(&name.to_string_lossy())
+        ));
+    }
     if is_link(&real) || is_link(real_parent) {
         return Err("a link".into());
     }
