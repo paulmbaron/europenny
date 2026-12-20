@@ -29,7 +29,7 @@ use crate::record::Record;
 
 /// The registry, relative to the data folder.
 pub const PROJECTS_FILE: &str = "_europenny/projects.md";
-const PROJECTS_NAME: &str = "projects.md";
+pub(crate) const PROJECTS_NAME: &str = "projects.md";
 /// The area of a project is this prefix and its slug.
 pub const PROJECT_AREA_PREFIX: &str = "projects/";
 /// The area for what belongs to no role and no project: the tool itself,
@@ -126,11 +126,19 @@ pub struct Project {
     /// One line: what the project is for.
     pub goal: String,
     pub state: ProjectState,
-    /// When it was created.
+    /// When it was registered here: not when the undertaking began.
     pub since: String,
-    /// When it was last parked or done; empty while active.
+    /// When it was last parked or done here; empty while active.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+    /// When the undertaking began, as the person said (`YYYY-MM-DD` or
+    /// `YYYY-MM`); set by an attended run only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub began: Option<String>,
+    /// When the undertaking ended, as the person said; set by an attended
+    /// run only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished: Option<String>,
     /// Where its files live: folders inside the data folder (relative) or
     /// absolute paths elsewhere. Compared as strings only, never read.
     #[serde(default, rename = "where", skip_serializing_if = "Vec::is_empty")]
@@ -169,12 +177,14 @@ pub struct Origin {
     pub quote: String,
 }
 
-const ORDER: [&str; 13] = [
+const ORDER: [&str; 15] = [
     "title",
     "goal",
     "state",
     "since",
     "ended",
+    "began",
+    "finished",
     "where",
     "created_by",
     "session",
@@ -543,9 +553,58 @@ pub struct ProjectSet {
     pub quote: Option<String>,
     #[serde(default)]
     pub position: Option<usize>,
+    /// When the undertaking began and ended, as the person said
+    /// (`YYYY-MM-DD` or `YYYY-MM`; in a change an empty value clears).
+    /// Attended runs only.
+    #[serde(default)]
+    pub began: Option<String>,
+    #[serde(default)]
+    pub finished: Option<String>,
     /// Set by the tool, never by the caller: what the tool checked.
     #[serde(skip)]
     pub checked: Checked,
+}
+
+/// Why `d` is not a date as the person may state it for a project: a day
+/// `YYYY-MM-DD` that exists, or a month `YYYY-MM`. A pure decision on the
+/// string.
+pub fn stated_date_problem(d: &str) -> Option<String> {
+    let t = d.trim();
+    let month =
+        t.len() == 7 && chrono::NaiveDate::parse_from_str(&format!("{t}-01"), "%Y-%m-%d").is_ok();
+    let day = t.len() == 10 && chrono::NaiveDate::parse_from_str(t, "%Y-%m-%d").is_ok();
+    (!(month || day)).then(|| {
+        format!(
+            "`{}` is not a date: give a day YYYY-MM-DD or a month YYYY-MM, as the person said it",
+            europenny_facts::one_line(t)
+                .chars()
+                .take(40)
+                .collect::<String>()
+        )
+    })
+}
+
+/// True when the stated end lies before the stated beginning, compared at
+/// the precision both have (a month holds its days). A pure decision.
+fn ends_before_it_began(began: &str, finished: &str) -> bool {
+    let n = began.len().min(finished.len());
+    finished.get(..n) < began.get(..n)
+}
+
+/// The dates of a project in words: the stated beginning, else the
+/// registration date labelled as such; the stated end, else when it was
+/// parked or marked done here.
+pub fn project_dates(p: &Project) -> String {
+    let mut parts = vec![match &p.began {
+        Some(b) => format!("began {b}"),
+        None => format!("registered {}", day(&p.since)),
+    }];
+    match (&p.finished, &p.ended) {
+        (Some(f), _) => parts.push(format!("ended {f}")),
+        (None, Some(e)) => parts.push(format!("set to {} {}", p.state.as_str(), day(e))),
+        (None, None) => {}
+    }
+    parts.join(", ")
 }
 
 /// What the tool checked of a creation's evidence before it is applied: a
@@ -924,9 +983,11 @@ fn set_problems(set: &ProjectSet, data_dir: &str) -> Vec<String> {
                 && set.state.is_none()
                 && set.where_.is_none()
                 && set.reason.is_none()
+                && set.began.is_none()
+                && set.finished.is_none()
             {
                 problems.push(
-                    "action change names at least one of title, goal, state, reason, where".into(),
+                    "action change names at least one of title, goal, state, reason, where, began, finished".into(),
                 );
             }
         }
@@ -940,6 +1001,29 @@ fn set_problems(set: &ProjectSet, data_dir: &str) -> Vec<String> {
                 );
             }
         }
+    }
+    for (what, d) in [("began", &set.began), ("finished", &set.finished)] {
+        let Some(d) = d else { continue };
+        if d.trim().is_empty() {
+            if set.action == SetAction::Create {
+                problems.push(format!(
+                    "{what} is empty: leave it out when the person named no date"
+                ));
+            }
+        } else if let Some(e) = stated_date_problem(d) {
+            problems.push(format!("{what}: {e}"));
+        }
+    }
+    if let (Some(b), Some(f)) = (&set.began, &set.finished)
+        && stated_date_problem(b).is_none()
+        && stated_date_problem(f).is_none()
+        && ends_before_it_began(b.trim(), f.trim())
+    {
+        problems.push(format!(
+            "finished {} lies before began {}",
+            f.trim(),
+            b.trim()
+        ));
     }
     if set.reason.is_some()
         && !matches!(set.state.as_deref().map(str::trim), Some("parked" | "done"))
@@ -1029,6 +1113,18 @@ pub(crate) enum Applied {
 
 fn closing_refused() -> String {
     "parking, finishing or reopening a project is the person's call: only an attended run (full profile) changes its state".to_string()
+}
+
+/// Why a stated end is refused on a project that stays active: its card
+/// would read "active ... ended". A pure decision on the date.
+fn finished_while_active(f: &str) -> String {
+    format!(
+        "finished {f} goes with a project that has ended: send state done or parked in the same call (or leave finished out; an empty finished clears it)"
+    )
+}
+
+fn dates_refused() -> String {
+    "when an undertaking began and ended is the person's word: only an attended run (full profile) sets began and finished".to_string()
 }
 
 fn joined(w: &[String]) -> String {
@@ -1180,6 +1276,15 @@ fn apply_create(
     if s != ProjectState::Active && by == By::Unattended {
         return Err(vec![closing_refused()]);
     }
+    if by == By::Unattended && (set.began.is_some() || set.finished.is_some()) {
+        return Err(vec![dates_refused()]);
+    }
+    if let Some(f) = set.finished.as_deref().map(str::trim)
+        && !f.is_empty()
+        && s == ProjectState::Active
+    {
+        return Err(vec![finished_while_active(f)]);
+    }
     let where_: Vec<String> = set
         .where_
         .as_ref()
@@ -1314,6 +1419,8 @@ fn apply_create(
         state: s,
         since: now.to_string(),
         ended: (s != ProjectState::Active).then(|| now.to_string()),
+        began: set.began.as_ref().map(|d| d.trim().to_string()),
+        finished: set.finished.as_ref().map(|d| d.trim().to_string()),
         where_,
         created_by: Some(by.as_str().to_string()),
         session,
@@ -1420,6 +1527,40 @@ fn apply_change(
     {
         fields.push(("end_reason", p.end_reason.clone().unwrap_or_default(), r));
     }
+    // The stated dates: the person's word, an attended run's only. An
+    // empty value clears one.
+    if by == By::Unattended && (set.began.is_some() || set.finished.is_some()) {
+        problems.push(dates_refused());
+    }
+    let mut dates = (p.began.clone(), p.finished.clone());
+    for (field, given, old) in [
+        ("began", &set.began, &p.began),
+        ("finished", &set.finished, &p.finished),
+    ] {
+        let Some(new) = given.as_ref().map(|d| d.trim().to_string()) else {
+            continue;
+        };
+        if new != old.clone().unwrap_or_default() {
+            fields.push((field, old.clone().unwrap_or_default(), new.clone()));
+            let v = (!new.is_empty()).then_some(new);
+            if field == "began" {
+                dates.0 = v;
+            } else {
+                dates.1 = v;
+            }
+        }
+    }
+    if let (Some(b), Some(f)) = &dates
+        && ends_before_it_began(b, f)
+    {
+        problems.push(format!("finished {f} would lie before began {b}"));
+    }
+    if let Some(f) = &dates.1
+        && state.unwrap_or(p.state) == ProjectState::Active
+        && (set.finished.is_some() || state.is_some())
+    {
+        problems.push(finished_while_active(f));
+    }
     if !problems.is_empty() {
         return Err(problems);
     }
@@ -1446,6 +1587,8 @@ fn apply_change(
                     q.ended = (s != ProjectState::Active).then(|| now.to_string());
                 }
                 "end_reason" => q.end_reason = (!c.new.is_empty()).then(|| c.new.clone()),
+                "began" => q.began = (!c.new.is_empty()).then(|| c.new.clone()),
+                "finished" => q.finished = (!c.new.is_empty()).then(|| c.new.clone()),
                 _ => {}
             }
         }
@@ -1651,15 +1794,11 @@ fn project_line(p: &Project) -> String {
         europenny_facts::one_line(&p.title),
         europenny_facts::one_line(&p.goal)
     );
-    if let Some(e) = &p.ended {
-        let _ = write!(s, " (since {}, ended {}", day(&p.since), day(e));
-        if let Some(r) = &p.end_reason {
-            let _ = write!(s, ": {}", europenny_facts::one_line(r));
-        }
-        s.push(')');
-    } else {
-        let _ = write!(s, " (since {})", day(&p.since));
+    let _ = write!(s, " ({}", project_dates(p));
+    if let (Some(_), Some(r)) = (&p.ended, &p.end_reason) {
+        let _ = write!(s, ": {}", europenny_facts::one_line(r));
     }
+    s.push(')');
     if p.created_by.as_deref() == Some("unattended") {
         s.push_str(" [set up by an unattended run]");
     }
@@ -1864,16 +2003,19 @@ impl ProjectCard {
             europenny_facts::one_line(&p.title)
         );
         let _ = writeln!(s, "goal: {}", europenny_facts::one_line(&p.goal));
-        let _ = writeln!(
-            s,
-            "state: {}, since {}{}",
-            p.state.as_str(),
-            day(&p.since),
-            p.ended
-                .as_deref()
-                .map(|e| format!(", ended {}", day(e)))
-                .unwrap_or_default()
-        );
+        let _ = writeln!(s, "state: {}, {}", p.state.as_str(), project_dates(p));
+        if p.began.is_some() || p.finished.is_some() {
+            // The stated dates are the person's; these are the registry's.
+            let _ = writeln!(
+                s,
+                "registered {}{}",
+                day(&p.since),
+                p.ended
+                    .as_deref()
+                    .map(|e| format!(", set to {} {}", p.state.as_str(), day(e)))
+                    .unwrap_or_default()
+            );
+        }
         if !p.where_.is_empty() {
             let _ = writeln!(
                 s,
@@ -2047,6 +2189,8 @@ mod tests {
             state: ProjectState::Active,
             since: "2026-12-19T00:00:00Z".into(),
             ended: None,
+            began: None,
+            finished: None,
             where_: w.iter().map(|x| x.to_string()).collect(),
             created_by: None,
             session: None,
@@ -2085,6 +2229,8 @@ mod tests {
             state: ProjectState::Parked,
             since: "2026-12-01T00:00:00Z".into(),
             ended: Some("2026-12-19T00:00:00Z".into()),
+            began: Some("2026-09".into()),
+            finished: Some("2026-11-30".into()),
             where_: vec!["auto/next".into(), "C:/code/x".into()],
             created_by: Some("unattended".into()),
             session: Some("s-1".into()),
@@ -2136,6 +2282,165 @@ mod tests {
         }
         assert_eq!(ProjectState::parse("done"), Some(ProjectState::Done));
         assert_eq!(ProjectState::Active.as_str(), "active");
+        assert!(text.contains("- began: \"2026-09\"\n- finished: \"2026-11-30\""));
+    }
+
+    /// The dates a project shows are the ones the person stated; where none
+    /// is stated, the registration date says what it is. Only an attended
+    /// run states them.
+    #[test]
+    fn a_project_shows_the_dates_the_person_stated() {
+        for ok in ["2026-09", "2026-09-14", " 2024-02-29 "] {
+            assert!(stated_date_problem(ok).is_none(), "{ok}");
+        }
+        for bad in ["2026-13", "2026-02-30", "Sept 2026", "2026", "26-09", ""] {
+            assert!(stated_date_problem(bad).is_some(), "{bad}");
+        }
+        assert!(ends_before_it_began("2026-09", "2026-08-31"));
+        assert!(!ends_before_it_began("2026-09-14", "2026-09"));
+        assert!(!ends_before_it_began("2026-09", "2026-12"));
+        let mut reg = Registry {
+            projects: Vec::new(),
+            unseen: None,
+            data_dir: "/srv/data".into(),
+            projects_changed: false,
+        };
+        let create = |began: Option<&str>, finished: Option<&str>| ProjectSet {
+            action: SetAction::Create,
+            slug: "kitchen".into(),
+            title: Some("Kitchen".into()),
+            goal: Some("A new kitchen.".into()),
+            quote: Some("Die Kueche ist ein Projekt.".into()),
+            position: Some(1),
+            session: Some("s-1".into()),
+            began: began.map(str::to_string),
+            finished: finished.map(str::to_string),
+            checked: Checked {
+                evidence: None,
+                quote: Some(Ok(())),
+            },
+            ..ProjectSet::default()
+        };
+        let now = "2026-12-20T10:00:00.000Z";
+        // Registered today for an undertaking of the autumn: no date stated,
+        // the line says registered, never since.
+        apply_set(&mut reg, &create(None, None), now, By::Full).unwrap();
+        let line = project_line(&reg.projects[0]);
+        assert!(line.contains("(registered 2026-12-20)"), "{line}");
+        assert!(!line.contains("since"), "{line}");
+        // An unattended run cannot state them, creating or changing.
+        reg.projects.clear();
+        let e = apply_set(
+            &mut reg,
+            &create(Some("2026-09"), None),
+            now,
+            By::Unattended,
+        );
+        assert!(e.unwrap_err()[0].contains("attended run"));
+        let e = apply_set(
+            &mut reg,
+            &create(Some("2026-12"), Some("2026-09")),
+            now,
+            By::Full,
+        );
+        assert!(e.unwrap_err()[0].contains("lies before began"));
+        apply_set(&mut reg, &create(Some("2026-09"), None), now, By::Full).unwrap();
+        let change =
+            |began: Option<&str>, finished: Option<&str>, state: Option<&str>| ProjectSet {
+                action: SetAction::Change,
+                slug: "kitchen".into(),
+                began: began.map(str::to_string),
+                finished: finished.map(str::to_string),
+                state: state.map(str::to_string),
+                ..ProjectSet::default()
+            };
+        let e = apply_set(
+            &mut reg,
+            &change(None, Some("2026-12-05"), None),
+            now,
+            By::Unattended,
+        );
+        assert!(e.unwrap_err()[0].contains("attended run"));
+        let e = apply_set(
+            &mut reg,
+            &change(None, Some("2026-08"), None),
+            now,
+            By::Full,
+        );
+        assert!(e.unwrap_err()[0].contains("would lie before began 2026-09"));
+        // An end goes with a closed project, never with an active one.
+        let e = apply_set(
+            &mut reg,
+            &change(None, Some("2026-12-05"), None),
+            now,
+            By::Full,
+        );
+        assert_eq!(e.unwrap_err(), [finished_while_active("2026-12-05")]);
+        assert!(finished_while_active("x").contains("send state done or parked"));
+        let mut active_end = create(None, Some("2026-12-05"));
+        active_end.slug = "garden".into();
+        let e = apply_set(&mut reg, &active_end, now, By::Full);
+        assert!(e.unwrap_err()[0].contains("goes with a project that has ended"));
+        let later = "2026-12-21T10:00:00.000Z";
+        let Ok(Applied::Changed { changes }) = apply_set(
+            &mut reg,
+            &change(None, Some("2026-12-05"), Some("done")),
+            later,
+            By::Full,
+        ) else {
+            panic!("not changed");
+        };
+        assert!(
+            changes
+                .iter()
+                .any(|c| c.line() == "finished \"\" -> \"2026-12-05\"")
+        );
+        let p = reg.projects[0].clone();
+        let line = project_line(&p);
+        assert!(line.contains("(began 2026-09, ended 2026-12-05)"), "{line}");
+        let card = ProjectCard {
+            project: p.clone(),
+            current: Vec::new(),
+            proposed: Vec::new(),
+            log: Vec::new(),
+            came_up_before: Vec::new(),
+        }
+        .render_text();
+        assert!(
+            card.contains("state: done, began 2026-09, ended 2026-12-05\n"),
+            "{card}"
+        );
+        assert!(
+            card.contains("registered 2026-12-20, set to done 2026-12-21\n"),
+            "{card}"
+        );
+        // Reopened with its end still stated: refused the same way.
+        let e = apply_set(
+            &mut reg,
+            &change(None, None, Some("active")),
+            later,
+            By::Full,
+        );
+        assert_eq!(e.unwrap_err(), [finished_while_active("2026-12-05")]);
+        // An empty value clears a stated date; the registry's date then
+        // shows, labelled.
+        apply_set(&mut reg, &change(Some(""), Some(""), None), later, By::Full).unwrap();
+        let p = &reg.projects[0];
+        assert_eq!((p.began.as_deref(), p.finished.as_deref()), (None, None));
+        assert_eq!(
+            project_dates(p),
+            "registered 2026-12-20, set to done 2026-12-21"
+        );
+        let e = apply_set(
+            &mut reg,
+            &change(Some("Herbst"), None, None),
+            later,
+            By::Full,
+        );
+        assert!(e.unwrap_err()[0].contains("not a date"));
+        let mut empty = create(Some(""), None);
+        empty.slug = "other".into();
+        assert!(apply_set(&mut reg, &empty, now, By::Full).unwrap_err()[0].contains("is empty"));
     }
 
     #[test]
@@ -2166,6 +2471,8 @@ mod tests {
             state: ProjectState::Active,
             since: "2026-12-19T00:00:00Z".into(),
             ended: None,
+            began: None,
+            finished: None,
             where_: w.iter().map(|x| x.to_string()).collect(),
             created_by: None,
             session: None,
@@ -2277,6 +2584,8 @@ mod tests {
             state: ProjectState::Active,
             since: "t".into(),
             ended: None,
+            began: None,
+            finished: None,
             where_: Vec::new(),
             created_by: None,
             session: None,

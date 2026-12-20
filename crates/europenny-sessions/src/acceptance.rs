@@ -1420,6 +1420,61 @@ fn a_long_typed_message_yields_a_proposal() {
     );
 }
 
+/// A statement followed by a question may ask for agreement: it is
+/// proposed, in a short message and a long one, attended or not.
+#[test]
+fn a_statement_followed_by_a_question_is_a_proposal() {
+    let w = World::new();
+    let long = format!(
+        "{}x would have been one large project. so would have been y. would you agree on the granularity?",
+        "Wir haben lange ueber die Aufteilung der Arbeit geredet, ueber Umfang und Reihenfolge. "
+            .repeat(3)
+    );
+    let p = w.transcript(
+        "s-ask",
+        &[
+            typed("Kurz zur Wohnung.", &day(10, 8)),
+            reply("Ja?", &day(10, 8), None),
+            typed("ja. oder doch nicht?", &day(10, 9)),
+            reply("Gut.", &day(10, 9), None),
+            typed(&long, &day(10, 10)),
+            reply("Gut.", &day(10, 10), None),
+            typed(
+                "Wir bleiben noch ein Jahr in der Wohnung. Das ist entschieden.",
+                &day(10, 11),
+            ),
+        ],
+    );
+    w.mark("s-ask", &p);
+    let r = |topic: &str, quote: &str, position: usize| {
+        json!({"area": "wohnen", "kind": "decision", "topic": topic,
+            "text": "Decided.", "quote": quote, "position": position})
+    };
+    let out = w
+        .note_by(
+            json!({"session": "s-ask", "stamp": w.stamp("s-ask"), "resolutions": [
+                r("answer", "ja.", 2),
+                r("split", "so would have been y.", 3),
+                r(
+                    "keep",
+                    "Wir bleiben noch ein Jahr in der Wohnung. Das ist entschieden.",
+                    4,
+                ),
+            ]}),
+            By::Unattended,
+        )
+        .unwrap();
+    let what = |topic: &str| {
+        let c = out.changes.iter().find(|c| c.topic == topic).unwrap();
+        (c.what.clone(), c.reason.clone())
+    };
+    let asks = ("proposed".to_string(), Some(QUESTION_FOLLOWS.to_string()));
+    assert_eq!(what("answer"), asks, "{out:?}");
+    assert_eq!(what("split"), asks);
+    // A statement with no question after it is applied.
+    assert_eq!(what("keep").0, "recorded");
+}
+
 // ------------------------------------------------- second verification round
 
 /// A rejection holds for the message whatever topic a later note gives it.
@@ -1733,7 +1788,7 @@ fn projects_and_general_are_areas() {
     for want in [
         "project car-purchase: Next car",
         "goal: Choose the next car",
-        "state: active, since 2026-12-18",
+        "state: active, registered 2026-12-18",
         "where: /model/project",
         "\"Wir nehmen den Kombi, nicht den SUV.\"",
         "done: Compared estate and SUV.",

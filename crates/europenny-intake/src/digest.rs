@@ -1055,6 +1055,16 @@ pub fn digest(
             decisions.push(line);
         }
     }
+    // A record whose id the one-time renumbering changed was logged under
+    // its earlier id: the renumbering's line names the new ids, so the
+    // record is not listed again as one without a log line.
+    for e in journal
+        .entries
+        .iter()
+        .filter(|e| e.op == "session_renumber")
+    {
+        logged.extend(e.ids.iter().cloned());
+    }
     // A record whose run log line was lost (the log could not be written
     // after the record was) is listed from the records themselves.
     let after_time = |t: &str| {
@@ -1786,6 +1796,22 @@ pub(crate) mod tests {
         }
         let g3 = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(g3.decisions, ["recorded d-00000000aa from the log"]);
+        // A record the one-time renumbering gave a new id is not listed
+        // again: the renumbering's line names it.
+        {
+            let lock = crate::journal::JournalLock::acquire(root).unwrap();
+            assert!(
+                lock.note(
+                    &JournalEntry::new("session_renumber", "renumbered")
+                        .id("s-x")
+                        .id("d-00000000bb")
+                )
+                .is_none()
+            );
+        }
+        let g4 = digest(&cfg, &opts(), None).unwrap();
+        assert_eq!(g4.unattended_decisions_total, 0, "{g4:?}");
+        assert_eq!(g4.decisions, ["recorded d-00000000aa from the log"]);
     }
 
     #[test]

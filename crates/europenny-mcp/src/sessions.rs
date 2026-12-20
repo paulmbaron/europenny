@@ -145,7 +145,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project_set",
-            description: "action create sets up a project (refused when the slug exists) only with evidence: evidence = ids of decision records (d-...) of two different sessions that the matter came up in (they stay where they are), or, full profile only, quote and position of the person's message saying it is a project. Without it nothing is set up; that is no error. change changes its title, goal, state (active, parked, done) or where (paths of its files, compared as strings, never read). Tell the person in one line. One resembling an existing project is refused: note into it, or (full profile) send distinct_from. Unattended: fills empty fields only, never parks, finishes or reopens. Nothing is deleted. Changes _europenny/projects.md.",
+            description: "action create sets up a project (refused when the slug exists) only with evidence: evidence = ids of decision records (d-...) of two different sessions that the matter came up in (they stay where they are), or, full profile only, quote and position of the person's message saying it is a project. Without it nothing is set up; that is no error. change changes its title, goal, state (active, parked, done), where (paths of its files, compared as strings, never read), or began and finished (full profile: when the undertaking began and ended, as the person said). Tell the person in one line. One resembling an existing project is refused: note into it, or (full profile) send distinct_from. Unattended: fills empty fields only, never parks, finishes or reopens. Nothing is deleted. Changes _europenny/projects.md.",
             input_schema: schema(
                 json!({
                     "action": {"type": "string", "enum": ["create", "change"], "description": "create a new one, change one that exists."},
@@ -160,6 +160,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                     "evidence": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 20}, "description": "create: ids of decision records (d-...) of two different sessions that the matter came up in."},
                     "quote": {"type": "string", "maxLength": 500, "description": "create, full profile: the person's words saying it is a project; with position and session."},
                     "position": {"type": "integer", "minimum": 1, "description": "With quote: the position of the typed message in session."},
+                    "began": {"type": "string", "maxLength": 10, "description": "Full profile: when the undertaking began, as the person said: YYYY-MM-DD or YYYY-MM; empty clears. Without it the registration date shows."},
+                    "finished": {"type": "string", "maxLength": 10, "description": "Full profile: when it ended, as the person said; same form."},
                 }),
                 &["action", "slug"],
             ),
@@ -510,6 +512,8 @@ pub(crate) struct ProjectSetArgs {
     evidence: Vec<String>,
     quote: Option<String>,
     position: Option<usize>,
+    began: Option<String>,
+    finished: Option<String>,
     format: Option<String>,
 }
 
@@ -534,6 +538,8 @@ pub(crate) fn project_set_tool(ctx: &Ctx<'_>, a: ProjectSetArgs) -> Result<Strin
         evidence: a.evidence,
         quote: a.quote,
         position: a.position,
+        began: a.began,
+        finished: a.finished,
         ..ProjectSet::default()
     };
     let by = match ctx.settings.profile {
@@ -1232,7 +1238,35 @@ mod project_tests {
             "{}",
             c.text
         );
+        // When the undertaking began and ended is the person's word: an
+        // attended run states it, an unattended one cannot.
+        let e = call(
+            &s,
+            "project_set",
+            json!({"action": "change", "slug": "car-purchase", "began": "2026-09"}),
+        );
+        assert!(e.is_error && e.text.contains("attended run"), "{}", e.text);
         s.profile = ToolProfile::Full;
+        let c = call(
+            &s,
+            "project_set",
+            json!({"action": "change", "slug": "car-purchase", "began": "2026-09", "finished": "2026-12"}),
+        );
+        assert!(
+            c.is_error && c.text.contains("send state done or parked"),
+            "{}",
+            c.text
+        );
+        let c = call(
+            &s,
+            "project_set",
+            json!({"action": "change", "slug": "car-purchase", "began": "2026-09", "finished": "2026-12", "state": "done"}),
+        );
+        assert!(
+            !c.is_error && c.text.contains("(began 2026-09, ended 2026-12)"),
+            "{}",
+            c.text
+        );
         let e = call(
             &s,
             "project_set",
@@ -1256,7 +1290,7 @@ mod project_tests {
         assert!(
             call(&s, "projects", json!({"all": true}))
                 .text
-                .contains("ended 2026-12-19: not a project")
+                .contains("set to done 2026-12-19: not a project")
         );
         assert!(
             call(&s, "projects", json!({"all": true}))

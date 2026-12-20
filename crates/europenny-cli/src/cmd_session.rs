@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
-use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, sweep};
+use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, renumber, sweep};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -109,6 +109,18 @@ enum Cmd {
         /// The session id
         session: String,
         /// Report what would be removed; change nothing
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Once, after the update that counts messages typed while the
+    /// assistant worked: move every stored position (records, notes, read
+    /// marks, project origins) to the same message under the new count.
+    /// Run with --dry-run first. Refused when EUROPENNY_SESSION_RUN is set.
+    #[command(hide = true)]
+    Renumber {
+        #[command(flatten)]
+        common: Common,
+        /// Report what would move; change nothing
         #[arg(long)]
         dry_run: bool,
     },
@@ -332,6 +344,18 @@ fn exec(cli: Cli) -> Result<i32> {
             }
             Ok(0)
         }
+        Cmd::Renumber { common, dry_run } => {
+            if in_reading_run() {
+                bail!("refused: {RUN_ENV} is set; the renumbering is run once by the person");
+            }
+            let rep = renumber(&common.data, &now_text(), dry_run)?;
+            if common.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print!("{}", rep.render_text());
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -428,6 +452,13 @@ struct ProjectSetCli {
     /// records of two sessions; they stay where they are
     #[arg(long, value_name = "ID")]
     evidence: Vec<String>,
+    /// When the undertaking began, as the person said: YYYY-MM-DD or
+    /// YYYY-MM ("" clears it on --change); not from an unattended run
+    #[arg(long, value_name = "DATE")]
+    began: Option<String>,
+    /// When the undertaking ended, as the person said; the same form
+    #[arg(long, value_name = "DATE")]
+    finished: Option<String>,
 }
 
 fn report(name: &str, result: Result<Result<i32>, clap::Error>) -> i32 {
@@ -486,6 +517,8 @@ pub fn run_project(args: &[String]) -> i32 {
                     ("state", &c.state),
                     ("reason", &c.reason),
                     ("session", &c.session),
+                    ("began", &c.began),
+                    ("finished", &c.finished),
                 ] {
                     if let Some(v) = v {
                         a.insert(k.into(), json!(v));
@@ -576,6 +609,10 @@ mod tests {
         assert!(Cli::try_parse_from(["s", "digest", "abc", "--data", "d", "--page", "2"]).is_ok());
         assert!(Cli::try_parse_from(["s", "forget", "abc", "--data", "d", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["s", "forget", "--data", "d"]).is_err());
+        assert!(
+            Cli::try_parse_from(["s", "renumber", "--data", "d", "--dry-run", "--json"]).is_ok()
+        );
+        assert!(Cli::try_parse_from(["s", "renumber", "abc", "--data", "d"]).is_err());
         // There is no undo.
         assert!(
             Cli::try_parse_from(["s", "forget", "abc", "--data", "d", "--undo", "--dry-run"])
@@ -606,7 +643,11 @@ mod tests {
                 "--session",
                 "s1",
                 "--evidence",
-                "d-0123456789"
+                "d-0123456789",
+                "--began",
+                "2026-09",
+                "--finished",
+                "2026-12-05"
             ])
             .is_ok()
         );

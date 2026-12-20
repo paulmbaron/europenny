@@ -27,6 +27,7 @@ mod notefile;
 mod project;
 mod queue;
 mod record;
+mod renumber;
 mod transcript;
 
 pub use archive::{
@@ -49,8 +50,8 @@ pub use names::{
 pub use note::{
     AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
     LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
-    NoteOutcome, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary,
-    draft_problems, list_decisions, matter_topic, note_session, read_records,
+    NoteOutcome, QUESTION_FOLLOWS, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm,
+    decision_summary, draft_problems, list_decisions, matter_topic, note_session, read_records,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
@@ -78,6 +79,7 @@ pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,
     render as render_decisions, settle,
 };
+pub use renumber::{RenumberReport, renumber};
 pub use transcript::{
     ABBREVIATIONS, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES, MAX_MESSAGE_CHARS,
     MAX_REPLY_CHARS, PARSER_VERSION, Probe, QuoteCheck, ReadStats, Resume, SHORT_QUOTE_CHARS,
@@ -91,3 +93,5 @@ pub use transcript::{
 mod acceptance;
 #[cfg(test)]
 mod archive_tests;
+#[cfg(test)]
+mod renumber_tests;

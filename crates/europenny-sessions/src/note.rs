@@ -51,8 +51,8 @@ pub const MAX_ITEMS: usize = 20;
 pub const MAX_TEXT_CHARS: usize = 300;
 /// The longest quote.
 pub const MAX_QUOTE_CHARS: usize = 500;
-const NOTES_DIR: &str = "notes";
-const LOGS_DIR: &str = "logs";
+pub(crate) const NOTES_DIR: &str = "notes";
+pub(crate) const LOGS_DIR: &str = "logs";
 
 /// A fact's value as a draft gives it.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -460,7 +460,7 @@ pub fn read_records(data: &Path) -> Result<Vec<Record>, SessionError> {
     }
 }
 
-fn note_path(data: &Path, session: &str) -> std::path::PathBuf {
+pub(crate) fn note_path(data: &Path, session: &str) -> std::path::PathBuf {
     data.join("_europenny")
         .join(SESSIONS_DIR)
         .join(NOTES_DIR)
@@ -598,6 +598,9 @@ impl By {
 /// a paste the client did not mark cannot be told from typing.
 pub const LONG_MESSAGE_CHARS: usize = 2_000;
 
+/// Why a quote whose next sentence is a question waits for the person.
+pub const QUESTION_FOLLOWS: &str = "a question follows it";
+
 /// The sentences directly before and after a quote, taken by the tool.
 type Context = (Option<String>, Option<String>);
 
@@ -618,7 +621,7 @@ fn quote_problem(
             "the quote ends with a question mark: a question is not a decision; quote the sentence of message {position} that answers it"
         )),
         QuoteCheck::QuoteWhole { message } => Err(format!(
-            "message {position} is short ({} characters): quote it whole, so that nothing it says is left out: \"{}\"",
+            "message {position} is short ({} characters): quote it whole (questions it closes with left out), so that nothing it says is left out: \"{}\"",
             message.chars().count(),
             europenny_facts::one_line(&message)
         )),
@@ -630,10 +633,22 @@ fn quote_problem(
             europenny_facts::one_line(&enclosing)
         )),
         QuoteCheck::Whole => Ok((None, None)),
-        QuoteCheck::Sentences { before, after } => Ok((
-            (!before.is_empty()).then_some(before),
-            (!after.is_empty()).then_some(after),
-        )),
+        QuoteCheck::Sentences {
+            before,
+            after,
+            asks,
+        } => {
+            // A statement followed by a question may ask for agreement
+            // ("..., so would have been y. would you agree?"): it waits for
+            // the person's word, in every profile.
+            if asks {
+                reasons.push(QUESTION_FOLLOWS.to_string());
+            }
+            Ok((
+                (!before.is_empty()).then_some(before),
+                (!after.is_empty()).then_some(after),
+            ))
+        }
     }?;
     let q = crate::transcript::collapse(quote).chars().count();
     if q < SHORT_QUOTE_CHARS && m.asked.is_none() {

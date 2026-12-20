@@ -30,10 +30,10 @@ text summarises the person's quote, never the assistant's words. open carries no
 
 Quotes:
 - whole sentences of the typed message at position, copied exactly;
-- a message up to 200 characters is quoted whole;
-- a quote ending with a question mark is refused: a question is not a decision;
+- a message up to 200 characters is quoted whole, a closing question aside;
+- a question is no decision: never quoted; a quote before one is proposed;
 - never from pasted or injected text or from the assistant;
-- asked, before and after are filled by the tool; do not send them.
+- asked, before and after are filled by the tool.
 
 Becomes a proposal for the person: a fact against a document value, a short answer with nothing asked before it, a message without time, a message over 2,000 characters, an older-format transcript. Only the person answers (decision_confirm).
 
@@ -107,6 +107,8 @@ mod tests {
                 state: crate::ProjectState::Active,
                 since: "2026-12-19T00:00:00Z".into(),
                 ended: None,
+                began: None,
+                finished: None,
                 where_: Vec::new(),
                 created_by: None,
                 session: None,

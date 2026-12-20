@@ -555,6 +555,7 @@ fn archive_lines_are_read_strictly_but_skipped_one_by_one() {
             reply: reply.map(str::to_string),
             reply_chars: reply.map_or(0, str::len),
             files: vec![],
+            queued: false,
             start: 10 * p as u64,
             end: 10 * p as u64 + 5,
         }))

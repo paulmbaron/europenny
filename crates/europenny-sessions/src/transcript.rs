@@ -28,7 +28,8 @@ pub const MAX_MESSAGE_CHARS: usize = 100_000;
 /// The version of the rules by which typed messages are cut into segments.
 /// The tool's archive records it per stretch: a new version starts a new
 /// stretch, so segments cut by an older rule are never mixed with newer ones.
-pub const PARSER_VERSION: u32 = 1;
+/// Version 2 counts the messages typed while the assistant was working.
+pub const PARSER_VERSION: u32 = 2;
 /// The most characters kept of an assistant reply.
 pub const MAX_REPLY_CHARS: usize = 600;
 /// The most files listed per turn.
@@ -90,6 +91,10 @@ pub struct TypedMessage {
     pub reply_chars: usize,
     /// Files the assistant wrote or edited in this turn.
     pub files: Vec<String>,
+    /// Typed while the assistant was working: the client wrote it as a
+    /// `queued_command` attachment, not as a `user` line.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     /// The byte offset where the line of this message starts: where an
     /// incremental read of the archive starts again.
     #[serde(skip)]
@@ -162,7 +167,21 @@ impl TypedMessage {
             return QuoteCheck::Whole;
         }
         if whole.chars().count() <= WHOLE_MESSAGE_CHARS {
-            return QuoteCheck::QuoteWhole { message: whole };
+            // Whole, or whole but for the questions it closes with: a
+            // question states nothing, and it is kept as the sentence after.
+            let statement = statement_of(&whole);
+            if let Some((head, question)) = &statement
+                && *head == q
+            {
+                return QuoteCheck::Sentences {
+                    before: String::new(),
+                    after: head_chars(question, CONTEXT_CHARS),
+                    asks: true,
+                };
+            }
+            return QuoteCheck::QuoteWhole {
+                message: statement.map_or(whole, |(head, _)| head),
+            };
         }
         if q.chars().count() < SHORT_QUOTE_CHARS {
             return QuoteCheck::TooShort;
@@ -171,11 +190,11 @@ impl TypedMessage {
         // sentence before or after a quote may sit in a neighbouring one.
         let last = self.segments.len().saturating_sub(1);
         let mut all: Vec<Sentences> = Vec::new();
-        let mut prev_end = true;
+        let mut prev_end = (true, true);
         for (i, s) in self.segments.iter().enumerate() {
             if let Segment::Own(t) = s {
                 let b = Sentences::of(t, i == 0, i == last, prev_end);
-                prev_end = b.end_ok;
+                prev_end = (b.end_ok, b.end_ok && b.end_cut);
                 all.push(b);
             }
         }
@@ -205,6 +224,7 @@ impl TypedMessage {
                         return QuoteCheck::Sentences {
                             before: tail_chars(&before, CONTEXT_CHARS),
                             after: head_chars(&after, CONTEXT_CHARS),
+                            asks: is_question(&after),
                         };
                     }
                     None => {
@@ -242,14 +262,20 @@ pub enum QuoteCheck {
     /// The quote is the whole message (its own words).
     Whole,
     /// The quote is whole sentences of a longer message; the sentence
-    /// directly before and after it in the message (empty when none).
-    Sentences { before: String, after: String },
+    /// directly before and after it in the message (empty when none), and
+    /// whether the sentence after it is a question: then the person may be
+    /// asking for agreement, and the record waits for their word.
+    Sentences {
+        before: String,
+        after: String,
+        asks: bool,
+    },
     /// Not in the person's own words of the message.
     NotFound,
     /// The quote ends with a question mark: a question is not a decision.
     Question,
     /// Found, but the message is short and must be quoted whole: the
-    /// message's own words.
+    /// message's own words (without the questions it closes with).
     QuoteWhole { message: String },
     /// Found, but shorter than [`SHORT_QUOTE_CHARS`] in a longer message.
     TooShort,
@@ -265,6 +291,15 @@ fn is_question(q: &str) -> bool {
         .ends_with(['?', '\u{ff1f}'])
 }
 
+/// A text (whitespace collapsed) that closes with one or more questions
+/// after at least one sentence that is none: the sentences before them and
+/// the questions. `None` otherwise. A pure decision on the string.
+fn statement_of(text: &str) -> Option<(String, String)> {
+    let ps = sentences(text);
+    let k = ps.len() - ps.iter().rev().take_while(|p| is_question(p)).count();
+    (k > 0 && k < ps.len()).then(|| (ps[..k].join(" "), ps[k..].join(" ")))
+}
+
 /// One own segment, whitespace collapsed, cut into sentences.
 struct Sentences {
     text: String,
@@ -278,6 +313,8 @@ struct Sentences {
     /// last piece ends one.
     start_ok: bool,
     end_ok: bool,
+    /// Whether its last piece ends a sentence also before a lowercase word.
+    end_cut: bool,
 }
 
 /// Characters that may close a sentence after its end mark.
@@ -367,31 +404,87 @@ fn may_start(next: &str) -> bool {
         .is_some_and(char::is_lowercase)
 }
 
+/// Words after which a dot ends no sentence when the next word starts
+/// lowercase (compared without case, without the dot), beside
+/// [`ABBREVIATIONS`]. Before a capital they keep ending one, as they did.
+/// Titles and words, then units and currencies ("50 eur. pro tag").
+pub const LOWERCASE_ABBREVIATIONS: [&str; 44] = [
+    "vs", "bspw", "zzgl", "sog", "resp", "dr", "prof", "hr", "fr", "mr", "mrs", "ms", "st", "mio",
+    "mrd", "tsd", "min", "max", "std", "ff", "lt", "gem", "approx", "incl", "eur", "usd", "chf",
+    "gbp", "sek", "sec", "secs", "mins", "hrs", "wk", "wks", "kg", "km", "cm", "mm", "ml", "qm",
+    "stk", "pcs", "pct",
+];
+
+/// Single lowercase letters that start a spaced abbreviation or abbreviate
+/// a word themselves (s. siehe, u. a., o. oder, f. folgende, v. von,
+/// z. b., d. h., i. d. r.).
+const LETTER_ABBREVIATIONS: [char; 8] = ['s', 'u', 'o', 'f', 'v', 'z', 'd', 'i'];
+
+/// True when the end mark of `prev` (which [`ends_with_mark`]) also ends a
+/// sentence before a word that starts lowercase: it is `!` or `?`, or a dot
+/// after a word that is not one of [`LOWERCASE_ABBREVIATIONS`] and not a
+/// single letter that abbreviates: an initial (an uppercase letter, "M."),
+/// one of `s u o f v z d i`, or a letter after another single letter with
+/// a dot ("z. b.", "u. a."). Any other lowercase letter may end a sentence
+/// ("so would have been y. would you agree"). A pure decision on the text.
+pub fn ends_before_lowercase(prev: &str) -> bool {
+    let t = strip_symbol_tokens(prev).trim_end_matches(CLOSERS);
+    let Some(body) = t.strip_suffix('.') else {
+        return ends_with_mark(prev);
+    };
+    let mut tokens = body.rsplit(' ');
+    let token = tokens.next().unwrap_or(body);
+    let word = token.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let single = |w: &str| {
+        let mut cs = w.chars();
+        cs.next()
+            .filter(|c| c.is_alphabetic() && cs.next().is_none())
+    };
+    let letter_abbreviation = single(word).is_some_and(|c| {
+        c.is_uppercase()
+            || LETTER_ABBREVIATIONS.contains(&c)
+            || tokens
+                .next()
+                .and_then(|p| p.strip_suffix('.'))
+                .is_some_and(|p| single(p).is_some())
+    });
+    ends_with_mark(prev)
+        && !letter_abbreviation
+        && !LOWERCASE_ABBREVIATIONS
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(word))
+}
+
 /// Whether a space between `prev` and `next` that stood for `newlines` line
 /// breaks ends a sentence. The rule: a blank line always does; a line
 /// break before a list marker does; otherwise only an end mark (see
-/// [`ends_with_mark`]) followed by a token with a letter or digit whose
-/// first letter is not lowercase. A pure decision on the text.
+/// [`ends_with_mark`]) followed by a token with a letter or digit: before a
+/// word whose first letter is not lowercase always, before a lowercase one
+/// unless the dot follows a single letter or a word of
+/// [`LOWERCASE_ABBREVIATIONS`] ([`ends_before_lowercase`]). So a person who
+/// writes without capitals is cut into sentences too, and every cut of the
+/// earlier rule (capitals only) stays. A pure decision on the text.
 pub fn boundary(prev: &str, next: &str, newlines: usize) -> bool {
     if newlines >= 2 || (newlines == 1 && list_marker(next) > 0) {
         return true;
     }
     let token = next.split(' ').next().unwrap_or("");
-    !symbol_only(token) && ends_with_mark(prev) && may_start(next)
+    !symbol_only(token) && ends_with_mark(prev) && (may_start(next) || ends_before_lowercase(prev))
 }
 
 /// The sentences of a text, whitespace collapsed, by the rule of
 /// [`boundary`]. A pure function.
 pub fn sentences(text: &str) -> Vec<String> {
-    let b = Sentences::of(text, true, true, true);
+    let b = Sentences::of(text, true, true, (true, true));
     (0..b.pieces.len()).map(|k| b.piece(k)).collect()
 }
 
 impl Sentences {
     /// `raw` is one own segment; `msg_start` and `msg_end` say whether it
     /// begins or ends the message, `after_end` whether the own words before
-    /// it (across a block) ended a sentence.
-    fn of(raw: &str, msg_start: bool, msg_end: bool, after_end: bool) -> Sentences {
+    /// it (across a block) ended a sentence, and whether they ended one also
+    /// before a lowercase word.
+    fn of(raw: &str, msg_start: bool, msg_end: bool, after_end: (bool, bool)) -> Sentences {
         let mut text = String::new();
         // How many line breaks each space stood for.
         let mut breaks: BTreeMap<usize, usize> = BTreeMap::new();
@@ -446,14 +539,17 @@ impl Sentences {
         let start_ok = msg_start
             || lead_newlines >= 2
             || (lead_newlines == 1 && list_marker(&text) > 0)
-            || (after_end && may_start(&text));
+            || (after_end.0 && may_start(&text))
+            || after_end.1;
         let end_ok = msg_end || trail_newlines >= 2 || ends_with_mark(&text);
+        let end_cut = ends_before_lowercase(&text);
         Sentences {
             text,
             pieces,
             starts,
             start_ok,
             end_ok,
+            end_cut,
         }
     }
 
@@ -812,14 +908,17 @@ fn contains(hay: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty() && hay.windows(needle.len()).any(|w| w == needle)
 }
 
-/// A cheap look at a line: can it be a `user` or `assistant` line? Lines
-/// without either marker are bookkeeping and never parsed.
+/// A cheap look at a line: can it be a `user` or `assistant` line, or an
+/// attachment of a message typed while the assistant was working? Lines
+/// without any of the markers are bookkeeping and never parsed.
 fn may_matter(line: &[u8]) -> bool {
     [
         &b"\"type\":\"user\""[..],
         b"\"type\": \"user\"",
         b"\"type\":\"assistant\"",
         b"\"type\": \"assistant\"",
+        b"\"type\":\"queued_command\"",
+        b"\"type\": \"queued_command\"",
     ]
     .iter()
     .any(|n| contains(line, n))
@@ -887,6 +986,9 @@ struct RawLine {
     #[serde(rename = "promptSource")]
     prompt_source: Option<String>,
     message: Option<RawMessage>,
+    /// An `attachment` line's payload; read only when it is a
+    /// `queued_command`.
+    attachment: Option<serde_json::Value>,
 }
 
 /// A `user` line that may be a typed message under one of the two rules.
@@ -904,10 +1006,114 @@ struct Candidate {
     reply: Option<String>,
     reply_chars: usize,
     files: Vec<String>,
+    /// A `queued_command` attachment: typed while the assistant worked.
+    queued: bool,
     /// The byte offset where its line starts.
     start: u64,
     /// The byte offset just after its line.
     end: u64,
+}
+
+/// A message's own words kept up to the bound (an own segment is cut, never
+/// a block marker), separators at the edges dropped and neighbouring own
+/// parts joined; and whether anything was cut.
+fn trimmed(texts: Vec<Segment>) -> (Vec<Segment>, bool) {
+    let mut kept = 0usize;
+    let mut cut = false;
+    let mut segments = Vec::new();
+    for s in texts {
+        match s {
+            Segment::Own(t) => {
+                if kept >= MAX_MESSAGE_CHARS {
+                    cut = true;
+                    continue;
+                }
+                let (t, n) = cut_chars(&t, MAX_MESSAGE_CHARS - kept);
+                if n > MAX_MESSAGE_CHARS - kept {
+                    cut = true;
+                }
+                kept += t.chars().count();
+                segments.push(Segment::Own(t));
+            }
+            other => segments.push(other),
+        }
+    }
+    while matches!(segments.first(), Some(Segment::Own(t)) if t.trim().is_empty()) {
+        segments.remove(0);
+    }
+    while matches!(segments.last(), Some(Segment::Own(t)) if t.trim().is_empty()) {
+        segments.pop();
+    }
+    let mut merged: Vec<Segment> = Vec::new();
+    for s in segments {
+        match (merged.last_mut(), s) {
+            (Some(Segment::Own(a)), Segment::Own(b)) => a.push_str(&b),
+            (_, s) => merged.push(s),
+        }
+    }
+    (merged, cut)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests only: read by the rules of parser 1, which did not count the
+    /// messages typed while the assistant worked (a store of the earlier
+    /// count is built with it).
+    pub(crate) static EARLIER_RULES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn earlier_rules() -> bool {
+    EARLIER_RULES.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn earlier_rules() -> bool {
+    false
+}
+
+/// What a `queued_command` attachment is (a pure decision on its JSON):
+/// `None` when it is not one of the person's typed messages (a task
+/// notification or any other machine message: `commandMode` is not
+/// `prompt` or `origin.kind` is not `human`); otherwise its text, or `Err`
+/// when `prompt` has a shape the reader does not know.
+fn queued_prompt(att: &serde_json::Value) -> Option<Result<Vec<Segment>, ()>> {
+    let human = att.get("commandMode").and_then(serde_json::Value::as_str) == Some("prompt")
+        && att
+            .get("origin")
+            .and_then(|o| o.get("kind"))
+            .and_then(serde_json::Value::as_str)
+            == Some("human");
+    if !human {
+        return None;
+    }
+    let content = att
+        .get("prompt")
+        .and_then(|p| serde_json::from_value::<RawContent>(p.clone()).ok());
+    Some(match content {
+        Some(RawContent::Text(t)) => Ok(segments_of(&t)),
+        // Text and image blocks, as a `user` line carries them; any other
+        // block (a tool result) is not read as typed words.
+        Some(RawContent::Blocks(blocks))
+            if blocks
+                .iter()
+                .all(|b| matches!(b.kind.as_deref(), Some("text" | "image"))) =>
+        {
+            let mut out: Vec<Segment> = Vec::new();
+            for b in blocks {
+                if b.kind.as_deref() == Some("image") {
+                    out.push(Segment::Image);
+                } else {
+                    if !out.is_empty() {
+                        out.push(Segment::Own("\n\n".into()));
+                    }
+                    out.extend(segments_of(b.text.as_deref().unwrap_or_default()));
+                }
+            }
+            Ok(out)
+        }
+        _ => Err(()),
+    })
 }
 
 /// True when the text begins with an injected tag such as
@@ -1154,10 +1360,61 @@ impl Builder {
                 }
                 self.stats.foreign_session += 1;
             }
+            Some("attachment") if foreign => {
+                // Another session's message typed while it worked: counted
+                // as another session's line, never read.
+                let att = raw.attachment.as_ref();
+                if att.and_then(queued_prompt).is_some() {
+                    self.stats.foreign_session += 1;
+                } else {
+                    self.stats.skipped += 1;
+                }
+            }
             Some("user") => self.user(raw),
             Some("assistant") => self.assistant(raw),
+            Some("attachment") if !earlier_rules() => self.attachment(raw),
             _ => self.stats.skipped += 1,
         }
+    }
+
+    /// A `queued_command` attachment of the person (see [`queued_prompt`]):
+    /// a typed message with the prompt as its words and the attachment's
+    /// time. The copy in `rendered` and the echo in the next tool result are
+    /// never read. Anything else of the type is bookkeeping; a prompt of a
+    /// shape the reader does not know is counted as unparsable.
+    fn attachment(&mut self, raw: RawLine) {
+        let is_queued = raw
+            .attachment
+            .as_ref()
+            .and_then(|a| a.get("type"))
+            .and_then(serde_json::Value::as_str)
+            == Some("queued_command");
+        let Some(att) = raw.attachment.as_ref().filter(|_| is_queued) else {
+            self.stats.skipped += 1;
+            return;
+        };
+        let texts = match queued_prompt(att) {
+            None => {
+                self.stats.skipped += 1;
+                return;
+            }
+            Some(Err(())) => {
+                self.stats.unparsable += 1;
+                return;
+            }
+            Some(Ok(t)) => t,
+        };
+        if raw.is_sidechain == Some(true) {
+            self.stats.skipped += 1;
+            return;
+        }
+        let own_time = att
+            .get("timestamp")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        let line_time = self.common(&raw);
+        let time = self.time(own_time.as_deref()).or(line_time);
+        self.candidate(texts, time, true, true, true);
     }
 
     fn common(&mut self, raw: &RawLine) -> Option<String> {
@@ -1231,43 +1488,20 @@ impl Builder {
         if !by_origin && !by_shape {
             return;
         }
-        // Keep the own words up to the bound; an own segment is cut, never
-        // a block marker.
-        let mut kept = 0usize;
-        let mut cut = false;
-        let mut segments = Vec::new();
-        for s in texts {
-            match s {
-                Segment::Own(t) => {
-                    if kept >= MAX_MESSAGE_CHARS {
-                        cut = true;
-                        continue;
-                    }
-                    let (t, n) = cut_chars(&t, MAX_MESSAGE_CHARS - kept);
-                    if n > MAX_MESSAGE_CHARS - kept {
-                        cut = true;
-                    }
-                    kept += t.chars().count();
-                    segments.push(Segment::Own(t));
-                }
-                other => segments.push(other),
-            }
-        }
-        // Drop separators that ended up at the edges.
-        while matches!(segments.first(), Some(Segment::Own(t)) if t.trim().is_empty()) {
-            segments.remove(0);
-        }
-        while matches!(segments.last(), Some(Segment::Own(t)) if t.trim().is_empty()) {
-            segments.pop();
-        }
-        // Neighbouring own parts (text blocks of one message) are one part.
-        let mut merged: Vec<Segment> = Vec::new();
-        for s in segments {
-            match (merged.last_mut(), s) {
-                (Some(Segment::Own(a)), Segment::Own(b)) => a.push_str(&b),
-                (_, s) => merged.push(s),
-            }
-        }
+        self.candidate(texts, time, by_origin, by_shape, false);
+    }
+
+    /// A line that may be a typed message: its own words kept up to the
+    /// bound, with the assistant's text since the candidate before.
+    fn candidate(
+        &mut self,
+        texts: Vec<Segment>,
+        time: Option<String>,
+        by_origin: bool,
+        by_shape: bool,
+        queued: bool,
+    ) {
+        let (merged, cut) = trimmed(texts);
         let asked = std::mem::take(&mut self.pending_text);
         self.candidates.push(Candidate {
             by_origin,
@@ -1279,6 +1513,7 @@ impl Builder {
             reply: None,
             reply_chars: 0,
             files: Vec::new(),
+            queued,
             start: self.line_start,
             end: self.at,
         });
@@ -1427,6 +1662,7 @@ impl Builder {
                     reply: c.reply,
                     reply_chars: c.reply_chars,
                     files: c.files,
+                    queued: c.queued,
                     start: c.start,
                     end: c.end,
                 });
@@ -1766,6 +2002,193 @@ pub(crate) mod tests {
         read_transcript(text.as_bytes(), u64::MAX, MAX_LINE_BYTES, None)
     }
 
+    /// A message typed while the assistant was working, as the client
+    /// writes it: an attachment, with a rendered copy.
+    pub fn queued(prompt: serde_json::Value, mode: &str, kind: &str, ts: &str) -> String {
+        json!({
+            "type": "attachment", "uuid": "a", "timestamp": "2026-12-10T23:59:59Z",
+            "isSidechain": false,
+            "attachment": {
+                "type": "queued_command", "prompt": prompt, "commandMode": mode,
+                "origin": {"kind": kind}, "timestamp": ts, "humanTurn": kind == "human"
+            },
+            "rendered": [{"type": "text", "text": format!("RENDERED {prompt}")}]
+        })
+        .to_string()
+    }
+
+    /// The tool result after a queued message: the client's echo of it.
+    pub fn echo(text: &str, ts: &str) -> String {
+        json!({"type": "user", "timestamp": ts, "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": format!("ok\nThe user sent a new message while you were working:\n{text}")}
+        ]}})
+        .to_string()
+    }
+
+    #[test]
+    fn messages_typed_while_the_assistant_worked_are_counted_once() {
+        let lines = vec![
+            typed("Mach den Plan.", "2026-12-10T09:00:00Z"),
+            reply("Ich lege los.", "2026-12-10T09:00:05Z", None),
+            queued(
+                json!("und nimm den kurzen weg. danke."),
+                "prompt",
+                "human",
+                "2026-12-10T09:00:20Z",
+            ),
+            echo("und nimm den kurzen weg. danke.", "2026-12-10T09:00:21Z"),
+            // A task notification is the machine's, not the person's.
+            queued(
+                json!("<task-notification>done</task-notification>"),
+                "task-notification",
+                "task-notification",
+                "2026-12-10T09:00:30Z",
+            ),
+            // A prompt of a shape the reader does not know is counted as
+            // unparsable, never read as words.
+            queued(
+                json!({"odd": "UNKNOWN SHAPE"}),
+                "prompt",
+                "human",
+                "2026-12-10T09:00:40Z",
+            ),
+            // Text blocks are read as a user line's are.
+            queued(
+                json!([{"type": "text", "text": "auch das."}, {"type": "image"}]),
+                "prompt",
+                "human",
+                "2026-12-10T09:00:50Z",
+            ),
+            reply("Fertig.", "2026-12-10T09:01:00Z", None),
+            typed("Gut.", "2026-12-10T09:02:00Z"),
+        ];
+        let t = read(&lines).unwrap();
+        let shown: Vec<String> = t.messages.iter().map(TypedMessage::display).collect();
+        assert_eq!(
+            shown,
+            [
+                "Mach den Plan.",
+                "und nimm den kurzen weg. danke.",
+                "auch das.[image]",
+                "Gut."
+            ],
+            "{:?}",
+            t.stats
+        );
+        let m = t.message(2).unwrap();
+        assert!(m.queued && !t.message(1).unwrap().queued);
+        // The attachment's own time, not the line's.
+        assert_eq!(m.time.as_deref(), Some("2026-12-10T09:00:20.000Z"));
+        assert_eq!(m.asked.as_deref(), Some("Ich lege los."));
+        assert_eq!(t.message(3).unwrap().reply.as_deref(), Some("Fertig."));
+        assert!(m.holds_quote("und nimm den kurzen weg."));
+        assert_eq!(t.stats.unparsable, 1);
+        let all = format!("{t:?}");
+        assert!(!all.contains("RENDERED") && !all.contains("UNKNOWN SHAPE"));
+        assert!(!all.contains("task-notification>done"));
+        // The echo in the tool result is never a message, in the older
+        // format either.
+        let older = vec![
+            json!({"type": "user", "timestamp": "2026-12-10T09:00:00Z", "message": {"role": "user", "content": "Los."}}).to_string(),
+            queued(json!("weiter so."), "prompt", "human", "2026-12-10T09:00:20Z"),
+            echo("weiter so.", "2026-12-10T09:00:21Z"),
+        ];
+        let t = read(&older).unwrap();
+        assert_eq!(t.format, TranscriptFormat::NoTypedMarker);
+        assert_eq!(t.messages.len(), 2);
+        // An attachment and a queued user line are two messages, also with
+        // the same words (a second "ok"); only the attachment is new in the
+        // count. An image without text counts as an image-only user line.
+        let again = vec![
+            queued(json!("ok."), "prompt", "human", "2026-12-10T09:00:20Z"),
+            json!({"type": "user", "timestamp": "2026-12-10T09:00:25Z", "origin": {"kind": "human", "promptSource": "queued"}, "message": {"content": "ok."}}).to_string(),
+            queued(
+                json!([{"type": "image", "source": {"type": "base64", "data": "AAAA"}}]),
+                "prompt",
+                "human",
+                "2026-12-10T09:00:30Z",
+            ),
+            json!({"type": "user", "timestamp": "2026-12-10T09:00:35Z", "origin": {"kind": "human", "promptSource": "typed"}, "message": {"content": [{"type": "image", "source": {"type": "base64", "data": "AAAA"}}]}}).to_string(),
+        ];
+        let t = read(&again).unwrap();
+        let shape: Vec<(String, bool)> =
+            t.messages.iter().map(|m| (m.display(), m.queued)).collect();
+        assert_eq!(
+            shape,
+            [
+                ("ok.".to_string(), true),
+                ("ok.".to_string(), false),
+                ("[image]".to_string(), true),
+                ("[image]".to_string(), false)
+            ]
+        );
+        assert_eq!(t.messages[2].segments, t.messages[3].segments);
+        // Another session's, and a side chain's, are not this session's.
+        let mut side: serde_json::Value = serde_json::from_str(&queued(
+            json!("SIDE"),
+            "prompt",
+            "human",
+            "2026-12-10T09:00:20Z",
+        ))
+        .unwrap();
+        side["isSidechain"] = json!(true);
+        let mut foreign = side.clone();
+        foreign["isSidechain"] = json!(false);
+        foreign["sessionId"] = json!("other");
+        let text = [
+            json!({"type": "user", "sessionId": "mine", "origin": {"kind": "human", "promptSource": "typed"}, "message": {"content": "eigen."}}).to_string(),
+            side.to_string(),
+            foreign.to_string(),
+        ]
+        .join("\n");
+        let t = read_transcript(text.as_bytes(), u64::MAX, MAX_LINE_BYTES, Some("mine")).unwrap();
+        assert_eq!(t.messages.len(), 1);
+        assert_eq!(t.stats.foreign_session, 1);
+    }
+
+    #[test]
+    fn a_queued_prompt_is_read_only_from_known_shapes() {
+        let att = |p: serde_json::Value, mode: &str, kind: &str| json!({"type": "queued_command", "prompt": p, "commandMode": mode, "origin": {"kind": kind}});
+        assert_eq!(
+            queued_prompt(&att(json!("ja."), "prompt", "human")),
+            Some(Ok(vec![Segment::Own("ja.".into())]))
+        );
+        assert_eq!(
+            queued_prompt(&att(json!("x"), "task-notification", "human")),
+            None
+        );
+        assert_eq!(
+            queued_prompt(&att(json!("x"), "prompt", "task-notification")),
+            None
+        );
+        assert_eq!(
+            queued_prompt(&att(json!(7), "prompt", "human")),
+            Some(Err(()))
+        );
+        assert_eq!(
+            queued_prompt(&att(
+                json!([{"type": "tool_result", "content": "x"}]),
+                "prompt",
+                "human"
+            )),
+            Some(Err(()))
+        );
+        assert!(may_matter(
+            br#"{"type":"attachment","attachment":{"type":"queued_command"}}"#
+        ));
+        assert!(!may_matter(
+            br#"{"type":"attachment","attachment":{"type":"file"}}"#
+        ));
+        assert_eq!(
+            trimmed(vec![
+                Segment::Own(" ".into()),
+                Segment::Own("a".into()),
+                Segment::Own("b".into())
+            ]),
+            (vec![Segment::Own("ab".into())], false)
+        );
+    }
+
     #[test]
     fn typed_messages_and_turns() {
         let lines = vec![
@@ -1864,6 +2287,7 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            queued: false,
             start: 0,
             end: 0,
         };
@@ -1987,6 +2411,7 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            queued: false,
             start: 0,
             end: 0,
         }
@@ -2012,7 +2437,8 @@ pub(crate) mod tests {
             m.check_quote("Wir kuendigen den Vertrag nicht."),
             QuoteCheck::Sentences {
                 before: "Das Wetter war heute lang und grau, und wir haben viel ueber alles Moegliche geredet, ueber Arbeit, Familie und den Garten hinter dem Haus.".into(),
-                after: "Das bleibt so!".into()
+                after: "Das bleibt so!".into(),
+                asks: false
             }
         );
         assert!(matches!(
@@ -2024,7 +2450,8 @@ pub(crate) mod tests {
             m.check_quote("Erstens: der Stellplatz bleibt"),
             QuoteCheck::Sentences {
                 before: "Das bleibt so!".into(),
-                after: "2) Zweitens nichts".into()
+                after: "2) Zweitens nichts".into(),
+                asks: false
             }
         );
         assert!(matches!(
@@ -2140,8 +2567,10 @@ pub(crate) mod tests {
                 && boundary("Liste", "- eins", 1)
                 && boundary("Liste", "eins", 2)
         );
-        // Uppercase is needed after the mark; a symbol token belongs before.
-        assert_eq!(sentences("Gut. und weiter."), ["Gut. und weiter."]);
+        // A lowercase word after the mark starts a sentence too (see
+        // lowercase_writing_is_cut_into_sentences); a symbol token belongs
+        // before.
+        assert_eq!(sentences("Gut. und weiter."), ["Gut.", "und weiter."]);
         assert_eq!(
             sentences("Wir k\u{fc}ndigen. \u{1f642} Das steht fest. :-( Leider."),
             [
@@ -2159,6 +2588,104 @@ pub(crate) mod tests {
         assert_eq!(ABBREVIATIONS.len(), 13);
         assert_eq!(head_chars("abc", 2), "ab...");
         assert_eq!(tail_chars("abc", CONTEXT_CHARS), "abc");
+    }
+
+    /// A person who writes without capitals is cut into sentences: an end
+    /// mark and a space end one before a lowercase word too, except after a
+    /// number, a single letter or initial, a dotted chain or an
+    /// abbreviation. Every cut of the earlier rule stays.
+    #[test]
+    fn lowercase_writing_is_cut_into_sentences() {
+        let real = "x would have been one large project. so would have been y. would you agree on the granularity?";
+        assert_eq!(
+            sentences(real),
+            [
+                "x would have been one large project.",
+                "so would have been y.",
+                "would you agree on the granularity?"
+            ]
+        );
+        // A short message closing with a question: the statement before it
+        // is quoted, the question kept as the sentence after.
+        let m = msg(real);
+        let statement = "x would have been one large project. so would have been y.";
+        assert_eq!(
+            m.check_quote(statement),
+            QuoteCheck::Sentences {
+                before: String::new(),
+                after: "would you agree on the granularity?".into(),
+                asks: true
+            }
+        );
+        assert_eq!(
+            m.check_quote("x would have been one large project."),
+            QuoteCheck::QuoteWhole {
+                message: statement.into()
+            }
+        );
+        assert_eq!(m.check_quote(real), QuoteCheck::Question);
+        assert_eq!(statement_of("ja? nein?"), None);
+        assert_eq!(statement_of("ja. nein."), None);
+        // In a long message, each lowercase sentence stands alone.
+        let filler = "wir haben lange ueber die wohnung, den keller, den garten und die nachbarn im zweiten stock gesprochen, und ueber das treppenhaus. ".repeat(2);
+        let long = msg(&format!(
+            "{filler}den stellplatz behalten wir. das auto verkaufen wir? nein."
+        ));
+        assert!(matches!(
+            long.check_quote("den stellplatz behalten wir."),
+            QuoteCheck::Sentences { .. }
+        ));
+        // The guards: a number, a single letter or initial, a dotted chain,
+        // an abbreviation of either list; each stays inside its sentence.
+        for s in [
+            "wir ziehen am 5. dezember um.",
+            "es sind 1. 200 stueck und nicht mehr.",
+            "das macht herr M. meier fuer uns.",
+            "plan B. wird es nicht.",
+            "die kosten, s. unten, u. a. die miete.",
+            "wir nehmen z. b. den kleinen, d. h. den alten.",
+            "wir nehmen z.B. den kleinen.",
+            "das kostet ca. zwanzig euro.",
+            "siehe nr. drei und weiter.",
+            "bzw. ggf. inkl. usw. etc. sind keine enden.",
+            "kosten max. zwanzig und min. zehn euro.",
+            "kombi vs. suv ist die frage.",
+            "wir fragen dr. meier und prof. schulz.",
+            "use e.g. this one, i.e. the old one.",
+            "wir zahlen höchstens 50 eur. pro tag, nicht pro woche",
+            "3 hrs. per week",
+            "es kostet 20 chf. pro monat und 10 usd. extra.",
+            "der sack wiegt 25 kg. pro stueck.",
+            "2 std. und 30 min. pro woche.",
+        ] {
+            assert_eq!(sentences(s), [s], "{s}");
+        }
+        // Before a capital, a unit still ends a sentence.
+        assert!(boundary("Wir zahlen 50 EUR.", "Dann ist Schluss.", 0));
+        assert!(ends_before_lowercase("gut.") && ends_before_lowercase("wirklich?"));
+        assert!(ends_before_lowercase("ja! :-)") && ends_before_lowercase("so.\""));
+        assert!(!ends_before_lowercase("X.") && !ends_before_lowercase("siehe vs."));
+        assert!(!ends_before_lowercase("siehe s.") && ends_before_lowercase("been y."));
+        assert!(!ends_before_lowercase("am 5.") && !ends_before_lowercase("nicht"));
+        assert!(boundary("gut.", "und weiter", 0) && !boundary("plan B.", "wird", 0));
+        // Before a capital, every cut of the earlier rule stays.
+        assert!(boundary("Plan B.", "Dann gehen wir.", 0));
+        assert!(boundary("Wir fragen Dr.", "Meier sagt nein.", 0));
+        assert!(boundary("Das sind max.", "Mehr nicht.", 0));
+        assert_eq!(LOWERCASE_ABBREVIATIONS.len(), 44);
+        // A statement whose next sentence is a question says so.
+        assert_eq!(
+            msg("ja. oder doch nicht?").check_quote("ja."),
+            QuoteCheck::Sentences {
+                before: String::new(),
+                after: "oder doch nicht?".into(),
+                asks: true
+            }
+        );
+        assert!(matches!(
+            long.check_quote("den stellplatz behalten wir."),
+            QuoteCheck::Sentences { asks: true, .. }
+        ));
     }
 
     /// Item 4 of the review: every tagged block at block level is not the

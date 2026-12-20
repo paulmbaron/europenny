@@ -1548,6 +1548,14 @@ fn entries_without_a_reading_record_are_listed_not_rewritten() {
     let cfg = cfg(&r);
     std::fs::write(r.join("a/alt.txt"), "Model 1").unwrap();
     std::fs::write(r.join("a/neu.txt"), "Model 2").unwrap();
+    // A file modified within NEAR_SECS of its entry's write is hashed and,
+    // unchanged, restamped once with a new `indexed` time (after that its
+    // time lies well before the stamp). Written in the same second as the
+    // entry, whether that one restamp changed the text depended on the
+    // clock crossing a second. An hour back, the stamps alone decide and
+    // nothing is restamped.
+    touch(&r.join("a/alt.txt"), -3600);
+    touch(&r.join("a/neu.txt"), -3600);
     write_entry(&cfg, &stamped(&cfg, &note_draft("a/alt.txt"))).unwrap();
     write_entry(&cfg, &stamped(&cfg, &note_draft("a/neu.txt"))).unwrap();
     let old = r.join("_europenny/index/a/alt.txt.md");
@@ -1561,6 +1569,7 @@ fn entries_without_a_reading_record_are_listed_not_rewritten() {
     std::fs::write(&old, &text).unwrap();
     let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
     assert_eq!(todo.not_recorded, ["a/alt.txt"]);
+    assert!(todo.restamped.is_empty(), "{:?}", todo.restamped);
     let shown = todo.render_text();
     assert!(
         shown.contains(

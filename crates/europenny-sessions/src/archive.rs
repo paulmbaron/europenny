@@ -79,6 +79,9 @@ pub struct ArchivedMessage {
     pub reply_chars: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// Typed while the assistant was working (parser 2 on).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub queued: bool,
     /// Where its line starts and ends in the transcript.
     pub start: u64,
     pub end: u64,
@@ -96,6 +99,7 @@ impl ArchivedMessage {
             reply: m.reply.clone(),
             reply_chars: m.reply_chars,
             files: m.files.clone(),
+            queued: m.queued,
             start: m.start,
             end: m.end,
         }
@@ -112,6 +116,7 @@ impl ArchivedMessage {
             reply: self.reply.clone(),
             reply_chars: self.reply_chars,
             files: self.files.clone(),
+            queued: self.queued,
             start: self.start,
             end: self.end,
         }
@@ -601,7 +606,7 @@ fn write_lines(
 
 /// True when the session is archived at all: archiving is on and the person
 /// did not delete its archive.
-fn archiving(cfg: &SessionsConfig, e: &QueueEntry) -> bool {
+pub(crate) fn archiving(cfg: &SessionsConfig, e: &QueueEntry) -> bool {
     cfg.archive_on() && e.forgotten.is_none() && !matches!(e.state, State::Own | State::Refused)
 }
 
