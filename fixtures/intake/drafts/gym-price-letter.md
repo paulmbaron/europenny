@@ -8,6 +8,7 @@ counterparty: Beispiel Fitness GmbH
 doc_date: 2026-11-28
 received: 2026-12-01
 pages_seen: both pages
+read: {extent: full, deadlines: checked}
 status: open
 reviewed: false
 generated_by: synthetic draft

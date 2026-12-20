@@ -1,6 +1,7 @@
 ---
 path: auto/CAR-LEDGER.md
 source_sha256: 9a5d7fc1a4fb210176418c161ee14a313071a0fff35c00803e66d75d944da944
+read: {extent: full, deadlines: checked}
 kind: ledger
 title: Car ledger
 summary: Lease rate and mileage of the Muster Kombi since 2026, kept by the person. Open it for the payment and mileage history.

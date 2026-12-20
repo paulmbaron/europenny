@@ -30,7 +30,7 @@ pub const MARKER_FILE: &str = "_europenny/digest-read.json";
 /// The digest aims to stay below this many characters.
 pub const DIGEST_TARGET_CHARS: usize = 2_500;
 /// Deadlines due within this many days need the person.
-const DEADLINE_DAYS: i64 = 14;
+pub const DEADLINE_DAYS: i64 = 14;
 /// The most lines each list of project events (new, changed, candidates)
 /// and of rewritten sessions shows; the rest is carried to the next digest.
 pub const EVENT_LIST_CAP: usize = 20;
@@ -208,6 +208,11 @@ pub struct Digest {
     pub newest_entry: Option<String>,
     /// Run log lines that could not be read (a torn last line).
     pub journal_unreadable: usize,
+    /// What stands behind the deadlines section: the scope line of the
+    /// deadline list (docs/COVERAGE.md), when the caller gave it
+    /// ([`Digest::set_deadlines`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub deadlines_scope: Option<String>,
     /// What the cut-off is made of; not part of the answer.
     #[serde(skip)]
     cut: Option<CutBase>,
@@ -376,6 +381,23 @@ impl Digest {
         self.render_with(self.cap())
     }
 
+    /// Replace the deadlines section with `lines` (every area, overdue or
+    /// due within [`DEADLINE_DAYS`] days, from the caller's deadline list)
+    /// and record its scope line. The section keeps its place before the
+    /// bank section; with no lines it is left out.
+    pub fn set_deadlines(&mut self, lines: Vec<String>, scope: String) {
+        let at = self
+            .needs_you
+            .iter()
+            .position(|s| s.title == "deadlines" || s.title == "bank")
+            .unwrap_or(self.needs_you.len());
+        self.needs_you.retain(|s| s.title != "deadlines");
+        if let Some(sec) = section("deadlines", lines) {
+            self.needs_you.insert(at.min(self.needs_you.len()), sec);
+        }
+        self.deadlines_scope = Some(scope);
+    }
+
     /// The digest with its lists cut as in the text, for JSON: each section
     /// keeps its `total`, `filed_total` counts every filed sheet.
     pub fn capped(&self) -> Digest {
@@ -408,6 +430,9 @@ impl Digest {
                     let _ = writeln!(s, "  ... {} more", sec.total - cap.min(sec.lines.len()));
                 }
             }
+        }
+        if let Some(l) = &self.deadlines_scope {
+            let _ = writeln!(s, "deadlines {l}");
         }
         if self.filed_total == 0 {
             s.push_str("\nfiled: nothing new\n");
@@ -1127,6 +1152,7 @@ pub fn digest(
         covers_filed,
         newest_entry,
         journal_unreadable: journal.unreadable,
+        deadlines_scope: None,
         cut: Some(CutBase {
             position,
             start,
@@ -1237,14 +1263,14 @@ pub(crate) mod tests {
     /// A bill with a deadline in 10 days and an `unknown` customer number.
     pub(crate) fn energy_draft() -> String {
         format!(
-            "---\nid: {ENERGY}\ntitle: Electricity bill November\nvault: vertraege\ntype: invoice\nsubject: strom-beispiel-energie\nsubject_type: utility\ncounterparty: Beispiel Energie AG\ndoc_date: 2026-11-25\nreceived: 2026-11-27\nstatus: open\nreviewed: false\ngenerated_by: synthetic draft\nfacts:\n  - {{key: amount_due, value: 86.40, unit: EUR, level: document}}\n  - {{key: due_date, value: 2026-12-14, level: document}}\n  - {{key: customer_number, value: unknown, level: document}}\ndeadlines:\n  - {{date: 2026-12-14, what: \"Pay the electricity bill\", action: \"Transfer 86.40 EUR\"}}\n---\nSynthetic draft.\n"
+            "---\nid: {ENERGY}\ntitle: Electricity bill November\nvault: vertraege\ntype: invoice\nsubject: strom-beispiel-energie\nsubject_type: utility\ncounterparty: Beispiel Energie AG\ndoc_date: 2026-11-25\nreceived: 2026-11-27\nstatus: open\nread: {{extent: full, deadlines: checked}}\nreviewed: false\ngenerated_by: synthetic draft\nfacts:\n  - {{key: amount_due, value: 86.40, unit: EUR, level: document}}\n  - {{key: due_date, value: 2026-12-14, level: document}}\n  - {{key: customer_number, value: unknown, level: document}}\ndeadlines:\n  - {{date: 2026-12-14, what: \"Pay the electricity bill\", action: \"Transfer 86.40 EUR\"}}\n---\nSynthetic draft.\n"
         )
     }
 
     /// A clean confirmation.
     pub(crate) fn tv_draft() -> String {
         format!(
-            "---\nid: {TV}\ntitle: Streaming subscription confirmation\nvault: vertraege\ntype: confirmation\nsubject: streaming-beispiel-tv\nsubject_type: subscription\ncounterparty: Beispiel TV GmbH\ndoc_date: 2026-11-26\nreceived: 2026-11-27\nstatus: open\nreviewed: false\ngenerated_by: synthetic draft\nfacts:\n  - {{key: monthly_cost, value: 12.99, unit: EUR, level: document}}\n  - {{key: start_date, value: 2026-12-01, level: document}}\n  - {{key: notice_period, value: 1, unit: months, level: document}}\n---\nSynthetic draft.\n"
+            "---\nid: {TV}\ntitle: Streaming subscription confirmation\nvault: vertraege\ntype: confirmation\nsubject: streaming-beispiel-tv\nsubject_type: subscription\ncounterparty: Beispiel TV GmbH\ndoc_date: 2026-11-26\nreceived: 2026-11-27\nstatus: open\nread: {{extent: full, deadlines: checked}}\nreviewed: false\ngenerated_by: synthetic draft\nfacts:\n  - {{key: monthly_cost, value: 12.99, unit: EUR, level: document}}\n  - {{key: start_date, value: 2026-12-01, level: document}}\n  - {{key: notice_period, value: 1, unit: months, level: document}}\n---\nSynthetic draft.\n"
         )
     }
 
@@ -1479,6 +1505,25 @@ pub(crate) mod tests {
             deadlines.lines[0].contains("2026-12-14 (in 10 days)"),
             "{text}"
         );
+        // The caller's deadline list replaces the section in its place,
+        // with its scope line; no lines leave the section out.
+        let mut h = g.clone();
+        let titles = |d: &Digest| {
+            d.needs_you
+                .iter()
+                .map(|s| s.title.clone())
+                .collect::<Vec<_>>()
+        };
+        h.set_deadlines(vec!["a".into(), "b".into()], "scope: all areas: x".into());
+        assert_eq!(titles(&h), titles(&g));
+        assert_eq!(sec(&h, "deadlines").unwrap().total, 2);
+        assert!(
+            h.render_text()
+                .contains("\ndeadlines scope: all areas: x\n")
+        );
+        h.set_deadlines(Vec::new(), "scope: y".into());
+        assert!(sec(&h, "deadlines").is_none());
+        assert_eq!(h.deadlines_scope.as_deref(), Some("scope: y"));
         assert_eq!(g.filed.len(), 3, "{text}");
         let tv = g.filed.iter().find(|f| f.id == TV).unwrap();
         assert_eq!(tv.facts[0], "monthly_cost 12.99 EUR", "{text}");

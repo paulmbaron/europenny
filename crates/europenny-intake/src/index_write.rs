@@ -34,40 +34,42 @@ use crate::safety::{canonical_inside, is_link, shown};
 
 /// The procedure, the fields and one example, for `index guide` and the
 /// MCP tool `index_guide`. A test keeps it under 3,000 characters.
-pub const INDEX_GUIDE: &str = "europenny index: you read a file of the data folder and draft its entry; europenny checks and writes it. The file stays where it is and is never changed.
+pub const INDEX_GUIDE: &str = "europenny index: you read a file of the data folder and draft its entry; europenny checks and writes it. The file is never moved or changed.
 
 Procedure
-1. index_todo: the counts and the next files, stale first, then unindexed, with stamps for small local files.
-2. Take the file's stamp (index_stat, or the one index_todo lists) before you read it, then read the file. Draft one entry with that stamp as source_sha256: what it holds, when to open it, and the facts and deadlines a later question would ask for.
+1. index_todo: counts and the next files (stale first), with stamps for small local files.
+2. Take the file's stamp (index_stat or index_todo) before you read it, then read it. Draft one entry with the stamp as source_sha256: what it holds, when to open it, the facts and deadlines a later question would ask for.
 3. index_check the draft; fix every error, check again.
-4. index_write the same draft. europenny refuses it if the file changed since the stamp (read it again; the stamp shows no change, not that you read it; a folder's covers names, sizes, times), adds sha256, size, modified and indexed, and replaces an older entry of the same path, never another file.
-5. When you change a file of the data folder, or learn a durable fact and write it into the file where it belongs, refresh that file's entry before the session ends.
+4. index_write the same draft: refused if the file changed since the stamp (read it again; the stamp shows no change, not that you read it); europenny adds sha256, size, modified and indexed and replaces an older entry of the same path only.
+5. When you change a file of the data folder, or write a durable fact into it, refresh its entry before the session ends.
 
 Fields
-path: the file relative to the data folder, forward slashes. A folder ends with / and covers the files below it that have no entry of their own (a research dump, a set of exports)
+path: relative to the data folder, forward slashes; a folder ends with / and covers its files without an entry of their own (a research dump, exports); it counts as a pointer unless read says otherwise, its deadlines never as complete
 source_sha256: the stamp taken before reading
+read: {extent: full, partial or pointer (not read for content), parts: what you read, e.g. \"pages 1-3 of 9\", deadlines: checked or not_checked}
 kind: ledger, note, draft, letter, contract, invoice, statement, research, export, photo, data or other
 title: short human title
 summary: one paragraph, at most 500 characters: what the file holds and when to open it
-subjects: subject keys the file concerns; reuse the keys of existing sheets and entries
+subjects: subject keys the file concerns; reuse existing keys
 doc_date: the date the content speaks for (optional)
 skip: a reason instead of facts, for a duplicate, generated output or a superseded draft
-facts: {key, value, unit, level, note, subject, where}; subject may be left out when the entry names exactly one subject; where: a heading, page or line
+facts: {key, value, unit, level, note, subject, where}; subject optional when the entry names one subject; where: a heading, page or line
 deadlines: {date, what, action, subject}
 Never write sha256, size, modified or indexed.
 
 Levels
-document: the file is itself the issuer's document. user: the person's own statement. estimate: calculated, inferred, or written down by an assistant without a named source; note names the inputs.
+document: the file is the issuer's document. user: the person's own statement. estimate: calculated, inferred or from an assistant without a named source; note names the inputs.
 
-Limits: 60 facts, 30 deadlines, 16 KB. A long ledger gets the amounts, dates, identifiers, parties, decisions and current state, and a summary that says the rest is in the file. Fact sheets and their originals, the inbox and hidden files are not indexed.
+Limits: 60 facts, 30 deadlines, 16 KB; at a limit say more: true or more: false in read. A long ledger gets amounts, dates, identifiers, parties, decisions and current state. Sheets, their originals, the inbox and hidden files are not indexed.
 
 Example
 ---
 path: auto/CAR-LEDGER.md
 source_sha256: 9a5d7fc1a4fb210176418c161ee14a313071a0fff35c00803e66d75d944da944
+read: {extent: full, deadlines: checked}
 kind: ledger
 title: Car ledger
-summary: Lease rate, mileage and workshop visits of the Muster Kombi since 2026. Open it for the payment history.
+summary: Lease rate, mileage and workshop visits since 2026. Open it for the payment history.
 subjects: [lease-4711]
 doc_date: 2026-11-30
 facts:
@@ -163,10 +165,16 @@ impl EntryCheck {
 
     /// Information only.
     pub fn notes(&self) -> Vec<String> {
-        self.vocabulary
+        self.problems
             .iter()
-            .filter(|f| f.severity == Severity::Info)
-            .map(finding_text)
+            .filter(|p| p.severity == Severity::Info)
+            .map(|p| p.message.clone())
+            .chain(
+                self.vocabulary
+                    .iter()
+                    .filter(|f| f.severity == Severity::Info)
+                    .map(finding_text),
+            )
             .collect()
     }
 
@@ -420,6 +428,17 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
     let Some(entry) = check.entry.clone() else {
         return Ok(check);
     };
+    // How much of the file was read: required of every new entry; at a
+    // limit, whether the file holds more.
+    if entry.read.is_none() && !header_has(text, "read").unwrap_or(false) {
+        check.problems.push(crate::read_check::read_missing("file"));
+    }
+    if entry.at_limit() && entry.read.as_ref().is_some_and(|r| r.more.is_none()) {
+        check.problems.push(crate::read_check::more_missing(
+            entry.facts.len(),
+            entry.deadlines.len(),
+        ));
+    }
     let scope = IndexScope::load(cfg)?;
     if let Some(why) = scope.refusal(&entry.path) {
         let code = if why.contains("fact layer") {
@@ -433,6 +452,18 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
     let target = target_problems(root, &entry.path, entry.is_folder());
     let target_ok = target.is_empty();
     check.problems.extend(target);
+    // A PDF's pages are counted; a claim of `full` on fewer is refused.
+    if target_ok
+        && !entry.is_folder()
+        && crate::pdf::is_pdf_name(&entry.path)
+        && let Some(read) = &entry.read
+    {
+        let file = abs_of(root, &entry.path);
+        let total = crate::read_check::page_total(&[file.as_path()]);
+        check
+            .problems
+            .extend(crate::read_check::read_problems(read, None, &total));
+    }
     let base = cfg.load_base()?;
     for sheet in base.sheets() {
         if sheet.originals.iter().any(|o| o.file == entry.path) {
@@ -1261,6 +1292,9 @@ mod tests {
             "skip:",
             "facts:",
             "deadlines:",
+            "read: {extent:",
+            "not_checked",
+            "more: true",
             "index_check",
             "index_write",
             "index_todo",

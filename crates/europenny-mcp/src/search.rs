@@ -75,6 +75,10 @@ pub(crate) struct Hit {
     /// False when the snippet shows a value that is not current or the
     /// sheet is superseded.
     pub current: bool,
+    /// True when the snippet shows a fact stored as `unknown`: someone
+    /// looked and could not tell.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unknown: bool,
     /// A payee hit on the payee name itself; ranks above a purpose-only hit.
     #[serde(skip)]
     pub exact: bool,
@@ -214,6 +218,8 @@ struct Line {
     searched: String,
     shown: String,
     current: bool,
+    /// A fact whose value is `unknown`.
+    unknown: bool,
 }
 
 /// The lines of a sheet, most specific first: facts, refs, deadlines,
@@ -240,12 +246,14 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
             shown: format!("{}{tag}", short(&text, SNIPPET_CHARS)),
             searched: text,
             current: state.is_some_and(|st| st.current) && !superseded,
+            unknown: f.value.is_unknown(),
         });
     }
     let plain = |text: String| Line {
         shown: short(&text, SNIPPET_CHARS),
         searched: text,
         current: !superseded,
+        unknown: false,
     };
     for (k, v) in &s.refs {
         lines.push(plain(format!("{k} = {v}")));
@@ -263,6 +271,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
         searched: format!("{title} {}", s.subject),
         shown: short(&title, SNIPPET_CHARS),
         current: !superseded,
+        unknown: false,
     });
     for part in s.body.split(['\n', '\r']).filter(|l| !l.trim().is_empty()) {
         lines.push(plain(part.trim().to_string()));
@@ -314,6 +323,7 @@ fn sheet_hit(
         hits,
         snippet,
         current,
+        unknown: lines.get(best).is_some_and(|l| l.unknown),
         exact: false,
     })
 }
@@ -363,6 +373,7 @@ fn payee_hits(txns: &[Transaction], words: &[String]) -> Vec<Hit> {
                         last.currency
                     ),
                     current: true,
+                    unknown: false,
                     exact: true,
                 });
             }
@@ -499,6 +510,7 @@ fn purpose_hit(
             plural_bookings(matching.len())
         ),
         current: true,
+        unknown: false,
         exact: false,
     })
 }
@@ -593,12 +605,14 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
                 f.location.as_deref().unwrap_or_default()
             ),
             current,
+            unknown: fact.value.is_unknown(),
         });
     }
     let plain = |text: String| Line {
         shown: short(&text, SNIPPET_CHARS),
         searched: text,
         current: fresh,
+        unknown: false,
     };
     for d in &e.deadlines {
         let action = d
@@ -617,6 +631,7 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
         searched: format!("{} {} {} {}", e.title, e.kind, e.path, subjects.join(" ")),
         shown: short(&format!("{} ({})", e.title, e.kind), SNIPPET_CHARS),
         current: fresh,
+        unknown: false,
     });
     for part in e
         .summary
@@ -703,6 +718,7 @@ fn entry_hit(
         hits,
         snippet,
         current,
+        unknown: lines.get(best).is_some_and(|l| l.unknown),
         exact: false,
     })
 }

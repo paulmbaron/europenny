@@ -21,7 +21,9 @@ mod index_tests;
 mod index_write;
 mod journal;
 mod lock;
+mod pdf;
 mod pull;
+mod read_check;
 mod recover;
 mod review;
 mod safety;
@@ -33,9 +35,9 @@ mod testutil;
 
 pub use config::{DEFAULT_MAX_ORIGINAL_MB, IntakeConfig};
 pub use digest::{
-    DIGEST_TARGET_CHARS, Digest, DigestOptions, EVENT_LIST_CAP, Event, FiledLine, MARKER_FILE,
-    MarkRead, Section, Since, digest, digest_read_until, digest_unseen, events_of, mark_read,
-    split_events,
+    DEADLINE_DAYS, DIGEST_TARGET_CHARS, Digest, DigestOptions, EVENT_LIST_CAP, Event, FiledLine,
+    MARKER_FILE, MarkRead, Section, Since, digest, digest_read_until, digest_unseen, events_of,
+    mark_read, split_events,
 };
 pub use draft::{DraftCheck, Problem, check_draft};
 pub use drop::{
@@ -59,10 +61,12 @@ pub use journal::{
     JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,
     note_inbox_file, read_journal, read_journal_since,
 };
+pub use pdf::{MAX_PDF_BYTES, PageCount, count_pages, is_pdf_name, pdf_page_count};
 pub use pull::{
     DUPLICATES_DIR, PullOptions, PullReport, PullRun, PullSkip, PulledDuplicate, PulledFile,
     SETTLE, SkipReason, pull, pull_configured,
 };
+pub use read_check::{PageTotal, page_total, read_problems};
 pub use recover::{Leftover, LeftoverState, RecoveryReport, recover};
 pub use review::{
     BulkReview, EditOutcome, SkippedSheet, find_sheet, mark_deadline_done, review_all_clean,

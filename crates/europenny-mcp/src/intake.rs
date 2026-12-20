@@ -161,10 +161,11 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 }
 
 /// The line every guide answer carries: the lists are a default, not a fence.
-const FREEFORM_LINE: &str = "Keys and types outside these lists are fine when nothing fits, but first reuse a key the subject already has.";
+const FREEFORM_LINE: &str =
+    "Other keys and types are fine when nothing fits; first reuse the subject's existing keys.";
 
 /// The guide's one line on document-scoped facts.
-const SCOPE_LINE: &str = "Totals, due dates, readings and payslip amounts hold for one document only and never conflict across sheets; add scope: document to a fact the vocabulary does not know as such.";
+const SCOPE_LINE: &str = "Totals, due dates, readings and payslip amounts hold for one document and never conflict across sheets; mark other such facts scope: document.";
 
 /// The guide, with the configured name of the `user` level and the subject
 /// types of the vocabulary (comma-separated).
@@ -177,8 +178,8 @@ Procedure
 2. Read every page. A value you cannot read is unknown, never a guess.
 3. subject_suggest with sender and refs. Reuse an existing subject key for the same matter.
 4. Draft the sheet. sheet_check it with its inbox files in page order as originals; fix every error, check again.
-5. sheet_write with the same draft and originals. It files them, sets reviewed: false, fills originals and source.
-6. Report to the person: the facts, each conflict and warning, the deadlines.
+5. sheet_write the same draft and originals: it files them and sets reviewed, originals and source.
+6. Tell the person the facts, conflicts, warnings and deadlines.
 7. sheet_review only after the person's explicit ok.
 
 Fields
@@ -186,16 +187,16 @@ id: YYYY-MM-DD-<sender>-<what>, document date, lowercase, hyphens
 title: short human title
 vault: existing top folder, e.g. vertraege
 type: contract, confirmation, invoice, settlement, notice, policy, tariff, payslip, statement, tax or letter
-subject: stable key of the matter, lowercase with hyphens, e.g. gym-beispiel-fitness
+subject: stable key of the matter, e.g. gym-beispiel-fitness
 subject_type: kind of matter (optional), see Vocabulary
 counterparty: issuer as printed
 doc_date: date on the document
 received: date it arrived (optional)
-source: only for a mail, mail:<id>; for inbox files europenny sets it
-pages_seen: what you read
-refs: numbers, e.g. {{member_no: \"BF-1234\"}}
+source: mail:<id> for a mail; europenny sets it for inbox files
+read: {{extent: full or partial (a sheet is never a pointer), parts: pages read, e.g. \"1-3 of 5\" (required for partial), deadlines: checked or not_checked}}; full: you read every page
+refs: reference numbers
 status: open, closed or superseded
-supersedes: ids of earlier sheets of the same subject this one replaces
+supersedes: ids of earlier sheets of the subject it replaces
 reviewed: false
 facts: {{key, value, unit, level, note}}; key in lowercase_snake, amounts with a decimal point
 deadlines: {{date, what, action}}
@@ -207,7 +208,7 @@ estimate: anything calculated or inferred; name the inputs in note.
 
 Vocabulary
 subject_type: {subject_types}.
-Call intake_guide with subject_type for its standard keys and use those names.
+intake_guide with subject_type lists its standard keys; use them.
 {FREEFORM_LINE}
 {SCOPE_LINE}
 
@@ -221,19 +222,18 @@ subject: gym-beispiel-fitness
 subject_type: membership
 counterparty: Beispiel Fitness GmbH
 doc_date: 2026-11-28
-pages_seen: both pages
-refs: {{member_no: \"BF-1234\"}}
+read: {{extent: full, parts: \"pages 1-2 of 2\", deadlines: checked}}
 status: open
 reviewed: false
 facts:
   - {{key: monthly_fee, value: 49.90, unit: EUR, level: document, note: \"page 1\"}}
-  - {{key: yearly_cost, value: 598.80, unit: EUR, level: estimate, note: \"12 x 49.90\"}}
   - {{key: start_date, value: unknown, level: document, note: \"page 2 unreadable\"}}
+  - {{key: yearly_cost, value: 598.80, unit: EUR, level: estimate, note: \"12 x 49.90\"}}
   - {{key: wants_to_cancel, value: true, level: {user_level}}}
 deadlines:
   - {{date: 2026-12-31, what: \"Special termination right ends\", action: \"Decide whether to cancel\"}}
 ---
-One or two sentences for a human reader.
+A short note for a human reader.
 "
     )
 }
@@ -792,8 +792,16 @@ pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String
         Some(b) => Some(b.assessment(bank_date(as_of)?)?),
         None => None,
     };
-    let g = digest(&cfg, &DigestOptions { since, as_of }, bank.as_deref())
+    let mut g = digest(&cfg, &DigestOptions { since, as_of }, bank.as_deref())
         .map_err(|e| e.to_string())?;
+    // The deadlines of every area from the one deadline list, with the
+    // scope line that says what stands behind them.
+    if let Ok(Ok(list)) =
+        crate::tools::deadline_list(ctx, as_of, europenny_intake::DEADLINE_DAYS, None)
+    {
+        let scope = format!("{}; {}", list.answer.explained(), list.scope_counts);
+        g.set_deadlines(list.brief_lines_in_force(), scope);
+    }
     match format {
         Format::Json => to_json(&json!({"digest": g.capped()})),
         Format::Text => Ok(g.render_text()),
@@ -894,6 +902,9 @@ mod tests {
             "document: only what the document itself states",
             "user: what the person told you",
             "estimate: anything calculated or inferred; name the inputs in note",
+            "level: estimate, note:",
+            "required for partial",
+            "a sheet is never a pointer",
         ] {
             assert!(g.contains(needle), "{needle}");
         }
@@ -1452,8 +1463,22 @@ mod tests {
         );
         assert!(out.text.chars().count() < 2_500 + 200, "{}", out.text);
         assert!(out.text.contains("\nread_until: "), "{}", out.text);
+        // The deadlines come from the one deadline list, every area, and
+        // carry its scope line (docs/COVERAGE.md).
+        assert!(
+            out.text.contains("\ndeadlines found; scope: all areas: "),
+            "{}",
+            out.text
+        );
         let out = call(&ctx, "digest", json!({"format": "json"}));
         let v: Value = serde_json::from_str(&out.text).unwrap();
+        assert!(
+            v["digest"]["deadlines_scope"]
+                .as_str()
+                .unwrap()
+                .contains("scope: all areas: "),
+            "{v}"
+        );
         let until = v["digest"]["read_until"].as_str().unwrap().to_string();
         assert!(v["digest"]["covers_filed"].is_number(), "{v}");
         let bad = call(&ctx, "digest", json!({"since": "yesterday"}));

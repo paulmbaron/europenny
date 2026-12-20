@@ -24,6 +24,7 @@ const HEADER_FIELDS: &[&str] = &[
     "source",
     "originals",
     "pages_seen",
+    "read",
     "refs",
     "status",
     "supersedes",
@@ -568,6 +569,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
     }
 
     let originals = parse_originals(&mut cx, &map);
+    let read = crate::coverage::parse_read(&mut cx, &map);
 
     let reviewed = match get(&map, "reviewed").and_then(Node::resolve) {
         Some(Resolved::Bool(false)) => Reviewed::Draft(false),
@@ -674,6 +676,7 @@ pub fn parse_sheet(text: &str, loc: &Location<'_>, cfg: &Config) -> Parsed {
         source,
         originals,
         pages_seen: opt_string(&map, "pages_seen"),
+        read,
         refs,
         status,
         supersedes,

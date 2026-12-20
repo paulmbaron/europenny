@@ -46,6 +46,19 @@ europenny mcp serve --data <data-dir> [--db <store.db>] [--profile full|read-onl
 ```
 Every reporting command takes `--json`. `facts vocab` shows the standard subject types, document types and fact keys (with aliases), extensible per data folder in `_europenny/vocab.toml`; keys and types outside it are allowed (`docs/SCHEMA.md`, "Vocabulary"). The MCP server and its tools are described in `crates/europenny-mcp/README.md`, the intake in `crates/europenny-intake/README.md`. A drop folder for `pull` is set up only with `europenny intake drop-init`, which refuses system, profile, network and repository folders, writes a marker into the folder and adds it to `<data-dir>/_europenny/europenny.toml`; a pull refuses any folder without that marker; every writing command appends a line to `<data-dir>/_europenny/journal.jsonl`. The index (`docs/INDEX.md`) gives every knowledge file of the data folder that is not a fact sheet one entry under `<data-dir>/_europenny/index/`: what it is, its subjects, the facts and deadlines it states, bound to the file by a hash. A session takes the file's stamp with `index stat` (MCP `index_stat`) before reading it, drafts the entry with that stamp as `source_sha256`, and `index check` and `index write` (and the MCP tools `index_check`, `index_write`) check and write it; the file itself is only read. `index todo` says how much is covered, what is stale and what is left; `index prune` lists entries whose file is gone and never deletes anything; an orphan stays and is shown as gone. Which top-level folders are indexed is set with `[index] roots` and `exclude` in `<data-dir>/_europenny/europenny.toml` (default: every top-level folder except the inbox and hidden ones). The unattended inbox run (pull, file, digest, review only what the person approved, up to the cut-off of the digest they saw) runs against a server started with `--profile unattended` and is described in `docs/UNATTENDED.md`.
 
+## Configuration
+The data folder's settings live in `<data-dir>/_europenny/europenny.toml`; every table is optional.
+
+```toml
+[index]
+roots = ["auto", "wohnen"]     # top-level folders indexed; default: all but the inbox and hidden ones
+exclude = ["auto/alt"]
+
+[person]
+alias = ["Anna"]               # names that stand for the `user` level in facts
+```
+`[person] alias` lists the names a sheet or index entry may write as a fact's `level` when the person said it (`level: Anna`); each counts as `user`. `--user-alias NAME` (on the `facts`, `intake` and `index` commands) overrides it for one run. Without the table only `user` is a person's level, and a misspelled level is a load issue that names this setting (`docs/SCHEMA.md`, "Fact"). Drop folders add their own entries with `intake drop-init`.
+
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.
 
 ## Why

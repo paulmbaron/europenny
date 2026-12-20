@@ -35,6 +35,9 @@ fn stamped(cfg: &IntakeConfig, text: &str) -> String {
     let Ok(stamp) = index_stat(cfg, path) else {
         return text.to_string();
     };
+    // A draft says how much was read; the tests that are not about it read
+    // the file in full.
+    let has_read = text.lines().any(|l| l.starts_with("read:"));
     let mut out = String::new();
     for line in text.split_inclusive('\n') {
         if line.starts_with("source_sha256:") {
@@ -43,6 +46,9 @@ fn stamped(cfg: &IntakeConfig, text: &str) -> String {
         out.push_str(line);
         if line.starts_with("path: ") {
             out.push_str(&format!("source_sha256: {}\n", stamp.source_sha256));
+            if !has_read {
+                out.push_str("read: {extent: full, deadlines: checked}\n");
+            }
         }
     }
     out
@@ -1440,4 +1446,127 @@ fn a_file_where_a_folder_was_leaves_the_entry_unchecked() {
     let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
     assert!(todo.orphans.is_empty(), "{:?}", todo.orphans);
     assert!(r.join("_europenny/index/a/old/doc.md").is_file());
+}
+
+/// Acceptance (C1, principle 5): an entry says how much of its file was
+/// read. Without `read` it is refused with the field spelled out; a
+/// five-page PDF claimed `full` with `pages 1-3` is refused; an entry at
+/// 30 deadlines must say whether the file holds more.
+#[test]
+fn an_entry_says_how_much_was_read() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/fuenf.pdf"), crate::pdf::synthetic_pdf(5, false)).unwrap();
+
+    let without = stamped(&cfg, &note_draft("a/fuenf.pdf"))
+        .replace("read: {extent: full, deadlines: checked}\n", "");
+    let c = check_entry(&cfg, &without).unwrap();
+    let blocking = c.blocking().join("\n");
+    assert!(
+        blocking.contains("read: {extent: full | partial | pointer"),
+        "{blocking}"
+    );
+    assert!(write_entry(&cfg, &without).is_err());
+
+    let full = without.replace(
+        "kind: note\n",
+        "read: {extent: full, parts: \"pages 1-3\", deadlines: checked}\nkind: note\n",
+    );
+    let c = check_entry(&cfg, &full).unwrap();
+    let blocking = c.blocking().join("\n");
+    assert!(
+        blocking.contains("names 3 of the source's 5 pages"),
+        "{blocking}"
+    );
+    assert!(write_entry(&cfg, &full).is_err());
+    assert!(!r.join("_europenny/index/a/fuenf.pdf.md").exists());
+
+    let partial = full.replace("extent: full", "extent: partial");
+    write_entry(&cfg, &partial).unwrap();
+    let e = index(&cfg).get("a/fuenf.pdf").unwrap().clone();
+    assert_eq!(e.coverage().extent, Some(europenny_facts::Extent::Partial));
+
+    // Thirty deadlines: the limit; the entry must say whether more exist.
+    let mut many = String::from("deadlines:\n");
+    for i in 0..30 {
+        many.push_str(&format!(
+            "  - {{ date: 2027-02-{:02}, what: due {i} }}\n",
+            i % 28 + 1
+        ));
+    }
+    let at_limit = partial.replace("deadlines:\n  - { date: 2027-01-03, what: due }\n", &many);
+    let c = check_entry(&cfg, &at_limit).unwrap();
+    let blocking = c.blocking().join("\n");
+    assert!(blocking.contains("more: true"), "{blocking}");
+    // A partial read of a file whose pages the tool counted cannot say
+    // there is no more; more: true can be written.
+    let said = at_limit.replace("deadlines: checked}", "deadlines: checked, more: false}");
+    let c = check_entry(&cfg, &said).unwrap();
+    assert!(
+        c.blocking().join("\n").contains("read.more: false"),
+        "{:?}",
+        c.blocking()
+    );
+    let more = at_limit.replace("deadlines: checked}", "deadlines: checked, more: true}");
+    let c = check_entry(&cfg, &more).unwrap();
+    assert!(c.can_write(), "{:?}", c.blocking());
+    // Read in full, more: false is the reader's statement and is taken.
+    let all = at_limit.replace(
+        "extent: partial, parts: \"pages 1-3\", deadlines: checked}",
+        "extent: full, parts: \"pages 1-5\", deadlines: checked, more: false}",
+    );
+    let c = check_entry(&cfg, &all).unwrap();
+    assert!(c.can_write(), "{:?}", c.blocking());
+}
+
+/// A folder entry counts as a pointer unless it says otherwise, and its
+/// deadlines never count as complete.
+#[test]
+fn a_folder_entry_is_a_pointer_by_default() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::create_dir_all(r.join("a/dump")).unwrap();
+    for i in 0..12 {
+        std::fs::write(r.join(format!("a/dump/f{i}.txt")), format!("Model {i}")).unwrap();
+    }
+    let draft = "---\npath: a/dump/\nkind: research\ntitle: Dump\nsummary: twelve notes\nread: {extent: pointer, deadlines: not_checked}\n---\n";
+    write(&cfg, draft).unwrap();
+    let e = index(&cfg).get("a/dump/").unwrap().clone();
+    let c = e.coverage();
+    assert_eq!(c.extent, Some(europenny_facts::Extent::Pointer));
+    assert_eq!(
+        c.deadline_gap(e.is_folder()),
+        Some(europenny_facts::DeadlineGap::Pointer)
+    );
+}
+
+/// Review C1: an entry written before reading was recorded is listed in
+/// its own bucket of `index todo`; nothing rewrites it.
+#[test]
+fn entries_without_a_reading_record_are_listed_not_rewritten() {
+    let (_tmp, r) = bare();
+    let cfg = cfg(&r);
+    std::fs::write(r.join("a/alt.txt"), "Model 1").unwrap();
+    std::fs::write(r.join("a/neu.txt"), "Model 2").unwrap();
+    write_entry(&cfg, &stamped(&cfg, &note_draft("a/alt.txt"))).unwrap();
+    write_entry(&cfg, &stamped(&cfg, &note_draft("a/neu.txt"))).unwrap();
+    let old = r.join("_europenny/index/a/alt.txt.md");
+    let text: String = std::fs::read_to_string(&old)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.starts_with("read:"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert!(!text.contains("read:"), "{text}");
+    std::fs::write(&old, &text).unwrap();
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert_eq!(todo.not_recorded, ["a/alt.txt"]);
+    let shown = todo.render_text();
+    assert!(
+        shown.contains(
+            "no reading record: 1 entries; refresh with index_write (stat, read, write)\n  a/alt.txt\n"
+        ),
+        "{shown}"
+    );
+    assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
 }

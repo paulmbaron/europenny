@@ -16,7 +16,8 @@ A fact sheet is one markdown file per incoming document. It lives at `<vault>/<s
 | `received` | no | date | When it reached the person |
 | `source` | yes | string or list | Path to the original, relative to the data folder, or a reference with a scheme such as `mail:<id>`. `europenny intake` refuses a path that leads outside the data folder (also through a link) and a `file:` URL |
 | `originals` | no | list | Originals filed with the sheet, each `{file, sha256}`; written by `europenny intake write`, see below |
-| `pages_seen` | no | string | What part of the document was actually read |
+| `read` | yes for a new sheet | map | How much of the document was read, see "Reading record" below. `europenny intake check` and `write` refuse a draft without it |
+| `pages_seen` | no | string | What part of the document was read, in words; kept on stored sheets and read as `read` when that is missing |
 | `refs` | no | map | Identifiers: contract number, customer number, plate |
 | `status` | yes | enum | `open`, `closed`, `superseded` |
 | `supersedes` | no | list of ids | Sheets this one replaces as the statement of record |
@@ -40,7 +41,27 @@ Dates are ISO `YYYY-MM-DD`. Amounts use a decimal point and a `unit` such as `EU
 
 The one-line fields (`id`, `title`, `vault`, `type`, `subject_type`, `subject`, `counterparty`, `refs` names and values, fact keys, units and levels, deadline `what` and `action`) may not contain a line break, tab or other control character, nor U+2028 or U+2029; such a value is a structure error. `note` and the body may span lines; every text output shows them on one line.
 
-The parser accepts a configurable alias list for the `user` level, for example the person's first name, so sheets can say who stated the fact.
+The `user` level may be written as one of the person's names, so sheets and entries can say who stated the fact: `[person] alias = ["Anna"]` in `_europenny/europenny.toml` of the data folder lists them, and `level: Anna` then counts as `user`. `--user-alias NAME` on the `facts`, `intake` and `index` commands overrides the setting for one run. Without it only `user` is the person's level; an unknown level is a structure error that names the setting.
+
+### Reading record
+`read` says how much of its source a sheet or index entry rests on (`docs/COVERAGE.md`). It is a field, not a remark in a summary.
+
+```yaml
+read: {extent: partial, parts: "pages 1-3 of 5", deadlines: not_checked}
+```
+
+| Field | Required | Meaning |
+|---|---|---|
+| `extent` | yes | `full` (every page or line), `partial` (part of it, named in `parts`) or `pointer` (not read for content: the entry says what the file is and where it lies). A sheet is `full` or `partial`, never `pointer`: a sheet records what was read; a file nobody read is an index entry. `pointer` goes with `deadlines: not_checked` |
+| `parts` | for `partial` | What was read, one line: `pages 1-3 of 5`, `the rate table` |
+| `deadlines` | yes | `checked` (the source was read for dates and deadlines) or `not_checked` |
+| `more` | at a limit | Index entries only: `true` when the file holds more facts or deadlines than the entry lists, `false` when it does not. Required once an entry holds 60 facts or 30 deadlines; the check asks for it. The tool cannot check `false`: it is shown as "the reader states there are no more", and refused on a `partial` or `pointer` read of a file whose pages the tool counted |
+
+- **Page texts** (`parts`, `pages_seen`) are read by one rule. `full` only when the whole text, trimmed and lowercased, is an all-phrase: an opening word (`all`, `both`, `every`, `whole`, `complete`, `full`; `alle`, `beide`, `vollständig`, `komplett`, `ganz`) followed only by page nouns (`page`, `pages`, `seite`, `seiten`, `side`, `sides`), `read` or `gelesen`, and at most one number right after the opening word, the total (`all 4 pages`, `alle 4 Seiten`; `both pages` is a total of 2). Any other word (`not all pages`, `every other page`, `pages 1-3, all I could read`) makes it no all-phrase. Otherwise numbers, ranges (`1-3`, `1 to 3`, `1 bis 3`) and lists are pages; `N of M`, `N von M`, `N/M` and `Seite N von M` are page N of a document of M pages, never pages N and M. A page list counts as every page only when it holds nothing but page nouns, numbers, `of`, `von`, `/`, `to`, `bis`, `and`, `und` and covers 1 to a stated total (`pages 1-4 of 4`; `2 of 2 pages` is page 2).
+- **Stored sheets without `read`** are never rewritten. Their `pages_seen` is read by that rule: every page is `full` with deadlines `checked`; any other text is `partial` with that text as `parts` and deadlines `not_checked`; an empty or missing `pages_seen` is no reading record. A source without a record (sheet or entry, written before reading was recorded) is named where coverage is counted and counts as not read: an empty answer resting on it is `not read`, never `not found`. `index todo` lists the entries without a record.
+- **A folder entry** without `read` is `pointer` for the files it covers. Whatever it says, its deadlines are never taken as complete: the files below it count as "indexed as pointers only" for deadline questions.
+- **PDF pages.** For a PDF original (a sheet's inbox files, an entry's file) the tool counts the pages itself: it reads the page tree from the catalog (`/Pages` with `/Count`, confirmed by walking `/Kids`), also from compressed object streams, and takes the later definition of an object revised by an incremental update. It gives a number only when it read every object it needed: an encrypted file, an object stream it cannot read (another filter, decode parameters, damaged, over the inflate budget), a revision whose trailer it did not find, a newer definition that does not parse, a tree that loops or whose leaves differ from `/Count`, a file over 256 MB or over its work budget give the note "page count not determined" with the reason, never a guess or the count of an older tree. Photos and other files are not counted: a photo may show two pages.
+- **Refusals.** On a PDF of N pages, `extent: full` is accepted when its `parts` (or, on a sheet, `pages_seen`) states every page by the rule above or names pages 1 to N, or when N is 1. Without page information it is refused with "this PDF has N pages: say pages 1-N or use partial"; a text that names fewer pages or does not say every page is refused too. Each refusal says that one document inside a merged scan is `partial` with its own pages. so is a stated total that differs from the count (`pages 1-3 of 3` on a five-page file). For `partial` another total is a warning. A missing `read`, `partial` without `parts`, an unknown `extent` or `deadlines` value and an entry at a limit without `more` are refused with the field spelled out.
 
 ### Deadline
 | Field | Required | Meaning |
@@ -142,6 +163,7 @@ An index entry describes one file or folder of the data folder that is not a fac
 | `doc_date` | no | date | The date the content speaks for |
 | `skip` | no | string | A reason; such an entry has no facts and no deadlines |
 | `generated_by` | no | string | Who drafted the entry |
+| `read` | yes for a new entry | map | How much of the file was read: `extent`, `parts`, `deadlines` and, at a limit, `more`; see "Reading record". A folder entry without it is `pointer` |
 | `source_sha256` | yes | string | 64 hex digits: the stamp of the file (a folder: of its listing) taken with `index stat` before the file was read; check and write refuse a draft without it or with a stamp the file no longer has. It shows that the file did not change between stamp and write, not that it was read; a folder's stamp covers names, sizes and times only |
 | `facts` | no | list | The sheet's fact fields (`key`, `value`, `unit`, `level`, `note`, `scope`), plus `subject` (required unless the entry names exactly one subject; then that one) and `where` (one line) |
 | `deadlines` | no | list | The sheet's deadline fields, plus an optional `subject` (default: the entry's only subject) |
@@ -150,7 +172,7 @@ An index entry describes one file or folder of the data folder that is not a fac
 | `modified` | written by europenny | string | The file's modification time, UTC to the second; for a folder, the newest of the covered files |
 | `indexed` | written by europenny | string | When the entry was written or its stamps last refreshed, UTC to the second: `2026-12-18T09:30:00Z` |
 
-A draft that carries `sha256`, `size`, `modified` or `indexed` is refused; `europenny index write` adds them as the last header lines. The one-line rule applies to `path`, `kind`, `title`, `skip`, `generated_by`, subjects and `where`; `summary` may wrap but holds no tab or other control character. Within one entry a fact key may occur once per subject. Limits: 60 facts, 30 deadlines, 16 KB for the whole entry file (with the stamps; a draft must leave 170 bytes for them). Unknown fields are warnings, as for sheets.
+A draft that carries `sha256`, `size`, `modified` or `indexed` is refused; `europenny index write` adds them as the last header lines. The one-line rule applies to `path`, `kind`, `title`, `skip`, `generated_by`, subjects and `where`; `summary` may wrap but holds no tab or other control character. Within one entry a fact key may occur once per subject. Limits: 60 facts, 30 deadlines, 16 KB for the whole entry file (with the stamps; a draft must leave 170 bytes for them). An entry at 60 facts or 30 deadlines must say `read.more`; without `more: false` it counts as holding less than its file. Unknown fields are warnings, as for sheets.
 
 A folder entry covers every in-scope file below the folder that has no entry of its own and is not below a deeper folder entry. Its listing is taken over every in-scope file below the folder, whatever entries they have, so writing an entry below never makes it stale: one line `<path><TAB><size><TAB><modified>` per file (`modified` as in the stamp, `-` when unknown), sorted by path, each ending with a line feed; `sha256` is taken over that text.
 

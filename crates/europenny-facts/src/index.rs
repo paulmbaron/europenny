@@ -71,6 +71,7 @@ const ENTRY_FIELDS: &[&str] = &[
     "facts",
     "deadlines",
     "source_sha256",
+    "read",
     "sha256",
     "size",
     "modified",
@@ -124,6 +125,9 @@ pub struct Entry {
     /// with `index_stat` before it read the file. Check and write refuse a
     /// draft without it, or whose stamp no longer matches the file.
     pub source_sha256: Option<String>,
+    /// How much of the file was read, as written; `None` for an entry
+    /// written before the field existed (see [`Entry::coverage`]).
+    pub read: Option<crate::coverage::ReadRecord>,
     /// Written by europenny: the file's SHA-256 (a folder: of its listing).
     pub sha256: Option<String>,
     /// Written by europenny: the file's size in bytes (a folder: the sum
@@ -165,6 +169,29 @@ impl Entry {
     /// True when the entry names `subject` anywhere.
     pub fn names_subject(&self, subject: &str) -> bool {
         self.all_subjects().contains(subject)
+    }
+
+    /// True when the entry holds as many facts or deadlines as an entry
+    /// may: it must say whether the file holds more (`read.more`).
+    pub fn at_limit(&self) -> bool {
+        self.facts.len() >= MAX_ENTRY_FACTS || self.deadlines.len() >= MAX_ENTRY_DEADLINES
+    }
+
+    /// How much of the file the entry rests on: its `read` field; for a
+    /// folder entry without one, a pointer for the files it covers; else no
+    /// record. An entry at a limit that does not say `more: false` may hold
+    /// less than its file.
+    pub fn coverage(&self) -> crate::coverage::Coverage {
+        use crate::coverage::Coverage;
+        let mut c = match &self.read {
+            Some(r) => Coverage::from_record(r),
+            None if self.is_folder() => Coverage::folder_default(),
+            None => Coverage::not_recorded(),
+        };
+        if self.at_limit() && c.more != Some(false) {
+            c.may_hold_more = true;
+        }
+        c
     }
 }
 
@@ -381,6 +408,7 @@ fn parse_inner(
         }
     };
     let skip = opt_string(&map, "skip");
+    let read = crate::coverage::parse_read(cx, &map);
     let generated_by = opt_string(&map, "generated_by");
 
     let fact_items = list_items(cx, &map, "facts", false).unwrap_or_default();
@@ -497,6 +525,7 @@ fn parse_inner(
         facts,
         deadlines,
         source_sha256,
+        read,
         sha256,
         size,
         modified,

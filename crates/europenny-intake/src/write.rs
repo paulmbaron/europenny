@@ -652,7 +652,21 @@ pub fn plan_write(
             (req.draft.to_string(), Vec::new())
         }
     };
-    let check = check_text(cfg, base, &text, vault.as_deref(), today, true);
+    let mut check = check_text(cfg, base, &text, vault.as_deref(), today, true);
+    // A claim of `full` is held against the pages of the originals, where
+    // the tool can count them (PDFs, photos one page each).
+    if let Some(read) = check.sheet.as_ref().and_then(|s| s.read.clone())
+        && !planned.is_empty()
+    {
+        let files: Vec<&Path> = planned.iter().map(|p| p.from_abs.as_path()).collect();
+        let total = crate::read_check::page_total(&files);
+        let pages_seen = check.sheet.as_ref().and_then(|s| s.pages_seen.clone());
+        check.problems.extend(crate::read_check::read_problems(
+            &read,
+            pages_seen.as_deref(),
+            &total,
+        ));
+    }
     for b in check.blocking() {
         let no_source = b.starts_with("missing required field `source`");
         if no_source && (!req.originals.is_empty() || !id_ok) {
@@ -1846,7 +1860,7 @@ mod tests {
     fn freeform_types_and_keys_pass_and_show_unchanged() {
         let tmp = data_copy();
         let cfg = IntakeConfig::new(tmp.path());
-        let text = "---\nid: 2026-11-28-nordlicht-renteninformation\ntitle: Pension statement\nvault: vertraege\ntype: Renteninformation\nsubject: pension-nordlicht\nsubject_type: private pension\ncounterparty: Altersvorsorgekasse Nordlicht AG\ndoc_date: 2026-11-28\nstatus: open\nreviewed: false\nfacts:\n  - {key: expected_pension_at_67, value: 812.40, unit: EUR, level: document}\n  - {key: contribution_years, value: 23, level: document}\n  - {key: statement_reference_day, value: 2026-07-01, level: document}\n---\nSynthetic pension statement.\n";
+        let text = "---\nid: 2026-11-28-nordlicht-renteninformation\ntitle: Pension statement\nvault: vertraege\ntype: Renteninformation\nsubject: pension-nordlicht\nsubject_type: private pension\ncounterparty: Altersvorsorgekasse Nordlicht AG\ndoc_date: 2026-11-28\nstatus: open\nread: {extent: full, deadlines: checked}\nreviewed: false\nfacts:\n  - {key: expected_pension_at_67, value: 812.40, unit: EUR, level: document}\n  - {key: contribution_years, value: 23, level: document}\n  - {key: statement_reference_day, value: 2026-07-01, level: document}\n---\nSynthetic pension statement.\n";
         let o = originals(&[P1]);
         let base = cfg.load_base().unwrap();
         let plan = plan_write(&cfg, &base, &req(text, &o), d(TODAY)).unwrap();
@@ -2131,5 +2145,77 @@ mod tests {
         assert_eq!(target_ext("a."), ".bin");
         assert_eq!(target_ext("brief.Md"), ".md.txt");
         assert_eq!(target_ext("a.j p g"), ".bin");
+    }
+
+    /// Acceptance (C1, principle 5): a five-page PDF claimed read in full
+    /// with `pages 1-3` is refused and nothing changes; the same pages as
+    /// `partial` are written; a draft without `read` is refused with the
+    /// field spelled out.
+    #[test]
+    fn a_full_claim_on_three_of_five_pages_is_refused() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let pdf = "eingang/2026-11-28-fuenf-seiten.pdf";
+        std::fs::write(root.join(pdf), crate::pdf::synthetic_pdf(5, true)).unwrap();
+        let o = originals(&[pdf]);
+        let full =
+            draft("gym-price-letter.md").replace("pages_seen: both pages", "pages_seen: pages 1-3");
+        let e = refused_untouched(root, &req(&full, &o));
+        let text = e.render_text();
+        assert!(text.contains("names 3 of the source's 5 pages"), "{text}");
+        assert!(text.contains("extent: partial"), "{text}");
+
+        let without = full.replace("read: {extent: full, deadlines: checked}\n", "");
+        let text = refused_untouched(root, &req(&without, &o)).render_text();
+        assert!(
+            text.contains("read: {extent: full | partial | pointer"),
+            "{text}"
+        );
+        assert!(text.contains("deadlines: checked | not_checked"), "{text}");
+        assert!(text.contains("a sheet is full or partial"), "{text}");
+        // A sheet cannot be a pointer: it records what was read.
+        let pointer = full.replace(
+            "read: {extent: full, deadlines: checked}",
+            "read: {extent: pointer, deadlines: not_checked}",
+        );
+        let text = refused_untouched(root, &req(&pointer, &o)).render_text();
+        assert!(text.contains("index_write instead"), "{text}");
+
+        let partial = full.replace(
+            "read: {extent: full, deadlines: checked}",
+            "read: {extent: partial, parts: \"pages 1-3 of 5\", deadlines: not_checked}",
+        );
+        let cfg = IntakeConfig::new(root);
+        let out = write_sheet(&cfg, &req(&partial, &o), d(TODAY)).unwrap();
+        let written = std::fs::read_to_string(root.join(&out.sheet)).unwrap();
+        assert!(written.contains("extent: partial"), "{written}");
+        let base = cfg.load_base().unwrap();
+        let sheet = base
+            .sheets()
+            .iter()
+            .find(|s| s.id == "2026-11-28-beispiel-fitness-beitrag")
+            .unwrap();
+        assert_eq!(
+            sheet.coverage().extent,
+            Some(europenny_facts::Extent::Partial)
+        );
+    }
+
+    /// A page count the tool cannot determine is a note, never a guess
+    /// and never a refusal.
+    #[test]
+    fn an_uncounted_pdf_is_noted_not_refused() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let pdf = "eingang/2026-11-28-kaputt.pdf";
+        std::fs::write(root.join(pdf), b"%PDF-1.7 no objects at all").unwrap();
+        let o = originals(&[pdf]);
+        let text = draft("gym-price-letter.md");
+        let cfg = IntakeConfig::new(root);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&text, &o), d(TODAY)).unwrap();
+        let shown = plan.render_text();
+        assert!(shown.contains("page count not determined"), "{shown}");
+        assert!(plan.can_write(), "{shown}");
     }
 }

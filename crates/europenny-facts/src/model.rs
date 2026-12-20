@@ -219,6 +219,9 @@ pub struct Sheet {
     /// Originals filed with the sheet, with their hashes. Empty when none are listed.
     pub originals: Vec<Original>,
     pub pages_seen: Option<String>,
+    /// How much of the document was read, as written; `None` for a sheet
+    /// stored before the field existed (see [`Sheet::coverage`]).
+    pub read: Option<crate::coverage::ReadRecord>,
     /// Identifiers are always text, never numbers.
     pub refs: BTreeMap<String, String>,
     pub status: Option<Status>,
@@ -232,6 +235,26 @@ pub struct Sheet {
     pub body: String,
     /// Path relative to the data folder, with forward slashes.
     pub path: String,
+}
+
+impl Sheet {
+    /// How much of the document the sheet rests on: its `read` field, else
+    /// its `pages_seen` read by the mapping of
+    /// [`crate::coverage::Coverage::from_pages_seen`], else no record. A
+    /// stored sheet is interpreted, never rewritten.
+    pub fn coverage(&self) -> crate::coverage::Coverage {
+        use crate::coverage::Coverage;
+        match (&self.read, &self.pages_seen) {
+            (Some(r), _) => Coverage::from_record(r),
+            (None, Some(p)) => Coverage::from_pages_seen(p),
+            (None, None) => Coverage::not_recorded(),
+        }
+    }
+
+    /// The top-level folder the sheet lies in: its area.
+    pub fn area(&self) -> &str {
+        self.path.split('/').next().unwrap_or_default()
+    }
 }
 
 /// Parse settings: where sheets live and which names stand for the `user` level.

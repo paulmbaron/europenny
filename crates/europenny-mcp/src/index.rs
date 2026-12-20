@@ -149,25 +149,49 @@ pub(crate) fn coverage_report(ctx: &Ctx<'_>) -> Result<Arc<IndexTodo>, String> {
     })
 }
 
-/// What a negative answer (no hits, no deadlines) did not look at, from the
-/// cached coverage and the index view: files not indexed yet, entries
-/// stale, files the walk could not observe, and what of the index could
-/// not be read. Empty when everything was looked at.
-pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView) -> Vec<String> {
+/// What the tool cannot vouch for, the one list every answer uses
+/// (`search`, `deadlines`, the subject card, `overview`, the digest): what
+/// of the index could not be read, a coverage walk that failed, files not
+/// indexed yet, entries stale or whose file is gone, and files the walk
+/// could not observe. Any of them keeps an empty answer from being `not
+/// found` ([`crate::answer::empty_answer`]). Empty when everything was
+/// looked at. With `area` (a root, as named in the data folder), the
+/// counts of that area only.
+pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView, area: Option<&str>) -> Vec<String> {
     let mut parts: Vec<String> = view.notes.iter().map(|n| short(n, 160)).collect();
     if view.not_read {
         return parts;
     }
+    let in_area = |p: &str| area.is_none_or(|a| p.split('/').next() == Some(a));
     match coverage_report(ctx) {
         Ok(todo) => {
-            let t = &todo.total;
+            let mut t = todo.total;
+            if let Some(a) = area {
+                t = todo
+                    .per_root
+                    .iter()
+                    .find(|r| r.root == a)
+                    .map(|r| r.counts)
+                    .unwrap_or_default();
+            }
             if t.unindexed > 0 {
                 parts.push(format!("{} files not indexed yet", t.unindexed));
             }
             if t.stale > 0 {
                 parts.push(format!("{} files changed since they were indexed", t.stale));
             }
-            let unseen: usize = todo.not_covered.iter().map(|g| g.count).sum();
+            let gone = todo.orphans.iter().filter(|o| in_area(&o.path)).count();
+            if gone > 0 {
+                parts.push(format!("{gone} index entries whose file is gone"));
+            }
+            let unseen: usize = todo
+                .not_covered
+                .iter()
+                .map(|g| match area {
+                    None => g.count,
+                    Some(_) => g.paths.iter().filter(|p| in_area(p)).count(),
+                })
+                .sum();
             if unseen > 0 {
                 parts.push(format!(
                     "{unseen} files or folders not observable (links, unreadable, hidden or outside the roots)"

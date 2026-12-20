@@ -27,7 +27,9 @@ pub struct Problem {
     /// Stable name: `no_id`, `bad_id`, `id_exists`, `no_vault`, `bad_vault`,
     /// `new_vault`, `originals_given`, `reviewed_given`, `new_subject_similar`,
     /// `counterparty_differs`, `past_deadline`, `supersedes_other_subject`,
-    /// `bad_source`.
+    /// `bad_source`, `read_missing`, `full_not_full`, `pages_differ`,
+    /// `pages_unknown`, `pages_missing`, `full_unclear`, `more_missing`,
+    /// `more_unverifiable`, `sheet_pointer`.
     pub code: &'static str,
     pub message: String,
 }
@@ -335,6 +337,25 @@ pub(crate) fn check_text(
             check.problems.push(Problem::error("bad_source", e));
         }
     }
+    // A new sheet says how much of its document was read; a stored one
+    // without `read` is interpreted from `pages_seen`, never refused.
+    if sheet.read.is_none() && !europenny_facts::edit::header_has(text, "read").unwrap_or(false) {
+        check
+            .problems
+            .push(crate::read_check::read_missing("document"));
+    }
+    // A sheet records what was read from its document: a file nobody
+    // read for content is an index entry, not a sheet.
+    if sheet
+        .read
+        .as_ref()
+        .is_some_and(|r| r.extent == europenny_facts::Extent::Pointer)
+    {
+        check.problems.push(Problem::error(
+            "sheet_pointer",
+            "read.extent is pointer, but a sheet records what you read from the document: read it (full or partial with parts), or describe the unread file with index_write instead".to_string(),
+        ));
+    }
 
     // The draft in the real base.
     let before = base.check();
@@ -573,12 +594,19 @@ impl DraftCheck {
     }
 
     /// Information from the vocabulary: unknown keys, type names outside the
-    /// standard list, possible duplicates. Never a reason to refuse or warn.
+    /// standard list, possible duplicates; and from the intake, a page count
+    /// that could not be determined. Never a reason to refuse or warn.
     pub fn notes(&self) -> Vec<String> {
-        self.vocabulary
+        self.problems
             .iter()
-            .filter(|f| f.severity == Severity::Info)
-            .map(|f| f.message.clone())
+            .filter(|p| p.severity == Severity::Info)
+            .map(|p| p.message.clone())
+            .chain(
+                self.vocabulary
+                    .iter()
+                    .filter(|f| f.severity == Severity::Info)
+                    .map(|f| f.message.clone()),
+            )
             .collect()
     }
 
@@ -950,7 +978,7 @@ mod tests {
         let cfg = IntakeConfig::new(tmp.path());
         let base = cfg.load_base().unwrap();
         // lease-4711 has a disputed monthly_rate between the two leasing sheets.
-        let t = "---\nid: 2026-04-01-beispiel-leasing-klaerung\ntitle: Clarification\nvault: auto\ntype: letter\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-04-01\nsource: mail:synthetic-1\nstatus: open\nsupersedes: [2026-03-02-beispiel-leasing-antrag]\nreviewed: false\nfacts:\n  - {key: monthly_rate, value: 635.10, unit: EUR, level: document}\n---\n";
+        let t = "---\nid: 2026-04-01-beispiel-leasing-klaerung\ntitle: Clarification\nvault: auto\ntype: letter\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-04-01\nsource: mail:synthetic-1\nstatus: open\nread: {extent: full, deadlines: checked}\nsupersedes: [2026-03-02-beispiel-leasing-antrag]\nreviewed: false\nfacts:\n  - {key: monthly_rate, value: 635.10, unit: EUR, level: document}\n---\n";
         let c = check_draft(&cfg, &base, t, None, d("2026-12-04"));
         assert!(c.can_write(), "{:?}", c.blocking());
         assert!(
@@ -973,7 +1001,7 @@ mod tests {
             .map(|i| format!("  - {{key: k_{i:02}, value: {i}, level: wrong}}\n"))
             .collect();
         let t = format!(
-            "---\nid: 2026-05-01-beispiel-viele\ntitle: Many\nvault: vertraege\ntype: letter\nsubject: viele\ncounterparty: Beispiel GmbH\ndoc_date: 2026-05-01\nsource: mail:x\nstatus: open\nreviewed: false\nfacts:\n{facts}---\n"
+            "---\nid: 2026-05-01-beispiel-viele\ntitle: Many\nvault: vertraege\ntype: letter\nsubject: viele\ncounterparty: Beispiel GmbH\ndoc_date: 2026-05-01\nsource: mail:x\nstatus: open\nread: {{extent: full, deadlines: checked}}\nreviewed: false\nfacts:\n{facts}---\n"
         );
         let c = check_draft(&cfg, &base, &t, None, d("2026-12-04"));
         assert!(c.blocking().len() >= 30, "{:?}", c.blocking());

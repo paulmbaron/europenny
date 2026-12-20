@@ -350,7 +350,9 @@ fn one_entry(
         })?;
     let m = mark(e);
     if format == Format::Json {
-        return to_json(&json!({"entry": e, "state": m, "body": e.body}));
+        return to_json(
+            &json!({"entry": e, "state": m, "coverage": e.coverage().describe(), "body": e.body}),
+        );
     }
     let mut s = String::new();
     let state = match m {
@@ -367,6 +369,8 @@ fn one_entry(
             .map(|t| t.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "never".to_string())
     );
+    // How much of the file the entry rests on (principle 5).
+    let _ = writeln!(s, "read: {}", one_line(&e.coverage().describe()));
     if let Some(d) = e.doc_date {
         let _ = writeln!(s, "date: {d}");
     }

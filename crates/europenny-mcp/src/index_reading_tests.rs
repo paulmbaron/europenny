@@ -162,10 +162,13 @@ fn a_subject_only_the_index_knows_gets_a_card() {
         ),
         "{text}"
     );
-    // The closest keys include index subjects.
+    // The closest keys include index subjects; an unknown subject is the
+    // answer `no such subject`, not an error and no coverage statement.
     let out = call_tool(&e.ctx(), "subject", Some(&args(json!({"subject": "bike"}))));
     assert!(
-        out.is_error && out.text.contains("bike-2027"),
+        !out.is_error
+            && out.text.starts_with("bike: no such subject")
+            && out.text.contains("bike-2027"),
         "{}",
         out.text
     );
@@ -265,10 +268,14 @@ fn files_and_the_report_only_todo_serve_a_read_only_server() {
 fn search_finds_entries_and_names_their_origin() {
     let e = indexed("640.00", "lease-4711");
     let text = call(&e, "search", json!({"query": "odometer"}));
-    assert_eq!(
-        text,
-        "2 hits for \"odometer\"\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\n"
+    // The hits, then the scope line that ends every search.
+    assert!(
+        text.starts_with(
+            "2 hits for \"odometer\"\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nscope: "
+        ),
+        "{text}"
     );
+    assert_eq!(text.lines().count(), 4, "{text}");
     // A value that differs from the checked one says so and is not current.
     let text = call(&e, "search", json!({"query": "640"}));
     assert!(
@@ -327,7 +334,11 @@ fn search_finds_entries_and_names_their_origin() {
 #[test]
 fn deadlines_and_overview_include_the_index() {
     let e = indexed("640.00", "lease-4711");
-    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    let text = call(
+        &e,
+        "deadlines",
+        json!({"within_days": 120, "all_areas": true}),
+    );
     assert!(
         text.starts_with(
             "deadlines as of 2026-12-04: 1 overdue, 5 due within 120 days (1 from index entries)\n"
@@ -341,13 +352,13 @@ fn deadlines_and_overview_include_the_index() {
     let v: Value = serde_json::from_str(&call(
         &e,
         "deadlines",
-        json!({"within_days": 120, "format": "json"}),
+        json!({"within_days": 120, "all_areas": true, "format": "json"}),
     ))
     .unwrap();
     assert_eq!(v["indexed"]["items"][0]["file"], "auto/CAR-LEDGER.md");
     assert_eq!(v["indexed"]["items"][0]["mark"], "current");
     // Not within the default 30 days: the sheet list is as before.
-    let text = call(&e, "deadlines", json!({}));
+    let text = call(&e, "deadlines", json!({"all_areas": true}));
     assert!(!text.contains("indexed:"), "{text}");
     let text = call(&e, "overview", json!({"as_of": "2027-02-15"}));
     assert!(
@@ -360,13 +371,21 @@ fn deadlines_and_overview_include_the_index() {
     );
     // A stale entry's deadline is listed, marked stale; a gone one is counted.
     edit_ledger(&e);
-    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    let text = call(
+        &e,
+        "deadlines",
+        json!({"within_days": 120, "all_areas": true}),
+    );
     assert!(
         text.contains("(indexed: auto/CAR-LEDGER.md, stale)"),
         "{text}"
     );
     std::fs::remove_file(e.settings.data_dir.join("auto/CAR-LEDGER.md")).unwrap();
-    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    let text = call(
+        &e,
+        "deadlines",
+        json!({"within_days": 120, "all_areas": true}),
+    );
     assert!(!text.contains("Service due"), "{text}");
     assert!(
         text.contains(
@@ -452,6 +471,65 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         "{broken_registry}"
     );
     let projects = worst(&fitted).max(worst(&broken_registry));
+    // The deadline lines at their longest: the count line with the longest
+    // answer, the areas line over twelve long area names, the nearest
+    // deadline and what was not read for deadlines (every count at 99,999).
+    use crate::answer::{AreaDue, Behind};
+    let explained = [
+        crate::answer::Answer::NotFound,
+        crate::answer::Answer::NotCovered,
+        crate::answer::Answer::NotRead,
+        crate::answer::Answer::Unknown,
+    ]
+    .iter()
+    .map(|a| a.explained().len())
+    .max()
+    .unwrap();
+    let count_line =
+        "deadlines: 99999 overdue, 99999 due within 30 days (99999 from index entries): ".len()
+            + explained
+            + 1;
+    let areas: Vec<AreaDue> = (0..12)
+        .map(|i| AreaDue {
+            area: format!("{i:02}{}", "a".repeat(60)),
+            overdue: 99_999,
+            due: 99_999,
+        })
+        .collect();
+    let area_line = crate::tools::overview_area_line(&areas);
+    assert!(
+        area_line.chars().count() <= crate::tools::AREA_LINE,
+        "{area_line}"
+    );
+    assert!(area_line.ends_with(" more areas"), "{area_line}");
+    let many: Vec<String> = (0..9).map(|i| format!("{i}{}", "x".repeat(200))).collect();
+    let behind = Behind {
+        sheets: 99_999,
+        entries: 99_999,
+        read_in_part: many.clone(),
+        pointers: many.clone(),
+        folder_files: 99_999,
+        folders: many.clone(),
+        not_checked: many.clone(),
+        not_recorded: many,
+    };
+    let behind_line = crate::tools::overview_behind_line(
+        &crate::tools::overview_behind(&behind, 99_999).unwrap(),
+    );
+    assert!(
+        behind_line.chars().count() <= crate::tools::LONG_LINE,
+        "{behind_line}"
+    );
+    // The nearest deadline is a listed line: at the worst it gives way to
+    // its "more" line, as the listed findings do.
+    let nearest = "  ... 1 more deadlines; see deadlines".len() + 1;
+    let deadlines = count_line + worst(&area_line) + worst(&behind_line) + nearest;
+    let deadline_line = |l: &str| {
+        l.starts_with("deadlines: ")
+            || l.starts_with("  by area: ")
+            || l.starts_with("  behind: ")
+            || l.starts_with("  nearest: ")
+    };
     let listed = |l: &str| {
         l.len() > 11
             && l.starts_with("  ")
@@ -472,7 +550,17 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
             .map(|l| l.chars().count() + 1)
             .sum();
         let more = "  ... 99 more findings; see findings".len() + 1;
-        let total = text.chars().count() - present - cut + more + sessions + projects + bank;
+        let own: usize = text
+            .lines()
+            .filter(|l| deadline_line(l))
+            .map(|l| l.chars().count() + 1)
+            .sum();
+        let total = text.chars().count() - present - cut - own
+            + more
+            + sessions
+            + projects
+            + bank
+            + deadlines;
         assert!(
             total <= crate::tools::OVERVIEW_BUDGET,
             "{as_of}: {total} characters at most\n{text}"
@@ -493,7 +581,11 @@ fn an_unreadable_index_is_named_by_every_reading_tool() {
     assert!(card.contains("\nindex: not read: "), "{card}");
     assert!(card.contains("is not a folder"), "{card}");
     assert!(card.contains("  monthly_rate = 635.10 EUR"), "{card}");
-    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    let text = call(
+        &e,
+        "deadlines",
+        json!({"within_days": 120, "all_areas": true}),
+    );
     assert!(text.contains("\nindex: not read: "), "{text}");
     let text = call(&e, "files", json!({"folder": "auto"}));
     assert!(text.starts_with("index: not read: "), "{text}");
@@ -561,7 +653,11 @@ fn deadlines_list_entry_deadlines_when_no_sheet_can_be_read() {
     }
     let e = indexed("640.00", "lease-4711");
     spoil(&e.settings.data_dir);
-    let text = call(&e, "deadlines", json!({"within_days": 120}));
+    let text = call(
+        &e,
+        "deadlines",
+        json!({"within_days": 120, "all_areas": true}),
+    );
     assert!(
         text.starts_with("sheets were found but none could be read; their deadlines are missing\ndeadlines from index entries as of 2026-12-04: 0 overdue, 1 due within 120 days\n"),
         "{text}"
@@ -571,7 +667,11 @@ fn deadlines_list_entry_deadlines_when_no_sheet_can_be_read() {
         "{text}"
     );
     // Overdue ones too.
-    let text = call(&e, "deadlines", json!({"as_of": "2027-04-01"}));
+    let text = call(
+        &e,
+        "deadlines",
+        json!({"as_of": "2027-04-01", "all_areas": true}),
+    );
     assert!(
         text.contains("0 due within 30 days") && text.contains("1 overdue"),
         "{text}"
@@ -579,9 +679,9 @@ fn deadlines_list_entry_deadlines_when_no_sheet_can_be_read() {
     // Nothing at all: the answer says what it did not look at.
     let bare = env();
     spoil(&bare.settings.data_dir);
-    let text = call(&bare, "deadlines", json!({}));
+    let text = call(&bare, "deadlines", json!({"all_areas": true}));
     assert!(
-        text.contains("\nnot looked at: 5 files not indexed yet"),
+        text.contains("; not looked at: 5 files not indexed yet"),
         "{text}"
     );
 }
@@ -592,8 +692,18 @@ fn deadlines_list_entry_deadlines_when_no_sheet_can_be_read() {
 fn a_search_without_hits_says_what_it_did_not_look_at() {
     let e = env();
     let text = call(&e, "search", json!({"query": "zyxwvut"}));
+    // The answer on the first line; the scope line names what was not
+    // searched and the sources read in part (a fixture sheet saw page 1 of 2).
     assert!(
-        text.starts_with("0 hits for \"zyxwvut\"\nnot searched or behind: 5 files not indexed yet; bank data ends 2026-11-30\n"),
+        text.starts_with(
+            "0 hits for \"zyxwvut\": not read (a source in scope was not read for it)\nscope: "
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            "; not searched or behind: 5 files not indexed yet; 1 index entries whose file is gone; bank data ends 2026-11-30; "
+        ),
         "{text}"
     );
     let v: Value = serde_json::from_str(&call(
@@ -603,9 +713,18 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
     ))
     .unwrap();
     assert_eq!(v["not_looked_at"][0], "5 files not indexed yet");
-    // A search with hits carries no such line.
+    assert_eq!(v["answer"], "not_read");
+    // A search with hits ends with the same scope line: silence would
+    // claim the unindexed files were searched.
     let text = call(&e, "search", json!({"query": "Leasing"}));
-    assert!(!text.contains("not searched or behind"), "{text}");
+    assert!(!text.lines().next().unwrap().contains("not "), "{text}");
+    assert!(
+        text.lines()
+            .last()
+            .unwrap()
+            .contains("not searched or behind: 5 files not indexed yet"),
+        "{text}"
+    );
 }
 
 /// Every file below `dir` with its bytes and modification time.

@@ -18,6 +18,9 @@
 //!
 //! Nothing but protocol messages is written to stdout.
 
+mod answer;
+#[cfg(test)]
+mod answer_tests;
 mod bank_tools;
 mod card;
 #[cfg(test)]

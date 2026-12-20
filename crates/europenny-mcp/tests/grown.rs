@@ -61,14 +61,17 @@ fn outputs_stay_identical() {
     // Set when the outputs were last changed on purpose (round 5, before
     // the speed work; the grown folder again in I2, where a card shows at
     // most 8 deadlines and counts the rest; S1: the unknown-level finding
-    // of the fixtures names the [person] alias setting); a change here
+    // of the fixtures names the [person] alias setting; C1: the subject
+    // answer ends with its scope line; C1 review: no reading record counts
+    // as not read, gone entries are not looked at, an unknown subject is no
+    // such subject); a change here
     // means an output changed.
     assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
     assert_eq!(gr, GROWN_DIGEST, "grown folder");
 }
 
-const FIXTURES_DIGEST: &str = "a71c24064b8ed7e690fc750b0679f33b79b8410b0945cc27172a09d247c44a42";
-const GROWN_DIGEST: &str = "c7da72560076aa22b465f3bf2fa835426574cd9649321f6babeec13a159a5319";
+const FIXTURES_DIGEST: &str = "06e8fd1b2749eafa7ce6c3d412bb9c77751c0558984afe4c172baf4ba992effd";
+const GROWN_DIGEST: &str = "6c26800273743c7d3f6a00cfc35258d104309286034262e217552cfe3d70d45f";
 
 fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {
     let start = Instant::now();
@@ -83,7 +86,7 @@ fn every_tool_answers_in_time_on_a_grown_folder() {
     grown::build(data);
     let subj = grown::subject(1);
     let draft = format!(
-        "---\nid: 2026-11-15-{subj}-rechnung\ntitle: Synthetic invoice\nvault: wohnen\ntype: invoice\nsubject: {subj}\nsubject_type: insurance\ncounterparty: Beispiel s01 GmbH\ndoc_date: 2026-11-15\nstatus: open\nreviewed: false\nfacts:\n  - {{key: invoice_total, value: 31.00, unit: EUR, level: document}}\n  - {{key: monthly_premium, value: 29.81, unit: EUR, level: document}}\ndeadlines:\n  - {{date: 2026-12-28, what: Pay invoice}}\n---\nSynthetic.\n"
+        "---\nid: 2026-11-15-{subj}-rechnung\ntitle: Synthetic invoice\nvault: wohnen\ntype: invoice\nsubject: {subj}\nsubject_type: insurance\ncounterparty: Beispiel s01 GmbH\ndoc_date: 2026-11-15\nread: {{extent: full, deadlines: checked}}\nstatus: open\nreviewed: false\nfacts:\n  - {{key: invoice_total, value: 31.00, unit: EUR, level: document}}\n  - {{key: monthly_premium, value: 29.81, unit: EUR, level: document}}\ndeadlines:\n  - {{date: 2026-12-28, what: Pay invoice}}\n---\nSynthetic.\n"
     );
     let original = "eingang/2026-01-01-scan-0000.jpg";
     // The library parts, for the report.
@@ -112,6 +115,10 @@ fn every_tool_answers_in_time_on_a_grown_folder() {
         ("subject", json!({"subject": big})),
         ("subject", json!({"subject": big, "format": "json"})),
         ("deadlines", json!({"as_of": "2026-12-04"})),
+        (
+            "deadlines",
+            json!({"as_of": "2026-12-04", "all_areas": true}),
+        ),
         ("findings", json!({})),
         ("search", json!({"query": "beispiel"})),
         ("search", json!({"query": "grundgebuehr_x"})),

@@ -11,16 +11,18 @@ use chrono::NaiveDate;
 use europenny_bank::{
     CounterpartyQuery, Direction, Finding, FindingState, Severity, counterparty_report,
 };
-use europenny_facts::{DueDeadline, FactBase, LoadState, Status};
+use europenny_facts::{DeadlineReport, DueDeadline, FactBase, LoadState, Status};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 
+use crate::answer::{self, Answer};
 use crate::card::{self, SeriesView};
 use crate::context::{
     Bank, BankState, Ctx, ToolProfile, bank_date, display, no_bank_message, no_data_message,
     parse_date,
 };
+use crate::index::IndexDues;
 use crate::search::{IndexInput, query_words, search, search_all};
 use crate::text::{money, one_line, short, timing};
 
@@ -53,7 +55,7 @@ pub(crate) const MAX_ANSWER_CHARS: usize = 8_000;
 fn narrowing(tool: &str) -> &'static str {
     match tool {
         "subjects" => "filter",
-        "deadlines" => "within_days",
+        "deadlines" => "area or within_days",
         "findings" => "min_severity",
         "recurring" => "class or direction",
         "counterparty" => "from, to or limit",
@@ -196,7 +198,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "overview",
-            description: "Start here. Counts of subjects, sheets, unreviewed sheets, conflicts and load issues; overdue and upcoming deadlines (next 30 days); bank freshness (latest booking and import), obligations and current findings by severity.",
+            description: "Start here. Counts of subjects, sheets, unreviewed sheets, conflicts and load issues; overdue and upcoming deadlines (next 30 days) per area with the nearest one, and what was not read for deadlines; bank freshness (latest booking and import), obligations and current findings by severity.",
             input_schema: schema(json!({"as_of": as_of_prop()}), &[]),
             read_only: true,
         },
@@ -215,6 +217,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "subject": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Subject key, for example lease-4711 (see subjects)."},
+                    "key": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "A fact key asked for: the card answers found, not found, not covered, not read or unknown for it."},
                     "as_of": as_of_prop(),
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SUBJECT_LIMIT, "description": "With format json: at most this many facts per source sheet, and earlier values per fact; default 200. `truncated` says whether anything was left out."},
                 }),
@@ -224,10 +227,12 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "deadlines",
-            description: "Open deadlines that are overdue or due within the window, with subject and sheet. Warns when sheets may be missing deadlines.",
+            description: "Open deadlines that are overdue or due within the window. Without area: counts per area only; with area (or all_areas): the items with subject and sheet. Answers found, not found, not covered, not read or unknown, and ends with what was not read for deadlines. Warns when sheets may be missing deadlines.",
             input_schema: schema(
                 json!({
                     "within_days": {"type": "integer", "minimum": 0, "maximum": MAX_WINDOW_DAYS, "description": "Window in days; default 30."},
+                    "area": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Top-level folder (vertraege, auto, ...): its deadline items."},
+                    "all_areas": {"type": "boolean", "description": "The items of every area."},
                     "as_of": as_of_prop(),
                 }),
                 &[],
@@ -276,7 +281,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search",
-            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body) and bank bookings (payee, purpose, category), grouped by payee (a purpose or category hit shows the latest matching text, count, date range and sum). All words must match within one item (a sheet or a booking); ranked by hits, then recency.",
+            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body) and bank bookings (payee, purpose, category), grouped by payee (a purpose or category hit shows the latest matching text, count, date range and sum). All words must match within one item (a sheet or a booking); ranked by hits, then recency. Answers found, not found, not covered, not read or unknown, and ends with what was searched.",
             input_schema: schema(
                 json!({
                     "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Words, case-insensitive; ä and ae, ö and oe, ü and ue, ß and ss match each other."},
@@ -529,6 +534,7 @@ struct SubjectsArgs {
 #[serde(deny_unknown_fields)]
 struct SubjectArgs {
     subject: String,
+    key: Option<String>,
     as_of: Option<String>,
     limit: Option<usize>,
     format: Option<String>,
@@ -538,6 +544,8 @@ struct SubjectArgs {
 #[serde(deny_unknown_fields)]
 struct DeadlinesArgs {
     within_days: Option<i64>,
+    area: Option<String>,
+    all_areas: Option<bool>,
     as_of: Option<String>,
     format: Option<String>,
 }
@@ -881,9 +889,23 @@ fn plural(n: usize, one: &str, many: &str) -> String {
 /// it stays short; a test holds it to this on the fixtures.
 pub(crate) const OVERVIEW_BUDGET: usize = 2000;
 
-/// Facts side of the overview. The next three deadlines come from sheets
-/// and `indexed` (entry deadlines) together, by date.
-fn facts_summary(fb: &FactBase, as_of: NaiveDate, indexed: &crate::index::IndexDues) -> Value {
+/// What the overview's deadline part rests on: the index, the coverage
+/// walk and whether anything was not looked at.
+struct DeadlineBasis<'a> {
+    index: &'a europenny_facts::IndexBase,
+    todo: Option<&'a europenny_intake::IndexTodo>,
+    uncovered: bool,
+}
+
+/// Facts side of the overview. Deadlines of sheets and of `indexed`
+/// (entry deadlines) together: counts per area, the nearest one, the
+/// answer when none is due, and what was not read for deadlines.
+fn facts_summary(
+    fb: &FactBase,
+    as_of: NaiveDate,
+    indexed: &crate::index::IndexDues,
+    basis: &DeadlineBasis<'_>,
+) -> Value {
     let subjects = fb.subjects();
     let unreviewed = fb
         .sheets()
@@ -898,19 +920,23 @@ fn facts_summary(fb: &FactBase, as_of: NaiveDate, indexed: &crate::index::IndexD
         .collect();
     let report = fb.deadline_report(as_of, 30);
     let overdue = report.items.iter().filter(|d| d.overdue).count();
-    let mut lines: Vec<(NaiveDate, String)> = report
-        .items
-        .iter()
-        .map(|d| (d.entry.date, deadline_line(d, false)))
-        .chain(
-            indexed
-                .items
-                .iter()
-                .map(|d| (d.due.date, crate::index::due_line(d, false))),
+    let items = due_items(fb, &report, indexed);
+    let by_area = answer::by_area(items.iter().map(|d| (d.area.as_str(), d.overdue)));
+    let nearest = items.first().map(|d| d.brief.clone());
+    let scope = answer::Scope::default();
+    let behind = answer::behind(Some(fb), basis.index, basis.todo, scope, true);
+    let unknown = answer::unknown_dates(Some(fb), basis.index, scope);
+    let verdict = if items.is_empty() {
+        answer::empty_answer(
+            behind.sheets + behind.entries == 0,
+            !unknown.is_empty(),
+            &behind,
+            basis.uncovered,
         )
-        .collect();
-    lines.sort_by_key(|(date, _)| *date);
-    let next: Vec<String> = lines.into_iter().take(3).map(|(_, l)| l).collect();
+    } else {
+        Answer::Found
+    };
+    let behind_line = overview_behind(&behind, unknown.len());
     json!({
         "subjects": subjects.len(),
         "sheets": fb.sheets().len(),
@@ -921,7 +947,11 @@ fn facts_summary(fb: &FactBase, as_of: NaiveDate, indexed: &crate::index::IndexD
         "load_message": fb.load_state_message(),
         "deadlines_overdue": overdue,
         "deadlines_due_within_30_days": report.items.len() - overdue,
-        "deadlines_next": next,
+        "deadlines_by_area": by_area,
+        "deadlines_nearest": nearest,
+        "deadlines_answer": verdict,
+        "deadlines_behind": behind_line,
+        "deadlines_behind_counts": behind,
         "sheets_with_deadline_risk": report.sheets_with_deadline_risk.len(),
     })
 }
@@ -1021,7 +1051,21 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
     // One read of the index for the whole call.
     let view = crate::index::index_view(ctx);
     let indexed = crate::index::index_dues(&view, as_of, 30);
-    let facts = ctx.facts().map(|fb| facts_summary(&fb, as_of, &indexed));
+    let facts = ctx.facts().map(|fb| {
+        // The data folder exists: the coverage walk may run.
+        let todo = if view.not_read {
+            None
+        } else {
+            crate::index::coverage_report(ctx).ok()
+        };
+        let uncovered = view.not_read || !crate::index::not_looked_at(ctx, &view, None).is_empty();
+        let basis = DeadlineBasis {
+            index: &view.index,
+            todo: todo.as_deref(),
+            uncovered,
+        };
+        facts_summary(&fb, as_of, &indexed, &basis)
+    });
     let bank = ctx.bank().and_then(|b| match b {
         BankState::Missing(p) => Ok(json!({"state": "no_store", "message": no_bank_message(&p)})),
         BankState::Open(bank) => bank_summary(&bank, as_of),
@@ -1062,16 +1106,25 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
             } else {
                 String::new()
             };
+            let said = match serde_json::from_value::<Answer>(f["deadlines_answer"].clone()) {
+                Ok(a) if a != Answer::Found => format!(": {}", a.explained()),
+                _ => String::new(),
+            };
             out.push(OvLine::keep(format!(
-                "deadlines: {} overdue, {} due within 30 days{tail}",
+                "deadlines: {} overdue, {} due within 30 days{tail}{said}",
                 n(&f["deadlines_overdue"]) + n(&i["deadlines_overdue"]),
                 n(&f["deadlines_due_within_30_days"]) + n(&i["deadlines_due_within_30_days"])
             )));
-            for line in f["deadlines_next"].as_array().into_iter().flatten() {
-                out.push(OvLine::listed(
-                    format!("  {}", line.as_str().unwrap_or_default()),
-                    "deadlines",
-                ));
+            let areas: Vec<answer::AreaDue> =
+                serde_json::from_value(f["deadlines_by_area"].clone()).unwrap_or_default();
+            if !areas.is_empty() {
+                out.push(OvLine::keep(overview_area_line(&areas)));
+            }
+            if let Some(near) = f["deadlines_nearest"].as_str() {
+                out.push(OvLine::listed(format!("  nearest: {near}"), "deadlines"));
+            }
+            if let Some(b) = f["deadlines_behind"].as_str() {
+                out.push(OvLine::keep(overview_behind_line(b)));
             }
             let risk = f["sheets_with_deadline_risk"].as_u64().unwrap_or(0);
             if risk > 0 {
@@ -1153,7 +1206,7 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
 
 /// Longest line of the overview that is never cut (a load message, the
 /// coverage line, an index note), so the kept lines always fit the budget.
-const LONG_LINE: usize = 300;
+pub(crate) const LONG_LINE: usize = 300;
 /// Longest listed line of the overview (a deadline, a finding).
 pub(crate) const LIST_LINE: usize = 150;
 
@@ -1255,6 +1308,39 @@ fn fit_overview(lines: Vec<OvLine>, budget: usize) -> String {
     out
 }
 
+/// `  by area: auto 1 overdue, 2 due; wohnen 1 due; ... 3 more areas`, at
+/// most [`AREA_LINE`] characters: a kept line that names the areas while
+/// they fit and counts the rest (their items: `deadlines` with `area`).
+pub(crate) fn overview_area_line(areas: &[answer::AreaDue]) -> String {
+    let head = "  by area: ";
+    format!(
+        "{head}{}",
+        answer::area_counts_line(areas, AREA_LINE - head.len())
+    )
+}
+
+/// Longest areas line of the overview.
+pub(crate) const AREA_LINE: usize = 120;
+
+/// What was not read for deadlines, without names: `2 sources read in part:
+/// their deadlines are not known; 1 date stored as unknown`.
+pub(crate) fn overview_behind(behind: &answer::Behind, unknown: usize) -> Option<String> {
+    let mut line = behind.line(true, false);
+    if unknown > 0 {
+        let u = format!("{} stored as unknown", plural(unknown, "date", "dates"));
+        line = Some(match line {
+            Some(l) => format!("{l}; {u}"),
+            None => u,
+        });
+    }
+    line
+}
+
+/// `  behind: ...`, at most [`LONG_LINE`] characters: a kept line.
+pub(crate) fn overview_behind_line(behind: &str) -> String {
+    format!("  {}", short(&format!("behind: {behind}"), LONG_LINE - 2))
+}
+
 /// `... N more deadlines; see deadlines`.
 fn more_line(group: &str, n: usize) -> String {
     let tool = if group == "findings" {
@@ -1337,18 +1423,216 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
             "limit must be 1 to {MAX_SUBJECT_LIMIT}, got {limit}"
         ));
     }
-    let view = card::build(ctx, &a.subject, as_of)?;
+    let key = a.key.as_deref().map(str::trim).filter(|k| !k.is_empty());
+    let view = match card::build(ctx, &a.subject, as_of) {
+        Ok(v) => v,
+        // No sheet and no entry names it: an answer, not a failure. With
+        // the index unread an entry may name it: not covered.
+        Err(e) if e.starts_with("unknown subject") => {
+            if crate::index::index_view(ctx).not_read {
+                return not_covered_card(ctx, &a.subject, key, &e, format);
+            }
+            let near: Vec<String> = e
+                .split_once("; closest: ")
+                .map(|(_, l)| l.split(", ").map(str::to_string).collect())
+                .unwrap_or_default();
+            return no_such(
+                "subject",
+                a.subject.trim(),
+                &near,
+                Answer::NoSuchSubject,
+                format,
+            );
+        }
+        Err(e) => return Err(e),
+    };
+    let cov = card_coverage(ctx, &view, key)?;
     match format {
         Format::Json => {
             let mut v = serde_json::to_value(&view).map_err(|e| e.to_string())?;
             let truncated = limit_card_json(&mut v, limit);
             if let Value::Object(m) = &mut v {
                 m.insert("truncated".into(), Value::Bool(truncated));
+                m.insert("answer".into(), json!(cov.answer));
+                m.insert(
+                    "coverage".into(),
+                    serde_json::to_value(&cov).map_err(|e| e.to_string())?,
+                );
             }
             to_json(&v)
         }
-        Format::Text => Ok(view.render_text()),
+        Format::Text => {
+            let mut s = String::new();
+            if let Some(k) = &cov.key {
+                let value = cov
+                    .value
+                    .as_deref()
+                    .map(|v| format!(": {v}"))
+                    .unwrap_or_default();
+                let _ = writeln!(s, "{}: {}{value}", one_line(k), cov.answer.explained());
+            }
+            s.push_str(&view.render_text());
+            let _ = writeln!(s, "{}", cov.line);
+            Ok(s)
+        }
     }
+}
+
+/// What stands behind a card: its sources and those not read in full, the
+/// files of its areas not indexed, and the answer for `key`.
+#[derive(Debug, Clone, serde::Serialize)]
+struct CardCoverage {
+    key: Option<String>,
+    answer: Answer,
+    /// The value found for `key`, with its unit.
+    value: Option<String>,
+    behind: answer::Behind,
+    not_looked_at: Vec<String>,
+    line: String,
+}
+
+fn card_coverage(
+    ctx: &Ctx<'_>,
+    view: &card::CardView,
+    key: Option<&str>,
+) -> Result<CardCoverage, String> {
+    let fb = ctx.facts()?;
+    let iv = crate::index::index_view(ctx);
+    let todo = if iv.not_read {
+        None
+    } else {
+        crate::index::coverage_report(ctx).ok()
+    };
+    let subject = view.card.subject.as_str();
+    let scope = answer::Scope {
+        area: None,
+        subject: Some(subject),
+    };
+    let behind = answer::behind(Some(&fb), &iv.index, todo.as_deref(), scope, false);
+    // The areas the subject's sources lie in, and what of them is not indexed.
+    let mut areas: BTreeSet<&str> = fb
+        .sheets()
+        .iter()
+        .filter(|s| s.subject == subject)
+        .map(|s| s.area())
+        .collect();
+    areas.extend(
+        iv.index
+            .entries()
+            .iter()
+            .filter(|e| e.names_subject(subject))
+            .map(|e| e.root()),
+    );
+    // The one list of what cannot be vouched for, per area of the subject;
+    // the index notes and a failed walk once.
+    let mut missing: Vec<String> = crate::index::not_looked_at(ctx, &iv, None)
+        .into_iter()
+        .filter(|m| m.starts_with("index"))
+        .collect();
+    if !iv.not_read {
+        for a in &areas {
+            for p in crate::index::not_looked_at(ctx, &iv, Some(a)) {
+                if !p.starts_with("index") {
+                    missing.push(format!("{p} in {a}"));
+                }
+            }
+        }
+    }
+    let (verdict, value) = match key {
+        None => (Answer::Found, None),
+        Some(k) => {
+            let canonical = fb.canonical_key(subject, k);
+            let is = |x: &str| x == canonical || x == k;
+            let sheet = view.card.facts.iter().find(|f| is(&f.key));
+            let indexed = view.index.facts.iter().find(|f| is(&f.key));
+            let known_sheet = sheet.filter(|f| !f.value.is_unknown());
+            let known_index = indexed.filter(|f| !f.side.value.is_unknown());
+            if let Some(f) = known_sheet {
+                (
+                    Answer::Found,
+                    Some(format!(
+                        "{} ({})",
+                        card::value_with_unit(&f.value, f.unit.as_deref()),
+                        f.sheet
+                    )),
+                )
+            } else if let Some(f) = known_index {
+                (
+                    Answer::Found,
+                    Some(format!(
+                        "{} (indexed: {})",
+                        card::value_with_unit(&f.side.value, f.side.unit.as_deref()),
+                        f.side.file
+                    )),
+                )
+            } else if sheet.is_some() || indexed.is_some() {
+                (Answer::Unknown, None)
+            } else {
+                (
+                    answer::empty_answer(false, false, &behind, !missing.is_empty()),
+                    None,
+                )
+            }
+        }
+    };
+    let label = format!("subject {}: ", one_line(subject));
+    let line = answer::ScopeLine {
+        label: &label,
+        extra: "",
+        behind: &behind,
+        deadlines: false,
+        tag: "not looked at",
+        missing: &missing,
+        unknown: &[],
+    }
+    .render();
+    Ok(CardCoverage {
+        key: key.map(str::to_string),
+        answer: verdict,
+        value,
+        behind,
+        not_looked_at: missing,
+        line,
+    })
+}
+
+/// The answer for a subject no sheet names while the index could not be
+/// read: not covered, with the closest keys.
+fn not_covered_card(
+    ctx: &Ctx<'_>,
+    subject: &str,
+    key: Option<&str>,
+    message: &str,
+    format: Format,
+) -> Result<String, String> {
+    let fb = ctx.facts()?;
+    let iv = crate::index::index_view(ctx);
+    let line = format!(
+        "scope: no sheet and no index entry names it; {} and {} in all",
+        plural(fb.sheets().len(), "sheet", "sheets"),
+        plural(iv.index.entries().len(), "index entry", "index entries")
+    );
+    if format == Format::Json {
+        return to_json(&json!({
+            "subject": subject,
+            "key": key,
+            "answer": Answer::NotCovered,
+            "message": message,
+            "scope": line,
+            "index_notes": iv.notes,
+        }));
+    }
+    let mut s = format!(
+        "{}: {}: {}\n",
+        one_line(subject),
+        Answer::NotCovered.explained(),
+        one_line(message)
+    );
+    for n in &iv.notes {
+        let _ = writeln!(s, "{n}");
+    }
+    let _ = writeln!(s, "{line}");
+    Ok(s)
 }
 
 /// Facts per source sheet in a JSON card, and earlier values per fact.
@@ -1388,6 +1672,280 @@ fn limit_card_json(v: &mut Value, limit: usize) -> bool {
 
 // ---------------------------------------------------------------- deadlines
 
+/// A due deadline of a sheet or an index entry, with its area: the folder
+/// a sheet lies in, the root of an entry's file.
+struct DueItem {
+    date: NaiveDate,
+    area: String,
+    overdue: bool,
+    indexed: bool,
+    /// On a sheet that is superseded or closed.
+    retired: bool,
+    full: String,
+    brief: String,
+}
+
+/// Sheet and entry deadlines by date; on a date, sheets first.
+fn due_items(fb: &FactBase, report: &DeadlineReport, indexed: &IndexDues) -> Vec<DueItem> {
+    let areas: HashMap<&str, &str> = fb
+        .sheets()
+        .iter()
+        .map(|s| (s.id.as_str(), s.area()))
+        .collect();
+    let mut out: Vec<DueItem> = report
+        .items
+        .iter()
+        .map(|d| DueItem {
+            date: d.entry.date,
+            area: areas
+                .get(d.entry.sheet.as_str())
+                .copied()
+                .unwrap_or_default()
+                .to_string(),
+            overdue: d.overdue,
+            indexed: false,
+            retired: matches!(
+                d.entry.sheet_status,
+                Some(Status::Superseded | Status::Closed)
+            ),
+            full: deadline_line(d, true),
+            brief: deadline_line(d, false),
+        })
+        .collect();
+    out.extend(indexed.items.iter().map(|d| DueItem {
+        date: d.due.date,
+        area: d.due.file.split('/').next().unwrap_or_default().to_string(),
+        overdue: d.due.overdue,
+        indexed: true,
+        retired: false,
+        full: crate::index::due_line(d, true),
+        brief: crate::index::due_line(d, false),
+    }));
+    out.sort_by_key(|d| d.date);
+    out
+}
+
+/// The areas of the data folder: the folders sheets lie in, the roots of
+/// index entries and the roots the coverage walk counted.
+fn known_areas(
+    fb: &FactBase,
+    index: &europenny_facts::IndexBase,
+    todo: Option<&europenny_intake::IndexTodo>,
+) -> BTreeSet<String> {
+    let mut out: BTreeSet<String> = fb.sheets().iter().map(|s| s.area().to_string()).collect();
+    out.extend(index.entries().iter().map(|e| e.root().to_string()));
+    if let Some(t) = todo {
+        out.extend(t.per_root.iter().map(|r| r.root.clone()));
+    }
+    out.retain(|a| is_area_name(a));
+    out
+}
+
+/// europenny's own folder and hidden folders are no areas.
+fn is_area_name(a: &str) -> bool {
+    !a.is_empty() && !a.starts_with(['_', '.'])
+}
+
+/// The top-level folders of the data folder (no links), read only.
+fn top_folders(data_dir: &std::path::Path) -> Vec<String> {
+    let Ok(read) = std::fs::read_dir(data_dir) else {
+        return Vec::new();
+    };
+    read.filter_map(Result::ok)
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir() && !t.is_symlink()))
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| is_area_name(n))
+        .collect()
+}
+
+/// How an asked area matches the data folder.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AreaMatch {
+    /// The area as named in the data folder; matched in any case. It may
+    /// hold no data or lie outside the index roots (`not covered`).
+    Found(String),
+    /// No such folder; the closest area names.
+    NoSuch(Vec<String>),
+}
+
+/// Match `asked` against the known areas and the top-level folders of the
+/// data folder, exactly first, then in any case.
+pub(crate) fn resolve_area(known: &BTreeSet<String>, folders: &[String], asked: &str) -> AreaMatch {
+    let mut names: BTreeSet<&str> = known.iter().map(String::as_str).collect();
+    names.extend(folders.iter().map(String::as_str));
+    let asked = asked.trim();
+    let lower = asked.to_lowercase();
+    if let Some(n) = names
+        .iter()
+        .find(|n| **n == asked)
+        .or_else(|| names.iter().find(|n| n.to_lowercase() == lower))
+    {
+        return AreaMatch::Found((*n).to_string());
+    }
+    let keys: Vec<(String, Vec<String>)> = names
+        .iter()
+        .map(|n| (n.to_lowercase(), Vec::new()))
+        .collect();
+    let near = card::closest(asked, &keys, 5)
+        .into_iter()
+        .filter_map(|k| names.iter().find(|n| n.to_lowercase() == k))
+        .map(|n| (*n).to_string())
+        .collect();
+    AreaMatch::NoSuch(near)
+}
+
+/// The answer for an area or a subject that does not exist: no coverage
+/// statement, the closest names.
+fn no_such(
+    what: &str,
+    asked: &str,
+    closest: &[String],
+    answer: Answer,
+    format: Format,
+) -> Result<String, String> {
+    if format == Format::Json {
+        return to_json(&json!({
+            what: asked,
+            "answer": answer,
+            "closest": closest,
+        }));
+    }
+    let near = if closest.is_empty() {
+        String::new()
+    } else {
+        format!("; closest: {}", closest.join(", "))
+    };
+    Ok(format!(
+        "{}: {}{}\n",
+        one_line(asked),
+        answer.explained(),
+        one_line(&near)
+    ))
+}
+
+/// The deadlines of one call, as `deadlines`, the CLI and the digest list
+/// them: sheet and entry deadlines of every area or of one, and what stands
+/// behind the list.
+pub(crate) struct DeadlineList {
+    pub report: DeadlineReport,
+    pub indexed: IndexDues,
+    /// Every due item, all areas, by date.
+    items: Vec<DueItem>,
+    /// The area asked for, as named in the data folder.
+    pub area: Option<String>,
+    pub behind: answer::Behind,
+    pub unknown: Vec<String>,
+    /// What the tool cannot vouch for in scope, without the index notes
+    /// (shown on their own lines).
+    pub missing: Vec<String>,
+    pub answer: Answer,
+    pub areas: BTreeSet<String>,
+    pub scope_line: String,
+    /// The scope line with counts only (the digest).
+    pub scope_counts: String,
+}
+
+impl DeadlineList {
+    /// The items of the area asked for (all without one).
+    fn shown(&self) -> Vec<&DueItem> {
+        self.items
+            .iter()
+            .filter(|d| self.area.as_deref().is_none_or(|x| d.area == x))
+            .collect()
+    }
+
+    /// The short lines of the items shown on sheets in force and on index
+    /// entries, by date: the digest's list.
+    pub(crate) fn brief_lines_in_force(&self) -> Vec<String> {
+        self.shown()
+            .iter()
+            .filter(|d| !d.retired)
+            .map(|d| d.brief.clone())
+            .collect()
+    }
+}
+
+/// Build the deadline list for `area` (`None`: every area), or the closest
+/// names when no such area exists.
+pub(crate) fn deadline_list(
+    ctx: &Ctx<'_>,
+    as_of: NaiveDate,
+    within: i64,
+    area: Option<&str>,
+) -> Result<Result<DeadlineList, Vec<String>>, String> {
+    let fb = ctx.facts()?;
+    let report = fb.deadline_report(as_of, within);
+    let view = crate::index::index_view(ctx);
+    let indexed = crate::index::index_dues(&view, as_of, within);
+    let todo = if view.not_read {
+        None
+    } else {
+        crate::index::coverage_report(ctx).ok()
+    };
+    let areas = known_areas(&fb, &view.index, todo.as_deref());
+    let area = match area {
+        None => None,
+        Some(asked) => match resolve_area(&areas, &top_folders(&ctx.settings.data_dir), asked) {
+            AreaMatch::Found(a) => Some(a),
+            AreaMatch::NoSuch(near) => return Ok(Err(near)),
+        },
+    };
+    let items = due_items(&fb, &report, &indexed);
+    let scope = answer::Scope {
+        area: area.as_deref(),
+        subject: None,
+    };
+    let behind = answer::behind(Some(&fb), &view.index, todo.as_deref(), scope, true);
+    let unknown = answer::unknown_dates(Some(&fb), &view.index, scope);
+    let all_missing = crate::index::not_looked_at(ctx, &view, area.as_deref());
+    let empty = items
+        .iter()
+        .all(|d| area.as_deref().is_some_and(|x| d.area != x));
+    let answer = if empty {
+        answer::empty_answer(
+            behind.sheets + behind.entries == 0,
+            !unknown.is_empty(),
+            &behind,
+            !all_missing.is_empty(),
+        )
+    } else {
+        Answer::Found
+    };
+    // The index notes are shown on their own lines.
+    let missing: Vec<String> = all_missing
+        .into_iter()
+        .filter(|m| !m.starts_with("index: "))
+        .collect();
+    let label = area.as_deref().map_or_else(
+        || "all areas: ".to_string(),
+        |x| format!("area {}: ", one_line(x)),
+    );
+    let line = answer::ScopeLine {
+        label: &label,
+        extra: "",
+        behind: &behind,
+        deadlines: true,
+        tag: "not looked at",
+        missing: &missing,
+        unknown: &unknown,
+    };
+    let scope_line = line.render();
+    let scope_counts = line.render_counts();
+    Ok(Ok(DeadlineList {
+        report,
+        indexed,
+        items,
+        area,
+        behind,
+        unknown,
+        missing,
+        answer,
+        areas,
+        scope_line,
+        scope_counts,
+    }))
+}
+
 fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
     let as_of = ctx.as_of(a.as_of.as_deref())?;
@@ -1397,31 +1955,131 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
             "within_days must be 0 to {MAX_WINDOW_DAYS}, got {within}"
         ));
     }
-    let fb = ctx.facts()?;
-    let report = fb.deadline_report(as_of, within);
-    let view = crate::index::index_view(ctx);
-    let indexed = crate::index::index_dues(&view, as_of, within);
+    let asked = a.area.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let all_areas = a.all_areas.unwrap_or(false);
+    if asked.is_some() && all_areas {
+        return Err("give area or all_areas, not both".to_string());
+    }
+    let listing = asked.is_some() || all_areas;
+    let list = match deadline_list(ctx, as_of, within, asked)? {
+        Ok(l) => l,
+        Err(near) => {
+            return no_such(
+                "area",
+                asked.unwrap_or_default(),
+                &near,
+                Answer::NoSuchArea,
+                format,
+            );
+        }
+    };
+    let DeadlineList {
+        ref report,
+        ref indexed,
+        ref behind,
+        ref unknown,
+        ref missing,
+        answer: verdict,
+        ref areas,
+        ref scope_line,
+        ..
+    } = list;
+    let area = list.area.as_deref();
+    let shown = list.shown();
+    let by_area = answer::by_area(shown.iter().map(|d| (d.area.as_str(), d.overdue)));
+    let ask = (!listing).then(|| {
+        let names: Vec<&str> = areas.iter().map(String::as_str).collect();
+        format!(
+            "for the items give area ({}) or all_areas: true",
+            short(&names.join(", "), LIST_LINE)
+        )
+    });
     if format == Format::Json {
-        let mut v = serde_json::to_value(&report).map_err(|e| e.to_string())?;
+        let in_area = |name: &str| area.is_none_or(|x| x == name);
+        let fb = ctx.facts()?;
+        let sheet_area: HashMap<&str, &str> = fb
+            .sheets()
+            .iter()
+            .map(|s| (s.id.as_str(), s.area()))
+            .collect();
+        let mut v = serde_json::to_value(report).map_err(|e| e.to_string())?;
+        let mut ix = serde_json::to_value(indexed).map_err(|e| e.to_string())?;
+        if listing {
+            let sheet_items: Vec<&DueDeadline> = report
+                .items
+                .iter()
+                .filter(|d| {
+                    in_area(
+                        sheet_area
+                            .get(d.entry.sheet.as_str())
+                            .copied()
+                            .unwrap_or_default(),
+                    )
+                })
+                .collect();
+            let entry_items: Vec<&crate::index::MarkedDue> = indexed
+                .items
+                .iter()
+                .filter(|d| in_area(d.due.file.split('/').next().unwrap_or_default()))
+                .collect();
+            v["items"] = serde_json::to_value(sheet_items).map_err(|e| e.to_string())?;
+            ix["items"] = serde_json::to_value(entry_items).map_err(|e| e.to_string())?;
+        } else {
+            for o in [&mut v, &mut ix] {
+                if let Value::Object(m) = o {
+                    m.remove("items");
+                }
+            }
+        }
         if let Value::Object(m) = &mut v {
+            m.insert("indexed".into(), ix);
+            m.insert("area".into(), json!(area));
+            m.insert("all_areas".into(), json!(all_areas));
+            m.insert("answer".into(), json!(verdict));
             m.insert(
-                "indexed".into(),
-                serde_json::to_value(&indexed).map_err(|e| e.to_string())?,
+                "overdue".into(),
+                json!(shown.iter().filter(|d| d.overdue).count()),
+            );
+            m.insert(
+                "due".into(),
+                json!(shown.iter().filter(|d| !d.overdue).count()),
+            );
+            m.insert("by_area".into(), json!(by_area));
+            m.insert("ask".into(), json!(ask));
+            m.insert(
+                "scope".into(),
+                json!({
+                    "sheets": behind.sheets,
+                    "entries": behind.entries,
+                    "behind": behind,
+                    "not_looked_at": missing,
+                    "unknown_dates": unknown,
+                    "line": scope_line,
+                }),
             );
         }
         return to_json(&v);
     }
     let mut s = String::new();
-    let overdue = report.items.iter().filter(|d| d.overdue).count() + indexed.overdue();
-    let count = report.items.len() + indexed.items.len();
-    let from_index = if indexed.items.is_empty() {
+    let overdue = shown.iter().filter(|d| d.overdue).count();
+    let count = shown.len();
+    let from_index = shown.iter().filter(|d| d.indexed).count();
+    let from_index = if from_index == 0 {
         String::new()
     } else {
-        format!(" ({} from index entries)", indexed.items.len())
+        format!(" ({from_index} from index entries)")
     };
+    let said = if verdict == Answer::Found {
+        String::new()
+    } else {
+        format!(": {}", verdict.explained())
+    };
+    let in_where = area
+        .map(|x| format!(" in {}", one_line(x)))
+        .unwrap_or_default();
     match report.load_state {
         LoadState::NoneFound if indexed.items.is_empty() => {
-            let _ = writeln!(s, "no sheets found; nothing to report");
+            let _ = writeln!(s, "no sheets found; nothing to report{said}");
         }
         // Entry deadlines are still listed: an overdue one must not hide
         // behind unreadable sheets.
@@ -1432,33 +2090,29 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
             );
             let _ = writeln!(
                 s,
-                "deadlines from index entries as of {as_of}: {overdue} overdue, {} due within {within} days",
+                "deadlines from index entries{in_where} as of {as_of}: {overdue} overdue, {} due within {within} days{said}",
                 count - overdue
             );
         }
         _ => {
             let _ = writeln!(
                 s,
-                "deadlines as of {as_of}: {overdue} overdue, {} due within {within} days{from_index}",
+                "deadlines{in_where} as of {as_of}: {overdue} overdue, {} due within {within} days{from_index}{said}",
                 count - overdue
             );
         }
     }
-    // Sheet and entry deadlines by date; on a date, sheets first.
-    let mut lines: Vec<(NaiveDate, String)> = report
-        .items
-        .iter()
-        .map(|d| (d.entry.date, deadline_line(d, true)))
-        .collect();
-    lines.extend(
-        indexed
-            .items
-            .iter()
-            .map(|d| (d.due.date, crate::index::due_line(d, true))),
-    );
-    lines.sort_by_key(|(date, _)| *date);
-    for (_, l) in &lines {
-        let _ = writeln!(s, "{l}");
+    if listing {
+        for d in &shown {
+            let _ = writeln!(s, "{}", d.full);
+        }
+    } else {
+        if !by_area.is_empty() {
+            let _ = writeln!(s, "by area: {}", answer::area_counts_line(&by_area, 2_000));
+        }
+        if let Some(q) = &ask {
+            let _ = writeln!(s, "{q}");
+        }
     }
     if indexed.gone_not_shown > 0 {
         let _ = writeln!(
@@ -1469,18 +2123,6 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
     }
     for n in &indexed.notes {
         let _ = writeln!(s, "{n}");
-    }
-    if lines.is_empty() {
-        let missing = crate::index::not_looked_at(ctx, &view);
-        // The index notes are already printed above.
-        let missing: Vec<&String> = missing
-            .iter()
-            .filter(|m| !m.starts_with("index: "))
-            .collect();
-        if !missing.is_empty() {
-            let parts: Vec<&str> = missing.iter().map(|m| m.as_str()).collect();
-            let _ = writeln!(s, "not looked at: {}", parts.join("; "));
-        }
     }
     if !indexed.entries_with_deadline_risk.is_empty() {
         let _ = writeln!(
@@ -1504,6 +2146,7 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
             let _ = writeln!(s, "  {} ({})", r.sheet, short(&r.reasons.join("; "), 120));
         }
     }
+    let _ = writeln!(s, "{scope_line}");
     Ok(s)
 }
 
@@ -1880,32 +2523,73 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             limit,
         )
     };
-    // A search that finds nothing says what it did not look at.
-    let not_looked_at = if total == 0 {
-        let mut parts = crate::index::not_looked_at(ctx, &view);
-        if let Some(b) = &bank
-            && let Ok(h) = bank_date(ctx.as_of(None)?).and_then(|d| b.horizon(d))
-            && let Some(end) = h.data_ends
-        {
-            parts.push(format!("bank data ends {end}"));
-        }
-        parts
+    // Every search says what it did not look at, and where the bank data ends.
+    let mut not_looked_at = crate::index::not_looked_at(ctx, &view, None);
+    let uncovered = !not_looked_at.is_empty();
+    if let Some(b) = &bank
+        && let Ok(h) = bank_date(ctx.as_of(None)?).and_then(|d| b.horizon(d))
+        && let Some(end) = h.data_ends
+    {
+        not_looked_at.push(format!("bank data ends {end}"));
+    }
+    let todo = if view.not_read {
+        None
     } else {
-        Vec::new()
+        crate::index::coverage_report(ctx).ok()
     };
+    let behind = answer::behind(
+        Some(&fb),
+        &view.index,
+        todo.as_deref(),
+        answer::Scope::default(),
+        false,
+    );
+    let verdict = if total == 0 {
+        answer::empty_answer(
+            behind.sheets + behind.entries == 0 && txns.is_empty(),
+            false,
+            &behind,
+            uncovered,
+        )
+    } else if hits.iter().all(|h| h.unknown) {
+        Answer::Unknown
+    } else {
+        Answer::Found
+    };
+    let extra = if bank.is_some() {
+        " and the bookings"
+    } else {
+        ""
+    };
+    let scope_line = answer::ScopeLine {
+        label: "",
+        extra,
+        behind: &behind,
+        deadlines: false,
+        tag: "not searched or behind",
+        missing: &not_looked_at,
+        unknown: &[],
+    }
+    .render();
     if format == Format::Json {
         return to_json(&json!({
             "query": a.query,
+            "answer": verdict,
             "total": total,
             "hits": hits,
             "bank": bank_note,
             "index": index_note,
             "not_looked_at": not_looked_at,
+            "behind": behind,
+            "scope": scope_line,
         }));
     }
     let mut s = format!("{} for {:?}", plural(total, "hit", "hits"), words.join(" "));
     if total > hits.len() {
         let _ = write!(s, ", showing {}", hits.len());
+    }
+    if verdict != Answer::Found {
+        let _ = write!(s, ": {}", verdict.explained());
     }
     if let Some(n) = bank_note {
         let _ = write!(s, " (payees not searched: {})", short(&n, 120));
@@ -1917,9 +2601,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     for h in &hits {
         let _ = writeln!(s, "{}", h.render_line());
     }
-    if !not_looked_at.is_empty() {
-        let _ = writeln!(s, "not searched or behind: {}", not_looked_at.join("; "));
-    }
+    let _ = writeln!(s, "{scope_line}");
     Ok(s)
 }
 
@@ -2501,8 +3183,13 @@ mod tests {
         let text = ok(&ctx, "overview", json!({}));
         assert!(text.starts_with("as of 2026-12-04\nfacts: "), "{text}");
         assert!(text.contains("deadlines: 1 overdue, "), "{text}");
+        // Counts per area and the one nearest deadline.
         assert!(
-            text.contains("  2026-11-20 OVERDUE 14d [lease-4711] Early cancellation window closes"),
+            text.contains("\n  nearest: 2026-11-20 OVERDUE 14d [lease-4711] Early cancellation window closes\n"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\n  by area: auto 1 overdue, 1 due; "),
             "{text}"
         );
         assert!(
@@ -2652,7 +3339,9 @@ mod tests {
         assert!(limit_card_json(&mut v, 2));
         assert_eq!(v["card"]["facts"][0]["earlier"], json!([1, 2]));
         assert!(!limit_card_json(&mut v, 2));
-        let e = err(&ctx, "subject", json!({"subject": "lease"}));
+        // An unknown subject is the answer `no such subject`, not an error.
+        let e = ok(&ctx, "subject", json!({"subject": "lease"}));
+        assert!(e.starts_with("lease: no such subject"), "{e}");
         assert!(e.contains("closest: lease-4711"), "{e}");
         assert!(err(&ctx, "subject", json!({"subject": " "})).contains("subject is empty"));
     }
@@ -2661,7 +3350,11 @@ mod tests {
     fn deadlines_window_and_risk() {
         let env = env();
         let ctx = env.ctx();
-        let text = ok(&ctx, "deadlines", json!({"within_days": 14}));
+        let text = ok(
+            &ctx,
+            "deadlines",
+            json!({"within_days": 14, "all_areas": true}),
+        );
         assert!(
             text.starts_with("deadlines as of 2026-12-04: 1 overdue, 4 due within 14 days\n"),
             "{text}"

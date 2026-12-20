@@ -1359,6 +1359,11 @@ pub struct IndexTodo {
     pub stale_entries_without_files: Vec<String>,
     pub stale_entries: Vec<String>,
     pub orphans: Vec<EntryFile>,
+    /// File entries with no reading record (`read`), written before reading
+    /// was recorded: every answer counts them as not read until they are
+    /// refreshed with index_write (stat, read, write). Nothing rewrites
+    /// them on its own.
+    pub not_recorded: Vec<String>,
     pub out_of_scope: Vec<String>,
     /// What the walk could not see; never part of the counts.
     pub not_covered: Vec<Gap>,
@@ -1506,6 +1511,14 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
             }),
         }
     }
+    let gone: BTreeSet<&str> = cov.orphans.iter().map(|o| o.path.as_str()).collect();
+    let not_recorded: Vec<String> = index
+        .entries()
+        .iter()
+        .filter(|e| !e.is_folder() && e.skip.is_none() && e.read.is_none())
+        .filter(|e| in_root(&e.path) && !gone.contains(e.path.as_str()))
+        .map(|e| e.path.clone())
+        .collect();
     let mut roots: Vec<String> = scope.roots.clone();
     if cov.files.iter().any(|f| f.path == OPEN_ITEMS) {
         roots.push("_europenny".to_string());
@@ -1534,6 +1547,7 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
             .into_iter()
             .filter(|o| in_root(&o.path))
             .collect(),
+        not_recorded,
         out_of_scope: cov.out_of_scope,
         not_covered: cov.gaps,
         filed_originals: cov.filed_originals,
@@ -1808,6 +1822,23 @@ impl IndexTodo {
                 let _ = writeln!(s, "  ... {} more; --json for all", items.len() - LISTED);
             }
         };
+        if !self.not_recorded.is_empty() {
+            let _ = writeln!(
+                s,
+                "no reading record: {} entries; refresh with index_write (stat, read, write)",
+                self.not_recorded.len()
+            );
+            for p in self.not_recorded.iter().take(LISTED) {
+                let _ = writeln!(s, "  {}", one_line(p));
+            }
+            if self.not_recorded.len() > LISTED {
+                let _ = writeln!(
+                    s,
+                    "  ... {} more; --json for all",
+                    self.not_recorded.len() - LISTED
+                );
+            }
+        }
         list(
             &mut s,
             "orphans, entries whose file is gone (kept and shown as gone; remove an entry file by hand once its file will not come back)",

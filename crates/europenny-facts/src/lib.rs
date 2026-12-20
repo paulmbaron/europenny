@@ -26,6 +26,7 @@
 
 mod base;
 mod check;
+pub mod coverage;
 pub mod edit;
 mod hash;
 pub mod index;
@@ -41,6 +42,10 @@ mod yaml;
 pub use base::{
     CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
+};
+pub use coverage::{
+    ContentGap, Coverage, DeadlineCheck, DeadlineGap, Extent, PageClaim, READ_FIELD_HELP, ReadFrom,
+    ReadRecord,
 };
 pub use hash::{sha256_copy, sha256_file, sha256_hex};
 pub use index::{

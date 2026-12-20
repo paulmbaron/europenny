@@ -1,6 +1,6 @@
 # Silence means checked
 
-Status: design, 2026-12-18. Milestone C1. Serves principle 5 of `docs/VISION.md`, and 4. It follows an outside review of `main` that reproduced, with synthetic probes, a string of cases in which the tool reported more than it knew. Sources of the borrowed ideas are in `docs/PRIOR-ART.md`.
+Status: design, 2026-12-18. Milestone C1. Built 2026-12-20: step 1 below (the `read` field, PDF page counting, the four answers and the scope line for `search`, `deadlines`, the card, the overview, the digest and `facts deadlines`; field rules in `docs/SCHEMA.md`, "Reading record"). Steps 2 to 4 (bank) are open. Serves principle 5 of `docs/VISION.md`, and 4. It follows an outside review of `main` that reproduced, with synthetic probes, a string of cases in which the tool reported more than it knew. Sources of the borrowed ideas are in `docs/PRIOR-ART.md`.
 
 ## The fault this milestone removes
 A valid schema, a matching hash, a booking somewhere, an acknowledged finding and a folder entry each establish something. Each was given a stronger meaning elsewhere: an entry with a matching hash was read as "everything in the file is known", a digest without findings as "nothing is wrong" although the bank data had ended three months earlier, an acknowledgement as "this account is closed". The repair is not a set of patches. It is one rule applied everywhere: an answer carries the extent of what it rests on.
@@ -17,6 +17,17 @@ Every tool that can come back empty distinguishes:
 
 A list or search result ends with a scope line: what was searched, what was out of scope, how much more exists. An empty result is never bare.
 
+### Precedence
+When several answers apply to an empty result, the first that applies is given, on every surface (`search`, `deadlines`, the subject card, the overview, the digest):
+
+1. **not covered**, when nothing at all in scope holds data (an area folder with no sheet and no entry);
+2. **unknown**, when a value in scope is stored as `unknown`;
+3. **not read**, when a source in scope was read in part, is a pointer, was not read for deadlines, or has no reading record (written before reading was recorded);
+4. **not covered**, when anything in scope cannot be vouched for: files not indexed yet, entries stale or whose file is gone, files the walk could not observe, an index or a coverage walk that could not be read. One function gives this list for every surface, counted per area in the scope line;
+5. **not found**, only when none of these applies.
+
+An area or subject that does not exist is none of the four: the answer is `no such area` or `no such subject`, with the closest names (JSON `closest`). Areas match in any case; an area folder that exists but holds no data is `not covered`.
+
 ## Reading coverage
 Sheets and index entries record how much of their source was read. It is a field, not a remark in a summary.
 
@@ -26,11 +37,13 @@ read:
   parts: "pages 1-10 of 15"   # for partial: what was read
   deadlines: checked      # checked, not_checked: was the source read for dates and deadlines
 ```
-- The existing `pages_seen` of a sheet is read as this field. A draft without `read` is refused.
+- The existing `pages_seen` of a sheet is read as this field, strictly (`docs/SCHEMA.md`, "Reading record"). A stored sheet or entry with neither counts as not read and is never rewritten on its own; `index todo` lists such entries ("no reading record: N entries; refresh with index_write (stat, read, write)"). A draft without `read` is refused; a sheet is `full` or `partial`, never `pointer`.
 - A folder entry is `pointer` for the files it covers unless it says otherwise; its deadlines are never taken as complete.
-- An entry at the limit of 30 deadlines or 60 facts must say whether more exist (`more: true`); the check asks.
+- An entry at the limit of 30 deadlines or 60 facts must say whether more exist (`more: true`); the check asks. `more: false` is the reader's statement and shown as such; on a partial or pointer read of a file whose pages the tool counted it is refused.
 - `deadlines`, `overview` and the cards count what stands behind them: "3 due in 30 days; 2 sources read in part, 14 files indexed as pointers only: their deadlines are not known".
-- For a PDF the tool can count the pages; a claim of `full` on fewer pages seen than the file has is refused.
+- For a PDF the tool can count the pages; `full` must name every page (an all-phrase, or pages 1 to N) or it is refused, and without page information on a file of more than one page the check asks for it. One document inside a merged scan is `partial` with its pages. The counter gives a number only when it read every object it needed (`crates/europenny-intake/src/pdf.rs`); a count it cannot determine is a note, never a guess; photos are not counted.
+- `deadlines` without an area answers the counts per area and asks for an area or `all_areas`; the overview shows the counts per area and only the one nearest deadline.
+- The digest and `europenny facts deadlines` take every area from the same deadline list as `deadlines` (sheets and index entries) and end with its scope line.
 
 ## Bank: coverage is proven, per account and per payment
 Borrowed from plain-text accounting (balance assertions) and from reconciliation in desktop accounting software.
@@ -60,7 +73,7 @@ Borrowed from plain-text accounting (balance assertions) and from reconciliation
 An approval covers exactly what was shown: the items listed, each bound to a content hash, and nothing that was cut from the list. This is fixed for bulk review in the safety milestone; the same rule holds for every later bulk step.
 
 ## Acceptance
-The outside review's probes, turned into tests that assert the safe result: rent on an account whose export ended early; one extra payment and two gaps; an uncertain warning answered before the import that confirms it; two gaps of which the newer is answered; a stale account answered with "will import later"; nine transfers ending in September asked about in December; a sheet read one page of five. Plus: each of the four answers reachable and distinct in text and JSON for search, deadlines, the card and the overview.
+The outside review's probes, turned into tests that assert the safe result: rent on an account whose export ended early; one extra payment and two gaps; an uncertain warning answered before the import that confirms it; two gaps of which the newer is answered; a stale account answered with "will import later"; nine transfers ending in September asked about in December; a sheet read one page of five. Plus: each of the four answers reachable and distinct in text and JSON for search, deadlines, the card and the overview, and the precedence above tested on each of them.
 
 ## Order of work
 1. Reading coverage on sheets and entries, and the scope line on every empty or capped answer.
