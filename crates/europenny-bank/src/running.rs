@@ -102,7 +102,7 @@ pub fn check_running_balance(
             breaks: Vec::new(),
             break_count: 0,
             stretches: Vec::new(),
-            note: "the profile declares no row order (order = \"oldest_first\" or \"newest_first\"): the running balance is not checked".to_string(),
+            note: "the profile declares no row order (order = \"oldest_first\" or \"newest_first\"): the running balance is not checked row by row; each day's closing balance still anchors the proof, its rows ordered by the balance chain".to_string(),
         });
     };
     let (checked, breaks, stretches) = walk(rows, order);

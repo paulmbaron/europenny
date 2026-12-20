@@ -17,7 +17,9 @@ europenny bank import <export.csv> --profile <name> --db <store.db>
 europenny bank recurring --db <store.db>
 europenny bank findings --db <store.db>
 europenny bank counterparty <text> --db <store.db>
-europenny bank ack <finding-id> --db <store.db> --note "dealt with"
+europenny bank answer <finding-id> <seen|explained|skip_once|not_applicable> --db <store.db> [--words "<what the person said>"]
+europenny bank close-account <last-4> --from YYYY-MM-DD --words "<what the person said>" --db <store.db>
+europenny bank reopen-account <last-4> --words "<what the person said>" --db <store.db>
 
 europenny intake list --data <data-dir>
 europenny intake suggest --data <data-dir> --counterparty "<sender>" [--ref <number>] [--db <store.db>]

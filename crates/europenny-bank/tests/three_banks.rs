@@ -5,8 +5,8 @@
 use std::path::PathBuf;
 
 use europenny_bank::{
-    Balance, Date, FindingsConfig, Firmness, Profile, Store, check_profile, data_horizon_with,
-    detect_series, findings_with, parse_csv, parse_statement_draft, probe,
+    Balance, Date, FindingsConfig, Firmness, Profile, Store, assess, check_profile, detect_series,
+    parse_csv, parse_statement_draft, probe,
 };
 
 fn fixtures() -> PathBuf {
@@ -191,22 +191,33 @@ fn statements_and_exports_of_one_account_are_one_set_of_bookings() {
             ),
         ]
     );
-    // The findings see the December period as not balance-checked.
+    // The findings see the December period as unproven.
     let txns = store.transactions(None, None).unwrap();
     let detection = detect_series(&txns);
     let as_of = Date::parse_iso("2026-12-18").unwrap();
     let cfg = FindingsConfig::default();
-    let h = data_horizon_with(&txns, &detection, as_of, &cfg, &[], &periods);
+    let cov = store.coverage_view().unwrap();
+    let a = assess(
+        &txns,
+        &detection,
+        as_of,
+        &cfg,
+        Some(&cov),
+        &store.answers().unwrap(),
+    );
+    let h = &a.horizon;
     assert_eq!(
         h.data_ends,
         Some(Date::parse_iso("2026-11-30").unwrap()),
         "{h:#?}"
     );
     assert!(
-        h.line().unwrap_or_default().contains("Not balance-checked"),
+        h.line()
+            .unwrap_or_default()
+            .contains("Not proven or exported"),
         "{h:#?}"
     );
-    let list = findings_with(&txns, &detection, as_of, &cfg, &[], &periods);
+    let list = &a.findings;
     assert!(
         list.iter().all(|f| !f.message.contains("0099887766")),
         "{list:#?}"

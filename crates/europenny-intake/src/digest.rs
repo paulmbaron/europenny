@@ -4,7 +4,8 @@
 //! "Needs you" is the current state (open conflicts, unreviewed sheets with
 //! warnings, originals that could not be read or filed, leftovers of an
 //! interrupted write or pull, deadlines overdue or due within 14 days, bank
-//! findings at warning or alert); it shows until it is settled. "Filed" comes
+//! findings at warning or alert, and where the bank data ends when expected
+//! payments since cannot be checked); it shows until it is settled. "Filed" comes
 //! from the run log: the sheets written since the marker, which only
 //! [`mark_read`] advances.
 
@@ -787,13 +788,16 @@ fn unlogged_decisions(
     out
 }
 
-/// Make the digest. `bank` are the bank findings as of `as_of` (empty when
-/// there is no store); those at warning or alert that are neither
-/// acknowledged nor historic need the person.
+/// Make the digest. `bank` is the bank assessment as of `as_of` (`None`
+/// when there is no store): its findings at warning or alert that are new
+/// (current and not answered, or open again after a change) need the
+/// person, and its horizon line (where the data ends and how many expected
+/// payments cannot be checked) is shown whenever it has one, answered or
+/// not: silence would read as checked.
 pub fn digest(
     cfg: &IntakeConfig,
     opts: &DigestOptions,
-    bank: &[europenny_bank::Finding],
+    bank: Option<&europenny_bank::Assessment>,
 ) -> Result<Digest, IntakeError> {
     let root = cfg.require_data()?;
     let base = cfg.load_base()?;
@@ -923,22 +927,28 @@ pub fn digest(
         })
         .collect();
 
-    let bank_lines: Vec<String> = bank
+    let mut bank_lines: Vec<String> = bank
+        .map(|a| a.findings.as_slice())
+        .unwrap_or_default()
         .iter()
-        .filter(|f| {
-            f.severity >= europenny_bank::Severity::Warning
-                && f.acknowledged.is_none()
-                && !f.historic
-        })
+        .filter(|f| f.severity >= europenny_bank::Severity::Warning && f.is_new())
         .map(|f| {
+            let changed = f
+                .changed
+                .as_deref()
+                .map(|c| format!(" ({c})"))
+                .unwrap_or_default();
             one_line(&format!(
-                "{} {}: {}",
+                "{} {}: {}{changed}",
                 f.severity.as_str(),
                 f.id.get(..8).unwrap_or(&f.id),
                 f.message
             ))
         })
         .collect();
+    if let Some(line) = bank.and_then(|a| a.horizon.line()) {
+        bank_lines.insert(0, one_line(&line));
+    }
 
     let needs_you: Vec<Section> = [
         section("conflicts", conflicts),
@@ -1342,7 +1352,7 @@ pub(crate) mod tests {
     fn bulk_review_and_mark_read_act_only_up_to_the_digest_seen() {
         let (data, _drop, cfg) = scenario();
         let root = data.path();
-        let seen = digest(&cfg, &opts(), &[]).unwrap();
+        let seen = digest(&cfg, &opts(), None).unwrap();
         let text = seen.render_text();
         assert!(
             text.contains(&format!(
@@ -1355,7 +1365,7 @@ pub(crate) mod tests {
         assert_eq!(json["read_until"], seen.read_until.as_str());
         assert_eq!(json["covers_filed"], 3);
         file_late(&cfg);
-        let newer = digest(&cfg, &opts(), &[]).unwrap();
+        let newer = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(newer.covers_filed, 4);
         assert!(position(&newer.read_until) > position(&seen.read_until));
         // The bulk review with the first digest's cut-off: TV is reviewed,
@@ -1378,7 +1388,7 @@ pub(crate) mod tests {
         let marked = mark_read(&cfg, &seen.read_until).unwrap();
         assert!(digest_read_until(cfg.require_data().unwrap()).is_some());
         assert_eq!(marked.filed, 3);
-        let next = digest(&cfg, &opts(), &[]).unwrap();
+        let next = digest(&cfg, &opts(), None).unwrap();
         let ids: Vec<&str> = next.filed.iter().map(|f| f.id.as_str()).collect();
         assert_eq!(ids, [LATE], "{}", next.render_text());
         assert_eq!(next.covers_filed, 1);
@@ -1447,7 +1457,7 @@ pub(crate) mod tests {
     fn acceptance_pull_write_digest_review_mark_read() {
         let (data, _drop, cfg) = scenario();
         let root = data.path();
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         let text = g.render_text();
         println!(
             "--- digest ({} characters) ---\n{text}--- end ---",
@@ -1516,7 +1526,7 @@ pub(crate) mod tests {
         assert_eq!(marked.read_until, g.read_until);
         assert_eq!(marked.filed, 3);
         assert!(marked.warnings.is_empty());
-        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        let g2 = digest(&cfg, &opts(), None).unwrap();
         let text2 = g2.render_text();
         println!(
             "--- after mark_read ({} characters) ---\n{text2}--- end ---",
@@ -1543,7 +1553,7 @@ pub(crate) mod tests {
                 since: Since::Date(d("2020-01-01")),
                 as_of: d(TODAY),
             },
-            &[],
+            None,
         )
         .unwrap();
         assert_eq!(g3.filed.len(), 3);
@@ -1560,7 +1570,7 @@ pub(crate) mod tests {
         // A leftover of an interrupted pull.
         std::fs::create_dir(root.join("eingang/.europenny-pull-x")).unwrap();
         std::fs::write(root.join("eingang/.europenny-pull-x/odd"), "x").unwrap();
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         let text = g.render_text();
         assert!(
             sec(&g, "originals not read or filed").unwrap().lines[0]
@@ -1605,7 +1615,7 @@ pub(crate) mod tests {
         let tv = crate::review::find_sheet(&base, TV).unwrap();
         let original = root.join(&tv.originals[0].file);
         let bytes = std::fs::read(&original).unwrap();
-        let g0 = digest(&cfg, &opts(), &[]).unwrap();
+        let g0 = digest(&cfg, &opts(), None).unwrap();
         let review = |until: &str| crate::review::review_all_clean(&cfg, d(TODAY), until).unwrap();
         let why = |b: &crate::review::BulkReview| {
             b.skipped
@@ -1624,7 +1634,7 @@ pub(crate) mod tests {
         assert!(why(&b).contains("is missing"), "{}", why(&b));
         std::fs::write(&original, &bytes).unwrap();
         // The digest was read: its sheets are older now and left alone.
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         mark_read(&cfg, &g.read_until).unwrap();
         let b = review(&g.read_until);
         assert!(b.reviewed.is_empty() && b.skipped.is_empty(), "{b:?}");
@@ -1648,7 +1658,7 @@ pub(crate) mod tests {
         put(&root.join("eingang/unlesbar.pdf"), b"%PDF smudged");
         crate::journal::note_inbox_file(&cfg, "eingang/unlesbar.pdf", "page 2 is unreadable")
             .unwrap();
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         let end = position(&g.read_until);
         assert!(end > 0);
         mark_read(&cfg, &g.read_until).unwrap();
@@ -1662,7 +1672,7 @@ pub(crate) mod tests {
             .collect();
         damaged.extend_from_slice(&bytes[end..]);
         std::fs::write(&p, damaged).unwrap();
-        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        let g2 = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(g2.journal_unreadable, 0, "{}", g2.render_text());
         assert!(g2.filed.is_empty());
         // The note is still open: the file is still in the inbox.
@@ -1676,7 +1686,7 @@ pub(crate) mod tests {
             since: Since::Date(d("2020-01-01")),
             as_of: d(TODAY),
         };
-        assert!(digest(&cfg, &all, &[]).unwrap().journal_unreadable > 0);
+        assert!(digest(&cfg, &all, None).unwrap().journal_unreadable > 0);
         // JSON gets the caps of the text.
         let mut big = g2.clone();
         big.needs_you.push(Section {
@@ -1701,7 +1711,7 @@ pub(crate) mod tests {
     fn a_record_whose_log_line_was_lost_is_listed_from_the_records() {
         let (data, _drop, cfg) = scenario();
         let root = data.path();
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         mark_read(&cfg, &g.read_until).unwrap();
         let block = |id: &str, by: &str, recorded: &str| {
             format!(
@@ -1718,7 +1728,7 @@ pub(crate) mod tests {
             ),
         )
         .unwrap();
-        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        let g2 = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(g2.decisions_total, 1, "{g2:?}");
         assert!(g2.decisions[0].starts_with("recorded d-00000000aa wohnen/stay: \"Wir bleiben noch ein Jahr hier.\" (2026-12-10, session s-x) after the sentence \"Lange ueberlegt.\""), "{g2:?}");
         assert!(g2.decisions[0].contains("its run log line is missing"));
@@ -1735,7 +1745,7 @@ pub(crate) mod tests {
                 .is_none()
             );
         }
-        let g3 = digest(&cfg, &opts(), &[]).unwrap();
+        let g3 = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(g3.decisions, ["recorded d-00000000aa from the log"]);
     }
 
@@ -1743,7 +1753,7 @@ pub(crate) mod tests {
     fn decision_changes_are_listed_until_read() {
         let (data, _drop, cfg) = scenario();
         let root = data.path();
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         mark_read(&cfg, &g.read_until).unwrap();
         {
             let lock = crate::journal::JournalLock::acquire(root).unwrap();
@@ -1765,7 +1775,7 @@ pub(crate) mod tests {
                 .detail("recorded d-y auto/lease: summary: Keeps the car.");
             assert!(lock.note(&un).is_none());
         }
-        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        let g2 = digest(&cfg, &opts(), None).unwrap();
         assert!(!g2.is_quiet());
         assert_eq!(g2.decisions_total, 2);
         assert!(g2.decisions[0].starts_with("superseded d-0"), "{g2:?}");
@@ -1778,7 +1788,7 @@ pub(crate) mod tests {
             "{text}"
         );
         mark_read(&cfg, &g2.read_until).unwrap();
-        let g3 = digest(&cfg, &opts(), &[]).unwrap();
+        let g3 = digest(&cfg, &opts(), None).unwrap();
         assert!(g3.decisions.is_empty() && g3.decisions_total == 0);
         assert!(g3.unattended_decisions.is_empty());
         assert!(!g3.render_text().contains("decisions from sessions"));
@@ -1842,7 +1852,7 @@ pub(crate) mod tests {
                 assert!(lock.note(&e).is_none());
             }
         }
-        let g = digest(&cfg, &opts(), &[]).unwrap();
+        let g = digest(&cfg, &opts(), None).unwrap();
         assert_eq!(g.events.len(), EVENT_LIST_CAP);
         assert_eq!(g.event_totals.get("new"), Some(&22));
         let text = g.render_text();
@@ -1852,7 +1862,7 @@ pub(crate) mod tests {
         );
         mark_read(&cfg, &g.read_until).unwrap();
         assert_eq!(digest_unseen(root, "new").unwrap(), ["p-20", "p-21"]);
-        let g2 = digest(&cfg, &opts(), &[]).unwrap();
+        let g2 = digest(&cfg, &opts(), None).unwrap();
         assert!(
             g2.render_text()
                 .contains("new projects (2):\n  - Project 20\n  - Project 21")
@@ -1877,7 +1887,7 @@ fn bulk_review_approves_only_what_the_digest_showed() {
             since: Since::Last,
             as_of: d(TODAY),
         },
-        &[],
+        None,
     )
     .unwrap();
     assert_eq!(seen.read_until.split('-').count(), 5, "{}", seen.read_until);
@@ -1929,7 +1939,7 @@ fn a_cut_list_binds_only_its_shown_sheets() {
             since: Since::Last,
             as_of: d(TODAY),
         },
-        &[],
+        None,
     )
     .unwrap();
     assert!(full.covers_filed >= 2, "{}", full.covers_filed);

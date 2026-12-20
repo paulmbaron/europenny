@@ -152,11 +152,18 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    // The 34 of sessions and projects and the 6 bank tools offered; 5 are
-    // held back.
-    assert_eq!(names.len(), 40, "{names:?}");
+    // The 35 of sessions, projects and answers and the 6 bank tools
+    // offered; 5 are held back.
+    assert_eq!(names.len(), 41, "{names:?}");
     assert!(!names.contains(&"bookings_write"));
-    for want in ["overview", "subject", "findings", "search", "ack_finding"] {
+    for want in [
+        "overview",
+        "subject",
+        "findings",
+        "search",
+        "finding_state",
+        "account_closed",
+    ] {
         assert!(names.contains(&want), "{names:?}");
     }
 
@@ -409,7 +416,8 @@ fn read_only_server_hides_and_refuses_writing_tools() {
         "held_accept",
         "sheet_write",
         "sheet_review",
-        "ack_finding",
+        "finding_state",
+        "account_closed",
         "inbox_pull",
         "inbox_note",
         "profile_write",

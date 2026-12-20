@@ -93,20 +93,20 @@ fn tools_answer_quickly_on_a_large_store() {
             "{tool}: {first:?} {repeat:?}"
         );
     }
-    // An acknowledgement clears the cache: the next call loads again.
+    // An answer clears the cache: the next call loads again.
     let server = EuropennyServer::new(settings());
     let (_, list) = timed(&server, "findings", &args(json!({"format": "json"})));
     let list: Value = serde_json::from_str(&list).unwrap();
     if let Some(id) = list["findings"][0]["id"].as_str() {
         let (ack, _) = timed(
             &server,
-            "ack_finding",
-            &args(json!({"id": id, "note": "synthetic"})),
+            "finding_state",
+            &args(json!({"id": id, "state": "seen"})),
         );
         let (after, _) = timed(&server, "findings", &args(json!({})));
         let (again, _) = timed(&server, "findings", &args(json!({})));
         eprintln!(
-            "ack_finding   {:>7.3} s; findings after it {:>7.3} s, then {:>7.3} s",
+            "finding_state   {:>7.3} s; findings after it {:>7.3} s, then {:>7.3} s",
             ack.as_secs_f64(),
             after.as_secs_f64(),
             again.as_secs_f64()

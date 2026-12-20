@@ -15,6 +15,7 @@
 use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
+use europenny_bank::ids::mark;
 use europenny_bank::{
     Balance, BankError, BankStatus, BookingCandidate, BookingDetail, CsvDryRun, Date,
     EUROPENNY_DIR, HeldAccepted, Probe, Profile, ProfileCheck, ProfileOutcome, ReadCounts,
@@ -175,7 +176,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "bank_status",
-            description: "What the bank store holds, per account (numbers masked): the periods covered and how firmly (balance_checked, export, not_balance_checked; legacy for old imports), where the data ends, held export rows, bookings the person retired, the statements stored. With booking: one booking and all its sources. Writes nothing.",
+            description: "What the bank store holds, per account (numbers masked): per stretch of days what is known (proven: between bank balances that add up over the stored bookings; exported; unproven; legacy; gap) and the intervals whose balances do not add up, where the data ends, held export rows, bookings the person retired, the statements stored. With booking: one booking and all its sources. Writes nothing.",
             input_schema: schema(
                 json!({"booking": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "A booking id: show it with its sources."}}),
                 &[],
@@ -892,7 +893,7 @@ fn balance_line(b: &Balance) -> String {
 fn candidate_line(k: &BookingCandidate) -> String {
     format!(
         "{} {} {} {} | {} (from {})",
-        k.id,
+        mark(&k.id),
         k.date,
         money(k.amount_minor),
         short(&k.counterparty, 40),
@@ -935,7 +936,7 @@ pub fn render_statement_check(c: &StatementCheck) -> String {
             s,
             "  booking {} is stored as {} (from {})",
             k.n,
-            k.id.get(..12).unwrap_or(&k.id),
+            mark(&k.id),
             one_line(&k.source_file)
         );
     }
@@ -1101,7 +1102,7 @@ fn attended<T>(
 fn retired_line(r: &RetiredBooking) -> String {
     format!(
         "{} {} {} {} {}: {} (retired {})",
-        r.id,
+        mark(&r.id),
         one_line(&r.account_shown),
         r.date,
         money(r.amount_minor),
@@ -1164,7 +1165,7 @@ pub(crate) fn booking_restore(ctx: &Ctx<'_>, a: RestoreArgs) -> Result<String, S
         Format::Text => {
             let mut s = format!(
                 "restored {} {} {}; it counts again\n",
-                r.id,
+                mark(&r.id),
                 r.date,
                 money(r.amount_minor)
             );
@@ -1199,7 +1200,7 @@ pub(crate) fn held_accept(ctx: &Ctx<'_>, a: HeldAcceptArgs) -> Result<String, St
 
 /// An accepted held row as text, for the tool and `europenny bank accept-held`.
 pub fn render_accepted(r: &HeldAccepted, warnings: &[String]) -> String {
-    let mut s = format!("stored the held row as {}\n", r.transaction_id);
+    let mut s = format!("stored the held row as {}\n", mark(&r.transaction_id));
     for st in &r.proof_broken {
         let _ = writeln!(
             s,
@@ -1242,6 +1243,41 @@ pub(crate) fn bank_status(ctx: &Ctx<'_>, a: StatusArgs) -> Result<String, String
     }
 }
 
+/// The files behind a stretch: the sources of the coverage intervals that
+/// overlap it, as " (a.csv, b.pdf)"; empty when none (a gap, legacy).
+fn stretch_sources(a: &europenny_bank::AccountStatus, st: &europenny_bank::Stretch) -> String {
+    if st.basis == europenny_bank::Basis::Legacy {
+        let n: usize = a
+            .legacy_stretches
+            .iter()
+            .filter(|l| l.to >= st.from && l.from <= st.to)
+            .map(|l| l.bookings)
+            .sum();
+        return format!(
+            " ({n} booking{} imported before coverage was recorded)",
+            if n == 1 { "" } else { "s" }
+        );
+    }
+    let mut files: Vec<String> = Vec::new();
+    for c in a
+        .coverage
+        .iter()
+        .filter(|c| c.to >= st.from && c.from <= st.to)
+    {
+        for f in &c.sources {
+            let f = one_line(f);
+            if !files.contains(&f) {
+                files.push(f);
+            }
+        }
+    }
+    if files.is_empty() || st.basis == europenny_bank::Basis::Gap {
+        String::new()
+    } else {
+        format!(" ({})", files.join(", "))
+    }
+}
+
 /// The store's state per account as text, for the tool and `europenny bank status`.
 pub fn render_status(st: &BankStatus) -> String {
     let mut s = format!(
@@ -1266,50 +1302,26 @@ pub fn render_status(st: &BankStatus) -> String {
         if a.legacy {
             s.push_str("  legacy: imported before coverage was recorded; import the exports again to record it\n");
         }
-        // Every stretch in date order: coverage rows and the legacy ranges
-        // that hold bookings but no coverage row.
-        let mut lines: Vec<(Date, String)> = a
-            .coverage
-            .iter()
-            .map(|c| {
-                (
-                    c.from,
-                    format!(
-                        "  {} to {}: {}{} ({})",
-                        c.from,
-                        c.to,
-                        c.firmness.as_str(),
-                        if c.running_balance_consistent {
-                            ", running balance consistent in the export"
-                        } else {
-                            ""
-                        },
-                        c.sources
-                            .iter()
-                            .map(|x| one_line(x))
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    ),
-                )
-            })
-            .collect();
-        if !a.coverage.is_empty() {
-            lines.extend(a.legacy_stretches.iter().map(|l| {
-                (
-                    l.from,
-                    format!(
-                        "  {} to {}: legacy ({} booking{} imported before coverage was recorded)",
-                        l.from,
-                        l.to,
-                        l.bookings,
-                        if l.bookings == 1 { "" } else { "s" }
-                    ),
-                )
-            }));
+        if let Some(from) = a.closed_from {
+            let _ = writeln!(s, "  closed from {from} (the person's word)");
         }
-        lines.sort_by_key(|(d, _)| *d);
-        for (_, line) in lines {
-            let _ = writeln!(s, "{line}");
+        // Every stretch in date order, as the findings read it: proven
+        // (between anchors that close), exported, unproven, legacy, gap.
+        for st in &a.stretches {
+            let _ = writeln!(
+                s,
+                "  {} to {}: {}{}",
+                st.from,
+                st.to,
+                st.basis.as_str(),
+                stretch_sources(a, st)
+            );
+        }
+        for b in &a.broken {
+            let _ = writeln!(s, "  {}", one_line(&b.sentence()));
+        }
+        if a.anchors > 0 {
+            let _ = writeln!(s, "  {} balance anchor(s) stated by the bank", a.anchors);
         }
     }
     if !st.twins.is_empty() {
@@ -1351,7 +1363,8 @@ pub fn render_status(st: &BankStatus) -> String {
             one_line(&h.reason)
         );
         if !h.candidates.is_empty() {
-            let _ = writeln!(s, "  probably: {}", h.candidates.join(", "));
+            let ids: Vec<String> = h.candidates.iter().map(|c| mark(c)).collect();
+            let _ = writeln!(s, "  probably: {}", ids.join(", "));
         }
     }
     if !st.held.is_empty() {
@@ -1368,7 +1381,7 @@ pub fn render_status(st: &BankStatus) -> String {
 pub fn render_booking(d: &BookingDetail) -> String {
     let mut s = format!(
         "booking {} {}: {}{} {} {} {} | {} ({})\n",
-        d.id,
+        mark(&d.id),
         one_line(&d.account_shown),
         d.date,
         d.value_date
@@ -1800,7 +1813,7 @@ mod tests {
         assert_eq!(v["balance_checked"], false);
         // The findings say what the statement without balances cannot prove.
         let f = env.ok("findings", json!({"as_of": "2026-12-18"}));
-        assert!(f.contains("Not balance-checked"), "{f}");
+        assert!(f.contains("Not proven or exported"), "{f}");
         let ops = env.ops();
         assert_eq!(
             ops.iter().filter(|o| *o == "bookings_write").count(),
@@ -1844,8 +1857,18 @@ mod tests {
             status.contains("account Girokonto Musterbank Nord (ending 7766)"),
             "{status}"
         );
-        assert!(status.contains("balance_checked"), "{status}");
-        assert!(status.contains("not_balance_checked"), "{status}");
+        assert!(
+            status.contains("2026-10-01 to 2026-10-31: proven ("),
+            "{status}"
+        );
+        assert!(
+            status.contains("2026-11-01 to 2026-11-30: gap\n"),
+            "{status}"
+        );
+        assert!(
+            status.contains("2026-12-01 to 2026-12-15: unproven ("),
+            "{status}"
+        );
         let one = env.ok("bank_status", json!({"booking": proven}));
         assert!(
             one.contains("proven by the balance-checked statement"),
@@ -1871,14 +1894,18 @@ mod tests {
             "booking_retire",
             json!({"id": loose, "reason": "die Bank hat es storniert, sagt die Person"}),
         );
-        assert!(r.starts_with(&format!("retired {loose}")), "{r}");
+        // Shown as ten hex digits and the ordinal.
+        let shown = format!("{}-{}", &loose[..10], loose.rsplit('-').next().unwrap());
+        assert!(r.starts_with(&format!("retired {shown} ")), "{r}");
+        assert!(!r.contains(loose.as_str()), "{r}");
         let f = env.ok("findings", json!({"as_of": "2026-12-18"}));
         assert!(f.contains("1 booking(s) retired by the person"), "{f}");
         assert!(
             env.ok("bank_status", json!({}))
-                .contains(&format!("retired {loose}"))
+                .contains(&format!("retired {shown}"))
         );
-        let r = env.ok("booking_restore", json!({"id": loose}));
+        // A unique prefix is accepted.
+        let r = env.ok("booking_restore", json!({"id": &loose[..12]}));
         assert!(r.contains("it counts again"), "{r}");
         let e = env.err("held_accept", json!({"id": 99}));
         assert!(e.contains("nothing was changed: 99 is no held row"), "{e}");
@@ -1894,7 +1921,16 @@ mod tests {
             },
             &["w".to_string()],
         );
-        assert_eq!(s, "stored the held row as abc-0\nwarning: w\n");
+        // The id is marked as an id; shown as it is when the store does not
+        // hold it.
+        assert_eq!(
+            s,
+            format!("stored the held row as {}\nwarning: w\n", mark("abc-0"))
+        );
+        assert_eq!(
+            europenny_bank::ids::show(&s, &Default::default()),
+            "stored the held row as abc-0\nwarning: w\n"
+        );
         // Read-only and unattended servers show the status but change nothing.
         for profile in [ToolProfile::ReadOnly, ToolProfile::Unattended] {
             env.settings.profile = profile;
@@ -2084,12 +2120,12 @@ mod tests {
         }
         let m = migrate_entry(2, None);
         assert_eq!(m.op, "bank_migrate");
-        assert_eq!(m.detail.as_deref(), Some("bank store schema 2 to 3"));
+        assert_eq!(m.detail.as_deref(), Some("bank store schema 2 to 4"));
         let m = migrate_entry(2, Some(Path::new("x/europenny.db.v2.bak")));
         assert_eq!(
             m.detail.as_deref(),
             Some(
-                "bank store schema 2 to 3; the file before the upgrade is kept as europenny.db.v2.bak"
+                "bank store schema 2 to 4; the file before the upgrade is kept as europenny.db.v2.bak"
             )
         );
         assert!(migration_of(&Store::open_in_memory().unwrap()).is_none());
@@ -2137,6 +2173,26 @@ mod tests {
                     to: day("2026-10-20"),
                     bookings: 3,
                 }],
+                stretches: vec![
+                    europenny_bank::Stretch {
+                        from: day("2026-10-01"),
+                        to: day("2026-10-20"),
+                        basis: europenny_bank::Basis::Legacy,
+                    },
+                    europenny_bank::Stretch {
+                        from: day("2026-10-21"),
+                        to: day("2026-11-02"),
+                        basis: europenny_bank::Basis::Gap,
+                    },
+                    europenny_bank::Stretch {
+                        from: day("2026-11-03"),
+                        to: day("2026-11-08"),
+                        basis: europenny_bank::Basis::Exported,
+                    },
+                ],
+                broken: Vec::new(),
+                anchors: 0,
+                closed_from: None,
             }],
             held: Vec::new(),
             retired: Vec::new(),
@@ -2152,7 +2208,7 @@ mod tests {
         };
         let text = render_status(&st);
         assert!(
-            text.contains("  2026-10-01 to 2026-10-20: legacy (3 bookings imported before coverage was recorded)\n  2026-11-03 to 2026-11-08: export (nov.csv)\n"),
+            text.contains("  2026-10-01 to 2026-10-20: legacy (3 bookings imported before coverage was recorded)\n  2026-10-21 to 2026-11-02: gap\n  2026-11-03 to 2026-11-08: exported (nov.csv)\n"),
             "{text}"
         );
         assert!(text.contains("possible twins: 1\n  aa-0 (2026-11-05, -12.34, Shop Beispiel) may be an earlier pending form of bb-0"), "{text}");

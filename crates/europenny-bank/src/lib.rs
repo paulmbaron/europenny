@@ -31,12 +31,16 @@
 //! "as of" date for findings come from the caller.
 
 mod amount;
+pub mod anchors;
+pub mod answers;
+pub mod assess;
 pub mod coverage;
 mod csv_import;
 mod date;
 mod encoding;
 mod error;
 mod findings;
+pub mod ids;
 pub mod matching;
 mod model;
 mod normalize;
@@ -56,6 +60,15 @@ mod testutil;
 pub use amount::{
     AmountFormat, SignConvention, currency_minor_digits, format_amount, format_minor, parse_amount,
 };
+pub use anchors::{
+    AccountCoverage, Anchor, AnchorAt, AnchorSource, Basis, Coverage, ProofBooking, ProofInterval,
+    Shortfall, Stretch, account_stretches, coverage_from, csv_anchors, prove,
+};
+pub use answers::{Answer, Answered, FindingState, apply_answers, migration_notice, payment_key};
+pub use assess::{
+    AccountHorizon, Allocated, Assessment, ExpectedPayment, PaymentState, SeriesAssessment, assess,
+    basis_phrase,
+};
 pub use coverage::{
     CoverageInterval, CoverageRow, CoverageState, Firmness, coverage_on, coverage_state,
     merge_coverage,
@@ -69,8 +82,8 @@ pub use encoding::{Encoding, decode_single_byte};
 pub use error::{BankError, Result};
 pub use findings::{
     Acknowledgement, DataHorizon, Finding, FindingKind, FindingsConfig, PeriodNote, Severity,
-    UNCHECKED_LISTED, UncheckedPayment, UncheckedPeriod, apply_acknowledgements, data_horizon,
-    data_horizon_with, finding_id, findings, findings_with, masked_account, series_findings,
+    UNCHECKED_LISTED, UncheckedPayment, UncheckedPeriod, data_horizon, finding_id, findings,
+    masked_account,
 };
 pub use matching::{account_resembles, default_account_problem};
 pub use model::{Direction, ParsedRow, Transaction, TxKind};
@@ -105,9 +118,9 @@ pub use statement::{
     check_statement, parse_statement_draft, source_path_problem,
 };
 pub use store::{
-    AccountStatus, AccountTally, BankStatus, BookingDetail, BookingSource, DRY_RUN_COPY_LIMIT,
-    HeldAccepted, HeldRow, ImportRecord, ImportReport, LegacyStretch, Overlap, OverlapState,
-    ReadImport, RetiredBooking, SCHEMA_VERSION, StatementWritten, Store, Twin, backup_name,
-    broken_proof_text, copy_size_problem, held_class, held_line, legacy_stretches,
-    upgrade_note_text,
+    AccountClosure, AccountStatus, AccountTally, BankStatus, BookingDetail, BookingSource,
+    DRY_RUN_COPY_LIMIT, HeldAccepted, HeldRow, ImportRecord, ImportReport, LegacyStretch, Overlap,
+    OverlapState, ReadImport, RetiredBooking, SCHEMA_VERSION, StatementWritten, Store, Twin,
+    backup_name, broken_line, broken_proof_text, copy_size_problem, held_class, held_line,
+    legacy_stretches, upgrade_note_text,
 };

@@ -98,7 +98,8 @@ overlap:
 file lacks: nothing
 possible twins: none
 firmness:
-  export, account ending 7766, 2026-10-01 to 2026-10-20 (the last day may be partial)
+  exported, account ending 7766, 2026-10-01 to 2026-10-19
+  not counted, account ending 7766, 2026-10-20: the file's last day may be partial; it counts once a later source covers it
 notes: none
 outcome: stored
 ";
@@ -111,7 +112,7 @@ overlap: not applicable
 file lacks: nothing
 possible twins: not applicable
 firmness:
-  balance_checked, account ending 7766, 2026-10-01 to 2026-10-31
+  proven, account ending 7766, 2026-10-01 to 2026-10-31
 notes:
   account: a new account (no booking of it is stored yet)
 outcome: stored

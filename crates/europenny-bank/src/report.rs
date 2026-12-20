@@ -325,6 +325,7 @@ pub fn csv_report(
     }
     notes.extend(r.pairing_notes.iter().cloned());
     notes.extend(r.date_notes.iter().cloned());
+    notes.extend(r.anchor_notes.iter().cloned());
     for x in &r.held {
         notes.push(format!(
             "held, line {}, {} {}: {}",
@@ -361,7 +362,11 @@ pub fn csv_report(
             notes.push(format!("accepted by the person: {}", o.sentence()));
             notes.push(format!(
                 "check for twins: retire the one that is wrong; stored bookings without a matching row: {}",
-                o.missing_ids.join(", ")
+                o.missing_ids
+                    .iter()
+                    .map(|id| crate::ids::mark(id))
+                    .collect::<Vec<_>>()
+                    .join(", ")
             ));
         }
     }
@@ -608,13 +613,17 @@ pub fn statement_report(
     sha256: Option<&str>,
     dry_run: bool,
 ) -> SourceReport {
-    statement_report_of(
+    let mut r = statement_report_of(
         &w.check,
         Some((w.imported, w.already_stored)),
         file,
         sha256,
         dry_run,
-    )
+    );
+    if !w.firmness.is_empty() {
+        r.firmness = w.firmness.clone();
+    }
+    r
 }
 
 /// The report of a statement's booking list from its check alone (the
@@ -656,10 +665,12 @@ fn statement_report_of(
         notes.push(format!("account: {}", c.account_note));
     }
     notes.extend(c.warnings.iter().cloned());
+    // Without the store: what the statement alone shows. A written
+    // statement reports what the store proves after it.
     let firmness = if c.balance_checked() {
-        "balance_checked"
+        "proven"
     } else {
-        "not_balance_checked"
+        "unproven"
     };
     SourceReport {
         dry_run,

@@ -55,13 +55,18 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Row, params};
 use serde::Serialize;
 
+use crate::anchors::{
+    Anchor, AnchorAt, AnchorSource, Coverage, ProofBooking, ProofInterval, Stretch, coverage_from,
+    csv_anchors,
+};
+use crate::answers::{Answer, FindingState};
 use crate::coverage::{
     CoverageInterval, CoverageRow, CoverageState, Firmness, coverage_on, coverage_state,
     merge_coverage,
 };
 use crate::date::Date;
 use crate::error::{BankError, Result};
-use crate::findings::{Acknowledgement, Finding, UncheckedPeriod};
+use crate::findings::{Acknowledgement, Finding, Severity, UncheckedPeriod};
 use crate::matching::{
     BookingKey, NEAR_DAYS, Pairing, near, pair_by_date_and_amount, pair_carefully, same_account,
 };
@@ -225,10 +230,74 @@ const MIGRATIONS: &[(i64, &str, &str)] = &[
         raw_row, 'the first source, as kept before sources were recorded', imported_at
     FROM transactions;",
     ),
+    (
+        4,
+        "anchors",
+        "CREATE TABLE anchors (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        account       TEXT NOT NULL,
+        date          TEXT NOT NULL,
+        balance_minor INTEGER NOT NULL,
+        currency      TEXT NOT NULL,
+        at            TEXT NOT NULL,
+        by_value_date INTEGER NOT NULL DEFAULT 0,
+        source        TEXT NOT NULL,
+        source_file   TEXT NOT NULL,
+        source_row    TEXT NOT NULL,
+        statement_id  INTEGER REFERENCES statements (id),
+        import_id     INTEGER REFERENCES imports (id),
+        recorded_at   TEXT NOT NULL
+    );
+    CREATE INDEX anchors_account ON anchors (account);
+    CREATE TABLE finding_answers (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        finding_key   TEXT NOT NULL,
+        finding_id    TEXT NOT NULL,
+        series_id     TEXT,
+        kind          TEXT,
+        expected_date TEXT,
+        state         TEXT NOT NULL,
+        words         TEXT,
+        severity      TEXT,
+        outstanding   INTEGER,
+        payments      TEXT,
+        answered_at   TEXT NOT NULL,
+        migrated      INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX finding_answers_key ON finding_answers (finding_key);
+    CREATE TABLE account_closures (
+        id            INTEGER PRIMARY KEY AUTOINCREMENT,
+        account       TEXT NOT NULL,
+        closed_from   TEXT,
+        reopened      INTEGER NOT NULL DEFAULT 0,
+        words         TEXT NOT NULL,
+        recorded_at   TEXT NOT NULL
+    );
+    CREATE TABLE notices (
+        name          TEXT PRIMARY KEY,
+        shown_at      TEXT NOT NULL
+    );
+    INSERT INTO anchors (account, date, balance_minor, currency, at, by_value_date, source,
+        source_file, source_row, statement_id, import_id, recorded_at)
+    SELECT account, period_from, opening_minor, currency, 'start', COALESCE(balance_by = 'value_date', 0),
+        'statement', source_file, 'opening balance', id, NULL, written_at
+    FROM statements WHERE opening_minor IS NOT NULL;
+    INSERT INTO anchors (account, date, balance_minor, currency, at, by_value_date, source,
+        source_file, source_row, statement_id, import_id, recorded_at)
+    SELECT account, period_to, closing_minor, currency, 'end', COALESCE(balance_by = 'value_date', 0),
+        'statement', source_file, 'closing balance', id, NULL, written_at
+    FROM statements WHERE closing_minor IS NOT NULL;
+    INSERT INTO finding_answers (finding_key, finding_id, state, words, answered_at, migrated)
+    SELECT finding_id, substr(finding_id, 1, 16), 'seen', note, acknowledged_at, 1
+    FROM acknowledgements WHERE finding_id NOT LIKE 'keep-both:%';",
+    ),
 ];
 
 /// The schema version this build writes.
-pub const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
+
+/// The notice that acknowledgements were migrated as `seen`.
+const MIGRATION_NOTICE: &str = "migrated_acknowledgements";
 
 impl ImportReport {
     /// What the import found beyond its counts, one line each: late
@@ -268,12 +337,17 @@ impl ImportReport {
         }
         out.extend(self.pairing_notes.iter().cloned());
         out.extend(self.date_notes.iter().cloned());
+        out.extend(self.anchor_notes.iter().cloned());
         if self.mismatch_accepted {
             for o in self.overlaps.iter().filter(|o| o.disagrees()) {
                 out.push(format!("accepted by the person: {}", o.sentence()));
                 out.push(format!(
                     "check for twins: retire the one that is wrong; stored bookings without a matching row: {}",
-                    o.missing_ids.join(", ")
+                    o.missing_ids
+                        .iter()
+                        .map(|id| crate::ids::mark(id))
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 ));
             }
         }
@@ -347,6 +421,10 @@ pub struct ImportReport {
     /// format may have day and month swapped.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub date_notes: Vec<String>,
+    /// Days of a running balance that give no anchor: their balances chain
+    /// in neither row order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub anchor_notes: Vec<String>,
     /// Stored bookings the file lacks beside one it confirms: probably an
     /// earlier pending form, for the person to retire ([`Twin`]).
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -685,6 +763,9 @@ impl Store {
         if version >= 3 {
             check_schema_3_shape(&conn)?;
         }
+        if version >= 4 {
+            check_schema_4_shape(&conn)?;
+        }
         Ok(Some(Store {
             conn,
             version,
@@ -747,6 +828,11 @@ impl Store {
             });
         }
         let tx = conn.transaction()?;
+        // A store that records schema 3 must have its tables before a later
+        // migration builds on them.
+        if current >= 3 {
+            check_schema_3_shape(&tx)?;
+        }
         for (version, name, sql) in MIGRATIONS.iter().filter(|m| m.0 > current) {
             tx.execute_batch(sql)?;
             tx.execute(
@@ -758,6 +844,18 @@ impl Store {
             refresh_payee_norm(&tx)?;
         }
         check_schema_3_shape(&tx)?;
+        check_schema_4_shape(&tx)?;
+        // A writing command on a store that was already current: the
+        // migration notice has been there to read since the upgrade, and
+        // is recorded as shown (a read never records it).
+        if current == SCHEMA_VERSION {
+            tx.execute(
+                "INSERT OR IGNORE INTO notices (name, shown_at)
+                 SELECT ?1, datetime('now') WHERE EXISTS (
+                     SELECT 1 FROM finding_answers WHERE migrated = 1)",
+                params![MIGRATION_NOTICE],
+            )?;
+        }
         tx.commit()?;
         Ok(Store {
             conn,
@@ -779,6 +877,21 @@ impl Store {
     /// current store.
     pub fn upgrade_note(&self) -> Option<String> {
         (self.version < SCHEMA_VERSION).then(|| upgrade_note_text(self.version))
+    }
+
+    /// Whether the notice that acknowledgements were migrated as `seen`
+    /// was recorded as shown: by the first writing command after the
+    /// upgrade. Until then every read shows it ([`crate::Assessment`]'s
+    /// `notice`); false before schema 4.
+    pub fn migration_notice_shown(&self) -> Result<bool> {
+        if self.version < 4 {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM notices WHERE name = ?1)",
+            params![MIGRATION_NOTICE],
+            |r| r.get(0),
+        )?)
     }
 
     /// True when the store has the statement tables (schema 3 or later).
@@ -805,21 +918,127 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Acknowledge `finding` under its `ack_key` and remove any older
-    /// acknowledgement of the same finding (an earlier amount change of the
-    /// same series is stored under the id plus an older date).
-    pub fn acknowledge_finding(
+    /// Record the person's answer to `finding`: `seen`, `explained` (with
+    /// words), `skip_once` or `not_applicable`. `resolved_by_evidence` is
+    /// the tool's and refused, as is `explained` without words, and any
+    /// state but `seen` and `explained` on a `stale_account`. The answer
+    /// keeps the finding's severity and payments, so a later change opens
+    /// the finding again.
+    pub fn answer(
         &self,
         finding: &Finding,
-        note: Option<&str>,
+        state: FindingState,
+        words: Option<&str>,
         at: &str,
-    ) -> Result<()> {
-        for old in self.acknowledgements()? {
-            if old.finding_id.starts_with(&finding.id) && old.finding_id != finding.ack_key {
-                self.unacknowledge(&old.finding_id)?;
-            }
+    ) -> Result<Answer> {
+        if !FindingState::PERSON.contains(&state) {
+            return Err(BankError::Refused(format!(
+                "a person answers seen, explained, skip_once or not_applicable, not {}",
+                state.as_str()
+            )));
         }
-        self.acknowledge(&finding.ack_key, note, at)
+        if let Some(why) = state.refused_for(finding.kind) {
+            return Err(BankError::Refused(why));
+        }
+        let a = Answer::to(finding, state, words, at);
+        if state.needs_words() && a.words.is_none() {
+            return Err(BankError::Refused(
+                "explained needs the person's words; nothing was recorded".to_string(),
+            ));
+        }
+        self.conn.execute(
+            "INSERT INTO finding_answers (finding_key, finding_id, series_id, kind, expected_date,
+                 state, words, severity, outstanding, payments, answered_at, migrated)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)",
+            params![
+                a.finding_key,
+                a.finding_id,
+                a.series_id,
+                a.kind,
+                a.expected_date.map(|d| d.to_string()),
+                a.state.as_str(),
+                a.words,
+                a.severity.map(Severity::as_str),
+                a.outstanding.and_then(|n| i64::try_from(n).ok()),
+                a.payments.join(","),
+                a.answered_at,
+            ],
+        )?;
+        Ok(a)
+    }
+
+    /// Remove every answer to the finding `finding_id` (an answer given by
+    /// mistake); how many there were.
+    pub fn unanswer(&self, finding_id: &str) -> Result<usize> {
+        if self.version < 4 {
+            return Err(BankError::Refused(
+                "this store has no answers yet; a writing command upgrades it".to_string(),
+            ));
+        }
+        Ok(self.conn.execute(
+            "DELETE FROM finding_answers WHERE finding_id = ?1",
+            params![finding_id],
+        )?)
+    }
+
+    /// The person's answers, oldest first. A store before schema 4 reads
+    /// its acknowledgements as `seen` (keep-both decisions are no answers).
+    pub fn answers(&self) -> Result<Vec<Answer>> {
+        if self.version < 4 {
+            return Ok(self
+                .acknowledgements()?
+                .into_iter()
+                .filter(|a| !a.finding_id.starts_with("keep-both:"))
+                .map(|a| Answer::migrated(&a.finding_id, a.note, &a.acknowledged_at))
+                .collect());
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT finding_key, finding_id, series_id, kind, expected_date, state, words,
+                    severity, outstanding, payments, answered_at, migrated
+             FROM finding_answers ORDER BY id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, String>(10)?,
+                r.get::<_, i64>(11)?,
+            ))
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (key, id, series, kind, expected, state, words, severity, n, payments, at, m) =
+                row?;
+            out.push(Answer {
+                finding_key: key,
+                finding_id: id,
+                series_id: series.unwrap_or_default(),
+                kind: kind.unwrap_or_default(),
+                expected_date: expected.and_then(|d| Date::parse_iso(&d).ok()),
+                state: FindingState::parse(&state)
+                    .ok_or_else(|| BankError::Corrupt(format!("answer state {state:?}")))?,
+                words,
+                severity: severity.as_deref().and_then(Severity::parse),
+                outstanding: n.and_then(|n| usize::try_from(n).ok()),
+                payments: payments
+                    .unwrap_or_default()
+                    .split(',')
+                    .filter(|p| !p.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                answered_at: at,
+                migrated: m != 0,
+            });
+        }
+        Ok(out)
     }
 
     /// Recorded imports, oldest first (by import time, then insertion order).
@@ -1251,15 +1470,13 @@ impl Store {
             }
         }
         let name = profile.map(|p| p.name.as_str());
-        for (account, from, to) in account_spans(rows) {
-            report.firmness.push(format!(
-                "export, account {}, {from} to {to} (the last day may be partial)",
-                crate::findings::masked_account(&account)
-            ));
+        let spans = account_spans(rows);
+        for (account, from, to) in &spans {
+            let (account, from, to) = (account.as_str(), *from, *to);
             record_coverage(
                 &tx,
                 &NewCoverage {
-                    account: &account,
+                    account,
                     from,
                     to,
                     firmness: Firmness::Export,
@@ -1279,10 +1496,6 @@ impl Store {
         if let Some(rb) = &report.running_balance {
             for s in &rb.stretches {
                 if let Some((from, to)) = s.proven_days() {
-                    report.firmness.push(format!(
-                        "export with a consistent running balance, account {}, {from} to {to}",
-                        crate::findings::masked_account(&s.account)
-                    ));
                     record_coverage(
                         &tx,
                         &NewCoverage {
@@ -1302,6 +1515,15 @@ impl Store {
                 }
             }
         }
+        // Each day boundary of a running balance, in the order its chain
+        // gives, is an anchor; the firmness field then reads what the store
+        // can prove over the file's range, after this import.
+        let found = csv_anchors(rows, profile.and_then(|p| p.order), source_file);
+        for a in &found.anchors {
+            record_anchor(&tx, a, None, Some(import_id), imported_at)?;
+        }
+        report.anchor_notes = found.notes;
+        report.firmness = firmness_lines(&coverage_view_of(&tx, SCHEMA_VERSION)?, &spans);
         // A stored booking the file lacks beside one it confirms: probably
         // an earlier pending form of it, for the person to retire.
         let confirmed: Vec<&str> = ids.iter().flatten().map(String::as_str).collect();
@@ -1342,6 +1564,8 @@ impl Store {
     /// (as an acknowledgement under `keep-both:<a>:<b>`, the ids in order);
     /// nothing is retired or changed.
     pub fn keep_both(&self, a: &str, b: &str, at: &str) -> Result<String> {
+        let (ra, rb) = (self.resolve_booking(a)?, self.resolve_booking(b)?);
+        let (a, b) = (ra.as_str(), rb.as_str());
         let live = stored_bookings(&self.conn, false, self.has_statements())?;
         for id in [a, b] {
             if !live.iter().any(|s| s.id == id) {
@@ -1374,7 +1598,83 @@ impl Store {
         if !self.has_statements() {
             return Ok(Vec::new());
         }
-        let mut stmt = self.conn.prepare(
+        coverage_rows_of(&self.conn)
+    }
+
+    /// Every anchor, oldest first ([`crate::anchors`]); none before schema 4.
+    pub fn anchors(&self) -> Result<Vec<Anchor>> {
+        if self.version < 4 {
+            return Ok(Vec::new());
+        }
+        anchors_of(&self.conn)
+    }
+
+    /// The coverage of every account as stretches (proven, exported,
+    /// unproven, legacy, gap), with the intervals between anchors that do
+    /// not close and the accounts the person closed: what every assessment
+    /// of expected payments rests on. Computed from the anchors and the
+    /// live bookings each time, so it follows every retirement, accepted
+    /// held row and late booking. A store older than schema 4 reads
+    /// without anchors (nothing proven).
+    pub fn coverage_view(&self) -> Result<Coverage> {
+        coverage_view_of(&self.conn, self.version)
+    }
+}
+
+/// [`Store::coverage_view`] on a connection of a store at `version`.
+fn coverage_view_of(conn: &Connection, version: i64) -> Result<Coverage> {
+    let rows = if version >= 3 {
+        coverage_rows_of(conn)?
+    } else {
+        Vec::new()
+    };
+    let anchors = if version >= 4 {
+        anchors_of(conn)?
+    } else {
+        Vec::new()
+    };
+    let bookings = proof_bookings_of(conn, version >= 3)?;
+    let names = account_names_of(conn, version >= 3)?;
+    let closures = if version >= 4 {
+        closures_holding(closures_of(conn)?)
+    } else {
+        Vec::new()
+    };
+    Ok(coverage_from(&rows, &anchors, &bookings, &names, &closures))
+}
+
+/// Every account of a live booking with the first display name it carries.
+fn account_names_of(conn: &Connection, current: bool) -> Result<Vec<(String, Option<String>)>> {
+    let live = if current {
+        "retired_at IS NULL"
+    } else {
+        "1 = 1"
+    };
+    let mut stmt = conn.prepare(&format!(
+        "SELECT account, account_name FROM transactions WHERE {live} ORDER BY booking_date, id"
+    ))?;
+    let rows = stmt.query_map([], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+    })?;
+    let mut out: Vec<(String, Option<String>)> = Vec::new();
+    for row in rows {
+        let (account, name) = row?;
+        match out.iter_mut().find(|(a, _)| *a == account) {
+            Some((_, n)) => {
+                if n.is_none() {
+                    *n = name.filter(|x| !x.trim().is_empty());
+                }
+            }
+            None => out.push((account, name.filter(|x| !x.trim().is_empty()))),
+        }
+    }
+    Ok(out)
+}
+
+/// Every coverage row, in order of recording.
+fn coverage_rows_of(conn: &Connection) -> Result<Vec<CoverageRow>> {
+    {
+        let mut stmt = conn.prepare(
             "SELECT id, account, period_from, period_to, firmness, source_file, profile,
                     statement_id, import_id, recorded_at, last_day_partial,
                     running_balance_consistent
@@ -1427,7 +1727,9 @@ impl Store {
         }
         Ok(out)
     }
+}
 
+impl Store {
     /// The covered periods of `account`, merged ([`merge_coverage`]):
     /// disjoint intervals with the firmest source over each, oldest first.
     pub fn coverage(&self, account: &str) -> Result<Vec<CoverageInterval>> {
@@ -1625,11 +1927,16 @@ impl Store {
                     && (s.balance_checked || !balance_checked)
             })
         {
+            let firmness = firmness_lines(
+                &coverage_view_of(&tx, SCHEMA_VERSION)?,
+                &[(check.account.clone(), draft.from, draft.to)],
+            );
             return Ok(StatementWritten {
                 statement_id: same.id,
                 imported: 0,
                 already_stored: draft.bookings.len(),
                 balance_checked: same.balance_checked,
+                firmness,
                 check,
             });
         }
@@ -1738,15 +2045,56 @@ impl Store {
             },
             written_at,
         )?;
+        // The printed balances are anchors: the store proves the period as
+        // long as its live bookings close between them.
+        for (balance, day, at, row) in [
+            (
+                draft.opening_minor,
+                draft.from,
+                AnchorAt::Start,
+                "opening balance",
+            ),
+            (
+                draft.closing_minor,
+                draft.to,
+                AnchorAt::End,
+                "closing balance",
+            ),
+        ] {
+            if let Some(balance_minor) = balance {
+                record_anchor(
+                    &tx,
+                    &Anchor {
+                        account: check.account.clone(),
+                        date: day,
+                        balance_minor,
+                        currency: draft.currency.clone(),
+                        at,
+                        by_value_date: check.balance_by == BalanceBy::ValueDate,
+                        source: AnchorSource::Statement,
+                        source_file: draft.source.clone(),
+                        source_row: row.to_string(),
+                    },
+                    Some(statement_id),
+                    Some(import_id),
+                    written_at,
+                )?;
+            }
+        }
         if balance_checked {
             reconcile_store(&tx, draft, &check, statement_id)?;
         }
+        let firmness = firmness_lines(
+            &coverage_view_of(&tx, SCHEMA_VERSION)?,
+            &[(check.account.clone(), draft.from, draft.to)],
+        );
         tx.commit()?;
         Ok(StatementWritten {
             statement_id,
             imported,
             already_stored: draft.bookings.len() - imported,
             balance_checked,
+            firmness,
             check,
         })
     }
@@ -1897,6 +2245,9 @@ pub struct StatementWritten {
     pub balance_checked: bool,
     /// The check the write was made under.
     pub check: StatementCheck,
+    /// What the store proves over the statement period after the write,
+    /// one line per stretch, as the import report reads it.
+    pub firmness: Vec<String>,
 }
 
 /// What happens to one row of an import.
@@ -2139,7 +2490,8 @@ fn plan_rows(
                     fates[i] = RowFate::Held {
                         reason: format!(
                             "probably the booking {} stored from statement {} (same day and amount, the texts are not certainly the same)",
-                            s.id, s.source_file
+                            crate::ids::mark(&s.id),
+                            s.source_file
                         ),
                         candidates: cs
                             .iter()
@@ -2240,7 +2592,7 @@ fn hold_redates(
         fates[i] = RowFate::Held {
             reason: format!(
                 "probably the stored booking {} under another date or wording (stored: {} {} {}; file: {} {} {})",
-                s.id,
+                crate::ids::mark(&s.id),
                 s.key.date,
                 crate::amount::format_amount(s.key.amount_minor, &s.key.currency),
                 crate::probe::mask_numbers(&s.key.payee),
@@ -2666,7 +3018,11 @@ impl Twin {
     pub fn sentence(&self) -> String {
         format!(
             "{} may be an earlier pending form of {}, or a second real payment: check, then keep both: `europenny bank keep-both {} {}`, or retire it on the person's word: `europenny bank retire {} --reason ...`",
-            self.phantom_shown, self.confirmed_shown, self.phantom, self.confirmed, self.phantom
+            self.phantom_shown,
+            self.confirmed_shown,
+            crate::ids::mark(&self.phantom),
+            crate::ids::mark(&self.confirmed),
+            crate::ids::mark(&self.phantom)
         )
     }
 }
@@ -2795,7 +3151,7 @@ fn stored_bookings_count(n: usize) -> String {
 fn booking_shown(s: &StoredBooking) -> String {
     format!(
         "{} ({}, {}, {})",
-        s.id,
+        crate::ids::mark(&s.id),
         s.key.date,
         crate::amount::format_amount(s.key.amount_minor, &s.key.currency),
         crate::probe::mask_numbers(&s.key.payee)
@@ -3077,6 +3433,7 @@ fn import_report(
         pairing_notes: Vec::new(),
         twins: Vec::new(),
         date_notes: Vec::new(),
+        anchor_notes: Vec::new(),
         mismatch_accepted: false,
         overlaps: Vec::new(),
         accounts: Vec::new(),
@@ -3145,6 +3502,160 @@ fn record_coverage(conn: &Connection, c: &NewCoverage<'_>, recorded_at: &str) ->
         ],
     )?;
     Ok(())
+}
+
+/// Keep an anchor; the same balance of the same moment from the same file
+/// and row is kept once, so importing a file again adds nothing.
+fn record_anchor(
+    conn: &Connection,
+    a: &Anchor,
+    statement_id: Option<i64>,
+    import_id: Option<i64>,
+    recorded_at: &str,
+) -> Result<()> {
+    conn.prepare_cached(
+        "INSERT INTO anchors (account, date, balance_minor, currency, at, by_value_date, source,
+             source_file, source_row, statement_id, import_id, recorded_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12
+         WHERE NOT EXISTS (
+             SELECT 1 FROM anchors WHERE account = ?1 AND date = ?2 AND balance_minor = ?3
+               AND currency = ?4 AND at = ?5 AND source_file = ?8 AND source_row = ?9)",
+    )?
+    .execute(params![
+        a.account,
+        a.date.to_string(),
+        a.balance_minor,
+        a.currency,
+        a.at.as_str(),
+        a.by_value_date,
+        a.source.as_str(),
+        a.source_file,
+        a.source_row,
+        statement_id,
+        import_id,
+        recorded_at,
+    ])?;
+    Ok(())
+}
+
+/// Every anchor, oldest first (none before schema 4).
+fn anchors_of(conn: &Connection) -> Result<Vec<Anchor>> {
+    let mut stmt = conn.prepare(
+        "SELECT account, date, balance_minor, currency, at, by_value_date, source, source_file,
+                source_row
+         FROM anchors ORDER BY date, id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, bool>(5)?,
+            r.get::<_, String>(6)?,
+            r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (account, date, balance_minor, currency, at, by_value_date, source, file, src_row) =
+            row?;
+        out.push(Anchor {
+            account,
+            date: Date::parse_iso(&date)
+                .map_err(|_| BankError::Corrupt(format!("anchor date {date:?}")))?,
+            balance_minor,
+            currency,
+            at: AnchorAt::parse(&at)
+                .ok_or_else(|| BankError::Corrupt(format!("anchor at {at:?}")))?,
+            by_value_date,
+            source: AnchorSource::parse(&source)
+                .ok_or_else(|| BankError::Corrupt(format!("anchor source {source:?}")))?,
+            source_file: file,
+            source_row: src_row,
+        });
+    }
+    Ok(out)
+}
+
+/// Every live booking as the proof needs it, with its value date (none
+/// before schema 3).
+fn proof_bookings_of(conn: &Connection, current: bool) -> Result<Vec<ProofBooking>> {
+    let sql = if current {
+        "SELECT account, booking_date, value_date, amount_minor, currency FROM transactions
+         WHERE retired_at IS NULL"
+    } else {
+        "SELECT account, booking_date, NULL, amount_minor, currency FROM transactions"
+    };
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, Option<String>>(2)?,
+            r.get::<_, i64>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (account, date, value, amount_minor, currency) = row?;
+        let parse = |s: &str| {
+            Date::parse_iso(s).map_err(|_| BankError::Corrupt(format!("booking date {s:?}")))
+        };
+        out.push(ProofBooking {
+            account,
+            date: parse(&date)?,
+            value_date: value.as_deref().map(parse).transpose()?,
+            amount_minor,
+            currency,
+        });
+    }
+    Ok(out)
+}
+
+/// The lines of the import report's firmness field for `accounts` over
+/// `from..=to`: the stretches as the store reads them after the import,
+/// and the intervals between anchors that do not close.
+fn firmness_lines(coverage: &Coverage, spans: &[(String, Date, Date)]) -> Vec<String> {
+    let mut out = Vec::new();
+    for (account, from, to) in spans {
+        let Some(a) = coverage.account(account) else {
+            continue;
+        };
+        // The report names an account masked, the same for every source.
+        let shown = crate::findings::masked_account(account);
+        for s in a
+            .stretches
+            .iter()
+            .filter(|s| s.to >= *from && s.from <= *to)
+        {
+            out.push(format!(
+                "{}, account {}, {} to {}",
+                s.basis.as_str(),
+                shown,
+                s.from.max(*from),
+                s.to.min(*to)
+            ));
+        }
+        for b in a.broken.iter().filter(|b| b.to >= *from && b.from <= *to) {
+            out.push(broken_line(&shown, b));
+        }
+        if a.basis_on(*to).is_none() {
+            out.push(format!(
+                "not counted, account {}, {to}: the file's last day may be partial; it counts once a later source covers it",
+                shown
+            ));
+        }
+    }
+    out
+}
+
+/// One line for an interval between anchors that does not close.
+pub fn broken_line(account_shown: &str, b: &ProofInterval) -> String {
+    format!("account {account_shown}, {}", b.sentence())
 }
 
 /// A source row to record.
@@ -3399,6 +3910,17 @@ pub struct AccountStatus {
     /// coverage was recorded), beside the covered intervals.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub legacy_stretches: Vec<LegacyStretch>,
+    /// What the store can tell per stretch of days: proven, exported,
+    /// unproven, legacy or gap ([`crate::anchors::Basis`]).
+    pub stretches: Vec<Stretch>,
+    /// Intervals between anchors whose arithmetic does not close.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub broken: Vec<ProofInterval>,
+    /// Balances the bank stated for the account (anchors).
+    pub anchors: usize,
+    /// The person said the account is closed from this day.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_from: Option<Date>,
 }
 
 /// Bookings of an account that no coverage row covers, from the first to
@@ -3503,6 +4025,8 @@ impl Store {
                     .to_string(),
             ));
         }
+        let resolved = self.resolve_booking(id)?;
+        let id = resolved.as_str();
         let tx = self.conn.transaction()?;
         let Some(b) = live_booking(&tx, id)? else {
             return Err(BankError::Refused(format!(
@@ -3535,6 +4059,8 @@ impl Store {
     /// period of a balance-checked statement of its account without being
     /// one of its lines: that statement adds up without it.
     pub fn restore(&mut self, id: &str) -> Result<RetiredBooking> {
+        let resolved = self.resolve_booking(id)?;
+        let id = resolved.as_str();
         let tx = self.conn.transaction()?;
         let Some(r) = retired_of(&tx)?.into_iter().find(|r| r.id == id) else {
             return Err(BankError::Refused(format!("{id} is no retired booking")));
@@ -3609,7 +4135,7 @@ impl Store {
         }) {
             return Err(BankError::Refused(format!(
                 "the held row {held_id} was not stored: the equal booking {} is stored already (same account, date, amount and counterparty); nothing was changed",
-                equal.id
+                crate::ids::mark(&equal.id)
             )));
         }
         let hash = row.content_hash();
@@ -3667,6 +4193,8 @@ impl Store {
     /// changes. Refused when the booking is not live or differs in
     /// account, amount or currency.
     pub fn link_held(&mut self, held_id: i64, booking_id: &str, at: &str) -> Result<HeldAccepted> {
+        let resolved = self.resolve_booking(booking_id)?;
+        let booking_id = resolved.as_str();
         let tx = self.conn.transaction()?;
         let Some((row, _, source_id)) = held_row_as_parsed(&tx, held_id)? else {
             return Err(BankError::Refused(format!(
@@ -3715,6 +4243,8 @@ impl Store {
     pub fn status(&self) -> Result<BankStatus> {
         let txns = self.transactions(None, None)?;
         let rows = self.coverage_rows()?;
+        let view = self.coverage_view()?;
+        let anchors = self.anchors()?;
         let mut accounts: Vec<AccountStatus> = Vec::new();
         let mut names: Vec<(String, Option<String>)> = Vec::new();
         // The account's name from the first booking that carries one
@@ -3739,7 +4269,15 @@ impl Store {
             let has_rows = rows.iter().any(|r| same_account(&r.account, &account));
             let coverage = merge_coverage(&rows, &account);
             let dates: Vec<Date> = mine.iter().map(|t| t.booking_date).collect();
+            let seen = view.account(&account);
             accounts.push(AccountStatus {
+                stretches: seen.map(|a| a.stretches.clone()).unwrap_or_default(),
+                broken: seen.map(|a| a.broken.clone()).unwrap_or_default(),
+                closed_from: seen.and_then(|a| a.closed_from),
+                anchors: anchors
+                    .iter()
+                    .filter(|a| same_account(&a.account, &account))
+                    .count(),
                 account_shown: account_shown(name.as_deref().unwrap_or(""), &account),
                 bookings: mine.len(),
                 data_ends: mine.iter().map(|t| t.booking_date).max(),
@@ -3767,9 +4305,52 @@ impl Store {
         })
     }
 
+    /// Every stored booking id, live and retired.
+    pub fn booking_ids(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare("SELECT id FROM transactions")?;
+        let ids = stmt
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(ids)
+    }
+
+    /// The stored booking `given` names: its full id, its shown form or a
+    /// unique prefix of either ([`crate::ids::resolve`]). Refused when it
+    /// names none or several, naming the candidates.
+    pub fn resolve_booking(&self, given: &str) -> Result<String> {
+        let ids = self.booking_ids()?;
+        crate::ids::resolve(given, ids.iter().map(String::as_str))
+    }
+
+    /// The shown form of every stored booking id: ten hex digits and the
+    /// ordinal, lengthened until unique in the store.
+    pub fn short_booking_ids(&self) -> Result<HashMap<String, String>> {
+        let ids = self.booking_ids()?;
+        Ok(crate::ids::short_ids(ids.iter().map(String::as_str)))
+    }
+
+    /// A command's output as shown ([`crate::ids::show`]): the marked ids
+    /// this store holds in their shown form, a `short_id` beside each
+    /// stored booking `id` of JSON. Nothing else changes.
+    pub fn shorten_ids(&self, output: &str) -> Result<String> {
+        if !crate::ids::needs_showing(output) {
+            return Ok(output.to_string());
+        }
+        Ok(crate::ids::show(output, &self.short_booking_ids()?))
+    }
+
     /// One booking with its sources, retirement and proving statement;
-    /// none for an unknown id.
+    /// none for an unknown id. The id may be its shown form or a unique
+    /// prefix.
     pub fn booking(&self, id: &str) -> Result<Option<BookingDetail>> {
+        let id = match self.resolve_booking(id) {
+            Ok(full) => full,
+            Err(BankError::Refused(m)) if m.starts_with("no stored booking id") => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        let id = id.as_str();
         let Some(booking) = self.get(id)? else {
             return Ok(None);
         };
@@ -3869,6 +4450,249 @@ impl Store {
     }
 }
 
+/// The person's statement that an account is closed, or open again:
+/// recorded on the account with their words, not as an answer to a
+/// finding. Every statement is kept; the latest per account holds.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AccountClosure {
+    /// The account (never shown in full).
+    #[serde(skip)]
+    pub account: String,
+    /// The account as shown.
+    pub account_shown: String,
+    /// Closed from this day: payments expected on it from then on are not
+    /// expected. None for a reopening.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub closed_from: Option<Date>,
+    /// The person said the account is open again: an earlier closing no
+    /// longer holds.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reopened: bool,
+    /// The person's words.
+    pub words: String,
+    /// When it was recorded.
+    pub recorded_at: String,
+}
+
+impl AccountClosure {
+    /// "account Girokonto closed from 2026-12-01 (moved banks)" or "account
+    /// Girokonto open again (closed by mistake)".
+    pub fn sentence(&self) -> String {
+        match self.closed_from {
+            Some(d) if !self.reopened => format!(
+                "account {} closed from {d} ({})",
+                self.account_shown, self.words
+            ),
+            _ => format!("account {} open again ({})", self.account_shown, self.words),
+        }
+    }
+}
+
+/// Every closing and reopening, oldest first.
+fn closures_of(conn: &Connection) -> Result<Vec<AccountClosure>> {
+    let mut stmt = conn.prepare(
+        "SELECT account, closed_from, reopened, words, recorded_at FROM account_closures ORDER BY id",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<String>>(1)?,
+            r.get::<_, bool>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    })?;
+    let names = account_names_of(conn, true)?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (account, from, reopened, words, recorded_at) = row?;
+        let closed_from = match from {
+            Some(f) => Some(
+                Date::parse_iso(&f)
+                    .map_err(|_| BankError::Corrupt(format!("closure date {f:?}")))?,
+            ),
+            None => None,
+        };
+        let name = names
+            .iter()
+            .find(|(a, _)| *a == account)
+            .and_then(|(_, n)| n.clone());
+        out.push(AccountClosure {
+            account_shown: crate::anchors::shown(&account, name.as_deref()),
+            closed_from,
+            reopened,
+            account,
+            words,
+            recorded_at,
+        });
+    }
+    Ok(out)
+}
+
+/// Per account, the closing that holds: the person's latest statement,
+/// unless it reopened the account.
+fn closures_holding(all: Vec<AccountClosure>) -> Vec<(String, Date, String)> {
+    let mut latest: Vec<AccountClosure> = Vec::new();
+    for c in all {
+        latest.retain(|l| l.account != c.account);
+        latest.push(c);
+    }
+    latest
+        .into_iter()
+        .filter(|c| !c.reopened)
+        .filter_map(|c| c.closed_from.map(|d| (c.account, d, c.words)))
+        .collect()
+}
+
+impl Store {
+    /// Every closing and reopening the person stated, oldest first (none
+    /// before schema 4). The latest per account holds.
+    pub fn account_closures(&self) -> Result<Vec<AccountClosure>> {
+        if self.version < 4 {
+            return Ok(Vec::new());
+        }
+        closures_of(&self.conn)
+    }
+
+    /// Record the person's word that the stored account whose number ends
+    /// with `account_end` (at least four characters of it; one account
+    /// must match) is closed from `closed_from`. It replaces an earlier
+    /// closing of the account (kept in the history). Refused: empty
+    /// `words`, and a date on or before a live booking of the account,
+    /// naming the newest one. The caller holds the write lock and logs it.
+    pub fn close_account(
+        &self,
+        account_end: &str,
+        closed_from: Date,
+        words: &str,
+        at: &str,
+    ) -> Result<AccountClosure> {
+        let words = crate::normalize::collapse_ws(words);
+        if words.is_empty() {
+            return Err(BankError::Refused(
+                "give the person's words for the closure; nothing was recorded".to_string(),
+            ));
+        }
+        let account = self.account_by_end(account_end)?;
+        let shown = self.account_shown(&account)?;
+        let newest: Option<(String, String, String, i64, String)> = self
+            .conn
+            .query_row(
+                "SELECT id, booking_date, payee, amount_minor, currency FROM transactions
+                 WHERE account = ?1 AND booking_date >= ?2 AND retired_at IS NULL
+                 ORDER BY booking_date DESC, id LIMIT 1",
+                params![account, closed_from.to_string()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?;
+        if let Some((id, date, payee, amount, currency)) = newest {
+            let short = self.short_booking_ids()?.get(&id).cloned().unwrap_or(id);
+            return Err(BankError::Refused(format!(
+                "account {shown} has bookings on or after {closed_from}; the newest is {date} {payee} {} {currency} (booking {short}). A closing date must come after the account's last booking; nothing was recorded",
+                crate::amount::format_amount(amount, &currency)
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO account_closures (account, closed_from, reopened, words, recorded_at)
+             VALUES (?1, ?2, 0, ?3, ?4)",
+            params![account, closed_from.to_string(), words, at],
+        )?;
+        Ok(AccountClosure {
+            account_shown: shown,
+            account,
+            closed_from: Some(closed_from),
+            reopened: false,
+            words,
+            recorded_at: at.to_string(),
+        })
+    }
+
+    /// Record the person's word that the account ending with `account_end`
+    /// is open again: its closing no longer holds (it stays in the
+    /// history). Refused: empty `words`, and an account not recorded as
+    /// closed. The caller holds the write lock and logs it.
+    pub fn reopen_account(
+        &self,
+        account_end: &str,
+        words: &str,
+        at: &str,
+    ) -> Result<AccountClosure> {
+        let words = crate::normalize::collapse_ws(words);
+        if words.is_empty() {
+            return Err(BankError::Refused(
+                "give the person's words for the reopening; nothing was recorded".to_string(),
+            ));
+        }
+        let account = self.account_by_end(account_end)?;
+        let shown = self.account_shown(&account)?;
+        if !closures_holding(self.account_closures()?)
+            .iter()
+            .any(|(a, _, _)| *a == account)
+        {
+            return Err(BankError::Refused(format!(
+                "account {shown} is not recorded as closed; nothing was recorded"
+            )));
+        }
+        self.conn.execute(
+            "INSERT INTO account_closures (account, closed_from, reopened, words, recorded_at)
+             VALUES (?1, NULL, 1, ?2, ?3)",
+            params![account, words, at],
+        )?;
+        Ok(AccountClosure {
+            account_shown: shown,
+            account,
+            closed_from: None,
+            reopened: true,
+            words,
+            recorded_at: at.to_string(),
+        })
+    }
+
+    /// How `account` is shown: its name, else the end of its number.
+    fn account_shown(&self, account: &str) -> Result<String> {
+        let names = account_names_of(&self.conn, self.has_statements())?;
+        let name = names
+            .iter()
+            .find(|(a, _)| a == account)
+            .and_then(|(_, n)| n.clone());
+        Ok(crate::anchors::shown(account, name.as_deref()))
+    }
+
+    /// The one stored account whose identifier ends with `end` (spaces
+    /// ignored, at least four characters); refused naming the matches,
+    /// masked, when none or several do.
+    pub fn account_by_end(&self, end: &str) -> Result<String> {
+        let end: String = end.chars().filter(|c| !c.is_whitespace()).collect();
+        let end = end.trim_start_matches("ending").to_uppercase();
+        if end.chars().count() < 4 {
+            return Err(BankError::Refused(
+                "give at least the last four characters of the account".to_string(),
+            ));
+        }
+        let names = account_names_of(&self.conn, self.has_statements())?;
+        let found: Vec<&String> = names
+            .iter()
+            .map(|(a, _)| a)
+            .filter(|a| a.to_uppercase().ends_with(&end))
+            .collect();
+        match found.as_slice() {
+            [one] => Ok((*one).clone()),
+            [] => Err(BankError::Refused(format!(
+                "no stored account ends with {end}; stored: {}",
+                names
+                    .iter()
+                    .map(|(a, _)| crate::findings::masked_account(a))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+            many => Err(BankError::Refused(format!(
+                "{} stored accounts end with {end}; give more characters",
+                many.len()
+            ))),
+        }
+    }
+}
+
 /// The line about held export rows (findings and overview).
 pub fn held_line(count: usize) -> String {
     format!("{count} export row(s) held, not stored, until the person decides (see bank_status).")
@@ -3884,8 +4708,13 @@ pub fn broken_proof_text(count: usize, first_file: &str, from: Date, to: Date) -
 
 /// The note on a store older than this build's schema.
 pub fn upgrade_note_text(version: i64) -> String {
+    let what = if version < 3 {
+        "statement periods, coverage, booking sources, held rows, retired bookings, balance anchors, proven intervals, answers to findings beyond seen and closed accounts are"
+    } else {
+        "balance anchors and proven intervals (no stretch reads proven), answers to findings beyond seen (old acknowledgements read as seen) and closed accounts are"
+    };
     format!(
-        "The bank store has schema version {version} (this build writes {SCHEMA_VERSION}): statement periods, coverage, booking sources, held rows and retired bookings are not shown until a writing command upgrades it (`europenny bank import`, or the bank_import tool)."
+        "The bank store has schema version {version} (this build writes {SCHEMA_VERSION}): {what} not shown until a writing command upgrades it (`europenny bank import`, or the bank_import tool)."
     )
 }
 
@@ -4270,6 +5099,32 @@ fn copy_value_date(conn: &Connection, id: &str, value_date: Option<Date>) -> Res
     Ok(())
 }
 
+/// What a schema-4 store must have beside schema 3's.
+const SCHEMA_4_SHAPE: &[(&str, Option<&str>)] = &[
+    ("anchors", Some("source_row")),
+    ("finding_answers", Some("migrated")),
+    ("account_closures", Some("words")),
+    ("account_closures", Some("reopened")),
+    ("notices", Some("shown_at")),
+];
+
+/// Refuse a store that records schema 4 but lacks part of it.
+fn check_schema_4_shape(conn: &Connection) -> Result<()> {
+    for (table, column) in SCHEMA_4_SHAPE {
+        let present: bool = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+            params![table, column.unwrap_or("id")],
+            |r| r.get(0),
+        )?;
+        if !present {
+            return Err(BankError::Corrupt(format!(
+                "the bank store records schema version 4 but lacks {table}: it was written by an earlier development build. Move the file aside and import the exports and statements again into a new store"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// What a schema-3 store must have; an earlier development form of
 /// migration 3 lacks some of it.
 const SCHEMA_3_SHAPE: &[(&str, Option<&str>)] = &[
@@ -4359,6 +5214,14 @@ impl RawTransaction {
 #[cfg(test)]
 #[path = "store_scenarios.rs"]
 mod scenarios;
+
+#[cfg(test)]
+#[path = "store_anchors.rs"]
+mod anchor_tests;
+
+#[cfg(test)]
+#[path = "store_answers.rs"]
+mod answer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4560,16 +5423,21 @@ mod tests {
     }
 
     #[test]
-    fn acknowledge_finding_replaces_an_older_ack_of_the_same_finding() {
+    fn answers_are_stored_with_their_snapshot_and_refused_without_words() {
         use crate::findings::{FindingKind, Severity};
         use crate::model::Direction;
         let finding = |ack_key: &str| Finding {
             id: "0123456789abcdef".into(),
             ack_key: ack_key.into(),
-            kind: FindingKind::AmountChange,
+            kind: FindingKind::MissingPayment,
             severity: Severity::Warning,
             historic: false,
-            acknowledged: None,
+            state: FindingState::Open,
+            answered: None,
+            changed: None,
+            evidence: None,
+            coverage: None,
+            payments: vec!["s@2026-10-01".into()],
             series_id: "s".into(),
             counterparty: "C".into(),
             direction: Direction::Debit,
@@ -4578,8 +5446,8 @@ mod tests {
             currency: "EUR".into(),
             dates: vec![],
             amounts_minor: vec![],
-            expected_date: None,
-            outstanding_count: None,
+            expected_date: Date::parse_iso("2026-10-01").ok(),
+            outstanding_count: Some(1),
             outstanding_total_minor: None,
             old_amount_minor: None,
             new_amount_minor: None,
@@ -4589,17 +5457,34 @@ mod tests {
             message: "m".into(),
         };
         let store = Store::open_in_memory().unwrap();
-        store.acknowledge("unrelated", None, "t0").unwrap();
+        let f = finding("0123456789abcdef");
+        assert!(
+            store
+                .answer(&f, FindingState::Explained, Some("  "), "t0")
+                .is_err()
+        );
+        assert!(
+            store
+                .answer(&f, FindingState::ResolvedByEvidence, None, "t0")
+                .is_err()
+        );
+        store.answer(&f, FindingState::Seen, None, "t1").unwrap();
         store
-            .acknowledge_finding(&finding("0123456789abcdef@2026-09-01"), Some("a"), "t1")
+            .answer(&f, FindingState::Explained, Some("paid in cash"), "t2")
             .unwrap();
-        store
-            .acknowledge_finding(&finding("0123456789abcdef@2026-10-01"), Some("b"), "t2")
-            .unwrap();
-        let acks = store.acknowledgements().unwrap();
-        let ids: Vec<&str> = acks.iter().map(|a| a.finding_id.as_str()).collect();
-        assert_eq!(ids, ["unrelated", "0123456789abcdef@2026-10-01"]);
-        assert_eq!(acks[1].note.as_deref(), Some("b"));
+        let answers = store.answers().unwrap();
+        assert_eq!(answers.len(), 2);
+        assert_eq!(answers[1].state, FindingState::Explained);
+        assert_eq!(answers[1].words.as_deref(), Some("paid in cash"));
+        assert_eq!(answers[1].severity, Some(Severity::Warning));
+        assert_eq!(answers[1].payments, ["s@2026-10-01"]);
+        assert_eq!(answers[1].expected_date, f.expected_date);
+        assert!(!answers[1].migrated);
+        assert_eq!(store.unanswer("0123456789abcdef").unwrap(), 2);
+        assert!(store.answers().unwrap().is_empty());
+        // Keep-both decisions stay acknowledgements and are no answers.
+        store.acknowledge("keep-both:a:b", None, "t0").unwrap();
+        assert!(store.answers().unwrap().is_empty());
     }
 
     /// A store as the build of `version` wrote it: its migrations only, one
@@ -4798,7 +5683,7 @@ mod tests {
             2
         );
         let mut store = Store::open(&path).unwrap();
-        assert_eq!(store.schema_version().unwrap(), 3);
+        assert_eq!(store.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(store.migrated_from(), Some(2));
         assert_eq!(store.upgrade_note(), None);
         // The booking keeps its one known source, marked legacy.
@@ -4834,7 +5719,7 @@ mod tests {
         drop(store);
         // Reopening applies nothing twice.
         let reopened = Store::open(&path).unwrap();
-        assert_eq!(reopened.schema_version().unwrap(), 3);
+        assert_eq!(reopened.schema_version().unwrap(), SCHEMA_VERSION);
         assert_eq!(reopened.migrated_from(), None);
         drop(reopened);
         // A missing and an empty file are no bank data when read (the

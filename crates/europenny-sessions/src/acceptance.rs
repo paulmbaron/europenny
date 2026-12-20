@@ -2108,7 +2108,7 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
         since: europenny_intake::Since::Last,
         as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
     };
-    let g = europenny_intake::digest(&cfg, &opts, &[]).unwrap();
+    let g = europenny_intake::digest(&cfg, &opts, None).unwrap();
     let text = g.render_text();
     assert!(
         text.contains("new projects (1):\n  - Move to Stuttgart (move-stuttgart): Move by summer. - set up by an unattended run, session s-new; quote \"Wir planen den Umzug nach Stuttgart im Sommer.\""),
@@ -2122,7 +2122,7 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     );
     europenny_intake::mark_read(&cfg, &g.read_until).unwrap();
     assert!(list_projects(&w.data, false).unwrap().new.is_empty());
-    let g2 = europenny_intake::digest(&cfg, &opts, &[]).unwrap();
+    let g2 = europenny_intake::digest(&cfg, &opts, None).unwrap();
     assert!(g2.events.is_empty());
     // Sprawl: a near title, a near slug, a path inside: refused with the
     // candidates, nothing created; accepted with distinct_from.
@@ -2209,7 +2209,7 @@ fn digest_now(w: &World) -> europenny_intake::Digest {
         since: europenny_intake::Since::Last,
         as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
     };
-    europenny_intake::digest(&w.cfg(), &opts, &[]).unwrap()
+    europenny_intake::digest(&w.cfg(), &opts, None).unwrap()
 }
 
 fn set_by(w: &World, v: serde_json::Value, by: By) -> Result<ProjectOutcome, SessionError> {

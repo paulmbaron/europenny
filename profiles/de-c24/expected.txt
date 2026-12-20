@@ -7,7 +7,8 @@ overlap:
 file lacks: nothing
 possible twins: none
 firmness:
-  export, account ending 3210, 2026-11-16 to 2026-11-30 (the last day may be partial)
+  exported, account ending 3210, 2026-11-16 to 2026-11-29
+  not counted, account ending 3210, 2026-11-30: the file's last day may be partial; it counts once a later source covers it
 notes: none
 outcome: would be stored
 profile c24 on sample.csv: 8 rows read, 0 refused

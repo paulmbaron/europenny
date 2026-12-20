@@ -10,9 +10,8 @@ use std::time::SystemTime;
 
 use chrono::NaiveDate;
 use europenny_bank::{
-    Acknowledgement, BankError, DataHorizon, Date, Detection, Finding, FindingsConfig,
-    ImportRecord, SCHEMA_VERSION, Store, Transaction, UncheckedPeriod, data_horizon_with,
-    detect_series, findings_with,
+    Answer, Assessment, BankError, Coverage, DataHorizon, Date, Detection, Finding, FindingsConfig,
+    ImportRecord, SCHEMA_VERSION, Store, Transaction, assess, detect_series,
 };
 use europenny_facts::{Config, FactBase, IndexBase, index_fingerprint};
 use europenny_intake::IndexTodo;
@@ -236,7 +235,7 @@ impl Settings {
 }
 
 /// What one tool call works with: settings, the date it treats as today, the
-/// timestamp it records for acknowledgements and the bank cache shared by
+/// timestamp it records for answers and the bank cache shared by
 /// all calls.
 #[derive(Debug, Clone)]
 pub struct Ctx<'a> {
@@ -244,7 +243,7 @@ pub struct Ctx<'a> {
     pub settings: &'a Settings,
     /// The default `as_of` date: the person's local date.
     pub today: NaiveDate,
-    /// Timestamp recorded with an acknowledgement, for example `2026-12-04T08:00:00Z`.
+    /// Timestamp recorded with an answer, for example `2026-12-04T08:00:00Z`.
     pub now: String,
     /// Bank data kept between calls.
     pub cache: &'a BankCache,
@@ -267,23 +266,23 @@ struct StoreKey {
 /// Most `as_of` dates whose findings are kept at once.
 const MAX_CACHED_DATES: usize = 16;
 
-/// A cache key: the date asked about and a fingerprint of the
-/// acknowledgements the result was computed with.
+/// A cache key: the date asked about and a fingerprint of the answers the
+/// result was computed with.
 type Key = (Date, u64);
 
-/// The bookings of the store with their series and findings, computed when
-/// first asked for and then kept until the store changes.
+/// The bookings of the store with their series and the assessment of their
+/// expected payments, computed when first asked for and then kept until the
+/// store changes.
 #[derive(Debug, Default)]
 pub(crate) struct BankData {
     pub txns: Vec<Transaction>,
-    /// Periods read from statements without printed balances.
-    pub periods: Vec<UncheckedPeriod>,
+    /// The store's coverage (stretches, proof, closed accounts); `None`
+    /// without a store: complete exports are assumed.
+    pub coverage: Option<Coverage>,
     detection: OnceLock<Detection>,
-    /// Findings with acknowledgements applied, per `as_of` and
-    /// acknowledgements (they decide which accounts are closed).
-    findings: Mutex<HashMap<Key, Arc<Vec<Finding>>>>,
-    /// Where the data ends, keyed the same way.
-    horizons: Mutex<HashMap<Key, Arc<DataHorizon>>>,
+    /// The one assessment per `as_of` and answers: findings, data horizon,
+    /// the series' expected payments. Every surface reads it.
+    assessments: Mutex<HashMap<Key, Arc<Assessment>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -291,10 +290,10 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// The key for `as_of` and `acks`.
-fn key(as_of: Date, acks: &[Acknowledgement]) -> Key {
+/// The key for `as_of` and `answers`.
+fn key(as_of: Date, answers: &[Answer]) -> Key {
     let mut h = DefaultHasher::new();
-    acks.hash(&mut h);
+    answers.hash(&mut h);
     (as_of, h.finish())
 }
 
@@ -321,9 +320,9 @@ impl BankData {
         }
     }
 
-    /// With the store's periods that are not balance-checked.
-    pub fn with_periods(mut self, periods: Vec<UncheckedPeriod>) -> Self {
-        self.periods = periods;
+    /// With the store's coverage.
+    pub fn with_coverage(mut self, coverage: Coverage) -> Self {
+        self.coverage = Some(coverage);
         self
     }
 
@@ -337,52 +336,44 @@ impl BankData {
         self.txns.iter().map(|t| t.booking_date).max()
     }
 
-    /// All findings as of a date (historic included), with `acks` applied:
-    /// an acknowledged `stale_account` closes its account. Uses the series of
-    /// [`BankData::detection`] when no booking lies after `as_of`.
-    pub fn findings(&self, as_of: Date, acks: &[Acknowledgement]) -> Arc<Vec<Finding>> {
-        cached(&self.findings, key(as_of, acks), || {
-            findings_with(
+    /// The assessment as of a date with `answers` applied: every expected
+    /// payment judged once, the findings (historic included) and the data
+    /// horizon. Uses the series of [`BankData::detection`] when no booking
+    /// lies after `as_of`.
+    pub fn assessment(&self, as_of: Date, answers: &[Answer]) -> Arc<Assessment> {
+        cached(&self.assessments, key(as_of, answers), || {
+            assess(
                 &self.txns,
                 self.detection(),
                 as_of,
                 &FindingsConfig::default(),
-                acks,
-                &self.periods,
+                self.coverage.as_ref(),
+                answers,
             )
         })
     }
 
-    /// Where the bank data ends as of a date and what it cannot check, under
-    /// the same conditions as [`BankData::findings`].
-    pub fn horizon(&self, as_of: Date, acks: &[Acknowledgement]) -> Arc<DataHorizon> {
-        cached(&self.horizons, key(as_of, acks), || {
-            data_horizon_with(
-                &self.txns,
-                self.detection(),
-                as_of,
-                &FindingsConfig::default(),
-                acks,
-                &self.periods,
-            )
-        })
+    /// The findings of [`BankData::assessment`].
+    #[cfg(test)]
+    pub fn findings(&self, as_of: Date, answers: &[Answer]) -> Vec<Finding> {
+        self.assessment(as_of, answers).findings.clone()
     }
 
-    /// Whether findings for `as_of` are already computed.
+    /// The data horizon of [`BankData::assessment`].
+    #[cfg(test)]
+    pub fn horizon(&self, as_of: Date, answers: &[Answer]) -> DataHorizon {
+        self.assessment(as_of, answers).horizon.clone()
+    }
+
+    /// Whether the assessment for `as_of` is already computed.
     #[cfg(test)]
     pub fn has_findings(&self, as_of: Date) -> bool {
-        lock(&self.findings).keys().any(|k| k.0 == as_of)
-    }
-
-    /// Whether the horizon for `as_of` is already computed.
-    #[cfg(test)]
-    pub fn has_horizon(&self, as_of: Date) -> bool {
-        lock(&self.horizons).keys().any(|k| k.0 == as_of)
+        lock(&self.assessments).keys().any(|k| k.0 == as_of)
     }
 }
 
 /// Bank data kept between tool calls, for one store file. Each call still
-/// opens the store (for acknowledgements and imports); the bookings, their
+/// opens the store (for answers and imports); the bookings, their
 /// series and findings are reused while the file is unchanged.
 #[derive(Debug, Default)]
 pub struct BankCache {
@@ -453,26 +444,37 @@ impl Bank {
             .max_by(|a, b| a.imported_at.cmp(&b.imported_at)))
     }
 
-    /// The acknowledgements in the store, read on every call.
-    pub(crate) fn acknowledgements(&self) -> Result<Vec<Acknowledgement>, String> {
-        self.store
-            .acknowledgements()
-            .map_err(|e| format!("bank store: {e}"))
+    /// The person's answers in the store, read on every call.
+    pub(crate) fn answers(&self) -> Result<Vec<Answer>, String> {
+        self.store.answers().map_err(|e| format!("bank store: {e}"))
     }
 
-    /// All findings as of a date (historic and acknowledged included), with
-    /// acknowledgements applied; an acknowledged `stale_account` closes its
-    /// account.
+    /// The assessment as of a date with the store's answers. The
+    /// migration notice is left out once a writing command recorded it as
+    /// shown.
+    pub fn assessment(&self, as_of: Date) -> Result<Arc<Assessment>, String> {
+        let a = self.data.assessment(as_of, &self.answers()?);
+        if a.notice.is_some()
+            && self
+                .store
+                .migration_notice_shown()
+                .map_err(|e| format!("bank store: {e}"))?
+        {
+            let mut quiet = (*a).clone();
+            quiet.notice = None;
+            return Ok(Arc::new(quiet));
+        }
+        Ok(a)
+    }
+
+    /// All findings as of a date (historic and answered included).
     pub fn findings(&self, as_of: Date) -> Result<Vec<Finding>, String> {
-        let acks = self.acknowledgements()?;
-        Ok(self.data.findings(as_of, &acks).as_ref().clone())
+        Ok(self.assessment(as_of)?.findings.clone())
     }
 
-    /// Where the bank data ends as of a date and what it cannot check, with
-    /// the store's acknowledgements.
-    pub fn horizon(&self, as_of: Date) -> Result<Arc<DataHorizon>, String> {
-        let acks = self.acknowledgements()?;
-        Ok(self.data.horizon(as_of, &acks))
+    /// Where the bank data ends as of a date and what it cannot check.
+    pub fn horizon(&self, as_of: Date) -> Result<DataHorizon, String> {
+        Ok(self.assessment(as_of)?.horizon.clone())
     }
 }
 
@@ -497,7 +499,7 @@ pub(crate) const MIN_READ_VERSION: i64 = 2;
 /// The sentence for a store of an older schema: reading never migrates.
 pub(crate) fn older_schema_message(path: &Path, version: i64) -> String {
     format!(
-        "the bank store {} has the older schema {version} (this build: {SCHEMA_VERSION}); reading leaves it as it is: run `europenny bank import` (or acknowledge a finding) to upgrade it",
+        "the bank store {} has the older schema {version} (this build: {SCHEMA_VERSION}); reading leaves it as it is: run `europenny bank import` (or answer a finding) to upgrade it",
         display(path)
     )
 }
@@ -538,7 +540,7 @@ impl Ctx<'_> {
     }
 
     /// The bank store opened for writing, for the one tool that writes to
-    /// it, `ack_finding`, which holds the data folder's write lock: an older
+    /// it, `finding_state`, which holds the data folder's write lock: an older
     /// schema is copied beside it and migrated, and the run log line of that
     /// upgrade comes back. Never creates the store.
     pub(crate) fn bank_for_writing(
@@ -599,8 +601,8 @@ impl Ctx<'_> {
         };
         let data = self.cache.get_or_load(key, || {
             let txns = store.transactions(None, None).map_err(|e| unreadable(&e))?;
-            let periods = store.unchecked_periods().map_err(|e| unreadable(&e))?;
-            Ok(BankData::new(txns).with_periods(periods))
+            let coverage = store.coverage_view().map_err(|e| unreadable(&e))?;
+            Ok(BankData::new(txns).with_coverage(coverage))
         })?;
         let upgrade_note = store.upgrade_note();
         Ok((
@@ -897,16 +899,26 @@ mod tests {
         assert!(
             second
                 .store
-                .acknowledge_finding(&f, Some("done"), "2026-12-04T09:00:00Z")
+                .answer(
+                    &f,
+                    europenny_bank::FindingState::Seen,
+                    Some("done"),
+                    "2026-12-04T09:00:00Z"
+                )
                 .is_err()
         );
-        // An acknowledgement written to the store changes the key.
+        // An answer written to the store changes the key.
         let (BankState::Open(writer), _) = ctx.bank_for_writing().unwrap() else {
             panic!("store expected");
         };
         writer
             .store
-            .acknowledge_finding(&f, Some("done"), "2026-12-04T09:00:00Z")
+            .answer(
+                &f,
+                europenny_bank::FindingState::Seen,
+                Some("done"),
+                "2026-12-04T09:00:00Z",
+            )
             .unwrap();
         drop((first, second, writer));
         let third = open();
@@ -934,7 +946,7 @@ mod tests {
         let late = data.findings(Date::parse_iso("2026-12-04").unwrap(), &[]);
         assert_ne!(early, late);
         assert_eq!(
-            *early,
+            early,
             europenny_bank::findings(
                 &data.txns,
                 Date::parse_iso("2026-03-01").unwrap(),
@@ -953,11 +965,14 @@ mod tests {
         let cfg = FindingsConfig::default();
         for as_of in ["2026-03-01", "2027-01-15"] {
             let as_of = Date::parse_iso(as_of).unwrap();
-            assert!(!data.has_horizon(as_of));
+            assert!(!data.has_findings(as_of));
             let h = data.horizon(as_of, &[]);
-            assert!(data.has_horizon(as_of));
-            assert!(Arc::ptr_eq(&h, &data.horizon(as_of, &[])));
-            assert_eq!(*h, europenny_bank::data_horizon(&data.txns, as_of, &cfg));
+            assert!(data.has_findings(as_of));
+            assert!(Arc::ptr_eq(
+                &data.assessment(as_of, &[]),
+                &data.assessment(as_of, &[])
+            ));
+            assert_eq!(h, europenny_bank::data_horizon(&data.txns, as_of, &cfg));
         }
         let late = data.horizon(Date::parse_iso("2027-01-15").unwrap(), &[]);
         assert_eq!(
@@ -965,19 +980,21 @@ mod tests {
             Some("2026-11-30")
         );
         assert!(late.line().is_some());
-        // Other acknowledgements are another entry: they decide which
-        // accounts are closed.
+        // Other answers are another entry.
         let as_of = Date::parse_iso("2026-12-04").unwrap();
-        let plain = data.findings(as_of, &[]);
-        let ack = Acknowledgement {
-            finding_id: plain[0].ack_key.clone(),
-            note: None,
-            acknowledged_at: "2026-12-04T09:00:00Z".into(),
-        };
-        let acked = data.findings(as_of, std::slice::from_ref(&ack));
+        let plain = data.assessment(as_of, &[]);
+        let ack = Answer::to(
+            &plain.findings[0],
+            europenny_bank::FindingState::Explained,
+            Some("known"),
+            "2026-12-04T09:00:00Z",
+        );
+        let acked = data.assessment(as_of, std::slice::from_ref(&ack));
         assert!(!Arc::ptr_eq(&plain, &acked));
-        assert!(plain[0].acknowledged.is_none() && acked[0].acknowledged.is_some());
-        assert!(Arc::ptr_eq(&acked, &data.findings(as_of, &[ack])));
+        let id = &plain.findings[0].id;
+        let of = |a: &Assessment| a.findings.iter().find(|f| &f.id == id).cloned().unwrap();
+        assert!(of(&plain).answered.is_none() && of(&acked).answered.is_some());
+        assert!(Arc::ptr_eq(&acked, &data.assessment(as_of, &[ack])));
     }
 
     #[test]

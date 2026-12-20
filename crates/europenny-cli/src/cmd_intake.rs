@@ -824,7 +824,7 @@ mod tests {
                 since: europenny_intake::Since::Last,
                 as_of: today(),
             },
-            &[],
+            None,
         )
         .unwrap();
         let until = seen.read_until.as_str();

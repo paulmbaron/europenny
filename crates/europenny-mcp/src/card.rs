@@ -42,10 +42,11 @@
 //! read: <reason>` under the head says the index could not be read; it is
 //! never cut.
 //!
-//! A series is shown as lapsed (`no booking since`) only when its bank data
-//! reaches past the due date plus grace, by the horizon the findings use
-//! (`DataHorizon::series_end`, closed accounts from the acknowledgements);
-//! otherwise the card says where the data ends and claims nothing.
+//! A series is shown as lapsed (`no booking since`) only when the assessment
+//! the findings read judges its next payment missing: every account it was
+//! paid from has proven or exported data over the date. A payment that
+//! cannot be checked says why (`not checked: ...`), one not expected says
+//! why (`nothing more expected (...)`); neither is a lapse.
 //!
 //! The amount change on a series line is shown while the `amount_change`
 //! finding would still be current (90 days); after that only the current
@@ -166,8 +167,8 @@ use std::sync::Arc;
 
 use chrono::NaiveDate;
 use europenny_bank::{
-    Acknowledgement, AmountKind, Cadence, Date, FindingsConfig, Initiator, Series, Transaction,
-    normalize_iban,
+    AmountKind, Answer, Cadence, Date, FindingsConfig, Initiator, PaymentState, Series,
+    SeriesAssessment, Shortfall, Transaction, normalize_iban,
 };
 use europenny_facts::matching::ref_tokens;
 use europenny_facts::{
@@ -283,27 +284,58 @@ pub(crate) struct SeriesView {
     /// expects nothing more.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub next_due: Option<String>,
-    /// The next booking is overdue past the grace the findings use, and the
-    /// bank data reaches past that date.
+    /// The next expected payment is missing: overdue past the grace the
+    /// findings use, and every account it could be paid from has proven or
+    /// exported data over its date.
     pub lapsed: bool,
-    /// Set when the next booking is overdue by the date but due (plus
-    /// grace) on or after the series' horizon: the bank data ends on this
-    /// date, so whether it was booked cannot be told.
+    /// Set when the next expected payment is overdue but cannot be checked:
+    /// why (an account's data ends before it, or a gap covers it).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub data_ends: Option<String>,
+    pub not_checked: Option<String>,
+    /// Set when the next payment is not expected: why (the account closed,
+    /// the person said so).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub not_expected: Option<String>,
 }
 
 impl SeriesView {
-    /// The view of `s` as of `as_of`, not knowing where the bank data ends.
+    /// The view of `s` as of `as_of`, for a series whose bookings are all
+    /// there is: the data is assumed complete up to `as_of`, so a booking
+    /// overdue past the grace is lapsed. For amounts and tests; the tools
+    /// use [`SeriesView::of_with`].
     pub(crate) fn of(s: &Series, as_of: Option<Date>) -> SeriesView {
-        SeriesView::of_with(s, as_of, None)
+        let mut v = SeriesView::base(s, as_of);
+        v.lapsed = as_of.is_some_and(|d| d > s.next_due.add_days(s.grace_days));
+        v
     }
 
-    /// The view of `s` as of `as_of`, with the series' horizon (from
-    /// [`europenny_bank::DataHorizon::series_end`]): a booking due (plus
-    /// grace) on or after it is never shown as lapsed; the view says where
-    /// the data ends instead.
-    pub(crate) fn of_with(s: &Series, as_of: Option<Date>, horizon: Option<Date>) -> SeriesView {
+    /// The view of `s` as of `as_of` with its assessment (the one the
+    /// findings read): the next payment is lapsed only when the assessment
+    /// judges it missing; one that cannot be checked says why, one not
+    /// expected says why. Without an assessment (a habit, or no date)
+    /// nothing is claimed about the next payment.
+    pub(crate) fn of_with(
+        s: &Series,
+        as_of: Option<Date>,
+        judged: Option<&SeriesAssessment>,
+    ) -> SeriesView {
+        let mut v = SeriesView::base(s, as_of);
+        let Some(next) = judged.and_then(SeriesAssessment::next) else {
+            return v;
+        };
+        match next.state {
+            PaymentState::Missing => v.lapsed = true,
+            PaymentState::CannotBeChecked => {
+                v.not_checked = next.shortfall.as_ref().map(Shortfall::phrase);
+            }
+            PaymentState::NotExpected => v.not_expected = next.note.clone(),
+            PaymentState::Paid | PaymentState::Upcoming => {}
+        }
+        v
+    }
+
+    /// The view without any claim about the next payment.
+    fn base(s: &Series, as_of: Option<Date>) -> SeriesView {
         let primaries: Vec<_> = s.primaries().collect();
         // A fixed amount is shown as last booked; a variable one as typical
         // (`~`), since no single booking stands for it.
@@ -330,11 +362,6 @@ impl SeriesView {
         } else {
             None
         };
-        let late = s.next_due.add_days(s.grace_days);
-        let past = as_of.is_some_and(|d| d > late);
-        let checked = horizon.is_none_or(|h| late < h);
-        let lapsed = past && checked;
-        let data_ends = horizon.filter(|_| past && !checked).map(|h| h.to_string());
         SeriesView {
             series_id: s.id.clone(),
             counterparty: s.counterparty.clone(),
@@ -347,8 +374,9 @@ impl SeriesView {
             initiator: initiator_text(s.initiator),
             last_date: s.last_date.to_string(),
             next_due: Some(s.next_due.to_string()),
-            lapsed,
-            data_ends,
+            lapsed: false,
+            not_checked: None,
+            not_expected: None,
         }
     }
 
@@ -384,10 +412,12 @@ impl SeriesView {
             let _ = write!(s, "no booking since {} (was due {due})", self.last_date);
         } else if self.lapsed {
             let _ = write!(s, "no booking since {}", self.last_date);
+        } else if let Some(why) = &self.not_expected {
+            let _ = write!(s, "last {}, nothing more expected ({why})", self.last_date);
         } else if let Some(next) = &self.next_due {
             let _ = write!(s, "last {}, next {next}", self.last_date);
-            if let Some(end) = &self.data_ends {
-                let _ = write!(s, " (not checked: bank data ends {end})");
+            if let Some(why) = &self.not_checked {
+                let _ = write!(s, " (not checked: {why})");
             }
         } else {
             let _ = write!(s, "last {}", self.last_date);
@@ -551,6 +581,11 @@ pub(crate) enum BankSection {
         /// Subjects that series at this subject's payee belong to instead,
         /// by their refs (only when no series is linked).
         belongs_to: Vec<String>,
+        /// Where the bank data ends and how many expected payments cannot
+        /// be checked, when a linked series has one: the same line as the
+        /// findings, the overview and the digest.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        horizon: Option<String>,
     },
 }
 
@@ -616,9 +651,9 @@ pub(crate) struct Resolved {
 pub(crate) enum BankInput {
     NoStore(String),
     Unavailable(String),
-    /// The bookings and the store's acknowledgements (they decide which
-    /// accounts are closed, and so where each series' data ends).
-    Open(Arc<BankData>, Vec<Acknowledgement>),
+    /// The bookings and the store's answers (they decide which payments
+    /// are expected).
+    Open(Arc<BankData>, Vec<Answer>),
 }
 
 /// Read the store (from the cache when unchanged).
@@ -626,7 +661,7 @@ pub(crate) fn bank_input(ctx: &Ctx<'_>) -> BankInput {
     match ctx.bank() {
         Ok(BankState::Missing(p)) => BankInput::NoStore(display(&p)),
         Err(e) => BankInput::Unavailable(e),
-        Ok(BankState::Open(bank)) => match bank.acknowledgements() {
+        Ok(BankState::Open(bank)) => match bank.answers() {
             Ok(acks) => BankInput::Open(bank.data, acks),
             Err(e) => BankInput::Unavailable(e),
         },
@@ -1473,7 +1508,7 @@ fn cross_check(
     other_refs: &[OtherRef],
     others: &[OtherSubject],
     data: &BankData,
-    acks: &[Acknowledgement],
+    acks: &[Answer],
     as_of: NaiveDate,
     vocab: &Vocabulary,
 ) -> BankSection {
@@ -1481,10 +1516,10 @@ fn cross_check(
     let Linking { links, elsewhere } = link_series(card, other_refs, &detection.series, &data.txns);
     let facts = payment_facts(&card.facts, vocab);
     let as_of_date = Date::parse_iso(&as_of.to_string()).ok();
-    // Where each series' data ends, as the findings see it: nothing due
-    // after that is shown as lapsed.
-    let horizon = as_of_date.map(|d| data.horizon(d, acks));
-    let end_of = |s: &Series| horizon.as_ref().and_then(|h| h.series_end(&s.id));
+    // The assessment the findings read: a series lapses only when its
+    // next payment is judged missing there.
+    let assessment = as_of_date.map(|d| data.assessment(d, acks));
+    let judged = |s: &Series| assessment.as_ref().and_then(|a| a.series(&s.id));
     let closed = subject_closed(card);
     let latest_booking = data.latest_booking().map(|d| d.to_string());
     if links.is_empty() && !elsewhere.is_empty() {
@@ -1505,6 +1540,7 @@ fn cross_check(
                 .collect(),
             similar_payees: Vec::new(),
             belongs_to: owners,
+            horizon: None,
         };
     }
     if links.is_empty() {
@@ -1530,6 +1566,7 @@ fn cross_check(
                 .collect(),
             similar_payees: similar.into_iter().take(MAX_SIMILAR).collect(),
             belongs_to: Vec::new(),
+            horizon: None,
         };
     }
 
@@ -1556,7 +1593,7 @@ fn cross_check(
     let mut series = Vec::new();
     for l in &links {
         let s = l.series;
-        let view = SeriesView::of_with(s, as_of_date, end_of(s));
+        let view = SeriesView::of_with(s, as_of_date, judged(s));
         let view = if closed {
             view.without_projection()
         } else {
@@ -1675,12 +1712,18 @@ fn cross_check(
                 .unwrap_or_else(|| "no comparable series".to_string()),
         })
         .collect();
+    let horizon = series
+        .iter()
+        .any(|l| l.view.not_checked.is_some())
+        .then(|| assessment.as_ref().and_then(|a| a.horizon.line()))
+        .flatten();
     BankSection::Checked {
         latest_booking,
         series,
         unchecked_facts,
         similar_payees: Vec::new(),
         belongs_to: Vec::new(),
+        horizon,
     }
 }
 
@@ -2382,6 +2425,7 @@ impl CardView {
                 unchecked_facts,
                 similar_payees,
                 belongs_to,
+                horizon,
             } => {
                 if series.is_empty() {
                     if belongs_to.is_empty() {
@@ -2430,6 +2474,9 @@ impl CardView {
                 }
                 if series.len() > MAX_SERIES {
                     let _ = writeln!(s, "  ... {} more series", series.len() - MAX_SERIES);
+                }
+                if let Some(line) = horizon {
+                    let _ = writeln!(s, "  {}", one_line(line));
                 }
                 if !unchecked_facts.is_empty() {
                     let list: Vec<String> = unchecked_facts
@@ -3555,7 +3602,7 @@ mod tests {
         let text = case_text(card_cases::lapsed_beyond_the_data());
         assert!(
             text.contains(
-                "collected by the payee, last 2026-05-05, next 2026-06-05 (not checked: bank data ends 2026-05-05)\n    agrees: monthly_fee = booked 9.90 EUR\n"
+                "collected by the payee, last 2026-05-05, next 2026-06-05 (not checked: account ending 7890 has data only up to 2026-05-05)\n    agrees: monthly_fee = booked 9.90 EUR\n"
             ),
             "{text}"
         );
@@ -3567,16 +3614,33 @@ mod tests {
         let det = BankData::new(card_cases::lapsed_beyond_the_data().txns);
         let s = &det.detection().series[0];
         let as_of = Date::parse_iso("2026-12-04").ok();
-        let end = Date::parse_iso("2026-05-05").ok();
-        let v = SeriesView::of_with(s, as_of, end);
+        let a = det.assessment(as_of.unwrap(), &[]);
+        let v = SeriesView::of_with(s, as_of, a.series(&s.id));
         assert!(!v.lapsed);
-        assert_eq!(v.data_ends.as_deref(), Some("2026-05-05"));
+        assert_eq!(
+            v.not_checked.as_deref(),
+            Some("account ending 7890 has data only up to 2026-05-05")
+        );
         // With the data reaching past the due date it lapses as before.
-        let v = SeriesView::of_with(s, as_of, Date::parse_iso("2026-11-30").ok());
-        assert!(v.lapsed && v.data_ends.is_none());
+        let mut txns = card_cases::lapsed_beyond_the_data().txns;
+        let mut later = txns[0].clone();
+        later.booking_date = Date::parse_iso("2026-11-30").unwrap();
+        later.payee = "Anderer Laden".into();
+        later.payee_norm = "anderer laden".into();
+        later.iban = None;
+        later.purpose = None;
+        later.amount_minor = -1_234;
+        later.id = "later".into();
+        txns.push(later);
+        let wide = BankData::new(txns);
+        let a = wide.assessment(as_of.unwrap(), &[]);
+        let v = SeriesView::of_with(s, as_of, a.series(&s.id));
+        assert!(v.lapsed && v.not_checked.is_none(), "{v:?}");
         // Not yet past the grace: nothing to say either way.
-        let v = SeriesView::of_with(s, Date::parse_iso("2026-06-06").ok(), end);
-        assert!(!v.lapsed && v.data_ends.is_none());
+        let june = Date::parse_iso("2026-06-06").unwrap();
+        let a = det.assessment(june, &[]);
+        let v = SeriesView::of_with(s, Some(june), a.series(&s.id));
+        assert!(!v.lapsed && v.not_checked.is_none(), "{v:?}");
     }
 
     #[test]

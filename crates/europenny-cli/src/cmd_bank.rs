@@ -9,13 +9,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
+use europenny_bank::ids::mark;
 use europenny_bank::{
-    BankError, CounterpartyQuery, DataHorizon, Date, Detection, Direction, Finding, FindingKind,
-    FindingsConfig, Profile, ProfileOutcome, ReadCounts, ReadImport, SCHEMA_VERSION, Severity,
-    StatementDraft, Store, Transaction, check_profile_text, counterparty_report, csv_dry_run,
-    csv_report, data_horizon_with, detect_series, findings_with, format_minor, import_log_detail,
-    linked_folder_file, mask_numbers, named_profile, parse_csv_lenient, parse_statement_draft,
-    probe, profile_folder_files, profile_name_problem, profile_write_plan, render_report,
+    Assessment, BankError, CounterpartyQuery, Date, Detection, Direction, Finding, FindingKind,
+    FindingState, FindingsConfig, Profile, ProfileOutcome, ReadCounts, ReadImport, SCHEMA_VERSION,
+    Severity, StatementDraft, Store, Transaction, assess, check_profile_text, counterparty_report,
+    csv_dry_run, csv_report, detect_series, format_minor, import_log_detail, linked_folder_file,
+    mask_numbers, named_profile, parse_csv_lenient, parse_statement_draft, probe,
+    profile_folder_files, profile_name_problem, profile_write_plan, render_report,
     statement_dry_run, statement_report, stored_profile_path, stored_profiles, write_profile,
 };
 use europenny_mcp::{
@@ -221,27 +222,68 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Acknowledge a finding so it no longer shows by default.
-    Ack {
+    /// Answer a finding with the person's word: seen (no longer new),
+    /// explained (with --words; closes this occurrence), skip_once (this
+    /// payment is not expected) or not_applicable (never again for this
+    /// series). A finding that gets worse later opens again.
+    Answer {
         /// Finding id or a unique prefix of it.
         id: String,
+        /// seen, explained, skip_once or not_applicable.
+        state: String,
         /// The SQLite store.
         #[arg(long)]
         db: PathBuf,
-        /// A note kept with the acknowledgement.
+        /// The person's words, kept with the answer (required for explained).
         #[arg(long)]
-        note: Option<String>,
+        words: Option<String>,
         /// Look the finding up as of this date (YYYY-MM-DD); defaults to today (the local date).
         #[arg(long, value_name = "YYYY-MM-DD")]
         as_of: Option<String>,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
-    /// Remove an acknowledgement.
-    Unack {
-        /// Finding id or a unique prefix of an acknowledged id.
+    /// Remove every answer to a finding: it is judged as new again.
+    Unanswer {
+        /// Finding id or a unique prefix of an answered id.
         id: String,
         /// The SQLite store.
         #[arg(long)]
         db: PathBuf,
+    },
+    /// Record that an account is closed: payments expected on it after the
+    /// date are not expected; those before are judged as before.
+    CloseAccount {
+        /// The account's last characters (at least four), as shown.
+        account: String,
+        /// The first day the account no longer exists (YYYY-MM-DD).
+        #[arg(long, value_name = "YYYY-MM-DD")]
+        from: String,
+        /// The person's words, kept with the closure.
+        #[arg(long)]
+        words: String,
+        /// The SQLite store.
+        #[arg(long)]
+        db: PathBuf,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record that a closed account is open again: its closing no longer
+    /// holds (it stays in the history) and its payments are judged again.
+    ReopenAccount {
+        /// The account's last characters (at least four), as shown.
+        account: String,
+        /// The person's words, kept with the statement.
+        #[arg(long)]
+        words: String,
+        /// The SQLite store.
+        #[arg(long)]
+        db: PathBuf,
+        /// Print JSON.
+        #[arg(long)]
+        json: bool,
     },
     /// What the store holds per account (numbers masked): the periods
     /// covered and how firmly, where the data ends, held export rows,
@@ -440,8 +482,8 @@ fn install_folder(spec: &str, spec_is_dir: bool, from: Option<&Path>) -> Result<
 
 /// Why `cmd` is refused in an unattended session run
 /// (`EUROPENNY_SESSION_RUN` set): retiring, restoring, accepting a held
-/// row, keeping two bookings and accepting a mismatch are the person's own
-/// word, from their own shell. A pure decision on the command.
+/// row, keeping two bookings, accepting a mismatch, answering a finding and
+/// closing an account are the person's own word, from their own shell. A pure decision on the command.
 fn person_only_refusal(cmd: &Command, session_run: bool) -> Option<String> {
     if !session_run {
         return None;
@@ -454,6 +496,10 @@ fn person_only_refusal(cmd: &Command, session_run: bool) -> Option<String> {
             same_as: Some(_), ..
         } => "links a held row to a stored booking",
         Command::KeepBoth { .. } => "keeps two bookings as two",
+        Command::Answer { .. } => "answers a finding",
+        Command::Unanswer { .. } => "removes an answer",
+        Command::CloseAccount { .. } => "records that an account is closed",
+        Command::ReopenAccount { .. } => "records that an account is open again",
         Command::Import {
             accept_mismatch: true,
             ..
@@ -650,6 +696,36 @@ fn open_for_writing(
     Ok(store)
 }
 
+/// What `close-account` and `reopen-account` print.
+fn closure_out(
+    c: &europenny_bank::AccountClosure,
+    warnings: Vec<String>,
+    json: bool,
+    out: &mut dyn Write,
+) -> Result<i32> {
+    if json {
+        let v = json!({
+            "account": c.account_shown,
+            "closed_from": c.closed_from,
+            "reopened": c.reopened,
+            "words": c.words,
+            "warnings": warnings,
+        });
+        writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+        return Ok(0);
+    }
+    let then = if c.reopened {
+        "payments expected on it are judged again"
+    } else {
+        "payments expected on it after that are not expected"
+    };
+    writeln!(out, "{}; {then}", c.sentence())?;
+    for w in warnings {
+        warn_line(Some(w), false, out)?;
+    }
+    Ok(0)
+}
+
 /// The note for an older store that a reading command could not show in
 /// full, as a warning line.
 fn upgrade_line(store: &Store, json: bool, out: &mut dyn Write) -> Result<()> {
@@ -668,10 +744,10 @@ fn money(minor: i64) -> String {
     format_minor(minor, 2)
 }
 
-/// All findings as of a date, with acknowledgements applied (an acknowledged
-/// `stale_account` closes the account), and where the bank data ends as of
-/// that date. Series are detected once for both.
-fn all_findings(store: &Store, as_of: Date) -> Result<(Vec<Finding>, DataHorizon)> {
+/// The assessment as of a date: every expected payment judged against the
+/// store's coverage, the findings with the person's answers applied, and
+/// where the bank data ends. Series are detected once for all of it.
+fn all_findings(store: &Store, as_of: Date) -> Result<Assessment> {
     let txns: Vec<Transaction> = store
         .transactions(None, None)?
         .into_iter()
@@ -679,12 +755,14 @@ fn all_findings(store: &Store, as_of: Date) -> Result<(Vec<Finding>, DataHorizon
         .collect();
     let detection = detect_series(&txns);
     let cfg = FindingsConfig::default();
-    let acks = store.acknowledgements()?;
-    let periods = store.unchecked_periods()?;
-    Ok((
-        findings_with(&txns, &detection, as_of, &cfg, &acks, &periods),
-        data_horizon_with(&txns, &detection, as_of, &cfg, &acks, &periods),
-    ))
+    let answers = store.answers()?;
+    let coverage = store.coverage_view()?;
+    let mut a = assess(&txns, &detection, as_of, &cfg, Some(&coverage), &answers);
+    // Shown until a writing command recorded it as shown.
+    if a.notice.is_some() && store.migration_notice_shown()? {
+        a.notice = None;
+    }
+    Ok(a)
 }
 
 /// The one id among `ids` that starts with `prefix`.
@@ -715,7 +793,58 @@ fn transaction_json(t: &europenny_bank::Transaction, raw: bool) -> Result<Value>
     Ok(v)
 }
 
+impl Command {
+    /// The store the command reads or writes, if it names one.
+    fn db(&self) -> Option<&Path> {
+        match self {
+            Command::Import { db, .. }
+            | Command::BookingsCheck { db, .. }
+            | Command::BookingsWrite { db, .. }
+            | Command::Recurring { db, .. }
+            | Command::Findings { db, .. }
+            | Command::Answer { db, .. }
+            | Command::Unanswer { db, .. }
+            | Command::CloseAccount { db, .. }
+            | Command::ReopenAccount { db, .. }
+            | Command::Status { db, .. }
+            | Command::Retire { db, .. }
+            | Command::KeepBoth { db, .. }
+            | Command::Restore { db, .. }
+            | Command::AcceptHeld { db, .. }
+            | Command::Counterparty { db, .. } => Some(db),
+            Command::ProfileCheck { db, .. } => db.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// The output as shown ([`europenny_bank::ids::show`]): marked booking ids
+/// the store at `db` holds in their shown form (ten hex digits and the
+/// ordinal, lengthened until unique), a `short_id` beside each stored
+/// booking `id` of JSON. Payees, purposes and raw lines never change.
+fn shown_ids(text: &str, db: Option<&Path>) -> String {
+    if !europenny_bank::ids::needs_showing(text) {
+        return text.to_string();
+    }
+    let stored = db
+        .and_then(|db| Store::open_read_only(db).ok().flatten())
+        .and_then(|s| s.short_booking_ids().ok())
+        .unwrap_or_default();
+    europenny_bank::ids::show(text, &stored)
+}
+
+/// Run `cmd`; its output and its error show every booking id in its shown
+/// form. Commands take the full id, the shown form or a unique prefix.
 fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<i32> {
+    let db = cmd.db().map(Path::to_path_buf);
+    let mut buf = Vec::new();
+    let result = execute_raw(cmd, today, now, &mut buf);
+    let text = String::from_utf8_lossy(&buf);
+    out.write_all(shown_ids(&text, db.as_deref()).as_bytes())?;
+    result.map_err(|e| anyhow::anyhow!(shown_ids(&format!("{e:#}"), db.as_deref())))
+}
+
+fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<i32> {
     if let Some(r) = person_only_refusal(&cmd, in_session_run()) {
         bail!(r);
     }
@@ -1185,75 +1314,132 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 None => today,
             };
             let store = open_existing(&db)?;
-            let (list, horizon) = all_findings(&store, as_of)?;
-            let shown: Vec<&Finding> = list
+            let assessment = all_findings(&store, as_of)?;
+            let shown: Vec<&Finding> = assessment
+                .findings
                 .iter()
-                .filter(|f| all || ((include_history || !f.historic) && f.acknowledged.is_none()))
+                .filter(|f| all || ((include_history || !f.historic) && !f.state.closes()))
                 .collect();
             let store_lines = store.status_lines()?;
-            print_findings(&list, &shown, &horizon, &store_lines, json, out)?;
+            print_findings(&assessment, &shown, &store_lines, json, out)?;
             upgrade_line(&store, json, out)?;
             let fail = fail_on.is_some_and(|min| shown.iter().any(|f| f.severity >= min));
             Ok(i32::from(fail))
         }
-        Command::Ack {
+        Command::Answer {
             id,
+            state,
             db,
-            note,
+            words,
             as_of,
+            json,
         } => {
             let as_of = match as_of {
                 Some(s) => parse_date(&s, "--as-of")?,
                 None => today,
             };
+            let state = FindingState::person(&state).map_err(anyhow::Error::msg)?;
             // Under the write lock from the start: an older store is migrated
             // only here, with a run log line.
             require_store(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
             let store = open_for_writing(&db, false, journal.journal(), &mut warnings)?;
-            let (list, _) = all_findings(&store, as_of)?;
+            let list = all_findings(&store, as_of)?.findings;
             let full = resolve_prefix(&id, list.iter().map(|f| f.id.as_str()))?;
             let Some(f) = list.iter().find(|f| f.id == full) else {
                 bail!("no finding {full}");
             };
-            // Stored under the ack key: for amount changes it names the
-            // latest change, so a further change shows the finding again.
-            // An older acknowledgement of the same finding is replaced.
-            store.acknowledge_finding(f, note.as_deref(), now)?;
+            let answer = store.answer(f, state, words.as_deref(), now)?;
             warnings.extend(journal.journal().and_then(|j| {
                 journal_line(
                     j,
-                    europenny_intake::JournalEntry::new("bank_ack", "ok")
+                    europenny_intake::JournalEntry::new("bank_answer", "ok")
                         .id(full.clone())
-                        .detail(f.message.clone()),
+                        .detail(format!("{}: {}", state.as_str(), f.message)),
                 )
             }));
-            writeln!(out, "acknowledged {full}: {}", f.message)?;
+            if json {
+                let v = json!({
+                    "finding": full,
+                    "state": state.as_str(),
+                    "words": answer.words,
+                    "payments": answer.payments,
+                    "message": f.message,
+                    "warnings": warnings,
+                });
+                writeln!(out, "{}", serde_json::to_string_pretty(&v)?)?;
+                return Ok(0);
+            }
+            writeln!(out, "{} {full}: {}", state.as_str(), f.message)?;
             for w in warnings {
                 warn_line(Some(w), false, out)?;
             }
             Ok(0)
         }
-        Command::Unack { id, db } => {
+        Command::Unanswer { id, db } => {
             require_store(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
             let store = open_for_writing(&db, false, journal.journal(), &mut warnings)?;
-            let acks = store.acknowledgements()?;
-            let full = resolve_prefix(&id, acks.iter().map(|a| a.finding_id.as_str()))?;
-            store.unacknowledge(&full)?;
+            let answers = store.answers()?;
+            let full = resolve_prefix(&id, answers.iter().map(|a| a.finding_id.as_str()))?;
+            store.unanswer(&full)?;
             warnings.extend(journal.journal().and_then(|j| {
                 journal_line(
                     j,
-                    europenny_intake::JournalEntry::new("bank_unack", "ok").id(full.clone()),
+                    europenny_intake::JournalEntry::new("bank_unanswer", "ok").id(full.clone()),
                 )
             }));
-            writeln!(out, "removed acknowledgement {full}")?;
+            writeln!(out, "removed the answers to {full}")?;
             for w in warnings {
                 warn_line(Some(w), false, out)?;
             }
             Ok(0)
+        }
+        Command::CloseAccount {
+            account,
+            from,
+            words,
+            db,
+            json,
+        } => {
+            let from = parse_date(&from, "--from")?;
+            require_store(&db)?;
+            let journal = journal_lock(&db)?;
+            let mut warnings = Vec::new();
+            let store = open_for_writing(&db, false, journal.journal(), &mut warnings)?;
+            let c = store.close_account(&account, from, &words, now)?;
+            warnings.extend(journal.journal().and_then(|j| {
+                journal_line(
+                    j,
+                    europenny_intake::JournalEntry::new("bank_close_account", "ok")
+                        .id(c.account_shown.clone())
+                        .detail(c.sentence()),
+                )
+            }));
+            closure_out(&c, warnings, json, out)
+        }
+        Command::ReopenAccount {
+            account,
+            words,
+            db,
+            json,
+        } => {
+            require_store(&db)?;
+            let journal = journal_lock(&db)?;
+            let mut warnings = Vec::new();
+            let store = open_for_writing(&db, false, journal.journal(), &mut warnings)?;
+            let c = store.reopen_account(&account, &words, now)?;
+            warnings.extend(journal.journal().and_then(|j| {
+                journal_line(
+                    j,
+                    europenny_intake::JournalEntry::new("bank_reopen_account", "ok")
+                        .id(c.account_shown.clone())
+                        .detail(c.sentence()),
+                )
+            }));
+            closure_out(&c, warnings, json, out)
         }
         Command::Status { db, booking, json } => {
             let store = open_existing(&db)?;
@@ -1306,12 +1492,12 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 writeln!(
                     out,
                     "retired {} {} {} {}: {}\nkept in the store, no longer counted; `europenny bank restore {}` undoes it",
-                    r.id,
+                    mark(&r.id),
                     r.date,
                     money(r.amount_minor),
                     r.counterparty,
                     r.reason,
-                    r.id
+                    mark(&r.id)
                 )?;
             }
             for w in warnings {
@@ -1377,7 +1563,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 writeln!(
                     out,
                     "restored {} {} {}; it counts again",
-                    r.id,
+                    mark(&r.id),
                     r.date,
                     money(r.amount_minor)
                 )?;
@@ -1425,7 +1611,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
                 writeln!(
                     out,
                     "linked the held row {id} to the stored booking {}; nothing new was stored",
-                    r.transaction_id
+                    mark(&r.transaction_id)
                 )?;
             } else {
                 write!(out, "{}", render_accepted(&r, &[]))?;
@@ -1600,27 +1786,34 @@ fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()>
 }
 
 fn print_findings(
-    all: &[Finding],
+    assessment: &Assessment,
     shown: &[&Finding],
-    horizon: &DataHorizon,
     store_lines: &[String],
     json: bool,
     out: &mut dyn Write,
 ) -> Result<()> {
+    let all = &assessment.findings;
+    let horizon = &assessment.horizon;
     let as_of = horizon.as_of;
     let historic = all
         .iter()
-        .filter(|f| f.historic && f.acknowledged.is_none())
+        .filter(|f| f.historic && !f.state.closes())
         .count();
-    let acknowledged = all.iter().filter(|f| f.acknowledged.is_some()).count();
+    let resolved = all
+        .iter()
+        .filter(|f| f.state == FindingState::ResolvedByEvidence)
+        .count();
+    let answered = all.iter().filter(|f| f.state.closes()).count() - resolved;
     if json {
         let mut value = json!({
             "as_of": as_of,
             "findings": shown,
             "not_shown": all.len() - shown.len(),
             "historic": historic,
-            "acknowledged": acknowledged,
+            "answered": answered,
+            "resolved_by_evidence": resolved,
             "horizon": horizon,
+            "notice": assessment.notice,
         });
         if !store_lines.is_empty() {
             value["store"] = json!(store_lines);
@@ -1631,14 +1824,27 @@ fn print_findings(
     let hidden = all.len() - shown.len();
     write!(out, "Findings as of {as_of}: {}", shown.len())?;
     if hidden > 0 {
+        let parts: Vec<String> = [
+            (historic, "in history"),
+            (answered, "answered"),
+            (resolved, "resolved by a booking"),
+        ]
+        .into_iter()
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, what)| format!("{n} {what}"))
+        .collect();
         write!(
             out,
-            " ({hidden} not shown: {historic} in history, {acknowledged} acknowledged; --all shows them)"
+            " ({hidden} not shown: {}; --all shows them)",
+            parts.join(", ")
         )?;
     }
     writeln!(out)?;
     if let Some(line) = horizon.line() {
         writeln!(out, "  {line}")?;
+    }
+    if let Some(note) = &assessment.notice {
+        writeln!(out, "  {note}")?;
     }
     for line in store_lines {
         writeln!(out, "  {line}")?;
@@ -1667,11 +1873,15 @@ fn print_findings(
         if f.historic {
             line.push_str(" [history]");
         }
-        if let Some(a) = &f.acknowledged {
-            match &a.note {
-                Some(n) => line.push_str(&format!(" [acknowledged: {n}]")),
-                None => line.push_str(" [acknowledged]"),
+        if let Some(c) = &f.changed {
+            line.push_str(&format!(" [{c}]"));
+        } else if let Some(a) = &f.answered {
+            match &a.words {
+                Some(n) => line.push_str(&format!(" [{}: {n}]", a.state.as_str())),
+                None => line.push_str(&format!(" [{}]", a.state.as_str())),
             }
+        } else if f.state == FindingState::ResolvedByEvidence {
+            line.push_str(" [resolved_by_evidence]");
         }
         writeln!(out, "{line}")?;
     }
@@ -1772,7 +1982,7 @@ mod tests {
         assert!(db.parent().unwrap().join(".europenny-write.lock").is_file());
         let status = exec(&["status", "--db", d]);
         assert!(status.starts_with("bank status: 1 account(s)"), "{status}");
-        assert!(status.contains(": export ("), "{status}");
+        assert!(status.contains(": exported ("), "{status}");
         assert!(!status.contains("1234567890"), "{status}");
         let v: Value = serde_json::from_str(&exec(&["status", "--db", d, "--json"])).unwrap();
         assert_eq!(v["accounts"].as_array().unwrap().len(), 1);
@@ -1783,17 +1993,32 @@ mod tests {
             .unwrap()[0]
             .id
             .clone();
-        let one = exec(&["status", "--db", d, "--booking", &id]);
+        // Shown as ten hex digits and the ordinal; the shown form, a
+        // unique prefix or the full id are accepted.
+        let shown = Store::open_read_only(&db)
+            .unwrap()
+            .unwrap()
+            .short_booking_ids()
+            .unwrap()[&id]
+            .clone();
+        assert_eq!(shown, format!("{}-0", &id[..10]));
+        let one = exec(&["status", "--db", d, "--booking", &shown]);
         assert!(one.contains("source csv"), "{one}");
+        assert!(!one.contains(&id), "{one}");
+        assert!(exec_err(&["status", "--db", d, "--booking", "abc"]).contains("too short"));
         let r = exec(&[
             "retire",
-            &id,
+            &id[..12],
             "--reason",
             "doppelt, sagt die Bank",
             "--db",
             d,
         ]);
-        assert!(r.starts_with(&format!("retired {id}")), "{r}");
+        assert!(r.starts_with(&format!("retired {shown} ")), "{r}");
+        assert!(
+            r.contains(&format!("`europenny bank restore {shown}` undoes it")),
+            "{r}"
+        );
         let f = exec(&["findings", "--db", d]);
         assert!(f.contains("1 booking(s) retired by the person"), "{f}");
         let v: Value = serde_json::from_str(&exec(&["findings", "--db", d, "--json"])).unwrap();
@@ -1801,7 +2026,7 @@ mod tests {
         assert!(
             exec_err(&["retire", &id, "--reason", "again", "--db", d]).contains("no live booking")
         );
-        assert!(exec(&["restore", &id, "--db", d]).contains("it counts again"));
+        assert!(exec(&["restore", &shown, "--db", d]).contains("it counts again"));
         assert!(exec_err(&["accept-held", "7", "--db", d]).contains("7 is no held row"));
         // A store with a second name is not opened for writing.
         let other = db.with_file_name("second-name.db");
@@ -1811,7 +2036,7 @@ mod tests {
     }
 
     #[test]
-    fn a_closed_account_is_acknowledged_and_its_debits_checked() {
+    fn a_closed_account_expects_nothing_after_its_closing() {
         let (_dir_db, db) = temp_db("stale");
         import_both(&db);
         // A second account without a name, last exported with September: a
@@ -1842,7 +2067,7 @@ mod tests {
             .unwrap_or_default();
         assert!(
             line.ends_with(
-                "account ending 2233: no bookings since 2026-09-05; 2 expected payments cannot be checked: Beispiel Turnhalle e.V. It was not booked on any other account since, so it may have stopped. Import a newer export, or acknowledge if the account is closed: they are then checked against the newest data."
+                "account ending 2233: no bookings since 2026-09-05; 2 expected payments cannot be checked: Beispiel Turnhalle e.V. It was not booked on any other account since. Import a newer export, or record that the account is closed: payments expected after the closing date are then not expected."
             ),
             "{imported}\n{text}"
         );
@@ -1851,25 +2076,20 @@ mod tests {
             !text.contains("stopped_series   Beispiel Turnhalle"),
             "{imported}\n{text}"
         );
-        // Acknowledged as closed: the debit is checked against the main
-        // account's data and reported as stopped.
-        let prefix = line.get(..SHORT_ID).unwrap_or_default();
-        exec(&[
-            "ack",
-            prefix,
-            "--db",
-            db,
-            "--as-of",
-            "2026-12-04",
-            "--note",
-            "closed",
-        ]);
+        // Recorded as closed from 2026-09-06: what was expected after it is
+        // not expected; nothing stale, nothing stopped.
+        Store::open(Path::new(db))
+            .unwrap()
+            .close_account(
+                "2233",
+                Date::parse_iso("2026-09-06").unwrap(),
+                "closed in September",
+                "t",
+            )
+            .unwrap();
         let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
         assert!(!text.contains("stale_account"), "{text}");
-        assert!(
-            text.contains("WARNING  stopped_series    Beispiel Turnhalle e.V. has not collected"),
-            "{text}"
-        );
+        assert!(!text.contains("Beispiel Turnhalle"), "{text}");
     }
 
     #[test]
@@ -1993,7 +2213,7 @@ mod tests {
         let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
         assert!(
             text.starts_with(
-                "Findings as of 2026-12-04: 4 (3 not shown: 3 in history, 0 acknowledged; --all shows them)\n  in history: 1 stopped_series\n  in history: 1 amount_change\n  in history: 1 duplicate_payment\n"
+                "Findings as of 2026-12-04: 4 (3 not shown: 3 in history; --all shows them)\n  in history: 1 stopped_series\n  in history: 1 amount_change\n  in history: 1 duplicate_payment\n"
             ),
             "{text}"
         );
@@ -2087,12 +2307,15 @@ mod tests {
         }
         assert_eq!(std::fs::read(&db).unwrap(), before);
         // A writer migrates, under the lock, with a run log line.
-        let e = format!("{:#}", run(&["ack", "ffffffff", "--db", dbs]).unwrap_err());
+        let e = format!(
+            "{:#}",
+            run(&["answer", "ffffffff", "seen", "--db", dbs]).unwrap_err()
+        );
         assert!(e.contains("no finding id"), "{e}");
         let log =
             std::fs::read_to_string(tmp.path().join("data/_europenny/journal.jsonl")).unwrap();
         assert!(log.contains("bank_migrate"), "{log}");
-        assert!(log.contains("schema 1 to 3"), "{log}");
+        assert!(log.contains("schema 1 to 4"), "{log}");
         assert!(run(&["findings", "--db", dbs]).is_ok());
         // A file that is no store: refused, unchanged.
         let other = tmp.path().join("other.db");
@@ -2103,13 +2326,13 @@ mod tests {
         let o = other.to_str().unwrap();
         let e = format!("{:#}", run(&["findings", "--db", o]).unwrap_err());
         assert!(e.contains("not a europenny bank store"), "{e}");
-        let e = format!("{:#}", run(&["unack", "ffff", "--db", o]).unwrap_err());
+        let e = format!("{:#}", run(&["unanswer", "ffff", "--db", o]).unwrap_err());
         assert!(e.contains("not a europenny bank store"), "{e}");
     }
 
     #[test]
-    fn ack_and_unack_by_prefix() {
-        let (_dir_db, db) = temp_db("ack");
+    fn answer_and_unanswer_by_prefix() {
+        let (_dir_db, db) = temp_db("answer");
         import_both(&db);
         let db = db.to_str().unwrap();
         let text = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
@@ -2119,24 +2342,42 @@ mod tests {
             .unwrap()
             .to_string();
         let prefix = &line[..SHORT_ID];
+        // Explained needs the person's words; an unknown state and the
+        // tool's own state are refused.
+        for (state, want) in [
+            ("explained", "explained needs the person's words"),
+            ("resolved_by_evidence", "set by the tool only"),
+            (
+                "later",
+                "state must be one of seen, explained, skip_once, not_applicable",
+            ),
+        ] {
+            let e = format!(
+                "{:#}",
+                try_exec(&["answer", prefix, state, "--db", db, "--as-of", "2026-12-04"])
+                    .unwrap_err()
+            );
+            assert!(e.contains(want), "{state}: {e}");
+        }
         let out = exec(&[
-            "ack",
+            "answer",
             prefix,
+            "explained",
             "--db",
             db,
             "--as-of",
             "2026-12-04",
-            "--note",
+            "--words",
             "cancelled",
         ]);
-        assert!(out.starts_with("acknowledged "), "{out}");
+        assert!(out.starts_with("explained "), "{out}");
         let after = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
         assert!(!after.contains("Streamflix"), "{after}");
-        assert!(after.contains("1 acknowledged"), "{after}");
+        assert!(after.contains("1 answered"), "{after}");
         let all = exec(&["findings", "--db", db, "--as-of", "2026-12-04", "--all"]);
-        assert!(all.contains("[acknowledged: cancelled]"), "{all}");
-        let out = exec(&["unack", prefix, "--db", db]);
-        assert!(out.starts_with("removed acknowledgement "), "{out}");
+        assert!(all.contains("[explained: cancelled]"), "{all}");
+        let out = exec(&["unanswer", prefix, "--db", db]);
+        assert!(out.starts_with("removed the answers to "), "{out}");
         let again = exec(&["findings", "--db", db, "--as-of", "2026-12-04"]);
         assert!(again.contains("Streamflix"), "{again}");
     }
@@ -2297,6 +2538,31 @@ mod tests {
             (
                 &["keep-both", "a", "b", "--db", "s.db"][..],
                 "keeps two bookings",
+            ),
+            (
+                &["answer", "abcd", "seen", "--db", "s.db"][..],
+                "answers a finding",
+            ),
+            (
+                &["unanswer", "abcd", "--db", "s.db"][..],
+                "removes an answer",
+            ),
+            (
+                &[
+                    "close-account",
+                    "2233",
+                    "--from",
+                    "2026-10-01",
+                    "--words",
+                    "w",
+                    "--db",
+                    "s.db",
+                ][..],
+                "records that an account is closed",
+            ),
+            (
+                &["reopen-account", "2233", "--words", "w", "--db", "s.db"][..],
+                "records that an account is open again",
             ),
             (
                 &[
@@ -2550,8 +2816,9 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&list).unwrap();
         let id = v["findings"][0]["id"].as_str().unwrap().to_string();
         exec(&[
-            "ack",
+            "answer",
             &id,
+            "seen",
             "--db",
             db.to_str().unwrap(),
             "--as-of",
@@ -2559,7 +2826,7 @@ mod tests {
         ]);
         let j = europenny_intake::read_journal(data.path()).unwrap();
         let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();
-        assert_eq!(ops, ["bank_import", "bank_import", "bank_ack"]);
+        assert_eq!(ops, ["bank_import", "bank_import", "bank_answer"]);
         assert_eq!(j.entries[0].ids, ["musterbank-west-2025-10-to-2026-08.csv"]);
         assert_eq!(j.entries[0].hashes[0].len(), 64);
         assert_eq!(j.entries[2].ids, [id]);
@@ -2721,7 +2988,7 @@ mod tests {
             try_exec(&["bookings-write", &st(f), "--db", db_s]).unwrap();
         }
         let (_, f) = try_exec(&["findings", "--db", db_s, "--as-of", "2026-12-18"]).unwrap();
-        assert!(f.contains("Not balance-checked"), "{f}");
+        assert!(f.contains("Not proven or exported"), "{f}");
         let j = europenny_intake::read_journal(&data).unwrap();
         let ops: Vec<&str> = j.entries.iter().map(|e| e.op.as_str()).collect();
         assert_eq!(
@@ -2749,3 +3016,7 @@ mod tests {
         assert!(c.contains("error: source"), "{c}");
     }
 }
+
+#[cfg(test)]
+#[path = "cmd_bank_acceptance.rs"]
+mod acceptance;

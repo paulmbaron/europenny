@@ -1864,7 +1864,8 @@ fn a_redated_booking_in_the_tail_is_held_then_linked() {
     assert_eq!((r.imported, r.held.len()), (2, 1));
     assert!(
         r.held[0].reason.starts_with(&format!(
-            "probably the stored booking {pending} under another date or wording"
+            "probably the stored booking {} under another date or wording",
+            crate::ids::mark(&pending)
         )),
         "{}",
         r.held[0].reason
@@ -2177,15 +2178,17 @@ fn a_pending_form_three_days_earlier_is_held_then_named_as_a_twin() {
     let r = store.import(&rows, "nov-2.csv", "t4").unwrap();
     assert_eq!(r.imported, 0);
     let notes = r.notes().join("\n");
+    // Booking ids are marked as ids, for the command to show them short.
+    let (pm, bm) = (crate::ids::mark(&pending), crate::ids::mark(&booked));
     assert!(
         notes.contains(&format!(
-            "the file lacks 1 stored booking of its own date range (a filtered or partial export); nothing in that range was changed: {pending} (2026-11-05, -12.34, Shop Beispiel)"
+            "the file lacks 1 stored booking of its own date range (a filtered or partial export); nothing in that range was changed: {pm} (2026-11-05, -12.34, Shop Beispiel)"
         )),
         "{notes}"
     );
     assert!(
         notes.contains(&format!(
-            "{pending} (2026-11-05, -12.34, Shop Beispiel) may be an earlier pending form of {booked} (2026-11-08, -12.34, Shop Beispiel), or a second real payment: check, then keep both: `europenny bank keep-both {pending} {booked}`, or retire it on the person's word: `europenny bank retire {pending} --reason ...`"
+            "{pm} (2026-11-05, -12.34, Shop Beispiel) may be an earlier pending form of {bm} (2026-11-08, -12.34, Shop Beispiel), or a second real payment: check, then keep both: `europenny bank keep-both {pm} {bm}`, or retire it on the person's word: `europenny bank retire {pm} --reason ...`"
         )),
         "{notes}"
     );

@@ -181,7 +181,7 @@ fn acceptance_1_skipped_rent_is_reported() {
     assert_eq!(old.id, rent[0].id);
     assert!(
         old.message
-            .ends_with("No catch-up payment followed: check whether it is still owed."),
+            .contains("No catch-up payment followed: check whether it is still owed."),
         "{}",
         old.message
     );

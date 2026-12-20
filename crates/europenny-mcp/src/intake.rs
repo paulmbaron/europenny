@@ -481,15 +481,15 @@ pub(crate) fn subject_suggest(ctx: &Ctx<'_>, a: SuggestArgs) -> Result<String, S
         BankInput::Open(data, acks) => {
             let det = data.detection();
             let as_of = bank_date(ctx.today).ok();
-            // Nothing due after the series' data ends is shown as lapsed.
-            let horizon = as_of.map(|d| data.horizon(d, acks));
+            // A series lapses only when the assessment judges it missing.
+            let assessment = as_of.map(|d| data.assessment(d, acks));
             let found = payee_series(&det.series, &data.txns, cp, &refs);
             let views = found
                 .into_iter()
                 .filter_map(|p| {
                     det.series.iter().find(|s| s.id == p.series_id).map(|s| {
-                        let end = horizon.as_ref().and_then(|h| h.series_end(&s.id));
-                        (p, SeriesView::of_with(s, as_of, end))
+                        let judged = assessment.as_ref().and_then(|a| a.series(&s.id));
+                        (p, SeriesView::of_with(s, as_of, judged))
                     })
                 })
                 .collect();
@@ -789,10 +789,11 @@ pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String
     }
     let as_of = ctx.as_of(a.as_of.as_deref())?;
     let bank = match crate::tools::open_bank(ctx)? {
-        Some(b) => b.findings(bank_date(as_of)?)?,
-        None => Vec::new(),
+        Some(b) => Some(b.assessment(bank_date(as_of)?)?),
+        None => None,
     };
-    let g = digest(&cfg, &DigestOptions { since, as_of }, &bank).map_err(|e| e.to_string())?;
+    let g = digest(&cfg, &DigestOptions { since, as_of }, bank.as_deref())
+        .map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&json!({"digest": g.capped()})),
         Format::Text => Ok(g.render_text()),
@@ -1182,7 +1183,8 @@ mod tests {
         for name in [
             "sheet_write",
             "sheet_review",
-            "ack_finding",
+            "finding_state",
+            "account_closed",
             "intake_recover",
             "inbox_pull",
             "inbox_note",
@@ -1285,7 +1287,8 @@ mod tests {
         assert_eq!(listed, want);
         for name in [
             "sheet_review",
-            "ack_finding",
+            "finding_state",
+            "account_closed",
             "intake_recover",
             "decision_confirm",
         ] {

@@ -2,13 +2,15 @@
 //!
 //! Serialises every series and candidate, and every finding (historic ones
 //! included) at several "as of" dates, for the Musterbank West fixtures and for a larger
-//! synthetic history with messy cases, and compares a SHA-256 digest of that
-//! text with the stored one. Any change in output fails this test, which is
-//! the point: speed work on detection must not change a single byte.
+//! synthetic history with messy cases, as readable text (`tests/golden/*.txt`:
+//! one line per object's plain fields, nested ones indented), and compares it
+//! with the stored text. Any change in output fails this test, naming the
+//! first changed line, which is the point: speed work on detection must not
+//! change a single byte, and a diff of the stored file shows what changed.
 //!
-//! The full text of each run is written to `CARGO_TARGET_TMPDIR` for diffing.
-//! After an intended change of output, run with `EUROPENNY_GOLDEN_WRITE=1` to
-//! store the new digests, and say in the commit why the output changed.
+//! The full text of each run is written to `CARGO_TARGET_TMPDIR`. After an
+//! intended change of output, run with `EUROPENNY_GOLDEN_WRITE=1` to store
+//! the new text, and say in the commit why the output changed.
 
 #[path = "support/synth.rs"]
 mod synth;
@@ -16,10 +18,10 @@ mod synth;
 use std::path::PathBuf;
 
 use europenny_bank::{
-    Date, FindingsConfig, ParsedRow, Profile, Store, Transaction, detect_series, findings,
-    findings_with, parse_csv,
+    Date, FindingsConfig, ParsedRow, Profile, Store, Transaction, assess, detect_series, findings,
+    parse_csv,
 };
-use sha2::{Digest, Sha256};
+use serde_json::Value;
 
 fn manifest() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -51,18 +53,15 @@ fn fixture_txns() -> Vec<Transaction> {
     store_of(&batches)
 }
 
-/// Every series and candidate, then every finding per date, one JSON value
-/// per line.
+/// Every series and candidate, then every finding per date, readable.
 fn golden_text(txns: &[Transaction], dates: &[&str]) -> String {
     let mut out = String::new();
     let detection = detect_series(txns);
     for s in &detection.series {
-        out.push_str(&serde_json::to_string(s).unwrap());
-        out.push('\n');
+        readable(&serde_json::to_value(s).unwrap(), 0, &mut out);
     }
     for c in &detection.candidates {
-        out.push_str(&serde_json::to_string(c).unwrap());
-        out.push('\n');
+        readable(&serde_json::to_value(c).unwrap(), 0, &mut out);
     }
     for d in dates {
         out.push_str(&format!("as of {d}\n"));
@@ -70,46 +69,94 @@ fn golden_text(txns: &[Transaction], dates: &[&str]) -> String {
         let list = findings(txns, as_of, &FindingsConfig::default());
         // Reusing the detection of all bookings gives the same findings.
         assert!(
-            findings_with(
+            assess(
                 txns,
                 &detection,
                 as_of,
                 &FindingsConfig::default(),
-                &[],
+                None,
                 &[]
-            ) == list,
-            "findings_with differs as of {d}"
+            )
+            .findings
+                == list,
+            "assess differs as of {d}"
         );
         for f in list {
-            out.push_str(&serde_json::to_string(&f).unwrap());
-            out.push('\n');
+            readable(&serde_json::to_value(&f).unwrap(), 0, &mut out);
         }
     }
     out
 }
 
+/// `v` as readable lines: an object's scalar fields on one line
+/// (`key=value`, values as JSON), a `message` on its own line, and each
+/// nested object or array element on its own line, indented. A changed
+/// field shows as a changed line in a diff.
+fn readable(v: &Value, indent: usize, out: &mut String) {
+    let pad = " ".repeat(indent);
+    match v {
+        Value::Object(map) => {
+            let scalars: Vec<String> = map
+                .iter()
+                .filter(|(k, v)| *k != "message" && !v.is_object() && !is_nested_array(v))
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+            out.push_str(&format!("{pad}{}\n", scalars.join(" ")));
+            if let Some(m) = map.get("message").and_then(Value::as_str) {
+                out.push_str(&format!("{pad}  message: {m}\n"));
+            }
+            for (k, v) in map
+                .iter()
+                .filter(|(_, v)| v.is_object() || is_nested_array(v))
+            {
+                out.push_str(&format!("{pad}  {k}:\n"));
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            readable(item, indent + 4, out);
+                        }
+                    }
+                    other => readable(other, indent + 4, out),
+                }
+            }
+        }
+        other => out.push_str(&format!("{pad}{other}\n")),
+    }
+}
+
+/// An array holding an object.
+fn is_nested_array(v: &Value) -> bool {
+    v.as_array()
+        .is_some_and(|a| a.iter().any(|x| x.is_object() || x.is_array()))
+}
+
 fn check(name: &str, text: &str) {
-    let digest: String = Sha256::digest(text.as_bytes())
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect();
-    let actual = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{name}.txt"));
-    std::fs::write(&actual, text).unwrap();
-    let stored = manifest()
-        .join("tests/golden")
-        .join(format!("{name}.sha256"));
+    let stored = manifest().join("tests/golden").join(format!("{name}.txt"));
     if std::env::var_os("EUROPENNY_GOLDEN_WRITE").is_some() {
         std::fs::create_dir_all(stored.parent().unwrap()).unwrap();
-        std::fs::write(&stored, format!("{digest}\n")).unwrap();
+        std::fs::write(&stored, text).unwrap();
         return;
     }
-    let expected =
-        std::fs::read_to_string(&stored).unwrap_or_else(|e| panic!("{}: {e}", stored.display()));
-    assert_eq!(
-        expected.trim(),
-        digest,
-        "golden output of {name} changed; full text in {}",
-        actual.display()
+    let actual = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("golden-{name}.txt"));
+    std::fs::write(&actual, text).unwrap();
+    let expected = std::fs::read_to_string(&stored)
+        .unwrap_or_else(|e| panic!("{}: {e}", stored.display()))
+        .replace("\r\n", "\n");
+    if expected == text {
+        return;
+    }
+    let first = expected
+        .lines()
+        .zip(text.lines())
+        .position(|(a, b)| a != b)
+        .unwrap_or_else(|| expected.lines().count().min(text.lines().count()));
+    panic!(
+        "golden output of {name} changed from line {}:\n  stored: {}\n  now:    {}\nfull text in {}; diff it against {}",
+        first + 1,
+        expected.lines().nth(first).unwrap_or("(end)"),
+        text.lines().nth(first).unwrap_or("(end)"),
+        actual.display(),
+        stored.display()
     );
 }
 
@@ -149,7 +196,10 @@ fn synthetic_detection_and_findings_are_unchanged() {
             "2027-02-20",
         ],
     );
-    let series = text.lines().filter(|l| l.starts_with("{\"id\"")).count();
+    let series = text
+        .lines()
+        .filter(|l| !l.starts_with(' ') && l.split(' ').any(|p| p.starts_with("id=")))
+        .count();
     assert!(series >= 30, "{series} series");
     check("synthetic", &text);
 }
