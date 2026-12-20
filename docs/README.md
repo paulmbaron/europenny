@@ -12,6 +12,7 @@ Status as checked against the code at the time of writing: built, built in part,
 | `SETUP.md` | Installing the binary and the plugin, the data folder, configuration | Installation guide |
 | `BUILD-METHOD.md` | How it was built with coder and reviewer agents, what the method caught and where it failed | Draft account |
 | `DECISIONS.md` | The design decisions, the alternatives, what they cost | Describes the code as built |
+| `EVAL.md` | The tool against plain file reading on the synthetic fixtures: method, numbers, limits | One small run; no accuracy gain at this size |
 
 ## Design papers
 

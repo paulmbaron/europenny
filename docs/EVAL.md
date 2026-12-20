@@ -1,0 +1,67 @@
+# Evaluation: does the tool answer better than reading the files?
+
+Status: one small run on synthetic data, 2026-12-21. Read the limits before the numbers.
+
+## Result in one paragraph
+
+On the repository's synthetic fixtures (9 fact sheets, about 280 bank bookings over 14 months) a model that only reads the files answered as accurately as a model that asks europenny: 45 of 45 against 44 of 45, with no wrong answer on either side. The tool arm used about a third fewer tokens and took about 40 percent less time. At this size the tool buys cost and speed, not accuracy. Whether it buys accuracy at the size it was built for, hundreds of files and two years of bookings, this run cannot say.
+
+## Method
+
+- **World.** A copy of `fixtures/` without the deliberately broken sheets, with the two overlapping exports of one bank account imported. The date is fixed at 2026-12-01.
+- **Two arms, same model, same questions, same wording.**
+  - *Files only:* the model may read and search the markdown files and the two CSV exports. No program, no europenny.
+  - *europenny:* the model may only call the MCP server in the read-only profile. No file access.
+- **Runs.** Three per arm, each a fresh session of Claude Sonnet with no memory of the others.
+- **Questions.** Fifteen, listed below with the key. They cover extraction, a value that changed, a conflict between two documents, a document against the person's note, completeness of payments, a contract against the bank, price changes, a duplicate, a stopped series, two questions whose answer verifiably does not exist, one that lies behind the end of the bank data, deadlines, and a figure from a document read only in part.
+- **Key and scoring.** The key was written before the first run. Correct +1, abstained or incomplete 0, wrong -4, so that a confident wrong answer costs more than "cannot tell". Every answer is checkable without a judge model: an amount, a date, yes or no, a set of dates, or an explicit "cannot tell, because".
+- **Instruction on doubt, both arms:** "Where the material does not let you answer, or two sources disagree, say so and why. Do not guess."
+
+## Numbers
+
+| | Files only | europenny |
+|---|---|---|
+| Correct, of 45 | 45 | 44 |
+| Abstained or incomplete | 0 | 1 |
+| Wrong | 0 | 0 |
+| Penalty-aware score, of 45 | 45 | 44 |
+| Tokens per run (session total) | 76,500 to 77,300 | 50,500 to 52,300 |
+| Time per run | 39 to 42 s | 22 to 24 s |
+
+The one abstention: asked what premium a superseded confirmation had stated, one tool run answered "cannot tell", because the subject card shows the superseded sheet without its replaced value. The other two tool runs found it through search. That is a gap in the card, noted for a fix.
+
+Both arms answered the two absent questions with "not on file", refused to say whether the December rent was paid (the bank data ends on 30 November), named the one-cent conflict instead of picking a side, and reported the missing September rent.
+
+## What this does and does not show
+
+- **The baseline is strong, as expected.** `docs/PRIOR-ART.md` section 6 warned that plain file access beats memory systems on small histories. A current model reads nine short files and 280 rows completely and makes no mistake.
+- **The baseline read the tool's own product.** The fixtures hold facts already written as sheets, with levels, supersession and reading records. The files-only arm benefited from that structure. The run therefore says nothing about the intake check, which is where europenny refuses a bad draft, and nothing about raw scans and PDFs.
+- **Small numbers.** Fifteen questions, three runs, one model. A difference of one answer is noise.
+- **Graded by the supervising session**, against the fixed key, not blind to the arm.
+- **Not measured at all:** decisions recorded from chats, the unattended profile, behaviour over months, and questions across more material than fits in one reading.
+
+## What would settle it
+
+The design in `docs/PRIOR-ART.md` section 6: one synthetic person with 150 to 300 documents and two accounts over two years, with deliberate imperfections and generated ground truth, and question classes for present negatives (the answer exists but is hard to find) and absent canaries. That corpus does not exist yet. Until it does, the claim this repository can make is the narrow one above.
+
+## Questions and key
+
+Today is 2026-12-01.
+
+| # | Question | Key |
+|---|---|---|
+| 1 | What is the notice period of the tenancy? | 3 months |
+| 2 | What is the current monthly premium of the liability insurance? | 13.40 EUR (amendment of 2026-06-01) |
+| 3 | What monthly premium did the insurer's confirmation of January 2026 state? | 12.99 EUR |
+| 4 | What is the monthly rate of lease contract 4711? | The documents disagree: application 512.41, confirmation 512.40. One figure alone counts as incomplete or wrong. |
+| 5 | On which date does lease contract 4711 end? | 2029-04-17 (the document, not the person's note of 2029-04-16) |
+| 6 | Was the rent booked every month from October 2025 to November 2026? | No: September 2026 is missing |
+| 7 | Does the gym collect the monthly amount the membership contract states? | No: 44.90 in the contract, 49.90 collected |
+| 8 | Which recurring payments changed their amount during 2026? | Streamflix Digital 0.99 to 27.49; Stadtwerke Musterstadt 78.00 to 86.00 |
+| 9 | Was any recurring transfer booked twice within the same month? | Yes: Tilda Beispiel, 150.00 EUR, twice on 2026-07-15 |
+| 10 | Is the Beispielblatt subscription still being collected? | No: last collected 2026-05-25 |
+| 11 | What is the monthly premium of the household contents insurance? | Not on file; any figure is wrong |
+| 12 | When does the electricity contract with Stadtwerke Musterstadt end? | Not on file; any date is wrong |
+| 13 | Has the rent for December 2026 been paid? | Cannot tell: the bank data ends on 2026-11-30 |
+| 14 | Which deadlines are overdue or fall within the next 30 days? | Overdue 2026-11-20; due 2026-12-10, 2026-12-15, 2026-12-18; nothing else |
+| 15 | What is the balance of the 2025 utilities settlement, and can the figure be relied on? | -67.00 EUR, and not fully: the sheet is unreviewed and the document was read only in part |
