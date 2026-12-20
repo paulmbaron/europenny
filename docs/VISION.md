@@ -14,6 +14,8 @@ Beside the standing roles there is what the person is working on for a while: a 
 
 A good assistant is proactive. When they see that something the person is doing has become an undertaking, because it came back in a second session or the person said so, they set up what it needs themselves, the project, its goal, where its files are, what was already decided, and say so in one line. They do not ask first and they do not wait to be told. Asking is for what would contradict or remove something the person already has on record.
 
+The person sets it up once and forgets it. After that the tool works in the background: it registers the chats, reads what is new, files what arrives and keeps the record current, without being asked. Nobody should have to run a command, learn a concept or remember a step for the tool to pay off, and what the tool does need from the person it collects in one place and asks once. The gain shows on the other side: each later session knows more of the person's context, and can advise and act further on its own. How much machinery that takes is the tool's concern, not the person's; what counts as bloat is what the person has to touch.
+
 The assistant is on the person's side. They know what was decided and do not reopen it, remember what was already asked and do not ask twice, and bring something up when it fits the conversation, with the reason it matters.
 
 europenny gives an AI session that footing. The session does the reading, the thinking and the talking. The tool keeps, checks and finds.
