@@ -357,6 +357,22 @@ fn the_session_guide_and_projects_from_the_command_line() {
         g.contains("How to note a chat session") && g.contains("Areas here: general, wohnen"),
         "{g}"
     );
+    let env = Some(("EUROPENNY_SESSION_RUN", "1"));
+    // Without evidence nothing is set up; that is no error.
+    let lone = [
+        "project", "set", "--create", "garden", "--data", d, "--title", "Garden", "--goal", "x",
+    ];
+    let out = run(&lone, b"", env);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("garden is not set up (no evidence"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!w.data.join("_europenny/projects.md").exists());
+    // An unattended run sets a project up from records of two earlier
+    // sessions and says what to tell the person.
+    let ev = earlier(&w.data);
     let set = [
         "project",
         "set",
@@ -370,9 +386,11 @@ fn the_session_guide_and_projects_from_the_command_line() {
         "Find a flat by summer.",
         "--where",
         "wohnen/umzug",
+        "--evidence",
+        &ev[0],
+        "--evidence",
+        &ev[1],
     ];
-    // An unattended run sets a project up and says what to tell the person.
-    let env = Some(("EUROPENNY_SESSION_RUN", "1"));
     let out = run(&set, b"", env);
     assert_eq!(
         out.status.code(),
@@ -422,7 +440,8 @@ fn the_session_guide_and_projects_from_the_command_line() {
         None,
     );
     assert_eq!(out.status.code(), Some(0));
-    // No action: clap refuses; create on an existing slug is refused.
+    // No action: clap refuses. The same creation sent again is done
+    // already; another on an existing slug is refused.
     let out = run(
         &["project", "set", "move-out", "--data", d, "--goal", "x"],
         b"",
@@ -430,10 +449,18 @@ fn the_session_guide_and_projects_from_the_command_line() {
     );
     assert_eq!(out.status.code(), Some(2));
     let out = run(&set, b"", None);
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("set up already from the same evidence"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    let out = run(&set[..set.len() - 4], b"", None);
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("exists already"));
-    // A candidate held back from an unattended run, dismissed by the person.
-    let cand = [
+    // Unattended and alike: nothing set up, note into the existing one.
+    // There is no dismiss and no candidates file.
+    let near_ev = [
         "project",
         "set",
         "--create",
@@ -444,34 +471,21 @@ fn the_session_guide_and_projects_from_the_command_line() {
         "move out",
         "--goal",
         "x",
-        "--quote",
-        "Wir ziehen vielleicht um.",
+        "--evidence",
+        &ev[0],
+        "--evidence",
+        &ev[1],
     ];
-    let out = run(&cand, b"", env);
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("candidate"));
-    let dismiss = [
-        "project",
-        "set",
-        "--dismiss",
-        "relocation",
-        "--data",
-        d,
-        "--reason",
-        "no",
-    ];
-    assert_eq!(run(&dismiss, b"", env).status.code(), Some(1));
-    assert_eq!(run(&dismiss, b"", None).status.code(), Some(0));
-    let c = std::fs::read_to_string(w.data.join("_europenny/project-candidates.md")).unwrap();
+    let out = run(&near_ev, b"", env);
+    assert_eq!(out.status.code(), Some(0));
     assert!(
-        c.contains("- state: \"dismissed\"") && c.contains("Wir ziehen vielleicht um."),
-        "{c}"
+        String::from_utf8_lossy(&out.stdout).contains("note into projects/move-out"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
     );
+    let dismiss = ["project", "set", "--dismiss", "relocation", "--data", d];
+    assert_eq!(run(&dismiss, b"", None).status.code(), Some(2));
+    assert!(!w.data.join("_europenny/project-candidates.md").exists());
     let out = run(&["projects", "--data", d], b"", None);
     assert!(String::from_utf8_lossy(&out.stdout).contains("1 parked or done"));
     let out = run(&["project", "boat", "--data", d], b"", None);
@@ -482,4 +496,24 @@ fn the_session_guide_and_projects_from_the_command_line() {
 fn start_id(input: &str) -> String {
     let v: serde_json::Value = serde_json::from_str(input).unwrap();
     v["session_id"].as_str().unwrap().to_string()
+}
+
+/// Decision records of two earlier sessions in `general`, planted in
+/// decisions.md: the evidence a test's project is set up from. Their ids.
+fn earlier(data: &Path) -> Vec<String> {
+    let path = data.join(europenny_sessions::DECISIONS_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut text = String::from("# Decisions\n");
+    let mut ids = Vec::new();
+    for k in ["a", "b"] {
+        let session = format!("s-earlier-{k}");
+        let topic = format!("moving-out-{k}");
+        let id = europenny_sessions::record_id(&session, 1, &topic);
+        text.push_str(&format!(
+            "\n## {id}\n- area: \"general\"\n- topic: \"{topic}\"\n- kind: \"decision\"\n- state: \"current\"\n- text: \"Talked about moving out.\"\n- quote: \"Wir ziehen aus.\"\n- session: \"{session}\"\n- position: 1\n- stated: \"2026-11-01T10:00:00Z\"\n- recorded: \"2026-11-01T10:00:00Z\"\n- format: \"origin\"\n- by: \"full\"\n"
+        ));
+        ids.push(id);
+    }
+    std::fs::write(&path, text).unwrap();
+    ids
 }

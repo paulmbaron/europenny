@@ -344,10 +344,11 @@ pub fn render_area_log(area: &str, notes: &[SessionNote], unreadable: usize) -> 
         for r in n.resolutions.iter().filter(|r| r.area == area) {
             let _ = writeln!(
                 s,
-                "- {} ({}, {}): {}",
+                "- {} ({}, {}, {}): {}",
                 r.kind,
                 r.topic,
                 r.state,
+                r.id,
                 europenny_facts::one_line(&r.text)
             );
         }

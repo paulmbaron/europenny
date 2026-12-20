@@ -129,6 +129,10 @@ pub struct Record {
     /// The latest note of its session no longer contains it. It stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_in_latest_note: bool,
+    /// `archive`: noted from the tool's archive, the transcript gone or
+    /// unreadable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -142,7 +146,7 @@ pub struct Record {
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 25] = [
+const ORDER: [&str; 26] = [
     "area",
     "topic",
     "kind",
@@ -163,6 +167,7 @@ const ORDER: [&str; 25] = [
     "confirmed",
     "rejected",
     "not_in_latest_note",
+    "from",
     "subject",
     "key",
     "value",
@@ -367,6 +372,7 @@ pub(crate) mod tests {
             confirmed: None,
             rejected: None,
             not_in_latest_note: false,
+            from: None,
             subject: None,
             key: None,
             value: None,

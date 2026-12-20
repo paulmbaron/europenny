@@ -6,9 +6,10 @@ use crate::project::{all_areas, read_projects};
 
 /// The guide without the area list.
 pub const SESSION_GUIDE: &str = "How to note a chat session
-1. session_queue lists unread sessions, newest first. Take them in that order.
+1. session_queue lists unread sessions, newest first; take them in order.
 2. session_digest shows one from the end backwards; page 2 goes further back. Keep its stamp.
-3. Send one session_note per session with the stamp. A note covers the messages after those marked (already noted), up to the stamp; their records stay as they are, so do not repeat them. nothing: true says the messages it covers hold nothing durable. reread: true (full profile) covers the whole transcript again.
+3. Send one session_note per session with the stamp. A note covers the messages after those already noted, up to the stamp; their records stay as they are, so do not repeat them. nothing: true says the messages it covers hold nothing durable. reread: true (full profile) covers the whole transcript again.
+Typed messages are archived by default ([sessions] archive = false stops it).
 
 A note (TOML for europenny session note -, the same fields as tool arguments):
 session = \"<id>\"
@@ -24,8 +25,8 @@ position = 4
 area = \"auto\"
 done = \"Compared lease offers.\"
 open = \"Ask for the return date.\"
-As arguments: {\"session\": \"<id>\", \"stamp\": \"<stamp>\", \"resolutions\": [{\"area\": \"auto\", \"kind\": \"decision\", \"topic\": \"lease-end\", \"text\": \"...\", \"quote\": \"...\", \"position\": 4}], \"log\": [{\"area\": \"auto\", \"done\": \"...\"}]}. A fact adds subject, key, value, unit.
-text summarises the person's quote, never the assistant's words. open carries no date or priority: deadlines live in sheets and index entries.
+A fact adds subject, key, value, unit.
+text summarises the person's quote, never the assistant's words. open carries no date or priority.
 
 Quotes:
 - whole sentences of the typed message at position, copied exactly;
@@ -37,7 +38,7 @@ Quotes:
 Becomes a proposal for the person: a fact against a document value, a short answer with nothing asked before it, a message without time, a message over 2,000 characters, an older-format transcript. Only the person answers (decision_confirm).
 
 Areas: the roles (folders and index roots; a top folder named projects is not one), projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
-Projects: a goal and an end, more than one chat or step (a purchase, a move, a build). Not a one-off answer, not a standing role such as insurance or tax: those are areas. When the person takes one on, set it up without asking (note new_projects = [{slug, title, goal, where}], or project_set action create; change edits) and tell them in one line. One resembling a project is refused: note into it, or (attended) resend with distinct_from. Unattended runs fill only empty fields; one held back becomes a candidate, its notes go to general. An unwanted one the person sets to done with the reason \"not a project\"; nothing is deleted.";
+Projects: one undertaking across sessions (a move, a job change, an engagement, something being built); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person says it is a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). Tell the person in one line. One resembling a project is refused: note into <slug>, or (attended) resend with distinct_from. Unattended runs fill only empty fields. An unwanted one the person sets to done, reason \"not a project\".";
 
 /// The most characters of the whole guide.
 const GUIDE_MAX_CHARS: usize = 3_000;
@@ -81,10 +82,13 @@ mod tests {
             "parked or done project still takes notes",
             "general only for what belongs to no role and no project",
             "no date or priority",
-            "set it up without asking",
+            "came up in an earlier session",
+            "A one-off matter goes to its role",
+            "archived by default",
+            "note into <slug>",
             "\"not a project\"",
             "action create",
-            "becomes a candidate",
+            "Without evidence nothing is set up",
         ] {
             assert!(SESSION_GUIDE.contains(want), "{want}");
         }
@@ -109,6 +113,8 @@ mod tests {
                 end_reason: None,
                 distinct_from: Vec::new(),
                 history: Vec::new(),
+                evidence: Vec::new(),
+                origin: None,
             })
             .collect();
         std::fs::create_dir_all(tmp.path().join("_europenny")).unwrap();
@@ -129,7 +135,7 @@ mod tests {
         let toml_part: String = SESSION_GUIDE
             .lines()
             .skip_while(|l| !l.starts_with("session = "))
-            .take_while(|l| !l.starts_with("As arguments"))
+            .take_while(|l| !l.starts_with("A fact adds"))
             .collect::<Vec<_>>()
             .join("\n");
         let d: crate::NoteDraft = toml::from_str(&toml_part).unwrap();

@@ -31,9 +31,8 @@ pub struct JournalEntry {
     /// `recover`, `bank_import`, `bank_ack`, `bank_unack`, `bank_migrate`, `inbox_note`, `digest_mark_read`,
     /// `session_sweep`, `session_note`, `decision` (one per change to the
     /// decision records, listed by the digest), `decision_confirm`,
-    /// `project_set` (`created` or `changed`), `project_candidate`
-    /// (`recorded` or `dismissed`), `session_rewritten`: the digest lists
-    /// these four by id, from the line's `detail`.
+    /// `project_set` (`created` or `changed`), `session_rewritten`: the
+    /// digest lists these three by id, from the line's `detail`.
     pub op: String,
     /// Sheet ids, finding ids or import names the operation concerns.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -396,6 +395,63 @@ impl JournalLock {
             .map_err(|e| IntakeError::Refused(vec![e]))
     }
 
+    /// Append `bytes` to `<data>/_europenny/<segs...>/<name>` under the held
+    /// lock, by the rule of the run log: a missing file is made as a new file
+    /// renamed into place; an existing one is opened without following a
+    /// link and only when the opened handle is a regular file with one name
+    /// (a link or a hard link is refused), a torn last line is closed first,
+    /// and the bytes before stay as they were. The path written.
+    pub fn append_tool_file(
+        &self,
+        segs: &[&str],
+        name: &str,
+        bytes: &[u8],
+    ) -> Result<PathBuf, IntakeError> {
+        use std::io::Write as _;
+        self.lock
+            .verify("tool-file")
+            .map_err(IntakeError::from_lock)?;
+        let dir = crate::safety::tool_subdir(&self.data_dir, segs)
+            .map_err(|e| IntakeError::Refused(vec![e]))?;
+        if let Some(p) = crate::safety::file_name_problem(name) {
+            return Err(IntakeError::Refused(vec![p]));
+        }
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                crate::safety::replace_with_new_file(&path, bytes, || Ok(()))
+                    .map_err(io_err(&path))?;
+                return Ok(path);
+            }
+            Err(e) => return Err(io_err(&path)(e)),
+            Ok(_) => {}
+        }
+        let mut f = crate::safety::open_plain_file(
+            &path,
+            std::fs::OpenOptions::new().read(true).append(true),
+        )
+        .map_err(|e| {
+            IntakeError::Refused(vec![format!(
+                "{} {e}; nothing is appended through it",
+                crate::safety::shown(&path)
+            )])
+        })?;
+        let len = f.metadata().map_err(io_err(&path))?.len();
+        let mut out = Vec::with_capacity(bytes.len() + 1);
+        if len > 0 {
+            let mut last = [0u8; 1];
+            f.seek(SeekFrom::Start(len - 1)).map_err(io_err(&path))?;
+            f.read_exact(&mut last).map_err(io_err(&path))?;
+            if last[0] != b'\n' {
+                out.push(b'\n');
+            }
+        }
+        out.extend_from_slice(bytes);
+        f.write_all(&out).map_err(io_err(&path))?;
+        f.sync_data().map_err(io_err(&path))?;
+        Ok(path)
+    }
+
     /// Remove the file `<data>/_europenny/<segs...>/<name>` under the held
     /// lock: only a regular file (a link is refused, a folder too), only
     /// below the tool's own folder. True when it was there and is gone.
@@ -598,6 +654,29 @@ mod tests {
         assert!(w.contains("run log line for pull was not written"), "{w}");
         assert!(w.contains("the operation itself stands"), "{w}");
         assert!(note(&lock, root, &JournalEntry::new("pull", "ok")).is_none());
+    }
+
+    /// Appending to a tool file of the sessions crate (the archive).
+    #[test]
+    fn a_tool_file_is_appended_to_by_the_run_log_rule() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("data");
+        std::fs::create_dir_all(&root).unwrap();
+        let j = JournalLock::acquire(&root).unwrap();
+        let p = j.append_tool_file(&["sub"], "a.jsonl", b"one\n").unwrap();
+        assert_eq!(p, root.join("_europenny/sub/a.jsonl"));
+        // A torn last line is closed before the next one.
+        std::fs::write(&p, "one\ntorn").unwrap();
+        j.append_tool_file(&["sub"], "a.jsonl", b"two\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "one\ntorn\ntwo\n");
+        // A file with a second name is refused; the other name keeps its bytes.
+        let paper = tmp.path().join("model-paper");
+        std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+        std::fs::hard_link(&paper, root.join("_europenny/sub/b.jsonl")).unwrap();
+        let e = j.append_tool_file(&["sub"], "b.jsonl", b"x\n").unwrap_err();
+        assert!(e.to_string().contains("hard links"), "{e}");
+        assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
+        assert!(j.append_tool_file(&["sub"], "../c", b"x").is_err());
     }
 
     /// Reviewer probe: the run log as a hard link to a paper outside the

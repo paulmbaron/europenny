@@ -13,9 +13,11 @@
 //! cannot be told from a paste.
 //!
 //! Everything is written below `<data>/_europenny/`: `decisions.md` and
-//! `sessions/` (spool, queue, notes, area logs). No file of the person is
+//! `sessions/` (spool, queue, notes, area logs, the archive of typed
+//! messages in `sessions/raw/`). No file of the person is
 //! written, and a transcript is only ever read. See docs/SESSIONS.md.
 
+mod archive;
 mod digest;
 mod error;
 mod guide;
@@ -27,6 +29,13 @@ mod queue;
 mod record;
 mod transcript;
 
+pub use archive::{
+    ARCHIVE_VERSION, ARCHIVED_FROM, Archive, ArchiveLine, ArchiveStep, ArchiveSweep,
+    ArchivedMessage, CHAT_READ_BOUND, ChatArchive, ChatCache, ChatMessage, ForgetReport,
+    FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, archive_order, archive_path,
+    archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond, parse_archive,
+    plan_append, read_archive,
+};
 pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
     session_digest,
@@ -40,22 +49,21 @@ pub use names::{
 pub use note::{
     AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
     LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
-    NoteOutcome, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, candidate_topic, confirm,
-    decision_summary, draft_problems, list_decisions, note_session, read_records,
+    NoteOutcome, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary,
+    draft_problems, list_decisions, matter_topic, note_session, read_records,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
     render_note_file,
 };
 pub use project::{
-    CANDIDATES_FILE, CARD_LOG_BLOCKS, Candidate, CandidateState, DistinctFrom, FieldChange,
-    GENERAL_AREA, Likeness, LogBlock, MAX_WHERE, NOT_A_PROJECT, NewProject, PROJECT_AREA_PREFIX,
-    PROJECTS_FILE, Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState,
-    Resemblance, SetAction, UNATTENDED_UNSEEN_MAX, alike, all_areas, cwd_projects, likeness,
-    list_projects, log_file_name, normalised, overview_line as projects_overview_line,
-    parse_candidates, parse_projects, project_card, read_candidates, read_projects,
-    render_candidates, render_projects, resembling, set_project, slug_problem, tell_changed_line,
-    tell_line, unknown_project, where_problem,
+    CARD_LOG_BLOCKS, Checked, DistinctFrom, FieldChange, GENERAL_AREA, Likeness, LogBlock,
+    MAX_EVIDENCE, MAX_WHERE, NOT_A_PROJECT, NewProject, Origin, PROJECT_AREA_PREFIX, PROJECTS_FILE,
+    Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState, Resemblance,
+    SetAction, alike, all_areas, cwd_projects, evidence_problem, likeness, list_projects,
+    log_file_name, normalised, not_created_line, overview_line as projects_overview_line,
+    parse_projects, project_card, read_projects, render_projects, resembling, set_project,
+    slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
 };
 pub use queue::{
     Beyond, Coverage, MAX_HOOK_INPUT, QUEUE_FILE, QueueEntry, QueueFile, QueueView, REWRITTEN,
@@ -72,11 +80,14 @@ pub use record::{
 };
 pub use transcript::{
     ABBREVIATIONS, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES, MAX_MESSAGE_CHARS,
-    MAX_REPLY_CHARS, Probe, QuoteCheck, ReadStats, SHORT_QUOTE_CHARS, STAMP_HASH_HEX, Segment,
-    Transcript, TranscriptError, TranscriptFormat, TypedMessage, WHOLE_MESSAGE_CHARS, boundary,
-    collapse, ends_with_mark, parse_stamp, probe, read_transcript, read_transcript_at,
-    read_transcript_file, read_transcript_file_at, segments_of, sentences,
+    MAX_REPLY_CHARS, PARSER_VERSION, Probe, QuoteCheck, ReadStats, Resume, SHORT_QUOTE_CHARS,
+    STAMP_HASH_HEX, Segment, Transcript, TranscriptError, TranscriptFormat, TypedMessage,
+    WHOLE_MESSAGE_CHARS, boundary, collapse, ends_with_mark, parse_stamp, probe, read_transcript,
+    read_transcript_at, read_transcript_file, read_transcript_file_at,
+    read_transcript_file_resumed, read_transcript_resumed, segments_of, sentences,
 };
 
 #[cfg(test)]
 mod acceptance;
+#[cfg(test)]
+mod archive_tests;

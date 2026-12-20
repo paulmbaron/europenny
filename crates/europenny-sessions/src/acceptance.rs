@@ -80,8 +80,11 @@ impl World {
         note_session(&self.cfg(), &serde_json::from_value(d).unwrap(), NOW, by)
     }
 
+    /// The records, without those [`earlier`] planted as evidence.
     fn records(&self) -> Vec<Record> {
-        read_records(&self.data).unwrap()
+        let mut rs = read_records(&self.data).unwrap();
+        rs.retain(|r| !r.session.starts_with("s-earlier-"));
+        rs
     }
 
     /// [`World::decide`] as the person's re-read from the start.
@@ -1362,6 +1365,14 @@ fn quiet_answers_say_what_is_not_collected() {
     );
     assert!(!t.contains("every registered session is read"), "{t}");
     let w = World::new();
+    // Without the tool's archive: with it, the session is kept there
+    // (archive_tests.rs).
+    let r = w.root.to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        w.data.join("_europenny/europenny.toml"),
+        format!("[sessions]\nroots = [\"{r}\"]\narchive = false\n"),
+    )
+    .unwrap();
     let p = w.transcript(
         "s-lost",
         &[typed("Wir bleiben noch ein weiteres Jahr.", &day(10, 9))],
@@ -1578,7 +1589,48 @@ fn mark_refuses_a_transcript_path_through_a_junction() {
 // ------------------------------------------------------ projects and general
 
 fn set(w: &World, v: serde_json::Value) -> Result<ProjectOutcome, SessionError> {
-    set_project(&w.data, &serde_json::from_value(v).unwrap(), NOW, By::Full)
+    set_by(w, v, By::Full)
+}
+
+/// Decision records of two earlier sessions in `general`, planted in
+/// decisions.md: the evidence a test's project is set up from. Their ids.
+fn earlier(w: &World, what: &str) -> Vec<String> {
+    let path = w.data.join(crate::record::DECISIONS_FILE);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let mut all = std::fs::read_to_string(&path)
+        .map(|t| crate::record::parse(&t).unwrap())
+        .unwrap_or_default();
+    let n = all.len();
+    let mut ids = Vec::new();
+    for k in n..n + 2 {
+        let mut r = crate::record::tests::rec(
+            &format!("s-earlier-{k}"),
+            "2026-11-01T10:00:00.000Z",
+            1,
+            GENERAL_AREA,
+            &format!("came-up-{k}"),
+        );
+        r.text = format!("Talked about {what}.");
+        r.quote = format!("We talk about {what}.");
+        ids.push(r.id.clone());
+        all.push(r);
+    }
+    std::fs::write(&path, crate::record::render(&all)).unwrap();
+    ids
+}
+
+/// `project_set` as a test sends it: a creation that names no evidence and
+/// no quote gets planted records of two earlier sessions ([`earlier`]).
+fn set_by(w: &World, mut v: serde_json::Value, by: By) -> Result<ProjectOutcome, SessionError> {
+    if v["action"] == "create" && v.get("evidence").is_none() && v.get("quote").is_none() {
+        v["evidence"] = json!(earlier(w, v["slug"].as_str().unwrap_or("x")));
+    }
+    set_project(&w.data, &serde_json::from_value(v).unwrap(), NOW, by)
+}
+
+/// `project_set` exactly as sent.
+fn set_raw(w: &World, v: serde_json::Value, by: By) -> Result<ProjectOutcome, SessionError> {
+    set_project(&w.data, &serde_json::from_value(v).unwrap(), NOW, by)
 }
 
 /// A project is created and changed by the person, takes notes and
@@ -1662,7 +1714,7 @@ fn projects_and_general_are_areas() {
         e.contains("there is no project `boat`; projects: car-purchase, move"),
         "{e}"
     );
-    assert!(e.contains("declare it in the note's new_projects"), "{e}");
+    assert!(e.contains("records of an earlier session to cite"), "{e}");
     assert!(w.note_by(draft("projects/boat"), By::Unattended).is_err());
     w.note(draft("projects/car-purchase")).unwrap();
     assert!(
@@ -2075,10 +2127,12 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     );
     w.mark("s-new", &p);
     let area = "projects/move-stuttgart";
+    // The move came up in earlier sessions: those records are the evidence.
+    let ev = earlier(&w, "the move");
     let out = w
         .note_by(
             json!({"session": "s-new", "stamp": w.stamp("s-new"),
-                "new_projects": [{"slug": "move-stuttgart", "title": "Move to Stuttgart", "goal": "Move by summer.", "where": ["wohnen/umzug"]}],
+                "new_projects": [{"slug": "move-stuttgart", "title": "Move to Stuttgart", "goal": "Move by summer.", "where": ["wohnen/umzug"], "evidence": ev}],
                 "resolutions": [{"area": area, "kind": "decision", "topic": "move-date", "text": "Moves in summer.", "quote": "Wir planen den Umzug nach Stuttgart im Sommer.", "position": 1}],
                 "log": [{"area": area, "done": "Set up the move."}]}),
             By::Unattended,
@@ -2095,13 +2149,20 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     assert_eq!(ps[0].created_by.as_deref(), Some("unattended"));
     assert_eq!(ps[0].session.as_deref(), Some("s-new"));
     assert_eq!(ps[0].since, NOW);
-    assert_eq!(w.records()[0].area, area);
+    assert_eq!(
+        w.records()
+            .iter()
+            .find(|r| r.topic == "move-date")
+            .unwrap()
+            .area,
+        area
+    );
     // An unknown project without the declaration: refused with the hint.
     let e = w
         .note(json!({"session": "s-new", "stamp": w.stamp("s-new"), "log": [{"area": "projects/boat", "done": "x"}]}))
         .unwrap_err()
         .to_string();
-    assert!(e.contains("declare it in the note's new_projects"), "{e}");
+    assert!(e.contains("records of an earlier session to cite"), "{e}");
     // The person hears: the digest's heading, the "new" mark until read.
     let cfg = w.cfg();
     let opts = europenny_intake::DigestOptions {
@@ -2111,7 +2172,7 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     let g = europenny_intake::digest(&cfg, &opts, None).unwrap();
     let text = g.render_text();
     assert!(
-        text.contains("new projects (1):\n  - Move to Stuttgart (move-stuttgart): Move by summer. - set up by an unattended run, session s-new; quote \"Wir planen den Umzug nach Stuttgart im Sommer.\""),
+        text.contains(&format!("new projects (1):\n  - set up project Move to Stuttgart (move-stuttgart): Move by summer. - by an unattended run, session s-new; from {} of earlier sessions", ev.join(", "))),
         "{text}"
     );
     let l = list_projects(&w.data, false).unwrap();
@@ -2125,7 +2186,7 @@ fn a_note_sets_up_a_project_and_the_person_hears_of_it() {
     let g2 = europenny_intake::digest(&cfg, &opts, None).unwrap();
     assert!(g2.events.is_empty());
     // Sprawl: a near title, a near slug, a path inside: refused with the
-    // candidates, nothing created; accepted with distinct_from.
+    // projects it resembles, nothing created; accepted with distinct_from.
     for v in [
         json!({"action": "create", "slug": "relocation", "title": "move to stuttgart!", "goal": "x"}),
         json!({"action": "create", "slug": "move-stutgart", "title": "Something", "goal": "x"}),
@@ -2210,10 +2271,6 @@ fn digest_now(w: &World) -> europenny_intake::Digest {
         as_of: chrono::NaiveDate::from_ymd_opt(2026, 12, 19).unwrap(),
     };
     europenny_intake::digest(&w.cfg(), &opts, None).unwrap()
-}
-
-fn set_by(w: &World, v: serde_json::Value, by: By) -> Result<ProjectOutcome, SessionError> {
-    set_project(&w.data, &serde_json::from_value(v).unwrap(), NOW, by)
 }
 
 fn registry(w: &World) -> String {
@@ -2506,25 +2563,20 @@ fn distinct_from_is_stored_shown_and_the_persons() {
         json!({"action": "create", "slug": "garden", "title": "Garden", "goal": "Plant the garden."}),
     )
     .unwrap();
-    // Unattended: distinct_from is not taken; a candidate instead.
+    // Unattended: distinct_from is not taken; nothing is set up.
     let out = set_by(
         &w,
         json!({"action": "create", "slug": "gardens", "title": "Gardens", "goal": "x", "distinct_from": ["garden"], "session": "s-night"}),
         By::Unattended,
     )
     .unwrap();
-    assert_eq!(out.what, "candidate");
+    assert_eq!(out.what, "not_created");
+    let why = out.why.unwrap();
     assert!(
-        out.notes
-            .iter()
-            .any(|n| n.contains("not taken from an unattended run")),
-        "{:?}",
-        out.notes
+        why.contains("resembles garden") && why.contains("note into projects/garden"),
+        "{why}"
     );
     assert!(!registry(&w).contains("## gardens"));
-    let cands = read_candidates(&w.data).unwrap();
-    assert_eq!(cands[0].slug, "gardens");
-    assert!(cands[0].why.contains("resembles garden"));
     // Attended: stored with who and shown.
     set(
         &w,
@@ -2538,10 +2590,6 @@ fn distinct_from_is_stored_shown_and_the_persons() {
         ),
         "{reg}"
     );
-    assert_eq!(
-        read_candidates(&w.data).unwrap()[0].state,
-        CandidateState::Accepted
-    );
     let card = project_card(&w.data, "gardens").unwrap().render_text();
     assert!(
         card.contains(
@@ -2551,7 +2599,8 @@ fn distinct_from_is_stored_shown_and_the_persons() {
     );
     let text = digest_now(&w).render_text();
     assert!(
-        text.contains("Gardens (gardens): The allotment. - set up by an attended run, session s-day; distinct from garden (stated by an attended run)"),
+        text.contains("set up project Gardens (gardens): The allotment. - by an attended run, session s-day; from d-")
+            && text.contains("of earlier sessions; distinct from garden (stated by an attended run)"),
         "{text}"
     );
     // "not a project": the person closes one; a look-alike is refused
@@ -2574,119 +2623,300 @@ fn distinct_from_is_stored_shown_and_the_persons() {
         "{e}"
     );
     let out = set_by(&w, new.clone(), By::Unattended).unwrap();
-    assert_eq!(out.what, "candidate");
+    assert_eq!(out.what, "not_created");
     let mut v = new;
     v["distinct_from"] = json!(["fitness"]);
     assert_eq!(set(&w, v).unwrap().what, "created");
 }
 
-/// Item 6: the sixth project of unattended runs the person has not seen
-/// becomes a candidate; what the note says about it goes to `general`;
-/// the digest lists it; an attended session sets it up or the person
-/// dismisses it; nothing is deleted.
+/// The second-session rule: what comes up in one session only is noted in
+/// its area and set up as nothing; a direct call citing one session's
+/// records sets up nothing, whatever session it names; a note of another
+/// session citing a record sets it up, in an unattended run too; the
+/// records stay where they are and the card shows them; a resend is done
+/// already; a project's record is no evidence; the person's words
+/// count in an attended run only; a quote that fails sets up nothing and is
+/// no error. No brake and no candidates file remain.
 #[test]
-fn the_sixth_unattended_project_becomes_a_candidate() {
+fn a_project_is_set_up_when_it_comes_up_in_another_session() {
     let w = World::new();
-    for i in 1..=UNATTENDED_UNSEEN_MAX {
+    let p = w.transcript(
+        "s-one",
+        &[typed(
+            "Wir bauen naechstes Jahr ein Gartenhaus.",
+            &day(17, 9),
+        )],
+    );
+    w.mark("s-one", &p);
+    let area = "projects/shed";
+    let out = w
+        .note(json!({"session": "s-one", "stamp": w.stamp("s-one"),
+            "new_projects": [{"slug": "shed", "title": "Garden shed", "goal": "Build a shed next year.", "area": "wohnen"}],
+            "resolutions": [{"area": area, "kind": "decision", "topic": "build-year", "text": "Builds next year.", "quote": "Wir bauen naechstes Jahr ein Gartenhaus.", "position": 1}],
+            "log": [{"area": area, "done": "Talked about the shed."}]}))
+        .unwrap();
+    // A first sighting: nothing set up, no error, noted in the role's area.
+    assert!(out.created_projects.is_empty());
+    assert_eq!(
+        out.not_created,
+        [
+            "shed is not set up (no evidence: it came up in this session only, and the person did not say it is a project): noted in wohnen; it becomes a project when it comes up in another session"
+        ]
+    );
+    assert!(!w.data.join(PROJECTS_FILE).exists());
+    let r = w.records()[0].clone();
+    assert_eq!(
+        (r.area.as_str(), r.topic.as_str()),
+        ("wohnen", "shed-build-year")
+    );
+    let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/wohnen.md")).unwrap();
+    assert!(
+        log.contains("- done: [shed] Talked about the shed.\n"),
+        "{log}"
+    );
+    // An area that is no role is refused with the list.
+    let e = w
+        .note(json!({"session": "s-one", "stamp": w.stamp("s-one"), "nothing": true,
+            "new_projects": [{"slug": "pond", "title": "Pond", "goal": "x", "area": "projects/shed"}]}))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("is not a role's area"), "{e}");
+    // A direct call needs records of two sessions, by the session the tool
+    // stamped on them: with no session named, with another session named
+    // (the record was written a call earlier by s-one), nothing is set up.
+    for session in [None, Some("s-other")] {
+        let mut v = json!({"action": "create", "slug": "shed", "title": "Garden shed", "goal": "x", "evidence": [r.id]});
+        if let Some(s) = session {
+            v["session"] = json!(s);
+        }
+        let out = set_raw(&w, v, By::Full).unwrap();
+        assert_eq!(out.what, "not_created");
+        assert!(
+            out.render_text()
+                .contains("the records cited are of one session only"),
+            "{}",
+            out.render_text()
+        );
+    }
+    assert!(!w.data.join(PROJECTS_FILE).exists());
+    // Another session's note, unattended: one record of s-one is enough,
+    // its own records being the second sighting. Nothing moves.
+    let p2 = w.transcript(
+        "s-two",
+        &[typed("Das Gartenhaus soll aus Holz sein.", &day(18, 9))],
+    );
+    w.mark("s-two", &p2);
+    let two = json!({"session": "s-two", "stamp": w.stamp("s-two"),
+        "new_projects": [{"slug": "shed", "title": "Garden shed", "goal": "Build a shed next year.", "evidence": [r.id]}],
+        "resolutions": [{"area": area, "kind": "decision", "topic": "material", "text": "Wood.", "quote": "Das Gartenhaus soll aus Holz sein.", "position": 1}]});
+    let out = w.note_by(two, By::Unattended).unwrap();
+    assert!(
+        out.render_text()
+            .contains("Tell the person in one line: set up project Garden shed (shed)."),
+        "{}",
+        out.render_text()
+    );
+    let before = w.records();
+    assert_eq!(before.iter().find(|x| x.id == r.id).unwrap(), &r);
+    assert_eq!(note_file(&w, "s-one")[0].log[0].area, "wohnen");
+    let ps = read_projects(&w.data).unwrap();
+    assert_eq!(ps[0].evidence, std::slice::from_ref(&r.id));
+    let card = project_card(&w.data, "shed").unwrap();
+    assert_eq!(card.current.len(), 1);
+    let text = card.render_text();
+    assert!(
+        text.contains("set up by an unattended run, session s-two; from ")
+            && text.contains(&format!(
+                "came up before (the records it was set up from, in their own areas):\n  {} [wohnen] shed-build-year, 2026-12-17: \"Wir bauen naechstes Jahr ein Gartenhaus.\" (session s-one)",
+                r.id
+            )),
+        "{text}"
+    );
+    // Sent again: done already, nothing changes.
+    let again = set_raw(
+        &w,
+        json!({"action": "create", "slug": "shed", "title": "Garden shed", "goal": "x", "evidence": [r.id]}),
+        By::Full,
+    )
+    .unwrap();
+    assert_eq!(again.what, "unchanged");
+    assert_eq!(read_projects(&w.data).unwrap(), ps);
+    // A record that belongs to a project is no evidence for another.
+    let material = w
+        .records()
+        .into_iter()
+        .find(|x| x.topic == "material")
+        .unwrap();
+    assert_eq!(material.area, area);
+    let out = set_raw(
+        &w,
+        json!({"action": "create", "slug": "hut", "title": "Tool hut", "goal": "x", "evidence": [r.id, material.id]}),
+        By::Full,
+    )
+    .unwrap();
+    assert_eq!(out.what, "not_created");
+    assert!(
+        out.render_text()
+            .contains("belongs to the project shed already"),
+        "{}",
+        out.render_text()
+    );
+    // The digest lists it under new projects with the line to tell.
+    let text = digest_now(&w).render_text();
+    assert!(
+        text.contains("  - set up project Garden shed (shed): Build a shed next year. - by an unattended run, session s-two; from "),
+        "{text}"
+    );
+    // The person's words: an unattended run cannot use them; an attended
+    // one sets up from them and keeps them as the origin.
+    let p3 = w.transcript(
+        "s-three",
+        &[typed(
+            "Die Hochzeit wird unser grosses Projekt fuer das naechste Jahr.",
+            &day(18, 11),
+        )],
+    );
+    w.mark("s-three", &p3);
+    let said = json!({"action": "create", "slug": "wedding", "title": "Wedding", "goal": "Marry next year.", "session": "s-three",
+        "quote": "Die Hochzeit wird unser grosses Projekt fuer das naechste Jahr.", "position": 1});
+    let out = set_raw(&w, said.clone(), By::Unattended).unwrap();
+    assert_eq!(out.what, "not_created");
+    assert!(
+        out.why
+            .as_deref()
+            .unwrap_or_default()
+            .contains("a quote counts only in an attended run"),
+        "{:?}",
+        out.why
+    );
+    // A quote that fails the rules: nothing set up, no error.
+    let mut wrong = said.clone();
+    wrong["quote"] = json!("Die Hochzeit wird klein.");
+    let out = set_raw(&w, wrong, By::Full).unwrap();
+    assert_eq!(out.what, "not_created");
+    assert!(
+        out.why
+            .as_deref()
+            .unwrap_or_default()
+            .contains("the quote does not hold"),
+        "{:?}",
+        out.why
+    );
+    let out = set_raw(&w, said, By::Full).unwrap();
+    assert_eq!(out.what, "created");
+    let origin = out.project.unwrap().origin.unwrap();
+    assert_eq!((origin.session.as_str(), origin.position), ("s-three", 1));
+    assert!(
+        project_card(&w.data, "wedding")
+            .unwrap()
+            .render_text()
+            .contains("the person said \"Die Hochzeit wird unser grosses Projekt")
+    );
+    // No brake: unattended runs set up every project that has evidence.
+    for word in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
         let out = set_by(
             &w,
-            json!({"action": "create", "slug": format!("{}-plan", ["alpha", "bravo", "charlie", "delta", "echo"][i - 1]), "title": format!("Undertaking {}", ["alpha", "bravo", "charlie", "delta", "echo"][i - 1]), "goal": "x"}),
+            json!({"action": "create", "slug": format!("{word}-plan"), "title": format!("Undertaking {word}"), "goal": "x"}),
             By::Unattended,
         )
         .unwrap();
-        assert_eq!(out.what, "created", "{i}");
+        assert_eq!(out.what, "created", "{word}");
     }
-    let p = w.transcript(
-        "s-six",
-        &[typed(
-            "Wir bauen naechstes Jahr ein Gartenhaus.",
-            &day(18, 9),
-        )],
-    );
-    w.mark("s-six", &p);
-    let area = "projects/shed";
-    let draft = json!({"session": "s-six", "stamp": w.stamp("s-six"),
-        "new_projects": [{"slug": "shed", "title": "Garden shed", "goal": "Build a shed next year."}],
-        "resolutions": [{"area": area, "kind": "decision", "topic": "build-year", "text": "Builds next year.", "quote": "Wir bauen naechstes Jahr ein Gartenhaus.", "position": 1}],
-        "log": [{"area": area, "done": "Talked about the shed."}]});
-    let out = w.note_by(draft.clone(), By::Unattended).unwrap();
-    assert_eq!(out.held_projects, ["shed"]);
-    assert!(out.created_projects.is_empty());
-    assert!(!registry(&w).contains("## shed"));
-    let cands = std::fs::read_to_string(w.data.join(CANDIDATES_FILE)).unwrap();
-    assert!(
-        cands.contains("## shed")
-            && cands.contains("- state: \"open\"")
-            && cands.contains("projects set up by unattended runs are not yet seen")
-            && cands.contains("- quote: \"Wir bauen naechstes Jahr ein Gartenhaus.\""),
-        "{cands}"
-    );
-    // Nothing dropped: the resolution under general, the topic led by the
-    // candidate's slug; the log line marked.
-    let r = &w.records()[0];
-    assert_eq!(
-        (r.area.as_str(), r.topic.as_str()),
-        ("general", "shed-build-year")
-    );
+    assert!(!w.data.join("_europenny/project-candidates.md").exists());
+}
+
+/// In a note, a record of another session sets a project up only when the
+/// note itself carries a decision of the person on it, whose quote holds
+/// with no reason to wait: `nothing`, a log line alone or a proposal set
+/// up nothing and are no error; a quote that fails refuses the note.
+#[test]
+fn a_note_sets_up_a_project_only_with_a_decision_of_its_own() {
+    let w = World::new();
+    let area = "projects/pond";
+    let pond = |ev: &[String]| json!([{"slug": "pond", "title": "Garden pond", "goal": "Dig a pond.", "evidence": ev}]);
+    let session = |id: &str, text: &str| {
+        let p = w.transcript(id, &[typed(text, &day(18, 9))]);
+        w.mark(id, &p);
+    };
+    let not_set_up = |out: &NoteOutcome| {
+        assert!(out.created_projects.is_empty(), "{out:?}");
+        assert!(
+            out.not_created
+                .iter()
+                .any(|l| l.contains("this session has no decision of the person on it")),
+            "{:?}",
+            out.not_created
+        );
+        assert!(read_projects(&w.data).unwrap().is_empty());
+    };
+    // nothing: true.
+    session("s-a", "Wir graben einen Teich im Garten.");
+    let ev = earlier(&w, "the pond");
+    let out = w
+        .note_by(
+            json!({"session": "s-a", "stamp": w.stamp("s-a"), "nothing": true, "new_projects": pond(&ev)}),
+            By::Unattended,
+        )
+        .unwrap();
+    not_set_up(&out);
+    // A log line alone: it goes to general, marked.
+    session("s-b", "Wir graben einen Teich im Garten.");
+    let out = w
+        .note_by(
+            json!({"session": "s-b", "stamp": w.stamp("s-b"), "new_projects": pond(&ev),
+                "log": [{"area": area, "done": "Talked about the pond."}]}),
+            By::Unattended,
+        )
+        .unwrap();
+    not_set_up(&out);
     let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/general.md")).unwrap();
     assert!(
-        log.contains("[project candidate shed] Talked about the shed."),
+        log.contains("- done: [pond] Talked about the pond."),
         "{log}"
     );
-    // The digest lists the candidate with its quote.
-    let text = digest_now(&w).render_text();
-    assert!(
-        text.contains("project candidates (held back, not set up) (1):\n  - Garden shed (shed): Build a shed next year. - held back from an unattended run, session s-six")
-            && text.contains("quote \"Wir bauen naechstes Jahr ein Gartenhaus.\""),
-        "{text}"
+    // A quote that fails the rules: the whole note is refused.
+    session("s-c", "Wir graben einen Teich im Garten.");
+    let e = w
+        .note_by(
+            json!({"session": "s-c", "stamp": w.stamp("s-c"), "new_projects": pond(&ev),
+                "resolutions": [{"area": area, "kind": "decision", "topic": "dig", "text": "Digs.", "quote": "Wir graben einen Brunnen.", "position": 1}]}),
+            By::Unattended,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not in the person's own words"), "{e}");
+    assert!(read_projects(&w.data).unwrap().is_empty());
+    // A decision that waits for the person (a short answer with nothing
+    // asked before it): stored as a proposal, nothing set up.
+    session("s-d", "Ja.");
+    let out = w
+        .note_by(
+            json!({"session": "s-d", "stamp": w.stamp("s-d"), "new_projects": pond(&ev),
+                "resolutions": [{"area": area, "kind": "decision", "topic": "dig", "text": "Digs.", "quote": "Ja.", "position": 1}]}),
+            By::Unattended,
+        )
+        .unwrap();
+    not_set_up(&out);
+    let r = w
+        .records()
+        .into_iter()
+        .find(|r| r.session == "s-d")
+        .unwrap();
+    assert_eq!(
+        (r.area.as_str(), r.state),
+        ("general", RecordState::Proposed)
     );
-    // An attended session sets it up from the candidate.
-    let out = set(&w, json!({"action": "create", "slug": "shed"})).unwrap();
-    assert_eq!(out.project.unwrap().title, "Garden shed");
-    assert!(
-        std::fs::read_to_string(w.data.join(CANDIDATES_FILE))
-            .unwrap()
-            .contains("- state: \"accepted\"")
-    );
-    // Another one held back; the person dismisses it; it stays in the file.
-    let out = set_by(
-        &w,
-        json!({"action": "create", "slug": "pond", "title": "Pond", "goal": "Dig a pond."}),
-        By::Unattended,
-    )
-    .unwrap();
-    assert_eq!(out.what, "candidate");
-    let e = set_by(
-        &w,
-        json!({"action": "dismiss", "slug": "pond", "reason": "no"}),
-        By::Unattended,
-    )
-    .unwrap_err()
-    .to_string();
-    assert!(e.contains("the person's call"), "{e}");
-    let out = set(
-        &w,
-        json!({"action": "dismiss", "slug": "pond", "reason": "not wanted"}),
-    )
-    .unwrap();
-    assert_eq!(out.what, "dismissed");
-    let cands = std::fs::read_to_string(w.data.join(CANDIDATES_FILE)).unwrap();
-    assert!(
-        cands.contains("## pond")
-            && cands.contains("- state: \"dismissed\"")
-            && cands.contains("- reason: \"not wanted\""),
-        "{cands}"
-    );
-    // Once the person has read the digest, the brake is off again.
-    let g = digest_now(&w);
-    europenny_intake::mark_read(&w.cfg(), &g.read_until).unwrap();
-    let out = set_by(
-        &w,
-        json!({"action": "create", "slug": "boat-trip", "title": "Boat trip", "goal": "Sail in May."}),
-        By::Unattended,
-    )
-    .unwrap();
-    assert_eq!(out.what, "created");
+    // One accepted decision of the person: set up.
+    session("s-e", "Wir graben einen Teich im Garten.");
+    let out = w
+        .note_by(
+            json!({"session": "s-e", "stamp": w.stamp("s-e"), "new_projects": pond(&ev),
+                "resolutions": [{"area": area, "kind": "decision", "topic": "dig", "text": "Digs a pond.", "quote": "Wir graben einen Teich im Garten.", "position": 1}]}),
+            By::Unattended,
+        )
+        .unwrap();
+    assert_eq!(out.created_projects[0].slug, "pond");
+    assert_eq!(read_projects(&w.data).unwrap()[0].evidence, ev);
 }
 
 /// Item 6: the digest lists every new project in full up to 20; marking it
@@ -2745,8 +2975,9 @@ fn a_note_that_set_up_a_project_and_failed_is_finished_by_the_resend() {
     std::fs::create_dir_all(w.data.join("_europenny/sessions")).unwrap();
     std::fs::write(w.data.join("_europenny/sessions/logs"), "in the way").unwrap();
     let area = "projects/rome";
+    let ev = earlier(&w, "Rome");
     let draft = json!({"session": "s-fail", "stamp": w.stamp("s-fail"),
-        "new_projects": [{"slug": "rome", "title": "Rome trip", "goal": "Travel to Rome."}],
+        "new_projects": [{"slug": "rome", "title": "Rome trip", "goal": "Travel to Rome.", "evidence": ev}],
         "resolutions": [{"area": area, "kind": "decision", "topic": "trip", "text": "Travels to Rome.", "quote": "Wir planen eine Reise nach Rom.", "position": 1}],
         "log": [{"area": area, "done": "Planned the trip."}]});
     let e = w

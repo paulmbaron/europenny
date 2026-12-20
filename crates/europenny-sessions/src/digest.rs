@@ -11,7 +11,7 @@ use serde::Serialize;
 use crate::error::SessionError;
 use crate::names::transcript_path_problem;
 use crate::queue::{
-    Beyond, REWRITTEN, Stat, State, beyond_noted, noted_part, now_text, queue_view,
+    Beyond, QueueEntry, REWRITTEN, Stat, State, beyond_noted, noted_part, now_text, queue_view,
     register_from_roots, stat,
 };
 use crate::transcript::{
@@ -65,6 +65,10 @@ pub struct SessionDigest {
     /// Newest first.
     pub turns: Vec<DigestTurn>,
     pub notes: Vec<String>,
+    /// Read from the tool's archive, and why: the transcript is gone or
+    /// cannot be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub from_archive: Option<String>,
 }
 
 /// What to show.
@@ -215,13 +219,27 @@ pub fn session_digest(
         )));
     }
     let part = noted_part(e);
-    let marks: Vec<u64> = part.iter().map(|(n, _)| *n).collect();
-    let (t, _) = read_queued_at(&e.session_id, &e.transcript, &marks)?;
+    let mut marks: Vec<u64> = part.iter().map(|(n, _)| *n).collect();
+    marks.extend(crate::archive::reach_of(data_dir, &e.session_id));
+    let (t, st, from_archive) = read_or_archive(data_dir, e, &marks)?;
     let stamp = t.stamp();
     let rewritten = part
         .as_ref()
         .is_some_and(|(n, h)| beyond_noted(&t, *n, h) == Beyond::Rewritten);
     let mut notes = Vec::new();
+    if let Some(why) = from_archive.as_ref().map(|f| &f.why) {
+        notes.push(format!(
+            "{why}; it shows the person's typed messages as the archive keeps them, and the stamp names the archived part"
+        ));
+    }
+    // The tool's own copy, under the write lock (not in the read-only
+    // profile): a transcript the client deletes later is not lost.
+    if let (true, Some(st)) = (req.register, &st)
+        && let Err(err) =
+            crate::archive::take_in_locked(data_dir, &e.session_id, &t, &st.stamp, &now_text())
+    {
+        notes.push(format!("not archived: {err}"));
+    }
     if rewritten {
         notes.push(format!(
             "{REWRITTEN}; nothing is shown as already noted, and a note on it needs reread: true (full profile)"
@@ -338,6 +356,7 @@ pub fn session_digest(
         position,
         turns,
         notes,
+        from_archive: from_archive.map(|f| f.why),
     })
 }
 
@@ -352,6 +371,40 @@ pub(crate) fn not_registered(session: &str, looked: bool) -> SessionError {
             ""
         }
     ))
+}
+
+/// Read the transcript of a queued session; when it is gone or cannot be
+/// read and the tool's archive keeps it, the archive's latest stretch, with
+/// why. The stat is the transcript's, `None` from the archive.
+pub(crate) fn read_or_archive(
+    data: &Path,
+    e: &QueueEntry,
+    marks: &[u64],
+) -> Result<
+    (
+        Transcript,
+        Option<Stat>,
+        Option<crate::archive::FromArchive>,
+    ),
+    SessionError,
+> {
+    match read_queued_at(&e.session_id, &e.transcript, marks) {
+        Ok((t, st)) => Ok((t, Some(st), None)),
+        // Gone: the archive answers. Present but unreadable: the session
+        // stays unreadable, and the archive is shown as what is known so
+        // far (`FromArchive::gone` false, said in its line).
+        Err(SessionError::Unreadable { session, reason }) => {
+            match crate::archive::archived_transcript(data, e, &reason) {
+                Ok(Some((t, f))) => Ok((t, None, Some(f))),
+                Ok(None) => Err(SessionError::Unreadable { session, reason }),
+                Err(ae) => Err(SessionError::Unreadable {
+                    session,
+                    reason: format!("{reason}; the archive: {ae}"),
+                }),
+            }
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Read the transcript of a queued session as it is now, up to the size

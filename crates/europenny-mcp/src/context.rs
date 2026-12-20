@@ -117,12 +117,32 @@ pub struct ServerRun {
     index: IndexCache,
     /// The report-only coverage, keyed on `coverage_fingerprint`.
     coverage: Mutex<Option<(String, Arc<IndexTodo>)>>,
+    /// Archive files read for search, kept for the run.
+    chats: Mutex<europenny_sessions::ChatCache>,
 }
 
 impl ServerRun {
     /// A run with nothing written yet.
     pub fn new() -> Self {
         ServerRun::default()
+    }
+
+    /// The person's archived typed messages, through the run's cache: a
+    /// file is read again only when its size or time changed, and at most
+    /// [`europenny_sessions::CHAT_READ_BOUND`] bytes are read afresh.
+    pub fn archived_chats(
+        &self,
+        data: &std::path::Path,
+    ) -> Result<europenny_sessions::ChatArchive, europenny_sessions::SessionError> {
+        let mut cache = match self.chats.lock() {
+            Ok(c) => c,
+            Err(p) => p.into_inner(),
+        };
+        europenny_sessions::archived_chats_cached(
+            data,
+            &mut cache,
+            europenny_sessions::CHAT_READ_BOUND,
+        )
     }
 
     /// Reserve one sheet write under `limit`: false when the run has used

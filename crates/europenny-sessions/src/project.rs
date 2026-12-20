@@ -1,14 +1,19 @@
-//! Projects: what the person works on for a while (a purchase, a move, a
-//! job change, something they build), beside the standing roles. Thin: a
+//! Projects: what the person works on across sessions (a move, a job
+//! change, an engagement, something they build), beside the standing
+//! roles. Thin: a
 //! registry `_europenny/projects.md`, and `projects/<slug>` as an area for
 //! decisions and session logs. No tasks, no due dates, no reading of the
 //! project's files: `where` is compared as a string, never opened.
 //!
 //! The registry is one block per project: a `## <slug>` heading, then one
 //! `- key: value` line per field, each value a JSON value, in a fixed
-//! order; parsed strictly, like `decisions.md`. Candidates (projects an
-//! unattended run held back) live beside it in
-//! `_europenny/project-candidates.md`, in the same form.
+//! order; parsed strictly, like `decisions.md`.
+//!
+//! A project is set up only with evidence the tool can check: decision
+//! records showing the matter came up in two sessions (they stay where
+//! they are; the project keeps their ids), or, in an attended run, the person's own words that it is
+//! one. Without it nothing is set up, and what the note says stays in the
+//! area it names.
 
 use std::fmt::Write as _;
 use std::path::Path;
@@ -25,9 +30,6 @@ use crate::record::Record;
 /// The registry, relative to the data folder.
 pub const PROJECTS_FILE: &str = "_europenny/projects.md";
 const PROJECTS_NAME: &str = "projects.md";
-/// The candidates an unattended run held back, beside the registry.
-pub const CANDIDATES_FILE: &str = "_europenny/project-candidates.md";
-const CANDIDATES_NAME: &str = "project-candidates.md";
 /// The area of a project is this prefix and its slug.
 pub const PROJECT_AREA_PREFIX: &str = "projects/";
 /// The area for what belongs to no role and no project: the tool itself,
@@ -35,10 +37,8 @@ pub const PROJECT_AREA_PREFIX: &str = "projects/";
 pub const GENERAL_AREA: &str = "general";
 /// The most paths a project names.
 pub const MAX_WHERE: usize = 10;
-/// Projects set up by unattended runs that the person has not seen yet in a
-/// read digest: while this many wait, an unattended run sets up no further
-/// one; it records a candidate instead.
-pub const UNATTENDED_UNSEEN_MAX: usize = 5;
+/// The most evidence ids a creation names.
+pub const MAX_EVIDENCE: usize = 20;
 /// The reason that marks a project the person closed as unwanted.
 pub const NOT_A_PROJECT: &str = "not a project";
 const MAX_SLUG: usize = 60;
@@ -151,9 +151,25 @@ pub struct Project {
     /// Every change of a field after its creation, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<FieldChange>,
+    /// The ids of the decision records it was set up from; they stay in
+    /// their areas.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub evidence: Vec<String>,
+    /// The person's words that it is a project, when it was set up from them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<Origin>,
 }
 
-const ORDER: [&str; 11] = [
+/// The typed message in which the person said it is a project.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Origin {
+    pub session: String,
+    pub position: usize,
+    pub quote: String,
+}
+
+const ORDER: [&str; 13] = [
     "title",
     "goal",
     "state",
@@ -165,6 +181,8 @@ const ORDER: [&str; 11] = [
     "end_reason",
     "distinct_from",
     "history",
+    "evidence",
+    "origin",
 ];
 
 impl Project {
@@ -182,63 +200,6 @@ impl Project {
                 .is_some_and(|r| r.trim().to_lowercase().starts_with(NOT_A_PROJECT))
     }
 }
-
-/// Where a candidate stands.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum CandidateState {
-    /// Waiting for the person or an attended session.
-    Open,
-    /// An attended session set it up as a project.
-    Accepted,
-    /// The person dismissed it; it stays in the file.
-    Dismissed,
-}
-
-impl CandidateState {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            CandidateState::Open => "open",
-            CandidateState::Accepted => "accepted",
-            CandidateState::Dismissed => "dismissed",
-        }
-    }
-}
-
-/// A project an unattended run did not set up: it resembled an existing
-/// one, or too many of its projects were not yet seen by the person.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Candidate {
-    #[serde(skip_deserializing)]
-    pub slug: String,
-    pub title: String,
-    pub goal: String,
-    #[serde(default, rename = "where", skip_serializing_if = "Vec::is_empty")]
-    pub where_: Vec<String>,
-    pub state: CandidateState,
-    /// Why it was held back.
-    pub why: String,
-    /// The profile of the run that proposed it.
-    pub by: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub session: Option<String>,
-    /// The person's words, or the log line, that prompted it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote: Option<String>,
-    pub recorded: String,
-    /// When it was accepted or dismissed.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ended: Option<String>,
-    /// Why the person dismissed it.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
-const CANDIDATE_ORDER: [&str; 11] = [
-    "title", "goal", "where", "state", "why", "by", "session", "quote", "recorded", "ended",
-    "reason",
-];
 
 /// Why `slug` is not a project slug (kebab-case: lowercase letters and
 /// digits in parts joined by single hyphens), or `None`. A pure decision.
@@ -411,10 +372,6 @@ fn path_of(data: &Path) -> std::path::PathBuf {
     data.join("_europenny").join(PROJECTS_NAME)
 }
 
-fn candidates_path(data: &Path) -> std::path::PathBuf {
-    data.join("_europenny").join(CANDIDATES_NAME)
-}
-
 /// Blocks of `- key: <json>` lines under `## <slug>` headings, in `order`.
 fn render_blocks<'a, T: Serialize + 'a>(
     head: &str,
@@ -513,28 +470,6 @@ pub fn parse_projects(text: &str) -> Result<Vec<Project>, String> {
         .collect())
 }
 
-/// The candidates file's text.
-pub fn render_candidates(cs: &[Candidate]) -> String {
-    render_blocks(
-        "# Project candidates\n\nGenerated by europenny: projects an unattended run held back instead of setting them up. An attended session sets one up (project_set, action create, naming its slug); the person may dismiss one. Nothing here is deleted.\n",
-        cs.iter().map(|c| (c.slug.as_str(), c)),
-        &CANDIDATE_ORDER,
-    )
-}
-
-/// Parse the candidates file strictly.
-pub fn parse_candidates(text: &str) -> Result<Vec<Candidate>, String> {
-    Ok(
-        parse_blocks::<Candidate>(text, &CANDIDATE_ORDER, "candidate")?
-            .into_iter()
-            .map(|(slug, mut c)| {
-                c.slug = slug;
-                c
-            })
-            .collect(),
-    )
-}
-
 /// The projects of a data folder; a missing registry is empty, one that
 /// does not parse an error.
 pub fn read_projects(data: &Path) -> Result<Vec<Project>, SessionError> {
@@ -548,27 +483,14 @@ pub fn read_projects(data: &Path) -> Result<Vec<Project>, SessionError> {
     }
 }
 
-/// The candidates of a data folder; a missing file is empty.
-pub fn read_candidates(data: &Path) -> Result<Vec<Candidate>, SessionError> {
-    match read_own_file(&candidates_path(data))? {
-        None => Ok(Vec::new()),
-        Some(t) => parse_candidates(&t).map_err(|e| {
-            SessionError::refused(format!(
-                "{CANDIDATES_FILE} does not have the shape europenny writes ({e}); undo the hand edit or move the file away"
-            ))
-        }),
-    }
-}
-
-/// What `project_set` is asked to do: set up a project, change one that
-/// exists, or dismiss a candidate (the person only).
+/// What `project_set` is asked to do: set up a project, or change one that
+/// exists.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SetAction {
     #[default]
     Create,
     Change,
-    Dismiss,
 }
 
 impl SetAction {
@@ -576,7 +498,6 @@ impl SetAction {
         match s.trim() {
             "create" => Some(SetAction::Create),
             "change" => Some(SetAction::Change),
-            "dismiss" => Some(SetAction::Dismiss),
             _ => None,
         }
     }
@@ -585,7 +506,6 @@ impl SetAction {
         match self {
             SetAction::Create => "create",
             SetAction::Change => "change",
-            SetAction::Dismiss => "dismiss",
         }
     }
 }
@@ -594,7 +514,7 @@ impl SetAction {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectSet {
-    /// Required: create, change or dismiss (a candidate).
+    /// Required: create or change.
     pub action: SetAction,
     pub slug: String,
     pub title: Option<String>,
@@ -603,8 +523,7 @@ pub struct ProjectSet {
     /// Replaces the paths when given; an empty list clears them.
     #[serde(rename = "where")]
     pub where_: Option<Vec<String>>,
-    /// With `parked` or `done`, or with `dismiss`: why, for example "not a
-    /// project".
+    /// With `parked` or `done`: why, for example "not a project".
     #[serde(default)]
     pub reason: Option<String>,
     /// Existing projects a new one resembles and is still different from.
@@ -614,9 +533,30 @@ pub struct ProjectSet {
     /// The session that sets it, when known.
     #[serde(default)]
     pub session: Option<String>,
-    /// The person's words that prompted a new project, shown in the digest.
+    /// Creating: ids of decision records of two sessions that the matter
+    /// came up in. They stay where they are.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// Creating, attended runs only: the person's words that it is a
+    /// project, with the position of their typed message in `session`.
     #[serde(default)]
     pub quote: Option<String>,
+    #[serde(default)]
+    pub position: Option<usize>,
+    /// Set by the tool, never by the caller: what the tool checked.
+    #[serde(skip)]
+    pub checked: Checked,
+}
+
+/// What the tool checked of a creation's evidence before it is applied: a
+/// pure result of [`evidence_problem`] and of the quote rules.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Checked {
+    /// Why the evidence ids do not hold; `None` when they do or none came.
+    pub evidence: Option<String>,
+    /// The quote: `Some(Ok(()))` when it holds as the person's typed
+    /// words, `Some(Err(why))` when not, `None` when none came.
+    pub quote: Option<Result<(), String>>,
 }
 
 /// A project a note declares, to note into it in the same call.
@@ -630,22 +570,37 @@ pub struct NewProject {
     pub where_: Vec<String>,
     #[serde(default)]
     pub distinct_from: Vec<String>,
+    /// Ids of decision records of another session that the
+    /// matter came up in.
+    #[serde(default)]
+    pub evidence: Vec<String>,
+    /// The person's words that it is a project (full profile), with the
+    /// position of the typed message.
+    #[serde(default)]
+    pub quote: Option<String>,
+    #[serde(default)]
+    pub position: Option<usize>,
+    /// The role's area what the note says about it goes to when it is not
+    /// set up; `general` when it names none.
+    #[serde(default)]
+    pub area: Option<String>,
 }
 
 impl NewProject {
     /// The same as a `project_set` that creates it.
-    pub fn as_set(&self, session: Option<&str>, quote: Option<&str>) -> ProjectSet {
+    pub fn as_set(&self, session: Option<&str>) -> ProjectSet {
         ProjectSet {
             action: SetAction::Create,
             slug: self.slug.clone(),
             title: Some(self.title.clone()),
             goal: Some(self.goal.clone()),
-            state: None,
             where_: Some(self.where_.clone()),
-            reason: None,
             distinct_from: self.distinct_from.clone(),
             session: session.map(str::to_string),
-            quote: quote.map(str::to_string),
+            evidence: self.evidence.clone(),
+            quote: self.quote.clone(),
+            position: self.position,
+            ..ProjectSet::default()
         }
     }
 }
@@ -653,18 +608,19 @@ impl NewProject {
 /// What `project_set` did.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectOutcome {
-    /// `created`, `changed`, `unchanged`, `candidate` (held back, not set
-    /// up) or `dismissed` (a candidate).
+    /// `created`, `changed`, `unchanged` or `not_created` (no evidence).
     pub what: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub project: Option<Project>,
+    /// Why nothing was set up (`not_created`).
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub candidate: Option<Candidate>,
+    pub why: Option<String>,
     /// The fields a change changed, with old and new.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub changes: Vec<FieldChange>,
     /// Facts to pass on: a sibling with another number, a path inside
-    /// another project's folder, a `distinct_from` not taken.
+    /// another project's folder, a `distinct_from` not taken, the records
+    /// it was set up from.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     pub warnings: Vec<String>,
@@ -693,32 +649,27 @@ pub fn tell_changed_line(p: &Project, changes: &[FieldChange]) -> String {
     )
 }
 
+/// The one line of a would-be project that was not set up: where what was
+/// noted went, and when it becomes a project.
+pub fn not_created_line(slug: &str, area: Option<&str>, why: &str) -> String {
+    format!(
+        "{slug} is not set up ({}): {}; it becomes a project when it comes up in another session",
+        europenny_facts::one_line(why),
+        match area {
+            Some(a) => format!("noted in {a}"),
+            None => "nothing was noted".to_string(),
+        }
+    )
+}
+
 impl ProjectOutcome {
     pub fn render_text(&self) -> String {
         let mut s = String::new();
-        match (self.what.as_str(), &self.project, &self.candidate) {
-            ("candidate", _, Some(c)) => {
-                let _ = writeln!(
-                    s,
-                    "held back: {} ({}) is recorded as a project candidate, not set up: {}. The person sees it in the digest; an attended session sets it up with project_set (action create, slug {}), or the person dismisses it",
-                    europenny_facts::one_line(&c.title),
-                    c.slug,
-                    europenny_facts::one_line(&c.why),
-                    c.slug
-                );
+        match (self.what.as_str(), &self.project) {
+            ("not_created", _) => {
+                let _ = writeln!(s, "{}", self.why.as_deref().unwrap_or("not set up"));
             }
-            ("dismissed", _, Some(c)) => {
-                let _ = writeln!(
-                    s,
-                    "dismissed candidate {}{}; it stays in {CANDIDATES_FILE}",
-                    c.slug,
-                    c.reason
-                        .as_deref()
-                        .map(|r| format!(" ({})", europenny_facts::one_line(r)))
-                        .unwrap_or_default()
-                );
-            }
-            (what, Some(p), _) => {
+            (what, Some(p)) => {
                 let _ = writeln!(
                     s,
                     "{} project {}",
@@ -735,7 +686,7 @@ impl ProjectOutcome {
                     let _ = writeln!(s, "  {}", c.line());
                 }
             }
-            (what, None, _) => {
+            (what, None) => {
                 let _ = writeln!(s, "{what}");
             }
         }
@@ -961,17 +912,10 @@ fn set_problems(set: &ProjectSet, data_dir: &str) -> Vec<String> {
         ));
     }
     match set.action {
-        SetAction::Dismiss => {
-            if set.title.is_some()
-                || set.goal.is_some()
-                || set.state.is_some()
-                || set.where_.is_some()
-                || !set.distinct_from.is_empty()
-            {
-                problems.push("action dismiss takes the candidate's slug and a reason only".into());
-            }
-        }
         SetAction::Change => {
+            if !set.evidence.is_empty() || set.quote.is_some() || set.position.is_some() {
+                problems.push("evidence, quote and position go with action create".into());
+            }
             if !set.distinct_from.is_empty() {
                 problems.push("distinct_from goes with action create".into());
             }
@@ -986,13 +930,21 @@ fn set_problems(set: &ProjectSet, data_dir: &str) -> Vec<String> {
                 );
             }
         }
-        SetAction::Create => {}
+        SetAction::Create => {
+            if set.evidence.len() > MAX_EVIDENCE {
+                problems.push(format!("at most {MAX_EVIDENCE} evidence ids"));
+            }
+            if set.quote.is_some() != set.position.is_some() {
+                problems.push(
+                    "quote and position go together: the person's words and the position of their typed message".into(),
+                );
+            }
+        }
     }
     if set.reason.is_some()
-        && set.action != SetAction::Dismiss
         && !matches!(set.state.as_deref().map(str::trim), Some("parked" | "done"))
     {
-        problems.push("a reason goes with state parked or done, or with action dismiss".into());
+        problems.push("a reason goes with state parked or done".into());
     }
     if let Some(w) = &set.where_ {
         if w.len() > MAX_WHERE {
@@ -1010,30 +962,26 @@ fn set_problems(set: &ProjectSet, data_dir: &str) -> Vec<String> {
     problems
 }
 
-/// The projects and candidates in memory, with what the person has seen.
+/// The projects in memory, with what the person has seen.
 #[derive(Debug, Clone)]
 pub(crate) struct Registry {
     pub projects: Vec<Project>,
-    pub candidates: Vec<Candidate>,
     /// Slugs of projects not yet in a digest the person marked read; `None`
     /// when no digest was ever marked read (nothing is seen).
     pub unseen: Option<Vec<String>>,
     pub data_dir: String,
     pub projects_changed: bool,
-    pub candidates_changed: bool,
 }
 
 impl Registry {
-    /// Read the registry and the candidates; what the person has seen comes
-    /// from the run log and the digest marker.
+    /// Read the registry; what the person has seen comes from the run log
+    /// and the digest marker.
     pub(crate) fn load(data: &Path) -> Result<Registry, SessionError> {
         Ok(Registry {
             projects: read_projects(data)?,
-            candidates: read_candidates(data)?,
             unseen: europenny_intake::digest_unseen(data, "new"),
             data_dir: data.to_string_lossy().into_owned(),
             projects_changed: false,
-            candidates_changed: false,
         })
     }
 
@@ -1043,24 +991,8 @@ impl Registry {
             .is_none_or(|v| v.iter().any(|s| s == slug))
     }
 
-    /// Projects set up by unattended runs the person has not seen yet.
-    pub(crate) fn unseen_unattended(&self) -> usize {
-        self.projects
-            .iter()
-            .filter(|p| p.created_by.as_deref() == Some("unattended") && self.is_unseen(&p.slug))
-            .count()
-    }
-
-    /// Write what changed, under the held lock: the candidates first, so a
-    /// failure in between leaves no project without its candidate's end.
+    /// Write what changed, under the held lock.
     pub(crate) fn store(&self, lock: &JournalLock) -> Result<(), SessionError> {
-        if self.candidates_changed {
-            lock.replace_tool_file(
-                &[],
-                CANDIDATES_NAME,
-                render_candidates(&self.candidates).as_bytes(),
-            )?;
-        }
         if self.projects_changed {
             lock.replace_tool_file(
                 &[],
@@ -1074,10 +1006,6 @@ impl Registry {
     pub(crate) fn project(&self, slug: &str) -> Option<&Project> {
         self.projects.iter().find(|p| p.slug == slug)
     }
-
-    pub(crate) fn candidate(&self, slug: &str) -> Option<&Candidate> {
-        self.candidates.iter().find(|c| c.slug == slug)
-    }
 }
 
 /// What one `project_set` did in memory.
@@ -1090,12 +1018,13 @@ pub(crate) enum Applied {
     Changed {
         changes: Vec<FieldChange>,
     },
-    /// Held back as a candidate: recorded now, or recorded before.
-    Candidate {
-        recorded: bool,
-        notes: Vec<String>,
+    /// The same creation again, from the same evidence: done already.
+    Already,
+    /// Nothing was set up: no evidence the tool could check, or (an
+    /// unattended run) it resembles an existing project. Not an error.
+    NotCreated {
+        why: String,
     },
-    Dismissed,
 }
 
 fn closing_refused() -> String {
@@ -1118,12 +1047,8 @@ fn slugs_of(ps: &[Project]) -> String {
 }
 
 /// Apply one `project_set` to the registry in memory: what it did, or every
-/// reason it cannot. Creating: an attended run sets up anything that does
-/// not resemble an existing project (or that `distinct_from` names); an
-/// unattended run sets up what resembles nothing while fewer than
-/// [`UNATTENDED_UNSEEN_MAX`] of its projects are unseen, and records a
-/// candidate otherwise. Changing: see [`apply_change`]. Dismissing a
-/// candidate: the person only.
+/// reason it cannot. Creating: see [`apply_create`]. Changing: see
+/// [`apply_change`].
 pub(crate) fn apply_set(
     reg: &mut Registry,
     set: &ProjectSet,
@@ -1136,7 +1061,6 @@ pub(crate) fn apply_set(
     }
     let slug = set.slug.trim().to_string();
     match set.action {
-        SetAction::Dismiss => dismiss(reg, set, &slug, now, by),
         SetAction::Change => apply_change(reg, set, &slug, now, by),
         SetAction::Create => apply_create(reg, set, &slug, now, by),
     }
@@ -1146,35 +1070,73 @@ fn one(t: &Option<String>) -> Option<String> {
     t.as_ref().map(|x| europenny_facts::one_line(x.trim()))
 }
 
-fn dismiss(
-    reg: &mut Registry,
-    set: &ProjectSet,
-    slug: &str,
-    now: &str,
-    by: By,
-) -> Result<Applied, Vec<String>> {
-    if by == By::Unattended {
-        return Err(vec![
-            "dismissing a candidate is the person's call: only an attended run (full profile) does it".into(),
-        ]);
+/// Why the decision records `ids` do not show that a matter came up in two
+/// sessions, or `None` when they do. Only the session the tool stamped on
+/// each record counts, never one the caller names; a forked transcript
+/// (`also_in`) is the same session as the one it was forked from. Each
+/// record must be current or proposed and lie in a role's area or
+/// `general`, not in a project. A note (`own`, the note's stamped session)
+/// needs one record of another session, its own records being the second
+/// sighting; a direct call (`None`) needs records of two sessions. A pure
+/// decision.
+pub fn evidence_problem(ids: &[String], own: Option<&str>, records: &[Record]) -> Option<String> {
+    use crate::record::RecordState;
+    let mut why = Vec::new();
+    // The cited records' sessions, those joined by a fork merged.
+    let mut groups: Vec<std::collections::BTreeSet<String>> = Vec::new();
+    for id in ids {
+        let id = id.trim();
+        let shown = europenny_facts::one_line(id)
+            .chars()
+            .take(40)
+            .collect::<String>();
+        let Some(r) = records.iter().find(|r| r.id == id) else {
+            why.push(format!("{shown} is no decision record"));
+            continue;
+        };
+        if r.session.trim().is_empty() {
+            why.push(format!("{id} has no session stamped by the tool"));
+        } else if let Some(p) = r.area.strip_prefix(PROJECT_AREA_PREFIX) {
+            why.push(format!("{id} belongs to the project {p} already"));
+        } else if !matches!(r.state, RecordState::Current | RecordState::Proposed) {
+            why.push(format!("{id} is {}", r.state.as_str()));
+        } else {
+            let mut set: std::collections::BTreeSet<String> = std::iter::once(r.session.clone())
+                .chain(r.also_in.iter().cloned())
+                .collect();
+            groups.retain(|g| {
+                let joined = !g.is_disjoint(&set);
+                if joined {
+                    set.extend(g.iter().cloned());
+                }
+                !joined
+            });
+            groups.push(set);
+        }
     }
-    let open = open_candidates(&reg.candidates);
-    let Some(c) = reg
-        .candidates
-        .iter_mut()
-        .find(|c| c.slug == slug && c.state == CandidateState::Open)
-    else {
-        return Err(vec![format!(
-            "there is no open project candidate {slug}; open ones: {open}"
-        )]);
+    if !why.is_empty() {
+        return Some(format!(
+            "{}: evidence is a current or proposed decision record of a role's area or general",
+            why.join("; ")
+        ));
+    }
+    let enough = match own {
+        Some(s) => groups.iter().any(|g| !g.contains(s)),
+        None => groups.len() >= 2,
     };
-    c.state = CandidateState::Dismissed;
-    c.ended = Some(now.to_string());
-    c.reason = one(&set.reason);
-    reg.candidates_changed = true;
-    Ok(Applied::Dismissed)
+    (!enough).then(|| match own {
+        Some(_) => "the records cited are of this same session: a project needs the matter in another session too".to_string(),
+        None => "the records cited are of one session only: a project needs the matter in two sessions".to_string(),
+    })
 }
 
+/// Creating a project. It is set up only with evidence the tool checked
+/// ([`Checked`], [`evidence_problem`]): ids of decision records of two
+/// sessions (any profile that may create), or the person's own words that it is one
+/// (attended runs only). Without it, or when an unattended run's project
+/// resembles an existing one, nothing is set up and the answer says why:
+/// not an error. An attended run's project that resembles an existing one
+/// is refused unless `distinct_from` names it.
 fn apply_create(
     reg: &mut Registry,
     set: &ProjectSet,
@@ -1182,6 +1144,22 @@ fn apply_create(
     now: &str,
     by: By,
 ) -> Result<Applied, Vec<String>> {
+    // Sent again (an interrupted call, a note sent again): the same slug
+    // from the same evidence is done already.
+    if let Some(p) = reg.project(slug) {
+        let sorted = |v: &[String]| {
+            let mut v: Vec<String> = v.iter().map(|x| x.trim().to_string()).collect();
+            v.sort();
+            v
+        };
+        let same_ids = !set.evidence.is_empty() && sorted(&set.evidence) == sorted(&p.evidence);
+        let same_words = p.origin.as_ref().is_some_and(|o| {
+            Some(o.position) == set.position && one(&set.quote).as_deref() == Some(o.quote.as_str())
+        });
+        if same_ids || same_words {
+            return Ok(Applied::Already);
+        }
+    }
     if let Some(p) = reg.project(slug) {
         return Err(vec![format!(
             "the project {slug} exists already: {}. To change it, send action change; to note into it, use the area projects/{slug}",
@@ -1189,15 +1167,7 @@ fn apply_create(
         )]);
     }
     let session = set.session.as_ref().map(|x| x.trim().to_string());
-    // An open candidate of that slug: an attended run sets it up, its
-    // fields filling what the call leaves out.
-    let cand = reg
-        .candidate(slug)
-        .filter(|c| c.state == CandidateState::Open)
-        .cloned();
-    let title = one(&set.title).or_else(|| cand.as_ref().map(|c| c.title.clone()));
-    let goal = one(&set.goal).or_else(|| cand.as_ref().map(|c| c.goal.clone()));
-    let (Some(title), Some(goal)) = (title, goal) else {
+    let (Some(title), Some(goal)) = (one(&set.title), one(&set.goal)) else {
         return Err(vec![format!(
             "a new project needs a title and a goal (there is no project {slug} yet)"
         )]);
@@ -1210,51 +1180,40 @@ fn apply_create(
     if s != ProjectState::Active && by == By::Unattended {
         return Err(vec![closing_refused()]);
     }
-    let where_: Vec<String> = match &set.where_ {
-        Some(w) => w.iter().map(|x| x.trim().to_string()).collect(),
-        None => cand.as_ref().map(|c| c.where_.clone()).unwrap_or_default(),
-    };
-    let quote = one(&set.quote).or_else(|| cand.as_ref().and_then(|c| c.quote.clone()));
+    let where_: Vec<String> = set
+        .where_
+        .as_ref()
+        .map(|w| w.iter().map(|x| x.trim().to_string()).collect())
+        .unwrap_or_default();
     let r = resembling(slug, &title, &where_, &reg.projects, &reg.data_dir);
     let mut notes = r.notes;
+    let note_into = |left: &[&(String, String)]| {
+        left.iter()
+            .map(|(c, _)| format!("projects/{c}"))
+            .collect::<Vec<_>>()
+            .join(" or ")
+    };
+    let resembles = |left: &[&(String, String)]| {
+        left.iter()
+            .map(|(c, why)| format!("{c} ({why})"))
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
     if by == By::Unattended {
         if !set.distinct_from.is_empty() {
             notes.push(
                 "distinct_from is not taken from an unattended run: whether two undertakings differ is the person's call".into(),
             );
         }
-        let why = if !r.blocking.is_empty() {
-            Some(format!(
-                "it resembles {}",
-                r.blocking
-                    .iter()
-                    .map(|(c, why)| format!("{c} ({why})"))
-                    .collect::<Vec<_>>()
-                    .join("; ")
-            ))
-        } else if reg.unseen_unattended() >= UNATTENDED_UNSEEN_MAX {
-            Some(format!(
-                "{UNATTENDED_UNSEEN_MAX} projects set up by unattended runs are not yet seen by the person"
-            ))
-        } else {
-            None
-        };
-        if let Some(why) = why {
-            let c = Candidate {
-                slug: slug.to_string(),
-                title,
-                goal,
-                where_,
-                state: CandidateState::Open,
-                why,
-                by: by.as_str().to_string(),
-                session,
-                quote,
-                recorded: now.to_string(),
-                ended: None,
-                reason: None,
-            };
-            return Ok(hold_back(reg, c, notes));
+        let left: Vec<&(String, String)> = r.blocking.iter().collect();
+        if !left.is_empty() {
+            return Ok(Applied::NotCreated {
+                why: format!(
+                    "it resembles {}: note into {}",
+                    resembles(&left),
+                    note_into(&left)
+                ),
+            });
         }
     } else {
         let mut problems = Vec::new();
@@ -1273,11 +1232,9 @@ fn apply_create(
             .collect();
         if !left.is_empty() {
             problems.push(format!(
-                "nothing was created: `{slug}` resembles {}. Note into the existing project (area projects/<slug>), or, when the person's words make it a different undertaking, send it again with distinct_from = [{}]",
-                left.iter()
-                    .map(|(c, why)| format!("{c} ({why})"))
-                    .collect::<Vec<_>>()
-                    .join("; "),
+                "nothing was created: `{slug}` resembles {}. Note into {}; or, when the person's words make it a different undertaking, send it again with distinct_from = [{}]",
+                resembles(&left),
+                note_into(&left),
                 left.iter()
                     .map(|(c, _)| format!("\"{c}\""))
                     .collect::<Vec<_>>()
@@ -1287,6 +1244,36 @@ fn apply_create(
         if !problems.is_empty() {
             return Err(problems);
         }
+    }
+    // The evidence: ids of decision records of two sessions, or the
+    // person's words in an attended run.
+    let by_ids = !set.evidence.is_empty() && set.checked.evidence.is_none();
+    let quote_ok = set.checked.quote == Some(Ok(()));
+    let by_quote = quote_ok && by == By::Full;
+    if set.quote.is_some() && by == By::Unattended {
+        notes.push(
+            "a quote counts as evidence only in an attended run (full profile); an unattended run needs records of another session".into(),
+        );
+    }
+    if !by_ids && !by_quote {
+        let mut why = Vec::new();
+        if let Some(e) = &set.checked.evidence {
+            why.push(e.clone());
+        }
+        if let Some(Err(e)) = &set.checked.quote {
+            why.push(format!("the quote does not hold: {e}"));
+        }
+        if set.quote.is_some() && by == By::Unattended {
+            why.push("a quote counts only in an attended run".to_string());
+        }
+        if why.is_empty() {
+            why.push(
+                "no evidence: it came up in this session only, and the person did not say it is a project".to_string(),
+            );
+        }
+        return Ok(Applied::NotCreated {
+            why: why.join("; "),
+        });
     }
     let distinct_from = if by == By::Full {
         set.distinct_from
@@ -1301,6 +1288,25 @@ fn apply_create(
     } else {
         Vec::new()
     };
+    let origin = match (by_quote, &set.quote, set.position, &session) {
+        (true, Some(q), Some(position), Some(s)) => Some(Origin {
+            session: s.clone(),
+            position,
+            quote: europenny_facts::one_line(q.trim()),
+        }),
+        _ => None,
+    };
+    let evidence: Vec<String> = if by_ids {
+        set.evidence.iter().map(|e| e.trim().to_string()).collect()
+    } else {
+        Vec::new()
+    };
+    if !evidence.is_empty() {
+        notes.push(format!(
+            "set up from {}, which came up before; they stay where they are",
+            evidence.join(", ")
+        ));
+    }
     reg.projects.push(Project {
         slug: slug.to_string(),
         title,
@@ -1314,70 +1320,15 @@ fn apply_create(
         end_reason: None,
         distinct_from,
         history: Vec::new(),
+        evidence,
+        origin,
     });
     reg.projects.sort_by(|a, b| a.slug.cmp(&b.slug));
     reg.projects_changed = true;
     if let Some(u) = reg.unseen.as_mut() {
         u.push(slug.to_string());
     }
-    if let Some(c) = reg
-        .candidates
-        .iter_mut()
-        .find(|c| c.slug == slug && c.state == CandidateState::Open)
-    {
-        c.state = CandidateState::Accepted;
-        c.ended = Some(now.to_string());
-        reg.candidates_changed = true;
-    }
-    if let Some(q) = quote {
-        notes.push(format!("prompted by: \"{q}\""));
-    }
     Ok(Applied::Created { notes })
-}
-
-/// Record a candidate; an open one of the same slug stays as it was, and a
-/// dismissed or accepted one is not recorded again.
-fn hold_back(reg: &mut Registry, c: Candidate, mut notes: Vec<String>) -> Applied {
-    match reg.candidates.iter().find(|x| x.slug == c.slug) {
-        Some(x) => {
-            if x.state == CandidateState::Dismissed {
-                notes.push(format!(
-                    "the person dismissed the candidate {} before{}; it is not recorded again",
-                    x.slug,
-                    x.reason
-                        .as_deref()
-                        .map(|r| format!(" ({})", europenny_facts::one_line(r)))
-                        .unwrap_or_default()
-                ));
-            }
-            Applied::Candidate {
-                recorded: false,
-                notes,
-            }
-        }
-        None => {
-            reg.candidates.push(c);
-            reg.candidates.sort_by(|a, b| a.slug.cmp(&b.slug));
-            reg.candidates_changed = true;
-            Applied::Candidate {
-                recorded: true,
-                notes,
-            }
-        }
-    }
-}
-
-fn open_candidates(cs: &[Candidate]) -> String {
-    let open: Vec<&str> = cs
-        .iter()
-        .filter(|c| c.state == CandidateState::Open)
-        .map(|c| c.slug.as_str())
-        .collect();
-    if open.is_empty() {
-        "none".into()
-    } else {
-        open.join(", ")
-    }
 }
 
 /// A change of an existing project: an attended run may replace any field;
@@ -1518,9 +1469,10 @@ fn session_part(s: Option<&str>) -> String {
     s.map(|s| format!(", session {s}")).unwrap_or_default()
 }
 
-/// The run log line of a project that was set up, changed, or held back,
-/// or of a dismissed candidate: the digest lists it with title, goal, who,
-/// the session and the quote, or with each field's old and new value.
+/// The run log line of a project that was set up or changed: the digest
+/// lists it under new or changed projects, with the line the session tells
+/// the person, the goal, who, the session and the evidence; or with each
+/// field's old and new value.
 pub(crate) fn journal_applied(
     lock: &JournalLock,
     reg: &Registry,
@@ -1529,11 +1481,7 @@ pub(crate) fn journal_applied(
     by: By,
 ) -> Option<String> {
     let slug = set.slug.trim();
-    let quote = |q: Option<&str>| {
-        q.map(|q| format!("; quote \"{}\"", europenny_facts::one_line(q)))
-            .unwrap_or_default()
-    };
-    let (op, what, detail) = match applied {
+    let (what, detail) = match applied {
         Applied::Created { .. } => {
             let p = reg.project(slug)?;
             let distinct = match p.distinct_from.first() {
@@ -1549,20 +1497,15 @@ pub(crate) fn journal_applied(
                 ),
             };
             (
-                "project_set",
                 "created",
                 format!(
-                    "{} ({}): {} - set up by {}{}{}{distinct}",
+                    "set up project {} ({}): {} - by {}{}{}{distinct}",
                     europenny_facts::one_line(&p.title),
                     p.slug,
                     europenny_facts::one_line(&p.goal),
                     who(by.as_str()),
                     session_part(p.session.as_deref()),
-                    quote(
-                        set.quote
-                            .as_deref()
-                            .or(reg.candidate(slug).and_then(|c| c.quote.as_deref()))
-                    )
+                    basis(p)
                 ),
             )
         }
@@ -1572,7 +1515,6 @@ pub(crate) fn journal_applied(
                 return None;
             }
             (
-                "project_set",
                 "changed",
                 format!(
                     "{} ({}): {} - changed by {}{}",
@@ -1588,48 +1530,28 @@ pub(crate) fn journal_applied(
                 ),
             )
         }
-        Applied::Candidate { recorded, .. } => {
-            let c = reg.candidate(slug)?;
-            if !recorded {
-                return None;
-            }
-            (
-                "project_candidate",
-                "recorded",
-                format!(
-                    "{} ({}): {} - held back from {}{}: {}{}",
-                    europenny_facts::one_line(&c.title),
-                    c.slug,
-                    europenny_facts::one_line(&c.goal),
-                    who(&c.by),
-                    session_part(c.session.as_deref()),
-                    europenny_facts::one_line(&c.why),
-                    quote(c.quote.as_deref())
-                ),
-            )
-        }
-        Applied::Dismissed => {
-            let c = reg.candidate(slug)?;
-            (
-                "project_candidate",
-                "dismissed",
-                format!(
-                    "{} ({}) dismissed by the person{}",
-                    europenny_facts::one_line(&c.title),
-                    c.slug,
-                    c.reason
-                        .as_deref()
-                        .map(|r| format!(": {}", europenny_facts::one_line(r)))
-                        .unwrap_or_default()
-                ),
-            )
-        }
+        Applied::NotCreated { .. } | Applied::Already => return None,
     };
     lock.note(
-        &JournalEntry::new(op, what)
+        &JournalEntry::new("project_set", what)
             .id(slug.to_string())
             .detail(detail),
     )
+}
+
+/// What a project was set up from: `; from d-..., d-...` or `; the person
+/// said "..."`; empty for a project of the earlier form.
+fn basis(p: &Project) -> String {
+    match (&p.origin, p.evidence.is_empty()) {
+        (Some(o), _) => format!(
+            "; the person said \"{}\" (message {} of session {})",
+            europenny_facts::one_line(&o.quote),
+            o.position,
+            o.session
+        ),
+        (None, false) => format!("; from {} of earlier sessions", p.evidence.join(", ")),
+        (None, true) => String::new(),
+    }
 }
 
 /// The outcome of an applied `project_set`, from the registry in memory.
@@ -1640,8 +1562,7 @@ pub(crate) fn outcome_of(
     warnings: Vec<String>,
 ) -> ProjectOutcome {
     let project = reg.project(slug).cloned();
-    let candidate = reg.candidate(slug).cloned();
-    let (what, project, candidate, changes, notes) = match applied {
+    let (what, project, why, changes, notes) = match applied {
         Applied::Created { notes } => ("created", project, None, Vec::new(), notes),
         Applied::Changed { changes } => (
             if changes.is_empty() {
@@ -1654,22 +1575,34 @@ pub(crate) fn outcome_of(
             changes,
             Vec::new(),
         ),
-        Applied::Candidate { notes, .. } => ("candidate", None, candidate, Vec::new(), notes),
-        Applied::Dismissed => ("dismissed", None, candidate, Vec::new(), Vec::new()),
+        Applied::Already => (
+            "unchanged",
+            project,
+            None,
+            Vec::new(),
+            vec!["set up already from the same evidence: nothing to do".to_string()],
+        ),
+        Applied::NotCreated { why } => (
+            "not_created",
+            None,
+            Some(not_created_line(slug, None, &why)),
+            Vec::new(),
+            Vec::new(),
+        ),
     };
     ProjectOutcome {
         what: what.into(),
         project,
-        candidate,
+        why,
         changes,
         notes,
         warnings,
     }
 }
 
-/// Create a project, change one, or dismiss a candidate (see
-/// [`apply_set`]), under the lock, each file a new file renamed into place,
-/// with a run log line. Nothing is ever deleted.
+/// Create or change a project (see [`apply_set`]), under the lock, each
+/// file a new file renamed into place, with a run log line. The records a
+/// project is set up from stay where they are. Nothing is ever deleted.
 pub fn set_project(
     data: &Path,
     set: &ProjectSet,
@@ -1685,9 +1618,26 @@ pub fn set_project(
     }
     let lock = JournalLock::acquire(data)?;
     let mut reg = Registry::load(data)?;
-    let applied = apply_set(&mut reg, set, now, by).map_err(SessionError::Refused)?;
+    let mut set = set.clone();
+    if set.action == SetAction::Create {
+        // A direct call names records of two sessions: the session it
+        // names counts for nothing here.
+        if !set.evidence.is_empty() {
+            let records = crate::note::read_records(data)?;
+            set.checked.evidence = evidence_problem(&set.evidence, None, &records);
+        }
+        if let (Some(q), Some(pos)) = (&set.quote, set.position) {
+            set.checked.quote = Some(crate::note::check_statement(
+                data,
+                set.session.as_deref().map(str::trim),
+                pos,
+                q,
+            ));
+        }
+    }
+    let applied = apply_set(&mut reg, &set, now, by).map_err(SessionError::Refused)?;
     reg.store(&lock)?;
-    let warnings: Vec<String> = journal_applied(&lock, &reg, set, &applied, by)
+    let warnings: Vec<String> = journal_applied(&lock, &reg, &set, &applied, by)
         .into_iter()
         .collect();
     Ok(outcome_of(&reg, set.slug.trim(), applied, warnings))
@@ -1741,16 +1691,13 @@ pub struct ProjectList {
     /// The listed ones nobody has seen in a digest yet: not in a digest the
     /// person marked read (a digest that cut its list leaves the rest new).
     pub new: Vec<String>,
-    /// Candidates waiting for an attended session or the person; with
-    /// `all` also the accepted and dismissed ones.
-    pub candidates: Vec<Candidate>,
 }
 
 impl ProjectList {
     pub fn render_text(&self) -> String {
         let mut s = String::new();
         if self.projects.is_empty() {
-            s.push_str("no active project; a session sets one up (project_set, or new_projects in session_note) when the person takes on something new\n");
+            s.push_str("no active project; a session sets one up (project_set, or new_projects in session_note) when a matter comes back in another session or the person says it is one\n");
         }
         for p in &self.projects {
             let new = if self.new.contains(&p.slug) {
@@ -1762,30 +1709,6 @@ impl ProjectList {
         }
         if self.hidden > 0 {
             let _ = writeln!(s, "{} parked or done; all: true lists them", self.hidden);
-        }
-        if !self.candidates.is_empty() {
-            let _ = writeln!(
-                s,
-                "candidates held back by unattended runs ({}): an attended session sets one up with project_set (action create, its slug); the person may dismiss one (action dismiss)",
-                self.candidates.len()
-            );
-            for c in &self.candidates {
-                let _ = writeln!(
-                    s,
-                    "  {} [{}] {}: {} ({}{}): {}{}",
-                    c.slug,
-                    c.state.as_str(),
-                    europenny_facts::one_line(&c.title),
-                    europenny_facts::one_line(&c.goal),
-                    day(&c.recorded),
-                    session_part(c.session.as_deref()),
-                    europenny_facts::one_line(&c.why),
-                    c.quote
-                        .as_deref()
-                        .map(|q| format!("; quote \"{}\"", europenny_facts::one_line(q)))
-                        .unwrap_or_default()
-                );
-            }
         }
         s
     }
@@ -1801,12 +1724,6 @@ pub fn list_projects(data: &Path, all: bool) -> Result<ProjectList, SessionError
         .filter(|p| (all || p.state == ProjectState::Active) && reg.is_unseen(&p.slug))
         .map(|p| p.slug.clone())
         .collect();
-    let candidates = reg
-        .candidates
-        .iter()
-        .filter(|c| all || c.state == CandidateState::Open)
-        .cloned()
-        .collect();
     let projects: Vec<Project> = reg
         .projects
         .into_iter()
@@ -1816,7 +1733,6 @@ pub fn list_projects(data: &Path, all: bool) -> Result<ProjectList, SessionError
         hidden: total - projects.len(),
         projects,
         new,
-        candidates,
     })
 }
 
@@ -1861,6 +1777,10 @@ pub struct ProjectCard {
     pub proposed: Vec<Record>,
     /// The newest [`CARD_LOG_BLOCKS`] blocks of its session log.
     pub log: Vec<LogBlock>,
+    /// The records it was set up from, read where they are (in their own
+    /// areas); an id no longer found is left out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub came_up_before: Vec<Record>,
 }
 
 /// The card of `slug`: its fields, current decisions with quotes,
@@ -1898,11 +1818,20 @@ pub fn project_card(data: &Path, slug: &str) -> Result<ProjectCard, SessionError
             }
         })
         .collect();
+    let came_up_before = if project.evidence.is_empty() {
+        Vec::new()
+    } else {
+        crate::note::read_records(data)?
+            .into_iter()
+            .filter(|r| project.evidence.contains(&r.id))
+            .collect()
+    };
     Ok(ProjectCard {
         project,
         current: d.current,
         proposed: d.proposed,
         log,
+        came_up_before,
     })
 }
 
@@ -1910,7 +1839,7 @@ pub fn project_card(data: &Path, slug: &str) -> Result<ProjectCard, SessionError
 /// person creates one.
 pub fn unknown_project(slug: &str, ps: &[Project]) -> String {
     format!(
-        "there is no project `{}`; projects: {}. To open it, declare it in the note's new_projects (slug, title, goal, where) or create it with project_set (action create)",
+        "there is no project `{}`; projects: {}. Note into the role's area, or general; a project is set up (new_projects in the note, or project_set) only when decisions or search shows records of an earlier session to cite as evidence, or the person says it is one",
         europenny_facts::one_line(slug)
             .chars()
             .take(80)
@@ -1965,9 +1894,10 @@ impl ProjectCard {
         if p.created_by.is_some() {
             let _ = writeln!(
                 s,
-                "set up by {}{}",
+                "set up by {}{}{}",
                 who(p.created_by.as_deref().unwrap_or_default()),
-                session_part(p.session.as_deref())
+                session_part(p.session.as_deref()),
+                basis(p)
             );
         }
         for c in &p.history {
@@ -1981,6 +1911,21 @@ impl ProjectCard {
             );
         }
         let _ = writeln!(s, "area for notes and decisions: {}", p.area());
+        if !self.came_up_before.is_empty() {
+            s.push_str("came up before (the records it was set up from, in their own areas):\n");
+        }
+        for r in &self.came_up_before {
+            let _ = writeln!(
+                s,
+                "  {} [{}] {}, {}: \"{}\" (session {})",
+                r.id,
+                r.area,
+                r.topic,
+                r.stated.as_deref().map_or("no time", day),
+                europenny_facts::one_line(&r.quote),
+                r.session
+            );
+        }
         if self.current.is_empty() {
             s.push_str("decisions: none current\n");
         } else {
@@ -2108,6 +2053,8 @@ mod tests {
             end_reason: None,
             distinct_from: Vec::new(),
             history: Vec::new(),
+            evidence: Vec::new(),
+            origin: None,
         };
         let ps = [
             p("repo", &["C:/code/europenny/"]),
@@ -2156,6 +2103,12 @@ mod tests {
                 old: String::new(),
                 new: "auto/next".into(),
             }],
+            evidence: vec!["l-0123456789".into()],
+            origin: Some(Origin {
+                session: "s-1".into(),
+                position: 3,
+                quote: "Das wird ein Projekt.".into(),
+            }),
         };
         let text = render_projects(std::slice::from_ref(&p));
         assert!(
@@ -2219,6 +2172,8 @@ mod tests {
             end_reason: None,
             distinct_from: Vec::new(),
             history: Vec::new(),
+            evidence: Vec::new(),
+            origin: None,
         };
         let ps = [
             p("steuer-2026", "Steuer 2026", &["steuer/2026"]),
@@ -2254,35 +2209,58 @@ mod tests {
     }
 
     #[test]
-    fn candidates_round_trip_and_the_small_parts() {
-        let c = Candidate {
-            slug: "shed".into(),
-            title: "Garden shed".into(),
-            goal: "Build it.".into(),
-            where_: vec!["haus/garten".into()],
-            state: CandidateState::Open,
-            why: "5 projects set up by unattended runs are not yet seen".into(),
-            by: "unattended".into(),
-            session: Some("s-1".into()),
-            quote: Some("Wir bauen ein Gartenhaus.".into()),
-            recorded: "2026-12-19T00:00:00Z".into(),
-            ended: None,
-            reason: None,
+    fn evidence_is_checked_and_the_small_parts() {
+        use crate::record::RecordState as S;
+        let rec = |id: &str, session: &str, area: &str, state: S| {
+            let mut r = crate::record::tests::rec(session, "2026-12-01T10:00:00Z", 1, area, "x");
+            r.id = id.into();
+            r.state = state;
+            r
         };
-        let text = render_candidates(std::slice::from_ref(&c));
-        assert!(text.contains("## shed\n- title: \"Garden shed\""), "{text}");
-        assert_eq!(parse_candidates(&text).unwrap(), std::slice::from_ref(&c));
-        assert!(parse_candidates("## x\n- nonsense\n").is_err());
-        let tmp = tempfile::tempdir().unwrap();
-        assert!(read_candidates(tmp.path()).unwrap().is_empty());
-        std::fs::create_dir_all(tmp.path().join("_europenny")).unwrap();
-        std::fs::write(tmp.path().join(CANDIDATES_FILE), &text).unwrap();
-        assert_eq!(read_candidates(tmp.path()).unwrap()[0].slug, "shed");
-        assert_eq!(CandidateState::Dismissed.as_str(), "dismissed");
-        for a in [SetAction::Create, SetAction::Change, SetAction::Dismiss] {
+        let mut forked = rec("d-4", "s-c", "wohnen", S::Current);
+        forked.also_in = vec!["s-a".into()];
+        let rs = [
+            rec("d-1", "s-a", "wohnen", S::Current),
+            rec("d-2", "s-a", "general", S::Proposed),
+            rec("d-3", "s-b", "auto", S::Current),
+            forked,
+            rec("d-5", "s-b", "projects/boat", S::Current),
+            rec("d-6", "s-b", "auto", S::Superseded),
+            rec("d-7", "", "auto", S::Current),
+            rec("d-8", "s-b", "auto", S::Rejected),
+        ];
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // A direct call: two stamped sessions.
+        assert_eq!(evidence_problem(&ids(&["d-1", "d-3"]), None, &rs), None);
+        let e = evidence_problem(&ids(&["d-1", "d-2"]), None, &rs).unwrap();
+        assert!(e.contains("of one session only"), "{e}");
+        // A forked transcript is the same session as the one it came from.
+        let e = evidence_problem(&ids(&["d-1", "d-4"]), None, &rs).unwrap();
+        assert!(e.contains("of one session only"), "{e}");
+        // A note: one record of another session; its own do not count.
+        assert_eq!(evidence_problem(&ids(&["d-3"]), Some("s-a"), &rs), None);
+        let e = evidence_problem(&ids(&["d-1", "d-4"]), Some("s-a"), &rs).unwrap();
+        assert!(e.contains("of this same session"), "{e}");
+        for (id, why) in [
+            ("d-5", "belongs to the project boat already"),
+            ("d-6", "is superseded"),
+            ("d-7", "has no session stamped by the tool"),
+            ("d-8", "is rejected"),
+            ("d-9", "is no decision record"),
+        ] {
+            let e = evidence_problem(&ids(&[id, "d-1"]), Some("s-z"), &rs).unwrap();
+            assert!(e.contains(&format!("{id} {why}")), "{id}: {e}");
+        }
+        assert_eq!(
+            not_created_line("shed", Some("haus"), "no evidence"),
+            "shed is not set up (no evidence): noted in haus; it becomes a project when it comes up in another session"
+        );
+        assert!(not_created_line("shed", None, "x").contains("nothing was noted"));
+        for a in [SetAction::Create, SetAction::Change] {
             assert_eq!(SetAction::parse(a.as_str()), Some(a));
         }
         assert_eq!(SetAction::parse("delete"), None);
+        assert_eq!(SetAction::parse("dismiss"), None);
         let ch = FieldChange {
             at: "t".into(),
             by: "full".into(),
@@ -2305,17 +2283,16 @@ mod tests {
             end_reason: Some(NOT_A_PROJECT.into()),
             distinct_from: Vec::new(),
             history: vec![ch.clone()],
+            evidence: Vec::new(),
+            origin: None,
         };
         assert_eq!(
             tell_changed_line(&p, &[ch]),
             "Tell the person in one line: changed project Garden shed (shed): goal \"A\" -> \"B\"."
         );
         assert!(!p.closed_as_not_a_project(), "active");
-        assert_eq!(
-            crate::candidate_topic("shed", "build-year"),
-            "shed-build-year"
-        );
-        let long = crate::candidate_topic(&"a".repeat(50), "the-topic-of-the-matter");
+        assert_eq!(crate::matter_topic("shed", "build-year"), "shed-build-year");
+        let long = crate::matter_topic(&"a".repeat(50), "the-topic-of-the-matter");
         assert!(
             long.len() <= crate::names::MAX_TOPIC_CHARS && !long.ends_with('-'),
             "{long}"

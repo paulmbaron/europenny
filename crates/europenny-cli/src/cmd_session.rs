@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
-use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, mark_start, now_text, sweep};
+use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, sweep};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -49,8 +49,11 @@ struct Common {
 #[derive(Subcommand)]
 enum Cmd {
     /// Fold the hooks' registrations into the queue and register transcripts
-    /// in the [sessions] roots that the queue misses or that grew; prints
-    /// nothing unless --report. Does nothing when EUROPENNY_SESSION_RUN is set.
+    /// in the [sessions] roots that the queue misses or that grew; then
+    /// archive the person's typed messages into _europenny/sessions/raw/
+    /// (at most 32 MiB of transcripts per sweep, oldest first; --report says
+    /// how many wait). Prints nothing unless --report. Does nothing when
+    /// EUROPENNY_SESSION_RUN is set.
     Sweep {
         #[command(flatten)]
         common: Common,
@@ -96,6 +99,18 @@ enum Cmd {
         common: Common,
         /// The draft file, or - for stdin
         draft: String,
+    },
+    /// Delete the tool's archive of one session (what the person typed
+    /// there) and never archive it again; records already noted stay.
+    /// Refused when EUROPENNY_SESSION_RUN is set.
+    Forget {
+        #[command(flatten)]
+        common: Common,
+        /// The session id
+        session: String,
+        /// Report what would be removed; change nothing
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
@@ -176,6 +191,14 @@ fn via_tool(c: &Common, name: &str, mut args: Map<String, Value>) -> Result<i32>
         print!("{}", out.text);
     }
     Ok(0)
+}
+
+/// Why `session forget` is refused: only the person deletes an archive,
+/// from their own shell, never an unattended reading run. A pure decision.
+fn forget_refusal(session_run: bool) -> Option<String> {
+    session_run.then(|| format!(
+        "refused: {RUN_ENV} is set, which marks an unattended reading run; only the person deletes a session's archive, from their own shell"
+    ))
 }
 
 /// True when a reading run set [`RUN_ENV`].
@@ -293,6 +316,22 @@ fn exec(cli: Cli) -> Result<i32> {
             a.remove("format");
             via_tool(&common, "session_note", a)
         }
+        Cmd::Forget {
+            common,
+            session,
+            dry_run,
+        } => {
+            if let Some(why) = forget_refusal(in_reading_run()) {
+                bail!("{why}");
+            }
+            let rep = forget(&common.data, &session, &now_text(), dry_run)?;
+            if common.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print!("{}", rep.render_text());
+            }
+            Ok(0)
+        }
     }
 }
 
@@ -345,22 +384,19 @@ struct ProjectCli {
 #[derive(Parser)]
 #[command(
     name = "europenny project set",
-    about = "Create a project (--create), change its fields (--change) or dismiss a held-back candidate (--dismiss); parking, finishing, reopening and dismissing only from the person's own shell",
-    group(clap::ArgGroup::new("action").required(true).args(["create", "change", "dismiss"]))
+    about = "Create a project (--create, with --evidence) or change its fields (--change); parking, finishing and reopening only from the person's own shell",
+    group(clap::ArgGroup::new("action").required(true).args(["create", "change"]))
 )]
 struct ProjectSetCli {
     #[command(flatten)]
     common: Common,
-    /// Set up a new project, or one held back as a candidate; refused when
-    /// the slug exists
+    /// Set up a new project; refused when the slug exists, not set up
+    /// without evidence
     #[arg(long)]
     create: bool,
     /// Change a project that exists
     #[arg(long)]
     change: bool,
-    /// Dismiss a candidate (recorded, nothing deleted)
-    #[arg(long)]
-    dismiss: bool,
     /// kebab-case, for example car-purchase
     slug: String,
     #[arg(long)]
@@ -388,9 +424,10 @@ struct ProjectSetCli {
     /// The session that creates it
     #[arg(long)]
     session: Option<String>,
-    /// The person's words that prompted a new project, shown in the digest
-    #[arg(long)]
-    quote: Option<String>,
+    /// A decision record (d-...) that the matter came up in (repeatable):
+    /// records of two sessions; they stay where they are
+    #[arg(long, value_name = "ID")]
+    evidence: Vec<String>,
 }
 
 fn report(name: &str, result: Result<Result<i32>, clap::Error>) -> i32 {
@@ -434,17 +471,14 @@ pub fn run_project(args: &[String]) -> i32 {
                 // the tool creates and adds context, and refuses parking,
                 // finishing and reopening.
                 let mut a = Map::new();
-                let action = if c.change {
-                    "change"
-                } else if c.dismiss {
-                    "dismiss"
-                } else {
-                    "create"
-                };
+                let action = if c.change { "change" } else { "create" };
                 a.insert("action".into(), json!(action));
                 a.insert("slug".into(), json!(c.slug));
                 if !c.distinct_from.is_empty() {
                     a.insert("distinct_from".into(), json!(c.distinct_from));
+                }
+                if !c.evidence.is_empty() {
+                    a.insert("evidence".into(), json!(c.evidence));
                 }
                 for (k, v) in [
                     ("title", &c.title),
@@ -452,7 +486,6 @@ pub fn run_project(args: &[String]) -> i32 {
                     ("state", &c.state),
                     ("reason", &c.reason),
                     ("session", &c.session),
-                    ("quote", &c.quote),
                 ] {
                     if let Some(v) = v {
                         a.insert(k.into(), json!(v));
@@ -532,9 +565,22 @@ mod tests {
     }
 
     #[test]
+    fn forget_is_the_persons_own_command() {
+        assert!(forget_refusal(true).is_some_and(|w| w.contains(RUN_ENV)));
+        assert!(forget_refusal(false).is_none());
+    }
+
+    #[test]
     fn commands_parse() {
         assert!(Cli::try_parse_from(["s", "sweep", "--data", "d", "--report"]).is_ok());
         assert!(Cli::try_parse_from(["s", "digest", "abc", "--data", "d", "--page", "2"]).is_ok());
+        assert!(Cli::try_parse_from(["s", "forget", "abc", "--data", "d", "--dry-run"]).is_ok());
+        assert!(Cli::try_parse_from(["s", "forget", "--data", "d"]).is_err());
+        // There is no undo.
+        assert!(
+            Cli::try_parse_from(["s", "forget", "abc", "--data", "d", "--undo", "--dry-run"])
+                .is_err()
+        );
         assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d", "--yes"]).is_ok());
         assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d"]).is_err());
         assert!(ConfirmCli::try_parse_from(["c", "d-12", "--data", "d", "--yes", "--no"]).is_err());
@@ -559,17 +605,22 @@ mod tests {
                 "y",
                 "--session",
                 "s1",
-                "--quote",
-                "q"
+                "--evidence",
+                "d-0123456789"
             ])
             .is_ok()
+        );
+        // The person's words count only in a session, not from the shell.
+        assert!(
+            ProjectSetCli::try_parse_from(["p", "--create", "x", "--quote", "q", "--data", "d"])
+                .is_err()
         );
         // Exactly one action.
         assert!(ProjectSetCli::try_parse_from(["p", "x", "--data", "d"]).is_err());
         assert!(
-            ProjectSetCli::try_parse_from(["p", "--create", "--dismiss", "x", "--data", "d"])
+            ProjectSetCli::try_parse_from(["p", "--create", "--change", "x", "--data", "d"])
                 .is_err()
         );
-        assert!(ProjectSetCli::try_parse_from(["p", "--dismiss", "x", "--data", "d"]).is_ok());
+        assert!(ProjectSetCli::try_parse_from(["p", "--dismiss", "x", "--data", "d"]).is_err());
     }
 }

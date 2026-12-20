@@ -56,6 +56,9 @@ pub enum State {
     /// transcript was rewritten or shrank. Only an attended session re-reads
     /// it (`reread: true`); not counted as unread.
     Rewritten,
+    /// The transcript is gone, and the tool's archive keeps the person's
+    /// typed messages: read from there, counted as unread.
+    Archived,
 }
 
 impl State {
@@ -68,12 +71,13 @@ impl State {
             State::Own => "own",
             State::Refused => "refused",
             State::Rewritten => "rewritten",
+            State::Archived => "archived",
         }
     }
 
-    /// New or unreadable: a place where the record may be behind.
+    /// New, unreadable or archived: a place where the record may be behind.
     pub fn is_unread(self) -> bool {
-        matches!(self, State::New | State::Unreadable)
+        matches!(self, State::New | State::Unreadable | State::Archived)
     }
 }
 
@@ -120,6 +124,22 @@ pub struct QueueEntry {
     pub probed: Option<String>,
     /// `hook`, `sweep` or `note`: who registered it first.
     pub source: String,
+    /// The transcript's stat stamp when the tool's archive last took it in:
+    /// the sweep archives it again only when the stamp differs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived: Option<String>,
+    /// The last typed position the archive holds (its latest stretch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_position: Option<usize>,
+    /// When the person deleted the session's archive (`session forget`):
+    /// it is never archived again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub forgotten: Option<String>,
+    /// Bytes of the transcript the archive never took in before the
+    /// transcript went: what was typed there is lost. Set when found and
+    /// never cleared.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lost_bytes: Option<u64>,
 }
 
 /// Size and time of a transcript as stat gives them.
@@ -634,6 +654,10 @@ pub fn register(
             read_position: None,
             probed: None,
             source: source.to_string(),
+            archived: None,
+            archived_position: None,
+            forgotten: None,
+            lost_bytes: None,
         });
         return Registered::Added;
     };
@@ -661,7 +685,7 @@ pub fn register(
     e.stamp = Some(s.stamp.clone());
     if matches!(
         e.state,
-        State::Read | State::Unreadable | State::Gone | State::Refused
+        State::Read | State::Unreadable | State::Gone | State::Refused | State::Archived
     ) {
         e.state = State::New;
         e.reason = None;
@@ -785,6 +809,12 @@ impl QueueView {
             gone_unread: gone_unread(&self.entries),
             refused: self.refused().len(),
             rewritten: self.with_state(State::Rewritten).len(),
+            archived: self.with_state(State::Archived).len(),
+            lost_end: self
+                .entries
+                .iter()
+                .filter(|e| e.lost_bytes.is_some())
+                .count(),
             waiting: self.pending_marks,
             roots,
         }
@@ -986,6 +1016,12 @@ pub struct Coverage {
     /// Rewritten since they were noted: an attended session re-reads them.
     /// Not counted in `unread`.
     pub rewritten: usize,
+    /// Unread sessions whose transcript is gone, kept in the tool's archive:
+    /// counted in `unread` or `partly_read` too.
+    pub archived: usize,
+    /// Sessions whose transcript went before the archive took in its end:
+    /// what was typed there is lost.
+    pub lost_end: usize,
     /// Registrations in the spool waiting for a sweep.
     pub waiting: usize,
     /// Transcript roots configured.
@@ -1006,6 +1042,17 @@ impl Coverage {
         })
     }
 
+    /// The line about unread sessions kept only in the tool's archive, or
+    /// `None`.
+    pub fn archived_line(&self) -> Option<String> {
+        (self.archived > 0).then(|| {
+            format!(
+                "sessions: {} of the unread are kept only in the tool's archive: the transcript is gone, session_digest reads the archive",
+                self.archived
+            )
+        })
+    }
+
     /// Every line worth saying, in a fixed order; empty when every
     /// registered session is read and nothing is waiting.
     pub fn lines(&self) -> Vec<String> {
@@ -1020,11 +1067,21 @@ impl Coverage {
                 )
             });
         }
+        // Archived sessions are unread like any other; session_queue names
+        // them (archived_line), the overview's budget does not.
         out.extend(self.unread_line());
+        // Lost whole, or lost at the end (typed after the last archiving,
+        // before the transcript went).
         if self.gone_unread > 0 {
             out.push(format!(
-                "sessions: {} gone before they were read; what they held is not in the record",
+                "sessions: {} gone before they were read, not in the record",
                 self.gone_unread
+            ));
+        }
+        if self.lost_end > 0 {
+            out.push(format!(
+                "{} chats: the end was deleted before it was read",
+                self.lost_end
             ));
         }
         if self.rewritten > 0 {
@@ -1160,6 +1217,13 @@ pub(crate) fn store_locked(lock: &JournalLock, l: &Locked) -> Result<Vec<String>
     Ok(warnings)
 }
 
+/// Write the queue alone under the held lock, the spool left for the next
+/// sweep: what the archive changes in an entry.
+pub(crate) fn store_queue(lock: &JournalLock, q: &QueueFile) -> Result<(), SessionError> {
+    lock.replace_tool_file(&[SESSIONS_DIR], QUEUE_NAME, queue_text(q)?.as_bytes())?;
+    Ok(())
+}
+
 /// `[sessions]` of `europenny.toml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1167,6 +1231,17 @@ pub struct SessionsConfig {
     /// Folders the client keeps transcripts in, one project folder each.
     #[serde(default)]
     pub roots: Vec<String>,
+    /// `false` turns the tool's archive of typed messages off; on when
+    /// absent.
+    #[serde(default)]
+    pub archive: Option<bool>,
+}
+
+impl SessionsConfig {
+    /// True unless `archive = false`.
+    pub fn archive_on(&self) -> bool {
+        self.archive != Some(false)
+    }
 }
 
 /// Read `[sessions]` of `<data>/_europenny/europenny.toml`; missing means
@@ -1228,6 +1303,9 @@ pub struct SweepReport {
     /// Sessions found rewritten since their note by this sweep: listed once
     /// in the digest (run log `session_rewritten`).
     pub rewritten: Vec<String>,
+    /// What the tool's archive took in (after the queue, lock let go
+    /// between sessions).
+    pub archive: crate::archive::ArchiveSweep,
 }
 
 impl SweepReport {
@@ -1259,6 +1337,7 @@ impl SweepReport {
                 self.read_without_note
             ));
         }
+        s.push_str(&self.archive.render_text(self.dry_run));
         if self.skipped_names > 0 {
             s.push_str(&format!(
                 "  {} files in the roots have no session id as their name and were left out\n",
@@ -1427,7 +1506,10 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     for e in &mut l.queue.entries {
-        if !matches!(e.state, State::New | State::Unreadable | State::Gone) {
+        if !matches!(
+            e.state,
+            State::New | State::Unreadable | State::Gone | State::Archived
+        ) {
             continue;
         }
         if let Some(p) = transcript_path_problem(&e.transcript) {
@@ -1441,9 +1523,22 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
         if !seen.contains(&e.session_id) {
             match std::fs::symlink_metadata(path) {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    if e.state != State::Gone {
-                        e.state = State::Gone;
-                        e.reason = Some("the transcript is no longer at its path".into());
+                    // Gone: lost before it was read only when the tool's
+                    // archive does not keep its typed messages.
+                    let held = crate::archive::holds_typed(data_dir, e);
+                    let (state, reason) = if held {
+                        (State::Archived, crate::archive::ARCHIVED_REASON)
+                    } else {
+                        (State::Gone, "the transcript is no longer at its path")
+                    };
+                    // What the archive never took in is lost: said, and
+                    // never cleared.
+                    if held && e.lost_bytes.is_none() {
+                        e.lost_bytes = crate::archive::lost_tail(data_dir, e);
+                    }
+                    if e.state != state {
+                        e.state = state;
+                        e.reason = Some(reason.into());
                     }
                     continue;
                 }
@@ -1460,7 +1555,9 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
                 }
                 Ok(m) => {
                     let st = stat_of(&m);
-                    if e.state == State::Gone || e.stamp.as_deref() != Some(st.stamp.as_str()) {
+                    if matches!(e.state, State::Gone | State::Archived)
+                        || e.stamp.as_deref() != Some(st.stamp.as_str())
+                    {
                         // Grown or shrunk: looked at again below.
                         if e.state != State::New {
                             rep.back_to_new += 1;
@@ -1570,6 +1667,11 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
             );
         }
     }
+    // The archive, one session at a time: the lock is let go first and
+    // between sessions, so a first sweep over many transcripts never holds
+    // it for long.
+    drop(lock);
+    crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep)?;
     Ok(rep)
 }
 
@@ -1867,6 +1969,8 @@ mod tests {
             gone_unread: 1,
             refused: 1,
             rewritten: 0,
+            archived: 0,
+            lost_end: 0,
             waiting: 3,
             roots: 1,
         };

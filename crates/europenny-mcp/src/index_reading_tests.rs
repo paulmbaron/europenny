@@ -268,10 +268,11 @@ fn files_and_the_report_only_todo_serve_a_read_only_server() {
 fn search_finds_entries_and_names_their_origin() {
     let e = indexed("640.00", "lease-4711");
     let text = call(&e, "search", json!({"query": "odometer"}));
-    // The hits, then the scope line that ends every search.
+    // The hits, group by group (sheets, bank, index), then the scope line
+    // that ends every search.
     assert!(
         text.starts_with(
-            "2 hits for \"odometer\"\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nscope: "
+            "2 hits for \"odometer\"\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nscope: "
         ),
         "{text}"
     );
@@ -422,6 +423,8 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         unread: 99_999,
         partly_read: 99_999,
         rewritten: 99_999,
+        archived: 99_999,
+        lost_end: 99_999,
         unread_since: Some("2026-12-01T00:00:00Z".to_string()),
         gone_unread: 99_999,
         refused: 99_999,
@@ -433,6 +436,8 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         unread: 0,
         partly_read: 0,
         rewritten: 0,
+        archived: 0,
+        lost_end: 0,
         unread_since: None,
         gone_unread: 0,
         refused: 0,

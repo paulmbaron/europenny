@@ -21,7 +21,7 @@ use europenny_facts::{FactBase, Level, Value};
 use europenny_intake::{IntakeConfig, JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
-use crate::digest::{not_registered, read_queued_at};
+use crate::digest::{not_registered, read_or_archive};
 use crate::error::SessionError;
 use crate::names::{session_id_problem, topic_problem};
 use crate::notefile::{
@@ -214,11 +214,11 @@ pub struct NoteOutcome {
     /// Projects the note set up; the session tells the person.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub created_projects: Vec<Project>,
-    /// Projects the note declared that were held back as candidates: their
-    /// resolutions and log lines went to `general`, the topic led by the
-    /// candidate's slug.
+    /// Projects the note declared that were not set up, one line each:
+    /// why, where what the note says about them went, and when they become
+    /// a project.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub held_projects: Vec<String>,
+    pub not_created: Vec<String>,
     /// Notes on the projects: siblings, nested paths, what was not taken.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub project_notes: Vec<String>,
@@ -255,8 +255,8 @@ impl NoteOutcome {
         for w in &self.warnings {
             let _ = writeln!(s, "warning: {}", europenny_facts::one_line(w));
         }
-        for h in &self.held_projects {
-            let _ = writeln!(s, "held back: {}", europenny_facts::one_line(h));
+        for h in &self.not_created {
+            let _ = writeln!(s, "not set up: {}", europenny_facts::one_line(h));
         }
         for n in &self.project_notes {
             let _ = writeln!(s, "note: {}", europenny_facts::one_line(n));
@@ -656,10 +656,10 @@ fn quote_problem(
     Ok(context)
 }
 
-/// The topic a resolution about a held-back project gets in `general`: the
-/// candidate's slug, then its own topic, cut to the topic length at a word.
+/// The topic a resolution about a project that was not set up gets in the
+/// area the note named for it: the slug, then its own topic, cut to the topic length at a word.
 /// A pure decision.
-pub fn candidate_topic(slug: &str, topic: &str) -> String {
+pub fn matter_topic(slug: &str, topic: &str) -> String {
     let mut t = format!("{slug}-{topic}");
     while t.len() > crate::names::MAX_TOPIC_CHARS {
         match t.rfind('-') {
@@ -671,6 +671,48 @@ pub fn candidate_topic(slug: &str, topic: &str) -> String {
         }
     }
     t
+}
+
+/// Whether `quote` holds as the person's own words at `position`: the
+/// rules of a decision's quote, and none of the reasons that would make a
+/// decision a proposal. A pure decision on the message.
+pub(crate) fn statement_holds(
+    m: Option<&crate::transcript::TypedMessage>,
+    position: usize,
+    quote: &str,
+) -> Result<(), String> {
+    let Some(m) = m else {
+        return Err(format!(
+            "there is no typed message at position {position} in the part read"
+        ));
+    };
+    let mut reasons = Vec::new();
+    quote_problem(m, quote, &mut reasons)?;
+    match reasons.is_empty() {
+        true => Ok(()),
+        false => Err(reasons.join("; ")),
+    }
+}
+
+/// [`statement_holds`] for a `project_set` call: the typed message of the
+/// registered session `session`, read from its transcript (or the tool's
+/// archive when the transcript is gone).
+pub(crate) fn check_statement(
+    data: &Path,
+    session: Option<&str>,
+    position: usize,
+    quote: &str,
+) -> Result<(), String> {
+    let Some(session) = session else {
+        return Err("a quote needs the session it was typed in".into());
+    };
+    let entry = queue_view(data)
+        .map_err(|e| e.to_string())?
+        .find(session)
+        .cloned()
+        .ok_or_else(|| format!("session {session} is not registered"))?;
+    let (t, _, _) = read_or_archive(data, &entry, &[]).map_err(|e| e.to_string())?;
+    statement_holds(t.message(position), position, quote)
 }
 
 /// Every stage a note can reach, in order; the projects only when the note
@@ -751,7 +793,18 @@ pub fn note_session(
     let part = noted_part(&entry);
     let mut marks = vec![bound];
     marks.extend(part.as_ref().map(|(n, _)| *n));
-    let (t, st) = read_queued_at(&d.session, &entry.transcript, &marks)?;
+    // The archive as it is under this lock: its furthest point is a mark,
+    // so that the read can be compared with it. A problem with it never
+    // stops the note; it is a warning.
+    let archive = crate::archive::read_archive(&data, &d.session);
+    marks.extend(
+        archive
+            .as_ref()
+            .ok()
+            .and_then(|a| a.as_ref()?.latest()?.reach())
+            .map(|(n, _)| n),
+    );
+    let (t, st, from_archive) = read_or_archive(&data, &entry, &marks)?;
     if t.read_bytes < bound || t.hash_at(bound) != Some(hash.as_str()) {
         return Err(SessionError::refused(format!(
             "the transcript has changed since the digest you read: its first {bound} bytes are not the ones the stamp was taken from (now {} bytes); read session_digest again and note from that",
@@ -798,7 +851,7 @@ pub fn note_session(
                 entry.read_position.unwrap_or(0)
             )],
             created_projects: Vec::new(),
-            held_projects: Vec::new(),
+            not_created: Vec::new(),
             project_notes: Vec::new(),
         });
     }
@@ -831,44 +884,77 @@ pub fn note_session(
             ))
         })?,
     };
-    // Projects the note opens, checked like project_set. One an unattended
-    // run may not set up is held back as a candidate; what the note says
-    // about it goes to `general`, so nothing is dropped.
+    // Projects the note opens, checked like project_set: set up only with
+    // evidence the tool checks. One that is not set up is no error: what
+    // the note says about it goes to the role's area it names, or to
+    // `general`, so nothing is dropped.
     let mut reg = Registry::load(&data)?;
     let mut created: Vec<String> = Vec::new();
-    let mut held: Vec<String> = Vec::new();
+    // Slug and the area its lines go to instead.
+    let mut not_created: Vec<(String, String)> = Vec::new();
+    let mut not_created_lines: Vec<String> = Vec::new();
     let mut project_notes: Vec<String> = Vec::new();
     let mut applied: Vec<(ProjectSet, Applied)> = Vec::new();
+    let roles = all_areas(cfg, &[]);
+    let cited = if d.new_projects.iter().any(|np| !np.evidence.is_empty()) {
+        read_records(&data)?
+    } else {
+        Vec::new()
+    };
     for np in &d.new_projects {
         let slug = np.slug.trim().to_string();
-        let area = format!("{PROJECT_AREA_PREFIX}{slug}");
-        let quote = d
-            .resolutions
-            .iter()
-            .find(|r| r.area == area)
-            .map(|r| r.quote.trim().to_string())
-            .or_else(|| {
-                d.log
-                    .iter()
-                    .find(|x| x.area == area)
-                    .map(|x| format!("log: {}", x.done.trim()))
-            });
-        // Sent again after a stage failed: this session set it up, or held
-        // it back, already.
-        let mine = |s: Option<&str>| s == Some(d.session.as_str());
+        let fallback = np
+            .area
+            .as_deref()
+            .map(str::trim)
+            .unwrap_or(GENERAL_AREA)
+            .to_string();
+        if !roles.contains(&fallback) || fallback.starts_with(PROJECT_AREA_PREFIX) {
+            problems.push(format!(
+                "new_projects {slug}: area `{}` is not a role's area; it names where the note goes when the project is not set up: one of {}",
+                europenny_facts::one_line(&fallback),
+                roles.join(", ")
+            ));
+            continue;
+        }
+        // Sent again after a stage failed: this session set it up already.
         if reg.project(&slug).is_some_and(|p| {
-            p.title == europenny_facts::one_line(np.title.trim()) && mine(p.session.as_deref())
+            p.title == europenny_facts::one_line(np.title.trim())
+                && p.session.as_deref() == Some(d.session.as_str())
         }) {
             continue;
         }
-        if reg
-            .candidate(&slug)
-            .is_some_and(|c| mine(c.session.as_deref()) && reg.project(&slug).is_none())
-        {
-            held.push(slug);
-            continue;
+        let mut set = np.as_set(Some(&d.session));
+        if !np.evidence.is_empty() {
+            // The second sighting is this note's own: a resolution for the
+            // project whose quote holds as the person's typed words, with no
+            // reason to wait for the person. A log line does not count.
+            let own = format!("{PROJECT_AREA_PREFIX}{slug}");
+            let sighted = d.resolutions.iter().any(|r| {
+                r.area.trim() == own
+                    && r.position > after
+                    && statement_holds(
+                        t.message(r.position).filter(|m| m.end <= bound),
+                        r.position,
+                        &r.quote,
+                    )
+                    .is_ok()
+            });
+            set.checked.evidence =
+                crate::project::evidence_problem(&np.evidence, Some(&d.session), &cited).or_else(
+                    || {
+                        (!sighted)
+                            .then(|| "this session has no decision of the person on it".to_string())
+                    },
+                );
         }
-        let set = np.as_set(Some(&d.session), quote.as_deref());
+        if let (Some(q), Some(pos)) = (&np.quote, np.position) {
+            set.checked.quote = Some(statement_holds(
+                t.message(pos).filter(|m| m.end <= bound),
+                pos,
+                q,
+            ));
+        }
         match apply_set(&mut reg, &set, now, by) {
             Ok(a) => {
                 match &a {
@@ -876,31 +962,35 @@ pub fn note_session(
                         created.push(slug.clone());
                         project_notes.extend(notes.iter().map(|n| format!("{slug}: {n}")));
                     }
-                    Applied::Candidate { notes, .. } => {
-                        held.push(slug.clone());
-                        project_notes.extend(notes.iter().map(|n| format!("{slug}: {n}")));
+                    Applied::NotCreated { why } => {
+                        not_created_lines.push(crate::project::not_created_line(
+                            &slug,
+                            Some(&fallback),
+                            why,
+                        ));
+                        not_created.push((slug.clone(), fallback));
                     }
-                    Applied::Changed { .. } | Applied::Dismissed => {}
+                    Applied::Changed { .. } | Applied::Already => {}
                 }
                 applied.push((set, a));
             }
             Err(ps) => problems.extend(ps.into_iter().map(|e| format!("new_projects {slug}: {e}"))),
         }
     }
-    // A held-back project's resolutions and log lines: to `general`, the
-    // topic led by the candidate's slug, the log line marked.
-    let held_area = |a: &str| {
+    // A project not set up: its resolutions and log lines go to the area
+    // the note named for it, the topic led by its slug, the log line marked.
+    let instead = |a: &str| {
         a.strip_prefix(PROJECT_AREA_PREFIX)
-            .filter(|s| held.iter().any(|h| h == s))
-            .map(str::to_string)
+            .and_then(|s| not_created.iter().find(|(n, _)| n == s))
+            .cloned()
     };
     let resolutions: Vec<ResolutionDraft> = d
         .resolutions
         .iter()
-        .map(|r| match held_area(&r.area) {
-            Some(slug) => ResolutionDraft {
-                area: GENERAL_AREA.to_string(),
-                topic: candidate_topic(&slug, &r.topic),
+        .map(|r| match instead(&r.area) {
+            Some((slug, area)) => ResolutionDraft {
+                area,
+                topic: matter_topic(&slug, &r.topic),
                 ..r.clone()
             },
             None => r.clone(),
@@ -909,10 +999,10 @@ pub fn note_session(
     let logs: Vec<LogDraft> = d
         .log
         .iter()
-        .map(|x| match held_area(&x.area) {
-            Some(slug) => LogDraft {
-                area: GENERAL_AREA.to_string(),
-                done: format!("[project candidate {slug}] {}", x.done.trim()),
+        .map(|x| match instead(&x.area) {
+            Some((slug, area)) => LogDraft {
+                area,
+                done: format!("[{slug}] {}", x.done.trim()),
                 ..x.clone()
             },
             None => x.clone(),
@@ -1011,6 +1101,7 @@ pub fn note_session(
             confirmed: None,
             rejected: None,
             not_in_latest_note: false,
+            from: from_archive.as_ref().map(|_| "archive".to_string()),
             subject: r.subject.clone(),
             key: r.key.clone(),
             value,
@@ -1150,7 +1241,7 @@ pub fn note_session(
     touched.retain(|a| known.contains(a));
 
     let mut stages: Vec<&str> = Vec::new();
-    let projects_stage = reg.projects_changed || reg.candidates_changed;
+    let projects_stage = reg.projects_changed;
     if projects_stage {
         stages.push("the projects");
     }
@@ -1176,12 +1267,7 @@ pub fn note_session(
     let mut created_projects: Vec<Project> = Vec::new();
     if projects_stage {
         reg.store(&lock).map_err(|e| fail(done, e))?;
-        if reg.projects_changed {
-            written.push(crate::project::PROJECTS_FILE.to_string());
-        }
-        if reg.candidates_changed {
-            written.push(crate::project::CANDIDATES_FILE.to_string());
-        }
+        written.push(crate::project::PROJECTS_FILE.to_string());
         for (set, a) in &applied {
             warnings.extend(journal_applied(&lock, &reg, set, a, by));
         }
@@ -1227,12 +1313,27 @@ pub fn note_session(
         // part. None (only the assistant's lines, or a line still being
         // written): it is read as far as it was read now.
         let typed_beyond = t.messages.iter().any(|m| m.end > bound);
-        e.state = if typed_beyond {
-            State::New
-        } else {
-            State::Read
+        e.state = match (typed_beyond, &from_archive) {
+            // A transcript that is there but cannot be read stays
+            // unreadable with its reason: the note covered what the archive
+            // kept so far.
+            (_, Some(f)) if !f.gone => State::Unreadable,
+            (true, None) => State::New,
+            // Read from the archive: what is left is kept only there.
+            (true, Some(_)) => State::Archived,
+            (false, _) => State::Read,
         };
-        e.reason = None;
+        e.reason = match (&from_archive, e.state) {
+            (Some(f), State::Unreadable) => Some(f.reason.clone()),
+            (_, State::Archived) => Some(crate::archive::ARCHIVED_REASON.to_string()),
+            _ => None,
+        };
+        if let Some(f) = &from_archive {
+            // What the archive never took in stays counted as lost.
+            if e.lost_bytes.is_none() {
+                e.lost_bytes = f.lost_bytes;
+            }
+        }
         e.noted = Some(now.to_string());
         let (reach, noted_stamp) = if typed_beyond || t.read_bytes <= bound {
             (bound, stamp.clone())
@@ -1259,10 +1360,20 @@ pub fn note_session(
         }
         // The stat taken before the transcript was read: a later write
         // changes it, and the sweep looks again.
-        e.size = Some(st.size);
-        e.modified = st.modified.clone();
-        e.probed = Some(st.stamp.clone());
-        e.stamp = Some(st.stamp.clone());
+        if let Some(st) = &st {
+            e.size = Some(st.size);
+            e.modified = st.modified.clone();
+            e.probed = Some(st.stamp.clone());
+            e.stamp = Some(st.stamp.clone());
+            // The tool's own copy of what was read, under the same lock.
+            match &archive {
+                Ok(a) => match crate::archive::take_in(&lock, e, &t, &st.stamp, now, a.as_ref()) {
+                    Ok(_) => {}
+                    Err(err) => warnings.push(format!("the session was not archived: {err}")),
+                },
+                Err(err) => warnings.push(format!("the session was not archived: {err}")),
+            }
+        }
     }
     if let Some(r) = &d.reader_session {
         register(&mut l.queue.entries, r, "", None, None, now, "note");
@@ -1304,7 +1415,7 @@ pub fn note_session(
         written,
         warnings,
         created_projects,
-        held_projects: held,
+        not_created: not_created_lines,
         project_notes,
     })
 }
@@ -1600,6 +1711,9 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
     }
     if r.not_in_latest_note {
         marks.push("not in the latest note of its session".to_string());
+    }
+    if r.from.as_deref() == Some("archive") {
+        marks.push("noted from the tool's archive".to_string());
     }
     if !r.also_in.is_empty() {
         marks.push(format!("also in session {}", r.also_in.join(", ")));

@@ -25,6 +25,10 @@ use serde::{Deserialize, Serialize};
 pub const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// The most own characters kept of one typed message.
 pub const MAX_MESSAGE_CHARS: usize = 100_000;
+/// The version of the rules by which typed messages are cut into segments.
+/// The tool's archive records it per stretch: a new version starts a new
+/// stretch, so segments cut by an older rule are never mixed with newer ones.
+pub const PARSER_VERSION: u32 = 1;
 /// The most characters kept of an assistant reply.
 pub const MAX_REPLY_CHARS: usize = 600;
 /// The most files listed per turn.
@@ -50,8 +54,10 @@ impl TranscriptFormat {
     }
 }
 
-/// A part of a typed message.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// A part of a typed message. Pasted and injected blocks keep only their
+/// length, never their content: this is also how the tool's archive stores
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Segment {
     /// The person's own words.
@@ -84,6 +90,10 @@ pub struct TypedMessage {
     pub reply_chars: usize,
     /// Files the assistant wrote or edited in this turn.
     pub files: Vec<String>,
+    /// The byte offset where the line of this message starts: where an
+    /// incremental read of the archive starts again.
+    #[serde(skip)]
+    pub start: u64,
     /// The byte offset just after the line of this message: a note may
     /// quote it only when it lies within the part of the file it is bound to.
     #[serde(skip)]
@@ -486,7 +496,8 @@ pub fn collapse(s: &str) -> String {
 }
 
 /// What the reader saw.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ReadStats {
     /// Lines read (empty lines included).
     pub lines: u64,
@@ -516,6 +527,45 @@ pub struct ReadStats {
     pub unfinished_tail: bool,
 }
 
+impl ReadStats {
+    /// The counts of `self` on top of `base` for the lines after `before`
+    /// (counts as they stood then in the same read): what an archive that
+    /// saw up to there adds. The peak and the tail are this read's.
+    pub fn added_since(&self, base: &ReadStats, before: &ReadStats) -> ReadStats {
+        let f = |b: u64, now: u64, then: u64| b + now.saturating_sub(then);
+        ReadStats {
+            lines: f(base.lines, self.lines, before.lines),
+            unparsable: f(base.unparsable, self.unparsable, before.unparsable),
+            too_long: f(base.too_long, self.too_long, before.too_long),
+            skipped: f(base.skipped, self.skipped, before.skipped),
+            user_lines: f(base.user_lines, self.user_lines, before.user_lines),
+            assistant_lines: f(
+                base.assistant_lines,
+                self.assistant_lines,
+                before.assistant_lines,
+            ),
+            human_unknown_source: f(
+                base.human_unknown_source,
+                self.human_unknown_source,
+                before.human_unknown_source,
+            ),
+            foreign_session: f(
+                base.foreign_session,
+                self.foreign_session,
+                before.foreign_session,
+            ),
+            without_origin: f(
+                base.without_origin,
+                self.without_origin,
+                before.without_origin,
+            ),
+            buffer_peak: self.buffer_peak.max(base.buffer_peak),
+            bytes: f(base.bytes, self.bytes, before.bytes),
+            unfinished_tail: self.unfinished_tail,
+        }
+    }
+}
+
 /// A transcript as read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Transcript {
@@ -531,6 +581,10 @@ pub struct Transcript {
     /// reaches, wherever it falls.
     #[serde(skip)]
     pub prefix_hashes: Vec<(u64, String)>,
+    /// A resumed read: the counts as they stood before the first line at or
+    /// after [`Resume::counts_from`].
+    #[serde(skip)]
+    pub stats_before: Option<ReadStats>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
@@ -547,6 +601,12 @@ impl Transcript {
             .checked_sub(1)
             .and_then(|i| self.messages.get(i))
             .filter(|m| m.position == position)
+            // Read back from the archive, a skipped line leaves a gap.
+            .or_else(|| {
+                (position > 0)
+                    .then(|| self.messages.iter().find(|m| m.position == position))
+                    .flatten()
+            })
     }
 
     /// The stamp a note is bound to: the bytes read and their hash.
@@ -844,6 +904,8 @@ struct Candidate {
     reply: Option<String>,
     reply_chars: usize,
     files: Vec<String>,
+    /// The byte offset where its line starts.
+    start: u64,
     /// The byte offset just after its line.
     end: u64,
 }
@@ -1010,6 +1072,10 @@ struct Builder {
     candidates: Vec<Candidate>,
     /// The byte offset just after the line being read.
     at: u64,
+    /// The byte offset where the line being read starts.
+    line_start: u64,
+    /// A read that starts again at an archived message.
+    resume: Option<Resume>,
     any_origin: bool,
     any_user: bool,
     any_parsed: bool,
@@ -1213,6 +1279,7 @@ impl Builder {
             reply: None,
             reply_chars: 0,
             files: Vec::new(),
+            start: self.line_start,
             end: self.at,
         });
     }
@@ -1272,6 +1339,21 @@ impl Builder {
     }
 
     fn finish(self) -> Result<Transcript, TranscriptError> {
+        if let Some(r) = &self.resume {
+            // Resumed at an archived message: the format is the archive's.
+            // An older-format stretch whose new lines carry the marker has
+            // changed its format, and is read whole again.
+            if r.format == TranscriptFormat::NoTypedMarker && self.any_origin {
+                return Err(TranscriptError::Unreadable(
+                    "the format changed since the archived part; read from the start".into(),
+                ));
+            }
+            if self.candidates.first().is_none_or(|c| c.start != r.start) {
+                return Err(TranscriptError::Unreadable(
+                    "the archived message is not where it was; read from the start".into(),
+                ));
+            }
+        }
         if !self.any_parsed {
             return Err(TranscriptError::Unreadable(if self.stats.lines == 0 {
                 "the file is empty".into()
@@ -1299,11 +1381,13 @@ impl Builder {
                 }
             )));
         }
-        let format = if self.any_origin {
-            TranscriptFormat::Origin
-        } else {
-            TranscriptFormat::NoTypedMarker
+        let format = match &self.resume {
+            Some(r) => r.format,
+            None if self.any_origin => TranscriptFormat::Origin,
+            None => TranscriptFormat::NoTypedMarker,
         };
+        let base = self.resume.as_ref().map_or(0, |r| r.position_before);
+        let mut first_asked = self.resume.as_ref().map(|r| r.asked.clone());
         // Keep the messages typed under the format's rule; what followed a
         // dropped candidate belongs to the turn before it.
         let mut messages: Vec<TypedMessage> = Vec::new();
@@ -1328,15 +1412,22 @@ impl Builder {
             }
             if typed {
                 let asked = std::mem::take(&mut since);
+                // The message a resumed read starts at keeps what it
+                // answered as archived: the text before it was not read.
+                let asked = match first_asked.take() {
+                    Some(a) => a,
+                    None => (!asked.is_empty()).then(|| tail_chars(&asked, MAX_ASKED_CHARS)),
+                };
                 messages.push(TypedMessage {
-                    position: messages.len() + 1,
+                    position: base + messages.len() + 1,
                     time: c.time,
                     segments: c.segments,
                     cut: c.cut,
-                    asked: (!asked.is_empty()).then(|| tail_chars(&asked, MAX_ASKED_CHARS)),
+                    asked,
                     reply: c.reply,
                     reply_chars: c.reply_chars,
                     files: c.files,
+                    start: c.start,
                     end: c.end,
                 });
             } else if let Some(prev) = messages.last_mut() {
@@ -1363,6 +1454,7 @@ impl Builder {
             read_bytes: 0,
             read_hash: String::new(),
             prefix_hashes: Vec::new(),
+            stats_before: None,
         })
     }
 }
@@ -1392,6 +1484,53 @@ pub fn read_transcript_at<R: std::io::Read>(
     session: Option<&str>,
     marks: &[u64],
 ) -> Result<Transcript, TranscriptError> {
+    read_inner(reader, limit, max_line, session, marks, None)
+}
+
+/// Where a read starts again: at the line of the last archived typed
+/// message, with what the archive keeps of the part before it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Resume {
+    /// The byte offset where the line of that message starts.
+    pub start: u64,
+    /// Its position less one: the typed messages before it.
+    pub position_before: usize,
+    /// The format of the archived part.
+    pub format: TranscriptFormat,
+    /// What the message answered, as archived.
+    pub asked: Option<String>,
+    /// Where the archived part ends: the reader's counts are also taken
+    /// as they stand at the first line from there on
+    /// ([`Transcript::stats_before`]), so that the archive adds only the
+    /// counts of lines it has not seen.
+    pub counts_from: u64,
+}
+
+/// [`read_transcript_at`] from the line `resume` names on: the bytes before
+/// it are hashed (for the stamp and the `marks`) but not parsed, positions
+/// go on from the archive's, and the format is the archive's. Only the
+/// archive reads this way; it checks the hash of the archived part, and an
+/// error (the line is not a typed message there, the format changed) means:
+/// read from the start.
+pub fn read_transcript_resumed<R: std::io::Read>(
+    reader: R,
+    limit: u64,
+    max_line: usize,
+    session: Option<&str>,
+    marks: &[u64],
+    resume: &Resume,
+) -> Result<Transcript, TranscriptError> {
+    read_inner(reader, limit, max_line, session, marks, Some(resume))
+}
+
+fn read_inner<R: std::io::Read>(
+    reader: R,
+    limit: u64,
+    max_line: usize,
+    session: Option<&str>,
+    marks: &[u64],
+    resume: Option<&Resume>,
+) -> Result<Transcript, TranscriptError> {
     let mut r = Hashing::new(
         BufReader::with_capacity(64 * 1024, reader.take(limit)),
         marks,
@@ -1399,9 +1538,38 @@ pub fn read_transcript_at<R: std::io::Read>(
     let mut buf: Vec<u8> = Vec::new();
     let mut b = Builder {
         expected: session.map(str::to_string),
+        resume: resume.cloned(),
         ..Builder::default()
     };
+    if let Some(res) = resume {
+        // Hash the archived part without parsing it.
+        let mut left = res.start;
+        while left > 0 {
+            let n = {
+                let chunk = r.fill_buf()?;
+                if chunk.is_empty() {
+                    break;
+                }
+                usize::try_from(left).map_or(chunk.len(), |l| l.min(chunk.len()))
+            };
+            r.consume(n);
+            left -= n as u64;
+        }
+        if left > 0 {
+            return Err(TranscriptError::Unreadable(
+                "the transcript is shorter than its archived part".into(),
+            ));
+        }
+    }
+    let mut stats_before: Option<ReadStats> = None;
     loop {
+        b.line_start = r.count;
+        if let Some(res) = resume
+            && stats_before.is_none()
+            && r.count >= res.counts_from
+        {
+            stats_before = Some(b.stats.clone());
+        }
         let saved = (r.hasher.clone(), r.count);
         let got = read_line_bounded(&mut r, &mut buf, max_line)?;
         b.stats.buffer_peak = b.stats.buffer_peak.max(buf.capacity());
@@ -1442,6 +1610,7 @@ pub fn read_transcript_at<R: std::io::Read>(
     t.read_bytes = read_bytes;
     t.read_hash = read_hash;
     t.prefix_hashes = prefix_hashes;
+    t.stats_before = resume.map(|_| stats_before.unwrap_or_else(|| t.stats.clone()));
     Ok(t)
 }
 
@@ -1475,6 +1644,30 @@ pub fn read_transcript_file_at(
         MAX_LINE_BYTES,
         session,
         marks,
+    )
+}
+
+/// [`read_transcript_resumed`] on the file at `path`; a link is refused.
+pub fn read_transcript_file_resumed(
+    path: &Path,
+    limit: u64,
+    session: Option<&str>,
+    marks: &[u64],
+    resume: &Resume,
+) -> Result<Transcript, TranscriptError> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(TranscriptError::Unreadable(
+            "it is a link or not a regular file; links are not followed".into(),
+        ));
+    }
+    read_transcript_resumed(
+        std::fs::File::open(path)?,
+        limit,
+        MAX_LINE_BYTES,
+        session,
+        marks,
+        resume,
     )
 }
 
@@ -1671,6 +1864,7 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            start: 0,
             end: 0,
         };
         assert!(m.holds_quote("Mein Satz."));
@@ -1793,6 +1987,7 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            start: 0,
             end: 0,
         }
     }

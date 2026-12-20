@@ -56,7 +56,12 @@ exclude = ["auto/alt"]
 
 [person]
 alias = ["Anna"]               # names that stand for the `user` level in facts
+
+[sessions]
+roots = ["/home/me/.client/projects"]  # transcript roots the session tools read
+archive = true                 # the default: keep the person's typed messages in _europenny/sessions/raw/
 ```
+`[sessions] archive` is on by default: every registered session's typed messages are kept in `_europenny/sessions/raw/<id>.jsonl` (everything the person typed, secrets included; wrapped pastes only as their length; up to 900 characters of the assistant's text per turn, which can repeat part of a pasted document or a tool result), so that what was decided survives the client deleting old transcripts. The archive goes wherever the data folder goes, backups and version control included. `europenny session forget <id>` removes one session's copy; `archive = false` keeps none (`docs/SESSIONS.md`).
 `[person] alias` lists the names a sheet or index entry may write as a fact's `level` when the person said it (`level: Anna`); each counts as `user`. `--user-alias NAME` (on the `facts`, `intake` and `index` commands) overrides it for one run. Without the table only `user` is a person's level, and a misspelled level is a load issue that names this setting (`docs/SCHEMA.md`, "Fact"). Drop folders add their own entries with `intake drop-init`.
 
 Findings the bank side reports: a payment that did not happen, a series that stopped, a price change, a single charge far above a merchant's usual amount, a new recurring charge, a duplicate, a returned direct debit and a moved payment day. Shopping habits are listed but never alert.

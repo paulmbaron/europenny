@@ -281,7 +281,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search",
-            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body) and bank bookings (payee, purpose, category), grouped by payee (a purpose or category hit shows the latest matching text, count, date range and sum). All words must match within one item (a sheet or a booking); ranked by hits, then recency. Answers found, not found, not covered, not read or unknown, and ends with what was searched.",
+            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body), bank bookings (payee, purpose, category; grouped by payee: a purpose or category hit shows the latest matching text, count, date range and sum) and index entries; then recorded decisions and the person's own typed words from archived chats (not checked facts). All words must match within one item; each group ranked by BM25, then recency. Answers found, not found, not covered, not read or unknown, and ends with what was searched.",
             input_schema: schema(
                 json!({
                     "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Words, case-insensitive; ä and ae, ö and oe, ü and ue, ß and ss match each other."},
@@ -2544,6 +2544,17 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
         answer::Scope::default(),
         false,
     );
+    // After the papers and the bank: what the person decided, and what they
+    // typed in chats (the tool's archive). They do not change which of the
+    // four answers an empty search gives; the scope line says what they
+    // could not cover.
+    let chats = crate::sessions::search_chats(ctx, &a.query);
+    let decisions = chats.decisions.len();
+    let chat_total = chats.chats.len();
+    not_looked_at.extend(chats.missing.iter().cloned());
+    let shown_decisions = chats.decisions.len().min(limit);
+    let shown_chats = chats.chats.len().min(limit.min(CHAT_HITS));
+    let total = total + decisions + chat_total;
     let verdict = if total == 0 {
         answer::empty_answer(
             behind.sheets + behind.entries == 0 && txns.is_empty(),
@@ -2551,7 +2562,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             &behind,
             uncovered,
         )
-    } else if hits.iter().all(|h| h.unknown) {
+    } else if decisions + chat_total == 0 && hits.iter().all(|h| h.unknown) {
         Answer::Unknown
     } else {
         Answer::Found
@@ -2577,6 +2588,10 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             "answer": verdict,
             "total": total,
             "hits": hits,
+            "decisions": chats.decisions.iter().take(shown_decisions).collect::<Vec<_>>(),
+            "decisions_total": decisions,
+            "chats": chats.chats.iter().take(shown_chats).collect::<Vec<_>>(),
+            "chats_total": chat_total,
             "bank": bank_note,
             "index": index_note,
             "not_looked_at": not_looked_at,
@@ -2584,9 +2599,10 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             "scope": scope_line,
         }));
     }
+    let shown = hits.len() + shown_decisions + shown_chats;
     let mut s = format!("{} for {:?}", plural(total, "hit", "hits"), words.join(" "));
-    if total > hits.len() {
-        let _ = write!(s, ", showing {}", hits.len());
+    if total > shown {
+        let _ = write!(s, ", showing {shown}");
     }
     if verdict != Answer::Found {
         let _ = write!(s, ": {}", verdict.explained());
@@ -2601,9 +2617,42 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     for h in &hits {
         let _ = writeln!(s, "{}", h.render_line());
     }
+    if decisions > 0 {
+        let _ = writeln!(
+            s,
+            "recorded decisions ({}; current, proposals marked):",
+            plural(decisions, "match", "matches")
+        );
+        for d in chats.decisions.iter().take(shown_decisions) {
+            let _ = writeln!(s, "{}", d.render_line());
+        }
+        if decisions > shown_decisions {
+            let _ = writeln!(s, "  ... {} more; raise limit", decisions - shown_decisions);
+        }
+    }
+    if chat_total > 0 {
+        let _ = writeln!(
+            s,
+            "from chats, the person's own words, not a checked fact ({}):",
+            plural(chat_total, "message", "messages")
+        );
+        for c in chats.chats.iter().take(shown_chats) {
+            let _ = writeln!(s, "{}", c.render_line());
+        }
+        if chat_total > shown_chats {
+            let _ = writeln!(
+                s,
+                "  ... {} more; narrow with a longer query, or read one with session_digest",
+                chat_total - shown_chats
+            );
+        }
+    }
     let _ = writeln!(s, "{scope_line}");
     Ok(s)
 }
+
+/// Most chat messages a search shows.
+const CHAT_HITS: usize = 5;
 
 // ---------------------------------------------------------------- finding_state
 

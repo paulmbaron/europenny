@@ -43,6 +43,7 @@ use europenny_facts::{
 use serde::Serialize;
 
 use crate::card::{level_note_tag, value_with_unit};
+use crate::rank::{Corpus, query_terms, shown_score, tokens};
 use crate::text::{fold, money, one_line, short};
 
 /// Longest snippet.
@@ -54,8 +55,13 @@ const WHERE_CHARS: usize = 40;
 const SAMPLE_CHARS: usize = 50;
 
 /// One search hit.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Hit {
+    /// The group it is ranked in: `sheets`, `bank` or `index`.
+    pub group: &'static str,
+    /// Its BM25 score within the group (three decimals shown).
+    #[serde(serialize_with = "score3")]
+    pub score: f64,
     /// `sheet`, `payee` or `file` (an index entry).
     pub kind: &'static str,
     /// Where the hit comes from: `sheet` (checked), `index` (read by a
@@ -314,6 +320,8 @@ fn sheet_hit(
         snippet.push_str(" [UNREVIEWED]");
     }
     Some(Hit {
+        group: "sheets",
+        score: 0.0,
         kind: "sheet",
         origin: "sheet",
         name: s.subject.clone(),
@@ -343,48 +351,67 @@ fn sheet_hit(
 /// matching ones: it names the field that matched, the latest matching text,
 /// the count, the date range and the sum. Every bank hit scores each query
 /// word once, so an exact payee hit is never outscored by a purpose hit.
-fn payee_hits(txns: &[Transaction], words: &[String]) -> Vec<Hit> {
+fn payee_hits(txns: &[Transaction], words: &[String], terms: &[String]) -> Vec<Hit> {
     let mut by_payee: BTreeMap<&str, Vec<&Transaction>> = BTreeMap::new();
     for t in txns {
         by_payee.entry(t.payee.as_str()).or_default().push(t);
     }
+    // Every payee with its bookings is a document of the bank group.
+    let corpus = Corpus::new(
+        by_payee
+            .iter()
+            .map(|(p, list)| tokens(&payee_text(p, list)))
+            .collect(),
+        terms,
+    );
     by_payee
         .into_iter()
-        .filter_map(|(payee, list)| {
-            let folded = fold(payee);
-            let nameless = payee.trim().is_empty();
-            if !nameless && words.iter().all(|w| folded.contains(w.as_str())) {
-                let last = list
-                    .iter()
-                    .max_by_key(|t| (t.booking_date, t.id.as_str()))?;
-                return Some(Hit {
-                    kind: "payee",
-                    origin: "bank",
-                    name: one_line(payee),
-                    subjects: Vec::new(),
-                    sheet: None,
-                    date: Some(last.booking_date.to_string()),
-                    hits: words.len(),
-                    snippet: format!(
-                        "{} bookings, last {} {} {}",
-                        list.len(),
-                        last.booking_date,
-                        money(last.amount_minor),
-                        last.currency
-                    ),
-                    current: true,
-                    unknown: false,
-                    exact: true,
-                });
-            }
-            let name = if nameless {
-                "(no payee)".to_string()
-            } else {
-                one_line(payee)
-            };
-            purpose_hit(name, &folded, &list, words)
+        .enumerate()
+        .filter_map(|(k, (payee, list))| {
+            payee_hit(payee, &list, words).map(|mut h| {
+                h.score = corpus.score(k);
+                h
+            })
         })
         .collect()
+}
+
+/// The hit of one payee and its bookings, when any matches.
+fn payee_hit(payee: &str, list: &[&Transaction], words: &[String]) -> Option<Hit> {
+    let folded = fold(payee);
+    let nameless = payee.trim().is_empty();
+    if !nameless && words.iter().all(|w| folded.contains(w.as_str())) {
+        let last = list
+            .iter()
+            .max_by_key(|t| (t.booking_date, t.id.as_str()))?;
+        return Some(Hit {
+            group: "bank",
+            score: 0.0,
+            kind: "payee",
+            origin: "bank",
+            name: one_line(payee),
+            subjects: Vec::new(),
+            sheet: None,
+            date: Some(last.booking_date.to_string()),
+            hits: words.len(),
+            snippet: format!(
+                "{} bookings, last {} {} {}",
+                list.len(),
+                last.booking_date,
+                money(last.amount_minor),
+                last.currency
+            ),
+            current: true,
+            unknown: false,
+            exact: true,
+        });
+    }
+    let name = if nameless {
+        "(no payee)".to_string()
+    } else {
+        one_line(payee)
+    };
+    purpose_hit(name, &folded, list, words)
 }
 
 /// A booking that matched, and through which fields.
@@ -498,6 +525,8 @@ fn purpose_hit(
         format!("{oldest} to {}", newest.booking_date)
     };
     Some(Hit {
+        group: "bank",
+        score: 0.0,
         kind: "payee",
         origin: "bank",
         name,
@@ -651,7 +680,23 @@ fn entry_hit(
     words: &[String],
 ) -> Option<Hit> {
     // A cheap test first: the marks read the file system.
-    let rough = fold(&format!(
+    if !holds_all(&fold(&entry_text(e)), words) {
+        return None;
+    }
+    entry_hit_checked(e, mark, checked, words)
+}
+
+/// True when the folded text holds every query word ([`query_words`]): how
+/// every group decides what matches (a folded substring, so a word inside
+/// a compound or an account number typed without spaces is found). The
+/// tokens of [`crate::rank`] only order. A pure decision.
+pub(crate) fn holds_all(folded: &str, words: &[String]) -> bool {
+    !words.is_empty() && words.iter().all(|w| folded.contains(w.as_str()))
+}
+
+/// Every searched field of an index entry, as one text.
+fn entry_text(e: &Entry) -> String {
+    format!(
         "{} {} {} {} {} {} {}",
         e.path,
         e.title,
@@ -677,10 +722,16 @@ fn entry_hit(
             )))
             .collect::<Vec<_>>()
             .join(" ")
-    ));
-    if !words.iter().all(|w| rough.contains(w.as_str())) {
-        return None;
-    }
+    )
+}
+
+/// [`entry_hit`] after the cheap test.
+fn entry_hit_checked(
+    e: &Entry,
+    mark: &dyn Fn(&Entry) -> EntryMark,
+    checked: &mut CheckedValues<'_>,
+    words: &[String],
+) -> Option<Hit> {
     let m = mark(e);
     let lines = entry_lines(e, m, checked);
     let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
@@ -709,6 +760,8 @@ fn entry_hit(
         let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" [{}]", m.as_str()));
     }
     Some(Hit {
+        group: "index",
+        score: 0.0,
         kind: "file",
         origin: "index",
         name: e.path.clone(),
@@ -747,39 +800,306 @@ pub(crate) fn search_all(
     if words.is_empty() {
         return (Vec::new(), 0);
     }
+    let terms = query_terms(&words.join(" "));
     let states = fact_states(fb);
-    let mut hits: Vec<Hit> = fb
-        .sheets()
-        .iter()
-        .filter_map(|s| sheet_hit(s, &states, words))
-        .collect();
-    hits.extend(payee_hits(txns, words));
+    // Sheets: every sheet is a document of the group; what matches is
+    // decided as before, the score only orders.
+    let sheets = fb.sheets();
+    let corpus = Corpus::new(
+        sheets
+            .iter()
+            .map(|s| tokens(&sheet_text(s, &states)))
+            .collect(),
+        &terms,
+    );
+    let mut sheet_hits: Vec<Hit> = Vec::new();
+    for (i, s) in sheets.iter().enumerate() {
+        if let Some(mut h) = sheet_hit(s, &states, words) {
+            h.score = corpus.score(i);
+            sheet_hits.push(h);
+        }
+    }
+    let mut bank_hits = payee_hits(txns, words, &terms);
+    let mut index_hits: Vec<Hit> = Vec::new();
     if let Some(i) = index {
         let mut checked = CheckedValues {
             fb,
             cards: HashMap::new(),
         };
-        hits.extend(
-            i.index
-                .entries()
-                .iter()
-                .filter_map(|e| entry_hit(e, i.mark, &mut checked, words)),
+        let entries = i.index.entries();
+        let corpus = Corpus::new(
+            entries.iter().map(|e| tokens(&entry_text(e))).collect(),
+            &terms,
         );
+        for (k, e) in entries.iter().enumerate() {
+            if let Some(mut h) = entry_hit(e, i.mark, &mut checked, words) {
+                h.score = corpus.score(k);
+                index_hits.push(h);
+            }
+        }
     }
-    let indexed = |h: &Hit| h.origin == "index";
+    for g in [&mut sheet_hits, &mut bank_hits, &mut index_hits] {
+        rank_group(g);
+    }
+    let total = sheet_hits.len() + bank_hits.len() + index_hits.len();
+    (
+        take_in_turn([sheet_hits, bank_hits, index_hits], limit),
+        total,
+    )
+}
+
+/// Order one group: current hits first (a value that is not current, a
+/// superseded sheet, a stale entry last), an exact payee hit ahead of a
+/// purpose hit, then the BM25 score, then the date (newest first), then the
+/// name and the sheet id.
+fn rank_group(hits: &mut [Hit]) {
     hits.sort_by(|a, b| {
         b.current
             .cmp(&a.current)
-            .then_with(|| b.hits.cmp(&a.hits))
-            .then_with(|| b.date.cmp(&a.date))
             .then_with(|| b.exact.cmp(&a.exact))
-            .then_with(|| indexed(a).cmp(&indexed(b)))
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.date.cmp(&a.date))
             .then_with(|| a.name.cmp(&b.name))
             .then_with(|| a.sheet.cmp(&b.sheet))
     });
-    let total = hits.len();
-    hits.truncate(limit);
-    (hits, total)
+}
+
+/// At most `limit` hits, taken from the groups in turn (the best of each,
+/// then the second of each, ...), shown group by group in the order given:
+/// a large group never hides the best hit of another. A pure decision.
+fn take_in_turn<const N: usize>(groups: [Vec<Hit>; N], limit: usize) -> Vec<Hit> {
+    let mut take = [0usize; N];
+    let mut left = limit;
+    while left > 0 {
+        let mut any = false;
+        for (g, n) in groups.iter().zip(take.iter_mut()) {
+            if left > 0 && *n < g.len() {
+                *n += 1;
+                left -= 1;
+                any = true;
+            }
+        }
+        if !any {
+            break;
+        }
+    }
+    groups
+        .into_iter()
+        .zip(take)
+        .flat_map(|(g, n)| g.into_iter().take(n))
+        .collect()
+}
+
+/// Every searched line of a sheet, as one text.
+fn sheet_text(s: &Sheet, states: &HashMap<(String, String), FactState>) -> String {
+    sheet_lines(s, states)
+        .into_iter()
+        .map(|l| l.searched)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// The searched fields of a payee's bookings, as one text: the name, then
+/// each booking's purpose, category and subcategory.
+fn payee_text(payee: &str, list: &[&Transaction]) -> String {
+    let mut s = payee.to_string();
+    for t in list {
+        for f in [
+            t.purpose.as_deref(),
+            t.category.as_deref(),
+            t.subcategory.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            s.push(' ');
+            s.push_str(f);
+        }
+    }
+    s
+}
+
+/// A score as JSON: three decimals.
+fn score3<S: serde::Serializer>(s: &f64, ser: S) -> Result<S::Ok, S::Error> {
+    ser.serialize_f64(shown_score(*s))
+}
+
+/// The longest quote or message text shown in a hit line.
+const CHAT_CHARS: usize = 160;
+
+/// A recorded decision that matches: current, or a proposal waiting for the
+/// person.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct DecisionHit {
+    pub group: &'static str,
+    pub id: String,
+    pub area: String,
+    pub topic: String,
+    pub kind: String,
+    /// `current` or `proposed`.
+    pub state: String,
+    /// The day of the statement (else of the record).
+    pub date: Option<String>,
+    pub quote: String,
+    /// The reading session's summary.
+    pub text: String,
+    pub session: String,
+    pub position: usize,
+    #[serde(serialize_with = "score3")]
+    pub score: f64,
+}
+
+impl DecisionHit {
+    /// `decision <id> [area] topic, date: "quote" (session s, message n)`, a
+    /// proposal marked. The id is what a project is set up from.
+    pub(crate) fn render_line(&self) -> String {
+        format!(
+            "decision {} [{}] {}, {}: \"{}\" (session {}, message {}){}",
+            one_line(&self.id),
+            one_line(&self.area),
+            one_line(&self.topic),
+            self.date.as_deref().unwrap_or("undated"),
+            short(&self.quote, CHAT_CHARS),
+            one_line(&self.session),
+            self.position,
+            if self.state == "proposed" {
+                " [proposal, waiting for the person]"
+            } else {
+                ""
+            }
+        )
+    }
+}
+
+/// The current and proposed records whose area, topic, summary or quote
+/// hold every query word ([`holds_all`], as every group matches), ranked by
+/// BM25 over those records: current first, then score, date (newest
+/// first), id.
+pub(crate) fn decision_hits(
+    records: &[europenny_sessions::Record],
+    words: &[String],
+) -> Vec<DecisionHit> {
+    let terms = query_terms(&words.join(" "));
+    let text =
+        |r: &europenny_sessions::Record| format!("{} {} {} {}", r.area, r.topic, r.text, r.quote);
+    use europenny_sessions::RecordState;
+    let live: Vec<&europenny_sessions::Record> = records
+        .iter()
+        .filter(|r| matches!(r.state, RecordState::Current | RecordState::Proposed))
+        .collect();
+    let corpus = Corpus::new(live.iter().map(|r| tokens(&text(r))).collect(), &terms);
+    let mut out: Vec<DecisionHit> = live
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| holds_all(&fold(&text(r)), words))
+        .map(|(i, r)| DecisionHit {
+            group: "decisions",
+            id: r.id.clone(),
+            area: r.area.clone(),
+            topic: r.topic.clone(),
+            kind: r.kind.as_str().to_string(),
+            state: r.state.as_str().to_string(),
+            date: r
+                .stated
+                .as_deref()
+                .unwrap_or(&r.recorded)
+                .get(..10)
+                .map(str::to_string),
+            quote: r.quote.clone(),
+            text: r.text.clone(),
+            session: r.session.clone(),
+            position: r.position,
+            score: corpus.score(i),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        (a.state != "current")
+            .cmp(&(b.state != "current"))
+            .then_with(|| b.score.total_cmp(&a.score))
+            .then_with(|| b.date.cmp(&a.date))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    out
+}
+
+/// A typed message of the person from the tool's archive that matches.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct ChatHit {
+    pub group: &'static str,
+    pub session: String,
+    pub position: usize,
+    pub date: Option<String>,
+    /// The words around the first match, shortened.
+    pub snippet: String,
+    #[serde(serialize_with = "score3")]
+    pub score: f64,
+}
+
+impl ChatHit {
+    /// `chat <session> message <n>, <date>: <snippet>`.
+    pub(crate) fn render_line(&self) -> String {
+        format!(
+            "chat {} message {}, {}: {}",
+            one_line(&self.session),
+            self.position,
+            self.date.as_deref().unwrap_or("undated"),
+            self.snippet
+        )
+    }
+}
+
+/// The words of `text` from a little before the first word that holds a
+/// query word, shortened.
+fn around(text: &str, query: &[String]) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let first = words
+        .iter()
+        .position(|w| {
+            let f = fold(w);
+            query.iter().any(|q| f.contains(q.as_str()))
+        })
+        .unwrap_or(0);
+    let from = first.saturating_sub(6);
+    let body = words[from..].join(" ");
+    let s = short(&body, CHAT_CHARS);
+    if from > 0 { format!("...{s}") } else { s }
+}
+
+/// The person's archived typed messages that hold every query word
+/// ([`holds_all`], as every group matches), ranked by BM25 over all
+/// archived messages: score, then date (newest first), then session and
+/// position.
+pub(crate) fn chat_hits(
+    chats: &[europenny_sessions::ChatMessage],
+    words: &[String],
+) -> Vec<ChatHit> {
+    let terms = query_terms(&words.join(" "));
+    let corpus = Corpus::new(chats.iter().map(|m| tokens(&m.text)).collect(), &terms);
+    let mut out: Vec<ChatHit> = chats
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| holds_all(&fold(&m.text), words))
+        .map(|(i, m)| ChatHit {
+            group: "chats",
+            session: m.session.clone(),
+            position: m.position,
+            date: m
+                .time
+                .as_deref()
+                .and_then(|t| t.get(..10))
+                .map(str::to_string),
+            snippet: around(&m.text, words),
+            score: corpus.score(i),
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| b.date.cmp(&a.date))
+            .then_with(|| a.session.cmp(&b.session))
+            .then_with(|| a.position.cmp(&b.position))
+    });
+    out
 }
 
 impl Hit {
@@ -866,14 +1186,232 @@ mod tests {
     }
 
     #[test]
-    fn ranking_by_hits_then_recency_and_limit() {
+    fn ranking_by_group_then_score_and_limit() {
         let (fb, txns) = data();
         let (hits, total) = search(&fb, &txns, &query_words("beispiel"), 3);
         assert_eq!(hits.len(), 3);
         assert!(total > 3);
-        assert!(hits[0].hits >= hits[1].hits && hits[1].hits >= hits[2].hits);
+        // Shown group by group; within a group current first, then score.
+        let order = |g: &str| ["sheets", "bank", "index"].iter().position(|x| *x == g);
+        for w in hits.windows(2) {
+            assert!(order(w[0].group) <= order(w[1].group), "{hits:?}");
+            if w[0].group == w[1].group && w[0].current == w[1].current && w[0].exact == w[1].exact
+            {
+                assert!(w[0].score >= w[1].score, "{hits:?}");
+            }
+        }
+        // A limit takes from every group in turn: a large group of sheets
+        // does not hide the best payee.
+        let (all, _) = search(&fb, &txns, &query_words("beispiel"), 100);
+        if all.iter().any(|h| h.group == "bank") {
+            assert!(hits.iter().any(|h| h.group == "bank"), "{hits:?}");
+        }
         let (hits, total) = search(&fb, &txns, &[], 3);
         assert!(hits.is_empty() && total == 0);
+    }
+
+    /// Ranking changes the order only: the same query finds the same hits
+    /// at any limit, and two runs give the same order.
+    #[test]
+    fn ranking_never_changes_what_matches() {
+        let (fb, txns) = data();
+        for q in ["beispiel", "leasing rate", "miete", "EUR"] {
+            let (a, total) = search(&fb, &txns, &query_words(q), 1000);
+            let (b, _) = search(&fb, &txns, &query_words(q), 1000);
+            assert_eq!(a, b, "{q}");
+            assert_eq!(a.len(), total, "{q}");
+            let mut found: Vec<String> = a.iter().map(Hit::render_line).collect();
+            // A smaller limit shows a part of the same hits.
+            let (few, _) = search(&fb, &txns, &query_words(q), 2);
+            assert!(few.iter().all(|h| a.contains(h)), "{q}");
+            found.sort();
+            found.dedup();
+            assert_eq!(found.len(), a.len(), "{q}");
+        }
+    }
+
+    fn hit(group: &'static str, name: &str, score: f64, date: &str) -> Hit {
+        Hit {
+            group,
+            score,
+            kind: "sheet",
+            origin: "sheet",
+            name: name.to_string(),
+            subjects: Vec::new(),
+            sheet: None,
+            date: Some(date.to_string()),
+            hits: 1,
+            snippet: String::new(),
+            current: true,
+            unknown: false,
+            exact: false,
+        }
+    }
+
+    /// Ties go to the newer date, then to the smaller id; take_in_turn
+    /// shares the limit.
+    #[test]
+    fn ties_break_by_date_then_id() {
+        let mut g = vec![
+            hit("sheets", "b", 1.0, "2026-01-01"),
+            hit("sheets", "a", 1.0, "2026-01-01"),
+            hit("sheets", "c", 1.0, "2026-05-01"),
+            hit("sheets", "d", 2.0, "2025-01-01"),
+        ];
+        rank_group(&mut g);
+        let names: Vec<&str> = g.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["d", "c", "a", "b"]);
+        let bank = vec![hit("bank", "x", 0.5, "2026-01-01")];
+        let index = vec![hit("index", "y", 0.1, "2026-01-01")];
+        let shown = take_in_turn([g.clone(), bank.clone(), index.clone()], 3);
+        let names: Vec<&str> = shown.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["d", "x", "y"]);
+        let shown = take_in_turn([g, bank, Vec::new()], 4);
+        let names: Vec<&str> = shown.iter().map(|h| h.name.as_str()).collect();
+        assert_eq!(names, ["d", "c", "a", "x"]);
+        assert!(take_in_turn::<2>([Vec::new(), Vec::new()], 3).is_empty());
+    }
+
+    /// The score and the group are in the JSON, three decimals.
+    #[test]
+    fn json_carries_score_and_group() {
+        let v = serde_json::to_value(hit("index", "y", 1.23456, "2026-01-01")).unwrap();
+        assert_eq!(v["group"], "index");
+        assert_eq!(v["score"], 1.235);
+    }
+
+    fn record(
+        id: &str,
+        state: europenny_sessions::RecordState,
+        topic: &str,
+        quote: &str,
+        stated: &str,
+    ) -> europenny_sessions::Record {
+        let mut r: europenny_sessions::Record = serde_json::from_value(serde_json::json!({
+            "area": "wohnen", "topic": topic, "kind": "decision",
+            "state": "current", "text": "Synthetic summary.", "quote": quote,
+            "session": "s-1", "position": 3, "stated": stated,
+            "recorded": "2026-12-01T10:00:00Z", "by": "full", "format": "origin"
+        }))
+        .unwrap();
+        r.id = id.to_string();
+        r.state = state;
+        r
+    }
+
+    #[test]
+    fn decisions_rank_current_first_and_mark_proposals() {
+        use europenny_sessions::RecordState as S;
+        let rs = vec![
+            record(
+                "d1",
+                S::Current,
+                "Mietvertrag",
+                "Wir verlängern den Mietvertrag.",
+                "2026-11-01",
+            ),
+            record(
+                "d2",
+                S::Proposed,
+                "Kaution",
+                "Die Kaution bleibt auf dem Konto.",
+                "2026-12-01",
+            ),
+            record(
+                "d3",
+                S::Superseded,
+                "Mietvertrag",
+                "Wir kündigen den Mietvertrag.",
+                "2026-10-01",
+            ),
+            record(
+                "d4",
+                S::Current,
+                "Kautionskonto",
+                "Kautionskonto bei der Bank.",
+                "2026-09-01",
+            ),
+        ];
+        // Umlauts fold both ways; a five-letter term finds the compound.
+        let hits = decision_hits(&rs, &query_words("verlaengern"));
+        assert_eq!(hits.len(), 1);
+        assert!(hits[0].render_line().starts_with(
+            "decision d1 [wohnen] Mietvertrag, 2026-11-01: \"Wir verlängern den Mietvertrag.\" (session s-1, message 3)"
+        ), "{}", hits[0].render_line());
+        let hits = decision_hits(&rs, &query_words("Kaution"));
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, ["d4", "d2"], "current first; superseded never");
+        assert!(
+            hits[1]
+                .render_line()
+                .ends_with("[proposal, waiting for the person]")
+        );
+        // A word inside a compound is found, as in every group.
+        let ids: Vec<String> = decision_hits(&rs, &query_words("vertrag"))
+            .into_iter()
+            .map(|h| h.id)
+            .collect();
+        assert_eq!(ids, ["d1"]);
+        assert!(decision_hits(&rs, &query_words("zyxw")).is_empty());
+    }
+
+    #[test]
+    fn chats_rank_by_score_and_show_the_words_around() {
+        let m = |s: &str, p: usize, t: &str, text: &str| europenny_sessions::ChatMessage {
+            session: s.to_string(),
+            position: p,
+            time: Some(t.to_string()),
+            text: text.to_string(),
+        };
+        let chats = vec![
+            m(
+                "s-a",
+                1,
+                "2026-11-01T09:00:00Z",
+                "eins zwei drei vier fünf sechs sieben acht neun zehn elf Kündigung jetzt",
+            ),
+            m("s-b", 2, "2026-12-01T09:00:00Z", "Kündigung Kündigung"),
+            m("s-c", 3, "2026-12-02T09:00:00Z", "nichts davon"),
+        ];
+        let hits = chat_hits(&chats, &query_words("kuendigung"));
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].session, "s-b");
+        assert_eq!(
+            hits[1].render_line(),
+            "chat s-a message 1, 2026-11-01: ...sechs sieben acht neun zehn elf Kündigung jetzt"
+        );
+        assert_eq!(hits[0].group, "chats");
+    }
+
+    /// Chats match as the papers do: a folded substring, so a word inside a
+    /// compound and a fragment of an account number typed without spaces
+    /// are found.
+    #[test]
+    fn chats_match_inside_compounds_and_numbers() {
+        let m = |p: usize, text: &str| europenny_sessions::ChatMessage {
+            session: "s-z".to_string(),
+            position: p,
+            time: None,
+            text: text.to_string(),
+        };
+        let chats = vec![
+            m(1, "Die Hausratversicherung kündigen wir."),
+            m(2, "Die Kaltmiete steigt."),
+            m(3, "Überweisung an DE89370400440532013000."),
+        ];
+        for (q, p) in [
+            ("versicherung", 1),
+            ("miete", 2),
+            ("37040044", 3),
+            ("UEBERWEISUNG", 3),
+        ] {
+            let hits = chat_hits(&chats, &query_words(q));
+            assert_eq!(hits.len(), 1, "{q}");
+            assert_eq!(hits[0].position, p, "{q}");
+        }
+        assert!(chat_hits(&chats, &[]).is_empty());
+        assert!(holds_all("abc", &query_words("b")));
+        assert!(!holds_all("abc", &[]));
     }
 
     #[test]

@@ -31,14 +31,14 @@ pub const MARKER_FILE: &str = "_europenny/digest-read.json";
 pub const DIGEST_TARGET_CHARS: usize = 2_500;
 /// Deadlines due within this many days need the person.
 pub const DEADLINE_DAYS: i64 = 14;
-/// The most lines each list of project events (new, changed, candidates)
+/// The most lines each list of project events (new, changed)
 /// and of rewritten sessions shows; the rest is carried to the next digest.
 pub const EVENT_LIST_CAP: usize = 20;
 
-/// One line of a list the person sees in full: a project set up, changed or
-/// held back as a candidate, or a session rewritten since it was noted.
-/// `section` is `new`, `changed`, `candidate` or `rewritten`; `id` is the
-/// project's or candidate's slug, or the session id.
+/// One line of a list the person sees in full: a project set up or changed,
+/// or a session rewritten since it was noted.
+/// `section` is `new`, `changed` or `rewritten`; `id` is the project's
+/// slug, or the session id.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Event {
     pub section: String,
@@ -48,14 +48,9 @@ pub struct Event {
 
 /// The sections of [`Event`], in the order the digest lists them, with
 /// their headings and where the rest is.
-const EVENT_SECTIONS: [(&str, &str, &str); 4] = [
+const EVENT_SECTIONS: [(&str, &str, &str); 3] = [
     ("new", "new projects", "projects"),
     ("changed", "changed projects", "projects"),
-    (
-        "candidate",
-        "project candidates (held back, not set up)",
-        "projects all: true",
-    ),
     (
         "rewritten",
         "sessions rewritten since they were noted: an attended session re-reads them (reread: true)",
@@ -64,7 +59,7 @@ const EVENT_SECTIONS: [(&str, &str, &str); 4] = [
 ];
 
 /// The events these run log entries hold, oldest first: `project_set`
-/// created or changed, `project_candidate` recorded, `session_rewritten`.
+/// created or changed, `session_rewritten`.
 pub fn events_of(entries: &[JournalEntry], after: impl Fn(&JournalEntry) -> bool) -> Vec<Event> {
     entries
         .iter()
@@ -73,7 +68,6 @@ pub fn events_of(entries: &[JournalEntry], after: impl Fn(&JournalEntry) -> bool
             let section = match (e.op.as_str(), e.outcome.as_str()) {
                 ("project_set", "created") => "new",
                 ("project_set", "changed") => "changed",
-                ("project_candidate", "recorded") => "candidate",
                 ("session_rewritten", _) => "rewritten",
                 _ => return None,
             };
@@ -186,7 +180,7 @@ pub struct Digest {
     /// has read the digest that shows them.
     pub unattended_decisions: Vec<String>,
     pub unattended_decisions_total: usize,
-    /// Projects set up, projects changed, candidates held back and sessions
+    /// Projects set up, projects changed and sessions
     /// rewritten since the last read digest, each list in full up to
     /// [`EVENT_LIST_CAP`] lines (the rest comes in the next digest): listed
     /// until the person has read the digest that shows them.
@@ -1865,10 +1859,6 @@ pub(crate) mod tests {
                 .id("a")
                 .detail("A"),
             JournalEntry::new("project_set", "changed").id("b"),
-            JournalEntry::new("project_candidate", "recorded")
-                .id("c")
-                .detail("C"),
-            JournalEntry::new("project_candidate", "dismissed").id("c"),
             JournalEntry::new("session_rewritten", "ok").id("s"),
         ];
         let got: Vec<(String, String)> = events_of(&entries, |_| true)
@@ -1880,7 +1870,6 @@ pub(crate) mod tests {
             [
                 ("new".to_string(), "A".to_string()),
                 ("changed".into(), "b".into()),
-                ("candidate".into(), "C".into()),
                 ("rewritten".into(), "s".into())
             ]
         );
