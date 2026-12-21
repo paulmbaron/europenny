@@ -1,0 +1,22 @@
+{
+  "name": "europenny",
+  "version": "0.1.0",
+  "description": "The memory of a personal assistant for one person's papers and money. Every chat registers itself, the chat archive fills, and each new chat starts knowing what europenny holds. Needs the europenny binary on PATH.",
+  "author": {
+    "name": "pmb0ss"
+  },
+  "homepage": "https://github.com/pmb0ss/europenny",
+  "repository": "https://github.com/pmb0ss/europenny",
+  "license": "MIT",
+  "network": {
+    "hosts": []
+  },
+  "userConfig": {
+    "data_dir": {
+      "type": "directory",
+      "title": "Data folder",
+      "description": "The folder that holds your papers and europenny's records, for example a folder named papers in your home folder. A new folder is fine: europenny sets it up on first use. From now on, what you type in every Claude Code chat of this configuration, in every project, is copied into this folder, secrets included; [sessions] archive = false in _europenny/europenny.toml turns the copy off. Nothing outside the folder is written.",
+      "required": true
+    }
+  }
+}

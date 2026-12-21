@@ -39,6 +39,80 @@ struct BankArgs {
     command: Command,
 }
 
+/// Where a bank command finds the store: the data folder, with the store at
+/// its standard place `<data>/_europenny/europenny.db`, like every other
+/// command. `--db` names another store file instead (tests, a store kept
+/// elsewhere); it is left out of the help.
+#[derive(clap::Args, Debug, Clone, Default)]
+struct StoreAt {
+    /// The data folder; the bank store is <data>/_europenny/europenny.db.
+    #[arg(long, required_unless_present = "db")]
+    data: Option<PathBuf>,
+    /// Another store file instead of the data folder's.
+    #[arg(long, value_name = "STORE", hide = true)]
+    db: Option<PathBuf>,
+}
+
+impl StoreAt {
+    /// The store file: `--db`, else the data folder's standard store;
+    /// both only when they agree ([`store_of`]).
+    fn store(&self) -> Result<PathBuf> {
+        store_of(self.data.as_deref(), self.db.as_deref())?
+            .ok_or_else(|| anyhow::anyhow!("give --data <data-dir>: the data folder"))
+    }
+
+    /// The data folder: `--data`, else the one the store lies in.
+    fn folder(&self) -> Option<PathBuf> {
+        data_of(self.data.clone(), self.db.as_deref())
+    }
+}
+
+/// The store file of a command: `db` when given, else the standard store
+/// of the data folder `data`; `None` when neither is given. Both together
+/// are refused unless `db` is the store inside that data folder (compared
+/// part by part, case-insensitively on Windows): a store of one folder is
+/// never written with another folder's profiles and sources. A pure
+/// decision on the paths.
+fn store_of(data: Option<&Path>, db: Option<&Path>) -> Result<Option<PathBuf>> {
+    match (data, db) {
+        (Some(d), Some(db)) => {
+            let standard = europenny_mcp::Settings::new(d).db_path;
+            if same_path(db, &standard) {
+                Ok(Some(db.to_path_buf()))
+            } else {
+                bail!(
+                    "--db {} is not the bank store of the data folder --data {} (that is {}); give --data alone for the data folder's store",
+                    db.display(),
+                    d.display(),
+                    standard.display()
+                )
+            }
+        }
+        (_, Some(db)) => Ok(Some(db.to_path_buf())),
+        (Some(d), None) => Ok(Some(europenny_mcp::Settings::new(d).db_path)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// The same path, compared part by part (case-insensitively on Windows),
+/// without touching the disk. A pure decision.
+fn same_path(a: &Path, b: &Path) -> bool {
+    let parts = |p: &Path| -> Vec<String> {
+        p.components()
+            .filter(|c| !matches!(c, std::path::Component::CurDir))
+            .map(|c| {
+                let s = c.as_os_str().to_string_lossy().into_owned();
+                if cfg!(windows) {
+                    s.to_ascii_lowercase()
+                } else {
+                    s
+                }
+            })
+            .collect()
+    };
+    parts(a) == parts(b)
+}
+
 #[derive(Subcommand, Debug)]
 enum Command {
     /// Import a CSV export into the store; overlapping exports and bookings
@@ -50,13 +124,8 @@ enum Command {
         /// profile-write) or a path to a profile TOML file.
         #[arg(long)]
         profile: String,
-        /// The SQLite store; created when missing.
-        #[arg(long)]
-        db: PathBuf,
-        /// The data folder whose stored profiles count; default: the one the
-        /// store lies in (<data>/_europenny/).
-        #[arg(long)]
-        data: Option<PathBuf>,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -85,12 +154,13 @@ enum Command {
         /// An installed profile name, or a path to a profile TOML file.
         #[arg(long)]
         profile: String,
-        /// The SQLite store, for the already-stored count; a missing store is fine.
-        #[arg(long)]
-        db: Option<PathBuf>,
-        /// The data folder whose stored profiles count; default: the store's.
+        /// The data folder: its installed profiles, and its bank store for
+        /// the already-stored count (a missing store is fine).
         #[arg(long)]
         data: Option<PathBuf>,
+        /// Another store file instead of the data folder's.
+        #[arg(long, value_name = "STORE", hide = true)]
+        db: Option<PathBuf>,
         /// Copy a store above 256 MB into memory anyway.
         #[arg(long)]
         allow_large: bool,
@@ -154,12 +224,8 @@ enum Command {
     BookingsCheck {
         /// The booking list.
         draft: PathBuf,
-        /// The SQLite store; a missing store is fine.
-        #[arg(long)]
-        db: PathBuf,
-        /// The data folder its `source` is relative to; default: the store's.
-        #[arg(long)]
-        data: Option<PathBuf>,
+        #[command(flatten)]
+        at: StoreAt,
         /// The data folder's inbox, relative to it: a source there is not
         /// yet filed.
         #[arg(long, default_value = "eingang")]
@@ -177,12 +243,8 @@ enum Command {
     BookingsWrite {
         /// The booking list.
         draft: PathBuf,
-        /// The SQLite store; created when missing.
-        #[arg(long)]
-        db: PathBuf,
-        /// The data folder its `source` is relative to; default: the store's.
-        #[arg(long)]
-        data: Option<PathBuf>,
+        #[command(flatten)]
+        at: StoreAt,
         /// The data folder's inbox, relative to it: a source there is not
         /// yet filed.
         #[arg(long, default_value = "eingang")]
@@ -193,9 +255,8 @@ enum Command {
     },
     /// List recurring series (obligations and habits) and two-booking candidates.
     Recurring {
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -203,9 +264,8 @@ enum Command {
     /// Report missing payments, stopped series, amount and schedule changes,
     /// new series and duplicates.
     Findings {
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Evaluate as of this date (YYYY-MM-DD); defaults to today (the local date).
         #[arg(long, value_name = "YYYY-MM-DD")]
         as_of: Option<String>,
@@ -231,9 +291,8 @@ enum Command {
         id: String,
         /// seen, explained, skip_once or not_applicable.
         state: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// The person's words, kept with the answer (required for explained).
         #[arg(long)]
         words: Option<String>,
@@ -248,9 +307,8 @@ enum Command {
     Unanswer {
         /// Finding id or a unique prefix of an answered id.
         id: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
     },
     /// Record that an account is closed: payments expected on it after the
     /// date are not expected; those before are judged as before.
@@ -263,9 +321,8 @@ enum Command {
         /// The person's words, kept with the closure.
         #[arg(long)]
         words: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -278,9 +335,8 @@ enum Command {
         /// The person's words, kept with the statement.
         #[arg(long)]
         words: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -290,9 +346,8 @@ enum Command {
     /// retired bookings and statements; with --booking, one booking and its
     /// sources.
     Status {
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// A booking id: show it with all its sources.
         #[arg(long)]
         booking: Option<String>,
@@ -311,9 +366,8 @@ enum Command {
         /// The person's words for why it is wrong.
         #[arg(long)]
         reason: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -325,9 +379,8 @@ enum Command {
         id: String,
         /// The booking the export confirms.
         other: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -338,9 +391,8 @@ enum Command {
     Restore {
         /// The retired booking's id.
         id: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -357,9 +409,8 @@ enum Command {
         /// becomes one more source of it and nothing new is stored.
         #[arg(long)]
         same_as: Option<String>,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -368,9 +419,8 @@ enum Command {
     Counterparty {
         /// Text matched against payee name and IBAN.
         text: String,
-        /// The SQLite store.
-        #[arg(long)]
-        db: PathBuf,
+        #[command(flatten)]
+        at: StoreAt,
         /// Earliest booking date (YYYY-MM-DD), inclusive.
         #[arg(long, value_name = "YYYY-MM-DD")]
         from: Option<String>,
@@ -795,24 +845,26 @@ fn transaction_json(t: &europenny_bank::Transaction, raw: bool) -> Result<Value>
 
 impl Command {
     /// The store the command reads or writes, if it names one.
-    fn db(&self) -> Option<&Path> {
+    fn db(&self) -> Option<PathBuf> {
         match self {
-            Command::Import { db, .. }
-            | Command::BookingsCheck { db, .. }
-            | Command::BookingsWrite { db, .. }
-            | Command::Recurring { db, .. }
-            | Command::Findings { db, .. }
-            | Command::Answer { db, .. }
-            | Command::Unanswer { db, .. }
-            | Command::CloseAccount { db, .. }
-            | Command::ReopenAccount { db, .. }
-            | Command::Status { db, .. }
-            | Command::Retire { db, .. }
-            | Command::KeepBoth { db, .. }
-            | Command::Restore { db, .. }
-            | Command::AcceptHeld { db, .. }
-            | Command::Counterparty { db, .. } => Some(db),
-            Command::ProfileCheck { db, .. } => db.as_deref(),
+            Command::Import { at, .. }
+            | Command::BookingsCheck { at, .. }
+            | Command::BookingsWrite { at, .. }
+            | Command::Recurring { at, .. }
+            | Command::Findings { at, .. }
+            | Command::Answer { at, .. }
+            | Command::Unanswer { at, .. }
+            | Command::CloseAccount { at, .. }
+            | Command::ReopenAccount { at, .. }
+            | Command::Status { at, .. }
+            | Command::Retire { at, .. }
+            | Command::KeepBoth { at, .. }
+            | Command::Restore { at, .. }
+            | Command::AcceptHeld { at, .. }
+            | Command::Counterparty { at, .. } => at.store().ok(),
+            Command::ProfileCheck { data, db, .. } => {
+                store_of(data.as_deref(), db.as_deref()).ok().flatten()
+            }
             _ => None,
         }
     }
@@ -836,7 +888,7 @@ fn shown_ids(text: &str, db: Option<&Path>) -> String {
 /// Run `cmd`; its output and its error show every booking id in its shown
 /// form. Commands take the full id, the shown form or a unique prefix.
 fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<i32> {
-    let db = cmd.db().map(Path::to_path_buf);
+    let db = cmd.db();
     let mut buf = Vec::new();
     let result = execute_raw(cmd, today, now, &mut buf);
     let text = String::from_utf8_lossy(&buf);
@@ -852,12 +904,12 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::Import {
             csv,
             profile,
-            db,
-            data,
+            at,
             json,
             accept_mismatch,
         } => {
-            let data = data_of(data, Some(&db));
+            let db = at.store()?;
+            let data = at.folder();
             let profile = load_profile(&profile, data.as_deref())?;
             let bytes =
                 std::fs::read(&csv).with_context(|| format!("reading {}", csv.display()))?;
@@ -945,11 +997,12 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::ProfileCheck {
             file,
             profile,
-            db,
             data,
+            db,
             allow_large,
             json,
         } => {
+            let db = store_of(data.as_deref(), db.as_deref())?;
             let data = data_of(data, db.as_deref());
             let profile = load_profile(&profile, data.as_deref())?;
             let bytes =
@@ -1178,12 +1231,12 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         }
         Command::BookingsCheck {
             draft,
-            db,
-            data,
+            at,
             inbox,
             allow_large,
             json,
         } => {
+            let db = at.store()?;
             let parsed = read_statement(&draft)?;
             let store = if db.is_file() {
                 Some(open_existing(&db)?)
@@ -1192,7 +1245,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             };
             // The source checks bookings-write makes before the store, in
             // its words.
-            let (file, sha, refusal) = match data_of(data, Some(&db)) {
+            let (file, sha, refusal) = match at.folder() {
                 Some(d) => match statement_source(&d, &parsed.source) {
                     Err(e) => (parsed.source.clone(), None, Some(format!("source: {e}"))),
                     Ok((rel, sha)) => {
@@ -1232,13 +1285,13 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         }
         Command::BookingsWrite {
             draft,
-            db,
-            data,
+            at,
             inbox,
             json,
         } => {
+            let db = at.store()?;
             let parsed = read_statement(&draft)?;
-            let Some(data) = data_of(data, Some(&db)) else {
+            let Some(data) = at.folder() else {
                 bail!(
                     "give --data: the folder the statement's source {:?} is relative to",
                     parsed.source
@@ -1295,20 +1348,22 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             warn_line(warning, json, out)?;
             Ok(0)
         }
-        Command::Recurring { db, json } => {
+        Command::Recurring { at, json } => {
+            let db = at.store()?;
             let store = open_existing(&db)?;
             let detection = detect_series(&store.transactions(None, None)?);
             print_recurring(&detection, json, out)?;
             Ok(0)
         }
         Command::Findings {
-            db,
+            at,
             as_of,
             include_history,
             all,
             fail_on,
             json,
         } => {
+            let db = at.store()?;
             let as_of = match as_of {
                 Some(s) => parse_date(&s, "--as-of")?,
                 None => today,
@@ -1329,11 +1384,12 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::Answer {
             id,
             state,
-            db,
+            at,
             words,
             as_of,
             json,
         } => {
+            let db = at.store()?;
             let as_of = match as_of {
                 Some(s) => parse_date(&s, "--as-of")?,
                 None => today,
@@ -1377,7 +1433,8 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             }
             Ok(0)
         }
-        Command::Unanswer { id, db } => {
+        Command::Unanswer { id, at } => {
+            let db = at.store()?;
             require_store(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
@@ -1401,9 +1458,10 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             account,
             from,
             words,
-            db,
+            at,
             json,
         } => {
+            let db = at.store()?;
             let from = parse_date(&from, "--from")?;
             require_store(&db)?;
             let journal = journal_lock(&db)?;
@@ -1423,9 +1481,10 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::ReopenAccount {
             account,
             words,
-            db,
+            at,
             json,
         } => {
+            let db = at.store()?;
             require_store(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
@@ -1441,7 +1500,8 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             }));
             closure_out(&c, warnings, json, out)
         }
-        Command::Status { db, booking, json } => {
+        Command::Status { at, booking, json } => {
+            let db = at.store()?;
             let store = open_existing(&db)?;
             if let Some(id) = booking {
                 let Some(d) = store.booking(id.trim())? else {
@@ -1465,9 +1525,10 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::Retire {
             id,
             reason,
-            db,
+            at,
             json,
         } => {
+            let db = at.store()?;
             open_existing(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
@@ -1509,9 +1570,10 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::KeepBoth {
             id,
             other,
-            db,
+            at,
             json,
         } => {
+            let db = at.store()?;
             open_existing(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
@@ -1543,7 +1605,8 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             warn_line(warning, json, out)?;
             Ok(0)
         }
-        Command::Restore { id, db, json } => {
+        Command::Restore { id, at, json } => {
+            let db = at.store()?;
             open_existing(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
@@ -1577,9 +1640,10 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         Command::AcceptHeld {
             id,
             same_as,
-            db,
+            at,
             json,
         } => {
+            let db = at.store()?;
             open_existing(&db)?;
             let journal = journal_lock(&db)?;
             let mut warnings = Vec::new();
@@ -1624,13 +1688,14 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
         }
         Command::Counterparty {
             text,
-            db,
+            at,
             from,
             to,
             in_purpose,
             raw,
             json,
         } => {
+            let db = at.store()?;
             let query = CounterpartyQuery {
                 text,
                 from: from
@@ -2248,6 +2313,78 @@ mod tests {
     /// under the write lock with a `bank_migrate` run log line.
     /// The statement commands stay, and their help says they are not yet
     /// offered to sessions.
+    #[test]
+    fn the_data_folder_names_the_store() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        let d = data.to_str().unwrap();
+        let a = fixtures().join("musterbank-west-2025-10-to-2026-08.csv");
+        exec(&[
+            "import",
+            a.to_str().unwrap(),
+            "--profile",
+            west().as_str(),
+            "--data",
+            d,
+        ]);
+        // The store at its standard place, read from --data alone.
+        assert!(data.join("_europenny/europenny.db").is_file());
+        assert!(exec(&["status", "--data", d]).contains("bookings"));
+        assert!(exec(&["findings", "--data", d]).starts_with("Findings as of"));
+        assert!(exec(&["recurring", "--data", d]).contains("recurring series"));
+        // The store and the folder as pure decisions on the paths.
+        let p = Path::new("p");
+        let standard = p.join("_europenny").join("europenny.db");
+        assert_eq!(store_of(Some(p), None).unwrap(), Some(standard.clone()));
+        assert_eq!(
+            store_of(None, Some(Path::new("x.db"))).unwrap(),
+            Some(PathBuf::from("x.db"))
+        );
+        assert_eq!(store_of(None, None).unwrap(), None);
+        // Both: only when --db is the data folder's own store.
+        let e = store_of(Some(p), Some(Path::new("x.db")))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("is not the bank store of the data folder"),
+            "{e}"
+        );
+        assert_eq!(
+            store_of(Some(p), Some(&standard)).unwrap(),
+            Some(standard.clone())
+        );
+        assert!(store_of(Some(p), Some(Path::new("./p/_europenny/europenny.db"))).is_ok());
+        assert!(same_path(Path::new("a/b"), Path::new("./a/b")));
+        assert!(!same_path(Path::new("a/b"), Path::new("a/c")));
+        assert_eq!(same_path(Path::new("A/b"), Path::new("a/b")), cfg!(windows));
+        // On the command line: refused before anything is read or written.
+        let other = tmp.path().join("other.db");
+        let e = exec_err(&["status", "--data", d, "--db", other.to_str().unwrap()]);
+        assert!(
+            e.contains("is not the bank store of the data folder"),
+            "{e}"
+        );
+        assert!(!other.exists());
+        // One of the two is needed; --db stays out of the help.
+        let parse = |v: &[&str]| {
+            BankArgs::try_parse_from(std::iter::once("europenny bank").chain(v.iter().copied()))
+        };
+        assert!(parse(&["findings"]).is_err());
+        assert!(parse(&["findings", "--db", "s.db"]).is_ok());
+        use clap::CommandFactory;
+        let mut cmd = BankArgs::command();
+        for name in ["import", "findings", "status", "answer", "profile-check"] {
+            let help = cmd
+                .find_subcommand_mut(name)
+                .unwrap()
+                .render_long_help()
+                .to_string();
+            assert!(help.contains("--data"), "{name}: {help}");
+            assert!(!help.contains("--db"), "{name}: {help}");
+        }
+    }
+
     #[test]
     fn the_held_back_commands_say_so_in_their_help() {
         use clap::CommandFactory;

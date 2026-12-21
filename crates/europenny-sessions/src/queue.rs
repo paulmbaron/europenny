@@ -329,34 +329,73 @@ pub fn link_on_the_way(path: &str, roots: &[String]) -> Option<String> {
 /// temporary name and renamed into place, so a sweep never sees it half
 /// written and nothing existing is ever written. Takes no lock and reads
 /// no transcript (only its size and time, and only below a configured
-/// root: another path is recorded as refused and never looked at). With
+/// root, or below a root learned from the hooks when none is configured:
+/// another path is recorded as refused, with the fix, and never looked
+/// at). A missing data folder is made when its parent exists. With
 /// `own` (the reading run's variable is set) the session is registered as
 /// the reading run's own. The spool file written.
 pub fn mark(data_dir: &Path, input: &[u8], now: &str, own: bool) -> Result<PathBuf, SessionError> {
-    mark_start(data_dir, input, now, own).map(|(p, _)| p)
+    mark_start(data_dir, input, now, own).map(|m| m.spool)
 }
 
-/// [`mark`], and the line a starting session is told ([`start_line`]):
-/// none when the transcript was refused.
+/// What [`mark_start`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MarkStart {
+    /// The spool file written.
+    pub spool: PathBuf,
+    /// The line a starting session is told ([`start_line`]).
+    pub line: Option<String>,
+    /// True when the data folder was made by this call.
+    pub made: bool,
+}
+
+/// [`mark`], with the line a starting session is told and whether the
+/// data folder was made just now.
 pub fn mark_start(
     data_dir: &Path,
     input: &[u8],
     now: &str,
     own: bool,
-) -> Result<(PathBuf, Option<String>), SessionError> {
+) -> Result<MarkStart, SessionError> {
     let mut m = parse_hook_input(input, now).map_err(SessionError::refused)?;
-    if !data_dir.is_dir() {
-        return Err(SessionError::DataNotFound(europenny_intake::shown(
-            data_dir,
-        )));
-    }
+    // A data folder that does not exist yet is made (its parent must
+    // exist), with its _europenny folder: the first chat sets it up.
+    let made = crate::setup::ensure_data_dir(data_dir)?;
     m.own = own;
+    let mut note = None;
     if !own {
-        match sessions_config(data_dir) {
-            Ok(c) if below_root(&m.transcript, &c.roots) => {
-                if let Some(l) = link_on_the_way(&m.transcript, &c.roots) {
-                    m.refused = Some(format!(
-                        "the transcript path passes through a link ({l}), which may lead outside the transcript root; it is not read"
+        // The roots: the configured ones, else the ones learned from the
+        // hooks, this one included.
+        let roots = match configured_sessions(data_dir) {
+            Err(e) => Err(crate::setup::refusal(
+                &format!("the settings cannot be read ({e})"),
+                "correct [sessions] in _europenny/europenny.toml in the data folder",
+            )),
+            Ok(c) if !c.roots.is_empty() => {
+                if below_root(&m.transcript, &c.roots) {
+                    Ok(c.roots)
+                } else {
+                    Err(crate::setup::refusal(
+                        "the transcript is not below a root named in [sessions] roots of _europenny/europenny.toml",
+                        "add the folder that holds this chat's project folder to those roots",
+                    ))
+                }
+            }
+            Ok(_) => {
+                let h = crate::setup::learn_from_hook(data_dir, &m.transcript, &m.session_id, now);
+                note = h.note;
+                h.roots
+            }
+        };
+        match roots {
+            Err(why) => m.refused = Some(why),
+            Ok(roots) => {
+                if let Some(l) = link_on_the_way(&m.transcript, &roots) {
+                    m.refused = Some(crate::setup::refusal(
+                        &format!(
+                            "the transcript path passes through a link ({l}), which may lead outside the transcript root, so it is not read"
+                        ),
+                        "name the folder the link leads to in [sessions] roots of _europenny/europenny.toml in the data folder",
                     ));
                 } else if let Some(s) = stat(Path::new(&m.transcript)) {
                     m.size = Some(s.size);
@@ -364,41 +403,70 @@ pub fn mark_start(
                     m.stamp = Some(s.stamp);
                 }
             }
-            Ok(c) if c.roots.is_empty() => {
-                m.refused = Some(
-                    "no transcript root is configured ([sessions] roots in _europenny/europenny.toml); the transcript is not read".into(),
-                );
-            }
-            Ok(_) => {
-                m.refused = Some(
-                    "the transcript path is not below a configured transcript root; it is not read"
-                        .into(),
-                );
-            }
-            Err(e) => {
-                m.refused = Some(format!(
-                    "the settings cannot be read ({e}); the transcript is not read"
-                ));
-            }
         }
     }
     let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR, SPOOL_DIR])
         .map_err(SessionError::refused)?;
     let bytes = serde_json::to_vec(&m).map_err(|e| SessionError::refused(e.to_string()))?;
-    let path = write_new(&dir, &m.session_id, &bytes)?;
-    Ok((path, start_line(&m, own)))
+    let spool = write_new(&dir, &m.session_id, &bytes)?;
+    Ok(MarkStart {
+        spool,
+        line: start_line(&m, own, note.as_deref()),
+        made,
+    })
 }
 
-/// The one line `session mark` prints for a session that starts (hook event
-/// `SessionStart`), so the running session knows its own id; `None` for
-/// every other event and under the reading run's variable (`own`).
-pub fn start_line(m: &SpoolMark, own: bool) -> Option<String> {
-    (!own && m.refused.is_none() && m.event.as_deref() == Some("SessionStart")).then(|| {
-        format!(
+/// The one line `session mark` prints for a session that starts (hook
+/// event `SessionStart`): its own id, or that it is not registered, why,
+/// and the fix; `note` (a learned-roots file set aside) is added. `None`
+/// for every other event and under the reading run's variable (`own`).
+pub fn start_line(m: &SpoolMark, own: bool, note: Option<&str>) -> Option<String> {
+    if own || m.event.as_deref() != Some("SessionStart") {
+        return None;
+    }
+    let mut line = match &m.refused {
+        None => format!(
             "europenny: this chat is session {}; record what the person decides with session_note (session_guide).",
             m.session_id
-        )
-    })
+        ),
+        Some(why) => format!(
+            "europenny: this chat (session {}) is not registered, so what is decided here is not collected: {why}.",
+            m.session_id
+        ),
+    };
+    if let Some(n) = note {
+        line.push_str(&format!(" Note: {n}."));
+    }
+    Some(europenny_facts::one_line(&line))
+}
+
+/// The line for a starting session whose registration failed outright
+/// (`why`: the data folder cannot be made or written, or the hook input
+/// is not understood), with the fix; `None` unless the input names the
+/// event `SessionStart`. A pure decision on the bytes.
+pub fn start_refusal(input: &[u8], why: &str, own: bool) -> Option<String> {
+    if own {
+        return None;
+    }
+    let v: serde_json::Value = serde_json::from_slice(input).ok()?;
+    if v.get("hook_event_name").and_then(serde_json::Value::as_str) != Some("SessionStart") {
+        return None;
+    }
+    let id = v
+        .get("session_id")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| session_id_problem(s).is_none());
+    let fix = if parse_hook_input(input, "").is_err() {
+        "update europenny: this Claude Code sends hook input it does not read"
+    } else {
+        "set the data folder of the europenny plugin to a folder that exists, or one whose parent exists, and that can be written"
+    };
+    let who = id.map_or("this chat".to_string(), |i| {
+        format!("this chat (session {i})")
+    });
+    Some(europenny_facts::one_line(&format!(
+        "europenny: {who} is not registered, so what is decided here is not collected: {why}; to fix it, {fix}."
+    )))
 }
 
 /// The prefix of a spool file still being written.
@@ -1065,7 +1133,7 @@ impl Coverage {
         let mut out = Vec::new();
         if self.registered == 0 && self.waiting == 0 {
             out.push(if self.roots == 0 {
-                "sessions: no session is registered: no hook has reported and no transcript root is configured, so decisions from chats are not being collected".to_string()
+                "sessions: no session is registered: no hook has reported and no transcript root is configured or learned, so decisions from chats are not being collected (the europenny plugin registers every chat)".to_string()
             } else {
                 format!(
                     "sessions: no session is registered yet; {} transcript root(s) configured, run europenny session sweep",
@@ -1241,6 +1309,14 @@ pub struct SessionsConfig {
     /// absent.
     #[serde(default)]
     pub archive: Option<bool>,
+    /// True when `roots` is not configured and holds the roots the tool
+    /// learned from the hooks ([`crate::setup::learned_roots`]).
+    #[serde(skip)]
+    pub learned: bool,
+    /// With `learned`: when each root was learned, in the order of
+    /// `roots`. The sweep lists no older transcript from it.
+    #[serde(skip)]
+    pub learned_since: Vec<String>,
 }
 
 impl SessionsConfig {
@@ -1251,8 +1327,33 @@ impl SessionsConfig {
 }
 
 /// Read `[sessions]` of `<data>/_europenny/europenny.toml`; missing means
-/// no roots. A file that does not parse is refused with the reason.
+/// no roots. A file that does not parse is refused with the reason. When
+/// no root is configured, the roots the tool learned from the hooks are
+/// the roots (`learned` set, with their times); a configured `roots`
+/// always wins.
 pub fn sessions_config(data_dir: &Path) -> Result<SessionsConfig, SessionError> {
+    let mut c = configured_sessions(data_dir)?;
+    if c.roots.is_empty() {
+        let learned = crate::setup::learned_roots(data_dir);
+        if !learned.is_empty() {
+            c.learned = true;
+            c.learned_since = learned.iter().map(|l| l.learned.clone()).collect();
+            c.roots = learned.into_iter().map(|l| l.root).collect();
+        }
+    }
+    Ok(c)
+}
+
+/// True when a transcript modified at `modified` (from [`stat_of`]) is
+/// listed from a root learned at `learned`: modified in the same second or
+/// later. A transcript without a time is not listed. A pure decision.
+pub fn after_learned(modified: Option<&str>, learned: &str) -> bool {
+    let second = |t: &str| t.get(..19).unwrap_or(t).to_string();
+    modified.is_some_and(|m| second(m) >= second(learned))
+}
+
+/// `[sessions]` as the person's file states it, nothing learned.
+fn configured_sessions(data_dir: &Path) -> Result<SessionsConfig, SessionError> {
     #[derive(Deserialize)]
     struct File {
         #[serde(default)]
@@ -1289,6 +1390,9 @@ pub struct SweepReport {
     pub listed: usize,
     /// Files in the roots whose name is not a session id.
     pub skipped_names: usize,
+    /// Transcripts in a learned root older than the time it was learned
+    /// and not in the queue: left out (no backfill of past chats).
+    pub before_learned: usize,
     /// Roots that could not be listed, with the reason.
     pub warnings: Vec<String>,
     /// Queue lines that do not parse (kept), spool files that are not marks
@@ -1344,6 +1448,12 @@ impl SweepReport {
             ));
         }
         s.push_str(&self.archive.render_text(self.dry_run));
+        if self.before_learned > 0 {
+            s.push_str(&format!(
+                "  {} older transcripts in the learned roots were left out; name a root in [sessions] roots of _europenny/europenny.toml to read its past chats too\n",
+                self.before_learned
+            ));
+        }
         if self.skipped_names > 0 {
             s.push_str(&format!(
                 "  {} files in the roots have no session id as their name and were left out\n",
@@ -1466,10 +1576,15 @@ fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> 
 /// move. A transcript whose attributes say it is not stored on this
 /// machine is not probed. The caller checks [`RUN_ENV`].
 pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, SessionError> {
-    if !data_dir.is_dir() {
-        return Err(SessionError::DataNotFound(europenny_intake::shown(
-            data_dir,
-        )));
+    if dry_run {
+        if !data_dir.is_dir() {
+            return Err(SessionError::DataNotFound(europenny_intake::shown(
+                data_dir,
+            )));
+        }
+    } else {
+        // The first sweep of a new data folder sets it up.
+        crate::setup::ensure_data_dir(data_dir)?;
     }
     let cfg = sessions_config(data_dir)?;
     let lock = if dry_run {
@@ -1489,8 +1604,18 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
     };
     let before = l.queue.entries.clone();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for root in &cfg.roots {
+    for (k, root) in cfg.roots.iter().enumerate() {
+        // A learned root gives its chats from the time it was learned on;
+        // a chat the hooks registered is always taken.
+        let since = cfg.learned_since.get(k).filter(|_| cfg.learned);
         for (id, path, st) in list_root(root, &mut rep) {
+            if let Some(since) = since
+                && !after_learned(st.modified.as_deref(), since)
+                && !l.queue.entries.iter().any(|e| e.session_id == id)
+            {
+                rep.before_learned += 1;
+                continue;
+            }
             rep.listed += 1;
             seen.insert(id.clone());
             let shown = path.to_string_lossy().into_owned();
@@ -1705,16 +1830,19 @@ mod tests {
         let m = parse_hook_input(ok.to_string().as_bytes(), "T").unwrap();
         assert_eq!(m.session_id, "s1");
         assert_eq!(m.event.as_deref(), Some("SessionEnd"));
-        assert!(start_line(&m, false).is_none(), "only at the start");
+        assert!(start_line(&m, false, None).is_none(), "only at the start");
         let start = serde_json::json!({"session_id": "s1", "transcript_path": p, "hook_event_name": "SessionStart"});
         let ms = parse_hook_input(start.to_string().as_bytes(), "T").unwrap();
         assert_eq!(
-            start_line(&ms, false).as_deref(),
+            start_line(&ms, false, None).as_deref(),
             Some(
                 "europenny: this chat is session s1; record what the person decides with session_note (session_guide)."
             )
         );
-        assert!(start_line(&ms, true).is_none(), "not in a reading run");
+        assert!(
+            start_line(&ms, true, None).is_none(),
+            "not in a reading run"
+        );
         assert_eq!(m.marked, "T");
         for bad in [
             "".to_string(),
@@ -1901,8 +2029,150 @@ mod tests {
         assert!(v.gone().is_empty());
         // Nothing was written but the spool.
         assert!(!data.join(QUEUE_FILE).exists());
-        assert!(mark(&tmp.path().join("missing"), input.as_bytes(), "T", false).is_err());
+        // A data folder is made only where its parent exists.
+        assert!(
+            mark(
+                &tmp.path().join("missing/deeper"),
+                input.as_bytes(),
+                "T",
+                false
+            )
+            .is_err()
+        );
+        assert!(!tmp.path().join("missing").exists());
         assert!(mark(&data, b"{", "T", false).is_err());
+    }
+
+    /// Without a configured root, the hooks' transcript paths name the
+    /// roots: remembered in the tool's own file with the time each was
+    /// learned, listed by the sweep only from that time on, and a
+    /// configured root wins over them.
+    #[test]
+    fn the_hooks_teach_the_transcript_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        // A data folder that does not exist yet.
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(tmp.path().join("claude/projects/p")).unwrap();
+        let t = abs(tmp.path(), "claude/projects/p/s1.jsonl");
+        std::fs::write(&t, "x").unwrap();
+        // An older chat in the same root, which no hook reported.
+        std::fs::write(abs(tmp.path(), "claude/projects/p/old.jsonl"), "o").unwrap();
+        let start = serde_json::json!({"session_id": "s1", "transcript_path": t, "hook_event_name": "SessionStart"}).to_string();
+        // Learned "in the future", so every file there counts as older.
+        let later = "2999-01-01T00:00:00.000Z";
+        let m = mark_start(&data, start.as_bytes(), later, false).unwrap();
+        assert!(m.made, "the data folder was made by this call");
+        assert!(m.line.is_some_and(|l| l.contains("session s1")));
+        let root = abs(tmp.path(), "claude/projects");
+        let learned = crate::setup::learned_roots(&data);
+        assert_eq!(learned.len(), 1);
+        assert_eq!(
+            (learned[0].root.as_str(), learned[0].learned.as_str()),
+            (root.as_str(), later)
+        );
+        // The person's settings file is not written.
+        assert!(!data.join("_europenny/europenny.toml").exists());
+        let c = sessions_config(&data).unwrap();
+        assert!(c.learned && c.roots == [root.clone()] && c.learned_since == [later]);
+        let v = queue_view(&data).unwrap();
+        assert_eq!(v.find("s1").unwrap().size, Some(1));
+        // The sweep takes the chat the hook registered, not the older one.
+        let rep = sweep(&data, "2026-12-21T08:01:00.000Z", false).unwrap();
+        assert_eq!((rep.listed, rep.before_learned), (1, 1));
+        assert!(
+            rep.render_text()
+                .contains("1 older transcripts in the learned roots were left out")
+        );
+        assert!(queue_view(&data).unwrap().find("old").is_none());
+        // A chat under a second root adds that root.
+        std::fs::create_dir_all(tmp.path().join("other/projects/q")).unwrap();
+        let o = abs(tmp.path(), "other/projects/q/s3.jsonl");
+        std::fs::write(&o, "z").unwrap();
+        let input = serde_json::json!({"session_id": "s3", "transcript_path": o, "hook_event_name": "SessionStart"}).to_string();
+        let m = mark_start(&data, input.as_bytes(), "2000-01-01T00:00:00.000Z", false).unwrap();
+        assert!(!m.made);
+        assert!(m.line.unwrap().contains("this chat is session s3"));
+        assert_eq!(sessions_config(&data).unwrap().roots.len(), 2);
+        let r = queue_view(&data).unwrap().find("s3").unwrap().clone();
+        assert_eq!(r.state, State::New);
+        // A path without the shape teaches nothing; the start line says
+        // why and what fixes it.
+        let other = tmp.path().join("fresh");
+        let bad = abs(tmp.path(), "claude/projects/p/x.jsonl");
+        let input = serde_json::json!({"session_id": "s4", "transcript_path": bad, "hook_event_name": "SessionStart"}).to_string();
+        let m = mark_start(&other, input.as_bytes(), "2026-12-21T08:03:00.000Z", false).unwrap();
+        let line = m.line.unwrap();
+        assert!(
+            line.starts_with("europenny: this chat (session s4) is not registered")
+                && line.contains("not named after the session")
+                && line.contains("to fix it, name the folder"),
+            "{line}"
+        );
+        assert!(!line.contains('\n'));
+        assert!(crate::setup::learned_roots(&other).is_empty());
+        let r = queue_view(&other).unwrap().find("s4").unwrap().clone();
+        assert!(r.reason.unwrap().contains("not named after the session"));
+        // A configured root wins over the learned ones and is listed whole.
+        std::fs::write(
+            data.join("_europenny/europenny.toml"),
+            format!("[sessions]\nroots = [\"{}\"]\n", root.replace('\\', "/")),
+        )
+        .unwrap();
+        let c = sessions_config(&data).unwrap();
+        assert!(!c.learned && c.roots.len() == 1 && c.learned_since.is_empty());
+        let rep = sweep(&data, "2026-12-21T08:04:00.000Z", false).unwrap();
+        assert_eq!((rep.listed, rep.before_learned), (2, 0));
+        // Outside the configured roots: refused, the fix named.
+        let input = serde_json::json!({"session_id": "s5", "transcript_path": abs(tmp.path(), "other/projects/q/s5.jsonl"), "hook_event_name": "SessionStart"}).to_string();
+        let line = mark_start(&data, input.as_bytes(), "T", false)
+            .unwrap()
+            .line
+            .unwrap();
+        assert!(
+            line.contains("not below a root named in [sessions] roots")
+                && line.contains("to fix it, add"),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn learned_time_and_failed_starts_are_decided_on_strings() {
+        assert!(after_learned(
+            Some("2026-12-21T08:00:00Z"),
+            "2026-12-21T08:00:00.500Z"
+        ));
+        assert!(after_learned(
+            Some("2026-12-21T09:00:00Z"),
+            "2026-12-21T08:00:00.000Z"
+        ));
+        assert!(!after_learned(
+            Some("2026-12-21T07:59:59Z"),
+            "2026-12-21T08:00:00.000Z"
+        ));
+        assert!(!after_learned(None, "2026-12-21T08:00:00.000Z"));
+        let p = if cfg!(windows) {
+            "C:\\x\\projects\\p\\s1.jsonl"
+        } else {
+            "/x/projects/p/s1.jsonl"
+        };
+        let start = serde_json::json!({"session_id": "s1", "transcript_path": p, "hook_event_name": "SessionStart"}).to_string();
+        let line = start_refusal(start.as_bytes(), "the data folder is a file", false).unwrap();
+        assert!(
+            line.starts_with("europenny: this chat (session s1) is not registered")
+                && line.contains("the data folder is a file; to fix it, set the data folder"),
+            "{line}"
+        );
+        assert!(start_refusal(start.as_bytes(), "x", true).is_none());
+        let end = start.replace("SessionStart", "SessionEnd");
+        assert!(start_refusal(end.as_bytes(), "x", false).is_none());
+        let odd = serde_json::json!({"hook_event_name": "SessionStart"}).to_string();
+        let line = start_refusal(odd.as_bytes(), "no session_id", false).unwrap();
+        assert!(
+            line.starts_with("europenny: this chat is not registered")
+                && line.contains("update europenny"),
+            "{line}"
+        );
+        assert!(start_refusal(b"not json", "x", false).is_none());
     }
 
     /// Item 8: a transcript path is accepted only below a configured root,
@@ -1959,7 +2229,7 @@ mod tests {
         assert_eq!(
             none.lines(),
             [
-                "sessions: no session is registered: no hook has reported and no transcript root is configured, so decisions from chats are not being collected"
+                "sessions: no session is registered: no hook has reported and no transcript root is configured or learned, so decisions from chats are not being collected (the europenny plugin registers every chat)"
             ]
         );
         let roots = Coverage {

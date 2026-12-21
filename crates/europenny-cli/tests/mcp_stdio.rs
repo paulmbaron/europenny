@@ -496,10 +496,69 @@ fn missing_data_folder_is_reported_by_every_tool() {
     let out = s.child.wait_with_output().expect("wait");
     assert!(out.status.success(), "{:?}", out.status);
     // The warning went to stderr; stdout carried only protocol lines.
-    assert!(String::from_utf8_lossy(&out.stderr).contains("data folder not found"));
+    // A relative path is never made: it would land wherever the client
+    // started the server.
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("is not ready") && err.contains("not an absolute path"),
+        "{err}"
+    );
+    assert!(!Path::new("no/such/folder").exists());
     for line in &s.seen {
         let v: Value =
             serde_json::from_str(line).unwrap_or_else(|e| panic!("not JSON ({e}): {line}"));
         assert_eq!(v["jsonrpc"], "2.0", "{line}");
     }
+}
+
+/// A data folder named for the first time (the plugin's question answered
+/// with a new folder) is made with its _europenny folder, and the tools
+/// answer from it without an error.
+#[test]
+fn a_new_data_folder_is_set_up_and_answers() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("papers");
+    let db = data.join("_europenny/europenny.db");
+    let mut s = Session::start(&data, &db);
+    s.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    assert!(data.join("_europenny").is_dir());
+    let (text, err) = s.call(2, "overview", json!({}));
+    assert!(!err && text.contains("nothing is recorded yet"), "{text}");
+    // Said, so that a mistyped path is noticed.
+    assert!(text.contains("was created just now"), "{text}");
+    drop(s.stdin.take());
+    let out = s.child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The read-only profile writes nothing: a missing data folder stays
+/// missing and every tool answers that it does not exist.
+#[test]
+fn the_read_only_profile_makes_no_data_folder() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("papers");
+    let db = data.join("_europenny/europenny.db");
+    let mut s = Session::start_with(&data, &db, &["--profile", "read-only"]);
+    s.request(
+        1,
+        "initialize",
+        json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+    );
+    s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    let (text, err) = s.call(2, "overview", json!({}));
+    assert!(err && text.contains("data folder not found"), "{text}");
+    drop(s.stdin.take());
+    let out = s.child.wait_with_output().expect("wait");
+    assert!(out.status.success(), "{:?}", out.status);
+    assert!(!data.exists());
 }

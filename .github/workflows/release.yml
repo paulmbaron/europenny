@@ -1,0 +1,132 @@
+name: Release
+
+# A pushed tag v* builds the europenny binary for four targets, packs each
+# with LICENSE, writes SHA256SUMS and attaches all of it to a GitHub release
+# of the tag. Only actions/checkout and actions/upload-artifact and
+# download-artifact are used; the release is made with the gh CLI and the
+# workflow's own token, which may write only in the release job. The
+# release is made as a draft and published only after every file is
+# uploaded, so a failed upload never leaves a half release public.
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  build:
+    name: ${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          # The oldest supported runner: the binary links against its
+          # glibc and so runs on older systems too.
+          - os: ubuntu-22.04
+            target: x86_64-unknown-linux-gnu
+          - os: macos-latest
+            target: aarch64-apple-darwin
+          - os: macos-latest
+            target: x86_64-apple-darwin
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Stable Rust for ${{ matrix.target }}
+        shell: bash
+        run: |
+          rustup toolchain install stable --profile minimal --target ${{ matrix.target }}
+          rustup default stable
+          rustc --version
+
+      - name: Build
+        shell: bash
+        run: cargo build --release --locked -p europenny-cli --target ${{ matrix.target }}
+
+      # The tag names the version the binary reports (the workspace
+      # version). The x86_64 macOS binary is built on an arm64 runner and
+      # not run here.
+      - name: Tag and version agree
+        if: matrix.target != 'x86_64-apple-darwin'
+        shell: bash
+        run: |
+          want="europenny ${GITHUB_REF_NAME#v}"
+          got="$(target/${{ matrix.target }}/release/europenny --version)"
+          echo "tag: $want, binary: $got"
+          test "$got" = "$want"
+
+      - name: Pack (tar.gz)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          name="europenny-${GITHUB_REF_NAME}-${{ matrix.target }}"
+          mkdir -p "dist/$name"
+          cp "target/${{ matrix.target }}/release/europenny" LICENSE "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+
+      - name: Pack (zip)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $name = "europenny-$env:GITHUB_REF_NAME-${{ matrix.target }}"
+          New-Item -ItemType Directory -Force "dist/$name" | Out-Null
+          Copy-Item "target/${{ matrix.target }}/release/europenny.exe", "LICENSE" "dist/$name/"
+          Compress-Archive -Path "dist/$name" -DestinationPath "dist/$name.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: europenny-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Checksums
+        shell: bash
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz *.zip > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Draft release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "europenny $GITHUB_REF_NAME" \
+            --generate-notes \
+            --verify-tag \
+            --draft
+
+      - name: Upload the files
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$GITHUB_REF_NAME" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+
+      - name: Publish
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

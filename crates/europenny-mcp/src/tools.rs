@@ -1072,9 +1072,34 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
     });
     // The data folder must exist before the index is walked.
     let index = facts.is_ok().then(|| index_summary(ctx, &indexed));
+    // A new data folder: say so, and how a session starts. The one test the
+    // start brief uses too; a part that could not be read is not empty.
+    let projects = europenny_sessions::list_projects(&ctx.settings.data_dir, false);
+    let held = crate::brief::Holdings {
+        sheets: facts
+            .as_ref()
+            .map_or(0, |f| f["sheets"].as_u64().unwrap_or(0) as usize),
+        entries: view.index.entries().len(),
+        projects: projects.as_ref().map_or(0, |l| l.projects.len()),
+        bank_store: bank.as_ref().is_ok_and(|b| b["state"] != "no_store"),
+        incomplete: facts.is_err()
+            || facts
+                .as_ref()
+                .is_ok_and(|f| f["load_state"] == json!(europenny_facts::LoadState::NoneReadable))
+            || view.not_read
+            || bank.is_err()
+            || projects.is_err(),
+    };
+    let nothing_recorded = held.nothing_recorded();
+    let created = ctx
+        .settings
+        .created_now
+        .then(|| crate::brief::created_line(&europenny_intake::shown(&ctx.settings.data_dir)));
     if format == Format::Json {
         let side = |r: Result<Value, String>| r.unwrap_or_else(|e| json!({"error": e}));
         return to_json(&json!({
+            "nothing_recorded": nothing_recorded,
+            "created_just_now": ctx.settings.created_now,
             "as_of": as_of,
             "facts": side(facts),
             "index": index,
@@ -1084,6 +1109,18 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
         }));
     }
     let mut out: Vec<OvLine> = vec![OvLine::keep(format!("as of {as_of}"))];
+    if let Some(c) = created {
+        out.push(OvLine::keep(
+            c.trim_start_matches("europenny: ").to_string(),
+        ));
+    }
+    if nothing_recorded {
+        out.push(OvLine::keep(
+            crate::brief::NOTHING_RECORDED
+                .trim_start_matches("europenny: ")
+                .to_string(),
+        ));
+    }
     match facts {
         Err(e) => out.push(OvLine::keep(format!("facts: {}", short(&e, LONG_LINE)))),
         Ok(f) => {

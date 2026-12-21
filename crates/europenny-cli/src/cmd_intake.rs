@@ -35,8 +35,9 @@ struct Common {
     /// The data folder
     #[arg(long)]
     data: PathBuf,
-    /// The bank store; default <data>/_europenny/europenny.db. A missing store is fine.
-    #[arg(long)]
+    /// Another bank store instead of <data>/_europenny/europenny.db (a
+    /// missing store is fine); left out of the help.
+    #[arg(long, value_name = "STORE", hide = true)]
     db: Option<PathBuf>,
     /// Name of the inbox folder inside the data folder
     #[arg(long, default_value = "eingang")]

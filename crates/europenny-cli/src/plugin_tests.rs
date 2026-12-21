@@ -1,0 +1,216 @@
+//! The Claude Code plugin in `plugin/` and the marketplace file at the
+//! repository root must name what this binary has: the subcommands and
+//! flags its hooks and its MCP server run, in exec form only (no shell),
+//! the workspace version, and in the skill only tools the full profile
+//! offers. A rename in the code fails here, not in a person's chat.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+
+use serde_json::Value;
+
+fn repo() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn json(rel: &str) -> Value {
+    let text = std::fs::read_to_string(repo().join(rel)).unwrap_or_else(|e| panic!("{rel}: {e}"));
+    serde_json::from_str(&text).unwrap_or_else(|e| panic!("{rel} is not JSON: {e}"))
+}
+
+/// The user config keys the plugin declares.
+fn declared_keys() -> BTreeSet<String> {
+    json("plugin/.claude-plugin/plugin.json")["userConfig"]
+        .as_object()
+        .map(|o| o.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+/// An argument list as the binary sees it: every `${user_config.KEY}`
+/// must name a declared key and is replaced by a sample value.
+fn substituted(args: &Value, keys: &BTreeSet<String>) -> Vec<String> {
+    args.as_array()
+        .expect("args is an array")
+        .iter()
+        .map(|a| {
+            let a = a.as_str().expect("each argument is a string");
+            if let Some(key) = a
+                .strip_prefix("${user_config.")
+                .and_then(|r| r.strip_suffix('}'))
+            {
+                assert!(keys.contains(key), "{a} names no declared userConfig key");
+                return "/model/data".to_string();
+            }
+            assert!(!a.contains("${"), "{a}: an unknown placeholder");
+            a.to_string()
+        })
+        .collect()
+}
+
+/// Whether `europenny <args>` is a command line the binary takes.
+fn check_command(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("session") => crate::cmd_session::parses(&args[1..]),
+        Some("mcp") => crate::cmd_mcp::parses(&args[1..]),
+        other => Err(format!("{other:?} is not a command the plugin may run")),
+    }
+}
+
+#[test]
+fn the_marketplace_lists_the_plugin_folder() {
+    let m = json(".claude-plugin/marketplace.json");
+    assert_eq!(m["name"], "europenny");
+    assert!(m["owner"]["name"].is_string());
+    let plugins = m["plugins"].as_array().expect("plugins");
+    assert_eq!(plugins.len(), 1);
+    assert_eq!(plugins[0]["name"], "europenny");
+    assert_eq!(plugins[0]["source"], "./plugin");
+    assert!(repo().join("plugin/.claude-plugin/plugin.json").is_file());
+}
+
+#[test]
+fn the_manifest_carries_the_workspace_version_and_asks_one_question() {
+    let p = json("plugin/.claude-plugin/plugin.json");
+    assert_eq!(p["name"], "europenny");
+    assert_eq!(p["version"], env!("CARGO_PKG_VERSION"));
+    let config = p["userConfig"].as_object().expect("userConfig");
+    assert_eq!(config.len(), 1, "one question: the data folder");
+    let d = &config["data_dir"];
+    assert_eq!(d["type"], "directory");
+    assert_eq!(d["required"], true);
+    assert!(d["title"].is_string() && d["description"].is_string());
+}
+
+#[test]
+fn the_mcp_server_runs_a_command_this_binary_has() {
+    let keys = declared_keys();
+    let m = json("plugin/.mcp.json");
+    let servers = m["mcpServers"].as_object().expect("mcpServers");
+    assert_eq!(servers.len(), 1);
+    let s = &servers["europenny"];
+    assert_eq!(s["command"], "europenny", "the binary by its bare name");
+    let args = substituted(&s["args"], &keys);
+    assert_eq!(args[..2], ["mcp", "serve"]);
+    check_command(&args).unwrap();
+}
+
+#[test]
+fn every_hook_runs_a_command_this_binary_has_in_exec_form() {
+    let keys = declared_keys();
+    let h = json("plugin/hooks/hooks.json");
+    let events = h["hooks"].as_object().expect("a top-level hooks key");
+    let mut seen = BTreeSet::new();
+    for (event, groups) in events {
+        for group in groups.as_array().expect("matcher groups") {
+            for hook in group["hooks"].as_array().expect("hooks") {
+                assert_eq!(hook["type"], "command", "{event}");
+                assert_eq!(hook["command"], "europenny", "{event}: the bare binary");
+                assert!(hook.get("shell").is_none(), "{event}: no shell");
+                assert!(hook["args"].is_array(), "{event}: exec form needs args");
+                assert!(hook["timeout"].as_u64().is_some(), "{event}: a timeout");
+                let args = substituted(&hook["args"], &keys);
+                check_command(&args).unwrap_or_else(|e| panic!("{event}: {e}"));
+                seen.insert(format!("{event} {}", args[1]));
+            }
+        }
+    }
+    let want: BTreeSet<String> = [
+        "SessionStart mark",
+        "SessionStart sweep",
+        "PreCompact mark",
+        "SessionEnd mark",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    assert_eq!(seen, want);
+}
+
+/// The hooks print only what the chat should read: the sweep is quiet,
+/// and the manual hooks block in docs/SETUP.md is the plugin's, with
+/// `<folder>` in place of the plugin's data folder.
+#[test]
+fn the_sweep_hook_is_quiet_and_the_manual_block_matches() {
+    let h = json("plugin/hooks/hooks.json");
+    for (event, groups) in h["hooks"].as_object().expect("hooks") {
+        for group in groups.as_array().expect("groups") {
+            for hook in group["hooks"].as_array().expect("hooks") {
+                let args: Vec<&str> = hook["args"]
+                    .as_array()
+                    .expect("args")
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                if args.get(1) == Some(&"sweep") {
+                    assert!(args.contains(&"--quiet"), "{event}: {args:?}");
+                }
+            }
+        }
+    }
+    let setup = std::fs::read_to_string(repo().join("docs/SETUP.md")).expect("docs/SETUP.md");
+    let block = setup
+        .split("```json")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("a json block in docs/SETUP.md");
+    let manual: Value = serde_json::from_str(block).expect("the manual block is JSON");
+    let plugin = serde_json::to_string(&h)
+        .expect("json")
+        .replace("${user_config.data_dir}", "<folder>");
+    let plugin: Value = serde_json::from_str(&plugin).expect("json");
+    assert_eq!(
+        manual, plugin,
+        "docs/SETUP.md and plugin/hooks/hooks.json differ"
+    );
+}
+
+#[test]
+fn a_drifted_command_line_is_caught() {
+    let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    assert!(check_command(&v(&["session", "mark", "--data", "d"])).is_ok());
+    assert!(check_command(&v(&["session", "mark", "--db", "d"])).is_err());
+    assert!(check_command(&v(&["session", "sweeep", "--data", "d"])).is_err());
+    assert!(check_command(&v(&["mcp", "serve", "--folder", "d"])).is_err());
+    assert!(check_command(&v(&["bank", "findings", "--data", "d"])).is_err());
+}
+
+/// Backticked words of lowercase letters and underscores: in the skill,
+/// each is the name of an MCP tool. Arguments are written with their value
+/// (`mark_read: true`), command lines with their spaces.
+fn named_tools(text: &str) -> BTreeSet<String> {
+    text.split('`')
+        .skip(1)
+        .step_by(2)
+        .filter(|w| !w.is_empty() && w.bytes().all(|b| b.is_ascii_lowercase() || b == b'_'))
+        .map(String::from)
+        .collect()
+}
+
+#[test]
+fn the_skill_names_only_tools_of_the_full_profile() {
+    let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
+    assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
+    assert!(skill.chars().count() < 3_000, "{}", skill.chars().count());
+    assert!(!skill.contains(['\u{2013}', '\u{2014}']));
+    for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {
+        assert!(!skill.contains(placeholder), "{placeholder}");
+    }
+    let tools: BTreeSet<String> =
+        europenny_mcp::listed_tool_definitions(europenny_mcp::ToolProfile::Full)
+            .into_iter()
+            .map(|d| d.name.to_string())
+            .collect();
+    let named = named_tools(&skill);
+    assert!(named.len() >= 15, "{named:?}");
+    for t in &named {
+        assert!(tools.contains(t), "the skill names `{t}`, which is no tool");
+    }
+    assert_eq!(
+        named_tools("`overview`, `mark_read: true` and `europenny session queue`"),
+        ["overview".to_string()].into_iter().collect()
+    );
+    assert!(
+        !repo().join("skills").exists(),
+        "the skill lives in the plugin"
+    );
+}

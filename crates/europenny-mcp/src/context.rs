@@ -36,6 +36,9 @@ pub struct Settings {
     pub run_limit: usize,
     /// Largest original a write files, in MB.
     pub max_original_mb: u64,
+    /// True when this server run made the data folder: the overview says
+    /// so, so that a mistyped path is noticed.
+    pub created_now: bool,
 }
 
 /// Sheets one unattended server run files at most, unless configured.
@@ -230,6 +233,7 @@ impl Settings {
             profile: ToolProfile::Full,
             run_limit: DEFAULT_RUN_LIMIT,
             max_original_mb: europenny_intake::DEFAULT_MAX_ORIGINAL_MB,
+            created_now: false,
         }
     }
 

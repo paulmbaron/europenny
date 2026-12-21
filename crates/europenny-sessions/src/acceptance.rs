@@ -3448,25 +3448,32 @@ fn a_rewritten_transcript_waits_for_an_attended_reread() {
     assert_eq!(e.state, State::Read);
 }
 
-/// Item 8: the session-start line comes only for a transcript that is read.
+/// Item 8: a transcript outside the roots is never read, and its start
+/// line says so, with the fix, instead of staying silent.
 #[test]
-fn the_start_line_is_not_printed_for_a_refused_transcript() {
+fn a_refused_transcript_is_named_at_its_start() {
     let w = World::new();
     let inside = w.transcript("s-start", &[typed("Hallo.", &day(18, 9))]);
     let start = |path: &Path, id: &str| {
         json!({"session_id": id, "transcript_path": path, "hook_event_name": "SessionStart"})
             .to_string()
     };
-    let (_, line) = mark_start(&w.data, start(&inside, "s-start").as_bytes(), NOW, false).unwrap();
+    let line = mark_start(&w.data, start(&inside, "s-start").as_bytes(), NOW, false)
+        .unwrap()
+        .line;
     assert!(line.unwrap().contains("this chat is session s-start"));
-    // Outside the transcript root: refused, kept in the spool, no line.
+    // Outside the transcript root: refused, kept in the spool, and the
+    // start line says that the chat is not registered and how to fix it.
     let outside = w.data.parent().unwrap().join("elsewhere/s-out.jsonl");
-    let (spooled, line) =
-        mark_start(&w.data, start(&outside, "s-out").as_bytes(), NOW, false).unwrap();
-    assert!(line.is_none());
-    let kept = std::fs::read_to_string(&spooled).unwrap();
+    let m = mark_start(&w.data, start(&outside, "s-out").as_bytes(), NOW, false).unwrap();
+    let line = m.line.unwrap();
     assert!(
-        kept.contains("not below a configured transcript root"),
+        line.contains("session s-out) is not registered") && line.contains("to fix it, add"),
+        "{line}"
+    );
+    let kept = std::fs::read_to_string(&m.spool).unwrap();
+    assert!(
+        kept.contains("not below a root named in [sessions] roots"),
         "{kept}"
     );
 }

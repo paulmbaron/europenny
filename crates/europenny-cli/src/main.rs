@@ -7,6 +7,8 @@ mod cmd_index;
 mod cmd_intake;
 mod cmd_mcp;
 mod cmd_session;
+#[cfg(test)]
+mod plugin_tests;
 
 /// A command: its name, its line from the command's own help (the
 /// top-level help) and what runs it.

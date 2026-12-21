@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "europenny": {
+      "command": "europenny",
+      "args": ["mcp", "serve", "--data", "${user_config.data_dir}"]
+    }
+  }
+}

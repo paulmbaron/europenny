@@ -148,7 +148,8 @@ fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         format!(
-            "europenny: this chat is session {id}; record what the person decides with session_note (session_guide).\n"
+            "europenny: this chat is session {id}; record what the person decides with session_note (session_guide).\n{}\n",
+            europenny_mcp::NOTHING_RECORDED
         )
     );
     assert_eq!(spool_count(&w.data), 2);
@@ -516,4 +517,161 @@ fn earlier(data: &Path) -> Vec<String> {
     }
     std::fs::write(&path, text).unwrap();
     ids
+}
+
+/// Copy a folder tree.
+fn copy_tree(from: &Path, to: &Path) {
+    std::fs::create_dir_all(to).unwrap();
+    for e in std::fs::read_dir(from).unwrap() {
+        let e = e.unwrap();
+        let target = to.join(e.file_name());
+        if e.file_type().unwrap().is_dir() {
+            copy_tree(&e.path(), &target);
+        } else {
+            std::fs::copy(e.path(), &target).unwrap();
+        }
+    }
+}
+
+/// The plugin's first chat on a data folder without any settings: the
+/// transcript root is learned from the hook, the chat learns its id and
+/// the start brief (counts and names only), quickly; at its end the hook
+/// prints nothing; the sweep then finds the chats without configuration.
+#[test]
+fn the_first_chat_sets_the_folder_up_and_starts_with_a_brief() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    copy_tree(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/data"),
+        &data,
+    );
+    let toml = data.join("_europenny/europenny.toml");
+    if toml.exists() {
+        std::fs::remove_file(&toml).unwrap();
+    }
+    let transcript = tmp.path().join("claude/projects/p/s-first.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, typed("Hallo.", "2026-12-21T09:00:00Z")).unwrap();
+    let d = data.to_str().unwrap();
+    let input = |event: &str| {
+        serde_json::json!({"session_id": "s-first", "transcript_path": transcript, "cwd": "/model", "hook_event_name": event, "source": "startup"})
+            .to_string()
+    };
+    // A warm binary, as in the hook budget test above.
+    run(&["session", "mark"], b"{}", None);
+    let started = std::time::Instant::now();
+    let out = run(
+        &["session", "mark", "--data", d],
+        input("SessionStart").as_bytes(),
+        None,
+    );
+    let took = started.elapsed();
+    eprintln!("session mark at SessionStart on the fixture data took {took:?}");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    eprintln!("{text}");
+    let mut lines = text.lines();
+    assert!(
+        lines
+            .next()
+            .unwrap()
+            .contains("this chat is session s-first")
+    );
+    let brief: String = lines.collect::<Vec<_>>().join("\n");
+    assert!(brief.starts_with("europenny holds: "), "{brief}");
+    assert!(brief.chars().count() <= europenny_mcp::BRIEF_CHARS);
+    assert!(took < std::time::Duration::from_secs(5), "{took:?}");
+    assert!(data.join(europenny_sessions::LEARNED_ROOT_FILE).is_file());
+    assert!(!toml.exists());
+    // At the end: registration only, nothing printed.
+    let out = run(
+        &["session", "mark", "--data", d],
+        input("SessionEnd").as_bytes(),
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    assert!(out.stdout.is_empty() && out.stderr.is_empty());
+    // The sweep lists the learned root and finds a chat no hook reported.
+    std::fs::write(
+        transcript.with_file_name("s-other.jsonl"),
+        typed("Noch eine Frage.", "2026-12-21T10:00:00Z"),
+    )
+    .unwrap();
+    let out = run(&["session", "sweep", "--data", d, "--report"], b"", None);
+    let rep = String::from_utf8_lossy(&out.stdout);
+    assert!(rep.contains("2 transcripts listed"), "{rep}");
+    let out = run(&["session", "queue", "--data", d], b"", None);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("s-other"));
+}
+
+/// A chat that cannot be registered is not silent: its first line says
+/// so, why and the fix. A data folder made by the hook is named first in
+/// the brief. The hook's sweep prints nothing, also when it fails.
+#[test]
+fn a_refused_chat_says_why_and_a_new_folder_is_named() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("papers");
+    let d = data.to_str().unwrap();
+    // A transcript that is not named after its session: refused.
+    let odd = tmp.path().join("claude/projects/p/other-name.jsonl");
+    std::fs::create_dir_all(odd.parent().unwrap()).unwrap();
+    std::fs::write(&odd, typed("Hallo.", "2026-12-21T09:00:00Z")).unwrap();
+    let input = serde_json::json!({"session_id": "s-odd", "transcript_path": odd, "hook_event_name": "SessionStart", "source": "startup"}).to_string();
+    let out = run(&["session", "mark", "--data", d], input.as_bytes(), None);
+    assert_eq!(out.status.code(), Some(0));
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    eprintln!("{text}");
+    let mut lines = text.lines();
+    let first = lines.next().unwrap();
+    assert!(
+        first.starts_with("europenny: this chat (session s-odd) is not registered")
+            && first.contains("not named after the session")
+            && first.contains("to fix it, name the folder"),
+        "{first}"
+    );
+    let brief: Vec<&str> = lines.collect();
+    assert!(brief[0].contains("was created just now"), "{text}");
+    assert!(
+        brief.join("\n").contains("1 chat not registered")
+            || brief.join("\n").contains(europenny_mcp::NOTHING_RECORDED),
+        "{text}"
+    );
+    // A data folder that cannot be made: the line says so, with the fix.
+    let deep = tmp.path().join("no/such/papers");
+    let good = tmp.path().join("claude/projects/p/s-deep.jsonl");
+    let input = serde_json::json!({"session_id": "s-deep", "transcript_path": good, "hook_event_name": "SessionStart"}).to_string();
+    let out = run(
+        &["session", "mark", "--data", deep.to_str().unwrap()],
+        input.as_bytes(),
+        None,
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let line = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        line.starts_with("europenny: this chat (session s-deep) is not registered")
+            && line.contains("to fix it, set the data folder"),
+        "{line}"
+    );
+    assert!(!tmp.path().join("no").exists());
+    // The hook's sweep: nothing on stdout or stderr, exit 0, even when it
+    // cannot run.
+    let out = run(&["session", "sweep", "--data", d, "--quiet"], b"", None);
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    let out = run(
+        &[
+            "session",
+            "sweep",
+            "--data",
+            deep.to_str().unwrap(),
+            "--quiet",
+        ],
+        b"",
+        None,
+    );
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
 }

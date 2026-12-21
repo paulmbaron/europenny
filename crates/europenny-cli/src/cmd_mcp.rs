@@ -26,8 +26,9 @@ enum Command {
         /// The data folder.
         #[arg(long)]
         data: PathBuf,
-        /// The bank store; default <data>/_europenny/europenny.db. A missing store is fine.
-        #[arg(long)]
+        /// Another bank store instead of <data>/_europenny/europenny.db (a
+        /// missing store is fine); left out of the help.
+        #[arg(long, value_name = "STORE", hide = true)]
         db: Option<PathBuf>,
         /// Name of the folder inside each vault that holds the sheets.
         #[arg(long, default_value = "akten")]
@@ -39,10 +40,13 @@ enum Command {
         #[arg(long, default_value = "eingang")]
         inbox: String,
         /// Which tools the server offers: full (default, every tool),
-        /// read-only (only the reading tools; the digest without mark_read)
-        /// or unattended (reading, sheet_check, sheet_write up to the run
-        /// limit, inbox_pull, inbox_note and the digest without mark_read;
-        /// never sheet_review, ack_finding or intake_recover).
+        /// read-only (only the tools that read; the digest without
+        /// mark_read; nothing is written, the data folder is not made) or
+        /// unattended (what a run without the person needs: reading,
+        /// checking, filing sheets up to the run limit, pulling, importing
+        /// with an installed profile, noting; never an answer only the
+        /// person gives: no review, no acknowledgement, no recovery, no
+        /// confirmed decision, no profile written, no digest marked read).
         #[arg(long, value_name = "PROFILE", value_parser = parse_profile)]
         profile: Option<ToolProfile>,
         /// The same as --profile read-only.
@@ -92,6 +96,25 @@ fn settings(cmd: Command) -> Settings {
     s
 }
 
+/// Whether `europenny mcp <args>` is a command line this binary takes,
+/// checked without starting the server. For the plugin's `.mcp.json`.
+#[cfg(test)]
+pub(crate) fn parses(args: &[String]) -> Result<(), String> {
+    let argv = std::iter::once("europenny mcp".to_string()).chain(args.iter().cloned());
+    McpArgs::try_parse_from(argv)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
+/// A new data folder is set up on first use (the folder itself when its
+/// parent exists, and its _europenny folder), only by the full profile:
+/// the read-only profile writes nothing and the unattended one makes no
+/// folder, so both answer that a missing folder does not exist. `None`
+/// when this profile does not set up; else whether the folder was made.
+fn set_up(s: &Settings) -> Option<Result<bool, europenny_sessions::SessionError>> {
+    (s.profile == ToolProfile::Full).then(|| europenny_sessions::ensure_data_dir(&s.data_dir))
+}
+
 /// Entry point for `europenny mcp`; `args` are the arguments after `mcp`.
 pub fn run(args: &[String]) -> i32 {
     let argv = std::iter::once("europenny mcp".to_string()).chain(args.iter().cloned());
@@ -103,13 +126,15 @@ pub fn run(args: &[String]) -> i32 {
             return code;
         }
     };
-    let settings = settings(parsed.command);
-    if !settings.data_dir.is_dir() {
-        // The session still starts; every tool reports the folder.
-        eprintln!(
-            "europenny mcp: data folder not found: {}; serving anyway, every tool will report it",
-            settings.data_dir.display()
-        );
+    let mut settings = settings(parsed.command);
+    if let Some(r) = set_up(&settings) {
+        match r {
+            Ok(made) => settings.created_now = made,
+            Err(e) => eprintln!(
+                "europenny mcp: the data folder {} is not ready: {e}; serving anyway, every tool will report it",
+                settings.data_dir.display()
+            ),
+        }
     }
     match serve_stdio(settings) {
         Ok(()) => 0,
@@ -197,6 +222,29 @@ mod tests {
         assert!(e.contains("profiles: full, read-only, unattended"), "{e}");
         // The old flag and a profile together are a usage error.
         assert!(serve(&["--read-only", "--profile", "full"]).is_err());
+    }
+
+    #[test]
+    fn command_lines_are_checked_without_serving() {
+        assert!(parses(&args(&["serve", "--data", "d"])).is_ok());
+        assert!(parses(&args(&["serve", "--data", "d", "--profile", "unattended"])).is_ok());
+        assert!(parses(&args(&["serve"])).is_err());
+        assert!(parses(&args(&["serve", "--data", "d", "--nope"])).is_err());
+    }
+
+    #[test]
+    fn only_the_full_profile_makes_the_data_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        for p in [ToolProfile::ReadOnly, ToolProfile::Unattended] {
+            let mut s = Settings::new(tmp.path().join("ro"));
+            s.profile = p;
+            assert!(set_up(&s).is_none());
+            assert!(!tmp.path().join("ro").exists());
+        }
+        let s = Settings::new(tmp.path().join("full"));
+        assert!(set_up(&s).unwrap().unwrap());
+        assert!(tmp.path().join("full/_europenny").is_dir());
+        assert!(!set_up(&s).unwrap().unwrap());
     }
 
     #[test]

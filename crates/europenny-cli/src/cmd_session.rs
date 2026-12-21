@@ -14,7 +14,9 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
-use europenny_sessions::{MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, sweep};
+use europenny_sessions::{
+    MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, start_refusal, sweep,
+};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -49,11 +51,12 @@ struct Common {
 #[derive(Subcommand)]
 enum Cmd {
     /// Fold the hooks' registrations into the queue and register transcripts
-    /// in the [sessions] roots that the queue misses or that grew; then
-    /// archive the person's typed messages into _europenny/sessions/raw/
-    /// (at most 32 MiB of transcripts per sweep, oldest first; --report says
-    /// how many wait). Prints nothing unless --report. Does nothing when
-    /// EUROPENNY_SESSION_RUN is set.
+    /// in the transcript roots (configured, or learned from the hooks and
+    /// then only from the time each was learned) that the queue misses or
+    /// that grew; then archive the person's typed messages into
+    /// _europenny/sessions/raw/ (at most 32 MiB of transcripts per sweep,
+    /// oldest first; --report says how many wait). Prints nothing unless
+    /// --report. Does nothing when EUROPENNY_SESSION_RUN is set.
     Sweep {
         #[command(flatten)]
         common: Common,
@@ -63,6 +66,10 @@ enum Cmd {
         /// Report what the sweep would fold, register and move; change nothing
         #[arg(long)]
         dry_run: bool,
+        /// Print nothing at all, not even an error, and exit 0: for the hook
+        /// (what went wrong shows in the overview and session_queue)
+        #[arg(long, conflicts_with_all = ["report", "dry_run", "json"])]
+        quiet: bool,
     },
     /// How to note a session: procedure, fields, quote rules, areas.
     Guide {
@@ -206,6 +213,31 @@ fn in_reading_run() -> bool {
     std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
 }
 
+/// The data folder of `session mark`'s arguments, which are exactly
+/// `--data <folder>`; `None` for anything else. A pure decision.
+fn mark_data(args: &[String]) -> Option<PathBuf> {
+    match args {
+        [flag, d] if flag == "--data" && !d.is_empty() => Some(PathBuf::from(d)),
+        _ => None,
+    }
+}
+
+/// Whether `europenny session <args>` is a command line this binary takes,
+/// checked without running it: `mark` by its own rule, every other
+/// command by its parser. For the plugin's hooks, which name them.
+#[cfg(test)]
+pub(crate) fn parses(args: &[String]) -> Result<(), String> {
+    if args.first().map(String::as_str) == Some("mark") {
+        return mark_data(&args[1..])
+            .map(|_| ())
+            .ok_or_else(|| format!("session mark takes exactly --data <folder>, not {args:?}"));
+    }
+    let argv = std::iter::once("europenny session".to_string()).chain(args.iter().cloned());
+    Cli::try_parse_from(argv)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// `session mark --data <folder>`: the hook. Always exits 0; a problem is
 /// one line on stderr. Arguments are read by hand so that even a bad
 /// command line never fails the hook.
@@ -213,9 +245,9 @@ pub fn run_mark(args: &[String]) -> i32 {
     // Under the reading run's variable the session is registered as the
     // run's own, so neither the sweep nor a later hook queues it.
     let own = in_reading_run();
-    let data = match args {
-        [flag, d] if flag == "--data" => PathBuf::from(d),
-        _ => {
+    let data = match mark_data(args) {
+        Some(d) => d,
+        None => {
             eprintln!(
                 "europenny session mark: usage: europenny session mark --data <folder> (hook JSON on stdin); nothing was registered"
             );
@@ -240,20 +272,96 @@ pub fn run_mark(args: &[String]) -> i32 {
     }
     let now = now_text();
     match mark_start(&data, &input, &now, own) {
-        Ok((_, line)) => {
-            // A starting session learns its own id: one line on stdout,
-            // which the client shows the session; none for a refused
-            // transcript.
-            if let Some(l) = line {
+        Ok(m) => {
+            // Registration first. A starting session learns its own id, or
+            // that it is not registered, why and the fix: one line on
+            // stdout, which the client shows the session. Then the start
+            // brief, within its deadline. The line stands whatever the
+            // brief does.
+            if let Some(l) = m.line {
                 println!("{l}");
+                let _ = std::io::Write::flush(&mut std::io::stdout());
+                if let Some(brief) = brief_within(&data, m.made, BRIEF_DEADLINE) {
+                    println!("{brief}");
+                }
             }
         }
-        Err(e) => eprintln!(
-            "europenny session mark: {}; nothing was registered",
-            europenny_facts::one_line(&e.to_string())
-        ),
+        Err(e) => {
+            let why = europenny_facts::one_line(&e.to_string());
+            match start_refusal(&input, &why, own) {
+                Some(l) => println!("{l}"),
+                None => eprintln!("europenny session mark: {why}; nothing was registered"),
+            }
+        }
     }
     0
+}
+
+/// How long the start brief may take before the hook gives up on it.
+const BRIEF_DEADLINE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// The line for a brief that did not come within its deadline.
+const BRIEF_LATE: &str =
+    "europenny: the record was too slow to summarise at the start; call overview for it.";
+
+/// The start brief of the data folder, built on its own thread and waited
+/// for at most `deadline`: the brief, or [`BRIEF_LATE`] when it is late,
+/// or `None` when it cannot be built, for any reason, a panic included.
+/// The hook still exits 0 and the start line before it stands; a reason
+/// goes to stderr in one line. `made`: the data folder was made by this
+/// hook, and the brief says so.
+fn brief_within(
+    data: &std::path::Path,
+    made: bool,
+    deadline: std::time::Duration,
+) -> Option<String> {
+    let data = data.to_path_buf();
+    within(deadline, move || {
+        let settings = Settings::new(&data);
+        let cache = BankCache::new();
+        let run = ServerRun::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: chrono::Local::now().date_naive(),
+            now: now_text(),
+            cache: &cache,
+            run: &run,
+        };
+        europenny_mcp::start_brief(&ctx, made)
+    })
+}
+
+/// Run `build` on its own thread and wait for it at most `deadline`; see
+/// [`brief_within`].
+fn within(
+    deadline: std::time::Duration,
+    build: impl FnOnce() -> Result<String, String> + Send + 'static,
+) -> Option<String> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("start-brief".into())
+        .spawn(move || {
+            let _ = tx.send(build());
+        });
+    if let Err(e) = spawned {
+        eprintln!("europenny session mark: no start brief ({e})");
+        return None;
+    }
+    match rx.recv_timeout(deadline) {
+        Ok(Ok(b)) => Some(b),
+        Ok(Err(e)) => {
+            eprintln!(
+                "europenny session mark: no start brief ({})",
+                europenny_facts::one_line(&e)
+            );
+            None
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(BRIEF_LATE.to_string()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            eprintln!("europenny session mark: no start brief (it failed)");
+            None
+        }
+    }
 }
 
 fn exec(cli: Cli) -> Result<i32> {
@@ -262,8 +370,13 @@ fn exec(cli: Cli) -> Result<i32> {
             common,
             report,
             dry_run,
+            quiet,
         } => {
             if in_reading_run() {
+                return Ok(0);
+            }
+            if quiet {
+                let _ = sweep(&common.data, &now_text(), false);
                 return Ok(0);
             }
             let rep = sweep(&common.data, &now_text(), dry_run)?;
@@ -571,6 +684,54 @@ mod tests {
     fn mark_with_a_bad_command_line_still_exits_zero() {
         assert_eq!(run_mark(&[]), 0);
         assert_eq!(run_mark(&["--nope".into()]), 0);
+    }
+
+    #[test]
+    fn command_lines_are_checked_without_running() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parses(&v(&["mark", "--data", "d"])).is_ok());
+        assert!(parses(&v(&["mark", "--data"])).is_err());
+        assert!(parses(&v(&["mark", "--data", "d", "--json"])).is_err());
+        assert!(parses(&v(&["sweep", "--data", "d"])).is_ok());
+        assert!(parses(&v(&["sweep", "--data", "d", "--nope"])).is_err());
+        assert!(parses(&v(&["nope"])).is_err());
+        assert_eq!(mark_data(&v(&["--data", "d"])), Some(PathBuf::from("d")));
+        assert_eq!(mark_data(&v(&["--data", ""])), None);
+    }
+
+    #[test]
+    fn the_brief_has_a_deadline() {
+        use std::time::Duration;
+        let late = within(Duration::from_millis(20), || {
+            std::thread::sleep(Duration::from_millis(500));
+            Ok("brief".into())
+        });
+        assert_eq!(late.as_deref(), Some(BRIEF_LATE));
+        let quick = within(Duration::from_secs(5), || Ok("brief".into()));
+        assert_eq!(quick.as_deref(), Some("brief"));
+        assert!(within(Duration::from_secs(5), || Err("no folder".into())).is_none());
+        assert!(within(Duration::from_secs(5), || panic!("in the brief")).is_none());
+        // A folder that does not exist gives no brief.
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(brief_within(&tmp.path().join("none"), false, BRIEF_DEADLINE).is_none());
+        assert!(!BRIEF_LATE.contains('\n'));
+    }
+
+    #[test]
+    fn the_hook_sweep_is_quiet() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(parses(&v(&["sweep", "--data", "d", "--quiet"])).is_ok());
+        for clash in ["--report", "--dry-run", "--json"] {
+            assert!(parses(&v(&["sweep", "--data", "d", "--quiet", clash])).is_err());
+        }
+        // A sweep that fails prints nothing and exits 0.
+        let tmp = tempfile::tempdir().unwrap();
+        let file = tmp.path().join("file");
+        std::fs::write(&file, "x").unwrap();
+        let args = v(&["sweep", "--data", &file.to_string_lossy(), "--quiet"]);
+        assert_eq!(run(&args), 0);
+        let loud = v(&["sweep", "--data", &file.to_string_lossy()]);
+        assert_eq!(run(&loud), 1);
     }
 
     #[test]

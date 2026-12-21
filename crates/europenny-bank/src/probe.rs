@@ -3,7 +3,8 @@
 //! Nothing else is interpreted; the session writes the profile.
 //!
 //! Account and card numbers are never shown in full: every IBAN and every
-//! run of eight or more digits in the shown lines keeps only its last four
+//! number of seven or more digits (in one run or in groups with single
+//! spaces) in the shown lines keeps only its last four
 //! characters ([`mask_numbers`]).
 
 use serde::Serialize;

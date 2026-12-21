@@ -27,6 +27,7 @@ mod notefile;
 mod project;
 mod queue;
 mod record;
+mod setup;
 mod transcript;
 
 pub use archive::{
@@ -66,17 +67,23 @@ pub use project::{
     slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
 };
 pub use queue::{
-    Beyond, Coverage, MAX_HOOK_INPUT, QUEUE_FILE, QueueEntry, QueueFile, QueueView, REWRITTEN,
-    RUN_ENV, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig, Spool,
-    SpoolMark, Stat, State, SweepReport, below_root, beyond_noted, coverage, find_in_roots,
-    gone_before_read, link_on_the_way, mark, mark_start, newest, noted_part, now_text,
-    parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
-    register_from_roots, sessions_config, settle_beyond, spool_waiting, start_line, stat, stat_of,
-    sweep, tmp_is_young,
+    Beyond, Coverage, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile, QueueView,
+    REWRITTEN, RUN_ENV, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig,
+    Spool, SpoolMark, Stat, State, SweepReport, after_learned, below_root, beyond_noted, coverage,
+    find_in_roots, gone_before_read, link_on_the_way, mark, mark_start, newest, noted_part,
+    now_text, parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
+    register_from_roots, sessions_config, settle_beyond, spool_waiting, start_line, start_refusal,
+    stat, stat_of, sweep, tmp_is_young,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,
     render as render_decisions, settle,
+};
+pub use setup::{
+    HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
+    TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook, learned_roots,
+    next_learned_roots, parse_learned_roots, read_learned_roots, root_of_transcript,
+    set_aside_name,
 };
 pub use transcript::{
     ABBREVIATIONS, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES, MAX_MESSAGE_CHARS,

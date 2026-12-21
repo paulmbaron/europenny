@@ -12,13 +12,15 @@
 //! Case-insensitive, with umlauts folded both ways (`ä` and `ae`, `ö` and
 //! `oe`, `ü` and `ue`, `ß` and `ss` match each other). Every query word must
 //! occur somewhere in one item (a sheet, or on the bank side one booking:
-//! its payee, purpose, category and subcategory together); an item's score is
-//! the number of occurrences of all query words in it. Bookings are grouped by
+//! its payee, purpose, category and subcategory together); that decides
+//! what is a hit. The score only orders the hits: BM25 over the items of
+//! one group ([`crate::rank`]; sheets, payees with their bookings, index
+//! entries). Bookings are grouped by
 //! payee. A payee whose name holds every word is an exact payee hit; other
 //! payees with matching bookings give one purpose hit (`N bookings match via
 //! purpose (latest "sample"), range, sum`; `debits ..., credits ...` when both
-//! occur). A bank hit scores each query word once; at equal recency an exact
-//! payee hit ranks ahead of a purpose hit.
+//! occur). An exact payee hit ranks ahead of a purpose hit whatever the
+//! score.
 //!
 //! A sheet hit shows its best line. When that line is a fact, it says
 //! whether the value is current, in the card's notation: the level when it
@@ -30,8 +32,8 @@
 //! `(same value as <sheet>)` and counts as current. Hits on values that are
 //! not current, and hits
 //! on superseded sheets, rank below all others; then by score, recency (the
-//! sheet's document date, the payee's latest booking) and name.
-//! A later milestone replaces this with an index.
+//! sheet's document date, the payee's latest booking) and name. There is
+//! no stored index: every search reads the items it ranks.
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -349,8 +351,9 @@ fn sheet_hit(
 /// its bookings. Any other payee with matching bookings (also bookings
 /// without a payee, shown as `(no payee)`) is a purpose hit over the
 /// matching ones: it names the field that matched, the latest matching text,
-/// the count, the date range and the sum. Every bank hit scores each query
-/// word once, so an exact payee hit is never outscored by a purpose hit.
+/// the count, the date range and the sum. The score is BM25 over the payees
+/// with their bookings; an exact payee hit ranks ahead of a purpose hit
+/// whatever the score ([`rank_group`]).
 fn payee_hits(txns: &[Transaction], words: &[String], terms: &[String]) -> Vec<Hit> {
     let mut by_payee: BTreeMap<&str, Vec<&Transaction>> = BTreeMap::new();
     for t in txns {

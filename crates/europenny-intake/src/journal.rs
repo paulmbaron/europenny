@@ -4,11 +4,13 @@
 //! Every operation that changes the data folder or the bank store (pull,
 //! sheet write, review, deadline done, bulk review, recover, bank import,
 //! acknowledgement, inbox note, digest mark) appends one line while it holds
-//! the write lock, so lines never interleave. Lines are only ever added: an
-//! append writes the old bytes and the new line to a new file and renames it
-//! over the log, so the log is never opened for writing (see [`append`]).
-//! A line cut short by a crash is tolerated when read: it is skipped and
-//! counted, and the next append starts on a new line.
+//! the write lock, so lines never interleave. Lines are only ever added: a
+//! missing log is made as a new file renamed into place; an existing one is
+//! opened for appending in place, without following a link and only when
+//! it is a regular file with one name, and the bytes before stay as they
+//! were (see [`append`]). A line cut short by a crash is tolerated when
+//! read: it is skipped and counted, and the next append starts on a new
+//! line.
 
 use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
