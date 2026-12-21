@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
-    MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, start_refusal, sweep,
+    MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, start_refusal, sweep_with,
 };
 use serde_json::{Map, Value, json};
 
@@ -413,13 +413,20 @@ fn exec(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             let now = now_text();
-            let rep = sweep(&common.data, &now, dry_run);
             // Every sweep that writes also stores the start brief for the
-            // next chats; a failure there never fails the sweep.
-            let stored = if dry_run {
-                Ok(())
-            } else {
-                refresh_brief(&common.data, &now)
+            // next chats, before it archives: a sweep cut off by the hook's
+            // timeout while archiving has refreshed it. A failure there
+            // never fails the sweep.
+            let mut stored: Option<Result<(), String>> = None;
+            let rep = sweep_with(&common.data, &now, dry_run, &mut || {
+                if !dry_run {
+                    stored = Some(refresh_brief(&common.data, &now));
+                }
+            });
+            let stored = match stored {
+                Some(s) => s,
+                None if dry_run => Ok(()),
+                None => refresh_brief(&common.data, &now),
             };
             if quiet {
                 return Ok(0);

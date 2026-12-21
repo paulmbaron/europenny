@@ -115,8 +115,7 @@ pub fn areas(cfg: &IntakeConfig) -> Vec<String> {
             let plain = std::fs::symlink_metadata(e.path())
                 .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
             if plain
-                && !name.starts_with(['.', '_'])
-                && !name.eq_ignore_ascii_case(&cfg.inbox_dir)
+                && europenny_intake::is_area_name(&name, &cfg.inbox_dir)
                 && e.path().join(cfg.facts.sheets_dir()).is_dir()
             {
                 out.push(name);
@@ -124,7 +123,12 @@ pub fn areas(cfg: &IntakeConfig) -> Vec<String> {
         }
     }
     if let Ok(scope) = europenny_intake::IndexScope::load(cfg) {
-        out.extend(scope.roots);
+        out.extend(
+            scope
+                .roots
+                .into_iter()
+                .filter(|r| europenny_intake::is_area_name(r, &cfg.inbox_dir)),
+        );
     }
     out.sort();
     out.dedup();

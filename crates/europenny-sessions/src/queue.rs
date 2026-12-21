@@ -1574,8 +1574,22 @@ fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> 
 /// line when anything changed. With `dry_run` no lock is taken and nothing
 /// is written: the report says what the sweep would fold, register and
 /// move. A transcript whose attributes say it is not stored on this
-/// machine is not probed. The caller checks [`RUN_ENV`].
+/// machine is not probed. The caller checks [`RUN_ENV`]. A grown
+/// transcript is read once per sweep: the queue step's read is handed to
+/// the archive step.
 pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, SessionError> {
+    sweep_with(data_dir, now, dry_run, &mut || {})
+}
+
+/// [`sweep`], with `before_archive` run after the queue is written and the
+/// lock let go, before the archive step (the command line stores the start
+/// brief there, so a sweep cut off while archiving has refreshed it).
+pub fn sweep_with(
+    data_dir: &Path,
+    now: &str,
+    dry_run: bool,
+    before_archive: &mut dyn FnMut(),
+) -> Result<SweepReport, SessionError> {
     if dry_run {
         if !data_dir.is_dir() {
             return Err(SessionError::DataNotFound(europenny_intake::shown(
@@ -1636,6 +1650,7 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
     }
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
+    let mut pre_reads = std::collections::HashMap::new();
     for e in &mut l.queue.entries {
         if !matches!(
             e.state,
@@ -1716,9 +1731,27 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
                     continue;
                 }
                 budget -= size;
-                if let Ok(t) = read_transcript_file_at(path, size, Some(&e.session_id), &[n]) {
-                    let b = beyond_noted(&t, n, &h);
-                    settle_beyond(e, &t, b);
+                // Read once per sweep: when the archive takes this
+                // transcript in, its read (the archived part hashed, the
+                // rest parsed) serves this step and the archive step.
+                let pre = if dry_run {
+                    None
+                } else {
+                    crate::archive::pre_read(data_dir, &cfg, e, path, size)
+                        .ok()
+                        .flatten()
+                };
+                let own = match &pre {
+                    Some(_) => None,
+                    None => read_transcript_file_at(path, size, Some(&e.session_id), &[n]).ok(),
+                };
+                let read = pre
+                    .as_ref()
+                    .and_then(crate::archive::PreRead::transcript)
+                    .or(own.as_ref());
+                if let Some(t) = read {
+                    let b = beyond_noted(t, n, &h);
+                    settle_beyond(e, t, b);
                     if b == Beyond::Rewritten {
                         rep.rewritten.push(e.session_id.clone());
                     }
@@ -1731,6 +1764,9 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
                             rep.back_to_new = rep.back_to_new.saturating_sub(1);
                         }
                     }
+                }
+                if let Some(p) = pre {
+                    pre_reads.insert(e.session_id.clone(), p);
                 }
                 e.probed.clone_from(&e.stamp);
                 continue;
@@ -1802,7 +1838,8 @@ pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, S
     // between sessions, so a first sweep over many transcripts never holds
     // it for long.
     drop(lock);
-    crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep)?;
+    before_archive();
+    crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep, &mut pre_reads)?;
     Ok(rep)
 }
 

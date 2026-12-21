@@ -73,7 +73,7 @@ pub use queue::{
     find_in_roots, gone_before_read, link_on_the_way, mark, mark_start, newest, noted_part,
     now_text, parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
     register_from_roots, sessions_config, settle_beyond, spool_waiting, start_line, start_refusal,
-    stat, stat_of, sweep, tmp_is_young,
+    stat, stat_of, sweep, sweep_with, tmp_is_young,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,

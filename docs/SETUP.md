@@ -75,7 +75,7 @@ and add the hooks to `~/.claude/settings.json`, with the absolute path of your d
   "hooks": {
     "SessionStart": [{ "hooks": [
       { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 },
-      { "type": "command", "command": "europenny", "args": ["session", "sweep", "--data", "<folder>", "--quiet"], "async": true, "timeout": 30 }
+      { "type": "command", "command": "europenny", "args": ["session", "sweep", "--data", "<folder>", "--quiet"], "async": true, "timeout": 120 }
     ] }],
     "PreCompact": [{ "hooks": [
       { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 }

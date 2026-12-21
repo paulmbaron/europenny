@@ -278,6 +278,82 @@ fn a_growing_transcript_is_archived_incrementally() {
     assert_eq!(w.archive_text("s-grow"), text);
 }
 
+/// One sweep reads a grown transcript once: the queue step (what lies
+/// beyond the noted part) and the archive step share one pass, which hashes
+/// the archived part and parses the rest. Grown by a typed message and by a
+/// reply only; and with the archive off, the queue step reads it alone.
+#[test]
+fn a_sweep_reads_a_grown_transcript_once() {
+    let passes = || crate::transcript::PASSES.with(std::cell::Cell::get);
+    let w = World::new();
+    let p = w.transcript("s-once", &three_turns());
+    w.sweep();
+    let d = session_digest(&w.data, "s-once", DigestRequest::default()).unwrap();
+    w.note(json!({
+        "session": "s-once", "stamp": d.stamp,
+        "resolutions": [{"area": "wohnen", "kind": "decision", "topic": "stay",
+            "text": "Stays.", "quote": "Wir bleiben noch ein Jahr in der Wohnung.", "position": 2}]
+    }))
+    .unwrap();
+    assert_eq!(w.entry("s-once").state, State::Read);
+    // Grown by a typed message: one pass, new again, archived.
+    append(&p, &[typed("Noch eine Frage zur Kaution.", &day(10, 11))]);
+    let n = passes();
+    let rep = w.sweep();
+    assert_eq!(passes() - n, 1, "{rep:?}");
+    assert_eq!(rep.archive.messages, 1, "{rep:?}");
+    assert_eq!(w.entry("s-once").state, State::New);
+    assert_eq!(w.archive("s-once").latest().unwrap().messages.len(), 3);
+    // A note on it, then grown by a reply only: one pass, read again.
+    let d = session_digest(&w.data, "s-once", DigestRequest::default()).unwrap();
+    w.note(json!({"session": "s-once", "stamp": d.stamp, "nothing": true}))
+        .unwrap();
+    append(&p, &[reply("Die Kaution bleibt.", &day(10, 11), None)]);
+    let n = passes();
+    let rep = w.sweep();
+    assert_eq!(passes() - n, 1, "{rep:?}");
+    assert_eq!(rep.read_without_note, 1, "{rep:?}");
+    assert_eq!(w.entry("s-once").state, State::Read);
+    assert!(!behind(&w, "s-once"), "archived at this stamp");
+    // A sweep with nothing grown reads nothing.
+    let n = passes();
+    w.sweep();
+    assert_eq!(passes() - n, 0);
+    // The archive off: the queue step reads it, once.
+    w.config("archive = false\n");
+    append(&p, &[typed("Und der Keller?", &day(10, 12))]);
+    let n = passes();
+    w.sweep();
+    assert_eq!(passes() - n, 1);
+    assert_eq!(w.entry("s-once").state, State::New);
+}
+
+/// `sweep_with` runs its step after the queue is stored and before the
+/// archive is written, once, also in a dry run.
+#[test]
+fn the_step_before_the_archive_runs_before_it() {
+    let w = World::new();
+    w.transcript("s-first", &three_turns());
+    let raw = archive_path(&w.data, "s-first");
+    let mut seen = Vec::new();
+    let rep = sweep_with(&w.data, NOW, false, &mut || {
+        seen.push((raw.exists(), read_queue(&w.data).unwrap().entries.len()));
+    })
+    .unwrap();
+    assert_eq!(seen, [(false, 1)]);
+    assert_eq!(rep.archive.sessions, 1);
+    assert!(raw.exists());
+    let mut runs = 0;
+    sweep_with(&w.data, NOW, true, &mut || runs += 1).unwrap();
+    assert_eq!(runs, 1);
+}
+
+/// True when the archive has not taken in the transcript at its stamp.
+fn behind(w: &World, id: &str) -> bool {
+    let e = w.entry(id);
+    e.archived != e.stamp
+}
+
 /// A rewritten transcript starts a new stretch; the earlier lines stay.
 #[test]
 fn a_rewritten_transcript_starts_a_new_stretch() {
@@ -936,11 +1012,17 @@ fn a_sweep_does_not_hold_the_lock_while_it_reads() {
     w.sweep();
     w.config("");
     let mut wrote = false;
-    let out = crate::archive::archive_one(&w.data, "s-l", NOW, &mut || {
-        let lock = europenny_intake::JournalLock::acquire(&w.data).unwrap();
-        let _ = lock.note(&europenny_intake::JournalEntry::new("probe", "ok"));
-        wrote = true;
-    })
+    let out = crate::archive::archive_one(
+        &w.data,
+        "s-l",
+        NOW,
+        &mut || {
+            let lock = europenny_intake::JournalLock::acquire(&w.data).unwrap();
+            let _ = lock.note(&europenny_intake::JournalEntry::new("probe", "ok"));
+            wrote = true;
+        },
+        None,
+    )
     .unwrap()
     .unwrap();
     assert!(wrote);
@@ -955,13 +1037,19 @@ fn a_sweep_does_not_hold_the_lock_while_it_reads() {
     w.sweep();
     w.config("");
     let data = w.data.clone();
-    let out = crate::archive::archive_one(&w.data, "s-l", NOW, &mut || {
-        let req = DigestRequest {
-            register: true,
-            ..DigestRequest::default()
-        };
-        session_digest(&data, "s-l", req).unwrap();
-    })
+    let out = crate::archive::archive_one(
+        &w.data,
+        "s-l",
+        NOW,
+        &mut || {
+            let req = DigestRequest {
+                register: true,
+                ..DigestRequest::default()
+            };
+            session_digest(&data, "s-l", req).unwrap();
+        },
+        None,
+    )
     .unwrap()
     .unwrap();
     assert!(out.0.undecided, "{out:?}");

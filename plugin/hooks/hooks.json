@@ -14,7 +14,7 @@
             "command": "europenny",
             "args": ["session", "sweep", "--data", "${user_config.data_dir}", "--quiet"],
             "async": true,
-            "timeout": 30
+            "timeout": 120
           }
         ]
       }

@@ -890,18 +890,76 @@ pub fn archive_order(entries: &[QueueEntry]) -> Vec<String> {
     due.into_iter().map(|e| e.session_id.clone()).collect()
 }
 
+/// A transcript read once for a sweep: by the queue step, which needs what
+/// lies beyond the noted part, and handed to the archive step, so that one
+/// sweep reads a grown transcript once. Read the archive's way
+/// ([`read_for_archive`]): the archived part hashed, the rest parsed.
+pub(crate) struct PreRead {
+    /// The stat stamp and size the read was bounded by.
+    stamp: String,
+    size: u64,
+    /// The archive as it was when the transcript was read.
+    before: Option<PrintedArchive>,
+    /// The queue entry then.
+    entry: QueueEntry,
+    read: Result<(Transcript, u64), TranscriptError>,
+}
+
+impl PreRead {
+    /// The transcript as read, when it could be read.
+    pub(crate) fn transcript(&self) -> Option<&Transcript> {
+        self.read.as_ref().ok().map(|(t, _)| t)
+    }
+}
+
+/// Read the entry's transcript once for this sweep when the archive will
+/// take it in (archiving on and due); `None` otherwise, and the caller
+/// reads it its own way. The noted part is among the marks.
+pub(crate) fn pre_read(
+    data: &Path,
+    cfg: &SessionsConfig,
+    e: &QueueEntry,
+    path: &Path,
+    size: u64,
+) -> Result<Option<PreRead>, SessionError> {
+    let Some(stamp) = e.stamp.clone() else {
+        return Ok(None);
+    };
+    if !archiving(cfg, e) || !archive_due(e) {
+        return Ok(None);
+    }
+    let before = read_archive_print(data, &e.session_id)?;
+    let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
+    let read = read_for_archive(
+        path,
+        size,
+        &e.session_id,
+        before.as_ref().map(|(a, _)| a),
+        &marks,
+    );
+    Ok(Some(PreRead {
+        stamp,
+        size,
+        before,
+        entry: e.clone(),
+        read,
+    }))
+}
+
 /// Archive one session: the transcript is read and hashed without the
-/// lock; the lock is taken only to read the archive's end again, check that
-/// neither it nor the queue entry moved meanwhile, and append. When either
-/// moved, nothing is written: the next sweep takes it. `None` when it is no
-/// longer due or its transcript is not there; else the step (undecided when
-/// left for later) and the bytes read. `between` runs after the read,
+/// lock (or was read already by the sweep's queue step: `pre`); the lock
+/// is taken only to read the archive's end again, check that neither it
+/// nor the queue entry moved meanwhile, and append. When either moved,
+/// nothing is written: the next sweep takes it. `None` when it is no
+/// longer due or its transcript is not there; else the step (undecided
+/// when left for later) and the bytes read. `between` runs after the read,
 /// before the lock (tests write there).
 pub(crate) fn archive_one(
     data: &Path,
     session: &str,
     now: &str,
     between: &mut dyn FnMut(),
+    pre: Option<PreRead>,
 ) -> Result<Option<(ArchiveStep, u64)>, SessionError> {
     let q = read_queue(data)?;
     let Some(e) = q.entries.iter().find(|e| e.session_id == session) else {
@@ -910,24 +968,29 @@ pub(crate) fn archive_one(
     if !archive_due(e) {
         return Ok(None);
     }
-    let path = PathBuf::from(&e.transcript);
-    let Some(st): Option<Stat> = stat(&path) else {
-        return Ok(None);
+    let (stamp, size, before, read, entry_then) = match pre {
+        Some(p) if p.entry.session_id == session => (p.stamp, p.size, p.before, p.read, p.entry),
+        _ => {
+            let path = PathBuf::from(&e.transcript);
+            let Some(st): Option<Stat> = stat(&path) else {
+                return Ok(None);
+            };
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| europenny_intake::not_local(&m)) {
+                return Ok(None);
+            }
+            let before = read_archive_print(data, session)?;
+            let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
+            let read = read_for_archive(
+                &path,
+                st.size,
+                session,
+                before.as_ref().map(|(a, _)| a),
+                &marks,
+            );
+            (st.stamp, st.size, before, read, e.clone())
+        }
     };
-    if std::fs::symlink_metadata(&path).is_ok_and(|m| europenny_intake::not_local(&m)) {
-        return Ok(None);
-    }
-    let before = read_archive_print(data, session)?;
-    let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
-    let read = read_for_archive(
-        &path,
-        st.size,
-        session,
-        before.as_ref().map(|(a, _)| a),
-        &marks,
-    );
-    let read_bytes = read.as_ref().map_or(st.size, |(_, n)| *n);
-    let entry_then = e.clone();
+    let read_bytes = read.as_ref().map_or(size, |(_, n)| *n);
     between();
     let lock = JournalLock::acquire(data)?;
     let mut q = read_queue(data)?;
@@ -949,7 +1012,7 @@ pub(crate) fn archive_one(
         Ok((t, _)) => t,
         Err(err) => {
             // Looked at: tried again when the transcript changes.
-            e.archived = Some(st.stamp.clone());
+            e.archived = Some(stamp.clone());
             e.archived_parser = Some(PARSER_VERSION);
             store_queue(&lock, &q)?;
             return Err(SessionError::Unreadable {
@@ -965,7 +1028,7 @@ pub(crate) fn archive_one(
         &lock,
         e,
         &t,
-        &st.stamp,
+        &stamp,
         now,
         now_print.as_ref().map(|(a, _)| a),
     )?;
@@ -983,11 +1046,13 @@ pub(crate) fn sweep_archive(
     now: &str,
     dry_run: bool,
     rep: &mut SweepReport,
+    pre: &mut std::collections::HashMap<String, PreRead>,
 ) -> Result<(), SessionError> {
-    sweep_archive_bounded(data, cfg, now, dry_run, rep, SWEEP_ARCHIVE_BYTES)
+    sweep_archive_with(data, cfg, now, dry_run, rep, SWEEP_ARCHIVE_BYTES, pre)
 }
 
 /// [`sweep_archive`] with the bound given (tests use a small one).
+#[cfg(test)]
 pub(crate) fn sweep_archive_bounded(
     data: &Path,
     cfg: &SessionsConfig,
@@ -995,6 +1060,21 @@ pub(crate) fn sweep_archive_bounded(
     dry_run: bool,
     rep: &mut SweepReport,
     bound: u64,
+) -> Result<(), SessionError> {
+    let mut none = std::collections::HashMap::new();
+    sweep_archive_with(data, cfg, now, dry_run, rep, bound, &mut none)
+}
+
+/// [`sweep_archive`] with the bound and the transcripts the queue step
+/// read already (`pre`, by session): those are not read again.
+fn sweep_archive_with(
+    data: &Path,
+    cfg: &SessionsConfig,
+    now: &str,
+    dry_run: bool,
+    rep: &mut SweepReport,
+    bound: u64,
+    pre: &mut std::collections::HashMap<String, PreRead>,
 ) -> Result<(), SessionError> {
     let a = &mut rep.archive;
     if !cfg.archive_on() {
@@ -1011,7 +1091,7 @@ pub(crate) fn sweep_archive_bounded(
             a.remaining += order.len() - i;
             break;
         }
-        match archive_one(data, id, now, &mut || {}) {
+        match archive_one(data, id, now, &mut || {}, pre.remove(id)) {
             Ok(Some((step, parsed))) => {
                 a.bytes += parsed;
                 if step.undecided {

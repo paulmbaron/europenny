@@ -1741,6 +1741,13 @@ pub fn read_transcript_resumed<R: std::io::Read>(
     read_inner(reader, limit, max_line, session, marks, Some(resume))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Passes over a transcript on this thread (tests count them: one sweep
+    /// reads a grown transcript once).
+    pub(crate) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn read_inner<R: std::io::Read>(
     reader: R,
     limit: u64,
@@ -1749,6 +1756,8 @@ fn read_inner<R: std::io::Read>(
     marks: &[u64],
     resume: Option<&Resume>,
 ) -> Result<Transcript, TranscriptError> {
+    #[cfg(test)]
+    PASSES.with(|c| c.set(c.get() + 1));
     let mut r = Hashing::new(
         BufReader::with_capacity(64 * 1024, reader.take(limit)),
         marks,

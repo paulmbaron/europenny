@@ -143,6 +143,10 @@ fn the_sweep_hook_is_quiet_and_the_manual_block_matches() {
                     .collect();
                 if args.get(1) == Some(&"sweep") {
                     assert!(args.contains(&"--quiet"), "{event}: {args:?}");
+                    // Asynchronous, it holds nobody up: time to archive a
+                    // large live chat.
+                    assert_eq!(hook["async"].as_bool(), Some(true), "{event}");
+                    assert_eq!(hook["timeout"].as_u64(), Some(120), "{event}");
                 }
             }
         }
