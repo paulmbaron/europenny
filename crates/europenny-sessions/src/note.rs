@@ -744,37 +744,85 @@ pub(crate) fn check_statement(
     statement_holds(t.message(position), position, quote)
 }
 
-/// Give `new` the id of its version when a record of the same session,
-/// position and topic holds other words: the id of those words
-/// ([`version_id`]), replacing the latest version (the one no other
-/// version replaces). Words some version holds already take that version's
-/// id, so a retry adds nothing. A pure decision on the records.
-pub(crate) fn version_of(all: &[Record], new: &mut Record) {
-    let same = |x: &&Record| {
-        x.session == new.session && x.position == new.position && x.topic == new.topic
+/// Give `new` its place among the records of the same session, position
+/// and topic (its versions). The latest version (the one no other names as
+/// earlier) with the same words: `new` is that record (a retry adds
+/// nothing); when `new` names in `replaces` a record the latest one does not
+/// name yet, that record's id is returned for the caller to set (`Ok(Some)`).
+/// Other words: a new version after the latest one, which it supersedes;
+/// words of an older version that come back are a new version too. A
+/// confirmed latest version is not replaced by another sentence of its
+/// message while the message (`msg`, as read now) still holds its words,
+/// unless `new` names it in `replaces`. A pure decision on the records.
+pub(crate) fn version_of(
+    all: &[Record],
+    new: &mut Record,
+    msg: Option<&crate::transcript::TypedMessage>,
+) -> Result<Option<String>, String> {
+    let versions: Vec<&Record> = all
+        .iter()
+        .filter(|x| x.session == new.session && x.position == new.position && x.topic == new.topic)
+        .collect();
+    // Records written before `previous` existed hold the earlier version in
+    // `replaces`.
+    let earlier_of = |x: &Record| -> Option<String> {
+        x.previous.clone().or_else(|| {
+            x.replaces
+                .clone()
+                .filter(|p| versions.iter().any(|v| &v.id == p))
+        })
     };
-    let versions: Vec<&Record> = all.iter().filter(same).collect();
-    let words = crate::transcript::collapse(&new.quote);
-    if versions.is_empty() {
-        return;
-    }
-    if let Some(v) = versions
+    let Some(latest) = versions
         .iter()
-        .find(|x| crate::transcript::collapse(&x.quote) == words)
-    {
-        new.id = v.id.clone();
-        return;
-    }
-    let latest = versions
-        .iter()
-        .find(|x| {
+        .filter(|x| {
             !versions
                 .iter()
-                .any(|y| y.replaces.as_deref() == Some(x.id.as_str()))
+                .any(|y| earlier_of(y).as_deref() == Some(x.id.as_str()))
         })
-        .or(versions.last());
-    new.replaces = latest.map(|x| x.id.clone());
-    new.id = version_id(&new.session, new.position, &new.topic, &new.quote);
+        .max_by(|a, b| crate::record::later(a, b))
+        .or(versions.last())
+    else {
+        return Ok(None);
+    };
+    let named = new.replaces.as_deref().map(str::trim);
+    if crate::transcript::collapse(&latest.quote) == crate::transcript::collapse(&new.quote) {
+        new.id = latest.id.clone();
+        // The record it names already (not an earlier version of its own).
+        let has = latest
+            .replaces
+            .as_deref()
+            .filter(|p| latest.previous.is_some() || !versions.iter().any(|v| v.id == *p));
+        return match (named, has) {
+            (None, _) => Ok(None),
+            (Some(x), _) if x == latest.id => Err(format!(
+                "replaces names {x}, the record of this message and topic itself; name the record of another topic it replaces"
+            )),
+            (Some(x), Some(y)) if x == y => Ok(None),
+            (Some(x), None) => Ok(Some(x.to_string())),
+            (Some(x), Some(y)) => Err(format!(
+                "{} replaces {y} already, and a record replaces one record by name; it does not take {x} as well. Ask the person which one it replaces, or note the other under a topic of its own",
+                latest.id
+            )),
+        };
+    }
+    if latest.confirmed.is_some()
+        && named != Some(latest.id.as_str())
+        && msg.is_some_and(|m| m.check_quote(&latest.quote) != QuoteCheck::NotFound)
+    {
+        return Err(format!(
+            "{} was confirmed by the person, and message {} still holds its words unchanged: another sentence of the same message does not replace it. Note that sentence under a topic of its own, or, when the person says it replaces {}, name {} in `replaces`",
+            latest.id, new.position, latest.id, latest.id
+        ));
+    }
+    new.previous = Some(latest.id.clone());
+    new.id = version_id(
+        &new.session,
+        new.position,
+        &new.topic,
+        &new.quote,
+        &latest.id,
+    );
+    Ok(None)
 }
 
 /// Why a resolution's `replaces` cannot stand: it names no record, or one
@@ -832,7 +880,7 @@ pub(crate) fn topic_lines(
         let beside = current_topics(&earlier, &r.area);
         if !beside.is_empty() {
             out.push(format!(
-                "new topic {} in {} beside its current topics {}: if it is one of them under another name, ask the person and note it again naming that id in `replaces`",
+                "new topic {} in {} beside its current topics {}: if it is one of them under another name, ask the person; on their word, read this session again (session_digest, then session_note with reread: true in an attended session) with this resolution naming that id in `replaces`",
                 r.topic,
                 r.area,
                 shown(&beside)
@@ -1353,9 +1401,24 @@ pub fn note_session(
             key: r.key.clone(),
             value,
             unit: r.unit.clone(),
+            previous: None,
             replaces: r.replaces.clone(),
             superseded_by: None,
         });
+    }
+    // Its place among the versions of its message and topic: a rewritten
+    // message read again is a new version that replaces the latest one,
+    // both kept; the same words again keep their id; a confirmed record
+    // stays while its message holds its words.
+    let mut name_on: Vec<(String, String)> = Vec::new();
+    for r in &mut records {
+        let at = format!("resolution for message {} ({})", r.position, r.topic);
+        let msg = t.message(r.position).filter(|m| m.end <= bound);
+        match version_of(&all, r, msg) {
+            Ok(Some(x)) => name_on.push((r.id.clone(), x)),
+            Ok(None) => {}
+            Err(e) => problems.push(format!("{at}: {e}")),
+        }
     }
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
@@ -1366,7 +1429,10 @@ pub fn note_session(
             entry.read_position.unwrap_or(0)
         ));
     }
-    let ids: BTreeSet<&str> = records.iter().map(|r| r.id.as_str()).collect();
+    let ids: BTreeSet<(usize, &str)> = records
+        .iter()
+        .map(|r| (r.position, r.topic.as_str()))
+        .collect();
     if ids.len() != records.len() {
         problems.push("two resolutions name the same topic and position; give each once".into());
     }
@@ -1374,13 +1440,6 @@ pub fn note_session(
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
-    // The same session, position and topic with other words (a message the
-    // client rewrote, read again): a new version that replaces the latest
-    // one, both kept. The same words again keep their id: nothing new.
-    for r in &mut records {
-        version_of(&all, r);
-    }
-
     // Store, under the lock taken before the queue was read.
     let before: BTreeMap<String, Record> = all.iter().map(|r| (r.id.clone(), r.clone())).collect();
     let stated_now: BTreeSet<String> = records.iter().map(|r| r.id.clone()).collect();
@@ -1416,6 +1475,17 @@ pub fn note_session(
         }
         new_ids.insert(r.id.clone());
         all.push(r);
+    }
+    // A record noted again with the same words that now names the record it
+    // replaces: the name is kept on it (a record written before `previous`
+    // existed moves its earlier version there first).
+    for (id, x) in &name_on {
+        if let Some(r) = all.iter_mut().find(|r| &r.id == id) {
+            if r.previous.is_none() {
+                r.previous = r.replaces.take();
+            }
+            r.replaces = Some(x.clone());
+        }
     }
     // A note never removes or changes a record of messages it does not
     // cover. A re-read covers them again: a record it no longer states is

@@ -22,6 +22,26 @@ struct World {
 }
 
 impl World {
+    /// An attended re-read of `id` with one resolution.
+    fn reread(
+        &self,
+        id: &str,
+        area: &str,
+        topic: &str,
+        quote: &str,
+        replaces: Option<&str>,
+    ) -> Result<NoteOutcome, SessionError> {
+        let mut r = json!({"area": area, "kind": "decision", "topic": topic,
+            "text": "The person decided.", "quote": quote, "position": 1});
+        if let Some(x) = replaces {
+            r["replaces"] = json!(x);
+        }
+        self.note(
+            json!({"session": id, "stamp": self.digest(id).stamp, "reread": true, "resolutions": [r]}),
+            By::Full,
+        )
+    }
+
     fn new() -> World {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
@@ -413,9 +433,15 @@ fn a_named_replacement_is_settled_like_a_same_topic_one() {
     // A version of the same message and topic wins over the one it
     // replaces, also at the same time.
     let mut v2 = old.clone();
-    v2.id = version_id(&old.session, old.position, &old.topic, "other words");
+    v2.id = version_id(
+        &old.session,
+        old.position,
+        &old.topic,
+        "other words",
+        &old.id,
+    );
     v2.quote = "other words".into();
-    v2.replaces = Some(old.id.clone());
+    v2.previous = Some(old.id.clone());
     let mut rs = vec![v2.clone(), old.clone()];
     settle(&mut rs);
     assert_eq!(get(&rs, &v2.id).state, RecordState::Current);
@@ -454,4 +480,139 @@ fn the_topics_line_names_current_topics_with_ids() {
     assert!(l.contains("and 6 more"), "{l}");
     let none: std::collections::BTreeSet<String> = ["steuer".to_string()].into();
     assert!(topics_line(&rs, &none).is_none());
+}
+
+/// Review item 2: a named `replaces` is kept beside the version chain. The
+/// advice of a new topic beside current ones can be followed: a re-read with
+/// the same words naming the record applies it; one naming another record
+/// than it names already is refused with why; a later version keeps both.
+#[test]
+fn a_named_replacement_is_kept_beside_the_versions() {
+    let w = World::new();
+    let berlin = "I will only consider jobs in Berlin.";
+    let hamburg = "I will only consider jobs in Hamburg.";
+    let bremen = "I will only consider jobs in Hamburg or Bremen.";
+    w.chat("s-one", &[typed(berlin, &day(10, 9))]);
+    w.decide("s-one", "general", "job-location", berlin, 1, By::Full)
+        .unwrap();
+    let first = w.get(berlin);
+    w.chat("s-two", &[typed(hamburg, &day(11, 9))]);
+    let said = w
+        .decide("s-two", "general", "relocation", hamburg, 1, By::Full)
+        .unwrap()
+        .render_text();
+    assert!(said.contains("reread: true"), "{said}");
+    // The advice followed: the same words, now naming the record.
+    let out = w
+        .reread("s-two", "general", "relocation", hamburg, Some(&first.id))
+        .unwrap();
+    assert!(
+        out.changes
+            .iter()
+            .any(|c| c.what == "superseded" && c.id == first.id),
+        "{out:#?}"
+    );
+    let h = w.get(hamburg);
+    assert_eq!(h.replaces.as_deref(), Some(first.id.as_str()));
+    assert_eq!(w.get(berlin).state, RecordState::Superseded);
+    assert_eq!(w.records().len(), 2);
+    // Naming another record as well is refused, with why.
+    w.chat(
+        "s-three",
+        &[typed("I will rent a flat near work.", &day(9, 9))],
+    );
+    w.decide(
+        "s-three",
+        "general",
+        "flat",
+        "I will rent a flat near work.",
+        1,
+        By::Full,
+    )
+    .unwrap();
+    let other = w.get("I will rent a flat near work.");
+    let e = w
+        .reread("s-two", "general", "relocation", hamburg, Some(&other.id))
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains(&format!("replaces {} already", first.id)), "{e}");
+    // The message rewritten: the new version keeps the name and its chain.
+    w.chat("s-two", &[typed(bremen, &day(11, 9))]);
+    sweep(&w.data, NOW, false).unwrap();
+    w.reread("s-two", "general", "relocation", bremen, Some(&first.id))
+        .unwrap();
+    let b = w.get(bremen);
+    assert_eq!(b.previous.as_deref(), Some(h.id.as_str()));
+    assert_eq!(b.replaces.as_deref(), Some(first.id.as_str()));
+    assert_eq!(b.state, RecordState::Current);
+    assert_eq!(w.get(hamburg).state, RecordState::Superseded);
+    assert_eq!(w.get(berlin).state, RecordState::Superseded);
+}
+
+/// Review item 2: "the same words" is matched against the latest version
+/// only: a message rewritten from A to B and back to A makes A current
+/// again.
+#[test]
+fn words_that_come_back_are_current_again() {
+    let w = World::new();
+    w.chat("s-one", &[typed(BERLIN, &day(10, 9))]);
+    w.decide("s-one", "wohnen", "residence", BERLIN, 1, By::Full)
+        .unwrap();
+    for (words, n) in [(MUNICH, 2), (BERLIN, 3)] {
+        w.chat("s-one", &[typed(words, &day(10, 9))]);
+        sweep(&w.data, NOW, false).unwrap();
+        w.reread("s-one", "wohnen", "residence", words, None)
+            .unwrap();
+        assert_eq!(w.records().len(), n);
+    }
+    let current = w.current("wohnen");
+    assert_eq!(current.len(), 1, "{current:#?}");
+    assert_eq!(current[0].quote, BERLIN);
+    let munich = w.get(MUNICH);
+    assert_eq!(current[0].previous.as_deref(), Some(munich.id.as_str()));
+    assert_eq!(munich.state, RecordState::Superseded);
+    // A retry adds nothing.
+    w.reread("s-one", "wohnen", "residence", BERLIN, None)
+        .unwrap();
+    assert_eq!(w.records().len(), 3);
+}
+
+/// Review item 8: a confirmed record is replaced only by other words of a
+/// changed message or by naming it; another sentence of the same unchanged
+/// message under its topic is refused with why.
+#[test]
+fn a_confirmed_record_survives_another_sentence_of_its_message() {
+    let w = World::new();
+    w.chat("s-one", &[typed(&rehearsal(), &day(10, 9))]);
+    w.decide("s-one", "wohnen", "residence", MUNICH, 1, By::Full)
+        .unwrap();
+    let munich = w.get(MUNICH);
+    confirm(&w.data, &munich.id, true, NOW).unwrap();
+    let other = "That was only the interview rehearsal, I am not moving anywhere.";
+    let e = w
+        .reread("s-one", "wohnen", "residence", other, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("was confirmed by the person") && e.contains("topic of its own"),
+        "{e}"
+    );
+    assert_eq!(w.get(MUNICH).state, RecordState::Current);
+    // Named, it replaces it.
+    w.reread("s-one", "wohnen", "residence", other, Some(&munich.id))
+        .unwrap();
+    assert_eq!(w.get(other).state, RecordState::Current);
+    assert_eq!(w.get(MUNICH).state, RecordState::Superseded);
+    // A changed message replaces a confirmed record without a name.
+    let w = World::new();
+    w.chat("s-one", &[typed(BERLIN, &day(10, 9))]);
+    w.decide("s-one", "wohnen", "residence", BERLIN, 1, By::Full)
+        .unwrap();
+    confirm(&w.data, &w.get(BERLIN).id, true, NOW).unwrap();
+    w.chat("s-one", &[typed(MUNICH, &day(10, 9))]);
+    sweep(&w.data, NOW, false).unwrap();
+    w.reread("s-one", "wohnen", "residence", MUNICH, None)
+        .unwrap();
+    assert_eq!(w.get(MUNICH).state, RecordState::Current);
+    assert_eq!(w.get(BERLIN).state, RecordState::Superseded);
 }

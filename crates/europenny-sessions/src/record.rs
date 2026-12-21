@@ -141,9 +141,14 @@ pub struct Record {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
-    /// The record this one replaces whatever its topic: an earlier version of
-    /// the same message (other words), or a record of the same area the note
-    /// named. It supersedes it unless it was stated before it.
+    /// The earlier version of this record: the same session, message and
+    /// topic with other words (a message the client rewrote, or another
+    /// sentence of it). It supersedes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous: Option<String>,
+    /// The record of the same area this one replaces whatever its topic, as
+    /// the note named it. It supersedes it unless it was stated before it.
+    /// Records written before `previous` existed hold an earlier version here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -151,7 +156,7 @@ pub struct Record {
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 27] = [
+const ORDER: [&str; 28] = [
     "area",
     "topic",
     "kind",
@@ -177,6 +182,7 @@ const ORDER: [&str; 27] = [
     "key",
     "value",
     "unit",
+    "previous",
     "replaces",
     "superseded_by",
 ];
@@ -189,11 +195,20 @@ pub fn record_id(session: &str, position: usize, topic: &str) -> String {
 }
 
 /// The id of a later version of a record: the same session, position and
-/// topic with other words (a message the client rewrote), so the same words
-/// read again keep their id and other words get their own.
-pub fn version_id(session: &str, position: usize, topic: &str, quote: &str) -> String {
+/// topic with other words (a message the client rewrote), after the version
+/// `previous`. The same words after the same version keep their id; words
+/// that come back after another version get a new one.
+pub fn version_id(
+    session: &str,
+    position: usize,
+    topic: &str,
+    quote: &str,
+    previous: &str,
+) -> String {
     let q = crate::transcript::collapse(quote);
-    let h = europenny_facts::sha256_hex(format!("{session}\n{position}\n{topic}\n{q}").as_bytes());
+    let h = europenny_facts::sha256_hex(
+        format!("{session}\n{position}\n{topic}\n{q}\n{previous}").as_bytes(),
+    );
     format!("d-{}", h.get(..10).unwrap_or(&h))
 }
 
@@ -232,14 +247,18 @@ impl Record {
 }
 
 /// The order of statements: stated, then position, then session; at a tie,
-/// a record that names the other in `replaces` is the later one.
-fn later(a: &Record, b: &Record) -> Ordering {
+/// a record that names the other in `previous` or `replaces` is the later
+/// one.
+pub(crate) fn later(a: &Record, b: &Record) -> Ordering {
+    let names = |x: &Record, y: &Record| {
+        x.previous.as_deref() == Some(y.id.as_str()) || x.replaces.as_deref() == Some(y.id.as_str())
+    };
     (a.when(), a.position, a.session.as_str())
         .cmp(&(b.when(), b.position, b.session.as_str()))
         .then_with(|| {
-            if a.replaces.as_deref() == Some(b.id.as_str()) {
+            if names(a, b) {
                 Ordering::Greater
-            } else if b.replaces.as_deref() == Some(a.id.as_str()) {
+            } else if names(b, a) {
                 Ordering::Less
             } else {
                 Ordering::Equal
@@ -354,7 +373,19 @@ pub fn settle(records: &mut [Record]) {
         .iter()
         .map(|(k, &i)| (k.clone(), records[i].id.clone()))
         .collect();
-    let replaced = named_replacements(records);
+    let mut replaced = named_replacements(records);
+    // A later version supersedes its previous one, whatever its area.
+    for r in records.iter().filter(|r| r.counts()) {
+        if let Some(p) = r.previous.as_deref()
+            && records
+                .iter()
+                .any(|o| o.id == p && o.id != r.id && o.counts())
+        {
+            replaced
+                .entry(p.to_string())
+                .or_insert_with(|| r.id.clone());
+        }
+    }
     for r in records.iter_mut() {
         if r.rejected.is_some() {
             r.state = RecordState::Rejected;
@@ -493,6 +524,7 @@ pub(crate) mod tests {
             key: None,
             value: None,
             unit: None,
+            previous: None,
             replaces: None,
             superseded_by: None,
         }
