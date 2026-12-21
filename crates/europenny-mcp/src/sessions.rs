@@ -1025,6 +1025,9 @@ mod tests {
             ),
         )
         .unwrap();
+        // A configured root reads its chats whole whatever their boundary:
+        // without it the stamped boundary holds.
+        std::fs::write(data.join("_europenny/europenny.toml"), "[sessions]\n").unwrap();
         let r = call(&s, "search", json!({"query": "Keller"}));
         assert!(r.text.contains("(4 messages)"), "{}", r.text);
         assert!(
@@ -1035,6 +1038,7 @@ mod tests {
             r.text
         );
         std::fs::write(&q, text).unwrap();
+        conf("");
         // Archiving off: the scope line says so.
         conf("archive = false\n");
         let r = call(&s, "search", json!({"query": "Keller"}));
