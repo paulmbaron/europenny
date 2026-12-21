@@ -11,6 +11,8 @@ cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
 
 Building needs Rust 1.89 or newer and a C compiler (the bank store's SQLite is compiled in). `europenny --version` checks that it is found.
 
+After an upgrade, restart the chats that are open: their server is still the older one, and it refuses a `decisions.md` with fields it does not know.
+
 ## 2. The plugin
 ```
 claude plugin marketplace add pmb0ss/europenny
