@@ -102,6 +102,9 @@ pub struct WritePlan {
     /// The sheet text that would be written.
     #[serde(skip)]
     pub text: String,
+    /// The vault the sheet goes to (the request's, else the draft's).
+    #[serde(skip)]
+    vault: Option<String>,
     #[serde(skip)]
     vault_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -115,16 +118,22 @@ pub struct WritePlan {
 }
 
 /// The receipt's version prefix.
-const RECEIPT_PREFIX: &str = "r1";
+const RECEIPT_PREFIX: &str = "r2";
 
-/// The receipt `sheet_check` gives for a draft and its originals in order
-/// (their inbox paths and SHA-256): `r1-<draft>-<original>...-<sum>`, 8 hex
-/// digits of each file's SHA-256 and 12 of one over all of them. A write
-/// that names it files only what was checked. A pure function.
-pub fn receipt(draft: &str, originals: &[(&str, &str)]) -> String {
+/// The receipt `sheet_check` gives for a draft, the vault it is filed into
+/// and its originals in order (their inbox paths and SHA-256):
+/// `r2-<draft>-<vault>-<original>...-<sum>`, 8 hex digits of the SHA-256 of
+/// each and 12 of one over all of them. A write that names it files only
+/// what was checked, into the vault it was checked for. A pure function.
+pub fn receipt(draft: &str, vault: &str, originals: &[(&str, &str)]) -> String {
     let draft_sha = europenny_facts::sha256_hex(draft.as_bytes());
-    let mut all = format!("draft\n{draft_sha}\n");
-    let mut parts = vec![RECEIPT_PREFIX.to_string(), short(&draft_sha, 8)];
+    let vault_sha = europenny_facts::sha256_hex(vault.as_bytes());
+    let mut all = format!("draft\n{draft_sha}\nvault\n{vault_sha}\n");
+    let mut parts = vec![
+        RECEIPT_PREFIX.to_string(),
+        short(&draft_sha, 8),
+        short(&vault_sha, 8),
+    ];
     for (from, sha) in originals {
         all.push_str(&format!("{from}\n{sha}\n"));
         parts.push(short(sha, 8));
@@ -137,11 +146,17 @@ fn short(hex: &str, n: usize) -> String {
     hex.get(..n).unwrap_or(hex).to_string()
 }
 
-/// Why `given` is not the receipt of `draft` and `originals` as they are
-/// now, naming the file that changed; `None` when it is. A pure function.
-pub fn receipt_problem(given: &str, draft: &str, originals: &[(&str, &str)]) -> Option<String> {
+/// Why `given` is not the receipt of `draft`, `vault` and `originals` as
+/// they are now, naming the file that changed or the vault; `None` when it
+/// is. A pure function.
+pub fn receipt_problem(
+    given: &str,
+    draft: &str,
+    vault: &str,
+    originals: &[(&str, &str)],
+) -> Option<String> {
     let given = given.trim();
-    let now = receipt(draft, originals);
+    let now = receipt(draft, vault, originals);
     if given == now {
         return None;
     }
@@ -149,7 +164,7 @@ pub fn receipt_problem(given: &str, draft: &str, originals: &[(&str, &str)]) -> 
         "read it again, check the draft with sheet_check and write with the receipt it gives";
     let g: Vec<&str> = given.split('-').collect();
     let n: Vec<&str> = now.split('-').collect();
-    if g.first() != Some(&RECEIPT_PREFIX) || g.len() < 3 {
+    if g.first() != Some(&RECEIPT_PREFIX) || g.len() < 4 {
         return Some(format!(
             "`{}` is not a receipt of sheet_check; check the draft with sheet_check and write with the receipt it gives",
             europenny_facts::one_line(given)
@@ -158,7 +173,7 @@ pub fn receipt_problem(given: &str, draft: &str, originals: &[(&str, &str)]) -> 
     if g.len() != n.len() {
         return Some(format!(
             "the receipt is for {} original(s), this write names {}; check the draft with sheet_check and write with the receipt it gives",
-            g.len() - 3,
+            g.len() - 4,
             originals.len()
         ));
     }
@@ -167,8 +182,14 @@ pub fn receipt_problem(given: &str, draft: &str, originals: &[(&str, &str)]) -> 
             "the draft changed since sheet_check gave this receipt; {again}"
         ));
     }
+    if g.get(2) != n.get(2) {
+        return Some(format!(
+            "the receipt was given for another vault than {}; check the draft with sheet_check for the vault it is filed into and write with the receipt it gives",
+            europenny_facts::one_line(vault)
+        ));
+    }
     for (i, (from, _)) in originals.iter().enumerate() {
-        if g.get(i + 2) != n.get(i + 2) {
+        if g.get(i + 3) != n.get(i + 3) {
             return Some(format!(
                 "the original {from} changed since sheet_check gave this receipt (or the originals are named in another order); {again}"
             ));
@@ -187,7 +208,11 @@ impl WritePlan {
     /// The receipt of this plan's draft (`draft`, as sent) and originals:
     /// see [`receipt`].
     pub fn receipt(&self, draft: &str) -> String {
-        receipt(draft, &self.receipt_originals())
+        receipt(
+            draft,
+            self.vault.as_deref().unwrap_or_default(),
+            &self.receipt_originals(),
+        )
     }
 
     fn receipt_originals(&self) -> Vec<(&str, &str)> {
@@ -772,6 +797,7 @@ pub fn plan_write(
         originals: planned,
         refusals: Vec::new(),
         text,
+        vault: vault.clone(),
         vault_dir: None,
         sheets_dir: None,
         sheet_abs: None,
@@ -1251,7 +1277,14 @@ pub fn write_sheet_checked(
 ) -> Result<WriteOutcome, WriteError> {
     let root = cfg.require_data()?;
     let stale = |plan: &WritePlan| {
-        checked.and_then(|r| receipt_problem(r, req.draft, &plan.receipt_originals()))
+        checked.and_then(|r| {
+            receipt_problem(
+                r,
+                req.draft,
+                plan.vault.as_deref().unwrap_or_default(),
+                &plan.receipt_originals(),
+            )
+        })
     };
     let (id, _) = draft_id_vault(cfg, req.draft, req.vault);
     let refused = |e: String| WriteError::Refused {
@@ -1724,13 +1757,18 @@ mod tests {
     fn a_receipt_names_what_changed() {
         let a = "a".repeat(64);
         let b = "b".repeat(64);
-        let r = receipt("draft", &[("eingang/x.jpg", &a), ("eingang/y.jpg", &b)]);
-        assert!(r.starts_with("r1-") && r.split('-').count() == 5, "{r}");
+        let r = receipt(
+            "draft",
+            "vertraege",
+            &[("eingang/x.jpg", &a), ("eingang/y.jpg", &b)],
+        );
+        assert!(r.starts_with("r2-") && r.split('-').count() == 6, "{r}");
         assert!(r.chars().count() < 60, "short: {r}");
         let now = |d: &str, y: &str| {
             receipt_problem(
                 &r,
                 d,
+                "vertraege",
                 &[("eingang/x.jpg", a.as_str()), ("eingang/y.jpg", y)],
             )
         };
@@ -1741,15 +1779,24 @@ mod tests {
         assert!(why.contains("the original eingang/y.jpg changed"), "{why}");
         assert!(why.contains("read it again"), "{why}");
         assert!(
-            receipt_problem(&r, "draft", &[("eingang/x.jpg", &a)])
+            receipt_problem(&r, "draft", "vertraege", &[("eingang/x.jpg", &a)])
                 .unwrap()
                 .contains("for 2 original(s), this write names 1")
         );
         assert!(
-            receipt_problem("hello", "draft", &[])
+            receipt_problem("hello", "draft", "vertraege", &[])
                 .unwrap()
                 .contains("not a receipt")
         );
+        // Checked for one vault, written into another: refused, naming it.
+        let other = receipt_problem(
+            &r,
+            "draft",
+            "wohnen",
+            &[("eingang/x.jpg", &a), ("eingang/y.jpg", &b)],
+        )
+        .unwrap();
+        assert!(other.contains("another vault than wohnen"), "{other}");
     }
 
     /// Fault B: the receipt of sheet_check is compared under the write lock
@@ -1795,6 +1842,16 @@ mod tests {
             .unwrap()
             .receipt(&good);
         assert_ne!(r, r2);
+        // Into another vault than checked: refused, nothing made (the draft
+        // names its vault and the receipt binds it too).
+        let into = WriteRequest {
+            draft: &good,
+            vault: Some("archiv"),
+            originals: &o,
+            create_vault: true,
+        };
+        assert!(write_sheet_checked(&cfg, &into, d(TODAY), Some(&r2)).is_err());
+        assert!(!root.join("archiv").exists());
         write_sheet_checked(&cfg, &req(&good, &o), d(TODAY), Some(&r2)).unwrap();
     }
 

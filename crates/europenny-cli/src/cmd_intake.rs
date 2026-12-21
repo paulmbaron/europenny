@@ -706,7 +706,7 @@ mod tests {
         };
         let run_vec = |v: Vec<String>| run_args(&v.iter().map(String::as_str).collect::<Vec<_>>());
         assert_eq!(run_vec(args(&[])), 2);
-        assert_eq!(run_vec(args(&["--receipt", "r1-bogus"])), 2);
+        assert_eq!(run_vec(args(&["--receipt", "r2-bogus"])), 2);
         assert!(
             tmp.path()
                 .join("eingang/2026-11-28-fitness-brief.jpg")
