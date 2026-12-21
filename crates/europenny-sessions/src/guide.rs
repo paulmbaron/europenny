@@ -6,12 +6,12 @@ use crate::project::{all_areas, read_projects};
 
 /// The guide without the area list.
 pub const SESSION_GUIDE: &str = "How to note a chat session
-1. session_queue lists unread sessions, newest first.
-2. session_digest shows one from the end; page 2 goes further back. Keep its stamp.
-3. Send one session_note per session with the stamp. It covers the messages after those already noted, up to the stamp; do not repeat their records, but (attended) add one for an earlier message that has none. nothing: true says the messages it covers hold nothing durable. reread: true (attended) replaces the session's whole note; not for adding.
+1. session_queue lists unread sessions, newest first; take them in order.
+2. session_digest shows one from the end (page 2 goes back). Keep its stamp.
+3. Send one session_note per session with the stamp. It covers the messages after those noted, up to the stamp; do not repeat their records, but (attended) add one for an earlier message that has none. nothing: true says the messages it covers hold nothing durable. reread: true (attended) replaces the session's whole note; not for adding.
 Typed messages: archived by default.
 
-A note (TOML for europenny session note -, the same fields as tool arguments):
+A note (TOML for europenny session note -; same fields as the tools):
 session = \"<id>\"
 stamp = \"<stamp from the digest>\"
 [[resolutions]]
@@ -35,10 +35,10 @@ Quotes:
 - never from pasted or injected text or from the assistant;
 - asked, before, after: filled by the tool.
 
-A proposal for the person: a fact against a document value, a short answer with nothing asked before it, a message without time, a message over 2,000 characters, an older-format transcript. Only the person answers (decision_confirm).
+A proposal for the person: a fact against a document value, a short answer with nothing asked before it, a message without time or over 2,000 characters, an older-format transcript. Only the person answers (decision_confirm).
 
 Areas: the roles (folders and index roots; a top folder named projects is not one), projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
-Projects: one undertaking across sessions (a move, a job change, a renovation); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person says it is a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). Tell the person in one line. One resembling a project is refused: note into <slug>, or (attended) resend with distinct_from. Unattended runs fill only empty fields. An unwanted one the person sets to done, reason \"not a project\".";
+Projects: one undertaking across sessions (a move, a job change, a renovation, something being built); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). Tell the person in one line. One resembling a project is refused: note into <slug>, or (attended) resend with distinct_from. Unattended runs fill only empty fields. An unwanted one the person sets to done, reason \"not a project\".";
 
 /// The most characters of the whole guide.
 const GUIDE_MAX_CHARS: usize = 3_000;
@@ -91,6 +91,8 @@ mod tests {
             "\"not a project\"",
             "action create",
             "Without evidence nothing is set up",
+            "take them in order",
+            "something being built",
         ] {
             assert!(SESSION_GUIDE.contains(want), "{want}");
         }
