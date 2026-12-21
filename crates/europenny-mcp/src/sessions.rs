@@ -639,6 +639,12 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
                     europenny_sessions::CHAT_READ_BOUND / (1024 * 1024)
                 ));
             }
+            if c.hidden > 0 {
+                missing.push(format!(
+                    "chats: {} typed messages from before europenny began reading were not searched",
+                    c.hidden
+                ));
+            }
             crate::search::chat_hits(&c.messages, &words)
         }
         Err(e) => {
@@ -1006,6 +1012,29 @@ mod tests {
         let r = call(&s, "search", json!({"query": "zyxwvut"}));
         assert!(r.text.starts_with("0 hits for \"zyxwvut\""), "{}", r.text);
         assert!(!r.text.contains("from chats"), "{}", r.text);
+        // A chat read from a later boundary: the scope line counts what
+        // lies before it (review item 6).
+        let q = data.join("_europenny/sessions/queue.jsonl");
+        let text = std::fs::read_to_string(&q).unwrap();
+        assert!(text.contains("\"read_from\":\"whole\""), "{text}");
+        std::fs::write(
+            &q,
+            text.replace(
+                "\"read_from\":\"whole\"",
+                "\"read_from\":{\"since\":\"2026-12-10T12:00:00.000Z\"}",
+            ),
+        )
+        .unwrap();
+        let r = call(&s, "search", json!({"query": "Keller"}));
+        assert!(r.text.contains("(4 messages)"), "{}", r.text);
+        assert!(
+            r.text.contains(
+                "chats: 3 typed messages from before europenny began reading were not searched"
+            ),
+            "{}",
+            r.text
+        );
+        std::fs::write(&q, text).unwrap();
         // Archiving off: the scope line says so.
         conf("archive = false\n");
         let r = call(&s, "search", json!({"query": "Keller"}));
