@@ -57,6 +57,11 @@ pub struct SessionDigest {
     pub cwd: Option<String>,
     pub version: Option<String>,
     pub typed: usize,
+    /// Typed messages left out because they lie before the moment
+    /// europenny began reading this client's chats (a learned root); a
+    /// configured root shows them.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub before_boundary: usize,
     pub stats: ReadStats,
     pub page: usize,
     pub pages: usize,
@@ -83,6 +88,10 @@ pub struct DigestRequest {
     /// A session not in the queue is looked for in the transcript roots
     /// and registered (not in the read-only profile).
     pub register: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 fn cut(s: &str, from: usize, max: usize) -> (String, usize) {
@@ -221,12 +230,18 @@ pub fn session_digest(
     let part = noted_part(e);
     let mut marks: Vec<u64> = part.iter().map(|(n, _)| *n).collect();
     marks.extend(crate::archive::reach_of(data_dir, &e.session_id));
-    let (t, st, from_archive) = read_or_archive(data_dir, e, &marks)?;
+    let (t, st, from_archive, hidden) = read_or_archive(data_dir, e, &marks)?;
     let stamp = t.stamp();
     let rewritten = part
         .as_ref()
         .is_some_and(|(n, h)| beyond_noted(&t, *n, h) == Beyond::Rewritten);
     let mut notes = Vec::new();
+    if hidden.count > 0 {
+        notes.push(crate::queue::before_boundary_line(
+            hidden.count,
+            hidden.since.as_deref(),
+        ));
+    }
     if let Some(why) = from_archive.as_ref().map(|f| &f.why) {
         notes.push(format!(
             "{why}; it shows the person's typed messages as the archive keeps them, and the stamp names the archived part"
@@ -295,16 +310,16 @@ pub fn session_digest(
     } else {
         e.read_position.unwrap_or(0)
     };
+    let last_position = t.messages.last().map_or(0, |m| m.position);
     if let (Some(n), false) = (&e.noted, rewritten) {
         let p = noted_up_to;
         notes.push(format!(
             "noted before on {} up to message {p}; {}",
             n.get(..10).unwrap_or(n),
-            if p < t.messages.len() {
+            if p < last_position {
                 format!(
-                    "a note now covers messages {} to {}; the records of messages up to {p} stay as they are",
+                    "a note now covers messages {} to {last_position}; the records of messages up to {p} stay as they are",
                     p + 1,
-                    t.messages.len()
                 )
             } else {
                 "no typed message since: nothing to note".to_string()
@@ -315,8 +330,16 @@ pub fn session_digest(
         Some(p) => {
             let m = t.message(p).ok_or_else(|| {
                 SessionError::refused(format!(
-                    "there is no typed message at position {p}; this transcript has {}",
-                    t.messages.len()
+                    "there is no typed message at position {p}; this transcript has {}{}",
+                    t.messages.len(),
+                    if hidden.count > 0 {
+                        format!(
+                            " (and {} earlier ones before europenny began reading this client's chats, which are not shown)",
+                            hidden.count
+                        )
+                    } else {
+                        String::new()
+                    }
                 ))
             })?;
             (
@@ -350,6 +373,7 @@ pub fn session_digest(
         cwd: t.cwd.clone(),
         version: t.version.clone(),
         typed: t.messages.len(),
+        before_boundary: hidden.count,
         stats: t.stats.clone(),
         page,
         pages,
@@ -373,10 +397,44 @@ pub(crate) fn not_registered(session: &str, looked: bool) -> SessionError {
     ))
 }
 
+/// The typed messages a read left out because they lie before the moment
+/// the tool began reading this client's chats (a learned root), and that
+/// moment.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Hidden {
+    pub count: usize,
+    pub since: Option<String>,
+}
+
 /// Read the transcript of a queued session; when it is gone or cannot be
 /// read and the tool's archive keeps it, the archive's latest stretch, with
-/// why. The stat is the transcript's, `None` from the archive.
+/// why. The stat is the transcript's, `None` from the archive. Under a
+/// learned root, what was typed before it was learned is left out of
+/// either, positions kept ([`crate::queue::hide_before`]).
 pub(crate) fn read_or_archive(
+    data: &Path,
+    e: &QueueEntry,
+    marks: &[u64],
+) -> Result<
+    (
+        Transcript,
+        Option<Stat>,
+        Option<crate::archive::FromArchive>,
+        Hidden,
+    ),
+    SessionError,
+> {
+    let (mut t, st, from) = read_whole_or_archive(data, e, marks)?;
+    let cfg = crate::queue::sessions_config(data)?;
+    let since = crate::queue::content_boundary(&cfg, &e.transcript);
+    let count = since
+        .as_deref()
+        .map_or(0, |b| crate::queue::hide_before(&mut t, b));
+    Ok((t, st, from, Hidden { count, since }))
+}
+
+/// [`read_or_archive`] before the boundary is applied.
+fn read_whole_or_archive(
     data: &Path,
     e: &QueueEntry,
     marks: &[u64],

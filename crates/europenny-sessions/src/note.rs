@@ -728,7 +728,7 @@ pub(crate) fn check_statement(
         .find(session)
         .cloned()
         .ok_or_else(|| format!("session {session} is not registered"))?;
-    let (t, _, _) = read_or_archive(data, &entry, &[]).map_err(|e| e.to_string())?;
+    let (t, _, _, _) = read_or_archive(data, &entry, &[]).map_err(|e| e.to_string())?;
     statement_holds(t.message(position), position, quote)
 }
 
@@ -778,6 +778,12 @@ pub fn note_session(
     if queue_view(&data)?.find(&d.session).is_none() {
         register_from_roots(&data, &d.session, now)?
             .ok_or_else(|| not_registered(&d.session, true))?;
+        if queue_view(&data)?.find(&d.session).is_none() {
+            return Err(SessionError::refused(format!(
+                "every typed message of session {} lies before europenny began reading this client's chats, so nothing of it can be noted; to have it read, name the transcripts folder in [sessions] roots of _europenny/europenny.toml",
+                d.session
+            )));
+        }
     }
     // The note is bound to the part of the transcript the digest read: the
     // file may have grown since (a running session grows with every tool
@@ -824,7 +830,7 @@ pub fn note_session(
             .and_then(|a| a.as_ref()?.latest()?.reach())
             .map(|(n, _)| n),
     );
-    let (t, st, from_archive) = read_or_archive(&data, &entry, &marks)?;
+    let (t, st, from_archive, _) = read_or_archive(&data, &entry, &marks)?;
     if t.read_bytes < bound || t.hash_at(bound) != Some(hash.as_str()) {
         return Err(SessionError::refused(format!(
             "the transcript has changed since the digest you read: its first {bound} bytes are not the ones the stamp was taken from (now {} bytes); read session_digest again and note from that",

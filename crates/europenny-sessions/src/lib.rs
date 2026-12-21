@@ -69,11 +69,11 @@ pub use project::{
 pub use queue::{
     Beyond, Coverage, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile, QueueView,
     REWRITTEN, RUN_ENV, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig,
-    Spool, SpoolMark, Stat, State, SweepReport, after_learned, below_root, beyond_noted, coverage,
-    find_in_roots, gone_before_read, link_on_the_way, mark, mark_start, newest, noted_part,
-    now_text, parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
-    register_from_roots, sessions_config, settle_beyond, spool_waiting, start_line, start_refusal,
-    stat, stat_of, sweep, sweep_with, tmp_is_young,
+    Spool, SpoolMark, Stat, State, SweepReport, after_learned, below_root, beyond_noted,
+    content_boundary, coverage, find_in_roots, gone_before_read, hide_before, link_on_the_way,
+    mark, mark_start, newest, noted_part, now_text, parse_hook_input, partly_read, queue_view,
+    read_queue, read_spool, register, register_from_roots, sessions_config, settle_beyond,
+    spool_waiting, start_line, start_refusal, stat, stat_of, sweep, sweep_with, tmp_is_young,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,
@@ -98,3 +98,5 @@ pub use transcript::{
 mod acceptance;
 #[cfg(test)]
 mod archive_tests;
+#[cfg(test)]
+mod boundary_tests;

@@ -32,7 +32,7 @@ archive = false
 - **The chat archive fills.** A quiet background sweep at each start and at each end folds the registrations into the queue, finds chats no hook reported and keeps the copy described above; the end sweep leaves the next chat a brief that is up to date.
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped.
-- **Past chats are not read.** From a learned folder europenny takes the chats from the moment it learned it on, not the ones from before the install.
+- **Past chats are not read.** From a learned folder europenny takes what was typed from the moment it learned it on: neither the chats from before the install nor, in an older chat resumed later, the messages typed before the install are read, archived or searchable. Such a chat's digest says how many earlier messages it leaves out.
 - **The MCP server** gives each chat the tools; the skill says when to use them.
 
 Nothing is written outside the data folder, and nothing goes over the network.

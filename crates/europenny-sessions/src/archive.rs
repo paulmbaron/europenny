@@ -626,6 +626,10 @@ pub(crate) fn take_in(
     if !archiving(&cfg, entry) {
         return Ok(None);
     }
+    // Under a learned root, nothing typed before it was learned is kept.
+    let mut seen = t.clone();
+    let hidden = crate::queue::hide_for(&cfg, &entry.transcript, &mut seen);
+    let t = &seen;
     // The transcript's length now, under the lock: a read shorter than the
     // archived part is a rewrite only when the file is shorter too.
     let size_now = stat(Path::new(&entry.transcript)).map(|s| s.size);
@@ -646,7 +650,26 @@ pub(crate) fn take_in(
     entry.archived = Some(stamp.to_string());
     entry.archived_parser = Some(PARSER_VERSION);
     entry.archived_position = step.last_position.or(entry.archived_position);
+    settle_before_boundary(entry, t, hidden);
     Ok(Some(step))
+}
+
+/// Why a session with nothing typed after the boundary needs no note.
+pub(crate) const ALL_BEFORE_BOUNDARY: &str =
+    "every typed message lies before europenny began reading this client's chats: nothing to note";
+
+/// A session never noted whose typed messages all lie before the boundary
+/// (`hidden` of them, none left in `t`) has nothing to note: it is read as
+/// far as `t` reaches, so it is not counted as unread; a message typed later
+/// makes it new again. A pure decision on the entry.
+pub(crate) fn settle_before_boundary(entry: &mut QueueEntry, t: &Transcript, hidden: usize) {
+    if hidden == 0 || !t.messages.is_empty() || entry.noted.is_some() || entry.state != State::New {
+        return;
+    }
+    entry.state = State::Read;
+    entry.reason = Some(ALL_BEFORE_BOUNDARY.to_string());
+    entry.read_bytes = Some(t.read_bytes);
+    entry.noted_stamp = Some(t.stamp());
 }
 
 /// The archive's furthest point of the session, read without the lock: a
@@ -1303,6 +1326,16 @@ pub struct ChatArchive {
 /// before and unchanged come from the cache.
 pub const CHAT_READ_BOUND: u64 = 64 * 1024 * 1024;
 
+/// The learned roots and their times as one text: the search cache reads a
+/// file again when they change. Empty with configured roots.
+fn boundary_key(cfg: &SessionsConfig) -> String {
+    if cfg.learned {
+        format!("{:?}{:?}", cfg.roots, cfg.learned_since)
+    } else {
+        String::new()
+    }
+}
+
 /// One archive file as read for search, with the size and time it had.
 #[derive(Debug, Clone)]
 struct CachedChats {
@@ -1310,6 +1343,9 @@ struct CachedChats {
     modified: Option<std::time::SystemTime>,
     messages: Vec<ChatMessage>,
     skipped: usize,
+    /// The boundaries it was read under ([`boundary_key`]): read again when
+    /// they change.
+    boundaries: String,
 }
 
 /// Archive files read for search, kept for a server run: a file is read
@@ -1337,6 +1373,8 @@ pub fn archived_chats_cached(
     bound: u64,
 ) -> Result<ChatArchive, SessionError> {
     let dir = data.join("_europenny").join(SESSIONS_DIR).join(RAW_DIR);
+    let cfg = sessions_config(data).unwrap_or_default();
+    let boundaries = boundary_key(&cfg);
     let mut out = ChatArchive::default();
     match std::fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -1373,7 +1411,7 @@ pub fn archived_chats_cached(
         let cached = cache
             .files
             .get(&name)
-            .filter(|c| c.len == len && c.modified == modified);
+            .filter(|c| c.len == len && c.modified == modified && c.boundaries == boundaries);
         let c = match cached {
             Some(c) => c.clone(),
             None => {
@@ -1393,8 +1431,9 @@ pub fn archived_chats_cached(
                 let c = CachedChats {
                     len,
                     modified,
-                    messages: chat_messages(id, &a),
+                    messages: chat_messages(id, &a, &cfg),
                     skipped: a.skipped,
+                    boundaries: boundaries.clone(),
                 };
                 cache.files.insert(name.clone(), c.clone());
                 c
@@ -1410,13 +1449,21 @@ pub fn archived_chats_cached(
 }
 
 /// The typed messages of one archive, each once: a message a later stretch
-/// holds again (same time and words) with the later position. A pure
+/// holds again (same time and words) with the later position. Under a
+/// learned root, a message typed before it was learned (or without a
+/// time) is left out, also when an older archive holds it. A pure
 /// function.
-fn chat_messages(id: &str, a: &Archive) -> Vec<ChatMessage> {
+fn chat_messages(id: &str, a: &Archive, cfg: &SessionsConfig) -> Vec<ChatMessage> {
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut kept: Vec<ChatMessage> = Vec::new();
     for s in a.stretches.iter().rev() {
+        let since = crate::queue::content_boundary(cfg, &s.transcript);
         for m in &s.messages {
+            if let Some(b) = &since
+                && !crate::queue::typed_after(m.time.as_deref(), b)
+            {
+                continue;
+            }
             let text = m.typed().own_text();
             if text.is_empty() {
                 continue;

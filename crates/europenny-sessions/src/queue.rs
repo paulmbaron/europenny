@@ -1027,7 +1027,9 @@ pub fn find_in_roots(roots: &[String], id: &str) -> Option<(PathBuf, Stat)> {
 
 /// Register a session no hook has reported yet (a running one: its end
 /// hook has not run) from the configured roots, under the write lock with
-/// a run log line. `Ok(None)` when no root holds `<id>.jsonl`.
+/// a run log line. `Ok(None)` when no root holds `<id>.jsonl`. Under a
+/// learned root, a chat with no typed message since the root was learned
+/// is not registered: the entry it would get is returned, not stored.
 pub fn register_from_roots(
     data_dir: &Path,
     id: &str,
@@ -1042,6 +1044,23 @@ pub fn register_from_roots(
         return Err(SessionError::refused(format!(
             "the transcript path passes through a link ({l}); it is not read"
         )));
+    }
+    // Under a learned root, a chat with nothing typed since the root was
+    // learned holds nothing the tool reads: it is not registered (so it is
+    // neither archived nor counted as unread), and the entry is handed back
+    // as it would be, for the digest to say so.
+    if let Some(since) = content_boundary(&cfg, &shown) {
+        let typed_since = crate::digest::read_queued_at(id, &shown, &[])
+            .map(|(mut t, _)| {
+                hide_before(&mut t, &since);
+                !t.messages.is_empty()
+            })
+            .unwrap_or(true);
+        if !typed_since {
+            let mut entries = Vec::new();
+            register(&mut entries, id, &shown, None, Some(&st), now, "lookup");
+            return Ok(entries.pop());
+        }
     }
     let lock = JournalLock::acquire(data_dir)?;
     let mut l = load_locked(&lock)?;
@@ -1350,6 +1369,68 @@ pub fn sessions_config(data_dir: &Path) -> Result<SessionsConfig, SessionError> 
 pub fn after_learned(modified: Option<&str>, learned: &str) -> bool {
     let second = |t: &str| t.get(..19).unwrap_or(t).to_string();
     modified.is_some_and(|m| second(m) >= second(learned))
+}
+
+/// The moment from which the person's typed messages in the transcript at
+/// `transcript` are read: with learned roots (no configured `roots`), the
+/// time the root that holds it was learned (the deepest such root; below
+/// none, the latest learned time); `None` with configured roots, which are
+/// read whole. A pure decision on strings.
+pub fn content_boundary(cfg: &SessionsConfig, transcript: &str) -> Option<String> {
+    if !cfg.learned {
+        return None;
+    }
+    let holding = cfg
+        .roots
+        .iter()
+        .zip(&cfg.learned_since)
+        .filter(|(r, _)| below_root(transcript, std::slice::from_ref(*r)))
+        .max_by_key(|(r, _)| Path::new(r.as_str()).components().count())
+        .map(|(_, t)| t.clone());
+    holding.or_else(|| cfg.learned_since.iter().max().cloned())
+}
+
+/// Leave out of `t` every typed message stamped before `since`, and every
+/// one without a readable time: what was typed before a learned root was
+/// learned is not read. Positions are not counted again, so the messages
+/// kept keep theirs. How many were left out.
+pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> usize {
+    let before = t.messages.len();
+    t.messages.retain(|m| typed_after(m.time.as_deref(), since));
+    before - t.messages.len()
+}
+
+/// True when a message stamped `time` lies at or after `since`, compared
+/// as UTC times to the second; a time that does not parse is before. A pure
+/// decision on strings.
+pub(crate) fn typed_after(time: Option<&str>, since: &str) -> bool {
+    let utc = |s: &str| crate::transcript::utc(s);
+    match (time.and_then(utc), utc(since)) {
+        (Some(t), Some(s)) => after_learned(Some(&t), &s),
+        _ => false,
+    }
+}
+
+/// [`hide_before`] with the boundary of the entry's transcript under `cfg`:
+/// how many typed messages were left out (none with configured roots).
+pub(crate) fn hide_for(
+    cfg: &SessionsConfig,
+    transcript: &str,
+    t: &mut crate::transcript::Transcript,
+) -> usize {
+    content_boundary(cfg, transcript).map_or(0, |b| hide_before(t, &b))
+}
+
+/// The line a digest gives when typed messages lie before the boundary.
+pub(crate) fn before_boundary_line(n: usize, since: Option<&str>) -> String {
+    let when = since.map_or(String::new(), |s| {
+        format!(" (before {})", s.get(..16).unwrap_or(s).replace('T', " "))
+    });
+    format!(
+        "{n} earlier typed message{} of this chat lie{} before europenny began reading this client's chats{when}: not shown, archived, quotable or searchable; to have them read, name the transcripts folder in [sessions] roots of _europenny/europenny.toml",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "s" } else { "" }
+    )
 }
 
 /// `[sessions]` as the person's file states it, nothing learned.
@@ -1750,6 +1831,11 @@ pub fn sweep_with(
                     .and_then(crate::archive::PreRead::transcript)
                     .or(own.as_ref());
                 if let Some(t) = read {
+                    // What was typed before a learned root was learned
+                    // does not count as typed beyond the noted part.
+                    let mut seen = t.clone();
+                    hide_for(&cfg, &e.transcript, &mut seen);
+                    let t = &seen;
                     let b = beyond_noted(t, n, &h);
                     settle_beyond(e, t, b);
                     if b == Beyond::Rewritten {
