@@ -284,10 +284,14 @@ fn a_decision_under_another_topic_name_is_replaced_by_name() {
             reply("Noted.", &day(11, 9), None),
         ],
     );
-    // The digest names the current topics of the areas.
+    // The digest of a session without records counts the topics of the
+    // other areas and says how to list them (review item 3).
     let text = w.digest("s-two").render_text();
-    assert!(text.contains("current topics"), "{text}");
-    assert!(text.contains("general: job-location"), "{text}");
+    assert!(!text.contains("general: job-location"), "{text}");
+    assert!(
+        text.contains("1 current topic in 1 other area not listed here; the decisions tool"),
+        "{text}"
+    );
     let out = w
         .decide("s-two", "general", "relocation", hamburg, 1, By::Full)
         .unwrap();
@@ -297,6 +301,10 @@ fn a_decision_under_another_topic_name_is_replaced_by_name() {
         "{said}"
     );
     let first_hamburg = w.get(hamburg);
+    // Now it has records in general: their topics are named.
+    let text = w.digest("s-two").render_text();
+    assert!(text.contains("general: job-location (d-"), "{text}");
+    assert!(!text.contains("other area"), "{text}");
     // A third session reuses the first topic and names the record it
     // replaces under the other one.
     w.chat(
@@ -477,7 +485,17 @@ fn the_topics_line_names_current_topics_with_ids() {
     let both: std::collections::BTreeSet<String> =
         ["general".to_string(), "wohnen".to_string()].into();
     let l = topics_line(&rs, &both).unwrap();
-    assert!(l.contains("and 6 more"), "{l}");
+    // Each area capped on its own (review item 3).
+    assert!(l.contains("t-14 (d-") && !l.contains("t-15 (d-"), "{l}");
+    assert!(l.contains("and 30 more; wohnen: rent (d-"), "{l}");
+    assert_eq!(
+        other_topics_line(&rs, &one).as_deref(),
+        Some(
+            "45 current topics in 1 other area not listed here; the decisions tool lists an area's topics with their ids"
+        )
+    );
+    assert!(other_topics_line(&rs, &both).is_none());
+    assert!(topic_list(&[]).is_empty());
     let none: std::collections::BTreeSet<String> = ["steuer".to_string()].into();
     assert!(topics_line(&rs, &none).is_none());
 }

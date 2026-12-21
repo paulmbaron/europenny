@@ -853,20 +853,7 @@ pub(crate) fn topic_lines(
     stated_now: &BTreeSet<String>,
 ) -> Vec<String> {
     let earlier: Vec<Record> = before.values().cloned().collect();
-    let shown = |ts: &[(String, String)]| {
-        let mut l: Vec<String> = ts
-            .iter()
-            .take(crate::record::TOPICS_SHOWN)
-            .map(|(t, id)| format!("{t} ({id})"))
-            .collect();
-        if ts.len() > crate::record::TOPICS_SHOWN {
-            l.push(format!(
-                "and {} more",
-                ts.len() - crate::record::TOPICS_SHOWN
-            ));
-        }
-        l.join(", ")
-    };
+    let shown = crate::record::topic_list;
     let mut out = Vec::new();
     let mut opened = BTreeSet::new();
     for r in all.iter().filter(|r| new_ids.contains(&r.id)) {

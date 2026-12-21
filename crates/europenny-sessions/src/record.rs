@@ -308,46 +308,63 @@ pub fn current_topics(records: &[Record], area: &str) -> Vec<(String, String)> {
     out
 }
 
-/// How many topics [`topics_line`] names before it counts the rest.
-pub const TOPICS_SHOWN: usize = 40;
+/// How many topics of one area a topics list names before it counts the
+/// rest.
+pub const TOPICS_SHOWN: usize = 15;
+
+/// The topics `ts` (topic, id) as a list: at most [`TOPICS_SHOWN`], then how
+/// many more. A pure function.
+pub fn topic_list(ts: &[(String, String)]) -> String {
+    let mut l: Vec<String> = ts
+        .iter()
+        .take(TOPICS_SHOWN)
+        .map(|(t, id)| format!("{t} ({id})"))
+        .collect();
+    if ts.len() > TOPICS_SHOWN {
+        l.push(format!("and {} more", ts.len() - TOPICS_SHOWN));
+    }
+    l.join(", ")
+}
 
 /// The current topics of `areas` on one line: `area: topic (id), ...` per
-/// area, areas apart by `; `, at most [`TOPICS_SHOWN`] topics and then how
-/// many more. `None` when none of the areas has one. A pure function.
+/// area, areas apart by `; `, each area capped ([`topic_list`]). `None`
+/// when none of the areas has one. A pure function.
 pub fn topics_line(
     records: &[Record],
     areas: &std::collections::BTreeSet<String>,
 ) -> Option<String> {
-    let mut shown = 0usize;
-    let mut more = 0usize;
-    let mut parts = Vec::new();
-    for a in areas {
-        let ts = current_topics(records, a);
-        if ts.is_empty() {
-            continue;
-        }
-        let room = TOPICS_SHOWN.saturating_sub(shown);
-        more += ts.len().saturating_sub(room);
-        let named: Vec<String> = ts
-            .iter()
-            .take(room)
-            .map(|(t, id)| format!("{t} ({id})"))
-            .collect();
-        shown += named.len();
-        if !named.is_empty() {
-            parts.push(format!("{a}: {}", named.join(", ")));
-        }
-    }
-    if parts.is_empty() && more == 0 {
-        return None;
-    }
-    let mut s = parts.join("; ");
-    if more > 0 {
-        s.push_str(&format!(
-            "; and {more} more (the decisions listing names them)"
-        ));
-    }
-    Some(s)
+    let parts: Vec<String> = areas
+        .iter()
+        .filter_map(|a| {
+            let ts = current_topics(records, a);
+            (!ts.is_empty()).then(|| format!("{a}: {}", topic_list(&ts)))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
+/// One line counting the current topics of the areas not in `shown`, and
+/// how to list them. `None` when there are none. A pure function.
+pub fn other_topics_line(
+    records: &[Record],
+    shown: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    let mut areas = std::collections::BTreeSet::new();
+    let n = records
+        .iter()
+        .filter(|r| r.state == RecordState::Current && !shown.contains(&r.area))
+        .inspect(|r| {
+            areas.insert(r.area.as_str());
+        })
+        .count();
+    (n > 0).then(|| {
+        format!(
+            "{n} current topic{} in {} other area{} not listed here; the decisions tool lists an area's topics with their ids",
+            if n == 1 { "" } else { "s" },
+            areas.len(),
+            if areas.len() == 1 { "" } else { "s" }
+        )
+    })
 }
 
 /// Work out every record's state from all records: per (area, topic) the
