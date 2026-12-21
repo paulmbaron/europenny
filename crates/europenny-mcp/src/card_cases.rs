@@ -101,6 +101,7 @@ pub fn fact(key: &str, value: &str, unit: &str) -> CardFact {
         scope: europenny_facts::Scope::Subject,
         earlier: vec![],
         same_date: vec![],
+        before: vec![],
     }
 }
 

@@ -40,7 +40,7 @@ mod vocab_check;
 mod yaml;
 
 pub use base::{
-    CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
+    Before, CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
 pub use coverage::{

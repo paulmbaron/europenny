@@ -4,7 +4,7 @@
 //! ```text
 //! <subject> | <counterparties, or: no sheet; known from index entries only> | refs: <key>=<value>, ...
 //! <sheet id> [<date if it differs from the id>] [UNREVIEWED] [<status if not open>]:
-//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)]
+//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)][ (before: <value> until <date>, ...)]
 //! ... <n> more facts (format json for all)
 //! other sheets: <ids of sheets that hold no current fact>
 //! indexed (read from files by a session; not checked, not compared with the bank):
@@ -191,6 +191,8 @@ const VALUE_CHARS: usize = 80;
 const NOTE_CHARS: usize = 48;
 /// Longest issue message shown.
 const ISSUE_CHARS: usize = 140;
+/// Most replaced values named on a fact line (`before: ...`).
+const MAX_BEFORE: usize = 3;
 /// Most linked series listed on a card.
 const MAX_SERIES: usize = 5;
 /// Characters a text card aims to stay within. Below it every fact is
@@ -2021,6 +2023,10 @@ fn fact_line(f: &CardFact, overridden: &[Overridden]) -> String {
             .collect();
         let _ = write!(s, " (in {}; same date: {})", f.sheet, other.join(", "));
     }
+    // What superseded sheets stated, where the value changed.
+    if let Some(b) = f.before_text(MAX_BEFORE) {
+        let _ = write!(s, " ({b})");
+    }
     // Key and unit are free text in a sheet with errors: one line, indented.
     format!("  {}", one_line(&s))
 }
@@ -3716,6 +3722,15 @@ mod tests {
             text.contains("2026-01-25-muster-versicherung-bestaetigung [superseded]:"),
             "{text}"
         );
+        // What the superseded sheets stated, where the value changed: the
+        // premium twice, the coverage never.
+        assert!(
+            text.contains(
+                "  monthly_premium = 13.40 EUR (before: 12.99 until 2026-06-01, 12.90 until 2026-01-25)\n"
+            ),
+            "{text}"
+        );
+        assert!(text.contains("  coverage = 10000000.00 EUR\n"), "{text}");
         assert!(
             text.contains("other sheets: 2026-01-10-muster-versicherung-antrag [superseded]"),
             "{text}"
