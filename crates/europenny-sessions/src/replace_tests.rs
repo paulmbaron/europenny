@@ -417,7 +417,6 @@ fn a_named_replacement_is_settled_like_a_same_topic_one() {
     let mut new = rec("s2", "2026-12-02T10:00:00.000Z", 1, "general", "b");
     new.replaces = Some(old.id.clone());
     let mut rs = vec![old.clone(), new.clone()];
-    assert_eq!(named_replacements(&rs).get(&old.id), Some(&new.id));
     settle(&mut rs);
     let get = |rs: &[Record], id: &str| rs.iter().find(|r| r.id == id).unwrap().clone();
     assert_eq!(get(&rs, &old.id).state, RecordState::Superseded);
@@ -426,7 +425,7 @@ fn a_named_replacement_is_settled_like_a_same_topic_one() {
         Some(new.id.as_str())
     );
     assert_eq!(get(&rs, &new.id).state, RecordState::Current);
-    // Stated before the record it names: no replacement.
+    // Stated before the record it names: that one stays, and replaces it.
     let mut early = rec("s3", "2026-11-01T10:00:00.000Z", 1, "general", "c");
     early.replaces = Some(old.id.clone());
     let mut rs = vec![old.clone(), early.clone()];
@@ -633,4 +632,392 @@ fn a_confirmed_record_survives_another_sentence_of_its_message() {
         .unwrap();
     assert_eq!(w.get(MUNICH).state, RecordState::Current);
     assert_eq!(w.get(BERLIN).state, RecordState::Superseded);
+}
+
+impl World {
+    /// One record named in `replaces`, `id` the session.
+    fn replace(
+        &self,
+        id: &str,
+        topic: &str,
+        quote: &str,
+        replaces: &str,
+        by: By,
+    ) -> Result<NoteOutcome, SessionError> {
+        self.note(
+            json!({"session": id, "stamp": self.digest(id).stamp,
+                "resolutions": [{"area": "general", "kind": "decision", "topic": topic,
+                    "text": "Where the person works.", "quote": quote, "position": 1, "replaces": replaces}]}),
+            by,
+        )
+    }
+}
+
+const J_BERLIN: &str = "I will only consider jobs in Berlin.";
+const J_HAMBURG: &str = "I will only consider jobs in Hamburg.";
+const J_MUNICH: &str = "I will only consider jobs in Munich.";
+
+/// Three chats, one decision each; Berlin is noted.
+fn three_cities() -> (World, Record) {
+    let w = World::new();
+    for (id, q, d) in [
+        ("s-one", J_BERLIN, 10),
+        ("s-two", J_HAMBURG, 11),
+        ("s-three", J_MUNICH, 12),
+    ] {
+        w.chat(id, &[typed(q, &day(d, 9))]);
+    }
+    w.decide("s-one", "general", "job-location", J_BERLIN, 1, By::Full)
+        .unwrap();
+    let berlin = w.get(J_BERLIN);
+    (w, berlin)
+}
+
+/// Outside review, fault 3: a new record that names a superseded one is
+/// refused in both profiles with the record that is current now; naming
+/// that one works, and unattended it waits for the person.
+#[test]
+fn naming_a_superseded_record_is_refused_with_the_current_one() {
+    for by in [By::Full, By::Unattended] {
+        let (w, berlin) = three_cities();
+        w.replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Full)
+            .unwrap();
+        let hamburg = w.get(J_HAMBURG);
+        let e = w
+            .replace("s-three", "city", J_MUNICH, &berlin.id, by)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("is superseded already") && e.contains(&hamburg.id) && e.contains(J_HAMBURG),
+            "{e}"
+        );
+        assert_eq!(w.records().len(), 2);
+        w.replace("s-three", "city", J_MUNICH, &hamburg.id, by)
+            .unwrap();
+        let current = w.current("general");
+        assert_eq!(current.len(), 1, "{current:#?}");
+        let unattended = by == By::Unattended;
+        assert_eq!(current[0].id == hamburg.id, unattended);
+        assert_eq!(w.get(J_MUNICH).state == RecordState::Proposed, unattended);
+        // Sent again as a re-read, the first replacement still stands.
+        w.reread(
+            "s-two",
+            "general",
+            "relocation",
+            J_HAMBURG,
+            Some(&berlin.id),
+        )
+        .unwrap();
+    }
+}
+
+/// Fault 3: a note whose later stage failed is finished by sending it
+/// again, though the record it names is superseded by now: by itself.
+#[test]
+fn a_replacement_sent_again_after_a_failed_stage_is_finished() {
+    let (w, berlin) = three_cities();
+    let logs = w.data.join("_europenny/sessions/logs");
+    std::fs::remove_dir_all(&logs).unwrap();
+    std::fs::write(&logs, "in the way").unwrap();
+    let note = json!({"session": "s-two", "stamp": w.digest("s-two").stamp,
+        "resolutions": [{"area": "general", "kind": "decision", "topic": "relocation",
+            "text": "Hamburg.", "quote": J_HAMBURG, "position": 1, "replaces": berlin.id}]});
+    let e = w.note(note.clone(), By::Full).unwrap_err().to_string();
+    assert!(e.contains("not stored: the area logs"), "{e}");
+    assert_eq!(w.get(J_BERLIN).state, RecordState::Superseded);
+    std::fs::remove_file(&logs).unwrap();
+    w.note(note, By::Full).unwrap();
+    assert_eq!(w.records().len(), 2);
+    assert_eq!(w.current("general").len(), 1);
+}
+
+/// Fault 3: two resolutions of one note cannot replace the same record.
+#[test]
+fn two_resolutions_of_a_note_name_a_record_once() {
+    for by in [By::Full, By::Unattended] {
+        let (w, berlin) = three_cities();
+        let two = [typed(J_HAMBURG, &day(11, 9)), typed(J_MUNICH, &day(11, 10))];
+        w.chat("s-two", &two);
+        let r = |topic: &str, q: &str, p: usize| {
+            json!({"area": "general", "kind": "decision", "topic": topic, "text": "Where.",
+                "quote": q, "position": p, "replaces": berlin.id})
+        };
+        let e = w
+            .note(
+                json!({"session": "s-two", "stamp": w.digest("s-two").stamp,
+                    "resolutions": [r("relocation", J_HAMBURG, 1), r("city", J_MUNICH, 2)]}),
+                by,
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains("two resolutions name") && e.contains(&berlin.id),
+            "{e}"
+        );
+        assert_eq!(w.records().len(), 1);
+    }
+}
+
+/// Fault 3: two proposals that name the same record, both confirmed, leave
+/// one current record, whichever is confirmed first.
+#[test]
+fn two_confirmed_proposals_for_one_record_leave_one_current() {
+    for order in [[J_HAMBURG, J_MUNICH], [J_MUNICH, J_HAMBURG]] {
+        let (w, berlin) = three_cities();
+        for (id, topic, q) in [
+            ("s-two", "relocation", J_HAMBURG),
+            ("s-three", "city", J_MUNICH),
+        ] {
+            w.replace(id, topic, q, &berlin.id, By::Unattended).unwrap();
+            assert_eq!(w.get(q).state, RecordState::Proposed);
+        }
+        for q in order {
+            confirm(&w.data, &w.get(q).id, true, NOW).unwrap();
+        }
+        let current = w.current("general");
+        assert_eq!(current.len(), 1, "{current:#?}");
+        assert_eq!(current[0].quote, J_MUNICH, "the latest stated");
+    }
+}
+
+/// Fault 3 with the unattended rule: an unattended record older than a
+/// current one of its topic, naming a third, would join two decisions and
+/// so displace one: it waits.
+#[test]
+fn an_unattended_record_that_joins_two_decisions_waits() {
+    let (w, berlin) = three_cities();
+    w.decide("s-three", "general", "city", J_MUNICH, 1, By::Full)
+        .unwrap();
+    w.replace("s-two", "city", J_HAMBURG, &berlin.id, By::Unattended)
+        .unwrap();
+    assert_eq!(w.get(J_HAMBURG).state, RecordState::Proposed);
+    assert_eq!(w.current("general").len(), 2);
+}
+
+/// Fault 3, settling: records of one area linked by topic or by name are
+/// one decision with one current record, the latest stated.
+#[test]
+fn records_linked_by_topic_or_name_have_one_current() {
+    use crate::record::tests::rec;
+    let get = |rs: &[Record], id: &str| rs.iter().find(|r| r.id == id).unwrap().clone();
+    let berlin = rec("s1", "2026-12-01T10:00:00.000Z", 1, "general", "a");
+    let mut hamburg = rec("s2", "2026-12-02T10:00:00.000Z", 1, "general", "b");
+    hamburg.replaces = Some(berlin.id.clone());
+    let mut munich = rec("s3", "2026-12-03T10:00:00.000Z", 1, "general", "c");
+    munich.replaces = Some(berlin.id.clone());
+    let mut rs = vec![munich.clone(), berlin.clone(), hamburg.clone()];
+    settle(&mut rs);
+    assert_eq!(get(&rs, &munich.id).state, RecordState::Current);
+    for x in [&berlin, &hamburg] {
+        assert_eq!(
+            get(&rs, &x.id).superseded_by.as_deref(),
+            Some(munich.id.as_str())
+        );
+    }
+    // A record that names one stated after it is superseded by that one.
+    let mut early = rec("s4", "2026-11-01T10:00:00.000Z", 1, "general", "d");
+    early.replaces = Some(berlin.id.clone());
+    let mut rs = vec![berlin.clone(), early.clone()];
+    settle(&mut rs);
+    assert_eq!(get(&rs, &berlin.id).state, RecordState::Current);
+    assert_eq!(
+        get(&rs, &early.id).superseded_by.as_deref(),
+        Some(berlin.id.as_str())
+    );
+    // A waiting or rejected record links nothing, and a name reaches no
+    // other area.
+    for change in [0, 1, 2] {
+        let mut x = hamburg.clone();
+        match change {
+            0 => x.proposal_reason = Some("waits".into()),
+            1 => x.rejected = Some("2026-12-04T10:00:00Z".into()),
+            _ => x.area = "wohnen".into(),
+        }
+        let mut rs = vec![berlin.clone(), x];
+        settle(&mut rs);
+        assert_eq!(get(&rs, &berlin.id).state, RecordState::Current, "{change}");
+    }
+}
+
+/// `r` as the next version of `of`, stated `stated`.
+fn next_version(of: &Record, stated: &str, n: usize) -> Record {
+    let mut v = of.clone();
+    v.id = record_id(&format!("version-{n}-of-{}", of.id), n, "v");
+    v.quote = format!("other words {n}");
+    v.stated = Some(stated.into());
+    v.previous = Some(of.id.clone());
+    v.replaces = None;
+    v
+}
+
+/// Outside review, fault 4: a rewritten message whose time was corrected to
+/// an earlier one: the later version is current and no two records
+/// supersede each other. The version is compared with other sources, by its
+/// own time.
+#[test]
+fn a_version_with_an_earlier_time_makes_no_cycle() {
+    use crate::record::tests::rec;
+    let get = |rs: &[Record], id: &str| rs.iter().find(|r| r.id == id).unwrap().clone();
+    let v1 = rec("s1", "2026-12-05T10:00:00.000Z", 1, "general", "a");
+    let v2 = next_version(&v1, "2026-12-03T10:00:00.000Z", 2);
+    // As a record from before `previous` existed holds it.
+    let mut older = v2.clone();
+    older.replaces = older.previous.take();
+    for v2 in [v2, older] {
+        let mut rs = vec![v1.clone(), v2.clone()];
+        settle(&mut rs);
+        assert_eq!(get(&rs, &v2.id).state, RecordState::Current);
+        assert_eq!(get(&rs, &v2.id).superseded_by, None);
+        assert_eq!(
+            get(&rs, &v1.id).superseded_by.as_deref(),
+            Some(v2.id.as_str())
+        );
+        // Another source stated between the two times is later than v2.
+        let other = rec("s2", "2026-12-04T10:00:00.000Z", 1, "general", "a");
+        let mut rs = vec![v1.clone(), other.clone(), v2.clone()];
+        settle(&mut rs);
+        assert_eq!(get(&rs, &other.id).state, RecordState::Current);
+        assert_eq!(
+            get(&rs, &v2.id).superseded_by.as_deref(),
+            Some(other.id.as_str())
+        );
+        // The head rejected or waiting: the version before it stands.
+        for wait in [true, false] {
+            let mut head = v2.clone();
+            if wait {
+                head.proposal_reason = Some("waits".into());
+            } else {
+                head.rejected = Some("2026-12-06T10:00:00Z".into());
+            }
+            let mut rs = vec![other.clone(), head, v1.clone()];
+            settle(&mut rs);
+            assert_eq!(get(&rs, &v1.id).state, RecordState::Current);
+        }
+    }
+}
+
+/// A small deterministic generator (xorshift): no dependency.
+struct Rng(u64);
+
+impl Rng {
+    fn below(&mut self, n: usize) -> usize {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        (self.0 % n as u64) as usize
+    }
+}
+
+/// Fault 4: over many generated sets of versions, times, topics, names,
+/// proposals and rejections: every superseded record leads to a current
+/// one; every area and topic with a record that counts leads to exactly one
+/// current record; the input's order changes nothing.
+#[test]
+fn every_decision_settles_on_one_current_record() {
+    use crate::record::tests::rec;
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let mut moved = 0;
+    for round in 0..4_000 {
+        let n = 1 + rng.below(9);
+        let mut rs: Vec<Record> = Vec::new();
+        for i in 0..n {
+            // Few distinct times and sessions: ties are frequent.
+            let stated = format!("2026-12-{:02}T10:00:00.000Z", 1 + rng.below(4));
+            let mut r = if !rs.is_empty() && rng.below(3) == 0 {
+                let of = rs[rng.below(rs.len())].clone();
+                let mut v = next_version(&of, &stated, i);
+                match rng.below(8) {
+                    0 | 1 => v.replaces = v.previous.take(),
+                    2 => v.area = "wohnen".into(),
+                    _ => {}
+                }
+                v
+            } else {
+                let mut r = rec(
+                    ["s1", "s2"][rng.below(2)],
+                    &stated,
+                    1 + rng.below(3),
+                    ["general", "wohnen"][rng.below(2)],
+                    ["a", "b", "c", "d"][rng.below(4)],
+                );
+                r.id = record_id("generated", i, &round.to_string());
+                r
+            };
+            if r.replaces.is_none() && !rs.is_empty() && rng.below(3) == 0 {
+                r.replaces = Some(rs[rng.below(rs.len())].id.clone());
+            }
+            match rng.below(8) {
+                0 => r.proposal_reason = Some("waits".into()),
+                1 => r.rejected = Some("2026-12-20T10:00:00Z".into()),
+                2 => {
+                    r.proposal_reason = Some("waited".into());
+                    r.confirmed = Some("2026-12-20T10:00:00Z".into());
+                }
+                _ => {}
+            }
+            rs.push(r);
+        }
+        // A name that points forward, as a hand-made file may hold.
+        if rng.below(4) == 0 {
+            let (i, j) = (rng.below(n), rng.below(n));
+            let id = rs[j].id.clone();
+            rs[i].replaces = Some(id);
+        }
+        let mut one = rs.clone();
+        settle(&mut one);
+        let by_id = |id: &str| one.iter().find(|r| r.id == id).unwrap();
+        let mut groups: std::collections::BTreeMap<(String, String), Vec<String>> =
+            std::collections::BTreeMap::new();
+        for r in &one {
+            assert_eq!(
+                r.counts(),
+                matches!(r.state, RecordState::Current | RecordState::Superseded)
+            );
+            assert_eq!(
+                r.superseded_by.is_some(),
+                r.state == RecordState::Superseded
+            );
+            if !r.counts() {
+                continue;
+            }
+            let mut end = r;
+            let mut steps = 0;
+            while let Some(b) = &end.superseded_by {
+                end = by_id(b);
+                steps += 1;
+                assert!(steps <= n, "round {round}: a cycle: {one:#?}");
+            }
+            assert_eq!(end.state, RecordState::Current, "round {round}");
+            // A record whose later version was noted in another area has left
+            // this one: the version stands there.
+            let mut version = r;
+            while let Some(b) = version.superseded_by.as_deref().map(by_id)
+                && b.same_source(version)
+            {
+                version = b;
+            }
+            if version.area != r.area {
+                moved += 1;
+                continue;
+            }
+            groups
+                .entry((r.area.clone(), r.topic.clone()))
+                .or_default()
+                .push(end.id.clone());
+        }
+        for (k, mut ends) in groups {
+            ends.sort();
+            ends.dedup();
+            assert_eq!(ends.len(), 1, "round {round}, {k:?}: {one:#?}");
+        }
+        for _ in 0..3 {
+            let mut other = rs.clone();
+            for i in (1..other.len()).rev() {
+                other.swap(i, rng.below(i + 1));
+            }
+            settle(&mut other);
+            assert_eq!(one, other, "round {round}: the order matters");
+        }
+    }
+    assert!(moved > 0, "versions across areas are covered");
 }

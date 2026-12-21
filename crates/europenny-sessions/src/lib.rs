@@ -78,9 +78,9 @@ pub use queue::{
     tmp_is_young, visible,
 };
 pub use record::{
-    DECISIONS_FILE, Kind, Record, RecordState, current_topics, named_replacements,
-    other_topics_line, parse as parse_decisions, record_id, render as render_decisions, settle,
-    topic_list, topics_line, version_id,
+    DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,
+    parse as parse_decisions, record_id, render as render_decisions, settle, topic_list,
+    topics_line, version_id,
 };
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,

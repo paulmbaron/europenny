@@ -6,14 +6,16 @@
 //! stops the write, so a hand edit is never overwritten silently.
 //!
 //! A record is identified by (session, position, topic) and is never
-//! removed: a later note leaves it alone, the person can reject it. Records
-//! compete per (area, topic): of those that are not rejected and not
-//! waiting for the person, the one stated latest (the time of its own
-//! typed message, then position, then session id) is `current`, the
-//! others are `superseded`. The states are worked out again on every
-//! write, so the order in which sessions are read does not matter.
+//! removed: a later note leaves it alone, the person can reject it. Of the
+//! versions of one record (a message the client rewrote) the latest one
+//! that is not rejected and not waiting for the person stands for it.
+//! Records of one area are one decision when they share a topic or one
+//! names the other in `replaces`; of those that stand, the one stated latest
+//! (the time of its own typed message, then position, then session id) is
+//! `current`, the others are `superseded`. The states are worked out again
+//! on every write, so the order in which sessions are read does not matter.
 
-use std::cmp::Ordering;
+use std::cmp::{Ordering, Reverse};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
@@ -147,7 +149,8 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous: Option<String>,
     /// The record of the same area this one replaces whatever its topic, as
-    /// the note named it. It supersedes it unless it was stated before it.
+    /// the note named it: the two are one decision, and the one stated later
+    /// is current.
     /// Records written before `previous` existed hold an earlier version here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub replaces: Option<String>,
@@ -213,6 +216,14 @@ pub fn version_id(
 }
 
 impl Record {
+    /// True when `other` is of the same session, message and topic: another
+    /// version of the same record.
+    pub(crate) fn same_source(&self, other: &Record) -> bool {
+        self.session == other.session
+            && self.position == other.position
+            && self.topic == other.topic
+    }
+
     /// True when `other` states the same as this record: the same quote,
     /// whitespace collapsed, from a message with the same time.
     pub fn same_statement(&self, other: &Record) -> bool {
@@ -266,34 +277,165 @@ pub(crate) fn later(a: &Record, b: &Record) -> Ordering {
         })
 }
 
-/// The replacements by name that take effect: for each record that counts
-/// and names in `replaces` a record of the same area that counts and was
-/// not stated after it, the named record's id and the replacer's id. A
-/// pure decision on the records.
-pub fn named_replacements(records: &[Record]) -> BTreeMap<String, String> {
-    let mut out = BTreeMap::new();
-    for r in records.iter().filter(|r| r.counts()) {
-        let Some(x) = r.replaces.as_deref() else {
+/// The record `r` is a later version of: the one it names in `previous`,
+/// or, written before that field existed, the earlier version it holds in
+/// `replaces` (the same session, message and topic). `get` finds a record
+/// by its id.
+pub(crate) fn earlier_version<'a>(
+    r: &'a Record,
+    get: impl Fn(&str) -> Option<&'a Record>,
+) -> Option<&'a Record> {
+    let found = |id: Option<&str>| id.and_then(&get).filter(|o| o.id != r.id);
+    found(r.previous.as_deref())
+        .or_else(|| found(r.replaces.as_deref()).filter(|o| r.same_source(o)))
+}
+
+/// Groups of record indices, joined pair by pair.
+struct Groups(Vec<usize>);
+
+impl Groups {
+    fn new(n: usize) -> Groups {
+        Groups((0..n).collect())
+    }
+
+    fn of(&self, mut i: usize) -> usize {
+        while self.0[i] != i {
+            i = self.0[i];
+        }
+        i
+    }
+
+    fn join(&mut self, a: usize, b: usize) {
+        let (a, b) = (self.of(a), self.of(b));
+        self.0[a.max(b)] = a.min(b);
+    }
+}
+
+/// What [`settle`] works out for each record, in the records' order: how
+/// many versions come before it, and for one that counts and is not
+/// current the id of the record that supersedes it.
+struct Settled {
+    depth: Vec<usize>,
+    superseded_by: Vec<Option<String>>,
+}
+
+fn decide(records: &[Record]) -> Settled {
+    let n = records.len();
+    let index: BTreeMap<&str, usize> = records
+        .iter()
+        .enumerate()
+        .map(|(i, r)| (r.id.as_str(), i))
+        .collect();
+    let at = |id: &str| index.get(id).copied();
+    // The versions of one source, by their links alone.
+    let previous: Vec<Option<usize>> = records
+        .iter()
+        .map(|r| earlier_version(r, |id| at(id).map(|i| &records[i])).and_then(|o| at(&o.id)))
+        .collect();
+    let mut source = Groups::new(n);
+    let mut depth = vec![0; n];
+    for i in 0..n {
+        let mut p = previous[i];
+        if let Some(p) = p {
+            source.join(i, p);
+        }
+        // Bounded: links made by hand may run in a circle.
+        while let Some(x) = p
+            && depth[i] < n
+        {
+            depth[i] += 1;
+            p = previous[x];
+        }
+    }
+    let order = |i: usize| {
+        let r = &records[i];
+        (r.when(), r.position, r.session.as_str())
+    };
+    // The latest version that counts stands for its source; an earlier one
+    // is superseded by the next that counts.
+    let mut superseded_by: Vec<Option<String>> = vec![None; n];
+    let mut versions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in (0..n).filter(|i| records[*i].counts()) {
+        versions.entry(source.of(i)).or_default().push(i);
+    }
+    let mut stands: BTreeMap<usize, usize> = BTreeMap::new();
+    for (s, mut l) in versions {
+        l.sort_by_key(|i| (depth[*i], order(*i), records[*i].id.as_str()));
+        for w in l.windows(2) {
+            superseded_by[w[0]] = Some(records[w[1]].id.clone());
+        }
+        if let Some(last) = l.last() {
+            stands.insert(s, *last);
+        }
+    }
+    // Sources of one area linked by topic or by name are one decision.
+    let mut decision = Groups::new(n);
+    let mut topics: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    for i in stands.values().copied() {
+        let r = &records[i];
+        let first = *topics.entry((&r.area, &r.topic)).or_insert(i);
+        decision.join(first, i);
+    }
+    let standing = |i: usize| stands.get(&source.of(i)).copied();
+    let mut names: Vec<(usize, usize)> = Vec::new();
+    for (i, r) in records.iter().enumerate().filter(|(_, r)| r.counts()) {
+        let Some(j) = r.replaces.as_deref().and_then(at) else {
             continue;
         };
-        if let Some(old) = records
-            .iter()
-            .find(|o| o.id == x && o.id != r.id && o.area == r.area && o.counts())
-            && later(old, r) != Ordering::Greater
+        if let (true, Some(a), Some(b)) = (records[j].counts(), standing(i), standing(j))
+            && a != b
+            && [j, a, b].iter().all(|x| records[*x].area == r.area)
         {
-            // Two that name the same record: the later one replaces it.
-            match out
-                .get(x)
-                .and_then(|w: &String| records.iter().find(|o| &o.id == w))
-            {
-                Some(w) if later(w, r) != Ordering::Less => {}
-                _ => {
-                    out.insert(x.to_string(), r.id.clone());
-                }
+            decision.join(a, b);
+            names.push((a, b));
+        }
+    }
+    // Of each decision the latest stated is current. At a tie, one that
+    // another of the tied names is the earlier; then the order recorded.
+    let mut decisions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+    for i in stands.values().copied() {
+        decisions.entry(decision.of(i)).or_default().push(i);
+    }
+    for l in decisions.values() {
+        let last = l.iter().map(|i| order(*i)).max();
+        let tied: Vec<usize> = l
+            .iter()
+            .copied()
+            .filter(|i| Some(order(*i)) == last)
+            .collect();
+        let named = |i: &usize| names.iter().any(|(a, b)| b == i && tied.contains(a));
+        let by_record = |i: &usize| (records[*i].recorded.as_str(), records[*i].id.as_str());
+        let current = tied
+            .iter()
+            .copied()
+            .filter(|i| !named(i))
+            .max_by_key(by_record)
+            .or_else(|| tied.iter().copied().max_by_key(by_record));
+        if let Some(c) = current {
+            for i in l.iter().copied().filter(|i| *i != c) {
+                superseded_by[i] = Some(records[c].id.clone());
             }
         }
     }
-    out
+    Settled {
+        depth,
+        superseded_by,
+    }
+}
+
+/// The record that is current for the decision `id` belongs to, following
+/// `superseded_by` in settled records: itself when it is current, `None`
+/// when it waits or was rejected.
+pub(crate) fn current_for<'a>(records: &'a [Record], id: &str) -> Option<&'a Record> {
+    let find = |id: &str| records.iter().find(|r| r.id == id);
+    let mut r = find(id)?;
+    for _ in 0..records.len() {
+        match r.superseded_by.as_deref() {
+            Some(by) => r = find(by)?,
+            None => break,
+        }
+    }
+    (r.state == RecordState::Current).then_some(r)
 }
 
 /// The topics of `area` with a current record, each with that record's id,
@@ -367,67 +509,42 @@ pub fn other_topics_line(
     })
 }
 
-/// Work out every record's state from all records: per (area, topic) the
-/// latest record that counts is current, the others that count are
-/// superseded; a record another one replaces by name (`replaces`, see
-/// [`named_replacements`]) is superseded by it whatever its topic; rejected
-/// ones are rejected, waiting ones proposed.
+/// Work out every record's state from all records. First the versions of
+/// one source (the `previous` chain): the latest version that counts stands
+/// for it, whatever the times say, and supersedes the ones before. Then
+/// the sources of one area that are linked by the same topic, or because one
+/// names the other in `replaces`, are one decision: the one stated latest
+/// is current, the others superseded by it, also a record that names one
+/// stated after it. A waiting or rejected record links nothing and stands
+/// for nothing. The result does not depend on the order of the records.
 pub fn settle(records: &mut [Record]) {
-    let mut latest: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for (i, r) in records.iter().enumerate() {
-        if !r.counts() {
-            continue;
-        }
-        let k = (r.area.clone(), r.topic.clone());
-        match latest.get(&k) {
-            Some(&j) if later(&records[j], r) != Ordering::Less => {}
-            _ => {
-                latest.insert(k, i);
-            }
-        }
-    }
-    let winners: BTreeMap<(String, String), String> = latest
-        .iter()
-        .map(|(k, &i)| (k.clone(), records[i].id.clone()))
-        .collect();
-    let mut replaced = named_replacements(records);
-    // A later version supersedes its previous one, whatever its area.
-    for r in records.iter().filter(|r| r.counts()) {
-        if let Some(p) = r.previous.as_deref()
-            && records
-                .iter()
-                .any(|o| o.id == p && o.id != r.id && o.counts())
-        {
-            replaced
-                .entry(p.to_string())
-                .or_insert_with(|| r.id.clone());
-        }
-    }
-    for r in records.iter_mut() {
-        if r.rejected.is_some() {
-            r.state = RecordState::Rejected;
-            r.superseded_by = None;
+    let s = decide(records);
+    let mut depth: BTreeMap<String, usize> = BTreeMap::new();
+    for ((r, by), d) in records.iter_mut().zip(s.superseded_by).zip(s.depth) {
+        r.state = if r.rejected.is_some() {
+            RecordState::Rejected
         } else if !r.counts() {
-            r.state = RecordState::Proposed;
-            r.superseded_by = None;
-        } else if let Some(by) = replaced.get(&r.id) {
-            r.state = RecordState::Superseded;
-            r.superseded_by = Some(by.clone());
+            RecordState::Proposed
+        } else if by.is_some() {
+            RecordState::Superseded
         } else {
-            let w = winners.get(&(r.area.clone(), r.topic.clone()));
-            if w == Some(&r.id) {
-                r.state = RecordState::Current;
-                r.superseded_by = None;
-            } else {
-                r.state = RecordState::Superseded;
-                r.superseded_by = w.cloned();
-            }
-        }
+            RecordState::Current
+        };
+        r.superseded_by = by;
+        depth.insert(r.id.clone(), d);
     }
-    records.sort_by(|a, b| {
-        (a.area.as_str(), a.topic.as_str())
-            .cmp(&(b.area.as_str(), b.topic.as_str()))
-            .then_with(|| later(b, a))
+    records.sort_by_cached_key(|r| {
+        (
+            r.area.clone(),
+            r.topic.clone(),
+            Reverse((
+                r.when().to_string(),
+                r.position,
+                r.session.clone(),
+                depth.get(&r.id).copied(),
+                r.id.clone(),
+            )),
+        )
     });
 }
 

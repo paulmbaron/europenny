@@ -37,8 +37,8 @@ use crate::queue::{
     noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
 };
 use crate::record::{
-    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_topics, parse, record_id,
-    render, settle, version_id,
+    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_for, current_topics,
+    earlier_version, parse, record_id, render, settle, version_id,
 };
 use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
 
@@ -763,21 +763,13 @@ pub(crate) fn version_of(
         .iter()
         .filter(|x| x.session == new.session && x.position == new.position && x.topic == new.topic)
         .collect();
-    // Records written before `previous` existed hold the earlier version in
-    // `replaces`.
-    let earlier_of = |x: &Record| -> Option<String> {
-        x.previous.clone().or_else(|| {
-            x.replaces
-                .clone()
-                .filter(|p| versions.iter().any(|v| &v.id == p))
-        })
-    };
+    let get = |id: &str| versions.iter().find(|v| v.id == id).copied();
     let Some(latest) = versions
         .iter()
         .filter(|x| {
             !versions
                 .iter()
-                .any(|y| earlier_of(y).as_deref() == Some(x.id.as_str()))
+                .any(|y| earlier_version(y, get).is_some_and(|e| e.id == x.id))
         })
         .max_by(|a, b| crate::record::later(a, b))
         .or(versions.last())
@@ -841,6 +833,59 @@ pub(crate) fn replaces_problem(all: &[Record], id: &str, area: &str) -> Option<S
     }
 }
 
+/// Why the records a note adds cannot replace what they name: a record that
+/// is superseded already (another one took its place, which the writer has
+/// not looked at), or one that two resolutions of the note name. A record
+/// that is there and names it already (the note sent again) stands, and so
+/// does a later version of the record that took its place, or the same
+/// statement from another session. A pure decision on the records.
+pub(crate) fn stale_replaces(all: &[Record], new: &[Record]) -> Vec<String> {
+    let mut settled = all.to_vec();
+    settle(&mut settled);
+    let mut out = Vec::new();
+    let mut named: BTreeMap<&str, &str> = BTreeMap::new();
+    for r in new {
+        let Some(x) = r.replaces.as_deref() else {
+            continue;
+        };
+        if all
+            .iter()
+            .any(|o| o.id == r.id && o.replaces.as_deref() == Some(x))
+        {
+            continue;
+        }
+        if let Some(first) = named.insert(x, &r.topic) {
+            out.push(format!(
+                "two resolutions name {x} in `replaces` ({first} and {}), and one record takes its place: name it in the one that does",
+                r.topic
+            ));
+            continue;
+        }
+        let stale = settled
+            .iter()
+            .any(|o| o.id == x && o.state == RecordState::Superseded);
+        let Some(now) = current_for(&settled, x).filter(|_| stale) else {
+            continue;
+        };
+        let own = settled.iter().any(|o| o.id == x && o.same_source(r));
+        if own || now.same_source(r) || (now.session != r.session && now.same_statement(r)) {
+            continue;
+        }
+        let when = now.when();
+        out.push(format!(
+            "resolution for message {} ({}): replaces names {x}, which is superseded already; current for it now is {} ({}: \"{}\", {}). Look at that one: name {} if this resolution replaces it, else leave `replaces` out",
+            r.position,
+            r.topic,
+            now.id,
+            now.topic,
+            europenny_facts::one_line(&now.quote),
+            when.get(..10).unwrap_or(when),
+            now.id
+        ));
+    }
+    out
+}
+
 /// What a note's answer says about topics: for each topic it opened in an
 /// area that had current topics before (`before`), one line naming them;
 /// then, per area it wrote to, the current topics now. No likeness is
@@ -890,8 +935,9 @@ pub(crate) fn topic_lines(
 
 /// An unattended run does not replace what counts: a new record (in
 /// `new_ids`) that would supersede a record current `before` (same topic,
-/// or named in `replaces`) waits for the person instead, with why, and the
-/// current one stays. Settled again until nothing more is held, since
+/// or named in `replaces`), or that would join it by name to a decision whose
+/// current record is another one, waits for the person instead, with why,
+/// and the current one stays. Settled again until nothing more is held, since
 /// holding one record can make another new one the replacer. A pure
 /// decision on the records.
 pub(crate) fn hold_unattended_replacements(
@@ -908,11 +954,19 @@ pub(crate) fn hold_unattended_replacements(
                         .get(&x.id)
                         .is_some_and(|b| b.state == RecordState::Current)
             })
-            .filter_map(|x| {
-                x.superseded_by
-                    .clone()
-                    .filter(|by| new_ids.contains(by))
-                    .map(|by| (by, x.id.clone()))
+            .flat_map(|x| {
+                let by = x.superseded_by.as_ref().filter(|by| new_ids.contains(*by));
+                let now = current_for(all, &x.id).map(|r| &r.id);
+                all.iter()
+                    .filter(|r| new_ids.contains(&r.id) && r.counts())
+                    .filter(|r| match by {
+                        Some(by) => r.id == *by,
+                        None => {
+                            r.replaces.is_some() && current_for(all, &r.id).map(|c| &c.id) == now
+                        }
+                    })
+                    .map(|r| (r.id.clone(), x.id.clone()))
+                    .collect::<Vec<_>>()
             })
             .collect();
         let mut held = false;
@@ -1389,7 +1443,7 @@ pub fn note_session(
             value,
             unit: r.unit.clone(),
             previous: None,
-            replaces: r.replaces.clone(),
+            replaces: r.replaces.as_ref().map(|x| x.trim().to_string()),
             superseded_by: None,
         });
     }
@@ -1407,6 +1461,7 @@ pub fn note_session(
             Err(e) => problems.push(format!("{at}: {e}")),
         }
     }
+    problems.extend(stale_replaces(&all, &records));
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
     }
@@ -1487,7 +1542,15 @@ pub fn note_session(
     }
     settle(&mut all);
     if by == By::Unattended {
-        hold_unattended_replacements(&before, &mut all, &new_ids);
+        // A record sent again that names one only now counts as new here.
+        let mut acting = new_ids.clone();
+        acting.extend(name_on.iter().map(|(id, _)| id.clone()));
+        // What the file as it was settles to: a file from before a rule
+        // changed is not held against this note.
+        let mut was: Vec<Record> = before.values().cloned().collect();
+        settle(&mut was);
+        let was = was.into_iter().map(|r| (r.id.clone(), r)).collect();
+        hold_unattended_replacements(&was, &mut all, &acting);
     }
     let cs = changes(&before, &all, &new_ids, by);
     let topics = topic_lines(&before, &all, &new_ids, &stated_now);
