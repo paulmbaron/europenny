@@ -347,3 +347,227 @@ fn a_sweep_before_the_mark_of_its_event_loses_nothing() {
             .contains("neuen Tarif")
     );
 }
+
+/// How the learned-roots file is lost.
+#[derive(Clone, Copy, Debug)]
+enum Loss {
+    /// Damaged: a hook sets it aside.
+    Damaged,
+    /// Deleted.
+    Deleted,
+    /// The root's folder was missing for one hook: dropped.
+    FolderGone,
+}
+
+/// When the next hook learns the root again in these tests.
+const RELEARNED: &str = "2026-12-18T08:00:00.000Z";
+
+impl Learned {
+    fn roots_file(&self) -> PathBuf {
+        self.data.join(LEARNED_ROOT_FILE)
+    }
+
+    fn entry(&self, id: &str) -> QueueEntry {
+        queue_view(&self.data).unwrap().find(id).unwrap().clone()
+    }
+
+    /// A hook of a chat below the root at `now`.
+    fn hook(&self, id: &str, now: &str) {
+        let p = self.transcript("p-new", id, &[typed("Weiter.", now)]);
+        let input =
+            json!({"session_id": id, "transcript_path": p, "hook_event_name": "SessionStart"});
+        mark_start(&self.data, input.to_string().as_bytes(), now, false).unwrap();
+    }
+
+    fn lose(&self, loss: Loss) {
+        match loss {
+            Loss::Damaged => std::fs::write(self.roots_file(), "{broken").unwrap(),
+            Loss::Deleted => std::fs::remove_file(self.roots_file()).unwrap(),
+            Loss::FolderGone => {
+                let away = self.root.with_file_name("projects-away");
+                std::fs::rename(&self.root, &away).unwrap();
+                // A hook of a chat of another client while it is gone.
+                let other = self
+                    .root
+                    .parent()
+                    .unwrap()
+                    .parent()
+                    .unwrap()
+                    .join("other/projects/p");
+                std::fs::create_dir_all(&other).unwrap();
+                let t = other.join("s-elsewhere.jsonl");
+                std::fs::write(&t, typed("Anderswo.", "2026-12-17T08:00:00Z") + "\n").unwrap();
+                let input = json!({"session_id": "s-elsewhere", "transcript_path": t, "hook_event_name": "SessionStart"});
+                mark_start(
+                    &self.data,
+                    input.to_string().as_bytes(),
+                    "2026-12-17T08:00:00.000Z",
+                    false,
+                )
+                .unwrap();
+                assert!(
+                    read_learned_roots(&self.data)
+                        .unwrap()
+                        .iter()
+                        .all(|l| !l.root.ends_with("claude\\projects")
+                            && !l.root.ends_with("claude/projects")),
+                    "dropped"
+                );
+                std::fs::rename(&away, &self.root).unwrap();
+            }
+        }
+    }
+}
+
+/// Review item 1: a chat's boundary is fixed on its entry when it is first
+/// registered. Losing the learned-roots file (damaged and set aside,
+/// deleted, or the root dropped while its folder was briefly gone) and
+/// learning the root again later moves no boundary: what was read stays
+/// read, and the root gets its earliest known time back.
+#[test]
+fn a_lost_roots_file_moves_no_boundary() {
+    for loss in [Loss::Damaged, Loss::Deleted, Loss::FolderGone] {
+        let w = Learned::new();
+        let p = w.transcript("p-old", "s-kept", &resumed_lines());
+        w.mark("s-kept", &p);
+        sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+        assert_eq!(
+            w.entry("s-kept").read_from,
+            Some(ReadFrom::Since(LEARNED.into())),
+            "{loss:?}"
+        );
+        let d = w.digest("s-kept");
+        let r = w.note("s-kept", &d.stamp, NEW_WORDS, 2).unwrap();
+        assert!(!r.nothing, "{loss:?}");
+        w.lose(loss);
+        // Between the loss and the next hook: the chat keeps its boundary.
+        let d = w.digest("s-kept");
+        assert_eq!((d.typed, d.before_boundary), (1, 1), "{loss:?}");
+        // The next hook learns the root again, later.
+        w.hook("s-next", RELEARNED);
+        let roots = read_learned_roots(&w.data).unwrap();
+        let mine = roots.iter().find(|l| l.root.contains("claude")).unwrap();
+        assert_eq!(
+            mine.learned, LEARNED,
+            "{loss:?}: the earliest known time comes back"
+        );
+        sweep(&w.data, "2026-12-18T09:00:00.000Z", false).unwrap();
+        assert_eq!(
+            w.entry("s-kept").read_from,
+            Some(ReadFrom::Since(LEARNED.into())),
+            "{loss:?}"
+        );
+        // What was read, archived and noted stays: the message typed
+        // between the first learning and the second is still there.
+        let d = w.digest("s-kept");
+        assert_eq!(d.typed, 1, "{loss:?}");
+        assert!(w.archive_text("s-kept").contains("neuen Tarif"), "{loss:?}");
+        let found = archived_chats(&w.data).unwrap();
+        assert!(
+            found
+                .messages
+                .iter()
+                .any(|m| m.text.contains("neuen Tarif")),
+            "{loss:?}"
+        );
+        let recs = read_records(&w.data).unwrap();
+        assert!(recs.iter().all(|r| !r.not_in_latest_note), "{loss:?}");
+    }
+}
+
+/// Review item 1: while the learned roots cannot be read, a chat with no
+/// boundary yet is not read at all (fail closed) and the sweep says why;
+/// once a hook learns the root again it is stamped and read.
+#[test]
+fn an_unreadable_roots_file_reads_no_new_chat() {
+    let w = Learned::new();
+    let p = w.transcript("p-old", "s-kept", &resumed_lines());
+    w.mark("s-kept", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    // A chat marked, then the file is damaged before any sweep took it.
+    let q = w.transcript("p-old", "s-late", &resumed_lines());
+    w.mark("s-late", &q);
+    w.lose(Loss::Damaged);
+    let e = session_digest(&w.data, "s-late", DigestRequest::default()).unwrap_err();
+    assert!(e.to_string().contains("cannot be decided"), "{e}");
+    let rep = sweep(&w.data, "2026-12-17T12:00:00.000Z", false).unwrap();
+    assert!(
+        rep.warnings
+            .iter()
+            .any(|x| x.contains("not read yet") && x.contains("cannot be decided")),
+        "{rep:?}"
+    );
+    assert_eq!(w.entry("s-late").read_from, None);
+    assert!(w.archive_text("s-late").is_empty());
+    assert!(
+        !archived_chats(&w.data)
+            .unwrap()
+            .messages
+            .iter()
+            .any(|m| m.session == "s-late")
+    );
+    // The chat registered before keeps its boundary meanwhile.
+    assert_eq!(w.digest("s-kept").typed, 1);
+    // The next hook learns the root again: s-late gets the earliest time.
+    w.hook("s-next", RELEARNED);
+    sweep(&w.data, "2026-12-18T09:00:00.000Z", false).unwrap();
+    assert_eq!(
+        w.entry("s-late").read_from,
+        Some(ReadFrom::Since(LEARNED.into()))
+    );
+    assert_eq!(w.digest("s-late").typed, 1);
+}
+
+/// Review item 1: an unreadable configuration never means "no boundary":
+/// search keeps each chat's boundary, and a chat without one is refused.
+#[test]
+fn an_unreadable_configuration_hides_nothing_more() {
+    let w = Learned::new();
+    let p = w.transcript("p-old", "s-kept", &resumed_lines());
+    w.mark("s-kept", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    // An archive file from before this change still holds the old words.
+    let raw = archive_path(&w.data, "s-kept");
+    let old = std::fs::read_to_string(&raw).unwrap();
+    let line = old.lines().find(|l| l.contains("neuen Tarif")).unwrap();
+    let earlier = line
+        .replace("Ich bleibe bei dem neuen Tarif bis Ende Juni.", OLD_WORDS)
+        .replace("2026-12-16T09:00:00.000Z", "2026-12-10T09:00:00.000Z")
+        .replace("\"position\":2", "\"position\":1");
+    assert_ne!(earlier, line);
+    std::fs::write(&raw, old.replace(line, &format!("{earlier}\n{line}"))).unwrap();
+    assert!(
+        std::fs::read_to_string(&raw)
+            .unwrap()
+            .contains("Stromvertrag")
+    );
+    // Read under a readable configuration it is hidden and counted.
+    let found = archived_chats(&w.data).unwrap();
+    assert_eq!(found.hidden, 1, "{found:?}");
+    assert!(
+        found
+            .messages
+            .iter()
+            .any(|m| m.text.contains("neuen Tarif"))
+    );
+    let q = w.transcript("p-old", "s-late", &resumed_lines());
+    w.mark("s-late", &q);
+    std::fs::write(
+        w.data.join("_europenny/europenny.toml"),
+        "[sessions\nroots = 1",
+    )
+    .unwrap();
+    let found = archived_chats(&w.data).unwrap();
+    assert!(
+        found
+            .messages
+            .iter()
+            .all(|m| !m.text.contains("Stromvertrag")),
+        "{found:?}"
+    );
+    let e = session_digest(&w.data, "s-late", DigestRequest::default()).unwrap_err();
+    assert!(
+        e.to_string().contains("cannot be decided") || e.to_string().contains("europenny.toml"),
+        "{e}"
+    );
+}

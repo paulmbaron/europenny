@@ -68,12 +68,13 @@ pub use project::{
 };
 pub use queue::{
     Beyond, Coverage, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile, QueueView,
-    REWRITTEN, RUN_ENV, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, SessionsConfig,
-    Spool, SpoolMark, Stat, State, SweepReport, after_learned, below_root, beyond_noted,
-    content_boundary, coverage, find_in_roots, gone_before_read, hide_before, link_on_the_way,
-    mark, mark_start, newest, noted_part, now_text, parse_hook_input, partly_read, queue_view,
-    read_queue, read_spool, register, register_from_roots, sessions_config, settle_beyond,
-    spool_waiting, start_line, start_refusal, stat, stat_of, sweep, sweep_with, tmp_is_young,
+    REWRITTEN, RUN_ENV, ReadFrom, Registered, SESSIONS_DIR, SPOOL_BAD_DIR, SPOOL_TMP_PREFIX,
+    SessionsConfig, Spool, SpoolMark, Stat, State, SweepReport, after_learned, below_root,
+    beyond_noted, boundary_for_new, content_boundary, coverage, entry_read_from, find_in_roots,
+    gone_before_read, hide_before, link_on_the_way, mark, mark_start, newest, noted_part, now_text,
+    parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
+    register_from_roots, sessions_config, settle_beyond, spool_waiting, stamp_read_from,
+    start_line, start_refusal, stat, stat_of, sweep, sweep_with, tmp_is_young,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, named_replacements,
@@ -83,7 +84,7 @@ pub use record::{
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
     TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook, learned_roots,
-    next_learned_roots, parse_learned_roots, read_learned_roots, root_of_transcript,
+    next_learned_roots, parse_learned_roots, read_learned_roots, root_of_transcript, salvage_roots,
     set_aside_name,
 };
 pub use transcript::{

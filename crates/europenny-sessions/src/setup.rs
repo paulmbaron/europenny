@@ -48,11 +48,19 @@ pub struct LearnedRoot {
 }
 
 /// The file as written.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RootsFile {
     roots: Vec<LearnedRoot>,
+    /// Roots dropped (their folder was gone) or salvaged from a file set
+    /// aside, with the time they were first learned: a root learned again
+    /// gets that time back.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    dropped: Vec<LearnedRoot>,
 }
+
+/// Earlier roots kept at most in the file's history.
+const MAX_DROPPED: usize = 16;
 
 /// Why the learned roots cannot be used.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,9 +132,16 @@ fn is_root_name(root: &Path) -> bool {
 /// The learned roots of `data_dir`: empty when none is remembered yet, or
 /// why the file cannot be used. A link in its place is not read.
 pub fn read_learned_roots(data_dir: &Path) -> Result<Vec<LearnedRoot>, RootsProblem> {
+    read_roots_bytes(data_dir)?
+        .map_or(Ok(Vec::new()), |b| parse_learned_roots(&b))
+        .map_err(RootsProblem::Damaged)
+}
+
+/// The learned-roots file's bytes, `None` when there is none.
+fn read_roots_bytes(data_dir: &Path) -> Result<Option<Vec<u8>>, RootsProblem> {
     let path = data_dir.join(LEARNED_ROOT_FILE);
     let m = match std::fs::symlink_metadata(&path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(RootsProblem::Unreadable(format!(
                 "{LEARNED_ROOT_FILE} cannot be read ({e})"
@@ -144,17 +159,22 @@ pub fn read_learned_roots(data_dir: &Path) -> Result<Vec<LearnedRoot>, RootsProb
             "{LEARNED_ROOT_FILE} is larger than {MAX_LEARNED_BYTES} bytes"
         )));
     }
-    let bytes = std::fs::read(&path).map_err(|e| {
-        RootsProblem::Unreadable(format!("{LEARNED_ROOT_FILE} cannot be read ({e})"))
-    })?;
-    parse_learned_roots(&bytes).map_err(RootsProblem::Damaged)
+    std::fs::read(&path)
+        .map(Some)
+        .map_err(|e| RootsProblem::Unreadable(format!("{LEARNED_ROOT_FILE} cannot be read ({e})")))
 }
 
 /// The learned roots in `bytes`, or why they are not a list of at most
 /// [`MAX_LEARNED_ROOTS`] roots, each an absolute local folder named
 /// `projects` with the time it was learned. A pure decision on the bytes.
 pub fn parse_learned_roots(bytes: &[u8]) -> Result<Vec<LearnedRoot>, String> {
-    let f: RootsFile = serde_json::from_slice(bytes)
+    parse_roots_file(bytes).map(|f| f.roots)
+}
+
+/// [`parse_learned_roots`], with the history of earlier roots (entries of
+/// it that are not transcript roots are left out of it).
+fn parse_roots_file(bytes: &[u8]) -> Result<RootsFile, String> {
+    let mut f: RootsFile = serde_json::from_slice(bytes)
         .map_err(|_| format!("{LEARNED_ROOT_FILE} is not a list of transcript roots"))?;
     if f.roots.len() > MAX_LEARNED_ROOTS {
         return Err(format!(
@@ -169,7 +189,49 @@ pub fn parse_learned_roots(bytes: &[u8]) -> Result<Vec<LearnedRoot>, String> {
             ));
         }
     }
-    Ok(f.roots)
+    f.dropped.retain(is_root_entry);
+    Ok(f)
+}
+
+/// True when `l` names a transcript root with the time it was learned.
+fn is_root_entry(l: &LearnedRoot) -> bool {
+    is_root_name(Path::new(&l.root))
+        && root_problem(&l.root).is_none()
+        && !l.learned.trim().is_empty()
+}
+
+/// The roots a file that is not a list of roots still names, each with the
+/// time it was learned: whatever JSON objects in it hold a `root` and a
+/// `learned` that are a transcript root. What a set-aside file tells. A
+/// pure decision on the bytes.
+pub fn salvage_roots(bytes: &[u8]) -> Vec<LearnedRoot> {
+    fn walk(v: &serde_json::Value, out: &mut Vec<LearnedRoot>) {
+        match v {
+            serde_json::Value::Object(m) => {
+                if let (Some(r), Some(l)) = (
+                    m.get("root").and_then(serde_json::Value::as_str),
+                    m.get("learned").and_then(serde_json::Value::as_str),
+                ) {
+                    let e = LearnedRoot {
+                        root: r.to_string(),
+                        learned: l.to_string(),
+                        session: String::new(),
+                    };
+                    if is_root_entry(&e) {
+                        out.push(e);
+                    }
+                }
+                m.values().for_each(|x| walk(x, out));
+            }
+            serde_json::Value::Array(a) => a.iter().for_each(|x| walk(x, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        walk(&v, &mut out);
+    }
+    out
 }
 
 /// The learned roots, or none when the file cannot be used: what the
@@ -179,42 +241,85 @@ pub fn learned_roots(data_dir: &Path) -> Vec<LearnedRoot> {
 }
 
 /// The roots after a hook ([`next_learned_roots`]); `full` when the root
-/// found was new and the list had no room for it.
+/// found was new and the list had no room for it; `dropped`: the history of
+/// earlier roots to keep.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NextRoots {
     pub roots: Vec<LearnedRoot>,
     pub full: bool,
+    pub dropped: Vec<LearnedRoot>,
 }
 
 /// The roots after a hook: the ones whose folder is gone dropped
-/// (`exists` says), then `found` added, learned `now`, when it is new and
-/// there is room. A pure decision.
+/// (`exists` says) into the history, then `found` added when it is new and
+/// there is room, learned at the earliest time known for it: from the
+/// history (`history`: dropped or salvaged roots), from `earlier` (what the
+/// queue's entries below it were stamped with), else `now`. A root learned
+/// again so keeps its boundary. A pure decision.
 pub fn next_learned_roots(
     current: &[LearnedRoot],
+    history: &[LearnedRoot],
     found: Option<&str>,
     session: &str,
     now: &str,
     exists: impl Fn(&str) -> bool,
+    earlier: impl Fn(&str) -> Option<String>,
 ) -> NextRoots {
-    let mut roots: Vec<LearnedRoot> = current
-        .iter()
-        .filter(|l| exists(&l.root))
-        .cloned()
-        .collect();
+    let (mut roots, gone): (Vec<LearnedRoot>, Vec<LearnedRoot>) =
+        current.iter().cloned().partition(|l| exists(&l.root));
+    let mut dropped: Vec<LearnedRoot> = Vec::new();
+    for l in history.iter().chain(&gone) {
+        match dropped.iter_mut().find(|d| same_root(&d.root, &l.root)) {
+            Some(d) if earliest(&l.learned, &d.learned) => d.clone_from(l),
+            Some(_) => {}
+            None => dropped.push(l.clone()),
+        }
+    }
     let mut full = false;
     if let Some(f) = found {
         let known = roots.iter().any(|l| same_root(&l.root, f));
         if !known && roots.len() >= MAX_LEARNED_ROOTS {
             full = true;
         } else if !known {
+            let mut learned = now.to_string();
+            let before = dropped
+                .iter()
+                .filter(|d| same_root(&d.root, f))
+                .map(|d| d.learned.clone())
+                .chain(earlier(f));
+            for t in before {
+                if earliest(&t, &learned) {
+                    learned = t;
+                }
+            }
+            dropped.retain(|d| !same_root(&d.root, f));
             roots.push(LearnedRoot {
                 root: f.to_string(),
-                learned: now.to_string(),
+                learned,
                 session: session.to_string(),
             });
         }
     }
-    NextRoots { roots, full }
+    // The oldest history goes first when there is too much.
+    dropped.sort_by(|a, b| {
+        crate::transcript::utc(&b.learned).cmp(&crate::transcript::utc(&a.learned))
+    });
+    dropped.truncate(MAX_DROPPED);
+    NextRoots {
+        roots,
+        full,
+        dropped,
+    }
+}
+
+/// True when the time `a` lies before `b` (compared as UTC; one that does
+/// not parse is never earlier).
+fn earliest(a: &str, b: &str) -> bool {
+    match (crate::transcript::utc(a), crate::transcript::utc(b)) {
+        (Some(a), Some(b)) => a < b,
+        (Some(_), None) => true,
+        _ => false,
+    }
 }
 
 /// The same folder, compared part by part (case-insensitively on Windows).
@@ -237,12 +342,17 @@ fn same_root(a: &str, b: &str) -> bool {
 
 /// Write the learned roots: a new file renamed over the old name, so the
 /// old file is never written through (nor a link in its place).
-fn write_learned_roots(data_dir: &Path, roots: &[LearnedRoot]) -> Result<(), SessionError> {
+fn write_learned_roots(
+    data_dir: &Path,
+    roots: &[LearnedRoot],
+    dropped: &[LearnedRoot],
+) -> Result<(), SessionError> {
     let dir =
         europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]).map_err(SessionError::refused)?;
     let target = dir.join(LEARNED_ROOT_NAME);
     let bytes = serde_json::to_vec_pretty(&RootsFile {
         roots: roots.to_vec(),
+        dropped: dropped.to_vec(),
     })
     .map_err(|e| SessionError::refused(e.to_string()))?;
     if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
@@ -334,8 +444,18 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
         "remove {LEARNED_ROOT_FILE} from the data folder; the next chat learns the roots again"
     );
     let mut note = None;
-    let current = match read_learned_roots(data_dir) {
-        Ok(l) => l,
+    // A damaged file: what it still tells is kept as history, and it is
+    // set aside.
+    let (file, salvaged) = match read_roots_bytes(data_dir) {
+        Ok(None) => (Ok(RootsFile::default()), Vec::new()),
+        Ok(Some(b)) => match parse_roots_file(&b) {
+            Ok(f) => (Ok(f), Vec::new()),
+            Err(why) => (Err(RootsProblem::Damaged(why)), salvage_roots(&b)),
+        },
+        Err(p) => (Err(p), Vec::new()),
+    };
+    let (current, history) = match file {
+        Ok(f) => (f.roots, f.dropped),
         Err(RootsProblem::Unreadable(why)) => {
             return HookRoots {
                 roots: Err(refusal(&why, &start_over)),
@@ -345,9 +465,9 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
         Err(RootsProblem::Damaged(why)) => match set_aside(data_dir, now) {
             Ok(name) => {
                 note = Some(format!(
-                    "{why}; it was set aside as {name} and the transcript roots are learned again from this chat on"
+                    "{why}; it was set aside as {name} and the transcript roots are learned again from this chat on, each from the earliest time known for it"
                 ));
-                Vec::new()
+                (Vec::new(), salvaged)
             }
             Err(e) => {
                 return HookRoots {
@@ -362,9 +482,27 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
     };
     let found = root_of_transcript(transcript, session);
     let gone = |r: &str| matches!(std::fs::metadata(r), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
-    let mut next = next_learned_roots(&current, found.as_deref().ok(), session, now, |r| !gone(r));
-    if next.roots != current
-        && let Err(e) = write_learned_roots(data_dir, &next.roots)
+    // A root learned again keeps the earliest time known for it: the
+    // history, or the boundaries the queue stamped on its chats.
+    let stamped = |root: &str| -> Option<String> {
+        let q = crate::queue::read_queue(data_dir).ok()?;
+        q.entries
+            .iter()
+            .filter(|e| below_root(&e.transcript, &[root.to_string()]))
+            .filter_map(|e| e.read_from.as_ref()?.since().map(str::to_string))
+            .min_by_key(|t| crate::transcript::utc(t))
+    };
+    let mut next = next_learned_roots(
+        &current,
+        &history,
+        found.as_deref().ok(),
+        session,
+        now,
+        |r| !gone(r),
+        stamped,
+    );
+    if (next.roots != current || next.dropped != history)
+        && let Err(e) = write_learned_roots(data_dir, &next.roots, &next.dropped)
     {
         let before: Vec<String> = current.iter().map(|l| l.root.clone()).collect();
         if !below_root(transcript, &before) {
@@ -524,7 +662,7 @@ mod tests {
         let t1 = "2026-12-21T08:00:00.000Z";
         let t2 = "2026-12-21T09:00:00.000Z";
         // A new root is added with its time; a known one is not added again.
-        let n = next_learned_roots(&[], Some(&a), "s1", t1, |_| true);
+        let n = next_learned_roots(&[], &[], Some(&a), "s1", t1, |_| true, |_| None);
         assert_eq!(
             n.roots,
             [LearnedRoot {
@@ -533,27 +671,75 @@ mod tests {
                 session: "s1".into()
             }]
         );
-        let n2 = next_learned_roots(&n.roots, Some(&a), "s2", t2, |_| true);
+        let n2 = next_learned_roots(&n.roots, &[], Some(&a), "s2", t2, |_| true, |_| None);
         assert_eq!(n2.roots, n.roots);
-        let n3 = next_learned_roots(&n.roots, Some(&b), "s2", t2, |_| true);
+        let n3 = next_learned_roots(&n.roots, &[], Some(&b), "s2", t2, |_| true, |_| None);
         assert_eq!(n3.roots.len(), 2);
         assert_eq!(n3.roots[1].learned, t2);
         // A root whose folder is gone is dropped.
-        let n4 = next_learned_roots(&n3.roots, None, "s3", t2, |r| r != a);
+        let n4 = next_learned_roots(&n3.roots, &[], None, "s3", t2, |r| r != a, |_| None);
         assert_eq!(n4.roots.len(), 1);
         assert_eq!(n4.roots[0].root, b);
+        // ... into the history; learned again, it gets its first time back,
+        // or an earlier one the queue knows, never a later one.
+        assert_eq!(
+            n4.dropped,
+            [root(&a, t1)].map(|mut r| {
+                r.session = "s1".into();
+                r
+            })
+        );
+        let t3 = "2026-12-21T10:00:00.000Z";
+        let back = next_learned_roots(
+            &n4.roots,
+            &n4.dropped,
+            Some(&a),
+            "s4",
+            t3,
+            |_| true,
+            |_| None,
+        );
+        assert_eq!(back.roots[1].learned, t1);
+        assert!(back.dropped.is_empty());
+        let early = "2026-12-20T07:00:00.000Z";
+        let q = next_learned_roots(
+            &[],
+            &[],
+            Some(&a),
+            "s5",
+            t3,
+            |_| true,
+            |_| Some(early.into()),
+        );
+        assert_eq!(q.roots[0].learned, early);
+        let late = next_learned_roots(&[], &[], Some(&a), "s5", t1, |_| true, |_| Some(t3.into()));
+        assert_eq!(late.roots[0].learned, t1);
+        // A damaged file still tells its roots.
+        let half =
+            format!("{{\"roots\": [{{\"root\": {a:?}, \"learned\": \"{t1}\", \"extra\": 1}}]}}");
+        assert_eq!(salvage_roots(half.as_bytes())[0].learned, t1);
+        assert!(salvage_roots(b"not json").is_empty());
         // Up to eight; the ninth is refused, a known one still matches.
         let eight: Vec<LearnedRoot> = (0..MAX_LEARNED_ROOTS)
             .map(|i| root(&at(&format!("/r{i}/projects")), t1))
             .collect();
-        let full = next_learned_roots(&eight, Some(&b), "s9", t2, |_| true);
+        let full = next_learned_roots(&eight, &[], Some(&b), "s9", t2, |_| true, |_| None);
         assert!(full.full);
         assert_eq!(full.roots, eight);
-        let known = next_learned_roots(&eight, Some(&at("/r3/projects")), "s9", t2, |_| true);
+        let known = next_learned_roots(
+            &eight,
+            &[],
+            Some(&at("/r3/projects")),
+            "s9",
+            t2,
+            |_| true,
+            |_| None,
+        );
         assert!(!known.full);
         // The file: a list, each entry a root named projects.
         let text = serde_json::to_vec(&RootsFile {
             roots: eight.clone(),
+            dropped: Vec::new(),
         })
         .unwrap();
         assert_eq!(parse_learned_roots(&text).unwrap(), eight);
@@ -568,7 +754,11 @@ mod tests {
         let nine: Vec<LearnedRoot> = (0..=MAX_LEARNED_ROOTS)
             .map(|i| root(&at(&format!("/r{i}/projects")), t1))
             .collect();
-        let text = serde_json::to_vec(&RootsFile { roots: nine }).unwrap();
+        let text = serde_json::to_vec(&RootsFile {
+            roots: nine,
+            dropped: Vec::new(),
+        })
+        .unwrap();
         assert!(
             parse_learned_roots(&text)
                 .unwrap_err()

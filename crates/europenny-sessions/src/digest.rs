@@ -438,12 +438,13 @@ pub(crate) fn read_or_archive(
     ),
     SessionError,
 > {
+    // The boundary first: a chat whose boundary cannot be decided is not
+    // read at all (fail closed). A stamped entry needs no configuration.
+    let cfg = crate::queue::sessions_config(data).map_err(|err| err.to_string());
+    let cfg = cfg.as_ref().map_err(String::as_str);
+    crate::queue::entry_read_from(e, cfg).map_err(SessionError::refused)?;
     let (mut t, st, from) = read_whole_or_archive(data, e, marks)?;
-    let cfg = crate::queue::sessions_config(data)?;
-    let since = crate::queue::content_boundary(&cfg, &e.transcript);
-    let count = since
-        .as_deref()
-        .map_or(0, |b| crate::queue::hide_before(&mut t, b));
+    let (count, since) = crate::queue::hide_entry(e, cfg, &mut t).map_err(SessionError::refused)?;
     Ok((t, st, from, Hidden { count, since }))
 }
 

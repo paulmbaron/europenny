@@ -145,6 +145,33 @@ pub struct QueueEntry {
     /// never cleared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lost_bytes: Option<u64>,
+    /// From when its typed messages are read, fixed when it is first
+    /// registered and never moved: under a learned root the time that root
+    /// was learned, from a configured root all of it. Absent on an entry
+    /// registered before this was kept ([`entry_read_from`] decides).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_from: Option<ReadFrom>,
+}
+
+/// From when a chat's typed messages are read.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum ReadFrom {
+    /// All of it (a configured root, or a chat noted before the time was
+    /// kept).
+    Whole,
+    /// What was typed from this moment on (UTC, RFC 3339).
+    Since(String),
+}
+
+impl ReadFrom {
+    /// The moment, if there is one.
+    pub fn since(&self) -> Option<&str> {
+        match self {
+            ReadFrom::Whole => None,
+            ReadFrom::Since(s) => Some(s),
+        }
+    }
 }
 
 /// Size and time of a transcript as stat gives them.
@@ -732,6 +759,7 @@ pub fn register(
             archived_position: None,
             forgotten: None,
             lost_bytes: None,
+            read_from: None,
         });
         return Registered::Added;
     };
@@ -1049,17 +1077,23 @@ pub fn register_from_roots(
     // learned holds nothing the tool reads: it is not registered (so it is
     // neither archived nor counted as unread), and the entry is handed back
     // as it would be, for the digest to say so.
-    if let Some(since) = content_boundary(&cfg, &shown) {
+    // Its boundary is decided now and kept on its entry; when it cannot be
+    // decided, it is not registered (fail closed).
+    let from = boundary_for_new(&cfg, &shown).map_err(SessionError::refused)?;
+    if let Some(since) = from.since() {
         let typed_since = crate::digest::read_queued_at(id, &shown, &[])
             .map(|(mut t, _)| {
-                hide_before(&mut t, &since);
+                hide_before(&mut t, since);
                 !t.messages.is_empty()
             })
             .unwrap_or(true);
         if !typed_since {
             let mut entries = Vec::new();
             register(&mut entries, id, &shown, None, Some(&st), now, "lookup");
-            return Ok(entries.pop());
+            return Ok(entries.pop().map(|mut e| {
+                e.read_from = Some(from.clone());
+                e
+            }));
         }
     }
     let lock = JournalLock::acquire(data_dir)?;
@@ -1074,6 +1108,9 @@ pub fn register_from_roots(
             now,
             "lookup",
         );
+        if let Some(e) = l.queue.entries.iter_mut().find(|e| e.session_id == id) {
+            e.read_from = Some(from);
+        }
         store_locked(&lock, &l)?;
         let _ = lock.note(
             &JournalEntry::new("session_register", "lookup")
@@ -1269,6 +1306,12 @@ fn load(data: &Path) -> Result<Locked, SessionError> {
     let mut queue = read_queue(data)?;
     let spool = read_spool(data)?;
     let folded = fold(&mut queue.entries, &spool.marks);
+    // A chat's boundary is fixed at the first write after it was
+    // registered; one that cannot be decided yet stays open (and unread).
+    let cfg = sessions_config(data).map_err(|e| e.to_string());
+    for e in &mut queue.entries {
+        let _undecided = stamp_read_from(e, cfg.as_ref().map_err(String::as_str));
+    }
     Ok(Locked {
         queue,
         consumed: spool.marks.into_iter().map(|(n, _)| n).collect(),
@@ -1336,6 +1379,11 @@ pub struct SessionsConfig {
     /// `roots`. The sweep lists no older transcript from it.
     #[serde(skip)]
     pub learned_since: Vec<String>,
+    /// Without configured roots: why the learned roots cannot be read (a
+    /// damaged or unreadable file). Then no boundary can be decided for a
+    /// chat not registered yet, and none is assumed.
+    #[serde(skip)]
+    pub learned_problem: Option<String>,
 }
 
 impl SessionsConfig {
@@ -1353,7 +1401,16 @@ impl SessionsConfig {
 pub fn sessions_config(data_dir: &Path) -> Result<SessionsConfig, SessionError> {
     let mut c = configured_sessions(data_dir)?;
     if c.roots.is_empty() {
-        let learned = crate::setup::learned_roots(data_dir);
+        let learned = match crate::setup::read_learned_roots(data_dir) {
+            Ok(l) => l,
+            Err(
+                crate::setup::RootsProblem::Damaged(why)
+                | crate::setup::RootsProblem::Unreadable(why),
+            ) => {
+                c.learned_problem = Some(why);
+                Vec::new()
+            }
+        };
         if !learned.is_empty() {
             c.learned = true;
             c.learned_since = learned.iter().map(|l| l.learned.clone()).collect();
@@ -1396,8 +1453,18 @@ pub fn content_boundary(cfg: &SessionsConfig, transcript: &str) -> Option<String
 /// kept keep theirs. How many were left out.
 pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> usize {
     let before = t.messages.len();
-    t.messages.retain(|m| typed_after(m.time.as_deref(), since));
+    let times: Vec<Option<&str>> = t.messages.iter().map(|m| m.time.as_deref()).collect();
+    let keep = visible(&times, since);
+    let mut k = keep.into_iter();
+    t.messages.retain(|_| k.next().unwrap_or(false));
     before - t.messages.len()
+}
+
+/// Which of the typed messages stamped `times`, in their order, are read
+/// under the boundary `since`: the ones stamped at or after it. A pure
+/// decision on strings, shared by every path that reads a chat.
+pub(crate) fn visible(times: &[Option<&str>], since: &str) -> Vec<bool> {
+    times.iter().map(|t| typed_after(*t, since)).collect()
 }
 
 /// True when a message stamped `time` lies at or after `since`, compared
@@ -1411,14 +1478,71 @@ pub(crate) fn typed_after(time: Option<&str>, since: &str) -> bool {
     }
 }
 
-/// [`hide_before`] with the boundary of the entry's transcript under `cfg`:
-/// how many typed messages were left out (none with configured roots).
-pub(crate) fn hide_for(
-    cfg: &SessionsConfig,
-    transcript: &str,
+/// Why no boundary can be decided: the reason, and what to do.
+fn undecided(why: &str) -> String {
+    format!(
+        "the moment europenny began reading this client's chats cannot be decided ({why}), so nothing of a chat registered since is read until it can: the next chat's hook learns the transcript root again, or name the transcripts folder in [sessions] roots of _europenny/europenny.toml"
+    )
+}
+
+/// The boundary a chat registered now gets at `transcript` under `cfg`: all
+/// of it from a configured root, from its learned time under a learned
+/// root. When the learned roots cannot be read, or none is known at all,
+/// none is assumed: the reason instead (fail closed). A pure decision.
+pub fn boundary_for_new(cfg: &SessionsConfig, transcript: &str) -> Result<ReadFrom, String> {
+    if !cfg.learned && !cfg.roots.is_empty() {
+        return Ok(ReadFrom::Whole);
+    }
+    if let Some(why) = &cfg.learned_problem {
+        return Err(undecided(why));
+    }
+    content_boundary(cfg, transcript)
+        .map(ReadFrom::Since)
+        .ok_or_else(|| undecided("no transcript root is configured or learned"))
+}
+
+/// The boundary of a registered chat: the one stamped on its entry. An
+/// entry registered before boundaries were stamped is read whole once a
+/// note covered any of it (it was noted under the rules of that time, so
+/// nothing noted is hidden); otherwise it gets what a new one gets. `cfg`
+/// is the configuration as read, or why it could not be. A pure decision.
+pub fn entry_read_from(
+    e: &QueueEntry,
+    cfg: Result<&SessionsConfig, &str>,
+) -> Result<ReadFrom, String> {
+    if let Some(r) = &e.read_from {
+        return Ok(r.clone());
+    }
+    if e.noted.is_some() {
+        return Ok(ReadFrom::Whole);
+    }
+    boundary_for_new(cfg.map_err(undecided)?, &e.transcript)
+}
+
+/// Stamp the entry's boundary when it has none yet and it can be decided
+/// ([`entry_read_from`]); why not, when it cannot. A stamp is never
+/// changed.
+pub fn stamp_read_from(
+    e: &mut QueueEntry,
+    cfg: Result<&SessionsConfig, &str>,
+) -> Result<(), String> {
+    if e.read_from.is_none() {
+        e.read_from = Some(entry_read_from(e, cfg)?);
+    }
+    Ok(())
+}
+
+/// [`hide_before`] with the entry's boundary: how many typed messages were
+/// left out and from when; why nothing can be read when the boundary
+/// cannot be decided.
+pub(crate) fn hide_entry(
+    e: &QueueEntry,
+    cfg: Result<&SessionsConfig, &str>,
     t: &mut crate::transcript::Transcript,
-) -> usize {
-    content_boundary(cfg, transcript).map_or(0, |b| hide_before(t, &b))
+) -> Result<(usize, Option<String>), String> {
+    let since = entry_read_from(e, cfg)?.since().map(str::to_string);
+    let n = since.as_deref().map_or(0, |s| hide_before(t, s));
+    Ok((n, since))
 }
 
 /// The line a digest gives when typed messages lie before the boundary.
@@ -1729,6 +1853,19 @@ pub fn sweep_with(
             }
         }
     }
+    // Every chat's boundary is fixed on its entry once it can be decided;
+    // a chat whose boundary cannot be decided is not read (fail closed).
+    let mut undecided: (usize, Option<String>) = (0, None);
+    for e in &mut l.queue.entries {
+        if let Err(why) = stamp_read_from(e, Ok(&cfg)) {
+            undecided.0 += 1;
+            undecided.1.get_or_insert(why);
+        }
+    }
+    if let (n @ 1.., Some(why)) = undecided {
+        rep.warnings
+            .push(format!("{n} registered chat(s) are not read yet: {why}"));
+    }
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     let mut pre_reads = std::collections::HashMap::new();
@@ -1834,14 +1971,16 @@ pub fn sweep_with(
                     // What was typed before a learned root was learned
                     // does not count as typed beyond the noted part.
                     let mut seen = t.clone();
-                    hide_for(&cfg, &e.transcript, &mut seen);
+                    let decided = hide_entry(e, Ok(&cfg), &mut seen).is_ok();
                     let t = &seen;
                     let b = beyond_noted(t, n, &h);
-                    settle_beyond(e, t, b);
-                    if b == Beyond::Rewritten {
+                    if decided {
+                        settle_beyond(e, t, b);
+                    }
+                    if decided && b == Beyond::Rewritten {
                         rep.rewritten.push(e.session_id.clone());
                     }
-                    if b == Beyond::Nothing {
+                    if decided && b == Beyond::Nothing {
                         rep.read_without_note += 1;
                         let was_read = before
                             .iter()

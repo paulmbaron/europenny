@@ -626,9 +626,16 @@ pub(crate) fn take_in(
     if !archiving(&cfg, entry) {
         return Ok(None);
     }
-    // Under a learned root, nothing typed before it was learned is kept.
+    // Under a learned root, nothing typed before it was learned is kept;
+    // the boundary is fixed on the entry first. Not archived while it
+    // cannot be decided.
+    if crate::queue::stamp_read_from(entry, Ok(&cfg)).is_err() {
+        return Ok(None);
+    }
     let mut seen = t.clone();
-    let hidden = crate::queue::hide_for(&cfg, &entry.transcript, &mut seen);
+    let Ok((hidden, _)) = crate::queue::hide_entry(entry, Ok(&cfg), &mut seen) else {
+        return Ok(None);
+    };
     let t = &seen;
     // The transcript's length now, under the lock: a read shorter than the
     // archived part is a rewrite only when the file is shorter too.
@@ -1320,20 +1327,25 @@ pub struct ChatArchive {
     /// Archive files left out: reading them would pass the bound on what one
     /// search reads.
     pub not_searched: usize,
+    /// Typed messages the archive files hold that lie before the boundary
+    /// of their chat (or whose chat has no boundary that can be decided):
+    /// not searched.
+    pub hidden: usize,
 }
 
 /// How many bytes of archive files one search reads afresh; files read
 /// before and unchanged come from the cache.
 pub const CHAT_READ_BOUND: u64 = 64 * 1024 * 1024;
 
-/// The learned roots and their times as one text: the search cache reads a
-/// file again when they change. Empty with configured roots.
-fn boundary_key(cfg: &SessionsConfig) -> String {
-    if cfg.learned {
-        format!("{:?}{:?}", cfg.roots, cfg.learned_since)
-    } else {
-        String::new()
-    }
+/// The boundary a chat's archive is searched under: its entry's
+/// ([`crate::queue::entry_read_from`]); `Err` (nothing searched) when it has
+/// no entry or its boundary cannot be decided. Fail closed.
+fn search_boundary(
+    entry: Option<&QueueEntry>,
+    cfg: Result<&SessionsConfig, &str>,
+) -> Result<Option<String>, String> {
+    let e = entry.ok_or_else(|| "the chat is not in the queue".to_string())?;
+    crate::queue::entry_read_from(e, cfg).map(|r| r.since().map(str::to_string))
 }
 
 /// One archive file as read for search, with the size and time it had.
@@ -1343,9 +1355,10 @@ struct CachedChats {
     modified: Option<std::time::SystemTime>,
     messages: Vec<ChatMessage>,
     skipped: usize,
-    /// The boundaries it was read under ([`boundary_key`]): read again when
-    /// they change.
-    boundaries: String,
+    hidden: usize,
+    /// The boundary it was read under ([`search_boundary`]): read again when
+    /// it changes.
+    boundary: Result<Option<String>, String>,
 }
 
 /// Archive files read for search, kept for a server run: a file is read
@@ -1373,8 +1386,13 @@ pub fn archived_chats_cached(
     bound: u64,
 ) -> Result<ChatArchive, SessionError> {
     let dir = data.join("_europenny").join(SESSIONS_DIR).join(RAW_DIR);
-    let cfg = sessions_config(data).unwrap_or_default();
-    let boundaries = boundary_key(&cfg);
+    // Each chat is searched from its own boundary, kept on its entry; an
+    // unreadable configuration never means "no boundary".
+    let cfg = sessions_config(data).map_err(|e| e.to_string());
+    let cfg = cfg.as_ref().map_err(String::as_str);
+    let entries = crate::queue::queue_view(data)
+        .map(|v| v.entries)
+        .unwrap_or_default();
     let mut out = ChatArchive::default();
     match std::fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -1408,10 +1426,11 @@ pub fn archived_chats_cached(
             out.unreadable.push(format!("{name}: not a session id"));
             continue;
         }
+        let boundary = search_boundary(entries.iter().find(|e| e.session_id == id), cfg);
         let cached = cache
             .files
             .get(&name)
-            .filter(|c| c.len == len && c.modified == modified && c.boundaries == boundaries);
+            .filter(|c| c.len == len && c.modified == modified && c.boundary == boundary);
         let c = match cached {
             Some(c) => c.clone(),
             None => {
@@ -1428,12 +1447,15 @@ pub fn archived_chats_cached(
                         continue;
                     }
                 };
+                let (messages, hidden) =
+                    chat_messages(id, &a, boundary.as_ref().map(Option::as_deref));
                 let c = CachedChats {
                     len,
                     modified,
-                    messages: chat_messages(id, &a, &cfg),
+                    messages,
                     skipped: a.skipped,
-                    boundaries: boundaries.clone(),
+                    hidden,
+                    boundary,
                 };
                 cache.files.insert(name.clone(), c.clone());
                 c
@@ -1441,6 +1463,7 @@ pub fn archived_chats_cached(
         };
         out.sessions += 1;
         out.skipped += c.skipped;
+        out.hidden += c.hidden;
         kept.push((name, c.messages));
     }
     kept.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1449,19 +1472,38 @@ pub fn archived_chats_cached(
 }
 
 /// The typed messages of one archive, each once: a message a later stretch
-/// holds again (same time and words) with the later position. Under a
-/// learned root, a message typed before it was learned (or without a
-/// time) is left out, also when an older archive holds it. A pure
+/// holds again (same time and words) with the later position, and how
+/// many were left out: under the chat's boundary `since`, the ones
+/// before it ([`crate::queue::visible`]), also when an older archive holds
+/// them; all of them when the boundary is not known (`Err`). A pure
 /// function.
-fn chat_messages(id: &str, a: &Archive, cfg: &SessionsConfig) -> Vec<ChatMessage> {
+fn chat_messages(
+    id: &str,
+    a: &Archive,
+    since: Result<Option<&str>, &String>,
+) -> (Vec<ChatMessage>, usize) {
     let mut seen: Vec<(String, String)> = Vec::new();
     let mut kept: Vec<ChatMessage> = Vec::new();
+    let mut hidden = 0usize;
+    let mut hidden_seen: Vec<(String, String)> = Vec::new();
     for s in a.stretches.iter().rev() {
-        let since = crate::queue::content_boundary(cfg, &s.transcript);
-        for m in &s.messages {
-            if let Some(b) = &since
-                && !crate::queue::typed_after(m.time.as_deref(), b)
-            {
+        let shown = match since {
+            Ok(Some(b)) => {
+                let times: Vec<Option<&str>> =
+                    s.messages.iter().map(|m| m.time.as_deref()).collect();
+                crate::queue::visible(&times, b)
+            }
+            Ok(None) => vec![true; s.messages.len()],
+            Err(_) => vec![false; s.messages.len()],
+        };
+        for (m, shown) in s.messages.iter().zip(shown) {
+            if !shown {
+                // Counted once, as kept ones are.
+                let key = m.time.clone().map(|t| (t, m.typed().own_text()));
+                if key.as_ref().is_none_or(|k| !hidden_seen.contains(k)) {
+                    hidden += 1;
+                    hidden_seen.extend(key);
+                }
                 continue;
             }
             let text = m.typed().own_text();
@@ -1490,5 +1532,5 @@ fn chat_messages(id: &str, a: &Archive, cfg: &SessionsConfig) -> Vec<ChatMessage
             .cmp(&b.position)
             .then_with(|| a.time.cmp(&b.time))
     });
-    kept
+    (kept, hidden)
 }
