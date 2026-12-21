@@ -10,6 +10,9 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/pmb0ss/europenny"
+description = "A personal paperwork and money advisor backend: fact sheets, bank statements, chat sessions and an MCP server, offline."
+# Nothing here is published to crates.io; the binary is built from source.
+publish = false
 
 # Series detection is the hot path of every bank-backed command and of the
 # MCP server. Optimise that one crate in debug builds too (tests included);

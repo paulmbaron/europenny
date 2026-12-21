@@ -1400,12 +1400,12 @@ mod tests {
         let chats = vec![
             m(1, "Die Hausratversicherung kündigen wir."),
             m(2, "Die Kaltmiete steigt."),
-            m(3, "Überweisung an DE89370400440532013000."),
+            m(3, "Überweisung an DE00123456780000000001."),
         ];
         for (q, p) in [
             ("versicherung", 1),
             ("miete", 2),
-            ("37040044", 3),
+            ("12345678", 3),
             ("UEBERWEISUNG", 3),
         ] {
             let hits = chat_hits(&chats, &query_words(q));
