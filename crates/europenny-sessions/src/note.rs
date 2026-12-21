@@ -1114,12 +1114,18 @@ pub(crate) fn joining_replaces(all: &[Record], new: &[Record]) -> Vec<String> {
         .map(|(c, l)| {
             let by: Vec<String> = acting
                 .iter()
-                .filter(|a| a.replaces.is_some() && now(&a.id).as_ref() == Some(&c))
+                .filter(|a| now(&a.id).as_ref() == Some(&c))
                 .map(|a| format!("message {} ({})", a.position, a.topic))
                 .collect();
+            // Works for a statement later than both.
+            let both = if l.len() == 2 && acting.iter().any(|a| a.id == c && a.replaces.is_some()) {
+                ". If both are one matter that this resolution settles, note it without `replaces` first, then read this session again (reread: true, attended) with it naming the other in `replaces`"
+            } else {
+                ""
+            };
             let names: Vec<String> = l.into_iter().map(told).collect();
             format!(
-                "resolution for {}: its topic and what it names in `replaces` would make one decision of {} that are current now: {}. Give it the topic of the one it replaces, or a topic of its own with that one in `replaces`",
+                "resolution for {}: its topic and what it names in `replaces` would make one decision of {} that are current now: {}. Give it the topic of the one it replaces, or a topic of its own with that one in `replaces`{both}",
                 by.join(" and "),
                 names.len(),
                 names.join(" and ")

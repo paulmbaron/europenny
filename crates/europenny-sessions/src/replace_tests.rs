@@ -1166,6 +1166,26 @@ fn standing_area(rs: &[Record], r: &Record) -> String {
     v.area.clone()
 }
 
+/// The source of the last record the name `id` leads to in `area` when none
+/// on the way counts; for a circle the smallest of its sources.
+fn dead_end(
+    rs: &[Record],
+    sources: &std::collections::BTreeMap<String, String>,
+    area: &str,
+    id: &str,
+) -> Option<String> {
+    let mut way: Vec<&Record> = Vec::new();
+    let mut at = Some(id);
+    while let Some(x) = at.and_then(|i| rs.iter().find(|r| r.id == i && r.area == area)) {
+        if let Some(k) = way.iter().position(|w| w.id == x.id) {
+            return way[k..].iter().map(|w| sources[&w.id].clone()).min();
+        }
+        way.push(x);
+        at = x.replaces.as_deref();
+    }
+    way.last().map(|w| sources[&w.id].clone())
+}
+
 /// The record that counts to which the name `id` leads in `area`.
 fn reached<'a>(
     rs: &'a [Record],
@@ -1205,6 +1225,7 @@ fn every_decision_settles_on_one_current_record() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut moved = 0;
     let mut through = 0;
+    let mut dead_ends = 0;
     for round in 0..4_000 {
         let n = 1 + rng.below(9);
         let mut rs: Vec<Record> = Vec::new();
@@ -1296,14 +1317,24 @@ fn every_decision_settles_on_one_current_record() {
         // A name leads to one current record too, also through records that
         // do not count: to what the named one replaced, else to its topic.
         let sources = source_roots(&one);
+        let mut dead = std::collections::BTreeMap::new();
         for r in one.iter().filter(|r| r.counts()) {
             let Some(x) = r.replaces.as_deref() else {
                 continue;
             };
+            let end = |r: &Record| crate::record::current_for(&one, &r.id).unwrap().id.clone();
             let Some(t) = reached(&one, &sources, &r.area, x, &mut Vec::new()) else {
+                // Names that end at the same record that does not count are
+                // one decision.
+                if standing_area(&one, r) == r.area
+                    && let Some(k) = dead_end(&one, &sources, &r.area, x)
+                {
+                    let first = dead.entry((r.area.clone(), k)).or_insert_with(|| end(r));
+                    dead_ends += usize::from(*first != r.id && end(r) != r.id);
+                    assert_eq!(*first, end(r), "round {round}: {} dead end: {one:#?}", r.id);
+                }
                 continue;
             };
-            let end = |r: &Record| crate::record::current_for(&one, &r.id).unwrap().id.clone();
             if sources[&t.id] == sources[&r.id]
                 || standing_area(&one, r) != r.area
                 || standing_area(&one, t) != r.area
@@ -1332,6 +1363,7 @@ fn every_decision_settles_on_one_current_record() {
         through > 100,
         "names of records that do not count: {through}"
     );
+    assert!(dead_ends > 10, "names of one dead end: {dead_ends}");
 }
 
 /// Outside review, fault 5: a superseded record carries one tag.
@@ -1682,4 +1714,109 @@ fn a_current_record_of_another_area_is_not_advised() {
             && !e.contains(&format!("name {}", moved.id)),
         "{e}"
     );
+}
+
+/// Third review, A: two records that name the same one stay one decision
+/// when the person rejects that one; named by one record only, the dead end
+/// changes nothing.
+#[test]
+fn names_of_the_same_dead_end_stay_one_decision() {
+    let (w, berlin) = three_cities();
+    for (session, topic, quote) in [
+        ("s-two", "relocation", J_HAMBURG),
+        ("s-three", "city", J_MUNICH),
+    ] {
+        w.replace(session, topic, quote, &berlin.id, By::Unattended)
+            .unwrap();
+    }
+    for q in [J_HAMBURG, J_MUNICH] {
+        confirm(&w.data, &w.get(q).id, true, NOW).unwrap();
+    }
+    assert_eq!(w.current("general").len(), 1);
+    confirm(&w.data, &berlin.id, false, NOW).unwrap();
+    let current = w.current("general");
+    assert_eq!(current.len(), 1, "{current:#?}");
+    assert_eq!(current[0].quote, J_MUNICH);
+
+    let (w, berlin) = three_cities();
+    w.replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Full)
+        .unwrap();
+    w.decide("s-three", "general", "city", J_MUNICH, 1, By::Full)
+        .unwrap();
+    confirm(&w.data, &berlin.id, false, NOW).unwrap();
+    assert_eq!(w.current("general").len(), 2);
+}
+
+/// Third review, A: two names that enter a circle at different records end
+/// at the same place.
+#[test]
+fn names_into_one_circle_are_one_decision() {
+    use crate::record::tests::rec;
+    let mut a = rec("s1", "2026-12-01T10:00:00.000Z", 1, "general", "a");
+    let mut b = rec("s2", "2026-12-02T10:00:00.000Z", 1, "general", "b");
+    let mut m = rec("s3", "2026-12-03T10:00:00.000Z", 1, "general", "m");
+    let mut n = rec("s4", "2026-12-04T10:00:00.000Z", 1, "general", "n");
+    a.replaces = Some(b.id.clone());
+    b.replaces = Some(a.id.clone());
+    m.replaces = Some(a.id.clone());
+    n.replaces = Some(b.id.clone());
+    for r in [&mut a, &mut b] {
+        r.rejected = Some("2026-12-09T10:00:00Z".into());
+    }
+    let mut rs = vec![a, b, m.clone(), n.clone()];
+    settle(&mut rs);
+    let m = rs.iter().find(|r| r.id == m.id).unwrap();
+    assert_eq!(m.superseded_by.as_deref(), Some(n.id.as_str()));
+}
+
+/// Third review, A: the refusal names the resolution also when it joins two
+/// decisions by its topic alone.
+#[test]
+fn a_joining_resolution_without_replaces_is_named() {
+    use crate::record::tests::rec;
+    let mut one = rec("s1", "2026-12-01T10:00:00.000Z", 1, "general", "d");
+    let mut two = rec("s2", "2026-12-02T10:00:00.000Z", 1, "general", "d");
+    for r in [&mut one, &mut two] {
+        r.rejected = Some("2026-12-09T10:00:00Z".into());
+    }
+    let mut x = rec("s3", "2026-12-03T10:00:00.000Z", 1, "general", "x");
+    let mut y = rec("s4", "2026-12-04T10:00:00.000Z", 1, "general", "y");
+    x.replaces = Some(one.id.clone());
+    y.replaces = Some(two.id.clone());
+    let n = rec("s5", "2026-12-05T10:00:00.000Z", 7, "general", "d");
+    let said = crate::note::joining_replaces(&[one, two, x, y], &[n]);
+    assert_eq!(said.len(), 1, "{said:?}");
+    assert!(
+        said[0].starts_with("resolution for message 7 (d):"),
+        "{said:?}"
+    );
+}
+
+/// Third review, B: one statement that settles two live decisions: the way
+/// the refusal names ends with one current record. An older statement does
+/// not settle them, and is not told that way.
+#[test]
+fn one_statement_that_settles_two_decisions_can_be_noted() {
+    let (w, berlin, _) = two_live();
+    let e = w
+        .replace("s-old", "salary", PAY_OLD, &berlin.id, By::Full)
+        .unwrap_err()
+        .to_string();
+    assert!(!e.contains("without `replaces` first"), "{e}");
+    let e = w
+        .replace("s-three", "salary", J_MUNICH, &berlin.id, By::Full)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("without `replaces` first") && e.contains("reread: true, attended"),
+        "{e}"
+    );
+    w.decide("s-three", "general", "salary", J_MUNICH, 1, By::Full)
+        .unwrap();
+    assert_eq!(w.current("general").len(), 2);
+    w.reread("s-three", "general", "salary", J_MUNICH, Some(&berlin.id))
+        .unwrap();
+    let current = w.current("general");
+    assert_eq!(current.len(), 1, "{current:#?}");
+    assert_eq!(current[0].quote, J_MUNICH);
 }

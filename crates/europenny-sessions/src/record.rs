@@ -520,9 +520,10 @@ impl Sources {
     /// The record that stands for what the name `id` leads to in `area`: the
     /// named record's source; when none of its versions counts, what it
     /// replaced itself, and so on; when that ends nowhere, the topic of the
-    /// last one of them that has a record that counts. Bounded: names may
-    /// run in a circle.
-    fn reach(&self, records: &[Record], area: &str, id: &str) -> Option<usize> {
+    /// last one of them that has a record that counts. When nothing there
+    /// counts: `Err` with the dead end, one record for the last source
+    /// reached. Bounded: names may run in a circle.
+    fn reach(&self, records: &[Record], area: &str, id: &str) -> Result<usize, Option<usize>> {
         let mut path: Vec<usize> = Vec::new();
         let mut at = self.index.get(id).copied();
         while let Some(x) = at
@@ -530,7 +531,11 @@ impl Sources {
             && !path.contains(&x)
         {
             if let Some(b) = self.standing(x) {
-                return (records[b].area == area).then_some(b);
+                return if records[b].area == area {
+                    Ok(b)
+                } else {
+                    Err(None)
+                };
             }
             path.push(x);
             at = records[x]
@@ -538,10 +543,21 @@ impl Sources {
                 .as_deref()
                 .and_then(|y| self.index.get(y).copied());
         }
-        path.iter().rev().find_map(|x| {
+        let topic = path.iter().rev().find_map(|x| {
             self.topics
                 .get(&(area.to_string(), records[*x].topic.clone()))
                 .copied()
+        });
+        // The same one whichever version was named, and wherever a circle
+        // was entered.
+        let circle = at.and_then(|x| path.iter().position(|p| *p == x));
+        let end: Vec<usize> = path[circle.unwrap_or(path.len().saturating_sub(1))..]
+            .iter()
+            .map(|x| self.groups.of(*x))
+            .collect();
+        topic.ok_or_else(|| {
+            (0..records.len())
+                .find(|i| records[*i].area == area && end.contains(&self.groups.of(*i)))
         })
     }
 }
@@ -551,7 +567,7 @@ struct Link {
     /// The record that names, and the record that stands for its source.
     by: usize,
     from: usize,
-    /// The record that stands for what the name leads to.
+    /// The record that stands for what the name leads to, or its dead end.
     to: usize,
 }
 
@@ -564,7 +580,11 @@ fn links(records: &[Record], s: &Sources) -> Vec<Link> {
         .filter(|(_, r)| r.counts())
         .filter_map(|(by, r)| {
             let from = s.standing(by).filter(|a| records[*a].area == r.area)?;
-            let to = s.reach(records, &r.area, r.replaces.as_deref()?)?;
+            // Names of one dead end are one decision too.
+            let to = s
+                .reach(records, &r.area, r.replaces.as_deref()?)
+                .or_else(|end| end.ok_or(()))
+                .ok()?;
             (from != to).then_some(Link { by, from, to })
         })
         .collect()
@@ -642,7 +662,7 @@ pub(crate) fn live_for<'a>(records: &'a [Record], id: &str) -> Option<&'a Record
     current_for(records, id).or_else(|| {
         let s = Sources::of(records);
         let area = &records[*s.index.get(id)?].area;
-        current_for(records, &records[s.reach(records, area, id)?].id)
+        current_for(records, &records[s.reach(records, area, id).ok()?].id)
     })
 }
 
