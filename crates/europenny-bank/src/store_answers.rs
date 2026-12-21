@@ -604,3 +604,91 @@ fn the_migration_notice_is_recorded_by_the_next_writing_open() {
             .unwrap()
     );
 }
+
+/// The June rent the person waived and two July transfers: the second July
+/// transfer pays no waived slot, so it is a duplicate. Assessed after the
+/// July import, by store.
+fn waived_june_then_july(answer_first: bool) -> (Store, Assessment) {
+    let mut store = Store::open_in_memory().unwrap();
+    let june = Date::parse_iso("2026-06-02").unwrap();
+    let mut first = rent(&[1, 2, 3, 4, 5]);
+    first.push(kiosk("2026-06-20"));
+    let mut july = rent(&[7]);
+    july.push((
+        "2026-07-03".into(),
+        "-950,00",
+        "Vermietung Beispielhof",
+        "Dauerauftrag",
+        MAIN,
+    ));
+    july.push(kiosk("2026-07-20"));
+    let skip = |store: &Store, as_of: &str| {
+        let a = assessed(store, as_of);
+        let f = a
+            .findings
+            .iter()
+            .find(|f| f.expected_date == Some(june) && f.payments.len() == 1)
+            .cloned()
+            .unwrap_or_else(|| panic!("no finding for June: {:#?}", a.findings));
+        store
+            .answer(&f, FindingState::SkipOnce, None, "2026-07-21T09:00:00Z")
+            .unwrap();
+        f.id
+    };
+    if answer_first {
+        import(&mut store, &first, "june.csv");
+        skip(&store, "2026-06-20");
+        import(&mut store, &july, "july.csv");
+    } else {
+        first.extend(july);
+        import(&mut store, &first, "all.csv");
+        skip(&store, "2026-07-20");
+    }
+    let a = assessed(&store, "2026-07-20");
+    (store, a)
+}
+
+/// Fault E: a waived payment takes no booking in the allocation; the extra
+/// July transfer is a duplicate, whichever came first, the answer or the
+/// import, and removing the answer gives the catch-up back.
+#[test]
+fn a_waived_payment_does_not_swallow_a_later_duplicate() {
+    let june = Date::parse_iso("2026-06-02").unwrap();
+    let mut seen = Vec::new();
+    for answer_first in [true, false] {
+        let (store, a) = waived_june_then_july(answer_first);
+        let rent = &a.series[0];
+        assert_eq!(
+            rent.payment(june).map(|p| p.state),
+            Some(PaymentState::NotExpected),
+            "{rent:#?}"
+        );
+        assert!(rent.allocation.is_empty(), "{:#?}", rent.allocation);
+        let dups = of_kind(&a, FindingKind::DuplicatePayment);
+        assert_eq!(dups.len(), 1, "{:#?}", a.findings);
+        assert_eq!(dups[0].state, FindingState::Open);
+        assert_eq!(dups[0].dates.len(), 2);
+        assert!(
+            !a.findings
+                .iter()
+                .any(|f| f.message.contains("is counted for it")),
+            "{:#?}",
+            a.findings
+        );
+        seen.push((
+            rent.expected.clone(),
+            dups.iter().map(|f| f.id.clone()).collect::<Vec<_>>(),
+        ));
+        // Removed again: the extra July transfer pays June once more.
+        let answered = store.answers().unwrap();
+        store.unanswer(&answered[0].finding_id).unwrap();
+        let b = assessed(&store, "2026-07-20");
+        assert_eq!(
+            b.series[0].payment(june).map(|p| p.state),
+            Some(PaymentState::Paid)
+        );
+        assert_eq!(b.series[0].allocation.len(), 1);
+        assert!(of_kind(&b, FindingKind::DuplicatePayment).is_empty());
+    }
+    assert_eq!(seen[0], seen[1], "the same whichever came first");
+}

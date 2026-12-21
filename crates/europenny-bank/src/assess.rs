@@ -302,14 +302,18 @@ fn extras(s: &Series, k: i64) -> Vec<(&str, Date)> {
 
 /// Extra bookings matched to the empty slots between the first and the
 /// latest booking, once: oldest slot first, a catch-up in one of the next
-/// two slots before a payment in advance in the slot before.
-fn allocate(s: &Series) -> Vec<(i64, Allocated)> {
+/// two slots before a payment in advance in the slot before. A slot that is
+/// not expected (`not_expected`: skipped once, set not applicable, its
+/// account closed) takes no booking, so an extra booking beside it stays a
+/// duplicate. Pure: the same answers give the same allocation whatever
+/// came first.
+fn allocate(s: &Series, not_expected: &dyn Fn(i64) -> bool) -> Vec<(i64, Allocated)> {
     let first = s.first_slot();
     let last = s.last_slot();
     let mut used: HashSet<&str> = HashSet::new();
     let mut out = Vec::new();
     for k in (first + 1)..last {
-        if s.occurrences.iter().any(|o| o.slot == k) {
+        if s.occurrences.iter().any(|o| o.slot == k) || not_expected(k) {
             continue;
         }
         let pick = [(k + 1, true), (k + 2, true), (k - 1, false)]
@@ -358,6 +362,24 @@ fn closed_note(shown: &str, from: Date, words: Option<&str>) -> String {
 impl Judge<'_> {
     /// Judge the absence of slot `k` of `s`, paid from `accounts` (the
     /// latest first).
+    /// Why slot `k` of `s` is not expected, when it is not: skipped once,
+    /// set not applicable, or the latest account closed by then.
+    fn not_expected(&self, s: &Series, k: i64, accounts: &[&str]) -> Option<String> {
+        let expected = slot_expected(s, k);
+        let key = payment_key(&s.id, expected);
+        if let Some((_, note)) = self.skipped.iter().find(|(k, _)| *k == key) {
+            return Some(note.clone());
+        }
+        if let Some(d) = self.dropped.iter().find(|d| {
+            d.series_id == s.id && d.from <= expected && d.until.is_none_or(|u| expected < u)
+        }) {
+            return Some(d.note.clone());
+        }
+        let c = self.coverage.account(accounts.first()?)?;
+        let d = c.closed_from.filter(|d| *d <= expected)?;
+        Some(closed_note(&c.account_shown, d, c.closed_words.as_deref()))
+    }
+
     fn absence(&self, s: &Series, k: i64, accounts: &[&str]) -> ExpectedPayment {
         let expected = slot_expected(s, k);
         let mut p = ExpectedPayment {
@@ -371,15 +393,8 @@ impl Judge<'_> {
             after_last: k > s.last_slot(),
             short_account: None,
         };
-        let key = payment_key(&s.id, expected);
-        if let Some((_, note)) = self.skipped.iter().find(|(k, _)| *k == key) {
-            p.note = Some(note.clone());
-            return p;
-        }
-        if let Some(d) = self.dropped.iter().find(|d| {
-            d.series_id == s.id && d.from <= expected && d.until.is_none_or(|u| expected < u)
-        }) {
-            p.note = Some(d.note.clone());
+        if let Some(note) = self.not_expected(s, k, accounts) {
+            p.note = Some(note);
             return p;
         }
         let closed = |a: &str| {
@@ -388,10 +403,6 @@ impl Judge<'_> {
                 .and_then(|c| c.closed_from.map(|d| (c, d)))
                 .filter(|(_, d)| *d <= expected)
         };
-        if let Some((c, d)) = accounts.first().and_then(|a| closed(a)) {
-            p.note = Some(closed_note(&c.account_shown, d, c.closed_words.as_deref()));
-            return p;
-        }
         let (from, to) = window(s, k);
         let mut weakest = Basis::Proven;
         for a in accounts.iter().filter(|a| closed(a).is_none()) {
@@ -426,7 +437,7 @@ impl Judge<'_> {
             }
         }
         let refs: Vec<&str> = accounts.iter().map(String::as_str).collect();
-        let allocation = allocate(s);
+        let allocation = allocate(s, &|k| self.not_expected(s, k, &refs).is_some());
         let first = s.first_slot();
         let last = s.last_slot();
         let mut expected = Vec::new();
