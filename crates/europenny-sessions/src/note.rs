@@ -38,7 +38,7 @@ use crate::queue::{
 };
 use crate::record::{
     DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_for, current_topics,
-    earlier_version, parse, record_id, render, settle, version_id,
+    earlier_version, parse, record_id, render, settle, version_id, words_digest,
 };
 use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
 
@@ -211,8 +211,9 @@ pub struct NoteOutcome {
     pub session: String,
     pub nothing: bool,
     pub changes: Vec<Change>,
-    /// Resolutions not added: rejected before, or the same statement as a
-    /// record of another session.
+    /// Resolutions not added: rejected before, the same statement as a
+    /// record of another session, or the same words as their record with
+    /// only the note's own summary of them changed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_added: Vec<String>,
     /// Files written, relative to the data folder.
@@ -559,7 +560,21 @@ fn changes(
                     .then(|| r.superseded_by.clone())
                     .flatten(),
                 reason: match what {
-                    "proposed" => r.proposal_reason.clone(),
+                    "proposed" | "recorded" | "superseded_on_arrival" if new => {
+                        let reasons: Vec<String> = r
+                            .proposal_reason
+                            .clone()
+                            .filter(|_| what == "proposed")
+                            .into_iter()
+                            .chain(
+                                r.previous
+                                    .as_ref()
+                                    .and_then(|p| before.get(p))
+                                    .and_then(|p| version_reason(p, r)),
+                            )
+                            .collect();
+                        (!reasons.is_empty()).then(|| reasons.join("; "))
+                    }
                     "not_in_latest_note" => {
                         Some("the latest note of its session no longer states it; it stays".into())
                     }
@@ -744,20 +759,130 @@ pub(crate) fn check_statement(
     statement_holds(t.message(position), position, quote)
 }
 
+/// The message a resolution quotes as this read has it, and what bears on
+/// whether what it answers can be compared with a record's.
+pub(crate) struct MessageRead<'a> {
+    pub msg: Option<&'a crate::transcript::TypedMessage>,
+    /// The chat's boundary left out some of the assistant's text before it.
+    pub asked_cut: bool,
+    /// A chat read whole now that was read from a boundary before: what the
+    /// message answered under that boundary.
+    pub asked_since: Option<Option<String>>,
+}
+
+/// Whether the message changed around the quote that `old` and `new` share:
+/// the person's other words in it, or for a short quote what it answers. A
+/// difference that only comes from how much of the chat is read is none. A
+/// pure decision.
+fn evidence_changed(old: &Record, new: &Record, read: &MessageRead) -> bool {
+    old.words_differ(new) || (old.quote_is_short() && asked_changed(old, new, read))
+}
+
+fn asked_changed(old: &Record, new: &Record, read: &MessageRead) -> bool {
+    let text = |x: &Option<String>| crate::transcript::collapse(x.as_deref().unwrap_or(""));
+    let (o, n) = (text(&old.asked), text(&new.asked));
+    if o == n || read.asked_since.as_ref().is_some_and(|s| text(s) == o) {
+        return false;
+    }
+    if read.asked_cut {
+        // One of the two is the end of the other, or nothing is known.
+        let (o, n) = (o.trim_start_matches("..."), n.trim_start_matches("..."));
+        return !o.ends_with(n) && !n.ends_with(o);
+    }
+    true
+}
+
+/// True when the message still holds the record's quote and, as far as the
+/// record tells, its other words are the same.
+fn holds_unchanged(m: &crate::transcript::TypedMessage, r: &Record) -> bool {
+    let text = |x: &Option<String>| crate::transcript::collapse(x.as_deref().unwrap_or(""));
+    let around = match m.check_quote(&r.quote) {
+        QuoteCheck::NotFound => return false,
+        QuoteCheck::Whole => Some((String::new(), String::new())),
+        QuoteCheck::Sentences { before, after, .. } => Some((before, after)),
+        _ => None,
+    };
+    match (&r.words, around) {
+        (Some(w), _) => *w == words_digest(&m.own_text()),
+        (None, Some((before, after))) => {
+            text(&r.before) == crate::transcript::collapse(&before)
+                && text(&r.after) == crate::transcript::collapse(&after)
+        }
+        (None, None) => true,
+    }
+}
+
+/// What a note's answer says when a resolution's quote and the words around
+/// it are the ones a record holds, but what the note says about them is
+/// not: nothing is changed, and that is said. `None` when nothing differs.
+/// A pure decision.
+fn kept_as_is(old: &Record, new: &Record) -> Option<String> {
+    let differs: Vec<&str> = [
+        ("area", old.area != new.area),
+        ("kind", old.kind != new.kind),
+        ("text", old.text != new.text),
+        ("subject", old.subject != new.subject),
+        ("key", old.key != new.key),
+        ("value", old.value != new.value),
+        ("unit", old.unit != new.unit),
+    ]
+    .into_iter()
+    .filter_map(|(n, d)| d.then_some(n))
+    .collect();
+    (!differs.is_empty()).then(|| {
+        format!(
+            "{} (message {}): the person's words are the ones {} was recorded from, so {} stays as it is; this note's other {} {} not stored",
+            new.topic,
+            new.position,
+            old.id,
+            old.id,
+            differs.join(", "),
+            if differs.len() == 1 { "is" } else { "are" }
+        )
+    })
+}
+
+/// Why a new version took the place of `old`, for its change line: what
+/// changed around the same quote, and that a confirmation does not carry
+/// over. `None` for other words of an unconfirmed record. A pure function.
+fn version_reason(old: &Record, new: &Record) -> Option<String> {
+    let same = crate::transcript::collapse(&old.quote) == crate::transcript::collapse(&new.quote);
+    let mut why = Vec::new();
+    if same {
+        why.push(format!(
+            "{} changed since {}: a new version of it",
+            if old.words_differ(new) {
+                "the words around the quote"
+            } else {
+                "what the message answers"
+            },
+            old.id
+        ));
+    }
+    if old.confirmed.is_some() {
+        why.push(format!(
+            "the person confirmed {}, and that does not carry over to these words: ask them whether they hold",
+            old.id
+        ));
+    }
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
 /// Give `new` its place among the records of the same session, position
 /// and topic (its versions). The latest version (the one no other names as
 /// earlier) with the same words: `new` is that record (a retry adds
-/// nothing); when `new` names in `replaces` a record the latest one does not
+/// nothing), unless the message changed around them ([`evidence_changed`]):
+/// then it is a new version like one with other words; when `new` names in `replaces` a record the latest one does not
 /// name yet, that record's id is returned for the caller to set (`Ok(Some)`).
 /// Other words: a new version after the latest one, which it supersedes;
 /// words of an older version that come back are a new version too. A
 /// confirmed latest version is not replaced by another sentence of its
-/// message while the message (`msg`, as read now) still holds its words,
-/// unless `new` names it in `replaces`. A pure decision on the records.
+/// message while the message (as read now) is unchanged, unless `new` names
+/// it in `replaces`. A pure decision on the records.
 pub(crate) fn version_of(
     all: &[Record],
     new: &mut Record,
-    msg: Option<&crate::transcript::TypedMessage>,
+    read: &MessageRead,
 ) -> Result<Option<String>, String> {
     let versions: Vec<&Record> = all
         .iter()
@@ -777,7 +902,9 @@ pub(crate) fn version_of(
         return Ok(None);
     };
     let named = new.replaces.as_deref().map(str::trim);
-    if crate::transcript::collapse(&latest.quote) == crate::transcript::collapse(&new.quote) {
+    let same_quote =
+        crate::transcript::collapse(&latest.quote) == crate::transcript::collapse(&new.quote);
+    if same_quote && !evidence_changed(latest, new, read) {
         new.id = latest.id.clone();
         // The record it names already (not an earlier version of its own).
         let has = latest
@@ -797,9 +924,10 @@ pub(crate) fn version_of(
             )),
         };
     }
-    if latest.confirmed.is_some()
+    if !same_quote
+        && latest.confirmed.is_some()
         && named != Some(latest.id.as_str())
-        && msg.is_some_and(|m| m.check_quote(&latest.quote) != QuoteCheck::NotFound)
+        && read.msg.is_some_and(|m| holds_unchanged(m, latest))
     {
         return Err(format!(
             "{} was confirmed by the person, and message {} still holds its words unchanged: another sentence of the same message does not replace it. Note that sentence under a topic of its own, or, when the person says it replaces {}, name {} in `replaces`",
@@ -812,6 +940,7 @@ pub(crate) fn version_of(
         new.position,
         &new.topic,
         &new.quote,
+        &new.context(),
         &latest.id,
     );
     Ok(None)
@@ -1086,7 +1215,7 @@ pub fn note_session(
             .and_then(|a| a.as_ref()?.latest()?.reach())
             .map(|(n, _)| n),
     );
-    let (t, st, from_archive, _) = read_or_archive(&data, &entry, &marks)?;
+    let (t, st, from_archive, hidden) = read_or_archive(&data, &entry, &marks)?;
     if t.read_bytes < bound || t.hash_at(bound) != Some(hash.as_str()) {
         return Err(SessionError::refused(format!(
             "the transcript has changed since the digest you read: its first {bound} bytes are not the ones the stamp was taken from (now {} bytes); read session_digest again and note from that",
@@ -1426,6 +1555,7 @@ pub fn note_session(
             before: context.0,
             after: context.1,
             asked: msg.and_then(|m| m.asked.clone()),
+            words: msg.map(|m| words_digest(&m.own_text())),
             session: d.session.clone(),
             also_in: Vec::new(),
             position: r.position,
@@ -1452,10 +1582,31 @@ pub fn note_session(
     // both kept; the same words again keep their id; a confirmed record
     // stays while its message holds its words.
     let mut name_on: Vec<(String, String)> = Vec::new();
+    // A chat read whole now that was read from a boundary before (the person
+    // named its root since): as it was read then.
+    let since_then = match (
+        entry.read_from.as_ref().and_then(|r| r.since()),
+        &hidden.since,
+    ) {
+        (Some(since), None) => {
+            let mut x = t.clone();
+            crate::queue::hide_before(&mut x, since);
+            Some(x)
+        }
+        _ => None,
+    };
     for r in &mut records {
         let at = format!("resolution for message {} ({})", r.position, r.topic);
         let msg = t.message(r.position).filter(|m| m.end <= bound);
-        match version_of(&all, r, msg) {
+        let read = MessageRead {
+            msg,
+            asked_cut: t.sources.get(&r.position).is_some_and(|s| s.cut),
+            asked_since: since_then
+                .as_ref()
+                .and_then(|x| x.message(r.position))
+                .map(|m| m.asked.clone()),
+        };
+        match version_of(&all, r, &read) {
             Ok(Some(x)) => name_on.push((r.id.clone(), x)),
             Ok(None) => {}
             Err(e) => problems.push(format!("{at}: {e}")),
@@ -1492,7 +1643,8 @@ pub fn note_session(
     let mut new_ids = BTreeSet::new();
     let mut not_added = Vec::new();
     for r in records {
-        if before.contains_key(&r.id) {
+        if let Some(old) = before.get(&r.id) {
+            not_added.extend(kept_as_is(old, &r));
             continue;
         }
         if let Some(x) = all.iter().find(|x| x.blocks(&r)) {
@@ -1502,10 +1654,11 @@ pub fn note_session(
             ));
             continue;
         }
-        if let Some(x) = all
-            .iter_mut()
-            .find(|x| x.session != r.session && x.same_statement(&r))
-        {
+        if let Some(x) = all.iter_mut().find(|x| {
+            x.session != r.session
+                && x.same_statement(&r)
+                && (x.words.is_none() || r.words.is_none() || x.words == r.words)
+        }) {
             if !x.also_in.contains(&r.session) {
                 x.also_in.push(r.session.clone());
             }
@@ -2093,9 +2246,6 @@ impl DecisionSummary {
     }
 }
 
-/// A quote shorter than this is shown with what the assistant asked.
-const SHOW_ASKED_BELOW: usize = 60;
-
 fn record_lines(r: &Record, context: bool) -> Vec<String> {
     let when = r.stated.as_deref().unwrap_or("no time");
     let mut head = format!(
@@ -2157,7 +2307,7 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
         ));
     }
     if let Some(a) = &r.asked
-        && r.quote.chars().count() < SHOW_ASKED_BELOW
+        && r.quote_is_short()
     {
         out.push(format!(
             "    in answer to the assistant: \"{}\"",

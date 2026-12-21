@@ -963,3 +963,48 @@ fn a_reply_from_before_the_boundary_is_not_kept_and_whole_chats_are_unchanged() 
     w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
     assert_eq!(w.record().asked, Some(format!("{OLD_ASKED}\n{NEW_ASKED}")));
 }
+
+/// Outside review, fault 2: that a chat is read whole once the person names
+/// its root, and from its boundary before, is no change of what a short
+/// answer answers: a re-read makes no new version.
+#[test]
+fn another_read_bound_makes_no_new_version() {
+    let w = Learned::new();
+    let p = w.transcript("p-old", "s-old", &answered_lines(true));
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    let d = w.digest("s-old");
+    w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+    let first = w.record();
+    let toml = w.data.join("_europenny/europenny.toml");
+    let reread = |what: &str| {
+        let d: NoteDraft = serde_json::from_value(json!({
+            "session": "s-old", "stamp": w.digest("s-old").stamp, "reread": true,
+            "resolutions": [{"area": "wohnen", "kind": "decision", "topic": "power-contract",
+                "text": "The person decided about the power contract.", "quote": "Yes.", "position": 2}]
+        }))
+        .unwrap();
+        note_session(
+            &IntakeConfig::new(&w.data),
+            &d,
+            "2026-12-17T11:00:00.000Z",
+            By::Full,
+        )
+        .unwrap();
+        assert_eq!(w.record(), first, "{what}");
+    };
+    reread("the same boundary");
+    std::fs::write(
+        &toml,
+        format!(
+            "[sessions]\nroots = [\"{}\"]\n",
+            w.root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    assert_eq!(w.digest("s-old").typed, 2);
+    reread("read whole");
+    std::fs::remove_file(&toml).unwrap();
+    assert_eq!(w.digest("s-old").typed, 1);
+    reread("from the boundary again");
+}

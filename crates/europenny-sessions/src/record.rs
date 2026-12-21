@@ -102,6 +102,12 @@ pub struct Record {
     /// from the transcript: what a short answer answers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// The first 20 hex digits of SHA-256 over all of the person's own words
+    /// in the message, whitespace collapsed ([`words_digest`]): how a later
+    /// read tells that the message changed around the quote. Absent on
+    /// records written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub words: Option<String>,
     pub session: String,
     /// Other sessions that hold the same statement (same quote, same message
     /// time): a forked or copied transcript. One statement, one record.
@@ -159,7 +165,7 @@ pub struct Record {
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 28] = [
+const ORDER: [&str; 29] = [
     "area",
     "topic",
     "kind",
@@ -169,6 +175,7 @@ const ORDER: [&str; 28] = [
     "before",
     "after",
     "asked",
+    "words",
     "session",
     "also_in",
     "position",
@@ -199,23 +206,66 @@ pub fn record_id(session: &str, position: usize, topic: &str) -> String {
 
 /// The id of a later version of a record: the same session, position and
 /// topic with other words (a message the client rewrote), after the version
-/// `previous`. The same words after the same version keep their id; words
-/// that come back after another version get a new one.
+/// `previous`; `context` is what stands around the quote
+/// ([`Record::context`]), so the same quote with other words around it is
+/// another version. The same words after the same version keep their id;
+/// words that come back after another version get a new one.
 pub fn version_id(
     session: &str,
     position: usize,
     topic: &str,
     quote: &str,
+    context: &str,
     previous: &str,
 ) -> String {
     let q = crate::transcript::collapse(quote);
     let h = europenny_facts::sha256_hex(
-        format!("{session}\n{position}\n{topic}\n{q}\n{previous}").as_bytes(),
+        format!("{session}\n{position}\n{topic}\n{q}\n{context}\n{previous}").as_bytes(),
     );
     format!("d-{}", h.get(..10).unwrap_or(&h))
 }
 
+/// The digest of a message's own words kept on a record ([`Record::words`]);
+/// `own` is the text with whitespace collapsed.
+pub fn words_digest(own: &str) -> String {
+    let h = europenny_facts::sha256_hex(crate::transcript::collapse(own).as_bytes());
+    h.get(..20).unwrap_or(&h).to_string()
+}
+
+/// A quote shorter than this is shown with what the assistant asked, and
+/// what it asked is part of what the quote states.
+pub(crate) const SHOW_ASKED_BELOW: usize = 60;
+
 impl Record {
+    /// What stands around the quote as stored, one per line: the sentence
+    /// before and after, the digest of the message, and for a short quote
+    /// what it answers.
+    pub fn context(&self) -> String {
+        let c = |x: &Option<String>| crate::transcript::collapse(x.as_deref().unwrap_or(""));
+        let asked = if self.quote_is_short() {
+            c(&self.asked)
+        } else {
+            String::new()
+        };
+        [c(&self.before), c(&self.after), c(&self.words), asked].join("\n")
+    }
+
+    /// True when the quote is short enough that what it answers counts.
+    pub(crate) fn quote_is_short(&self) -> bool {
+        self.quote.chars().count() < SHOW_ASKED_BELOW
+    }
+
+    /// True when `other`, with the same quote, comes from a message whose own
+    /// words differ: by the digests, or when one has none by the sentences
+    /// stored around the quote. Whitespace does not count.
+    pub fn words_differ(&self, other: &Record) -> bool {
+        let c = |x: &Option<String>| crate::transcript::collapse(x.as_deref().unwrap_or(""));
+        match (&self.words, &other.words) {
+            (Some(a), Some(b)) => a != b,
+            _ => c(&self.before) != c(&other.before) || c(&self.after) != c(&other.after),
+        }
+    }
+
     /// True when `other` is of the same session, message and topic: another
     /// version of the same record.
     pub(crate) fn same_source(&self, other: &Record) -> bool {
@@ -642,6 +692,7 @@ pub(crate) mod tests {
             before: None,
             after: None,
             asked: None,
+            words: None,
             session: session.into(),
             also_in: Vec::new(),
             position,
@@ -756,6 +807,7 @@ pub(crate) mod tests {
         a.by = "unattended".into();
         a.before = Some("Vorher.".into());
         a.after = Some("Nachher.".into());
+        a.words = Some(words_digest("Vorher. Ja.  Nachher."));
         a.also_in = vec!["s1-fork".into()];
         let b = rec("s2", "2026-12-02T10:00:00.000Z", 1, "auto", "lease-end");
         let mut rs = vec![a, b];
@@ -767,6 +819,14 @@ pub(crate) mod tests {
         );
         assert_eq!(parse(&text).unwrap(), rs);
         assert_eq!(parse("# Decisions\n\nnote\n").unwrap(), vec![]);
+        // A file from before the digest of the message existed still parses.
+        let older: String = text
+            .lines()
+            .filter(|l| !l.starts_with("- words: "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        assert!(older.len() < text.len());
+        assert!(parse(&older).unwrap().iter().all(|r| r.words.is_none()));
         // Strict: hand edits stop the write.
         for (bad, why) in [
             (text.replace("- area: \"auto\"", "- area: auto"), "not JSON"),
@@ -800,5 +860,36 @@ pub(crate) mod tests {
         assert_eq!(record_id("s", 1, "t"), record_id("s", 1, "t"));
         assert_ne!(record_id("s", 1, "t"), record_id("s", 2, "t"));
         assert_ne!(record_id("s", 1, "t"), record_id("s", 1, "u"));
+        // The version id carries the words around the quote.
+        let id = |context: &str| version_id("s", 1, "t", "q", context, "d-0000000000");
+        assert_eq!(id("x"), id("x"));
+        assert_ne!(id("x"), id("y"));
+        assert_eq!(words_digest("a  b\n"), words_digest("a b"));
+    }
+
+    #[test]
+    fn the_words_around_a_quote_are_compared_as_stored() {
+        let mut a = rec("s", "2026-12-01T10:00:00.000Z", 1, "x", "t");
+        a.after = Some("Und  dann.".into());
+        let mut b = a.clone();
+        b.after = Some("Und dann.".into());
+        assert!(!a.words_differ(&b));
+        assert_eq!(a.context(), b.context());
+        b.after = None;
+        assert!(a.words_differ(&b));
+        // With both digests, they decide.
+        a.words = Some(words_digest("eins"));
+        assert!(a.words_differ(&b), "one has none: the sentences decide");
+        b.words = a.words.clone();
+        assert!(!a.words_differ(&b));
+        b.words = Some(words_digest("zwei"));
+        assert!(a.words_differ(&b));
+        // What it answers counts for a short quote only.
+        b = a.clone();
+        b.asked = Some("Soll ich?".into());
+        assert_ne!(a.context(), b.context());
+        a.quote = "x".repeat(80);
+        b.quote = a.quote.clone();
+        assert_eq!(a.context(), b.context());
     }
 }

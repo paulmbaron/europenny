@@ -25,7 +25,7 @@ position = 4
 area = \"auto\"
 done = \"Compared lease offers.\"
 open = \"Ask for the return date.\"
-A fact adds subject, key, value, unit. Same matter as a current topic: replaces = \"<its id>\"; a superseded id is refused with the current one: look at it, name it if it holds.
+A fact adds subject, key, value, unit. Same matter as a current topic: replaces = \"<its current id>\".
 text summarises the person's quote, never the assistant's words. open carries no date or priority.
 
 Quotes:

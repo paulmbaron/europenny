@@ -44,7 +44,7 @@ The decisions that shape europenny, each with the alternative that was on the ta
 
 ## Decisions recorded only with a checked quote
 **Instead of:** the session summarising what was decided, or a second model watching the chat.
-**Why:** the assistant's text is never a source. A record needs whole sentences of a message the person typed, checked against the transcript at its position; a question is never a decision. The sentences around the quote are stored, and every new record is listed in the next digest for the person to reject (`docs/SESSIONS.md`).
+**Why:** the assistant's text is never a source. A record needs whole sentences of a message the person typed, checked against the transcript at its position; a question is never a decision. The sentences around the quote are stored with a digest of the whole message: when a re-read finds the same quote among other words, it is a new version, not the same record. Every new record is listed in the next digest for the person to reject (`docs/SESSIONS.md`).
 **Cost:** rules on text cannot see irony, reported speech or a condition in the next sentence; the digest is the net. Doubtful cases become proposals that wait for the person. A note that replaces a record which another session has replaced meanwhile is refused with the current one, so the writer has to look again. The transcript format belongs to the client and may change.
 
 ## Keyword search with in-house ranking, no embedding index

@@ -80,7 +80,7 @@ pub use queue::{
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,
     parse as parse_decisions, record_id, render as render_decisions, settle, topic_list,
-    topics_line, version_id,
+    topics_line, version_id, words_digest,
 };
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,

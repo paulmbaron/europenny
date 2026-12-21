@@ -445,6 +445,7 @@ fn a_named_replacement_is_settled_like_a_same_topic_one() {
         old.position,
         &old.topic,
         "other words",
+        "",
         &old.id,
     );
     v2.quote = "other words".into();
@@ -632,6 +633,227 @@ fn a_confirmed_record_survives_another_sentence_of_its_message() {
         .unwrap();
     assert_eq!(w.get(MUNICH).state, RecordState::Current);
     assert_eq!(w.get(BERLIN).state, RecordState::Superseded);
+}
+
+/// A sentence of approval as part of a longer message.
+const RENEW: &str = "Please renew the contract for the storage room by one year.";
+
+/// [`RENEW`] followed by `after` and a rest that makes it a long message.
+fn renewal(after: &str, rest: &str) -> String {
+    format!("{RENEW} {after} {rest}")
+}
+
+const AGREED: &str = "I have thought about it for a week and I am happy with the price.";
+const REST: &str = "The room is dry, it is close to the flat, and the owner answers within a day when something breaks.";
+const PRACTICE: &str = "That is only interview practice for the English course.";
+
+impl World {
+    /// An attended re-read of `id`, whose message 1 decides `topic` of
+    /// `wohnen`, with the summary `text`.
+    fn reread_as(&self, id: &str, topic: &str, quote: &str, text: &str) -> NoteOutcome {
+        self.note(
+            json!({"session": id, "stamp": self.digest(id).stamp, "reread": true,
+                "resolutions": [{"area": "wohnen", "kind": "decision", "topic": topic,
+                    "text": text, "quote": quote, "position": 1}]}),
+            By::Full,
+        )
+        .unwrap()
+    }
+}
+
+/// Outside review, fault 2: the same sentence with other words around it is
+/// other evidence. A re-read stores a new version with the new context and
+/// summary, says so, and does not carry the person's confirmation over.
+#[test]
+fn the_same_quote_with_other_words_around_it_is_a_new_version() {
+    let practice = format!("{PRACTICE} Do not rely on that sentence.");
+    for (now_says, after) in [
+        // The next sentence changes.
+        (renewal(&practice, REST), PRACTICE),
+        // Only words further away change.
+        (
+            renewal(AGREED, &format!("{REST} But all of this is practice.")),
+            AGREED,
+        ),
+    ] {
+        for confirmed in [false, true] {
+            let w = World::new();
+            w.chat("s-one", &[typed(&renewal(AGREED, REST), &day(10, 9))]);
+            w.decide("s-one", "wohnen", "storage", RENEW, 1, By::Full)
+                .unwrap();
+            let old = w.get(RENEW);
+            if confirmed {
+                confirm(&w.data, &old.id, true, NOW).unwrap();
+            }
+            w.chat("s-one", &[typed(&now_says, &day(10, 9))]);
+            sweep(&w.data, NOW, false).unwrap();
+            let out = w.reread_as("s-one", "storage", RENEW, "Only an exercise.");
+            let said = out.render_text();
+            assert!(
+                said.contains(&format!(
+                    "the words around the quote changed since {}",
+                    old.id
+                )),
+                "{said}"
+            );
+            assert_eq!(said.contains("does not carry over"), confirmed, "{said}");
+            let rs = w.records();
+            assert_eq!(rs.len(), 2, "{rs:#?}");
+            let new = rs.iter().find(|r| r.id != old.id).unwrap();
+            let was = rs.iter().find(|r| r.id == old.id).unwrap();
+            assert_eq!(new.previous.as_deref(), Some(old.id.as_str()));
+            assert_eq!(new.state, RecordState::Current);
+            assert_eq!(new.after.as_deref(), Some(after));
+            assert_eq!(new.text, "Only an exercise.");
+            assert!(new.confirmed.is_none());
+            assert_eq!(was.state, RecordState::Superseded);
+            assert_eq!(was.superseded_by.as_deref(), Some(new.id.as_str()));
+            assert_eq!(was.after.as_deref(), Some(AGREED));
+            // The same note again adds nothing and says nothing of it.
+            let out = w.reread_as("s-one", "storage", RENEW, "Only an exercise.");
+            assert!(out.not_added.is_empty(), "{out:#?}");
+            assert_eq!(w.records().len(), 2);
+        }
+    }
+}
+
+/// Fault 2: a confirmed record gives way to another sentence of its message
+/// once the message changed, though its own sentence is still there.
+#[test]
+fn a_changed_message_replaces_a_confirmed_record_that_it_still_holds() {
+    let w = World::new();
+    w.chat("s-one", &[typed(&renewal(AGREED, REST), &day(10, 9))]);
+    w.decide("s-one", "wohnen", "storage", RENEW, 1, By::Full)
+        .unwrap();
+    confirm(&w.data, &w.get(RENEW).id, true, NOW).unwrap();
+    w.chat("s-one", &[typed(&renewal(PRACTICE, REST), &day(10, 9))]);
+    sweep(&w.data, NOW, false).unwrap();
+    let out = w.reread_as("s-one", "storage", PRACTICE, "Only an exercise.");
+    assert!(out.render_text().contains("does not carry over"));
+    assert_eq!(w.get(PRACTICE).state, RecordState::Current);
+    assert_eq!(w.get(RENEW).state, RecordState::Superseded);
+}
+
+/// Fault 2: for a short answer, what it answers is part of the evidence.
+#[test]
+fn a_short_answer_to_another_question_is_a_new_version() {
+    let w = World::new();
+    let lines = |q: &str| {
+        [
+            typed("What about the storage room?", &day(10, 8)),
+            reply(q, &day(10, 8), None),
+            typed("Yes.", &day(10, 9)),
+        ]
+    };
+    let send = |text: &str| {
+        w.note(
+            json!({"session": "s-one", "stamp": w.digest("s-one").stamp, "reread": true,
+                "resolutions": [{"area": "wohnen", "kind": "decision", "topic": "storage",
+                    "text": text, "quote": "Yes.", "position": 2}]}),
+            By::Full,
+        )
+        .unwrap()
+    };
+    w.chat("s-one", &lines("Shall I note that you keep it?"));
+    send("Keeps it.");
+    send("Keeps it.");
+    assert_eq!(w.records().len(), 1);
+    w.chat("s-one", &lines("Shall I note that you give it up?"));
+    sweep(&w.data, NOW, false).unwrap();
+    let said = send("Gives it up.").render_text();
+    assert!(
+        said.contains("what the message answers changed since"),
+        "{said}"
+    );
+    let current = w.current("wohnen");
+    assert_eq!(w.records().len(), 2);
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].text, "Gives it up.");
+    assert_eq!(
+        current[0].asked.as_deref(),
+        Some("Shall I note that you give it up?")
+    );
+}
+
+/// Fault 2, false alarms: whitespace, a transcript that went on, the tool's
+/// archive instead of the transcript, and a record from before the message's
+/// own words were kept with it make no new version.
+#[test]
+fn unchanged_evidence_makes_no_new_version() {
+    let w = World::new();
+    let msg = renewal(AGREED, REST);
+    let q = reply("Shall I note it?", &day(10, 8), None);
+    let line = |m: &str| {
+        vec![
+            q.clone(),
+            typed(m, &day(10, 9)),
+            reply("Noted.", &day(10, 9), None),
+        ]
+    };
+    w.chat("s-one", &line(&msg));
+    w.decide("s-one", "wohnen", "storage", RENEW, 1, By::Full)
+        .unwrap();
+    let id = w.get(RENEW).id;
+    let same = |what: &str| {
+        let out = w.reread_as(
+            "s-one",
+            "storage",
+            RENEW,
+            "The person decided where to live.",
+        );
+        assert!(
+            out.changes.is_empty() && out.not_added.is_empty(),
+            "{what}: {out:#?}"
+        );
+        assert_eq!(w.records().len(), 1, "{what}");
+        assert_eq!(w.get(RENEW).id, id, "{what}");
+    };
+    same("read again");
+    w.chat("s-one", &line(&msg.replace(". ", ".  \n")));
+    sweep(&w.data, NOW, false).unwrap();
+    same("whitespace");
+    let mut more = line(&msg);
+    more.push(typed("And the bicycle stays there too.", &day(10, 10)));
+    w.chat("s-one", &more);
+    sweep(&w.data, NOW, false).unwrap();
+    same("went on");
+    // A record without the digest of the message is compared by its context.
+    let file = w.data.join(DECISIONS_FILE);
+    let text = std::fs::read_to_string(&file).unwrap();
+    let old: Vec<&str> = text
+        .lines()
+        .filter(|l| !l.starts_with("- words: "))
+        .collect();
+    std::fs::write(&file, old.join("\n") + "\n").unwrap();
+    same("an older record");
+    std::fs::remove_file(w.root.join("project-a/s-one.jsonl")).unwrap();
+    sweep(&w.data, NOW, false).unwrap();
+    assert!(w.digest("s-one").from_archive.is_some());
+    same("from the archive");
+    // An older record whose stored context differs is replaced.
+    w.chat("s-one", &line(&renewal(PRACTICE, REST)));
+    sweep(&w.data, NOW, false).unwrap();
+    w.reread_as("s-one", "storage", RENEW, "Only an exercise.");
+    assert_eq!(w.records().len(), 2);
+}
+
+/// Fault 2: when only the summary differs, nothing is changed and the
+/// answer says so.
+#[test]
+fn another_summary_of_the_same_words_is_said_not_stored() {
+    let w = World::new();
+    w.chat("s-one", &[typed(&renewal(AGREED, REST), &day(10, 9))]);
+    w.decide("s-one", "wohnen", "storage", RENEW, 1, By::Full)
+        .unwrap();
+    let old = w.get(RENEW);
+    let out = w.reread_as("s-one", "storage", RENEW, "Another summary.");
+    assert!(out.changes.is_empty(), "{out:#?}");
+    let said = out.render_text();
+    assert!(
+        said.contains(&format!("{} stays as it is", old.id)) && said.contains("text"),
+        "{said}"
+    );
+    assert_eq!(w.get(RENEW), old);
 }
 
 impl World {
