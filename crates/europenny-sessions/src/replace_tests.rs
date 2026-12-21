@@ -160,6 +160,86 @@ fn a_corrected_message_supersedes_the_old_record() {
     assert_eq!(w.records().len(), 2);
 }
 
+/// A message of more than 200 characters, so that one sentence of it may be
+/// quoted: the move is a rehearsal, disavowed in the next sentence.
+fn rehearsal() -> String {
+    format!(
+        "{MUNICH} That was only the interview rehearsal, I am not moving anywhere. The recruiter wanted to hear how I would answer a relocation question, and I gave the answer they expect."
+    )
+}
+
+/// Fault D: an unattended note does not replace a decision that counts; the
+/// record waits for the person, and the decisions view shows what the
+/// message goes on to say.
+#[test]
+fn an_unattended_note_proposes_what_would_replace_a_current_decision() {
+    let w = World::new();
+    w.chat(
+        "s-one",
+        &[
+            typed(BERLIN, &day(10, 9)),
+            reply("Noted.", &day(10, 9), None),
+        ],
+    );
+    w.decide("s-one", "wohnen", "residence", BERLIN, 1, By::Full)
+        .unwrap();
+    let berlin = w.get(BERLIN);
+    confirm(&w.data, &berlin.id, true, NOW).unwrap();
+    w.chat(
+        "s-two",
+        &[
+            typed(&rehearsal(), &day(12, 9)),
+            reply("Good luck.", &day(12, 9), None),
+        ],
+    );
+    let out = w
+        .decide("s-two", "wohnen", "residence", MUNICH, 1, By::Unattended)
+        .unwrap();
+    assert!(out.changes.iter().any(|c| c.what == "proposed"), "{out:#?}");
+    let munich = w.get(MUNICH);
+    assert_eq!(munich.state, RecordState::Proposed);
+    let why = munich.proposal_reason.clone().unwrap();
+    assert!(
+        why.contains(&format!("it would replace {}", berlin.id)) && why.contains("unattended"),
+        "{why}"
+    );
+    assert_eq!(w.get(BERLIN).state, RecordState::Current);
+    assert_eq!(
+        munich.after.as_deref(),
+        Some("That was only the interview rehearsal, I am not moving anywhere.")
+    );
+    let text = list_decisions(&w.data, Some("wohnen"), false)
+        .unwrap()
+        .render_text();
+    assert!(
+        text.contains(
+            "the message goes on: \"That was only the interview rehearsal, I am not moving anywhere.\""
+        ),
+        "{text}"
+    );
+    // The person's yes makes it count.
+    confirm(&w.data, &munich.id, true, NOW).unwrap();
+    assert_eq!(w.get(MUNICH).state, RecordState::Current);
+    assert_eq!(w.get(BERLIN).state, RecordState::Superseded);
+}
+
+/// An unattended note that replaces nothing that counts is applied as
+/// before.
+#[test]
+fn an_unattended_note_on_a_new_topic_is_applied() {
+    let w = World::new();
+    w.chat(
+        "s-one",
+        &[
+            typed(BERLIN, &day(10, 9)),
+            reply("Noted.", &day(10, 9), None),
+        ],
+    );
+    w.decide("s-one", "wohnen", "residence", BERLIN, 1, By::Unattended)
+        .unwrap();
+    assert_eq!(w.get(BERLIN).state, RecordState::Current);
+}
+
 /// The order of settling: a replacement by name takes effect only for a
 /// record that counts and is not stated after its replacer. A pure
 /// decision on the records.

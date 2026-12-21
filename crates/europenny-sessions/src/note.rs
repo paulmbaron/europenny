@@ -766,6 +766,52 @@ pub(crate) fn version_of(all: &[Record], new: &mut Record) {
     new.id = version_id(&new.session, new.position, &new.topic, &new.quote);
 }
 
+/// An unattended run does not replace what counts: a new record (in
+/// `new_ids`) that would supersede a record current `before` (same topic,
+/// or named in `replaces`) waits for the person instead, with why, and the
+/// current one stays. Settled again until nothing more is held, since
+/// holding one record can make another new one the replacer. A pure
+/// decision on the records.
+pub(crate) fn hold_unattended_replacements(
+    before: &BTreeMap<String, Record>,
+    all: &mut [Record],
+    new_ids: &BTreeSet<String>,
+) {
+    loop {
+        let displaced: Vec<(String, String)> = all
+            .iter()
+            .filter(|x| {
+                x.state == RecordState::Superseded
+                    && before
+                        .get(&x.id)
+                        .is_some_and(|b| b.state == RecordState::Current)
+            })
+            .filter_map(|x| {
+                x.superseded_by
+                    .clone()
+                    .filter(|by| new_ids.contains(by))
+                    .map(|by| (by, x.id.clone()))
+            })
+            .collect();
+        let mut held = false;
+        for (by, x) in displaced {
+            if let Some(r) = all
+                .iter_mut()
+                .find(|r| r.id == by && r.proposal_reason.is_none())
+            {
+                r.proposal_reason = Some(format!(
+                    "it would replace {x}, which counts, and was written unattended: the person confirms it or not"
+                ));
+                held = true;
+            }
+        }
+        if !held {
+            return;
+        }
+        settle(all);
+    }
+}
+
 /// Every stage a note can reach, in order; the projects only when the note
 /// opens one. A failure names the stages stored, and sending the same note
 /// again finishes it.
@@ -1292,6 +1338,9 @@ pub fn note_session(
         r.not_in_latest_note = d.reread && !stated_now.contains(&r.id);
     }
     settle(&mut all);
+    if by == By::Unattended {
+        hold_unattended_replacements(&before, &mut all, &new_ids);
+    }
     let cs = changes(&before, &all, &new_ids, by);
     // The earlier messages this note added a record for: a record of this
     // session that it stored now, or that the block it replaces added (the
@@ -1880,15 +1929,19 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
         let _ = write!(head, " [{}]", marks.join("; "));
     }
     let mut out = vec![head];
-    if context {
-        for (label, x) in [("before it", &r.before), ("after it", &r.after)] {
-            if let Some(x) = x {
-                out.push(format!(
-                    "    the sentence {label}: \"{}\"",
-                    europenny_facts::one_line(x)
-                ));
-            }
-        }
+    if context && let Some(x) = &r.before {
+        out.push(format!(
+            "    the sentence before it: \"{}\"",
+            europenny_facts::one_line(x)
+        ));
+    }
+    // What the message goes on to say is always shown under a quote that is
+    // not the whole message: the next sentence may take it back.
+    if let Some(x) = &r.after {
+        out.push(format!(
+            "    the message goes on: \"{}\"",
+            europenny_facts::one_line(x)
+        ));
     }
     if let Some(a) = &r.asked
         && r.quote.chars().count() < SHOW_ASKED_BELOW
