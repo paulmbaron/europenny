@@ -1,6 +1,29 @@
 # The persona: roles first
 
-Status: design only, 2026-12-18. None of it is built: there is no `persona` file format, no persona tool or command, and the packs (`crates/europenny-facts/packs/`) hold vocabulary, not roles. What exists underneath is the index (`docs/INDEX.md`), the fact sheets, the bank series and, for decisions and projects, the session records (`docs/SESSIONS.md`). Installation is the plugin of `docs/SETUP.md`; there is no `setup` command. Milestones P1 and P2 at the end.
+Status: design only, 2026-12-18. None of it is built: there is no `persona` file format, no persona tool or command, and the packs (`crates/europenny-facts/packs/`) hold vocabulary, not roles. What exists underneath is the index (`docs/INDEX.md`), the fact sheets, the bank series and, for decisions and projects, the session records (`docs/SESSIONS.md`). Installation is the plugin of `docs/SETUP.md`; there is no `setup` command. Milestones P1 and P2 at the end. The section "The page" below is a newer direction (2026-12-21, draft for the maintainer) and changes parts of this design.
+
+## The page (direction of 2026-12-21, draft, not built)
+**What use showed.** Notes that sessions keep by hand grow and contradict each other: every session appends, nothing retires a line. One page with the person's current facts, goals and decisions helps every chat, but nobody keeps such a page current by hand. So the page is produced through the tool, and it is only the top of three layers.
+
+| Layer | Holds | A session sees it |
+|---|---|---|
+| The page | Who the person is now: roles, what they are working towards, the decisions that guide advice, active projects. A few lines per area, no amounts | In every chat, from the start |
+| The area view | One area in full: its current decisions with their history, the cards of its subjects, its deadlines, findings and follow-ups | When the chat turns to that area |
+| The evidence | Sheets, originals, index entries, bookings, the person's typed words, everything superseded | When a session checks or quotes |
+
+**A model writes, the tool checks.** Choosing what matters and saying it in few words needs judgment, so a session writes the page, and the maintainer's rule is that it is the most capable model available. The tool still makes no model call (vision, principle 3). It takes the page the way it takes a fact sheet: as a draft that is checked.
+- Every line names what it rests on: the id of a current decision, a fact of a subject, a project, a role. A line that names nothing, or something superseded, rejected or unknown, is refused, and the draft with it.
+- The tool records which session and which model wrote the page and shows both on it. The configuration may name the models allowed to write it; a page from another model is kept as a proposal and not shown.
+- After that the tool keeps the page honest without a model. When a record behind a line is superseded, or its project is done, the line is dropped or marked as behind, and the page says how many lines are behind. A rewrite is asked for only then.
+- The page obeys the rules of the start brief: bounded in size, no amounts, no deadlines, no findings, no follow-ups. Those stay in the area view.
+
+**Digging deeper.** Each line carries its handle (area, topic, subject key), so a session asks for the area view or the record behind a line in one call. For a client without the connector the tool also writes the page and one view per area as plain files inside the data folder, generated, never edited by hand.
+
+**Working material.** Analyses, notes and drafts are indexed, not condensed. When a project is marked done, its material leaves the page and default search and stays retrievable.
+
+**What this changes below.** Roles stay the frame, and expected papers stay as designed. The `brief` of the persona file becomes the page. The `decisions` and `unknown` blocks are not stored in a persona file: decisions live in the session records (`docs/SESSIONS.md`), with the person's words, and the page points to them.
+
+**Open.** Which model identifiers count as allowed and who updates that list; whether an unattended run may write the page or only propose it; the size bounds; whether the area view is one tool or the existing ones behind one name.
 
 ## Why
 The most useful tool can be traced to simple basics about the person. Someone who rents has a lease and a rent that leaves the account every month; someone who works has an employer, a contract and a payslip. A good personal assistant starts there and lets everything else hang off it.
