@@ -2189,7 +2189,8 @@ impl DecisionList {
         let mut s = String::new();
         let push = |s: &mut String, r: &Record, state: bool| {
             for (i, l) in record_lines(r, self.all).into_iter().enumerate() {
-                if i == 0 && state {
+                // A superseded one says by which already.
+                if i == 0 && state && r.superseded_by.is_none() {
                     let _ = writeln!(s, "  {l} [{}]", r.state.as_str());
                 } else {
                     let _ = writeln!(s, "  {l}");

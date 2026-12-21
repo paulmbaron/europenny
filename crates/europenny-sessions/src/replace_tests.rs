@@ -1021,3 +1021,21 @@ fn every_decision_settles_on_one_current_record() {
     }
     assert!(moved > 0, "versions across areas are covered");
 }
+
+/// Outside review, fault 5: a superseded record carries one tag.
+#[test]
+fn a_superseded_record_carries_one_tag() {
+    let w = World::new();
+    w.chat("s-one", &[typed(BERLIN, &day(10, 9))]);
+    w.chat("s-two", &[typed(MUNICH, &day(11, 9))]);
+    w.decide("s-one", "wohnen", "residence", BERLIN, 1, By::Full)
+        .unwrap();
+    w.decide("s-two", "wohnen", "residence", MUNICH, 1, By::Full)
+        .unwrap();
+    let text = list_decisions(&w.data, Some("wohnen"), true)
+        .unwrap()
+        .render_text();
+    let new = w.get(MUNICH).id;
+    assert!(text.contains(&format!("[superseded by {new}]\n")), "{text}");
+    assert!(!text.contains("[superseded]"), "{text}");
+}

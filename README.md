@@ -75,7 +75,7 @@ decisions for area auto: 1 current, 0 proposed; the quote is what counts
   d-071ec5fcac [decision] auto/lease-early-return: "I changed my mind about the car. We return it early if the fee stays under 1,000 euros." (the person, session demo-cha, 2026-11-28)
       summary by the reading session: Early return if the fee stays under 1,000 euros.
 superseded or rejected (kept, never removed):
-  d-717d855dbe [decision] auto/lease-early-return: "No. We keep the car until the lease ends in 2029." (the person, session demo-cha, 2026-11-03) [superseded by d-071ec5fcac] [superseded]
+  d-717d855dbe [decision] auto/lease-early-return: "No. We keep the car until the lease ends in 2029." (the person, session demo-cha, 2026-11-03) [superseded by d-071ec5fcac]
       in answer to the assistant: "The confirmation names a fee for early return; the amount is not in the letter. Do you want to return it early?"
 ...
 ```
