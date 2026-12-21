@@ -25,9 +25,9 @@
 //! **Allocation.** Every empty slot between a series' first and latest
 //! booking may be paid by an extra booking of the series (a second booking
 //! of about the same amount in one slot): a catch-up in one of the next two
-//! slots first, else a payment in advance in the slot before. Empty slots
-//! are served oldest first and each extra pays at most one. A slot paid this
-//! way is `paid` by that booking; the gap finding is `resolved_by_evidence`
+//! slots, or a payment in advance in the slot before. Slots and extras are
+//! matched together so that as many slots as possible are paid, each extra
+//! paying at most one (see `allocation.rs`). A slot paid this way is `paid` by that booking; the gap finding is `resolved_by_evidence`
 //! naming it, and the extra is not a duplicate. Only extras that pay no slot
 //! are duplicates.
 //!
@@ -40,6 +40,7 @@ use std::collections::HashSet;
 
 use serde::Serialize;
 
+use crate::allocation::allocate;
 use crate::anchors::{Basis, Coverage, Shortfall};
 use crate::answers::{
     Answer, FindingState, apply_answers, changes_expectation, day_of, migration_notice, payment_key,
@@ -280,64 +281,6 @@ struct Dropped {
     /// is judged again from it on.
     until: Option<Date>,
     note: String,
-}
-
-/// The bookings `extras` of slot `k`: the extra bookings of about the
-/// primary's amount.
-fn extras(s: &Series, k: i64) -> Vec<(&str, Date)> {
-    let occ: Vec<_> = s.occurrences.iter().filter(|o| o.slot == k).collect();
-    let Some(p) = occ.iter().find(|o| o.primary) else {
-        return Vec::new();
-    };
-    occ.iter()
-        .filter(|o| {
-            !o.primary
-                && !s
-                    .amount_kind
-                    .differs(o.amount_minor, p.amount_minor, p.amount_minor)
-        })
-        .map(|o| (o.transaction_id.as_str(), o.date))
-        .collect()
-}
-
-/// Extra bookings matched to the empty slots between the first and the
-/// latest booking, once: oldest slot first, a catch-up in one of the next
-/// two slots before a payment in advance in the slot before. A slot that is
-/// not expected (`not_expected`: skipped once, set not applicable, its
-/// account closed) takes no booking, so an extra booking beside it stays a
-/// duplicate. Pure: the same answers give the same allocation whatever
-/// came first.
-fn allocate(s: &Series, not_expected: &dyn Fn(i64) -> bool) -> Vec<(i64, Allocated)> {
-    let first = s.first_slot();
-    let last = s.last_slot();
-    let mut used: HashSet<&str> = HashSet::new();
-    let mut out = Vec::new();
-    for k in (first + 1)..last {
-        if s.occurrences.iter().any(|o| o.slot == k) || not_expected(k) {
-            continue;
-        }
-        let pick = [(k + 1, true), (k + 2, true), (k - 1, false)]
-            .into_iter()
-            .find_map(|(j, catch_up)| {
-                extras(s, j)
-                    .into_iter()
-                    .find(|(id, _)| !used.contains(id))
-                    .map(|e| (e, catch_up))
-            });
-        if let Some(((id, date), catch_up)) = pick {
-            used.insert(id);
-            out.push((
-                k,
-                Allocated {
-                    booking: id.to_string(),
-                    booked_on: date,
-                    pays: slot_expected(s, k),
-                    catch_up,
-                },
-            ));
-        }
-    }
-    out
 }
 
 /// The window an absence of slot `k` must be supported over.

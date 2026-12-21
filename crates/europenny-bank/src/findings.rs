@@ -1659,6 +1659,7 @@ fn returned_debits(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::assess::Assessment;
     use crate::model::TxKind;
     use crate::testutil::{data_until, date, monthly, refs, series, tx, with_kind};
 
@@ -2627,6 +2628,87 @@ mod tests {
             .collect();
         // The paid gap is a visible info line while current, not resolved.
         assert_eq!(states, ["open", "open"]);
+    }
+
+    /// A monthly rent of 900.00 from June 2025 on without the
+    /// months `gaps`, plus extra transfers (date, purpose); data to the day
+    /// before `as_of`. A purpose for an ordinary date replaces its own.
+    fn rent_with(
+        gaps: &[&str],
+        extras: &[(&str, &str)],
+        own: &[(&str, &str)],
+        as_of: &str,
+    ) -> Assessment {
+        let dates: Vec<String> = monthly(2025, 6, 1, 24)
+            .into_iter()
+            .filter(|d| d.as_str() < as_of && !gaps.iter().any(|g| d.starts_with(g)))
+            .collect();
+        let mut txns = transfers(&refs(&dates), -90_000, "Vermietung Beispielhof");
+        for t in &mut txns {
+            t.purpose = Some("Miete".into());
+            if let Some((_, p)) = own.iter().find(|(d, _)| date(d) == t.booking_date) {
+                t.purpose = Some((*p).into());
+            }
+        }
+        for (d, purpose) in extras {
+            let mut t = transfers(&[d], -90_000, "Vermietung Beispielhof");
+            t[0].purpose = Some((*purpose).into());
+            txns.extend(t);
+        }
+        txns.sort_by_key(|t| t.booking_date);
+        let end = date(as_of).add_days(-1).to_string();
+        let txns = data_until(&txns, &end);
+        assess(
+            &txns,
+            &crate::detect_series(&txns),
+            date(as_of),
+            &FindingsConfig::default(),
+            None,
+            &[],
+        )
+    }
+
+    fn open_payments(a: &Assessment) -> Vec<&Finding> {
+        a.findings
+            .iter()
+            .filter(|f| {
+                matches!(
+                    f.kind,
+                    FindingKind::MissingPayment | FindingKind::DuplicatePayment
+                )
+            })
+            .collect()
+    }
+
+    /// Gaps in June and August, extras in May and July: both gaps are paid
+    /// in advance; nothing is missing and nothing is a duplicate.
+    #[test]
+    fn two_gaps_and_two_extras_are_matched_together() {
+        let a = rent_with(
+            &["2026-06", "2026-08"],
+            &[("2026-05-12", "Miete"), ("2026-07-10", "Miete")],
+            &[],
+            "2026-09-20",
+        );
+        let pairs: Vec<(Date, Date)> = a.series[0]
+            .allocation
+            .iter()
+            .map(|x| (x.booked_on, x.pays))
+            .collect();
+        assert_eq!(
+            pairs,
+            [
+                (date("2026-05-12"), date("2026-06-01")),
+                (date("2026-07-10"), date("2026-08-01")),
+            ]
+        );
+        let list = open_payments(&a);
+        assert_eq!(list.len(), 2, "{list:#?}");
+        assert!(
+            list.iter()
+                .all(|f| f.kind == FindingKind::MissingPayment && f.severity == Severity::Info),
+            "{list:#?}"
+        );
     }
 
     /// Acceptance: nine transfers ending in September, asked in December.

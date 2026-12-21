@@ -30,6 +30,7 @@
 //! The library never reads the system clock: import timestamps and the
 //! "as of" date for findings come from the caller.
 
+mod allocation;
 mod amount;
 pub mod anchors;
 pub mod answers;
