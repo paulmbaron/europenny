@@ -38,6 +38,7 @@ use crate::queue::{
 };
 use crate::record::{
     DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, parse, record_id, render, settle,
+    version_id,
 };
 use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
 
@@ -732,6 +733,39 @@ pub(crate) fn check_statement(
     statement_holds(t.message(position), position, quote)
 }
 
+/// Give `new` the id of its version when a record of the same session,
+/// position and topic holds other words: the id of those words
+/// ([`version_id`]), replacing the latest version (the one no other
+/// version replaces). Words some version holds already take that version's
+/// id, so a retry adds nothing. A pure decision on the records.
+pub(crate) fn version_of(all: &[Record], new: &mut Record) {
+    let same = |x: &&Record| {
+        x.session == new.session && x.position == new.position && x.topic == new.topic
+    };
+    let versions: Vec<&Record> = all.iter().filter(same).collect();
+    let words = crate::transcript::collapse(&new.quote);
+    if versions.is_empty() {
+        return;
+    }
+    if let Some(v) = versions
+        .iter()
+        .find(|x| crate::transcript::collapse(&x.quote) == words)
+    {
+        new.id = v.id.clone();
+        return;
+    }
+    let latest = versions
+        .iter()
+        .find(|x| {
+            !versions
+                .iter()
+                .any(|y| y.replaces.as_deref() == Some(x.id.as_str()))
+        })
+        .or(versions.last());
+    new.replaces = latest.map(|x| x.id.clone());
+    new.id = version_id(&new.session, new.position, &new.topic, &new.quote);
+}
+
 /// Every stage a note can reach, in order; the projects only when the note
 /// opens one. A failure names the stages stored, and sending the same note
 /// again finishes it.
@@ -1182,6 +1216,7 @@ pub fn note_session(
             key: r.key.clone(),
             value,
             unit: r.unit.clone(),
+            replaces: None,
             superseded_by: None,
         });
     }
@@ -1201,6 +1236,12 @@ pub fn note_session(
     if !problems.is_empty() {
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
+    }
+    // The same session, position and topic with other words (a message the
+    // client rewrote, read again): a new version that replaces the latest
+    // one, both kept. The same words again keep their id: nothing new.
+    for r in &mut records {
+        version_of(&all, r);
     }
 
     // Store, under the lock taken before the queue was read.

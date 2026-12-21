@@ -141,12 +141,17 @@ pub struct Record {
     pub value: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unit: Option<String>,
+    /// The record this one replaces whatever its topic: an earlier version of
+    /// the same message (other words), or a record of the same area the note
+    /// named. It supersedes it unless it was stated before it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 26] = [
+const ORDER: [&str; 27] = [
     "area",
     "topic",
     "kind",
@@ -172,6 +177,7 @@ const ORDER: [&str; 26] = [
     "key",
     "value",
     "unit",
+    "replaces",
     "superseded_by",
 ];
 
@@ -179,6 +185,15 @@ const ORDER: [&str; 26] = [
 /// topic, so the same statement read again keeps its id.
 pub fn record_id(session: &str, position: usize, topic: &str) -> String {
     let h = europenny_facts::sha256_hex(format!("{session}\n{position}\n{topic}").as_bytes());
+    format!("d-{}", h.get(..10).unwrap_or(&h))
+}
+
+/// The id of a later version of a record: the same session, position and
+/// topic with other words (a message the client rewrote), so the same words
+/// read again keep their id and other words get their own.
+pub fn version_id(session: &str, position: usize, topic: &str, quote: &str) -> String {
+    let q = crate::transcript::collapse(quote);
+    let h = europenny_facts::sha256_hex(format!("{session}\n{position}\n{topic}\n{q}").as_bytes());
     format!("d-{}", h.get(..10).unwrap_or(&h))
 }
 
@@ -216,14 +231,57 @@ impl Record {
     }
 }
 
-/// The order of statements: stated, then position, then session.
+/// The order of statements: stated, then position, then session; at a tie,
+/// a record that names the other in `replaces` is the later one.
 fn later(a: &Record, b: &Record) -> Ordering {
-    (a.when(), a.position, a.session.as_str()).cmp(&(b.when(), b.position, b.session.as_str()))
+    (a.when(), a.position, a.session.as_str())
+        .cmp(&(b.when(), b.position, b.session.as_str()))
+        .then_with(|| {
+            if a.replaces.as_deref() == Some(b.id.as_str()) {
+                Ordering::Greater
+            } else if b.replaces.as_deref() == Some(a.id.as_str()) {
+                Ordering::Less
+            } else {
+                Ordering::Equal
+            }
+        })
+}
+
+/// The replacements by name that take effect: for each record that counts
+/// and names in `replaces` a record of the same area that counts and was
+/// not stated after it, the named record's id and the replacer's id. A
+/// pure decision on the records.
+pub fn named_replacements(records: &[Record]) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for r in records.iter().filter(|r| r.counts()) {
+        let Some(x) = r.replaces.as_deref() else {
+            continue;
+        };
+        if let Some(old) = records
+            .iter()
+            .find(|o| o.id == x && o.id != r.id && o.area == r.area && o.counts())
+            && later(old, r) != Ordering::Greater
+        {
+            // Two that name the same record: the later one replaces it.
+            match out
+                .get(x)
+                .and_then(|w: &String| records.iter().find(|o| &o.id == w))
+            {
+                Some(w) if later(w, r) != Ordering::Less => {}
+                _ => {
+                    out.insert(x.to_string(), r.id.clone());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Work out every record's state from all records: per (area, topic) the
 /// latest record that counts is current, the others that count are
-/// superseded; rejected ones are rejected, waiting ones proposed.
+/// superseded; a record another one replaces by name (`replaces`, see
+/// [`named_replacements`]) is superseded by it whatever its topic; rejected
+/// ones are rejected, waiting ones proposed.
 pub fn settle(records: &mut [Record]) {
     let mut latest: BTreeMap<(String, String), usize> = BTreeMap::new();
     for (i, r) in records.iter().enumerate() {
@@ -242,6 +300,7 @@ pub fn settle(records: &mut [Record]) {
         .iter()
         .map(|(k, &i)| (k.clone(), records[i].id.clone()))
         .collect();
+    let replaced = named_replacements(records);
     for r in records.iter_mut() {
         if r.rejected.is_some() {
             r.state = RecordState::Rejected;
@@ -249,6 +308,9 @@ pub fn settle(records: &mut [Record]) {
         } else if !r.counts() {
             r.state = RecordState::Proposed;
             r.superseded_by = None;
+        } else if let Some(by) = replaced.get(&r.id) {
+            r.state = RecordState::Superseded;
+            r.superseded_by = Some(by.clone());
         } else {
             let w = winners.get(&(r.area.clone(), r.topic.clone()));
             if w == Some(&r.id) {
@@ -377,6 +439,7 @@ pub(crate) mod tests {
             key: None,
             value: None,
             unit: None,
+            replaces: None,
             superseded_by: None,
         }
     }

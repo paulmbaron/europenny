@@ -76,8 +76,8 @@ pub use queue::{
     spool_waiting, start_line, start_refusal, stat, stat_of, sweep, sweep_with, tmp_is_young,
 };
 pub use record::{
-    DECISIONS_FILE, Kind, Record, RecordState, parse as parse_decisions, record_id,
-    render as render_decisions, settle,
+    DECISIONS_FILE, Kind, Record, RecordState, named_replacements, parse as parse_decisions,
+    record_id, render as render_decisions, settle, version_id,
 };
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
@@ -100,3 +100,5 @@ mod acceptance;
 mod archive_tests;
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod replace_tests;
