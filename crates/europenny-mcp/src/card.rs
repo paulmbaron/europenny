@@ -4,7 +4,7 @@
 //! ```text
 //! <subject> | <counterparties, or: no sheet; known from index entries only> | refs: <key>=<value>, ...
 //! <sheet id> [<date if it differs from the id>] [UNREVIEWED] [<status if not open>]:
-//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)][ (before: <value> until <date>, ...)]
+//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)][ (before: <value> <unit>[ [user]| [est]] in <sheet>, ...)]
 //! ... <n> more facts (format json for all)
 //! other sheets: <ids of sheets that hold no current fact>
 //! indexed (read from files by a session; not checked, not compared with the bank):
@@ -41,6 +41,11 @@
 //! line (`... N more deadlines, K of them overdue`). A line `index: not
 //! read: <reason>` under the head says the index could not be read; it is
 //! never cut.
+//!
+//! `before` names what earlier sheets on the winning sheet's own `supersedes`
+//! chain stated (at most three, each with its sheet): `supersedes` does not
+//! tell a change from a correction, so no time range is claimed. They are
+//! the first part to give way, before any fact.
 //!
 //! A series is shown as lapsed (`no booking since`) only when the assessment
 //! the findings read judges its next payment missing: every account it was
@@ -216,6 +221,9 @@ const DEADLINE_TEXT_CHARS: usize = 100;
 #[derive(Debug, Clone)]
 struct Shown {
     facts: Vec<bool>,
+    /// The earlier values on fact lines (`before: ...`): the first part to
+    /// give way, before any fact.
+    before: bool,
     differs: usize,
     deadlines: usize,
     idx: usize,
@@ -1966,7 +1974,7 @@ pub(crate) fn value_with_unit(v: &Value, unit: Option<&str>) -> String {
     format!("{}{unit}", short(&v.to_string(), VALUE_CHARS))
 }
 
-fn fact_line(f: &CardFact, overridden: &[Overridden]) -> String {
+fn fact_line(f: &CardFact, overridden: &[Overridden], before: bool) -> String {
     let mut s = format!(
         "  {} = {}{}",
         f.key,
@@ -2023,9 +2031,26 @@ fn fact_line(f: &CardFact, overridden: &[Overridden]) -> String {
             .collect();
         let _ = write!(s, " (in {}; same date: {})", f.sheet, other.join(", "));
     }
-    // What superseded sheets stated, where the value changed.
-    if let Some(b) = f.before_text(MAX_BEFORE) {
-        let _ = write!(s, " ({b})");
+    // What earlier sheets on the winner's chain stated, each formatted
+    // as the main value, with its sheet.
+    if before && !f.before.is_empty() {
+        let mut parts: Vec<String> = f
+            .before
+            .iter()
+            .take(MAX_BEFORE)
+            .map(|b| {
+                format!(
+                    "{}{} in {}",
+                    value_with_unit(&b.value, b.unit.as_deref()),
+                    level_tag(b.level, None),
+                    b.sheet
+                )
+            })
+            .collect();
+        if f.before.len() > MAX_BEFORE {
+            parts.push(format!("... {} more", f.before.len() - MAX_BEFORE));
+        }
+        let _ = write!(s, " (before: {})", parts.join(", "));
     }
     // Key and unit are free text in a sheet with errors: one line, indented.
     format!("  {}", one_line(&s))
@@ -2099,9 +2124,18 @@ impl CardView {
             return text;
         }
         let fits = |sh: &Shown| self.render_with(sh).chars().count() <= CARD_BUDGET;
+        // The earlier values give way first.
+        let plain = Shown {
+            before: false,
+            ..all.clone()
+        };
+        if fits(&plain) {
+            return self.render_with(&plain);
+        }
         // Sheet facts first, with nothing else shown.
         let mut sh = Shown {
             facts: vec![false; self.card.facts.len()],
+            before: false,
             differs: 0,
             deadlines: 0,
             idx: 0,
@@ -2132,6 +2166,11 @@ impl CardView {
                 }
             }
         }
+        // The earlier values last, when they still fit.
+        sh.before = true;
+        if !fits(&sh) {
+            sh.before = false;
+        }
         self.render_with(&sh)
     }
 
@@ -2145,6 +2184,7 @@ impl CardView {
             .count();
         Shown {
             facts: vec![true; self.card.facts.len()],
+            before: true,
             differs: differs.min(MAX_CARD_DIFFERS),
             deadlines: (self.deadlines.len() + self.index.deadlines.len()).min(MAX_CARD_DEADLINES),
             idx: self.index.facts.len().min(MAX_CARD_INDEXED),
@@ -2208,7 +2248,7 @@ impl CardView {
             }
             let _ = writeln!(s, "{head}:");
             for f in &facts {
-                let _ = writeln!(s, "{}", fact_line(f, &self.overridden));
+                let _ = writeln!(s, "{}", fact_line(f, &self.overridden, sh.before));
             }
         }
         if hidden > 0 {
@@ -3098,6 +3138,54 @@ mod tests {
         }
     }
 
+    /// Earlier values give way before any fact: the eighteen-fact sheet
+    /// with three long earlier values on one fact still shows every fact,
+    /// within the budget. Each earlier value reads like the main value: an
+    /// estimate as one, a long text cut, at most three.
+    #[test]
+    fn earlier_values_never_push_a_fact_off() {
+        let mut c = card_with_sheets(&[15], "x");
+        c.card.facts.clear();
+        let sheet = "2026-01-01-case-sheet-0".to_string();
+        for i in 0..18 {
+            let mut f = card_cases::fact(&format!("fee_{i:02}"), "12.50", "EUR");
+            f.sheet = sheet.clone();
+            c.card.facts.push(f);
+        }
+        let long =
+            "an earlier free-text value that is far longer than a card line should be ".repeat(3);
+        let earlier = |i: usize, level: Level| Side {
+            sheet: format!("2025-0{}-01-earlier-sheet-with-a-long-name-{i}", i + 1),
+            value: Value::Text(format!("{long}{i}")),
+            unit: None,
+            level,
+        };
+        c.card.facts[0].before = vec![
+            earlier(1, Level::Estimate),
+            earlier(2, Level::Document),
+            earlier(3, Level::User),
+            earlier(4, Level::Document),
+        ];
+        let line = fact_line(&c.card.facts[0], &[], true);
+        assert!(line.contains(" [est] in 2025-02-01-earlier"), "{line}");
+        assert!(line.contains(" [user] in 2025-04-01-earlier"), "{line}");
+        assert!(line.contains("... [est] in"), "cut: {line}");
+        assert!(line.ends_with(", ... 1 more)"), "{line}");
+        assert!(!line.contains(&long), "a long value is cut: {line}");
+        assert!(!fact_line(&c.card.facts[0], &[], false).contains("before"));
+        let v = case_view(c);
+        let text = v.render_text();
+        eprintln!("{} characters:\n{text}", text.chars().count());
+        assert!(text.chars().count() <= CARD_BUDGET, "{text}");
+        assert!(!text.contains("more facts"), "{text}");
+        for i in 0..18 {
+            assert!(
+                text.contains(&format!("fee_{i:02} = 12.50 EUR")),
+                "{i}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn over_the_budget_important_facts_are_kept() {
         // 30 facts over 5 sheets, unevenly, with long values: far over the
@@ -3726,7 +3814,7 @@ mod tests {
         // premium twice, the coverage never.
         assert!(
             text.contains(
-                "  monthly_premium = 13.40 EUR (before: 12.99 until 2026-06-01, 12.90 until 2026-01-25)\n"
+                "  monthly_premium = 13.40 EUR (before: 12.99 EUR in 2026-01-25-muster-versicherung-bestaetigung, 12.90 EUR in 2026-01-10-muster-versicherung-antrag)\n"
             ),
             "{text}"
         );
@@ -4165,7 +4253,7 @@ mod tests {
         );
         let mut f = fact("k", "1", None);
         f.newer_unknown = Some("s2".into());
-        assert_eq!(fact_line(&f, &[]), "  k = 1 (later: unknown in s2)");
+        assert_eq!(fact_line(&f, &[], true), "  k = 1 (later: unknown in s2)");
         let beaten = Overridden {
             key: "k".into(),
             side: Side {
@@ -4180,7 +4268,7 @@ mod tests {
             ..beaten.clone()
         };
         assert_eq!(
-            fact_line(&f, &[beaten, other]),
+            fact_line(&f, &[beaten, other], true),
             "  k = 1 (beats estimate 2) (later: unknown in s2)"
         );
         // Two documents of one date with different values: both shown, an open question.
@@ -4192,7 +4280,10 @@ mod tests {
             unit: None,
             level: Level::Document,
         }];
-        assert_eq!(fact_line(&f, &[]), "  k = 1 (in s1; same date: 2 in s2)");
+        assert_eq!(
+            fact_line(&f, &[], true),
+            "  k = 1 (in s1; same date: 2 in s2)"
+        );
         assert!(open_question(&f));
     }
 }

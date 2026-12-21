@@ -82,27 +82,20 @@ pub struct CardFact {
     /// are shown; nothing picks one silently.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub same_date: Vec<Side>,
-    /// For a standing (subject-scoped) key: the values that sheets replaced
-    /// through `supersedes` stated, newest first, each with the date it
-    /// stood until; only where the value changed.
+    /// For a standing (subject-scoped) key: the values earlier sheets on
+    /// the winning sheet's own `supersedes` chain stated, newest first, each
+    /// with its sheet; a run of equal values once. `supersedes` does not
+    /// tell a change from a correction, so these are named as what a sheet
+    /// said, never as a time the value applied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub before: Vec<Before>,
-}
-
-/// A value a later sheet replaced (through `supersedes`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct Before {
-    #[serde(flatten)]
-    pub side: Side,
-    /// The date of the document that brought the next value, when known.
-    pub until: Option<NaiveDate>,
+    pub before: Vec<Side>,
 }
 
 impl CardFact {
-    /// `before: 12.99 until 2026-06-01, 12.90 until 2026-01-25`: the
-    /// replaced values, newest first, at most `max` of them (then
-    /// `... N more`); a unit only where it differs from the fact's. `None`
-    /// when no value was replaced.
+    /// `before: 12.99 EUR in <sheet>, 12.90 EUR in <sheet>`: the earlier
+    /// values on the chain, newest first, the level when it is not
+    /// `document`, at most `max` of them (then `... N more`). `None` when
+    /// there are none.
     pub fn before_text(&self, max: usize) -> Option<String> {
         if self.before.is_empty() {
             return None;
@@ -112,18 +105,14 @@ impl CardFact {
             .iter()
             .take(max)
             .map(|b| {
-                let mut p = b.side.value.to_string();
-                if let Some(u) = b
-                    .side
-                    .unit
-                    .as_deref()
-                    .filter(|u| Some(*u) != self.unit.as_deref())
-                {
+                let mut p = b.value.to_string();
+                if let Some(u) = &b.unit {
                     let _ = write!(p, " {u}");
                 }
-                if let Some(d) = b.until {
-                    let _ = write!(p, " until {d}");
+                if b.level != Level::Document {
+                    let _ = write!(p, " [{}]", b.level);
                 }
+                let _ = write!(p, " in {}", b.sheet);
                 p
             })
             .collect();
@@ -1034,40 +1023,34 @@ impl FactBase {
     }
 }
 
-/// The values of `cands` (one key of one subject) on sheets that another
-/// sheet holding the key replaced through `supersedes`, newest first, each
-/// with the date the next value came: only where the value changed (a run
-/// of equal values is one entry, until the first date of the next value).
-/// `unknown` is never a value here. A pure decision on the sheets.
+/// The values of `cands` (one key of one subject) on sheets the winning
+/// sheet supersedes, directly or through the chain, newest first, each with
+/// its sheet: only where the value differs from the next newer one kept (a
+/// run of equal values is named once, by its newest sheet). A sheet off the
+/// winner's chain is never named, and `unknown` is never a value here. A
+/// pure decision on the sheets.
 pub(crate) fn replaced_values(
     cands: &[Candidate<'_>],
     sup: &Supersession<'_>,
     winner: Candidate<'_>,
-) -> Vec<Before> {
-    let mut gone: Vec<Candidate<'_>> = cands
+) -> Vec<Side> {
+    let mut chain: Vec<Candidate<'_>> = cands
         .iter()
         .filter(|c| {
             !std::ptr::eq(c.0, winner.0)
                 && !c.1.value.is_unknown()
-                && cands
-                    .iter()
-                    .any(|o| !std::ptr::eq(o.0, c.0) && sup.supersedes(&o.0.id, &c.0.id))
+                && sup.supersedes(&winner.0.id, &c.0.id)
         })
         .copied()
         .collect();
-    gone.sort_by(|a, b| (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id)));
+    chain.sort_by(|a, b| (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id)));
     let mut out = Vec::new();
-    let (mut newer, mut since) = (winner.1, winner.0.doc_date);
-    for c in gone {
-        if agree(c.1, newer) {
-            since = c.0.doc_date.or(since);
-            continue;
+    let mut newer = winner.1;
+    for c in chain {
+        if !agree(c.1, newer) {
+            out.push(side(&c));
         }
-        out.push(Before {
-            side: side(&c),
-            until: since,
-        });
-        (newer, since) = (c.1, c.0.doc_date);
+        newer = c.1;
     }
     out
 }
@@ -1325,8 +1308,8 @@ mod tests {
         assert!(r.findings[0].message.contains("<vault>/akten/**/*.md"));
     }
 
-    /// What superseded sheets stated stays on the card: newest first, each
-    /// until the date the next value came, a run of equal values once, an
+    /// What earlier sheets on the winner's chain stated stays on the card:
+    /// newest first, each with its sheet, a run of equal values once, an
     /// `unknown` never; a key whose value never changed has none.
     #[test]
     fn replaced_values_are_kept_where_the_value_changed() {
@@ -1369,18 +1352,19 @@ mod tests {
         assert_eq!(premium.value.to_string(), "13.40");
         assert_eq!(
             premium.before_text(3).as_deref(),
-            Some("before: 12.99 until 2026-06-01, 12.90 until 2026-01-25")
+            Some("before: 12.99 EUR in 2026-03-01-c-x, 12.90 EUR in 2026-01-10-a-x")
         );
         assert_eq!(
             premium.before_text(1).as_deref(),
-            Some("before: 12.99 until 2026-06-01, ... 1 more")
+            Some("before: 12.99 EUR in 2026-03-01-c-x, ... 1 more")
         );
         let json = serde_json::to_value(premium).unwrap();
         assert_eq!(json["before"][0]["value"], "12.99");
-        assert_eq!(json["before"][0]["until"], "2026-06-01");
+        assert_eq!(json["before"][0]["sheet"], "2026-03-01-c-x");
+        assert!(json["before"][0].get("until").is_none());
         assert!(
             card.render_text()
-                .contains("; before: 12.99 until 2026-06-01, 12.90 until 2026-01-25]")
+                .contains("; before: 12.99 EUR in 2026-03-01-c-x, 12.90 EUR in 2026-01-10-a-x]")
         );
         let coverage = card.facts.iter().find(|f| f.key == "coverage").unwrap();
         assert!(coverage.before.is_empty() && coverage.before_text(3).is_none());
@@ -1390,6 +1374,39 @@ mod tests {
                 .get("before")
                 .is_none()
         );
+    }
+
+    /// A sheet off the winner's chain is never named: W stands alone and
+    /// wins by level; S1 (user) is superseded by S2 (estimate), not by W.
+    #[test]
+    fn only_the_winners_chain_is_named() {
+        let w = sheet(
+            "2026-02-01-w-x",
+            &[],
+            &["{key: premium_monthly, value: 20.00, unit: EUR, level: document}"],
+        );
+        let s1 = sheet(
+            "2026-01-01-s1-x",
+            &[],
+            &["{key: premium_monthly, value: 18.00, unit: EUR, level: user}"],
+        );
+        let s2 = sheet(
+            "2026-03-01-s2-x",
+            &["2026-01-01-s1-x"],
+            &[
+                "{key: premium_monthly, value: 19.00, unit: EUR, level: estimate, note: \"from the old rate\"}",
+            ],
+        );
+        let fb = FactBase::from_sheets(vec![w, s1, s2], vec![]);
+        let card = fb.card("s").unwrap();
+        let f = card
+            .facts
+            .iter()
+            .find(|f| f.key == "monthly_premium")
+            .unwrap();
+        assert_eq!(f.sheet, "2026-02-01-w-x");
+        assert!(f.before.is_empty(), "{:?}", f.before);
+        assert!(!card.render_text().contains("before:"));
     }
 
     #[test]
@@ -1429,7 +1446,7 @@ mod tests {
         assert!(card.render_text().contains("monthly_rate = 512.40 EUR"));
         assert!(
             card.render_text()
-                .contains("; written as leasingrate; before: 512.41 until 2026-02-01]")
+                .contains("; written as leasingrate; before: 512.41 EUR in 2026-01-01-a-x]")
         );
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
