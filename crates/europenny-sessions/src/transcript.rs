@@ -85,6 +85,11 @@ pub struct TypedMessage {
     /// message (at most [`MAX_ASKED_CHARS`], `...` in front when cut): what
     /// a short answer answers. Taken from the transcript, never supplied.
     pub asked: Option<String>,
+    /// The time of the earliest text in `asked`, set only where a chat's
+    /// boundary was applied and no message kept directly before this one
+    /// establishes it ([`crate::queue::hide_before`]); the archive keeps it.
+    #[serde(skip)]
+    pub asked_from: Option<String>,
     /// The assistant's last text of this turn, at most [`MAX_REPLY_CHARS`].
     pub reply: Option<String>,
     /// The length of that last text before it was shortened.
@@ -662,6 +667,45 @@ impl ReadStats {
     }
 }
 
+/// The assistant's text kept with one typed message, with its times.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AssistantText {
+    /// The texts `asked` is the end of, in order, each with the time of its
+    /// line (bounded like `asked`).
+    pub asked: Vec<(Option<String>, String)>,
+    /// False for the message a resumed read starts at: the texts before it
+    /// were not read, `asked` is the archive's.
+    pub asked_read: bool,
+    /// The time of the line `reply` comes from.
+    pub reply: Option<String>,
+    /// True when a boundary left some of it out.
+    pub cut: bool,
+}
+
+impl AssistantText {
+    /// Add a text to `asked`, keeping no more than its end needs.
+    fn push(&mut self, time: Option<String>, text: &str) {
+        let mut t = text.to_string();
+        keep_tail(&mut t, MAX_ASKED_CHARS + 1);
+        self.asked.push((time, t));
+        while self.asked.len() > 1 && joined(&self.asked[1..]).chars().count() > MAX_ASKED_CHARS {
+            self.asked.remove(0);
+        }
+    }
+
+    /// What a message answers: the end of the texts, joined.
+    pub(crate) fn asked_text(&self) -> Option<String> {
+        let t = joined(&self.asked);
+        (!t.is_empty()).then(|| tail_chars(&t, MAX_ASKED_CHARS))
+    }
+}
+
+/// The texts, one per line.
+fn joined(parts: &[(Option<String>, String)]) -> String {
+    let l: Vec<&str> = parts.iter().map(|(_, t)| t.as_str()).collect();
+    l.join("\n")
+}
+
 /// A transcript as read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Transcript {
@@ -681,6 +725,15 @@ pub struct Transcript {
     /// after [`Resume::counts_from`].
     #[serde(skip)]
     pub stats_before: Option<ReadStats>,
+    /// Where the assistant's text kept with a message came from, by the
+    /// message's position: what a chat's boundary is applied to. A message
+    /// read from the archive has none.
+    #[serde(skip)]
+    pub sources: BTreeMap<usize, AssistantText>,
+    /// A resumed read: the position and time of the archived messages
+    /// before the one it starts at.
+    #[serde(skip)]
+    pub prior: Vec<(usize, Option<String>)>,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
@@ -1001,9 +1054,11 @@ struct Candidate {
     time: Option<String>,
     segments: Vec<Segment>,
     cut: bool,
-    /// The assistant's text since the candidate before (bounded).
-    asked: String,
+    /// The assistant's text since the candidate before (bounded), with the
+    /// time of each part.
+    asked: AssistantText,
     reply: Option<String>,
+    reply_time: Option<String>,
     reply_chars: usize,
     files: Vec<String>,
     /// A `queued_command` attachment: typed while the assistant worked.
@@ -1277,8 +1332,9 @@ struct Builder {
     /// The session the file belongs to: lines of another are not its own.
     expected: Option<String>,
     /// The assistant's text since the last user message that was kept
-    /// as a candidate, joined, its last [`MAX_ASKED_CHARS`] + 1 characters.
-    pending_text: String,
+    /// as a candidate, as much as its last [`MAX_ASKED_CHARS`] + 1
+    /// characters need.
+    pending_text: AssistantText,
 }
 
 impl Builder {
@@ -1493,6 +1549,7 @@ impl Builder {
             cut,
             asked,
             reply: None,
+            reply_time: None,
             reply_chars: 0,
             files: Vec::new(),
             queued,
@@ -1503,7 +1560,7 @@ impl Builder {
 
     fn assistant(&mut self, raw: RawLine) {
         self.stats.assistant_lines += 1;
-        self.common(&raw);
+        let time = self.common(&raw);
         if raw.is_sidechain == Some(true) {
             return;
         }
@@ -1514,11 +1571,7 @@ impl Builder {
             if b.kind.as_deref() == Some("text") {
                 let t = b.text.as_deref().unwrap_or_default();
                 if !t.trim().is_empty() {
-                    if !self.pending_text.is_empty() {
-                        self.pending_text.push('\n');
-                    }
-                    self.pending_text.push_str(t.trim());
-                    keep_tail(&mut self.pending_text, MAX_ASKED_CHARS + 1);
+                    self.pending_text.push(time.clone(), t.trim());
                 }
             }
         }
@@ -1533,6 +1586,7 @@ impl Builder {
                         if !t.trim().is_empty() {
                             let (s, n) = cut_chars(t.trim(), MAX_REPLY_CHARS);
                             c.reply = Some(s);
+                            c.reply_time.clone_from(&time);
                             c.reply_chars = n;
                         }
                     }
@@ -1611,7 +1665,9 @@ impl Builder {
         let mut stats = self.stats;
         // What a kept message answers: all assistant text since the kept
         // message before it, a dropped user line in between notwithstanding.
-        let mut since = String::new();
+        let mut since = AssistantText::default();
+        let mut sources: BTreeMap<usize, AssistantText> = BTreeMap::new();
+        let first_from = self.resume.as_ref().and_then(|r| r.asked_from.clone());
         for c in self.candidates {
             let typed = match format {
                 TranscriptFormat::Origin => c.by_origin,
@@ -1620,27 +1676,30 @@ impl Builder {
             if format == TranscriptFormat::Origin && c.by_shape && !c.by_origin {
                 stats.without_origin += 1;
             }
-            if !c.asked.is_empty() {
-                if !since.is_empty() {
-                    since.push('\n');
-                }
-                since.push_str(&c.asked);
-                keep_tail(&mut since, MAX_ASKED_CHARS + 1);
+            for (time, text) in c.asked.asked {
+                since.push(time, &text);
             }
             if typed {
-                let asked = std::mem::take(&mut since);
+                let position = base + messages.len() + 1;
+                let mut source = std::mem::take(&mut since);
+                source.reply = c.reply_time;
                 // The message a resumed read starts at keeps what it
                 // answered as archived: the text before it was not read.
-                let asked = match first_asked.take() {
-                    Some(a) => a,
-                    None => (!asked.is_empty()).then(|| tail_chars(&asked, MAX_ASKED_CHARS)),
+                let (asked, asked_from) = match first_asked.take() {
+                    Some(a) => (a, first_from.clone()),
+                    None => {
+                        source.asked_read = true;
+                        (source.asked_text(), None)
+                    }
                 };
+                sources.insert(position, source);
                 messages.push(TypedMessage {
-                    position: base + messages.len() + 1,
+                    position,
                     time: c.time,
                     segments: c.segments,
                     cut: c.cut,
                     asked,
+                    asked_from,
                     reply: c.reply,
                     reply_chars: c.reply_chars,
                     files: c.files,
@@ -1652,6 +1711,9 @@ impl Builder {
                 if c.reply.is_some() {
                     prev.reply = c.reply;
                     prev.reply_chars = c.reply_chars;
+                    if let Some(s) = sources.get_mut(&prev.position) {
+                        s.reply = c.reply_time;
+                    }
                 }
                 for f in c.files {
                     if !prev.files.contains(&f) && prev.files.len() < MAX_TURN_FILES {
@@ -1673,6 +1735,8 @@ impl Builder {
             read_hash: String::new(),
             prefix_hashes: Vec::new(),
             stats_before: None,
+            sources,
+            prior: self.resume.map(|r| r.prior).unwrap_or_default(),
         })
     }
 }
@@ -1717,6 +1781,10 @@ pub struct Resume {
     pub format: TranscriptFormat,
     /// What the message answered, as archived.
     pub asked: Option<String>,
+    /// The time of the earliest text in it, as archived.
+    pub asked_from: Option<String>,
+    /// The position and time of the archived messages before it.
+    pub prior: Vec<(usize, Option<String>)>,
     /// Where the archived part ends: the reader's counts are also taken
     /// as they stand at the first line from there on
     /// ([`Transcript::stats_before`]), so that the archive adds only the
@@ -2275,6 +2343,7 @@ pub(crate) mod tests {
             segments: s,
             cut: false,
             asked: None,
+            asked_from: None,
             reply: None,
             reply_chars: 0,
             files: vec![],
@@ -2399,6 +2468,7 @@ pub(crate) mod tests {
             segments: segments_of(text),
             cut: false,
             asked: None,
+            asked_from: None,
             reply: None,
             reply_chars: 0,
             files: vec![],

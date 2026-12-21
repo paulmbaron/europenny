@@ -72,6 +72,10 @@ pub struct ArchivedMessage {
     /// The assistant's text before it, as the note stores it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asked: Option<String>,
+    /// The time of the earliest text in `asked`, under a chat's boundary
+    /// when no kept message directly before this one establishes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asked_from: Option<String>,
     /// The turn's last assistant text, shortened, and its full length.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reply: Option<String>,
@@ -96,6 +100,7 @@ impl ArchivedMessage {
             segments: m.segments.clone(),
             cut: m.cut,
             asked: m.asked.clone(),
+            asked_from: m.asked_from.clone(),
             reply: m.reply.clone(),
             reply_chars: m.reply_chars,
             files: m.files.clone(),
@@ -113,6 +118,7 @@ impl ArchivedMessage {
             segments: self.segments.clone(),
             cut: self.cut,
             asked: self.asked.clone(),
+            asked_from: self.asked_from.clone(),
             reply: self.reply.clone(),
             reply_chars: self.reply_chars,
             files: self.files.clone(),
@@ -207,6 +213,8 @@ impl Stretch {
             read_hash,
             prefix_hashes: self.points.clone(),
             stats_before: None,
+            sources: Default::default(),
+            prior: Vec::new(),
             session_id: Some(session.to_string()),
             cwd: cwd.map(str::to_string),
             version: None,
@@ -798,9 +806,16 @@ pub(crate) fn archived_transcript(
     )))
 }
 
+/// True when the message directly before `m` is the last of `earlier`.
+fn follows(m: &ArchivedMessage, earlier: &[ArchivedMessage]) -> bool {
+    earlier.last().is_some_and(|e| e.position + 1 == m.position)
+}
+
 /// Read the transcript for the archive: from the line of the last archived
 /// message on when the archive's furthest point still hashes the same (the
-/// bytes before are hashed, not parsed), else from the start. The
+/// bytes before are hashed, not parsed), else from the start; also from the
+/// start when the archive does not say since when the text is that the
+/// message answers (a line written before it kept that time). The
 /// transcript and the bytes parsed.
 fn read_for_archive(
     path: &Path,
@@ -815,14 +830,20 @@ fn read_for_archive(
     m.extend(reach.map(|(n, _)| n));
     if let (Some(s), Some((n, h))) = (latest, reach)
         && s.parser == PARSER_VERSION
-        && let Some(last) = s.messages.last()
+        && let Some((last, earlier)) = s.messages.split_last()
         && last.end <= n
+        && (last.asked.is_none() || last.asked_from.is_some() || follows(last, earlier))
     {
         let resume = Resume {
             start: last.start,
             position_before: last.position - 1,
             format: s.format,
             asked: last.asked.clone(),
+            asked_from: last.asked_from.clone(),
+            prior: earlier
+                .iter()
+                .map(|m| (m.position, m.time.clone()))
+                .collect(),
             counts_from: n,
         };
         // Every byte is read: the part before is hashed, the rest parsed.

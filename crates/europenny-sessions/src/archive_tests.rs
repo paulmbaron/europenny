@@ -628,6 +628,7 @@ fn archive_lines_are_read_strictly_but_skipped_one_by_one() {
             segments: vec![Segment::Own(text.into())],
             cut: false,
             asked: None,
+            asked_from: None,
             reply: reply.map(str::to_string),
             reply_chars: reply.map_or(0, str::len),
             files: vec![],
@@ -860,6 +861,8 @@ fn a_resumed_read_goes_on_from_the_archived_message() {
         position_before: last.position - 1,
         format: TranscriptFormat::Origin,
         asked: last.asked.clone(),
+        asked_from: None,
+        prior: Vec::new(),
         counts_from: t.read_bytes,
     };
     let grown = text.clone() + &typed("Noch eins.", &day(10, 12)) + "\n";

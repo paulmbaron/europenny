@@ -736,3 +736,230 @@ fn untimed_messages_are_said_apart() {
     );
     assert!(!text.contains("earlier typed message"), "{text}");
 }
+
+/// What the assistant asked before the root was learned in these tests.
+const OLD_ASKED: &str = "Soll ich fuer Projekt Falke den Mietvertrag kuendigen?";
+/// What it asked after.
+const NEW_ASKED: &str = "Soll ich den neuen Tarif so festhalten?";
+
+/// A chat with a question from before the boundary, resumed with "Yes.";
+/// with `asked_since` the assistant asked again after it.
+fn answered_lines(asked_since: bool) -> Vec<String> {
+    let mut l = vec![
+        typed(OLD_WORDS, "2026-12-10T09:00:00Z"),
+        reply(OLD_ASKED, "2026-12-10T09:00:05Z", None),
+    ];
+    if asked_since {
+        l.push(reply(NEW_ASKED, "2026-12-16T08:59:00Z", None));
+    }
+    l.push(typed("Yes.", "2026-12-16T09:00:00Z"));
+    l.push(reply("Gut.", "2026-12-16T09:00:05Z", None));
+    l
+}
+
+impl Learned {
+    /// The one record there is.
+    fn record(&self) -> Record {
+        let rs = read_records(&self.data).unwrap();
+        assert_eq!(rs.len(), 1, "{rs:#?}");
+        rs[0].clone()
+    }
+
+    /// Everything the data folder holds and the views of it, as one text.
+    fn everything(&self, id: &str) -> String {
+        let read = |p: &str| std::fs::read_to_string(self.data.join(p)).unwrap_or_default();
+        [
+            self.archive_text(id),
+            read("_europenny/decisions.md"),
+            read(&format!("_europenny/sessions/notes/{id}.md")),
+            read("_europenny/journal.jsonl"),
+            self.digest(id).render_text(),
+            serde_json::to_string(&self.digest(id)).unwrap(),
+            list_decisions(&self.data, Some("wohnen"), true)
+                .unwrap()
+                .render_text(),
+            serde_json::to_string(&list_decisions(&self.data, None, true).unwrap()).unwrap(),
+            serde_json::to_string(&archived_chats(&self.data).unwrap()).unwrap(),
+        ]
+        .join("\n")
+    }
+
+    /// Turn the archive's messages into lines written before the time of
+    /// `asked` was kept, with `asked` as they had it.
+    fn older_archive(&self, id: &str, asked: &str) {
+        let text = self.archive_text(id);
+        let lines: Vec<String> = text
+            .lines()
+            .map(|l| {
+                let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                if v["kind"] == "message" {
+                    v.as_object_mut().unwrap().remove("asked_from");
+                    v["asked"] = json!(asked);
+                }
+                v.to_string()
+            })
+            .collect();
+        std::fs::write(archive_path(&self.data, id), lines.join("\n") + "\n").unwrap();
+    }
+}
+
+/// Outside review, fault 1: the assistant's text from before the boundary
+/// is not kept as what a later message answers, whether the chat is swept,
+/// read by a digest or noted, also not when its time is unknown. The short
+/// answer then waits for the person.
+#[test]
+fn what_the_assistant_asked_before_the_boundary_is_not_kept() {
+    let mut untimed = answered_lines(false);
+    untimed[1] = reply(OLD_ASKED, "x", None);
+    for lines in [answered_lines(false), untimed] {
+        for swept in [true, false] {
+            let w = Learned::new();
+            let p = w.transcript("p-old", "s-old", &lines);
+            if swept {
+                w.mark("s-old", &p);
+                sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+            }
+            let d = w.digest("s-old");
+            let out = w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+            assert_eq!(out.changes[0].what, "proposed", "{out:#?}");
+            assert_eq!(w.record().asked, None);
+            let all = w.everything("s-old");
+            assert!(!all.contains("Falke"), "swept {swept}: {all}");
+        }
+    }
+}
+
+/// Fault 1: what the assistant asked after the boundary is kept, alone,
+/// through a fresh read, a resumed one, and the archive once the transcript
+/// is gone.
+#[test]
+fn what_the_assistant_asked_since_the_boundary_is_kept() {
+    let w = Learned::new();
+    let mut lines = answered_lines(true);
+    let p = w.transcript("p-old", "s-old", &lines);
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    let kept = || {
+        let a = read_archive(&w.data, "s-old").unwrap().unwrap();
+        a.latest().unwrap().messages[0].asked.clone()
+    };
+    assert_eq!(kept().as_deref(), Some(NEW_ASKED));
+    // The turn goes on: the read starts again at this message and sees
+    // nothing before it.
+    lines.push(reply("Notiert.", "2026-12-16T09:01:00Z", None));
+    let p = w.transcript("p-old", "s-old", &lines);
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:02:00.000Z", false).unwrap();
+    assert!(w.archive_text("s-old").contains("Notiert."));
+    assert_eq!(kept().as_deref(), Some(NEW_ASKED));
+    std::fs::remove_file(&p).unwrap();
+    sweep(&w.data, "2026-12-16T12:03:00.000Z", false).unwrap();
+    let d = w.digest("s-old");
+    assert!(d.from_archive.is_some());
+    let out = w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+    assert_eq!(out.changes[0].what, "recorded", "{out:#?}");
+    assert_eq!(w.record().asked.as_deref(), Some(NEW_ASKED));
+    assert!(!w.everything("s-old").contains("Falke"));
+}
+
+/// Fault 1: an archive line written before the time of `asked` was kept
+/// gives none of it when nothing establishes that time; while the
+/// transcript is there, the sweep reads the question again from it.
+#[test]
+fn an_older_archive_line_gives_no_text_of_unknown_time() {
+    // The transcript is gone.
+    let w = Learned::new();
+    let p = w.transcript("p-old", "s-old", &answered_lines(true));
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    w.older_archive("s-old", &format!("{OLD_ASKED}\n{NEW_ASKED}"));
+    std::fs::remove_file(&p).unwrap();
+    sweep(&w.data, "2026-12-16T12:02:00.000Z", false).unwrap();
+    let d = w.digest("s-old");
+    let out = w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+    assert_eq!(out.changes[0].what, "proposed", "{out:#?}");
+    assert_eq!(w.record().asked, None);
+    // The transcript is there and goes on.
+    let w = Learned::new();
+    let mut lines = answered_lines(true);
+    let p = w.transcript("p-old", "s-old", &lines);
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    w.older_archive("s-old", &format!("{OLD_ASKED}\n{NEW_ASKED}"));
+    lines.push(reply("Notiert.", "2026-12-16T09:01:00Z", None));
+    let p = w.transcript("p-old", "s-old", &lines);
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:02:00.000Z", false).unwrap();
+    let a = read_archive(&w.data, "s-old").unwrap().unwrap();
+    let last = a.latest().unwrap().messages[0].clone();
+    assert_eq!(last.asked.as_deref(), Some(NEW_ASKED));
+}
+
+/// Fault 1: an archive line that follows another typed since the boundary
+/// keeps what it answers, as archived: the order establishes its time. So
+/// does a resumed read that starts there, a message without a time included.
+#[test]
+fn an_archived_question_between_two_later_messages_is_kept() {
+    for time in ["2026-12-16T09:05:00Z", "x"] {
+        let w = Learned::new();
+        let mut lines = resumed_lines();
+        lines.push(typed("Yes.", time));
+        let p = w.transcript("p-old", "s-old", &lines);
+        w.mark("s-old", &p);
+        sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+        lines.push(reply("Notiert.", "2026-12-16T09:06:00Z", None));
+        lines.push(typed("Danke, das passt so fuer mich.", "x"));
+        let p = w.transcript("p-old", "s-old", &lines);
+        w.mark("s-old", &p);
+        sweep(&w.data, "2026-12-16T12:02:00.000Z", false).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        sweep(&w.data, "2026-12-16T12:03:00.000Z", false).unwrap();
+        let a = read_archive(&w.data, "s-old").unwrap().unwrap();
+        let m = &a.latest().unwrap().messages;
+        assert_eq!(
+            m.iter().map(|m| m.position).collect::<Vec<_>>(),
+            [2, 3, 4],
+            "{time}"
+        );
+        assert_eq!(m[1].reply.as_deref(), Some("Notiert."));
+        let d = w.digest("s-old");
+        w.note("s-old", &d.stamp, "Yes.", 3).unwrap();
+        assert_eq!(w.record().asked.as_deref(), Some("Gut, bis Ende Juni."));
+    }
+}
+
+/// Fault 1: a reply stamped before the boundary is not kept either, and a
+/// chat of a configured root keeps every word, its archive lines as before.
+#[test]
+fn a_reply_from_before_the_boundary_is_not_kept_and_whole_chats_are_unchanged() {
+    let w = Learned::new();
+    let lines = [
+        typed(NEW_WORDS, "2026-12-16T09:00:00Z"),
+        reply(OLD_ASKED, "2026-12-10T09:00:05Z", None),
+        typed("Yes.", "2026-12-16T09:01:00Z"),
+    ];
+    let p = w.transcript("p-old", "s-old", &lines);
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    let d = w.digest("s-old");
+    w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+    assert_eq!(w.record().asked, None);
+    assert!(!w.everything("s-old").contains("Falke"));
+
+    let w = Learned::new();
+    std::fs::write(
+        w.data.join("_europenny/europenny.toml"),
+        format!(
+            "[sessions]\nroots = [\"{}\"]\n",
+            w.root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    let p = w.transcript("p-old", "s-old", &answered_lines(true));
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    assert!(!w.archive_text("s-old").contains("asked_from"));
+    let d = w.digest("s-old");
+    w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+    assert_eq!(w.record().asked, Some(format!("{OLD_ASKED}\n{NEW_ASKED}")));
+}

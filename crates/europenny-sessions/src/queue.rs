@@ -8,6 +8,7 @@
 //! short look at new ones; a note folds the spool too before it acts.
 //! Reading tools fold the spool in memory and write nothing.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use europenny_intake::{JournalEntry, JournalLock};
@@ -1464,21 +1465,85 @@ impl Left {
 
 /// Leave out of `t` what [`visible`] does not read under `since`: what was
 /// typed before a learned root was learned is not read. Positions are not
-/// counted again, so the messages kept keep theirs. What was left out.
+/// counted again, so the messages kept keep theirs. The assistant's text
+/// kept with a message goes by the same boundary ([`bound_text`]). What was
+/// left out.
 pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> Left {
-    let times: Vec<Option<&str>> = t.messages.iter().map(|m| m.time.as_deref()).collect();
+    // A resumed read goes on from the archived messages before it.
+    let known: Vec<(usize, Option<String>)> = t
+        .prior
+        .iter()
+        .cloned()
+        .chain(t.messages.iter().map(|m| (m.position, m.time.clone())))
+        .collect();
+    let times: Vec<Option<&str>> = known.iter().map(|(_, x)| x.as_deref()).collect();
     let seen = visible(&times, since);
     let mut left = Left::default();
-    for s in &seen {
+    for s in &seen[t.prior.len()..] {
         match s {
             Seen::Before => left.before += 1,
             Seen::Untimed => left.untimed += 1,
             Seen::After => {}
         }
     }
-    let mut k = seen.into_iter();
-    t.messages.retain(|_| k.next() == Some(Seen::After));
+    let after: BTreeSet<usize> = known
+        .iter()
+        .zip(&seen)
+        .filter(|(_, s)| **s == Seen::After)
+        .map(|((p, _), _)| *p)
+        .collect();
+    t.messages.retain(|m| after.contains(&m.position));
+    for m in &mut t.messages {
+        let follows = m.position > 1 && after.contains(&(m.position - 1));
+        bound_text(m, t.sources.entry(m.position).or_default(), follows, since);
+    }
     left
+}
+
+/// Leave out of a kept message the assistant's text from before the
+/// boundary `since`, and text whose time nothing establishes. `follows`:
+/// the typed message directly before it is read too, so what stands between
+/// the two without a time was written since. The message then carries the
+/// time of the earliest text it keeps when only that establishes it
+/// (`asked_from`), for the archive. A pure decision.
+fn bound_text(
+    m: &mut crate::transcript::TypedMessage,
+    source: &mut crate::transcript::AssistantText,
+    follows: bool,
+    since: &str,
+) {
+    let timed = |x: &Option<String>| x.as_deref().and_then(crate::transcript::utc);
+    if source.asked_read {
+        let mut after = follows;
+        let n = source.asked.len();
+        source.asked.retain(|(time, _)| {
+            if timed(time).is_some() {
+                after = typed_after(time.as_deref(), since);
+            }
+            after
+        });
+        if source.asked.len() < n {
+            source.cut = true;
+            m.asked = source.asked_text();
+        }
+        m.asked_from = if follows || m.asked.is_none() {
+            None
+        } else {
+            source.asked.iter().filter_map(|(x, _)| timed(x)).min()
+        };
+    } else if m.asked.is_some() && !follows && !typed_after(m.asked_from.as_deref(), since) {
+        // From the archive, written before the time was kept with it.
+        source.cut = true;
+        m.asked = None;
+        m.asked_from = None;
+    }
+    // The reply comes after the message: only a time before says otherwise.
+    if timed(&source.reply).is_some() && !typed_after(source.reply.as_deref(), since) {
+        source.cut = true;
+        source.reply = None;
+        m.reply = None;
+        m.reply_chars = 0;
+    }
 }
 
 /// How a typed message stands to a chat's boundary.
