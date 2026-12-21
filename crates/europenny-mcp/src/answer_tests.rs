@@ -470,3 +470,65 @@ fn not_read_and_unindexed() -> Env {
     std::fs::write(e.settings.data_dir.join("wohnen/notizen.txt"), "synthetic").unwrap();
     e
 }
+
+/// Rent bookings (date, purpose) of 900.00 in a store of their own.
+fn rent_store(rows: &[(&str, &str)]) -> Env {
+    let e = env_without_bank();
+    let profile = europenny_bank::Profile::from_toml_str(
+        "name = \"beispielbank\"\ndelimiter = \";\"\ndate_format = \"yyyy-mm-dd\"\ncurrency = \"EUR\"\n[amount]\ndecimal_separator = \",\"\n[columns]\nbooking_date = \"Buchung\"\namount = \"Betrag\"\npayee = \"Name\"\npurpose = \"Zweck\"\nkind = \"Art\"\naccount_id = \"Konto\"\n[kinds]\n\"Dauerauftrag\" = \"standing_order\"\n\"Entgelt\" = \"other\"\n",
+    )
+    .unwrap();
+    let mut csv = String::from("Buchung;Betrag;Name;Zweck;Art;Konto\n");
+    for (date, purpose) in rows {
+        csv.push_str(&format!(
+            "{date};-900,00;Vermietung Beispielhof;{purpose};Dauerauftrag;DE00100000000000000022\n"
+        ));
+    }
+    csv.push_str(
+        "2026-12-03;-1,00;Beispielbank Kontoentgelt;Entgelt;Entgelt;DE00100000000000000022\n",
+    );
+    let rows = europenny_bank::parse_csv(csv.as_bytes(), &profile).unwrap();
+    europenny_bank::Store::open(&e.settings.db_path)
+        .unwrap()
+        .import(&rows, "rent.csv", "2026-12-04T07:00:00Z")
+        .unwrap();
+    e
+}
+
+/// Two October transfers and none in November: the digest asks only when
+/// both name October, and the overview's cut line still says why.
+#[test]
+fn the_digest_asks_about_two_bookings_that_name_one_month() {
+    for (extra, asks) in [("Miete Oktober", true), ("Miete November", false)] {
+        let mut rows = vec![
+            ("2026-01-01", "Miete"),
+            ("2026-02-02", "Miete"),
+            ("2026-03-02", "Miete"),
+            ("2026-04-01", "Miete"),
+            ("2026-05-01", "Miete"),
+            ("2026-06-01", "Miete"),
+            ("2026-07-01", "Miete"),
+            ("2026-08-03", "Miete"),
+            ("2026-09-01", "Miete"),
+            ("2026-10-01", "Miete Oktober"),
+        ];
+        rows.extend([("2026-10-06", extra), ("2026-12-01", "Miete")]);
+        let e = rent_store(&rows);
+        let doubt = "two bookings (2026-10-01, 2026-10-06) both name 2026-10";
+        let v = json_of(&e, "digest", json!({}));
+        let bank = v["digest"]["needs_you"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["title"] == "bank");
+        assert_eq!(
+            bank.is_some_and(|s| s["lines"].to_string().contains(doubt)),
+            asks,
+            "{v:#}"
+        );
+        let text = call(&e, "digest", json!({}));
+        assert_eq!(text.contains(doubt), asks, "{text}");
+        let text = call(&e, "overview", json!({}));
+        assert_eq!(text.contains(doubt), asks, "{text}");
+    }
+}

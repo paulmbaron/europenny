@@ -46,7 +46,7 @@
 //! | `returned_debit` | A direct debit was returned (bank label for a bounced collection); linked to the matching series when there is one | alert | 60 days after the return |
 //! | `missing_payment` | The next expected payment after the latest booking is missing (see above); payments that cannot be checked are named, never counted | alert (user or incoming), warning (creditor) | never (becomes a gap once paid again) |
 //! | `stopped_series` | Two or more payments after the latest booking are missing. User and incoming: says how many are outstanding and their total. Creditor: "has not collected ... since". Says what the absence rests on ("balance-proven" or "exported, not balance-proven") | user and incoming: alert while the last booking is within 3 intervals, then warning; creditor: warning | the later of 120 days and 3 intervals plus grace after the last paid expected date; not returned at all 365 days after that |
-//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty, whoever initiates the payment. When the allocation matched an extra booking to it, the finding is `resolved_by_evidence` naming that booking (info), unless the reference of the booking names another month: then it stays open and asks which of the two it is, a double charge or this payment | warning; once 60 days after payments resumed have passed: warning for user and incoming, info for creditor | paid by an extra booking: 60 days after payments resumed. Otherwise never while it is the newest unanswered such gap of its series (it says no catch-up followed); older ones 60 days after payments resumed |
+//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty, whoever initiates the payment. When the allocation matched an extra booking to it, the finding is `resolved_by_evidence` naming that booking (info; a warning while current when the allocation is in doubt, see `allocation.rs`) | warning; once 60 days after payments resumed have passed: warning for user and incoming, info for creditor | paid by an extra booking: 60 days after payments resumed. Otherwise never while it is the newest unanswered such gap of its series (it says no catch-up followed); older ones 60 days after payments resumed |
 //! | `duplicate_payment` | A slot holds two or more bookings with equal amounts (within 30 percent for variable series), not counting extras the allocation matched to an empty slot | warning | 60 days after the later booking |
 //! | `stale_account` | An account's data ends more than the interval plus grace of a series on it before the store's newest data, and payments of that series cannot be checked because of it. One per account: "account ...: no bookings since ...; N expected payments cannot be checked: ..." with every counterparty (the first ten, then "and N more") | warning | never; recording the account as closed ends it |
 //! | `amount_change` | A booking differs from the typical amount before it (fixed: any difference; variable: more than 30 percent). Reported once per change; a one-off that the next booking reverses is reported with that note. Two or more changes inside the 90-day window are one finding that lists every move of the amount since the first. Never for a variable series the person pays by own choice (user-initiated) | warning for a higher debit or a lower credit, else info; always info below 2.00; a list takes its highest part | 90 days after the booking |
@@ -1148,8 +1148,7 @@ fn missing_and_stopped(
 }
 
 /// Empty slots between the first and the latest booking: missing (a gap),
-/// or paid by an extra booking (resolved by that evidence, unless the
-/// booking's reference names another month: then the person is asked).
+/// or paid by an extra booking (resolved by that evidence).
 fn gaps(
     s: &Series,
     j: &SeriesAssessment,
@@ -1170,23 +1169,14 @@ fn gaps(
                 || (p.state == PaymentState::Paid && allocated(p).is_some())
         })
         .collect();
-    // Allocated to an extra booking whose reference names another month.
-    let doubtful = |p: &ExpectedPayment| {
-        p.state == PaymentState::Paid && allocated(p).is_some_and(|a| a.contradicted)
-    };
     let open_gaps: Vec<i64> = empty
         .iter()
-        .filter(|p| p.state == PaymentState::Missing || doubtful(p))
-        .map(|p| p.slot)
-        .collect();
-    let doubtful_gaps: Vec<i64> = empty
-        .iter()
-        .filter(|p| doubtful(p))
+        .filter(|p| p.state == PaymentState::Missing)
         .map(|p| p.slot)
         .collect();
     let id_of = |k: i64| finding_id(&s.id, FindingKind::MissingPayment, &slot_anchor(s, k));
-    // The newest gap nothing surely paid that the person did not answer: it
-    // stays current and counts the older ones. An answer to a newer gap never
+    // The newest gap nothing paid that the person did not answer: it stays
+    // current and counts the older ones. An answer to a newer gap never
     // hides an older one.
     let newest_open = open_gaps
         .iter()
@@ -1211,94 +1201,47 @@ fn gaps(
             message.push_str(&format!("; payments resumed on {r}"));
         }
         let past_window = resumed.is_some_and(|r| as_of > r.add_days(cfg.gap_current_days));
-        // One that nothing surely paid stays current while it is the newest
-        // such gap of the series (answered or not), or the newest one
-        // nobody answered: the payment may still be owed or due.
-        let newest = newest_open == Some(k) || open_gaps.last() == Some(&k);
-        // The newest counts the older ones, which may already be in the
-        // history, whether or not it is past its window.
-        let doubted = doubtful_gaps.iter().filter(|j| **j < k).count();
-        let unpaid = open_gaps.iter().filter(|j| **j < k).count() - doubted;
-        let mut earlier = String::new();
-        if newest && unpaid > 0 {
-            earlier.push_str(&format!(
-                " {unpaid} earlier {} of this series had no catch-up{}.",
-                if unpaid == 1 { "gap" } else { "gaps" },
-                if doubtful(p) { "" } else { " either" }
-            ));
-        }
-        if newest && doubted > 0 {
-            earlier.push_str(&format!(
-                " {doubted} earlier {} of this series may be paid by an extra booking, but its reference names another month.",
-                if doubted == 1 { "gap" } else { "gaps" }
-            ));
-        }
-        // Money still owed (a payment the person makes or receives) stays
-        // a warning; a creditor collects again or writes, so its gap is
-        // info.
-        let open_severity = if !past_window {
-            Severity::Warning
-        } else {
-            match s.initiator {
-                Initiator::User | Initiator::Incoming => Severity::Warning,
-                Initiator::Creditor | Initiator::Unknown => Severity::Info,
-            }
-        };
-        let due = if s.within_month {
-            s.slot_month(k)
-        } else {
-            s.slot_date(k).to_string()
-        };
-        let doubt = allocated(p)
-            .filter(|_| doubtful(p))
-            .and_then(|a| Some((a, a.reference_names.as_deref()?)));
-        let mut f = if let Some((a, named)) = doubt {
-            // The extra booking may pay this gap or be a double charge, and
-            // its reference speaks against the gap: one open question for
-            // both, with the severity and window of an unpaid gap.
-            let message = format!(
-                "{}: the {} of {due} was not paid on time; the extra booking of {} may pay it ({}), but its reference names {named}: either that booking is a double charge and {due} is still open, or it pays {due}.{earlier}",
-                s.counterparty,
-                what(s),
-                a.booked_on,
-                if a.catch_up {
-                    "a catch-up"
-                } else {
-                    "paid in advance"
-                }
-            );
-            Draft::of(
-                s,
-                FindingKind::MissingPayment,
-                slot_anchor(s, k),
-                open_severity,
-                past_window && !newest,
-                message,
-            )
-            .finish()
-        } else if let Some(a) = allocated(p) {
+        let mut f = if let Some(a) = allocated(p) {
             // Paid by an extra booking. That booking may as well have been
             // a double charge, so while current it stays a visible info
             // line; past its window the evidence settles it.
-            let message = format!(
-                "{}: the {} of {due} was not paid on time; the extra booking of {} is counted for it ({}{}): if that was a double charge, {due} is still open.",
-                s.counterparty,
-                what(s),
-                a.booked_on,
-                if a.catch_up {
-                    "a catch-up"
-                } else {
-                    "paid in advance"
-                },
-                a.reference_names
-                    .as_ref()
-                    .map_or_else(String::new, |n| format!("; its reference names {n}"))
-            );
+            let due = if s.within_month {
+                s.slot_month(k).to_string()
+            } else {
+                s.slot_date(k).to_string()
+            };
+            let message = if let Some(d) = &a.doubt {
+                format!(
+                    "{}: two bookings ({}, {}) both name {}, and the {} of {due} was never booked: either one of the two is a double payment and {due} is still open, or the extra booking of {} pays it. Answer explained when it pays {due}, skip_once when {due} is not owed; not_applicable is for the whole series: no payment is expected from {due} on.",
+                    s.counterparty,
+                    d.other.min(a.booked_on),
+                    d.other.max(a.booked_on),
+                    d.month,
+                    what(s),
+                    a.booked_on
+                )
+            } else {
+                format!(
+                    "{}: the {} of {due} was not paid on time; the extra booking of {} is counted for it ({}): if that was a double charge, {due} is still open.",
+                    s.counterparty,
+                    what(s),
+                    a.booked_on,
+                    if a.catch_up {
+                        "a catch-up"
+                    } else {
+                        "paid in advance"
+                    }
+                )
+            };
             let mut f = Draft::of(
                 s,
                 FindingKind::MissingPayment,
                 slot_anchor(s, k),
-                Severity::Info,
+                if a.doubt.is_some() && !past_window {
+                    Severity::Warning
+                } else {
+                    Severity::Info
+                },
                 past_window,
                 message,
             )
@@ -1310,6 +1253,10 @@ fn gaps(
             f
         } else {
             message.push('.');
+            // One that nothing paid stays current while it is the newest
+            // such gap of the series (answered or not), or the newest one
+            // nobody answered: the payment may still be owed or due.
+            let newest = newest_open == Some(k) || open_gaps.last() == Some(&k);
             if past_window {
                 message.push_str(match s.initiator {
                     Initiator::Creditor => {
@@ -1326,16 +1273,35 @@ fn gaps(
                     }
                 });
             }
-            message.push_str(&earlier);
+            // The newest gap nothing paid counts the older ones, which may
+            // already be in the history, whether or not it is past its window.
+            let earlier = open_gaps.iter().filter(|j| **j < k).count();
+            if newest && earlier > 0 {
+                message.push_str(&format!(
+                    " {earlier} earlier {} of this series had no catch-up either.",
+                    if earlier == 1 { "gap" } else { "gaps" }
+                ));
+            }
             let checked = checked_on(j, &[p]);
             if let Some((sentence, _)) = &checked {
                 message.push_str(sentence);
             }
+            // Money still owed (a payment the person makes or receives) stays
+            // a warning; a creditor collects again or writes, so its gap is
+            // info.
+            let severity = if !past_window {
+                Severity::Warning
+            } else {
+                match s.initiator {
+                    Initiator::User | Initiator::Incoming => Severity::Warning,
+                    Initiator::Creditor | Initiator::Unknown => Severity::Info,
+                }
+            };
             let mut f = Draft::of(
                 s,
                 FindingKind::MissingPayment,
                 slot_anchor(s, k),
-                open_severity,
+                severity,
                 past_window && !newest,
                 message,
             )
@@ -1370,9 +1336,9 @@ fn duplicates(
         let doubles: Vec<&&Occurrence> = occ
             .iter()
             .filter(|o| {
-                !matched.contains(o.transaction_id.as_str())
-                    && (o.primary
-                        || !s
+                o.primary
+                    || (!matched.contains(o.transaction_id.as_str())
+                        && !s
                             .amount_kind
                             .differs(o.amount_minor, p.amount_minor, p.amount_minor))
             })
@@ -2680,34 +2646,24 @@ mod tests {
         assert_eq!(states, ["open", "open"]);
     }
 
-    /// A monthly rent of 900.00 from June 2025 on without the
+    /// A monthly rent of 900.00 due on `day` from June 2025 on without the
     /// months `gaps`, plus extra transfers (date, purpose); data to the day
-    /// before `as_of`. A purpose for an ordinary date replaces its own.
-    fn rent_with(
-        gaps: &[&str],
-        extras: &[(&str, &str)],
-        own: &[(&str, &str)],
-        as_of: &str,
-    ) -> Assessment {
-        rent_answered(&rent_txns(gaps, extras, own, as_of), as_of, &[])
-    }
-
+    /// before `as_of`. The purpose of an ordinary booking is `own` of its
+    /// date.
     fn rent_txns(
+        day: u8,
         gaps: &[&str],
         extras: &[(&str, &str)],
-        own: &[(&str, &str)],
+        own: &dyn Fn(Date) -> String,
         as_of: &str,
     ) -> Vec<Transaction> {
-        let dates: Vec<String> = monthly(2025, 6, 1, 24)
+        let dates: Vec<String> = monthly(2025, 6, day, 24)
             .into_iter()
             .filter(|d| d.as_str() < as_of && !gaps.iter().any(|g| d.starts_with(g)))
             .collect();
         let mut txns = transfers(&refs(&dates), -90_000, "Vermietung Beispielhof");
         for t in &mut txns {
-            t.purpose = Some("Miete".into());
-            if let Some((_, p)) = own.iter().find(|(d, _)| date(d) == t.booking_date) {
-                t.purpose = Some((*p).into());
-            }
+            t.purpose = Some(own(t.booking_date));
         }
         for (d, purpose) in extras {
             let mut t = transfers(&[d], -90_000, "Vermietung Beispielhof");
@@ -2717,6 +2673,38 @@ mod tests {
         txns.sort_by_key(|t| t.booking_date);
         let end = date(as_of).add_days(-1).to_string();
         data_until(&txns, &end)
+    }
+
+    /// "Miete" for every booking.
+    fn plain(_: Date) -> String {
+        "Miete".into()
+    }
+
+    /// "Miete", with the purposes of `named` for their dates.
+    fn but(named: &'static [(&'static str, &'static str)]) -> impl Fn(Date) -> String {
+        move |d| {
+            named
+                .iter()
+                .find(|(on, _)| date(on) == d)
+                .map_or_else(|| plain(d), |(_, p)| (*p).to_string())
+        }
+    }
+
+    /// "Miete MM/YYYY" of the month `offset` months after the booking's.
+    fn naming(offset: i64) -> impl Fn(Date) -> String {
+        move |d| {
+            let m = Date::from_month_index(d.month_index() + offset, 1);
+            format!("Miete {:02}/{}", m.month(), m.year())
+        }
+    }
+
+    fn rent_with(
+        gaps: &[&str],
+        extras: &[(&str, &str)],
+        own: &dyn Fn(Date) -> String,
+        as_of: &str,
+    ) -> Assessment {
+        rent_answered(&rent_txns(1, gaps, extras, own, as_of), as_of, &[])
     }
 
     fn rent_answered(txns: &[Transaction], as_of: &str, answers: &[Answer]) -> Assessment {
@@ -2749,7 +2737,7 @@ mod tests {
         let a = rent_with(
             &["2026-06", "2026-08"],
             &[("2026-05-12", "Miete"), ("2026-07-10", "Miete")],
-            &[],
+            &plain,
             "2026-09-20",
         );
         let pairs: Vec<(Date, Date)> = a.series[0]
@@ -2773,225 +2761,234 @@ mod tests {
         );
     }
 
-    /// Two October transfers, none in November, December normal; the extra
-    /// one's purpose is `purpose`.
-    fn two_octobers(purpose: &str) -> Assessment {
-        rent_with(
+    const ON: &str = "2026-12-20";
+
+    /// Two October transfers, none in November, December normal; the first
+    /// names October, the purpose of the extra one is `purpose`.
+    fn two_octobers(purpose: &str, as_of: &str) -> Vec<Transaction> {
+        rent_txns(
+            1,
             &["2026-11"],
             &[("2026-10-06", purpose)],
-            &[("2026-10-01", "Miete Oktober")],
-            "2026-12-20",
+            &but(&[("2026-10-01", "Miete Oktober")]),
+            as_of,
         )
     }
 
-    /// The extra names its own month, or a third one: whether it pays
-    /// November is a guess. One warning asks, and nothing else is said.
+    /// The one finding about a gap or a duplicate.
+    fn only_one(a: &Assessment) -> Finding {
+        let list = open_payments(a);
+        assert_eq!(list.len(), 1, "{list:#?}");
+        list[0].clone()
+    }
+
+    /// The allocation is counted without a doubt: today's info line.
+    fn assert_info(a: &Assessment, ends: &str) {
+        let f = only_one(a);
+        assert_eq!(f.kind, FindingKind::MissingPayment);
+        assert_eq!(f.severity, Severity::Info, "{f:#?}");
+        assert!(f.message.ends_with(ends), "{}", f.message);
+    }
+
+    const COUNTED: &str = "the extra booking of 2026-10-06 is counted for it (paid in advance): if that was a double charge, 2026-11-01 is still open.";
+
+    /// Two bookings of October name October: whether one pays November is
+    /// open. One warning asks, and nothing else is said.
     #[test]
-    fn a_reference_that_contradicts_the_allocation_needs_the_person() {
-        for (purpose, named) in [
-            ("Miete Oktober", "2026-10"),
-            ("Miete 10/2026", "2026-10"),
-            ("Miete Sept. 2026", "2026-09"),
-        ] {
-            let a = two_octobers(purpose);
-            let list = open_payments(&a);
-            assert_eq!(list.len(), 1, "{purpose}: {list:#?}");
-            let f = list[0];
+    fn two_bookings_that_name_one_month_need_the_person() {
+        for purpose in ["Miete Oktober", "Miete 10/2026"] {
+            let a = rent_answered(&two_octobers(purpose, ON), ON, &[]);
+            let f = only_one(&a);
             assert_eq!(f.kind, FindingKind::MissingPayment);
             assert_eq!(f.severity, Severity::Warning);
             assert!(f.is_new() && f.is_default_visible());
-            assert_eq!(f.evidence, None);
             assert_eq!(f.expected_date, Some(date("2026-11-01")));
             assert_eq!(
                 f.message,
-                format!(
-                    "Vermietung Beispielhof: the monthly payment of 2026-11-01 was not paid on time; the extra booking of 2026-10-06 may pay it (paid in advance), but its reference names {named}: either that booking is a double charge and 2026-11-01 is still open, or it pays 2026-11-01."
-                )
+                "Vermietung Beispielhof: two bookings (2026-10-01, 2026-10-06) both name 2026-10, and the monthly payment of 2026-11-01 was never booked: either one of the two is a double payment and 2026-11-01 is still open, or the extra booking of 2026-10-06 pays it. Answer explained when it pays 2026-11-01, skip_once when 2026-11-01 is not owed; not_applicable is for the whole series: no payment is expected from 2026-11-01 on."
             );
-            // The id is that of the gap whatever the reference says.
-            assert_eq!(f.id, open_payments(&two_octobers("Miete"))[0].id);
-            assert_eq!(
-                a.series[0].payment(date("2026-11-01")).unwrap().reads(),
-                format!(
-                    "paid: by the extra booking on 2026-10-06 (in advance), which is not certain: its reference names {named}"
-                )
-            );
-            // Only the period is shown, never the purpose.
-            let json = serde_json::to_string(&a).unwrap();
-            assert!(!json.contains("Miete"), "{json}");
+            // The id and evidence are those of the info line.
+            let info = only_one(&rent_answered(&two_octobers("Miete", ON), ON, &[]));
+            assert_eq!(f.id, info.id);
+            assert!(f.evidence.is_some());
+            // The payment carries the doubt itself; the purpose is nowhere.
             let v = serde_json::to_value(&a).unwrap();
-            let x = &v["series"][0]["allocation"][0];
-            assert_eq!(x["reference_names"], named);
-            assert_eq!(x["contradicted"], true);
+            let p = v["series"][0]["expected"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|p| p["expected_date"] == "2026-11-01")
+                .unwrap();
+            assert_eq!(p["state"], "paid");
+            assert_eq!(
+                p["note"],
+                "by the extra booking on 2026-10-06 (in advance), which is not certain: two bookings name 2026-10"
+            );
+            let x = v["series"][0]["allocation"][0].as_object().unwrap();
+            assert_eq!(x.len(), 4, "{x:?}");
+            assert!(!v.to_string().contains("Miete"));
+        }
+    }
+
+    /// Someone paying ahead names November on 28 and again on 31 October.
+    #[test]
+    fn a_double_payment_of_someone_paying_ahead_needs_the_person() {
+        let on = "2027-01-15";
+        let extra = [("2026-10-31", "Miete November")];
+        let txns = rent_txns(28, &["2026-11"], &extra, &naming(1), on);
+        let f = only_one(&rent_answered(&txns, on, &[]));
+        assert_eq!(f.severity, Severity::Warning, "{f:#?}");
+        assert!(
+            f.message
+                .contains("two bookings (2026-10-28, 2026-10-31) both name 2026-11"),
+            "{}",
+            f.message
+        );
+        // Nobody else's purpose names a month: nothing speaks against it.
+        let extra = [("2026-10-31", "Miete Oktober")];
+        let txns = rent_txns(28, &["2026-11"], &extra, &plain, on);
+        let f = only_one(&rent_answered(&txns, on, &[]));
+        assert_eq!(f.severity, Severity::Info, "{f:#?}");
+    }
+
+    /// September is paid on 5 October, October on 5 November and November
+    /// on 10 November: every reference names a month of its own.
+    #[test]
+    fn a_late_payer_gets_no_warning() {
+        // Every other booking names its own month.
+        let own = |d: Date| match d.to_string().as_str() {
+            "2026-10-05" => "Miete September".to_string(),
+            "2026-11-05" => "Miete Oktober".to_string(),
+            _ => naming(0)(d),
+        };
+        let extra = [("2026-11-10", "Miete November")];
+        let txns = rent_txns(5, &["2026-09"], &extra, &own, ON);
+        let a = rent_answered(&txns, ON, &[]);
+        assert_info(
+            &a,
+            "the extra booking of 2026-11-10 is counted for it (a catch-up): if that was a double charge, 2026-09-05 is still open.",
+        );
+    }
+
+    /// A salary names the month before; the extra one names October.
+    #[test]
+    fn a_salary_in_arrears_gets_no_warning() {
+        for own in [&naming(-1) as &dyn Fn(Date) -> String, &plain] {
+            let extra = [("2026-10-06", "Miete Oktober")];
+            let mut txns = rent_txns(1, &["2026-11"], &extra, own, ON);
+            for t in &mut txns {
+                t.amount_minor = -t.amount_minor;
+            }
+            let a = rent_answered(&txns, ON, &[]);
+            assert_eq!(a.series[0].direction, Direction::Credit);
+            assert_info(&a, COUNTED);
         }
     }
 
     #[test]
-    fn a_reference_that_names_the_gap_confirms_the_allocation() {
-        let a = two_octobers("Miete November");
-        let list = open_payments(&a);
-        assert_eq!(list.len(), 1, "{list:#?}");
-        assert_eq!(list[0].severity, Severity::Info);
-        assert!(
-            list[0].message.ends_with(
-                "the extra booking of 2026-10-06 is counted for it (paid in advance; its reference names 2026-11): if that was a double charge, 2026-11-01 is still open."
-            ),
-            "{}",
-            list[0].message
-        );
-        assert!(!a.series[0].allocation[0].contradicted);
-        // It is preferred over the older gap: the extra names September.
-        let gaps = ["2026-08", "2026-09"];
-        let pays = |purpose: &str| {
-            let a = rent_with(&gaps, &[("2026-10-06", purpose)], &[], "2026-12-20");
-            assert_eq!(a.series[0].allocation.len(), 1);
-            a.series[0].allocation[0].pays
-        };
-        assert_eq!(pays("Miete"), date("2026-08-01"));
-        assert_eq!(pays("Miete September"), date("2026-09-01"));
-    }
-
-    #[test]
-    fn without_a_recognisable_period_the_allocation_reads_as_before() {
+    fn without_two_equal_names_the_allocation_reads_as_before() {
+        // The gap's month, no month at all, nothing recognisable.
         for purpose in [
+            "Miete November",
             "Miete",
             "Miete 06.10.2026",
             "Miete Okt",
-            "Miete Rechnung 10/2026",
+            "Rechnung 10/2026",
         ] {
-            let a = two_octobers(purpose);
-            let list = open_payments(&a);
-            assert_eq!(list.len(), 1, "{list:#?}");
-            assert_eq!(list[0].severity, Severity::Info);
-            assert!(
-                list[0].message.ends_with(
-                    "the extra booking of 2026-10-06 is counted for it (paid in advance): if that was a double charge, 2026-11-01 is still open."
-                ),
-                "{purpose}: {}",
-                list[0].message
-            );
+            let a = rent_answered(&two_octobers(purpose, ON), ON, &[]);
+            assert_info(&a, COUNTED);
         }
-        // Every purpose names the month after its own (rent paid ahead):
-        // the names say nothing about which slot is paid.
-        let ahead: Vec<(String, String)> = monthly(2025, 6, 1, 24)
-            .into_iter()
-            .map(|d| {
-                let next = Date::from_month_index(date(&d).month_index() + 1, 1);
-                (d, format!("Miete {:02}/{}", next.month(), next.year()))
-            })
-            .collect();
-        let own: Vec<(&str, &str)> = ahead
-            .iter()
-            .map(|(d, p)| (d.as_str(), p.as_str()))
-            .collect();
-        let a = rent_with(
-            &["2026-11"],
-            &[("2026-10-06", "Miete 10/2026")],
-            &own,
-            "2026-12-20",
-        );
-        assert_eq!(a.series[0].allocation[0].reference_names, None);
-        assert_eq!(open_payments(&a)[0].severity, Severity::Info);
+        // A month that stands in every purpose is part of the contract.
+        for purpose in ["Mietvertrag 05/2026", "Miete Objekt 05/2026"] {
+            let own = move |_: Date| purpose.to_string();
+            let a = rent_with(&["2026-11"], &[("2026-10-06", purpose)], &own, ON);
+            assert_info(&a, COUNTED);
+        }
+        // Another amount beside it is not the same payment twice.
+        let mut txns = two_octobers("Miete Oktober", ON);
+        let mut costs = txns[0].clone();
+        costs.id = "nebenkosten".into();
+        costs.booking_date = date("2026-10-02");
+        costs.amount_minor = -4_500;
+        costs.purpose = Some("Miete Oktober".into());
+        for t in &mut txns {
+            if t.booking_date == date("2026-10-01") {
+                t.purpose = Some("Miete".into());
+            }
+        }
+        txns.push(costs);
+        txns.sort_by_key(|t| t.booking_date);
+        assert_info(&rent_answered(&txns, ON, &[]), COUNTED);
     }
 
-    /// September paid late on 1 October, October on the 6th: the first
-    /// booking is the extra one, and October is paid by the second.
+    /// September is empty; two bookings name October, two of November name
+    /// nothing. The extra nothing speaks against pays September, and
+    /// October is the duplicate.
     #[test]
-    fn the_booking_that_names_its_own_month_pays_it() {
+    fn an_extra_without_a_doubt_is_counted_first() {
         let a = rent_with(
             &["2026-09"],
-            &[("2026-10-06", "Miete Oktober")],
-            &[("2026-10-01", "Miete September")],
-            "2026-12-20",
+            &[("2026-10-06", "Miete Oktober"), ("2026-11-05", "Miete")],
+            &but(&[("2026-10-01", "Miete Oktober")]),
+            ON,
         );
-        let list = open_payments(&a);
-        assert_eq!(list.len(), 1, "{list:#?}");
-        assert_eq!(list[0].severity, Severity::Info);
-        let j = &a.series[0];
-        assert_eq!(j.allocation[0].booked_on, date("2026-10-01"));
-        assert_eq!(j.allocation[0].pays, date("2026-09-01"));
-        let october = j.payment(date("2026-10-01")).unwrap();
-        assert_eq!(october.state, PaymentState::Paid);
-        assert!(october.booking.is_some());
-        assert_ne!(october.booking.as_ref(), Some(&j.allocation[0].booking));
-    }
-
-    /// The person's answers and the window of an unpaid gap apply.
-    #[test]
-    fn a_contradicted_allocation_can_be_answered() {
-        let on = "2026-12-20";
-        let txns = |purpose: &str| {
-            rent_txns(
-                &["2026-11"],
-                &[("2026-10-06", purpose)],
-                &[("2026-10-01", "Miete Oktober")],
-                on,
-            )
-        };
-        let doubt = txns("Miete Oktober");
-        let f = open_payments(&rent_answered(&doubt, on, &[]))[0].clone();
-        let answer =
-            |f: &Finding, st| Answer::to(f, st, Some("pays November"), "2026-12-20T09:00:00Z");
-        for st in [FindingState::Seen, FindingState::Explained] {
-            let a = rent_answered(&doubt, on, &[answer(&f, st)]);
-            let list = open_payments(&a);
-            assert_eq!(list.len(), 1, "{list:#?}");
-            assert_eq!(list[0].state, st);
-            assert!(!list[0].is_new());
-        }
-        // November is not owed: the extra is a double charge.
-        let a = rent_answered(&doubt, on, &[answer(&f, FindingState::SkipOnce)]);
-        let list = open_payments(&a);
-        assert_eq!(list.len(), 1, "{list:#?}");
-        assert_eq!(list[0].kind, FindingKind::DuplicatePayment);
-        // An answer to the info line without a reference has the same id;
-        // the doubt is more severe, so it opens again.
-        let info = open_payments(&rent_answered(&txns("Miete"), on, &[]))[0].clone();
-        let a = rent_answered(&doubt, on, &[answer(&info, FindingState::Explained)]);
-        assert!(open_payments(&a)[0].is_new());
-        // Long after payments resumed it still needs the person, where an
-        // allocation nothing speaks against is settled.
-        let late = "2027-04-20";
-        for (purpose, historic) in [("Miete Oktober", false), ("Miete", true)] {
-            let a = rent_with(
-                &["2026-11"],
-                &[("2026-10-06", purpose)],
-                &[("2026-10-01", "Miete Oktober")],
-                late,
-            );
-            let f = open_payments(&a)[0];
-            assert_eq!(f.historic, historic, "{f:#?}");
-            assert_eq!(f.is_new(), !historic, "{f:#?}");
-            let severity = if historic {
-                Severity::Info
-            } else {
-                Severity::Warning
-            };
-            assert_eq!(f.severity, severity);
-        }
-    }
-
-    /// A plain gap and an older contradicted one: the newest counts both
-    /// kinds apart.
-    #[test]
-    fn the_newest_gap_names_an_older_contradicted_one() {
-        let a = rent_with(
-            &["2026-05", "2026-11"],
-            &[("2026-04-06", "Miete April")],
-            &[],
-            "2026-12-20",
-        );
+        let x = &a.series[0].allocation;
+        assert_eq!(x.len(), 1);
+        assert_eq!(x[0].booked_on, date("2026-11-05"));
+        assert_eq!(x[0].pays, date("2026-09-01"));
         let list = open_payments(&a);
         assert_eq!(list.len(), 2, "{list:#?}");
-        let newest = list.iter().find(|f| !f.historic).unwrap();
-        assert_eq!(newest.expected_date, Some(date("2026-11-01")));
-        assert!(
-            newest.message.contains(
-                " 1 earlier gap of this series may be paid by an extra booking, but its reference names another month."
-            ),
-            "{}",
-            newest.message
-        );
+        let dup = list
+            .iter()
+            .find(|f| f.kind == FindingKind::DuplicatePayment)
+            .unwrap();
+        assert_eq!(dup.dates, [date("2026-10-01"), date("2026-10-06")]);
+        let gap = list
+            .iter()
+            .find(|f| f.kind == FindingKind::MissingPayment)
+            .unwrap();
+        assert_eq!(gap.severity, Severity::Info);
+    }
+
+    /// The person's answers apply, and past its window the finding is
+    /// settled like the info line.
+    #[test]
+    fn a_doubted_allocation_can_be_answered_and_ends_like_the_info_line() {
+        let doubt = two_octobers("Miete Oktober", ON);
+        let f = only_one(&rent_answered(&doubt, ON, &[]));
+        let answer = |f: &Finding, st| {
+            [Answer::to(
+                f,
+                st,
+                Some("pays November"),
+                "2026-12-20T09:00:00Z",
+            )]
+        };
+        for st in [FindingState::Seen, FindingState::Explained] {
+            let g = only_one(&rent_answered(&doubt, ON, &answer(&f, st)));
+            assert_eq!(g.state, st);
+            assert!(!g.is_new());
+        }
+        // November is not owed: the extra is a double payment.
+        let a = rent_answered(&doubt, ON, &answer(&f, FindingState::SkipOnce));
+        assert_eq!(only_one(&a).kind, FindingKind::DuplicatePayment);
+        // What the message says about not_applicable.
+        let a = rent_answered(&doubt, ON, &answer(&f, FindingState::NotApplicable));
+        let next = a.series[0].next().unwrap();
+        assert_eq!(next.state, PaymentState::NotExpected);
+        // The same id as the info line; the doubt is more severe, so an
+        // answer to that opens again.
+        let info = only_one(&rent_answered(&two_octobers("Miete", ON), ON, &[]));
+        let a = rent_answered(&doubt, ON, &answer(&info, FindingState::Explained));
+        assert!(only_one(&a).is_new());
+        let late = "2027-04-20";
+        for purpose in ["Miete Oktober", "Miete"] {
+            let f = only_one(&rent_answered(&two_octobers(purpose, late), late, &[]));
+            assert!(f.historic);
+            assert_eq!(f.severity, Severity::Info);
+            assert_eq!(f.state, FindingState::ResolvedByEvidence);
+            assert!(f.evidence.is_some());
+        }
     }
 
     #[test]

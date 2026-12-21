@@ -26,45 +26,31 @@ const LEGAL_FORMS: &[&str] = &[
     "bv",
 ];
 
-/// Month names (German and English, full and short) dropped from purposes,
-/// so that "Miete Oktober" and "Miete November" share one shape.
-const MONTHS: &[&str] = &[
-    "januar",
-    "january",
-    "jan",
-    "februar",
-    "february",
-    "feb",
-    "maerz",
-    "march",
-    "mar",
-    "mrz",
-    "april",
-    "apr",
-    "mai",
-    "may",
-    "juni",
-    "june",
-    "jun",
-    "juli",
-    "july",
-    "jul",
-    "august",
-    "aug",
-    "september",
-    "sept",
-    "sep",
-    "oktober",
-    "october",
-    "okt",
-    "oct",
-    "november",
-    "nov",
-    "dezember",
-    "december",
-    "dez",
-    "dec",
+/// Month names (German and English, full and short, folded) by month, from
+/// January. Dropped from purposes, so that "Miete Oktober" and "Miete
+/// November" share one shape; read as a period by [`crate::period`].
+const MONTHS: [&[&str]; 12] = [
+    &["januar", "january", "jan"],
+    &["februar", "february", "feb"],
+    &["maerz", "march", "mar", "mrz"],
+    &["april", "apr"],
+    &["mai", "may"],
+    &["juni", "june", "jun"],
+    &["juli", "july", "jul"],
+    &["august", "aug"],
+    &["september", "sept", "sep"],
+    &["oktober", "october", "okt", "oct"],
+    &["november", "nov"],
+    &["dezember", "december", "dez", "dec"],
 ];
+
+/// The month (1 to 12) a folded word names.
+pub(crate) fn month_number(word: &str) -> Option<i64> {
+    (1..)
+        .zip(MONTHS)
+        .find(|(_, m)| m.contains(&word))
+        .map(|(n, _)| n)
+}
 
 /// Lowercase, fold German umlauts and sharp s, and turn everything that is
 /// not a letter or digit into a space.
@@ -149,7 +135,7 @@ pub(crate) fn purpose_shape(purpose: &str) -> String {
         .split_whitespace()
         .filter(|t| t.chars().count() > 1)
         .filter(|t| !t.chars().any(|c| c.is_ascii_digit()))
-        .filter(|t| !MONTHS.contains(t))
+        .filter(|t| month_number(t).is_none())
         .collect::<Vec<_>>()
         .join(" ")
 }
@@ -230,6 +216,14 @@ mod tests {
     fn payee_falls_back_when_everything_is_dropped() {
         assert_eq!(normalize_payee("GmbH"), "gmbh");
         assert_eq!(normalize_payee("  "), "");
+    }
+
+    #[test]
+    fn month_names_give_their_number() {
+        assert_eq!(month_number("januar"), Some(1));
+        assert_eq!(month_number("maerz"), Some(3));
+        assert_eq!(month_number("dec"), Some(12));
+        assert_eq!(month_number("miete"), None);
     }
 
     #[test]

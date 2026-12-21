@@ -22,17 +22,11 @@
 //!
 //! An account closed before a payment's date is not asked to cover it.
 //!
-//! **Allocation.** Every empty slot between a series' first and latest
-//! booking may be paid by an extra booking of the series (a second booking
-//! of about the same amount in one slot): a catch-up in one of the next two
-//! slots, or a payment in advance in the slot before. Slots and extras are
-//! matched together so that as many slots as possible are paid, each extra
-//! paying at most one (see `allocation.rs`). A slot paid this way is `paid`
-//! by that booking; the gap finding is `resolved_by_evidence` naming it, and
-//! the extra is not a duplicate. Only extras that pay no slot are
-//! duplicates. When the purpose of the extra names another month than the
-//! slot's, the allocation is a guess ([`Allocated::contradicted`]) and the
-//! gap finding stays a warning that asks the person.
+//! **Allocation.** An empty slot between a series' first and latest booking
+//! may be paid by an extra booking of the series (the rules are in
+//! `allocation.rs`). It is then `paid` by that booking, with a note that says
+//! so and any doubt about it; the gap finding names the booking, and the
+//! extra is not a duplicate. Only extras that pay no slot are duplicates.
 //!
 //! The [`Assessment`] holds the series with their expected payments, the
 //! coverage behind each, the allocation and how far each account's data
@@ -163,13 +157,19 @@ pub struct Allocated {
     pub pays: Date,
     /// A catch-up (after the slot); else a payment in advance.
     pub catch_up: bool,
-    /// The month its purpose names (`YYYY-MM`), when it reliably names one.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub reference_names: Option<String>,
-    /// The month named is not the slot's: the allocation is a guess, which
-    /// the gap finding asks the person about.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub contradicted: bool,
+    /// Why it may not pay that slot; the payment's note says it too.
+    #[serde(skip)]
+    pub(crate) doubt: Option<Doubt>,
+}
+
+/// Another booking in the slot of an extra one names the same month: the two
+/// may be one payment made twice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Doubt {
+    /// The month both name, `YYYY-MM`.
+    pub(crate) month: String,
+    /// The date of the other booking.
+    pub(crate) other: Date,
 }
 
 /// One obligation series as assessed.
@@ -403,16 +403,8 @@ impl Judge<'_> {
                 .occurrences
                 .iter()
                 .filter(|o| o.slot == k)
-                // The primary, unless it pays another slot itself.
-                .filter(|o| {
-                    !allocation
-                        .iter()
-                        .any(|(_, a)| a.booking == o.transaction_id)
-                })
-                .min_by_key(|o| {
-                    let off = (o.amount_minor - s.typical_amount_minor).saturating_abs();
-                    (!o.primary, off)
-                });
+                .find(|o| o.primary)
+                .or_else(|| s.occurrences.iter().find(|o| o.slot == k));
             let p = if let Some(o) = in_slot {
                 paid(slot_expected(s, k), k, &o.transaction_id, None)
             } else if let Some((_, a)) = allocation.iter().find(|(j, _)| *j == k) {
@@ -421,20 +413,14 @@ impl Judge<'_> {
                 } else {
                     "in advance"
                 };
-                paid(
-                    slot_expected(s, k),
-                    k,
-                    &a.booking,
-                    Some(
-                        match a.reference_names.as_ref().filter(|_| a.contradicted) {
-                            None => format!("by the extra booking on {} ({how})", a.booked_on),
-                            Some(named) => format!(
-                                "by the extra booking on {} ({how}), which is not certain: its reference names {named}",
-                                a.booked_on
-                            ),
-                        },
-                    ),
-                )
+                let mut note = format!("by the extra booking on {} ({how})", a.booked_on);
+                if let Some(d) = &a.doubt {
+                    note.push_str(&format!(
+                        ", which is not certain: two bookings name {}",
+                        d.month
+                    ));
+                }
+                paid(slot_expected(s, k), k, &a.booking, Some(note))
             } else {
                 self.absence(s, k, &refs)
             };
