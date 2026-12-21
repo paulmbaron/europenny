@@ -86,7 +86,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "subject": {"type": "string", "maxLength": 120, "description": "For a fact: the subject key of the sheets."},
                             "key": {"type": "string", "maxLength": 120, "description": "For a fact: the fact key."},
                             "value": {"type": ["string", "integer", "boolean"], "description": "For a fact: the value; a decimal as text, for example \"512.40\"."},
-                            "unit": {"type": "string", "maxLength": 20, "description": "For a fact: the unit, for example EUR."}
+                            "unit": {"type": "string", "maxLength": 20, "description": "For a fact: the unit, for example EUR."},
+                            "replaces": {"type": "string", "maxLength": 20, "description": "The id of a record of the same area this one replaces whatever its topic (from current topics in the digest)."}
                         }
                     }},
                     "log": {"type": "array", "maxItems": 20, "items": {

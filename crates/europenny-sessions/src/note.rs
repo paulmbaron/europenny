@@ -37,8 +37,8 @@ use crate::queue::{
     noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
 };
 use crate::record::{
-    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, parse, record_id, render, settle,
-    version_id,
+    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_topics, parse, record_id,
+    render, settle, version_id,
 };
 use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
 
@@ -84,6 +84,10 @@ pub struct ResolutionDraft {
     pub value: Option<Scalar>,
     #[serde(default)]
     pub unit: Option<String>,
+    /// The id of a record of the same area this one replaces whatever its
+    /// topic: the same decision recorded under another topic name.
+    #[serde(default)]
+    pub replaces: Option<String>,
 }
 
 /// One log entry of a draft.
@@ -225,6 +229,10 @@ pub struct NoteOutcome {
     /// Notes on the projects: siblings, nested paths, what was not taken.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub project_notes: Vec<String>,
+    /// The current topics of every area the note wrote to, one line per
+    /// area, and a line for each topic it opened beside current ones.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub topics: Vec<String>,
 }
 
 impl NoteOutcome {
@@ -266,6 +274,9 @@ impl NoteOutcome {
         }
         for p in &self.created_projects {
             let _ = writeln!(s, "{}", tell_line(p));
+        }
+        for l in &self.topics {
+            let _ = writeln!(s, "{}", europenny_facts::one_line(l));
         }
         s
     }
@@ -766,6 +777,82 @@ pub(crate) fn version_of(all: &[Record], new: &mut Record) {
     new.id = version_id(&new.session, new.position, &new.topic, &new.quote);
 }
 
+/// Why a resolution's `replaces` cannot stand: it names no record, or one
+/// of another area. A pure decision on the records.
+pub(crate) fn replaces_problem(all: &[Record], id: &str, area: &str) -> Option<String> {
+    match all.iter().find(|r| r.id == id.trim()) {
+        None => Some(format!(
+            "replaces names no record {}; the current topics in session_digest and the decisions listing give the ids",
+            europenny_facts::one_line(id)
+        )),
+        Some(r) if r.area != area => Some(format!(
+            "replaces names {} of another area ({}); a record replaces only one of its own area ({area})",
+            r.id, r.area
+        )),
+        Some(_) => None,
+    }
+}
+
+/// What a note's answer says about topics: for each topic it opened in an
+/// area that had current topics before (`before`), one line naming them;
+/// then, per area it wrote to, the current topics now. No likeness is
+/// guessed and nothing is merged: the reading session decides, and a
+/// later note names the record it replaces in `replaces`. A pure function.
+pub(crate) fn topic_lines(
+    before: &BTreeMap<String, Record>,
+    all: &[Record],
+    new_ids: &BTreeSet<String>,
+    stated_now: &BTreeSet<String>,
+) -> Vec<String> {
+    let earlier: Vec<Record> = before.values().cloned().collect();
+    let shown = |ts: &[(String, String)]| {
+        let mut l: Vec<String> = ts
+            .iter()
+            .take(crate::record::TOPICS_SHOWN)
+            .map(|(t, id)| format!("{t} ({id})"))
+            .collect();
+        if ts.len() > crate::record::TOPICS_SHOWN {
+            l.push(format!(
+                "and {} more",
+                ts.len() - crate::record::TOPICS_SHOWN
+            ));
+        }
+        l.join(", ")
+    };
+    let mut out = Vec::new();
+    let mut opened = BTreeSet::new();
+    for r in all.iter().filter(|r| new_ids.contains(&r.id)) {
+        if earlier
+            .iter()
+            .any(|b| b.area == r.area && b.topic == r.topic)
+            || !opened.insert((r.area.clone(), r.topic.clone()))
+        {
+            continue;
+        }
+        let beside = current_topics(&earlier, &r.area);
+        if !beside.is_empty() {
+            out.push(format!(
+                "new topic {} in {} beside its current topics {}: if it is one of them under another name, ask the person and note it again naming that id in `replaces`",
+                r.topic,
+                r.area,
+                shown(&beside)
+            ));
+        }
+    }
+    let areas: BTreeSet<&str> = all
+        .iter()
+        .filter(|r| stated_now.contains(&r.id))
+        .map(|r| r.area.as_str())
+        .collect();
+    for a in areas {
+        let ts = current_topics(all, a);
+        if !ts.is_empty() {
+            out.push(format!("current topics in {a}: {}", shown(&ts)));
+        }
+    }
+    out
+}
+
 /// An unattended run does not replace what counts: a new record (in
 /// `new_ids`) that would supersede a record current `before` (same topic,
 /// or named in `replaces`) waits for the person instead, with why, and the
@@ -959,6 +1046,7 @@ pub fn note_session(
             created_projects: Vec::new(),
             not_created: Vec::new(),
             project_notes: Vec::new(),
+            topics: Vec::new(),
         });
     }
     // The range this note covers: after what earlier notes read, up to
@@ -1235,6 +1323,9 @@ pub fn note_session(
             };
             reasons.extend(why);
         }
+        if let Some(x) = &r.replaces {
+            problems.extend(replaces_problem(&all, x, &r.area).map(|e| format!("{at}: {e}")));
+        }
         records.push(Record {
             id: record_id(&d.session, r.position, &r.topic),
             area: r.area.clone(),
@@ -1262,7 +1353,7 @@ pub fn note_session(
             key: r.key.clone(),
             value,
             unit: r.unit.clone(),
-            replaces: None,
+            replaces: r.replaces.clone(),
             superseded_by: None,
         });
     }
@@ -1342,6 +1433,7 @@ pub fn note_session(
         hold_unattended_replacements(&before, &mut all, &new_ids);
     }
     let cs = changes(&before, &all, &new_ids, by);
+    let topics = topic_lines(&before, &all, &new_ids, &stated_now);
     // The earlier messages this note added a record for: a record of this
     // session that it stored now, or that the block it replaces added (the
     // same note sent again). A statement found in another session's record
@@ -1621,6 +1713,7 @@ pub fn note_session(
         created_projects,
         not_created: not_created_lines,
         project_notes,
+        topics,
     })
 }
 

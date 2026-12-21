@@ -277,6 +277,60 @@ pub fn named_replacements(records: &[Record]) -> BTreeMap<String, String> {
     out
 }
 
+/// The topics of `area` with a current record, each with that record's id,
+/// sorted by topic. A pure function.
+pub fn current_topics(records: &[Record], area: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = records
+        .iter()
+        .filter(|r| r.area == area && r.state == RecordState::Current)
+        .map(|r| (r.topic.clone(), r.id.clone()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// How many topics [`topics_line`] names before it counts the rest.
+pub const TOPICS_SHOWN: usize = 40;
+
+/// The current topics of `areas` on one line: `area: topic (id), ...` per
+/// area, areas apart by `; `, at most [`TOPICS_SHOWN`] topics and then how
+/// many more. `None` when none of the areas has one. A pure function.
+pub fn topics_line(
+    records: &[Record],
+    areas: &std::collections::BTreeSet<String>,
+) -> Option<String> {
+    let mut shown = 0usize;
+    let mut more = 0usize;
+    let mut parts = Vec::new();
+    for a in areas {
+        let ts = current_topics(records, a);
+        if ts.is_empty() {
+            continue;
+        }
+        let room = TOPICS_SHOWN.saturating_sub(shown);
+        more += ts.len().saturating_sub(room);
+        let named: Vec<String> = ts
+            .iter()
+            .take(room)
+            .map(|(t, id)| format!("{t} ({id})"))
+            .collect();
+        shown += named.len();
+        if !named.is_empty() {
+            parts.push(format!("{a}: {}", named.join(", ")));
+        }
+    }
+    if parts.is_empty() && more == 0 {
+        return None;
+    }
+    let mut s = parts.join("; ");
+    if more > 0 {
+        s.push_str(&format!(
+            "; and {more} more (the decisions listing names them)"
+        ));
+    }
+    Some(s)
+}
+
 /// Work out every record's state from all records: per (area, topic) the
 /// latest record that counts is current, the others that count are
 /// superseded; a record another one replaces by name (`replaces`, see

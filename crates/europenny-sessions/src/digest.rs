@@ -362,6 +362,20 @@ pub fn session_digest(
             (all.swap_remove(page - 1), page, pages, None)
         }
     };
+    // The topics that count, per area: a decision taken again under another
+    // topic name names the one it replaces instead of standing beside it.
+    match crate::note::read_records(data_dir) {
+        Ok(rs) => {
+            let areas: std::collections::BTreeSet<String> =
+                rs.iter().map(|r| r.area.clone()).collect();
+            if let Some(l) = crate::record::topics_line(&rs, &areas) {
+                notes.push(format!(
+                    "current topics (a resolution that decides one of them again under another topic name names its id in `replaces`): {l}"
+                ));
+            }
+        }
+        Err(err) => notes.push(format!("the decision records could not be read: {err}")),
+    }
     Ok(SessionDigest {
         session: e.session_id.clone(),
         state: e.state,

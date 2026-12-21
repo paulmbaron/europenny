@@ -240,6 +240,145 @@ fn an_unattended_note_on_a_new_topic_is_applied() {
     assert_eq!(w.get(BERLIN).state, RecordState::Current);
 }
 
+/// Fault F: the topics of an area are named to the reading session, a
+/// resolution may name the record it replaces whatever its topic, and a new
+/// topic beside current ones is said.
+#[test]
+fn a_decision_under_another_topic_name_is_replaced_by_name() {
+    let w = World::new();
+    let berlin = "I will only consider jobs in Berlin.";
+    let hamburg = "I will only consider jobs in Hamburg.";
+    w.chat(
+        "s-one",
+        &[
+            typed(berlin, &day(10, 9)),
+            reply("Noted.", &day(10, 9), None),
+        ],
+    );
+    w.decide("s-one", "general", "job-location", berlin, 1, By::Full)
+        .unwrap();
+    w.chat(
+        "s-two",
+        &[
+            typed(hamburg, &day(11, 9)),
+            reply("Noted.", &day(11, 9), None),
+        ],
+    );
+    // The digest names the current topics of the areas.
+    let text = w.digest("s-two").render_text();
+    assert!(text.contains("current topics"), "{text}");
+    assert!(text.contains("general: job-location"), "{text}");
+    let out = w
+        .decide("s-two", "general", "relocation", hamburg, 1, By::Full)
+        .unwrap();
+    let said = out.render_text();
+    assert!(
+        said.contains("new topic relocation in general") && said.contains("job-location"),
+        "{said}"
+    );
+    let first_hamburg = w.get(hamburg);
+    // A third session reuses the first topic and names the record it
+    // replaces under the other one.
+    w.chat(
+        "s-three",
+        &[
+            typed(hamburg, &day(12, 9)),
+            reply("Noted.", &day(12, 9), None),
+        ],
+    );
+    let stamp = w.digest("s-three").stamp;
+    let refused = w
+        .note(
+            json!({"session": "s-three", "stamp": stamp,
+                "resolutions": [{"area": "wohnen", "kind": "decision", "topic": "job-location",
+                    "text": "Hamburg only.", "quote": hamburg, "position": 1, "replaces": first_hamburg.id}]}),
+            By::Full,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("another area"), "{refused}");
+    let refused = w
+        .note(
+            json!({"session": "s-three", "stamp": stamp,
+                "resolutions": [{"area": "general", "kind": "decision", "topic": "job-location",
+                    "text": "Hamburg only.", "quote": hamburg, "position": 1, "replaces": "d-0000000000"}]}),
+            By::Full,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(refused.contains("no record d-0000000000"), "{refused}");
+    let out = w
+        .note(
+            json!({"session": "s-three", "stamp": stamp,
+                "resolutions": [{"area": "general", "kind": "decision", "topic": "job-location",
+                    "text": "Hamburg only.", "quote": hamburg, "position": 1, "replaces": first_hamburg.id}]}),
+            By::Full,
+        )
+        .unwrap();
+    let current = w.current("general");
+    assert_eq!(current.len(), 1, "{current:#?}");
+    assert_eq!(current[0].session, "s-three");
+    let old = w
+        .records()
+        .into_iter()
+        .find(|r| r.id == first_hamburg.id)
+        .unwrap();
+    assert_eq!(old.state, RecordState::Superseded);
+    assert_eq!(old.superseded_by.as_deref(), Some(current[0].id.as_str()));
+    assert_eq!(
+        current[0].replaces.as_deref(),
+        Some(first_hamburg.id.as_str())
+    );
+    assert!(
+        out.changes
+            .iter()
+            .any(|c| c.what == "superseded" && c.id == first_hamburg.id),
+        "{out:#?}"
+    );
+    // The answer names the topics of the area it wrote to.
+    assert!(
+        out.render_text().contains("current topics in general"),
+        "{}",
+        out.render_text()
+    );
+}
+
+/// Fault F with fault D: an unattended note that names a current record to
+/// replace waits for the person.
+#[test]
+fn an_unattended_replacement_by_name_waits_for_the_person() {
+    let w = World::new();
+    let berlin = "I will only consider jobs in Berlin.";
+    let hamburg = "I will only consider jobs in Hamburg.";
+    w.chat(
+        "s-one",
+        &[
+            typed(berlin, &day(10, 9)),
+            reply("Noted.", &day(10, 9), None),
+        ],
+    );
+    w.decide("s-one", "general", "job-location", berlin, 1, By::Full)
+        .unwrap();
+    let first = w.get(berlin);
+    w.chat(
+        "s-two",
+        &[
+            typed(hamburg, &day(11, 9)),
+            reply("Noted.", &day(11, 9), None),
+        ],
+    );
+    let stamp = w.digest("s-two").stamp;
+    w.note(
+        json!({"session": "s-two", "stamp": stamp,
+            "resolutions": [{"area": "general", "kind": "decision", "topic": "relocation",
+                "text": "Hamburg only.", "quote": hamburg, "position": 1, "replaces": first.id}]}),
+        By::Unattended,
+    )
+    .unwrap();
+    assert_eq!(w.get(hamburg).state, RecordState::Proposed);
+    assert_eq!(w.get(berlin).state, RecordState::Current);
+}
+
 /// The order of settling: a replacement by name takes effect only for a
 /// record that counts and is not stated after its replacer. A pure
 /// decision on the records.
@@ -284,4 +423,35 @@ fn a_named_replacement_is_settled_like_a_same_topic_one() {
         get(&rs, &old.id).superseded_by.as_deref(),
         Some(v2.id.as_str())
     );
+}
+
+/// The topics line names the current topics per area with their ids, and
+/// counts what lies beyond its bound. A pure function.
+#[test]
+fn the_topics_line_names_current_topics_with_ids() {
+    use crate::record::tests::rec;
+    let mut rs: Vec<Record> = (0..45)
+        .map(|i| {
+            rec(
+                "s1",
+                "2026-12-01T10:00:00.000Z",
+                i + 1,
+                "general",
+                &format!("t-{i:02}"),
+            )
+        })
+        .collect();
+    rs.push(rec("s2", "2026-12-01T10:00:00.000Z", 1, "wohnen", "rent"));
+    settle(&mut rs);
+    assert_eq!(current_topics(&rs, "wohnen").len(), 1);
+    assert_eq!(current_topics(&rs, "general")[0].0, "t-00");
+    let one: std::collections::BTreeSet<String> = ["wohnen".to_string()].into();
+    let l = topics_line(&rs, &one).unwrap();
+    assert!(l.starts_with("wohnen: rent (d-"), "{l}");
+    let both: std::collections::BTreeSet<String> =
+        ["general".to_string(), "wohnen".to_string()].into();
+    let l = topics_line(&rs, &both).unwrap();
+    assert!(l.contains("and 6 more"), "{l}");
+    let none: std::collections::BTreeSet<String> = ["steuer".to_string()].into();
+    assert!(topics_line(&rs, &none).is_none());
 }
