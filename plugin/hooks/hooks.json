@@ -39,6 +39,13 @@
             "command": "europenny",
             "args": ["session", "mark", "--data", "${user_config.data_dir}"],
             "timeout": 10
+          },
+          {
+            "type": "command",
+            "command": "europenny",
+            "args": ["session", "sweep", "--data", "${user_config.data_dir}", "--quiet"],
+            "async": true,
+            "timeout": 120
           }
         ]
       }

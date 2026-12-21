@@ -29,7 +29,7 @@ archive = false
 
 ## What then happens on its own
 - **Each chat registers itself.** At its start a hook runs `europenny session mark`. The chat learns its session id and a short brief: the areas and the number of subjects europenny holds, the active projects, how many chats are not yet read and where the bank data ends. Counts and names only: deadlines, findings and follow-ups of an area are asked from the tools when the chat is about that area. A chat that cannot be registered says so in that first line, with the reason and the one thing that fixes it.
-- **The chat archive fills.** A quiet background sweep at each start folds the registrations into the queue, finds chats no hook reported and keeps the copy described above.
+- **The chat archive fills.** A quiet background sweep at each start and at each end folds the registrations into the queue, finds chats no hook reported and keeps the copy described above; the end sweep leaves the next chat a brief that is up to date.
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped.
 - **Past chats are not read.** From a learned folder europenny takes the chats from the moment it learned it on, not the ones from before the install.
@@ -81,7 +81,8 @@ and add the hooks to `~/.claude/settings.json`, with the absolute path of your d
       { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 }
     ] }],
     "SessionEnd": [{ "hooks": [
-      { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 }
+      { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 },
+      { "type": "command", "command": "europenny", "args": ["session", "sweep", "--data", "<folder>", "--quiet"], "async": true, "timeout": 120 }
     ] }]
   }
 }

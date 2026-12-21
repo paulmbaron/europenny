@@ -119,6 +119,7 @@ fn every_hook_runs_a_command_this_binary_has_in_exec_form() {
         "SessionStart sweep",
         "PreCompact mark",
         "SessionEnd mark",
+        "SessionEnd sweep",
     ]
     .into_iter()
     .map(String::from)
