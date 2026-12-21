@@ -211,6 +211,14 @@ fn a_digest_of_an_older_session_by_id_reads_nothing_before_the_boundary() {
 #[test]
 fn configured_roots_still_take_everything() {
     let w = Learned::new();
+    // Another chat registered and read under the learned root first: its
+    // boundary is stamped, and naming the root afterwards has it read whole.
+    let early = w.transcript("p-old", "s-early", &resumed_lines());
+    w.mark("s-early", &early);
+    sweep(&w.data, "2026-12-16T12:00:30.000Z", false).unwrap();
+    assert_eq!(w.digest("s-early").typed, 1);
+    let stamped = w.entry("s-early").read_from;
+    assert!(stamped.is_some_and(|r| r.since().is_some()));
     let p = w.transcript("p-old", "s-old", &resumed_lines());
     std::fs::write(
         w.data.join("_europenny/europenny.toml"),
@@ -228,6 +236,7 @@ fn configured_roots_still_take_everything() {
     assert!(!d.render_text().contains("earlier typed message"));
     let out = w.note("s-old", &d.stamp, OLD_WORDS, 1).unwrap();
     assert_eq!(out.changes[0].what, "recorded");
+    assert_eq!(w.digest("s-early").typed, 2);
 }
 
 #[test]

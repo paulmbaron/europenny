@@ -1556,6 +1556,14 @@ pub fn entry_read_from(
     e: &QueueEntry,
     cfg: Result<&SessionsConfig, &str>,
 ) -> Result<ReadFrom, String> {
+    // A root the person configured takes everything below it: that is how
+    // they ask for the past chats, also of a chat stamped before.
+    if let Ok(c) = cfg
+        && !c.learned
+        && below_root(&e.transcript, &c.roots)
+    {
+        return Ok(ReadFrom::Whole);
+    }
     if let Some(r) = &e.read_from {
         return Ok(r.clone());
     }
