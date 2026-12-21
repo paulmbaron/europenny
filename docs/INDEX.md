@@ -124,7 +124,7 @@ What the first user has must be what the next user gets from the repository alon
 
 - **Server instructions.** The `instructions` text every MCP client receives (`INSTRUCTIONS` in `crates/europenny-mcp/src/tools.rs`) says what the data is, to answer from the tools instead of guessing, which tool to start with, that `[indexed: <file>]` marks an unchecked value and that `files` lists a folder's entries. The plan to name the topics, to say "ask europenny first, then open the file it points to" and to carry the index upkeep rule there is not done yet.
 - **Installation** is the binary on PATH plus the Claude Code plugin, which registers the server and brings the skill; `docs/SETUP.md` describes it. An earlier plan for a `europenny setup` command that writes the agent files into the data folder was dropped in favour of the plugin; there is no such command.
-- **The skill** (`skills/europenny/SKILL.md`) covers intake, the weekly check and the unattended inbox run; the index procedure comes from `index_guide`.
+- **The skill** (`plugin/skills/europenny/SKILL.md`) covers intake, the weekly check and the unattended inbox run; the index procedure comes from `index_guide`.
 
 ## Found in the same comparison
 Four faults in the tools, all fixed (checked against the code with I2):

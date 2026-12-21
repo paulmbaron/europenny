@@ -12,8 +12,8 @@ Everything below runs on the synthetic data in `fixtures/` (invented people, ban
 demo=$(mktemp -d)
 cp -r fixtures/. "$demo" && cd "$demo"
 rm -r data/defekt       # sheets broken on purpose for the tests
-europenny bank import bank/musterbank-west-2025-10-to-2026-08.csv --profile bank/profiles/musterbank-west.toml --db data/_europenny/europenny.db
-europenny bank import bank/musterbank-west-2026-07-to-2026-11.csv --profile bank/profiles/musterbank-west.toml --db data/_europenny/europenny.db
+europenny bank import bank/musterbank-west-2025-10-to-2026-08.csv --profile bank/profiles/musterbank-west.toml --data data
+europenny bank import bank/musterbank-west-2026-07-to-2026-11.csv --profile bank/profiles/musterbank-west.toml --data data
 ```
 
 Each import prints one report: rows read and refused, the overlap with what is stored (the second file repeats two months of the first; 38 rows are recognised as already stored) and how firm the coverage is.
@@ -21,7 +21,7 @@ Each import prints one report: rows read and refused, the overlap with what is s
 **A skipped payment and a trial that grew.**
 
 ```
-$ europenny bank findings --db data/_europenny/europenny.db --as-of 2026-12-01
+$ europenny bank findings --data data --as-of 2026-12-01
 Findings as of 2026-12-01: 4 (3 not shown: 3 in history; --all shows them)
 ...
 481325e5  WARNING  missing_payment   Vermietung Lindenhof GbR: the monthly payment expected around 2026-09-02 was never booked; payments resumed on 2026-10-02. Checked on account Girokonto: exported, not balance-proven.
@@ -84,8 +84,10 @@ The scope line is the point: a deadline list that does not say what it did not r
 
 ## Quickstart
 
-1. Put `europenny` on PATH: a release download, or `cargo install --git https://github.com/pmb0ss/europenny europenny-cli` (Rust 1.89 or newer).
-2. In Claude Code: `claude plugin marketplace add pmb0ss/europenny`, then `claude plugin install europenny@europenny`, and name your data folder.
+1. Put `europenny` on PATH: a release download, or `cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli` (Rust 1.89 or newer and a C compiler).
+2. In Claude Code: `claude plugin marketplace add pmb0ss/europenny`, then `claude plugin install europenny@europenny`, and name your data folder. A new folder is fine.
+
+From then on every chat registers itself and starts knowing what the record holds. europenny keeps a copy of what you type in Claude Code chats from that moment on, inside your data folder; `docs/SETUP.md` says how to turn that off and how to take the tool out again.
 
 Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
 
@@ -102,7 +104,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 
 - A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
 - A new sheet stays unreviewed until the person approves it.
-- The persona layer in `docs/PERSONA.md` is a design. None of it is built.
+- The persona layer in `docs/PERSONA.md` is a design. Of it only the start brief exists: each new chat is told what the record holds and what is behind, without amounts or deadlines.
 - One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).
 - Reading chats relies on the Claude Code transcript format, which is internal to the client and may change. A transcript the parser cannot read is reported, never skipped silently.
 
