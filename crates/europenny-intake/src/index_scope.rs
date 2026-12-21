@@ -393,6 +393,14 @@ impl IndexScope {
     }
 }
 
+/// True when a top-level folder named `name` can be an area: not empty,
+/// not hidden (`.`), not the tool's own folder or another `_` folder, not
+/// the inbox (`inbox_dir`, any case). A pure decision on the name; every
+/// list of areas shown to the person goes through it.
+pub fn is_area_name(name: &str, inbox_dir: &str) -> bool {
+    !name.is_empty() && !name.starts_with(['.', '_']) && !name.eq_ignore_ascii_case(inbox_dir)
+}
+
 /// Every top-level folder of the data folder that is not hidden (`.` or
 /// `_`), not the inbox and not a link.
 fn default_roots(data_dir: &Path, inbox_dir: &str) -> Result<Vec<String>, IntakeError> {
@@ -400,7 +408,7 @@ fn default_roots(data_dir: &Path, inbox_dir: &str) -> Result<Vec<String>, Intake
     for name in top_names(data_dir)? {
         let is_dir = std::fs::symlink_metadata(data_dir.join(&name))
             .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink() && !hidden_or_system(&m));
-        if is_dir && !name.starts_with(['.', '_']) && !name.eq_ignore_ascii_case(inbox_dir) {
+        if is_dir && is_area_name(&name, inbox_dir) {
             out.push(name);
         }
     }
@@ -1866,6 +1874,25 @@ impl IndexTodo {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_tool_folder_hidden_folders_and_the_inbox_are_no_areas() {
+        use super::is_area_name;
+        for name in [
+            "_europenny",
+            "_archive",
+            ".git",
+            ".hidden",
+            "",
+            "eingang",
+            "Eingang",
+        ] {
+            assert!(!is_area_name(name, "eingang"), "{name}");
+        }
+        for name in ["wohnen", "auto", "europenny", "eingang-alt"] {
+            assert!(is_area_name(name, "eingang"), "{name}");
+        }
+    }
+
     use super::*;
 
     fn scope() -> IndexScope {

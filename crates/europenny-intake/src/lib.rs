@@ -51,7 +51,7 @@ pub use inbox::{
 pub use index_scope::{
     Counts, Coverage, DEFAULT_TODO_LIMIT, EntryChecker, EntryState, FileStatus, Gap, IndexScope,
     IndexState, IndexTodo, OPEN_ITEMS, RootCounts, TodoFile, TodoGroup, TodoOptions, clutter_name,
-    coverage, coverage_fingerprint, index_todo, not_local,
+    coverage, coverage_fingerprint, index_todo, is_area_name, not_local,
 };
 pub use index_write::{
     EntryCheck, EntryWritten, INDEX_GUIDE, PruneReport, SourceStamp, check_entry, index_stat,

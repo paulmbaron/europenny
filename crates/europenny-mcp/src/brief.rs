@@ -233,7 +233,8 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         }
         Err(_) => held.incomplete = true,
     }
-    areas.retain(|a| !a.is_empty());
+    // The tool's own folder, hidden folders and the inbox are never areas.
+    areas.retain(|a| europenny_intake::is_area_name(a, &ctx.settings.inbox_dir));
     let projects: Vec<String> = match europenny_sessions::list_projects(data, false) {
         Ok(l) => l.projects.into_iter().map(|p| p.slug).collect(),
         Err(_) => {
@@ -666,6 +667,46 @@ mod tests {
         let args = serde_json::Map::new();
         let ov = crate::call_tool(&ctx, "overview", Some(&args)).text;
         assert!(!ov.contains("nothing is recorded"), "{ov}");
+    }
+
+    /// Index entries for files in the tool's own folder, a hidden folder
+    /// and the inbox: none of those is an area in the brief.
+    #[test]
+    fn the_tool_folder_and_the_inbox_are_never_areas() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("papers");
+        europenny_sessions::ensure_data_dir(&data).unwrap();
+        for path in [
+            "_europenny/OPEN-ITEMS.md",
+            ".notes/a.md",
+            "eingang/scan.pdf",
+            "wohnen/vertrag.md",
+        ] {
+            let entry = data.join("_europenny/index").join(format!("{path}.md"));
+            std::fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            std::fs::write(
+                &entry,
+                format!("---\npath: {path}\nkind: note\ntitle: A note\nsummary: Invented.\n---\n"),
+            )
+            .unwrap();
+        }
+        let cache = crate::BankCache::new();
+        let run = crate::ServerRun::new();
+        let settings = crate::Settings::new(&data);
+        let ctx = ctx_of(&settings, &cache, &run);
+        let roots: Vec<String> = ctx
+            .index()
+            .unwrap()
+            .entries()
+            .iter()
+            .map(|e| e.root().to_string())
+            .collect();
+        assert!(roots.iter().any(|r| r == "_europenny"), "{roots:?}");
+        assert!(roots.iter().any(|r| r == "eingang"), "{roots:?}");
+        let f = brief_facts(&ctx).unwrap();
+        assert_eq!(f.areas, ["wohnen"], "{f:?}");
+        let text = start_brief(&ctx, false).unwrap();
+        assert!(text.contains("in 1 area (wohnen)"), "{text}");
     }
 
     #[test]
