@@ -1,6 +1,6 @@
 # europenny
 
-Your AI assistant reads your paperwork. europenny makes sure what it writes down holds up.
+Your AI assistant reads your paperwork. europenny checks what it writes down, files it with its source and says when two records disagree.
 
 A local MCP server and CLI in Rust, with no network access and no model inside. It keeps one person's contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is, and their bank bookings in a local SQLite store. The assistant reads the documents; europenny checks each draft against the person's other documents and the bank, binds it to the hashed originals, files it all or nothing, and answers "not covered" instead of "nothing found" when it cannot see.
 

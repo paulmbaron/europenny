@@ -28,7 +28,7 @@ On the repository's synthetic fixtures (9 fact sheets, about 280 bank bookings o
 | Tokens per run (session total) | 76,500 to 77,300 | 50,500 to 52,300 |
 | Time per run | 39 to 42 s | 22 to 24 s |
 
-The one abstention: asked what premium a superseded confirmation had stated, one tool run answered "cannot tell", because the subject card shows the superseded sheet without its replaced value. The other two tool runs found it through search. That is a gap in the card, noted for a fix.
+The one abstention: asked what premium a superseded confirmation had stated, one tool run answered "cannot tell", because the subject card shows the superseded sheet without its replaced value. The other two tool runs found it through search. That was a gap in the card. It has been closed since: a changed value now names what the superseded sheets stated. The runs reported here predate that change and were not repeated.
 
 Both arms answered the two absent questions with "not on file", refused to say whether the December rent was paid (the bank data ends on 30 November), named the one-cent conflict instead of picking a side, and reported the missing September rent.
 

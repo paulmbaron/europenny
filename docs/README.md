@@ -23,7 +23,7 @@ Each was written before its milestone and updated as it landed. Where a paper an
 | `COVERAGE.md` | "Silence means checked": the four answers, reading records, proven bank coverage, finding states | Built |
 | `INDEX.md` | One entry per knowledge file that is not a fact sheet, and how cards, search and deadlines use them | Built in part: the `index_differs` finding and the bank check of index facts are not built; there is no `setup` command |
 | `MONEY.md` | The booking every source is brought into, coverage and proof, the import report, what a profile may hold | Built |
-| `PERSONA.md` | Roles first: the person's roles, expected papers, onboarding | Design only; nothing of it is built |
+| `PERSONA.md` | Roles first: the person's roles, expected papers, onboarding | Design; of it only the start brief is built (`SESSIONS.md`) |
 | `SESSIONS.md` | Registering chats, the archive of typed words, decisions with quotes, projects | Built; backfill of old sessions is not |
 | `STATEMENTS.md` | Bank data from any bank: a CSV export through a session-written profile, or a booking list read from a statement | Built; the statement booking list is held back from sessions |
 | `UNATTENDED.md` | The overnight inbox run, its hard rules, drop folders, the server profiles | Built |
