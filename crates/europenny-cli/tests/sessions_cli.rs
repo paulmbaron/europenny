@@ -604,9 +604,11 @@ fn the_first_chat_sets_the_folder_up_and_starts_with_a_brief() {
     assert_eq!(out.status.code(), Some(0));
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
     // The sweep lists the learned root and finds a chat no hook reported.
+    // Its message is stamped after the root was learned (the clock of this
+    // run): what was typed before is not read.
     std::fs::write(
         transcript.with_file_name("s-other.jsonl"),
-        typed("Noch eine Frage.", "2026-12-21T10:00:00Z"),
+        typed("Noch eine Frage.", "2099-12-21T10:00:00Z"),
     )
     .unwrap();
     let out = run(&["session", "sweep", "--data", d, "--report"], b"", None);
