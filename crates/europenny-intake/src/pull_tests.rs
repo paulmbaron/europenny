@@ -384,18 +384,15 @@ fn a_growing_file_is_left_for_the_next_run() {
     let d = drop.path().to_path_buf();
     put(&d.join("wachsend.pdf"), b"start");
     let p = d.join("wachsend.pdf");
-    let writer = std::thread::spawn(move || {
-        for _ in 0..40 {
-            let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
-            f.write_all(b"more").unwrap();
-            std::thread::sleep(Duration::from_millis(20));
-        }
+    // The file grows between the first and the second look: the test
+    // writes at that moment itself, so no thread races the pull.
+    crate::write::faults::hook("pull-recheck", move || {
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(b"more").unwrap();
     });
-    std::thread::sleep(Duration::from_millis(30));
-    let mut o = fast(&d);
-    o.recheck = Duration::from_millis(300);
-    let r = pull(&cfg, &o).unwrap();
-    writer.join().unwrap();
+    let r = pull(&cfg, &fast(&d));
+    crate::write::faults::clear_hook();
+    let r = r.unwrap();
     assert!(r.moved.is_empty(), "{r:?}");
     assert_eq!(r.skipped[0].reason, SkipReason::Changing);
     assert!(d.join("wachsend.pdf").exists());

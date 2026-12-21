@@ -638,6 +638,7 @@ fn scan(
     if !out.is_empty() && !opts.recheck.is_zero() {
         std::thread::sleep(opts.recheck);
     }
+    checkpoint("pull-recheck");
     out.retain(|c| {
         let same = std::fs::symlink_metadata(&c.path).is_ok_and(|m| {
             m.is_file() && (c.placeholder || (m.len() == c.len && modified(&m) == c.mtime))
