@@ -2,10 +2,10 @@
 
 europenny is the memory of a personal AI assistant: one person's papers, money and decisions, kept on their own machine, checked, and within reach of every new chat.
 
-A local MCP server and CLI in Rust, with no network access and no model inside. It does four things:
+A local MCP server and CLI in Rust, with no network access and no model inside. An assistant can remember what the person decided, and then check whether the papers and the bank still bear it out. It does four things:
 
 - **A personal record.** Contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is; bank bookings in a local SQLite store; an index of the person's other files.
-- **Memory across chats.** Every chat registers itself. What the person decides is recorded with their own sentence as proof, a later statement replaces the earlier one, and each new chat starts with a brief of what the record holds.
+- **Memory across chats.** Every Claude Code chat registers itself. What the person decides is recorded with their own sentence as proof, a later statement replaces the earlier one, and each new chat starts with a brief of what the record holds.
 - **A way to dig deeper.** A card per contract, an area's decisions with their history, and one search over sheets, bookings, decisions and the person's own typed words.
 - **Checks.** A draft is checked against the person's other documents and the bank, bound to the hashed originals and filed all or nothing. The tool answers "not covered" instead of "nothing found" when it cannot see.
 
@@ -144,7 +144,22 @@ bank (bookings to 2026-11-30):
 scope: subject gym-beispiel-fitness: 1 sheet, 0 index entries; 1 source with no reading record ...
 ```
 
-`MISMATCH` is printed only when the payee name or IBAN links the series to this one subject. The lease card in the same data says `similar payee, not linked: Beispiel Auto Leasing GmbH; not compared: monthly_rate` instead of guessing.
+**And the claim is withdrawn when the evidence no longer carries it.** File a second contract with the same gym, a partner's membership at 39.90 a month:
+
+```
+f=data/vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md
+sed -e 's/gym-beispiel-fitness/&-partner/; s/44\.90/39.90/g; s/2025-09-20-beispiel-fitness-mitgliedschaft/2025-10-05-beispiel-fitness-partner/' $f > data/vertraege/akten/2025-10-05-beispiel-fitness-partner.md
+```
+
+Nothing changed at the bank or in the first contract, but the same request now answers:
+
+```
+  Beispiel Fitness GmbH: monthly -49.90 EUR, collected by the payee, last 2026-11-02, next 2026-12-01
+    2 subjects at this payee (gym-beispiel-fitness, gym-beispiel-fitness-partner), not compared; booked 49.90 EUR
+  facts not compared: monthly_fee (2 subjects at this payee)
+```
+
+The 49.90 may belong to either contract, so the tool says what it cannot compare instead of repeating `MISMATCH`. (`rm data/vertraege/akten/2025-10-05-beispiel-fitness-partner.md` before going on.)
 
 **Deadlines, and what stands behind the answer.**
 

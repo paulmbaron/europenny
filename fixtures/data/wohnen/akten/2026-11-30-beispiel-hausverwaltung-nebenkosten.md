@@ -6,7 +6,7 @@ type: settlement
 subject: rent-musterstr-5
 counterparty: Beispiel Hausverwaltung GmbH
 doc_date: 2026-11-30
-received: 2026-12-02
+received: 2026-12-01
 source: eingang/2026-11-30-nebenkosten.jpg
 pages_seen: page 1 of 2
 status: open
