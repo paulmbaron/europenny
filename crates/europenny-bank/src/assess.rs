@@ -27,9 +27,12 @@
 //! of about the same amount in one slot): a catch-up in one of the next two
 //! slots, or a payment in advance in the slot before. Slots and extras are
 //! matched together so that as many slots as possible are paid, each extra
-//! paying at most one (see `allocation.rs`). A slot paid this way is `paid` by that booking; the gap finding is `resolved_by_evidence`
-//! naming it, and the extra is not a duplicate. Only extras that pay no slot
-//! are duplicates.
+//! paying at most one (see `allocation.rs`). A slot paid this way is `paid`
+//! by that booking; the gap finding is `resolved_by_evidence` naming it, and
+//! the extra is not a duplicate. Only extras that pay no slot are
+//! duplicates. When the purpose of the extra names another month than the
+//! slot's, the allocation is a guess ([`Allocated::contradicted`]) and the
+//! gap finding stays a warning that asks the person.
 //!
 //! The [`Assessment`] holds the series with their expected payments, the
 //! coverage behind each, the allocation and how far each account's data
@@ -160,6 +163,13 @@ pub struct Allocated {
     pub pays: Date,
     /// A catch-up (after the slot); else a payment in advance.
     pub catch_up: bool,
+    /// The month its purpose names (`YYYY-MM`), when it reliably names one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reference_names: Option<String>,
+    /// The month named is not the slot's: the allocation is a guess, which
+    /// the gap finding asks the person about.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub contradicted: bool,
 }
 
 /// One obligation series as assessed.
@@ -393,8 +403,16 @@ impl Judge<'_> {
                 .occurrences
                 .iter()
                 .filter(|o| o.slot == k)
-                .find(|o| o.primary)
-                .or_else(|| s.occurrences.iter().find(|o| o.slot == k));
+                // The primary, unless it pays another slot itself.
+                .filter(|o| {
+                    !allocation
+                        .iter()
+                        .any(|(_, a)| a.booking == o.transaction_id)
+                })
+                .min_by_key(|o| {
+                    let off = (o.amount_minor - s.typical_amount_minor).saturating_abs();
+                    (!o.primary, off)
+                });
             let p = if let Some(o) = in_slot {
                 paid(slot_expected(s, k), k, &o.transaction_id, None)
             } else if let Some((_, a)) = allocation.iter().find(|(j, _)| *j == k) {
@@ -407,7 +425,15 @@ impl Judge<'_> {
                     slot_expected(s, k),
                     k,
                     &a.booking,
-                    Some(format!("by the extra booking on {} ({how})", a.booked_on)),
+                    Some(
+                        match a.reference_names.as_ref().filter(|_| a.contradicted) {
+                            None => format!("by the extra booking on {} ({how})", a.booked_on),
+                            Some(named) => format!(
+                                "by the extra booking on {} ({how}), which is not certain: its reference names {named}",
+                                a.booked_on
+                            ),
+                        },
+                    ),
                 )
             } else {
                 self.absence(s, k, &refs)

@@ -45,6 +45,7 @@ pub mod ids;
 pub mod matching;
 mod model;
 mod normalize;
+mod period;
 mod probe;
 mod profile;
 mod profile_check;

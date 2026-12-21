@@ -7,39 +7,109 @@
 //! are paid, each extra pays at most one. Among the matchings that pay that
 //! many, the oldest slot chooses first, and each slot prefers a catch-up in
 //! the next slot, then in the one after, then a payment in advance.
+//!
+//! For a monthly series the purpose of a booking may name the month it pays
+//! ([`crate::period`]). An extra that names the month of the empty slot is
+//! preferred for it, as long as as many slots are paid. An extra that names
+//! another month may still be allocated, but is marked `contradicted`: a
+//! guess the person is asked about. When one of two bookings in a slot names
+//! that slot's month and the other does not, the other is the extra. The
+//! names are not used at all when more of the series' ordinary bookings
+//! name another month than their own (rent paid ahead at the end of the
+//! month before, a contract's start in every purpose).
+
+use std::collections::BTreeMap;
 
 use crate::assess::Allocated;
 use crate::date::Date;
 use crate::findings::slot_expected;
-use crate::recurring::Series;
+use crate::period::shown;
+use crate::recurring::{Occurrence, Series};
 
 /// An extra booking of a series.
 struct Extra {
     id: String,
     date: Date,
     slot: i64,
+    /// The month its purpose names, when names are used.
+    names: Option<i64>,
 }
 
-/// The extra bookings of every slot: those of about the primary's amount.
+/// The month slot `k` of a monthly series pays, as a month index.
+fn month_of(s: &Series, k: i64) -> i64 {
+    s.slot_date(k).month_index()
+}
+
+/// Whether the months the purposes name can be used: of the bookings that
+/// are alone in their slot, no more name another month than their own.
+fn names_are_usable(s: &Series) -> bool {
+    let (mut own, mut other) = (0, 0);
+    for o in &s.occurrences {
+        let alone = s.occurrences.iter().filter(|p| p.slot == o.slot).count() == 1;
+        match o.names {
+            Some(n) if alone && n == month_of(s, o.slot) => own += 1,
+            Some(_) if alone => other += 1,
+            _ => {}
+        }
+    }
+    own >= other
+}
+
+/// The extra bookings of every slot: those of about the primary's amount,
+/// without the one that pays the slot itself. That is the primary, unless
+/// its purpose names another month and another booking's does not.
 fn extras(s: &Series) -> Vec<Extra> {
-    s.occurrences
-        .iter()
-        .filter(|o| !o.primary)
-        .filter(|o| {
-            s.occurrences
+    let mut slots: BTreeMap<i64, Vec<&Occurrence>> = BTreeMap::new();
+    for o in &s.occurrences {
+        slots.entry(o.slot).or_default().push(o);
+    }
+    slots.retain(|_, occ| occ.len() > 1);
+    if slots.is_empty() {
+        return Vec::new();
+    }
+    let usable = names_are_usable(s);
+    let names = |o: &Occurrence| o.names.filter(|_| usable);
+    let mut out = Vec::new();
+    for (k, occ) in slots {
+        let Some(primary) = occ.iter().find(|o| o.primary) else {
+            continue;
+        };
+        let alike: Vec<&&Occurrence> = occ
+            .iter()
+            .filter(|o| {
+                o.primary
+                    || !s.amount_kind.differs(
+                        o.amount_minor,
+                        primary.amount_minor,
+                        primary.amount_minor,
+                    )
+            })
+            .collect();
+        // Names this month, names none, names another.
+        let rank = |o: &Occurrence| match names(o) {
+            Some(n) if n == month_of(s, k) => 0,
+            None => 1,
+            Some(_) => 2,
+        };
+        let own = if rank(primary) == 2 {
+            alike.iter().min_by_key(|o| (rank(o), !o.primary))
+        } else {
+            alike.iter().find(|o| o.primary)
+        };
+        let own = own.map(|o| o.transaction_id.as_str());
+        out.extend(
+            alike
                 .iter()
-                .find(|p| p.primary && p.slot == o.slot)
-                .is_some_and(|p| {
-                    !s.amount_kind
-                        .differs(o.amount_minor, p.amount_minor, p.amount_minor)
-                })
-        })
-        .map(|o| Extra {
-            id: o.transaction_id.clone(),
-            date: o.date,
-            slot: o.slot,
-        })
-        .collect()
+                .filter(|o| Some(o.transaction_id.as_str()) != own)
+                .map(|o| Extra {
+                    id: o.transaction_id.clone(),
+                    date: o.date,
+                    slot: k,
+                    names: names(o),
+                }),
+        );
+    }
+    out
 }
 
 /// Extra bookings matched to the empty slots between the first and the
@@ -64,8 +134,19 @@ pub(crate) fn allocate(s: &Series, not_expected: &dyn Fn(i64) -> bool) -> Vec<(i
                 .collect()
         })
         .collect();
+    // The extras whose purpose names the gap's month.
+    let named: Vec<Vec<usize>> = gaps
+        .iter()
+        .zip(&options)
+        .map(|(k, o)| {
+            o.iter()
+                .copied()
+                .filter(|e| extras[*e].names == Some(month_of(s, *k)))
+                .collect()
+        })
+        .collect();
     gaps.iter()
-        .zip(match_gaps(options))
+        .zip(match_gaps(options, &named))
         .filter_map(|(k, e)| {
             let e = extras.get(e?)?;
             Some((
@@ -75,6 +156,8 @@ pub(crate) fn allocate(s: &Series, not_expected: &dyn Fn(i64) -> bool) -> Vec<(i
                     booked_on: e.date,
                     pays: slot_expected(s, *k),
                     catch_up: e.slot > *k,
+                    reference_names: e.names.map(shown),
+                    contradicted: e.names.is_some_and(|n| n != month_of(s, *k)),
                 },
             ))
         })
@@ -83,17 +166,23 @@ pub(crate) fn allocate(s: &Series, not_expected: &dyn Fn(i64) -> bool) -> Vec<(i
 
 /// For every gap the extra that pays it. `options` holds per gap the extras
 /// that may pay it, the preferred first. The number of paid gaps is the
-/// largest possible; gaps are settled in order, each with its first option
+/// largest possible; gaps are settled in order, first those with an extra in
+/// `named` (options that name the gap), then all, each with its first option
 /// that keeps that number reachable.
-fn match_gaps(mut options: Vec<Vec<usize>>) -> Vec<Option<usize>> {
+fn match_gaps(mut options: Vec<Vec<usize>>, named: &[Vec<usize>]) -> Vec<Option<usize>> {
     let most = matching_size(&options);
-    for gap in 0..options.len() {
-        let pick = options[gap].clone().into_iter().find_map(|extra| {
-            let trial = settle(&options, gap, extra);
-            (matching_size(&trial) == most).then_some(trial)
-        });
-        if let Some(settled) = pick {
-            options = settled;
+    for only_named in [true, false] {
+        for gap in 0..options.len() {
+            let pick = options[gap]
+                .iter()
+                .filter(|e| !only_named || named[gap].contains(e))
+                .find_map(|extra| {
+                    let trial = settle(&options, gap, *extra);
+                    (matching_size(&trial) == most).then_some(trial)
+                });
+            if let Some(settled) = pick {
+                options = settled;
+            }
         }
     }
     options.iter().map(|o| o.first().copied()).collect()
@@ -226,6 +315,20 @@ mod tests {
             "slot 2 keeps its catch-up"
         );
         assert!(pairs(&[1, 0, 2, 1], &[1]).is_empty());
+    }
+
+    #[test]
+    fn a_named_gap_is_preferred_only_while_as_many_are_paid() {
+        // Without a name the first option, with one the named.
+        let both = vec![vec![0, 1], vec![1, 0]];
+        assert_eq!(
+            match_gaps(both.clone(), &[vec![], vec![]]),
+            [Some(0), Some(1)]
+        );
+        assert_eq!(match_gaps(both, &[vec![1], vec![]]), [Some(1), Some(0)]);
+        // Extra 0 names the first gap but is the only one for the second.
+        let options = vec![vec![0, 1], vec![0]];
+        assert_eq!(match_gaps(options, &[vec![0], vec![]]), [Some(1), Some(0)]);
     }
 
     /// The most gaps that can be paid, by trying everything.

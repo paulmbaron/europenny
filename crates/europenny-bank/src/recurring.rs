@@ -172,6 +172,7 @@ use crate::model::{Direction, Transaction, TxKind};
 use crate::normalize::{
     has_digit_token, normalize_iban, normalize_payee, payee_parts, purpose_shape, tokens_match,
 };
+use crate::period::named_period;
 
 /// Fewest occupied slots that make a series.
 pub const MIN_OCCURRENCES: usize = 3;
@@ -772,6 +773,9 @@ pub struct Occurrence {
     pub off_schedule: bool,
     #[serde(skip)]
     pub(crate) slot: i64,
+    /// The month its purpose names (a month index), for monthly series.
+    #[serde(skip)]
+    pub(crate) names: Option<i64>,
 }
 
 /// A detected recurring series.
@@ -1710,6 +1714,12 @@ fn build_series(
     for (i, (_, k, _)) in inliers.iter().enumerate() {
         slots.entry(*k).or_default().push(i);
     }
+    let names = |t: &Transaction| {
+        let purpose = t.purpose.as_deref()?;
+        (cadence == Cadence::Monthly)
+            .then(|| named_period(purpose, t.booking_date))
+            .flatten()
+    };
     let mut primary = vec![false; inliers.len()];
     for idxs in slots.values() {
         let best = idxs
@@ -1732,6 +1742,7 @@ fn build_series(
             primary: *p,
             off_schedule: false,
             slot: *k,
+            names: names(t),
         })
         .collect();
 
@@ -1786,6 +1797,7 @@ fn build_series(
             primary: true,
             off_schedule: true,
             slot: k,
+            names: names(t),
         });
     }
     occurrences.sort_by_key(|o| (o.date, o.slot));
@@ -2617,6 +2629,7 @@ mod tests {
             primary: true,
             off_schedule: false,
             slot,
+            names: None,
         };
         let m = Cadence::Monthly;
         assert_eq!(regular_run(&[], m), 0);
