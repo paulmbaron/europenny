@@ -675,3 +675,111 @@ fn a_refused_chat_says_why_and_a_new_folder_is_named() {
     );
     assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
 }
+
+/// The sweep, which runs in the background, stores the start brief; the
+/// start hook prints it from one small file without opening a store. An
+/// old brief says its date; without a usable file the brief is built now.
+#[test]
+fn the_start_hook_prints_the_brief_the_sweep_stored() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    copy_tree(&fixtures.join("data"), &data);
+    let d = data.to_str().unwrap();
+    let out = run(
+        &[
+            "bank",
+            "import",
+            fixtures
+                .join("bank/musterbank-west-2026-07-to-2026-11.csv")
+                .to_str()
+                .unwrap(),
+            "--profile",
+            fixtures
+                .join("bank/profiles/musterbank-west.toml")
+                .to_str()
+                .unwrap(),
+            "--data",
+            d,
+        ],
+        b"",
+        None,
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let transcript = tmp.path().join("claude/projects/p/s-stored.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, typed("Hallo.", "2026-12-21T09:00:00Z")).unwrap();
+    let input = serde_json::json!({"session_id": "s-stored", "transcript_path": transcript, "hook_event_name": "SessionStart", "source": "startup"}).to_string();
+    // The hook's sweep stores the brief.
+    let out = run(&["session", "sweep", "--data", d, "--quiet"], b"", None);
+    assert!(out.status.success() && out.stdout.is_empty() && out.stderr.is_empty());
+    let file = data.join(europenny_mcp::STORED_BRIEF_FILE);
+    let stored = europenny_mcp::read_stored_brief(&data).expect("a stored brief");
+    assert!(
+        stored.text.starts_with("europenny holds: "),
+        "{}",
+        stored.text
+    );
+    assert!(stored.text.contains("bank data ends"), "{}", stored.text);
+    assert!(stored.text.chars().count() <= europenny_mcp::BRIEF_CHARS);
+    // A store that would fail to open: the hook does not open it.
+    std::fs::write(data.join("_europenny/europenny.db"), "not a store").unwrap();
+    run(&["session", "mark"], b"{}", None);
+    let started = std::time::Instant::now();
+    let out = run(&["session", "mark", "--data", d], input.as_bytes(), None);
+    let took = started.elapsed();
+    eprintln!("session mark with a stored brief took {took:?}");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    eprintln!("{text}");
+    assert!(
+        out.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(
+        text,
+        format!(
+            "europenny: this chat is session s-stored; record what the person decides with session_note (session_guide).\n{}\n",
+            stored.text
+        )
+    );
+    assert!(took < std::time::Duration::from_millis(1500), "{took:?}");
+    // Older than a day: as of which date.
+    std::fs::write(
+        &file,
+        europenny_mcp::stored_brief_file(&stored.text, "2026-01-02T08:00:00.000Z"),
+    )
+    .unwrap();
+    let out = run(&["session", "mark", "--data", d], input.as_bytes(), None);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        text.contains("\neuropenny: this summary is as of 2026-01-02;")
+            && text.ends_with(&format!("{}\n", stored.text)),
+        "{text}"
+    );
+    // A file over the bound is ignored, never cut: the brief is built now,
+    // and says the record could not be read in full (the broken store).
+    std::fs::write(
+        &file,
+        format!(
+            "europenny start brief, built 2026-12-21T08:00:00.000Z\n{}",
+            "x".repeat(700)
+        ),
+    )
+    .unwrap();
+    let out = run(&["session", "mark", "--data", d], input.as_bytes(), None);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        !text.contains("xxx") && text.contains(europenny_mcp::NOT_READ_IN_FULL),
+        "{text}"
+    );
+    // No file: built now, as before.
+    std::fs::remove_file(&file).unwrap();
+    let out = run(&["session", "mark", "--data", d], input.as_bytes(), None);
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(text.contains(europenny_mcp::NOT_READ_IN_FULL), "{text}");
+}

@@ -55,8 +55,10 @@ enum Cmd {
     /// then only from the time each was learned) that the queue misses or
     /// that grew; then archive the person's typed messages into
     /// _europenny/sessions/raw/ (at most 32 MiB of transcripts per sweep,
-    /// oldest first; --report says how many wait). Prints nothing unless
-    /// --report. Does nothing when EUROPENNY_SESSION_RUN is set.
+    /// oldest first; --report says how many wait); then store the start
+    /// brief for the next chats in _europenny/sessions/brief.txt. Prints
+    /// nothing unless --report. Does nothing when EUROPENNY_SESSION_RUN is
+    /// set.
     Sweep {
         #[command(flatten)]
         common: Common,
@@ -276,12 +278,13 @@ pub fn run_mark(args: &[String]) -> i32 {
             // Registration first. A starting session learns its own id, or
             // that it is not registered, why and the fix: one line on
             // stdout, which the client shows the session. Then the start
-            // brief, within its deadline. The line stands whatever the
-            // brief does.
+            // brief: the one the last sweep stored (one small file, no
+            // store opened), else built now within its deadline. The line
+            // stands whatever the brief does.
             if let Some(l) = m.line {
                 println!("{l}");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
-                if let Some(brief) = brief_within(&data, m.made, BRIEF_DEADLINE) {
+                if let Some(brief) = start_text(&data, m.made, &now) {
                     println!("{brief}");
                 }
             }
@@ -295,6 +298,40 @@ pub fn run_mark(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// The brief a starting chat is told at `now`: the stored one when there
+/// is one (dated when it is older than a day), else one built now within
+/// [`BRIEF_DEADLINE`]. A data folder made by this very call (`made`) is
+/// said here, not taken from the store.
+fn start_text(data: &std::path::Path, made: bool, now: &str) -> Option<String> {
+    match europenny_mcp::read_stored_brief(data) {
+        Some(s) if !made => Some(europenny_mcp::stored_brief_text(&s, now)),
+        Some(s) => Some(format!(
+            "{}\n{}",
+            europenny_mcp::created_line(&europenny_intake::shown(data)),
+            europenny_mcp::stored_brief_text(&s, now)
+        )),
+        None => brief_within(data, made, BRIEF_DEADLINE),
+    }
+}
+
+/// Build the start brief and store it for the next chats
+/// ([`europenny_mcp::STORED_BRIEF_FILE`]): the sweep's part, run after it,
+/// with the time it has. Why it could not be built or stored, if so.
+fn refresh_brief(data: &std::path::Path, now: &str) -> Result<(), String> {
+    let settings = Settings::new(data);
+    let cache = BankCache::new();
+    let run = ServerRun::new();
+    let ctx = Ctx {
+        settings: &settings,
+        today: chrono::Local::now().date_naive(),
+        now: now.to_string(),
+        cache: &cache,
+        run: &run,
+    };
+    let text = europenny_mcp::start_brief(&ctx, false)?;
+    europenny_mcp::store_brief(data, &text, now)
 }
 
 /// How long the start brief may take before the hook gives up on it.
@@ -375,11 +412,27 @@ fn exec(cli: Cli) -> Result<i32> {
             if in_reading_run() {
                 return Ok(0);
             }
+            let now = now_text();
+            let rep = sweep(&common.data, &now, dry_run);
+            // Every sweep that writes also stores the start brief for the
+            // next chats; a failure there never fails the sweep.
+            let stored = if dry_run {
+                Ok(())
+            } else {
+                refresh_brief(&common.data, &now)
+            };
             if quiet {
-                let _ = sweep(&common.data, &now_text(), false);
                 return Ok(0);
             }
-            let rep = sweep(&common.data, &now_text(), dry_run)?;
+            if let Err(e) = &stored
+                && (report || common.json)
+            {
+                eprintln!(
+                    "europenny session sweep: the start brief was not stored ({})",
+                    europenny_facts::one_line(e)
+                );
+            }
+            let rep = rep?;
             if common.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else if report || dry_run {

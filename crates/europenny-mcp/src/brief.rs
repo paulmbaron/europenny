@@ -289,6 +289,128 @@ pub fn start_brief(ctx: &Ctx<'_>, created: bool) -> Result<String, String> {
     })
 }
 
+/// The stored start brief, relative to the data folder: built by every
+/// sweep (which runs in the background and has the time), read by
+/// `session mark` (which must not hold up a chat).
+pub const STORED_BRIEF_FILE: &str = "_europenny/sessions/brief.txt";
+const STORED_BRIEF_NAME: &str = "brief.txt";
+/// The first line of the stored file, followed by the time it was built.
+const STORED_HEADER: &str = "europenny start brief, built ";
+/// The largest stored file read: a longer one is ignored, never cut.
+pub const STORED_BRIEF_BYTES: u64 = 4096;
+/// A stored brief older than this says as of which date it is.
+const STORED_FRESH_HOURS: i64 = 24;
+
+/// A start brief as stored by the sweep.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredBrief {
+    /// When it was built (RFC 3339).
+    pub built: String,
+    /// The brief, within the rules of [`render_brief`].
+    pub text: String,
+}
+
+/// The stored brief in `file`, or `None` when it is not one: the header
+/// line with a time, then plain text of at most [`BRIEF_CHARS`] characters
+/// without control characters other than line breaks, and no more than
+/// [`STORED_BRIEF_BYTES`] bytes in all. A pure decision on the text.
+pub fn parse_stored_brief(file: &str) -> Option<StoredBrief> {
+    if file.len() as u64 > STORED_BRIEF_BYTES {
+        return None;
+    }
+    let (head, text) = file.split_once('\n')?;
+    let built = head.strip_prefix(STORED_HEADER)?.trim();
+    chrono::DateTime::parse_from_rfc3339(built).ok()?;
+    let text = text.trim_end_matches('\n');
+    let plain = !text.trim().is_empty()
+        && text.chars().count() <= BRIEF_CHARS
+        && !text.chars().any(|c| c.is_control() && c != '\n');
+    plain.then(|| StoredBrief {
+        built: built.to_string(),
+        text: text.to_string(),
+    })
+}
+
+/// The file text of a brief built at `built`. A pure function.
+pub fn stored_brief_file(text: &str, built: &str) -> String {
+    format!("{STORED_HEADER}{built}\n{text}\n")
+}
+
+/// Store `text` as the data folder's start brief, built at `built`: a new
+/// file in the tool's own folder renamed over the old one, never written
+/// through it. Text outside the rules is not stored.
+pub fn store_brief(data_dir: &std::path::Path, text: &str, built: &str) -> Result<(), String> {
+    let file = stored_brief_file(text, built);
+    if parse_stored_brief(&file).is_none() {
+        return Err("the brief is not within the rules of a stored brief".into());
+    }
+    let dir = europenny_intake::tool_subdir(data_dir, &["sessions"])?;
+    let target = dir.join(STORED_BRIEF_NAME);
+    if std::fs::symlink_metadata(&target).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("{STORED_BRIEF_FILE} is a folder"));
+    }
+    let tmp = dir.join(format!(
+        ".tmp-{}-{}-{STORED_BRIEF_NAME}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .and_then(|mut f| {
+            use std::io::Write as _;
+            f.write_all(file.as_bytes()).and_then(|()| f.sync_all())
+        })
+        .and_then(|()| std::fs::rename(&tmp, &target));
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{STORED_BRIEF_FILE}: {e}"));
+    }
+    Ok(())
+}
+
+/// The stored brief of `data_dir`, or `None` when there is none or the
+/// file is not one ([`parse_stored_brief`]): a link, a folder or a file
+/// larger than [`STORED_BRIEF_BYTES`] is not read. One small file, no
+/// store opened.
+pub fn read_stored_brief(data_dir: &std::path::Path) -> Option<StoredBrief> {
+    use std::io::Read as _;
+    let path = data_dir.join(STORED_BRIEF_FILE);
+    let m = std::fs::symlink_metadata(&path).ok()?;
+    if !m.is_file() || m.file_type().is_symlink() || m.len() > STORED_BRIEF_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(STORED_BRIEF_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    parse_stored_brief(std::str::from_utf8(&bytes).ok()?)
+}
+
+/// What a chat is told from a stored brief at `now`: the brief, after a
+/// line with its date when it is older than a day. A pure function.
+pub fn stored_brief_text(s: &StoredBrief, now: &str) -> String {
+    let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let old = match (parse(&s.built), parse(now)) {
+        (Some(b), Some(n)) => (n - b).num_hours() >= STORED_FRESH_HOURS,
+        _ => false,
+    };
+    if old {
+        format!(
+            "europenny: this summary is as of {}; the next chat start brings it up to date.\n{}",
+            s.built.get(..10).unwrap_or(&s.built),
+            s.text
+        )
+    } else {
+        s.text.clone()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -560,5 +682,61 @@ mod tests {
             ..ctx
         };
         assert_eq!(start_brief(&ctx, false).unwrap(), NOTHING_RECORDED);
+    }
+
+    /// The sweep stores the brief; `mark` reads one small file. What it
+    /// reads is held to the same bound again, and an old brief says its date.
+    #[test]
+    fn a_stored_brief_is_bounded_and_dated() {
+        let built = "2026-12-20T08:00:00.000Z";
+        let text =
+            "europenny holds: 1 subject in 1 area (auto).\nBehind: bank data ends 2026-11-30.";
+        let file = stored_brief_file(text, built);
+        let s = parse_stored_brief(&file).unwrap();
+        assert_eq!((s.built.as_str(), s.text.as_str()), (built, text));
+        // Within a day: the brief as it is; later: as of which date.
+        assert_eq!(stored_brief_text(&s, "2026-12-21T07:59:00.000Z"), text);
+        let old = stored_brief_text(&s, "2026-12-21T08:00:00.000Z");
+        assert!(
+            old.starts_with("europenny: this summary is as of 2026-12-20;") && old.ends_with(text),
+            "{old}"
+        );
+        // Not a stored brief: no header, a bad time, too long, control
+        // characters, too many bytes.
+        let long = "x".repeat(BRIEF_CHARS + 1);
+        let huge = format!("{STORED_HEADER}{built}\n{}", "\n".repeat(5000));
+        for bad in [
+            text.to_string(),
+            format!("{STORED_HEADER}yesterday\n{text}"),
+            stored_brief_file(&long, built),
+            stored_brief_file("a\u{1b}[31mb", built),
+            stored_brief_file("", built),
+            huge,
+        ] {
+            assert!(parse_stored_brief(&bad).is_none(), "{bad:?}");
+        }
+        // Stored and read back in a temporary data folder; a file larger
+        // than the bound is not read.
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("papers");
+        europenny_sessions::ensure_data_dir(&data).unwrap();
+        assert!(read_stored_brief(&data).is_none());
+        store_brief(&data, text, built).unwrap();
+        assert_eq!(read_stored_brief(&data).unwrap(), s);
+        assert!(store_brief(&data, &long, built).is_err());
+        assert_eq!(read_stored_brief(&data).unwrap(), s, "the old one stands");
+        std::fs::write(data.join(STORED_BRIEF_FILE), "y".repeat(5000)).unwrap();
+        assert!(read_stored_brief(&data).is_none());
+        let left = std::fs::read_dir(data.join("_europenny/sessions"))
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".tmp-")
+            })
+            .count();
+        assert_eq!(left, 0);
     }
 }
