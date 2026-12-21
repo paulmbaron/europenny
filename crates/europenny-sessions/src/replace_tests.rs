@@ -335,14 +335,18 @@ fn a_decision_under_another_topic_name_is_replaced_by_name() {
         .unwrap_err()
         .to_string();
     assert!(refused.contains("no record d-0000000000"), "{refused}");
-    let out = w
-        .note(
-            json!({"session": "s-three", "stamp": stamp,
-                "resolutions": [{"area": "general", "kind": "decision", "topic": "job-location",
-                    "text": "Hamburg only.", "quote": hamburg, "position": 1, "replaces": first_hamburg.id}]}),
-            By::Full,
-        )
+    // While Berlin under the first topic is current beside it, the two would
+    // be joined unsaid: refused. The second session says first that it
+    // replaced Berlin.
+    let third = json!({"session": "s-three", "stamp": stamp,
+        "resolutions": [{"area": "general", "kind": "decision", "topic": "job-location",
+            "text": "Hamburg only.", "quote": hamburg, "position": 1, "replaces": first_hamburg.id}]});
+    let refused = w.note(third.clone(), By::Full).unwrap_err().to_string();
+    assert!(refused.contains("one decision of 2"), "{refused}");
+    let berlin_id = w.get(berlin).id;
+    w.reread("s-two", "general", "relocation", hamburg, Some(&berlin_id))
         .unwrap();
+    let out = w.note(third, By::Full).unwrap();
     let current = w.current("general");
     assert_eq!(current.len(), 1, "{current:#?}");
     assert_eq!(current[0].session, "s-three");
@@ -1046,8 +1050,8 @@ fn records_linked_by_topic_or_name_have_one_current() {
         get(&rs, &early.id).superseded_by.as_deref(),
         Some(berlin.id.as_str())
     );
-    // A waiting or rejected record links nothing, and a name reaches no
-    // other area.
+    // A waiting or rejected record replaces nothing itself, and a name
+    // reaches no other area.
     for change in [0, 1, 2] {
         let mut x = hamburg.clone();
         match change {
@@ -1130,6 +1134,67 @@ impl Rng {
     }
 }
 
+/// The records joined by their version links, each id with its group's
+/// smallest id: worked out apart from the code under test.
+fn source_roots(rs: &[Record]) -> std::collections::BTreeMap<String, String> {
+    let mut root: std::collections::BTreeMap<String, String> =
+        rs.iter().map(|r| (r.id.clone(), r.id.clone())).collect();
+    for _ in 0..rs.len() {
+        for r in rs {
+            let get = |id: &str| rs.iter().find(|x| x.id == id);
+            if let Some(e) = crate::record::earlier_version(r, get) {
+                let low = root[&r.id].clone().min(root[&e.id].clone());
+                root.insert(r.id.clone(), low.clone());
+                root.insert(e.id.clone(), low);
+            }
+        }
+    }
+    root
+}
+
+/// The area the latest version of `r` that counts was noted in.
+fn standing_area(rs: &[Record], r: &Record) -> String {
+    let mut v = r;
+    while let Some(b) = v
+        .superseded_by
+        .as_deref()
+        .and_then(|b| rs.iter().find(|x| x.id == b))
+        && b.same_source(v)
+    {
+        v = b;
+    }
+    v.area.clone()
+}
+
+/// The record that counts to which the name `id` leads in `area`.
+fn reached<'a>(
+    rs: &'a [Record],
+    sources: &std::collections::BTreeMap<String, String>,
+    area: &str,
+    id: &str,
+    seen: &mut Vec<String>,
+) -> Option<&'a Record> {
+    let x = rs.iter().find(|r| r.id == id && r.area == area)?;
+    if seen.contains(&x.id) {
+        return None;
+    }
+    seen.push(x.id.clone());
+    if let Some(v) = rs
+        .iter()
+        .find(|r| r.counts() && sources[&r.id] == sources[&x.id])
+    {
+        return Some(v);
+    }
+    x.replaces
+        .as_deref()
+        .and_then(|y| reached(rs, sources, area, y, seen))
+        .or_else(|| {
+            rs.iter().find(|r| {
+                r.counts() && r.area == area && r.topic == x.topic && standing_area(rs, r) == area
+            })
+        })
+}
+
 /// Fault 4: over many generated sets of versions, times, topics, names,
 /// proposals and rejections: every superseded record leads to a current
 /// one; every area and topic with a record that counts leads to exactly one
@@ -1139,6 +1204,7 @@ fn every_decision_settles_on_one_current_record() {
     use crate::record::tests::rec;
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let mut moved = 0;
+    let mut through = 0;
     for round in 0..4_000 {
         let n = 1 + rng.below(9);
         let mut rs: Vec<Record> = Vec::new();
@@ -1227,6 +1293,26 @@ fn every_decision_settles_on_one_current_record() {
                 .or_default()
                 .push(end.id.clone());
         }
+        // A name leads to one current record too, also through records that
+        // do not count: to what the named one replaced, else to its topic.
+        let sources = source_roots(&one);
+        for r in one.iter().filter(|r| r.counts()) {
+            let Some(x) = r.replaces.as_deref() else {
+                continue;
+            };
+            let Some(t) = reached(&one, &sources, &r.area, x, &mut Vec::new()) else {
+                continue;
+            };
+            let end = |r: &Record| crate::record::current_for(&one, &r.id).unwrap().id.clone();
+            if sources[&t.id] == sources[&r.id]
+                || standing_area(&one, r) != r.area
+                || standing_area(&one, t) != r.area
+            {
+                continue;
+            }
+            through += usize::from(!by_id(x).counts());
+            assert_eq!(end(r), end(t), "round {round}: {} by name: {one:#?}", r.id);
+        }
         for (k, mut ends) in groups {
             ends.sort();
             ends.dedup();
@@ -1242,6 +1328,10 @@ fn every_decision_settles_on_one_current_record() {
         }
     }
     assert!(moved > 0, "versions across areas are covered");
+    assert!(
+        through > 100,
+        "names of records that do not count: {through}"
+    );
 }
 
 /// Outside review, fault 5: a superseded record carries one tag.
@@ -1260,4 +1350,336 @@ fn a_superseded_record_carries_one_tag() {
     let new = w.get(MUNICH).id;
     assert!(text.contains(&format!("[superseded by {new}]\n")), "{text}");
     assert!(!text.contains("[superseded]"), "{text}");
+}
+
+/// Second review, item 1: a name of a record that does not count leads on to
+/// what that one replaced: the person rejecting the middle one, or leaving
+/// it waiting, leaves one current record.
+#[test]
+fn a_name_leads_through_a_record_that_does_not_count() {
+    let (w, berlin) = three_cities();
+    w.replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Full)
+        .unwrap();
+    let hamburg = w.get(J_HAMBURG);
+    w.replace("s-three", "city", J_MUNICH, &hamburg.id, By::Full)
+        .unwrap();
+    confirm(&w.data, &hamburg.id, false, NOW).unwrap();
+    let current = w.current("general");
+    assert_eq!(current.len(), 1, "{current:#?}");
+    assert_eq!(current[0].quote, J_MUNICH);
+
+    // Waiting instead of rejected.
+    let (w, berlin) = three_cities();
+    w.replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Unattended)
+        .unwrap();
+    let hamburg = w.get(J_HAMBURG);
+    assert_eq!(hamburg.state, RecordState::Proposed);
+    w.replace("s-three", "city", J_MUNICH, &hamburg.id, By::Full)
+        .unwrap();
+    let current = w.current("general");
+    assert_eq!(current.len(), 1, "{current:#?}");
+    assert_eq!(current[0].quote, J_MUNICH);
+    assert_eq!(w.get(J_HAMBURG).state, RecordState::Proposed);
+}
+
+/// Second review, item 1: names in a circle of records that do not count end
+/// at a topic, or nowhere.
+#[test]
+fn a_circle_of_names_ends_at_the_topic() {
+    use crate::record::tests::rec;
+    let mut a = rec("s1", "2026-12-01T10:00:00.000Z", 1, "general", "a");
+    let mut b = rec("s2", "2026-12-02T10:00:00.000Z", 1, "general", "b");
+    a.replaces = Some(b.id.clone());
+    b.replaces = Some(a.id.clone());
+    for r in [&mut a, &mut b] {
+        r.rejected = Some("2026-12-09T10:00:00Z".into());
+    }
+    let mut n = rec("s3", "2026-12-04T10:00:00.000Z", 1, "general", "n");
+    n.replaces = Some(b.id.clone());
+    let other = rec("s4", "2026-12-03T10:00:00.000Z", 1, "general", "b");
+    let mut rs = vec![a.clone(), b.clone(), n.clone(), other.clone()];
+    settle(&mut rs);
+    let get = |id: &str| rs.iter().find(|r| r.id == id).unwrap();
+    assert_eq!(get(&n.id).state, RecordState::Current);
+    assert_eq!(get(&other.id).superseded_by.as_deref(), Some(n.id.as_str()));
+    let mut rs = vec![a, b, n];
+    settle(&mut rs);
+    assert_eq!(
+        rs.iter()
+            .filter(|r| r.state == RecordState::Current)
+            .count(),
+        1
+    );
+}
+
+/// Second review, item 1: a new record that names a rejected one is refused
+/// in both profiles, with what is current now.
+#[test]
+fn naming_a_rejected_record_is_refused_with_the_current_one() {
+    for by in [By::Full, By::Unattended] {
+        let (w, berlin) = three_cities();
+        w.replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Full)
+            .unwrap();
+        let hamburg = w.get(J_HAMBURG);
+        confirm(&w.data, &hamburg.id, false, NOW).unwrap();
+        let e = w
+            .replace("s-three", "city", J_MUNICH, &hamburg.id, by)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("rejected") && e.contains(&berlin.id), "{e}");
+        // Nothing is current in its place.
+        confirm(&w.data, &berlin.id, false, NOW).unwrap();
+        let e = w
+            .replace("s-three", "city", J_MUNICH, &hamburg.id, by)
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("nothing is current in its place"), "{e}");
+    }
+}
+
+const SALARY: &str = "My salary has to reach the amount we wrote down.";
+const PAY_OLD: &str = "I would take the lower pay for a job near home.";
+
+/// Berlin under job-location and the salary are two live decisions; an older
+/// chat, s-old, is not noted yet.
+fn two_live() -> (World, Record, Record) {
+    let (w, berlin) = three_cities();
+    w.chat("s-pay", &[typed(SALARY, &day(9, 9))]);
+    w.decide("s-pay", "general", "salary", SALARY, 1, By::Full)
+        .unwrap();
+    w.chat("s-old", &[typed(PAY_OLD, &day(1, 9))]);
+    let salary = w.get(SALARY);
+    (w, berlin, salary)
+}
+
+/// Second review, item 2: a new record that would join two decisions with a
+/// current record each is refused in the full profile, naming both; under
+/// a topic of its own it stands, also sent again.
+#[test]
+fn a_record_that_joins_two_live_decisions_is_refused() {
+    let (w, berlin, salary) = two_live();
+    let e = w
+        .replace("s-old", "salary", PAY_OLD, &berlin.id, By::Full)
+        .unwrap_err()
+        .to_string();
+    for want in [
+        &berlin.id,
+        &salary.id,
+        J_BERLIN,
+        SALARY,
+        "job-location",
+        "topic of its own",
+    ] {
+        assert!(e.contains(want), "{want}: {e}");
+    }
+    assert_eq!(w.current("general").len(), 2);
+    w.replace("s-old", "pay", PAY_OLD, &berlin.id, By::Full)
+        .unwrap();
+    assert_eq!(w.current("general").len(), 2);
+    w.reread("s-old", "general", "pay", PAY_OLD, Some(&berlin.id))
+        .unwrap();
+    assert_eq!(w.current("general").len(), 2);
+    // Two resolutions of one note that join them together are refused too.
+    let (w, berlin, salary) = two_live();
+    w.chat(
+        "s-old",
+        &[typed(PAY_OLD, &day(1, 9)), typed(J_MUNICH, &day(1, 10))],
+    );
+    let r = |q: &str, p: usize, x: &str| {
+        json!({"area": "general", "kind": "decision", "topic": "both", "text": "Both.",
+            "quote": q, "position": p, "replaces": x})
+    };
+    let e = w
+        .note(
+            json!({"session": "s-old", "stamp": w.digest("s-old").stamp,
+                "resolutions": [r(PAY_OLD, 1, &berlin.id), r(J_MUNICH, 2, &salary.id)]}),
+            By::Full,
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains(&berlin.id) && e.contains(&salary.id), "{e}");
+}
+
+/// Second review, item 2: confirming a proposal that joins two decisions
+/// says of each displaced record of another topic why.
+#[test]
+fn confirming_a_record_that_joins_two_decisions_says_why() {
+    let (w, berlin, salary) = two_live();
+    w.replace("s-old", "salary", PAY_OLD, &berlin.id, By::Unattended)
+        .unwrap();
+    let old = w.get(PAY_OLD);
+    assert_eq!(old.state, RecordState::Proposed);
+    let out = confirm(&w.data, &old.id, true, NOW).unwrap();
+    // Berlin is the later stated: the salary goes behind it.
+    let c = out
+        .changes
+        .iter()
+        .find(|c| c.what == "superseded" && c.id == salary.id)
+        .unwrap();
+    let why = c.reason.clone().unwrap_or_default();
+    assert!(
+        why.contains(&format!(
+            "{} (salary) replaces {} (job-location)",
+            old.id, berlin.id
+        )) && why.contains(&format!("reject {}", old.id)),
+        "{why}"
+    );
+    assert!(out.render_text().contains(&why));
+    // The way back it names works.
+    confirm(&w.data, &old.id, false, NOW).unwrap();
+    assert_eq!(w.current("general").len(), 2);
+}
+
+/// Second review, item 2: a topic used again after its record was replaced
+/// under another one supersedes that one, says why, and the way it names to
+/// tell the two apart works.
+#[test]
+fn a_topic_used_again_says_why_and_can_be_undone() {
+    let (w, berlin) = three_cities();
+    w.replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Full)
+        .unwrap();
+    let hamburg = w.get(J_HAMBURG);
+    let out = w
+        .decide("s-three", "general", "job-location", J_MUNICH, 1, By::Full)
+        .unwrap();
+    let munich = w.get(J_MUNICH);
+    let c = out
+        .changes
+        .iter()
+        .find(|c| c.what == "superseded" && c.id == hamburg.id)
+        .unwrap();
+    let why = c.reason.clone().unwrap_or_default();
+    assert!(
+        why.contains(&format!(
+            "{} (relocation) replaces {} (job-location)",
+            hamburg.id, berlin.id
+        )) && why.contains("topic of its own")
+            && why.contains(&format!("then reject {}", munich.id)),
+        "{why}"
+    );
+    // Under a topic of its own first, then the old one rejected.
+    w.reread("s-three", "general", "holiday-home", J_MUNICH, None)
+        .unwrap();
+    confirm(&w.data, &munich.id, false, NOW).unwrap();
+    let topics: Vec<String> = w.current("general").into_iter().map(|r| r.topic).collect();
+    assert_eq!(topics, ["holiday-home", "relocation"]);
+    // Rejected first, the message is kept out under any topic: the order
+    // matters.
+    let out = w
+        .reread("s-three", "general", "another", J_MUNICH, None)
+        .unwrap();
+    assert!(!out.not_added.is_empty(), "{out:#?}");
+}
+
+/// Second review, item 3: a record without the digest of its message, whose
+/// neighbours an older sentence rule cut longer or shorter than today's,
+/// comes from an unchanged message: nothing changes, and a confirmation
+/// stays.
+#[test]
+fn an_older_sentence_cut_is_no_changed_message() {
+    let intro = "We talked about the storage room.";
+    let msg = |then: &str| format!("{intro} {RENEW} \u{1f44d} {then} {REST}");
+    let long = format!("{AGREED} The room is dry, it is clo...");
+    for (before, after) in [
+        (intro, long.as_str()),
+        ("...about the storage room.", "I have thought about it"),
+    ] {
+        let w = World::new();
+        w.chat("s-one", &[typed(&msg(AGREED), &day(10, 9))]);
+        let quote = format!("{RENEW} \u{1f44d}");
+        w.decide("s-one", "wohnen", "storage", &quote, 1, By::Full)
+            .unwrap();
+        confirm(&w.data, &w.records()[0].id, true, NOW).unwrap();
+        let mut old = w.records();
+        old[0].before = Some(before.into());
+        old[0].after = Some(after.into());
+        let file: String = render_decisions(&old)
+            .lines()
+            .filter(|l| !l.starts_with("- words: "))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(w.data.join(DECISIONS_FILE), file).unwrap();
+        let first = w.records();
+        w.reread_as(
+            "s-one",
+            "storage",
+            &quote,
+            "The person decided where to live.",
+        );
+        assert_eq!(w.records(), first, "{after}");
+        // Another sentence of it does not replace the confirmed one.
+        assert!(
+            w.reread("s-one", "wohnen", "storage", AGREED, None)
+                .is_err()
+        );
+        // The message changed: a new version.
+        w.chat("s-one", &[typed(&msg(PRACTICE), &day(10, 9))]);
+        sweep(&w.data, NOW, false).unwrap();
+        w.reread_as("s-one", "storage", &quote, "Only an exercise.");
+        assert_eq!(w.records().len(), 2, "{after}");
+    }
+}
+
+/// Second review, item 4: a resolution that is another session's record
+/// already says that what it names in `replaces` was not taken over.
+#[test]
+fn a_dropped_replaces_of_a_forked_statement_is_said() {
+    let (w, berlin) = three_cities();
+    w.decide("s-two", "general", "relocation", J_HAMBURG, 1, By::Full)
+        .unwrap();
+    let hamburg = w.get(J_HAMBURG);
+    w.chat("s-fork", &[typed(J_HAMBURG, &day(11, 9))]);
+    let out = w
+        .replace("s-fork", "relocation", J_HAMBURG, &berlin.id, By::Full)
+        .unwrap();
+    assert!(
+        out.not_added.iter().any(|l| l.contains("`replaces`")
+            && l.contains(&berlin.id)
+            && l.contains("read session s-two again")),
+        "{out:#?}"
+    );
+    assert_eq!(w.current("general").len(), 2);
+    // Followed, the advice works; the fork then has nothing to say.
+    w.reread(
+        "s-two",
+        "general",
+        "relocation",
+        J_HAMBURG,
+        Some(&berlin.id),
+    )
+    .unwrap();
+    assert_eq!(w.current("general").len(), 1);
+    w.chat("s-fork-b", &[typed(J_HAMBURG, &day(11, 9))]);
+    let out = w
+        .replace("s-fork-b", "relocation", J_HAMBURG, &berlin.id, By::Full)
+        .unwrap();
+    assert!(
+        out.not_added.iter().all(|l| !l.contains("`replaces`")),
+        "{out:#?}"
+    );
+    assert_eq!(w.get(J_HAMBURG).id, hamburg.id);
+}
+
+/// Second review, item 4: the current record of a superseded one can lie in
+/// another area (its later version was noted there); naming it from this
+/// area would be refused, so the refusal says that instead.
+#[test]
+fn a_current_record_of_another_area_is_not_advised() {
+    let (w, berlin) = three_cities();
+    let bremen = "I will only consider jobs in Bremen.";
+    w.chat("s-one", &[typed(bremen, &day(10, 9))]);
+    sweep(&w.data, NOW, false).unwrap();
+    w.reread("s-one", "wohnen", "job-location", bremen, None)
+        .unwrap();
+    let moved = w.get(bremen);
+    let e = w
+        .replace("s-two", "relocation", J_HAMBURG, &berlin.id, By::Full)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains(&moved.id)
+            && e.contains("of the area wohnen")
+            && !e.contains(&format!("name {}", moved.id)),
+        "{e}"
+    );
 }

@@ -1008,3 +1008,40 @@ fn another_read_bound_makes_no_new_version() {
     assert_eq!(w.digest("s-old").typed, 1);
     reread("from the boundary again");
 }
+
+/// Second review, item 6: a chat read whole now is still compared with what
+/// it held from its boundary, not only by the end of the text: a question
+/// put in after the boundary is a change of what the answer answers.
+#[test]
+fn a_question_added_since_the_boundary_is_a_change_when_read_whole() {
+    let w = Learned::new();
+    let p = w.transcript("p-old", "s-old", &answered_lines(false));
+    w.mark("s-old", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    let d = w.digest("s-old");
+    w.note("s-old", &d.stamp, "Yes.", 2).unwrap();
+    assert_eq!(w.record().asked, None);
+    std::fs::write(
+        w.data.join("_europenny/europenny.toml"),
+        format!(
+            "[sessions]\nroots = [\"{}\"]\n",
+            w.root.to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
+    w.transcript("p-old", "s-old", &answered_lines(true));
+    let d: NoteDraft = serde_json::from_value(json!({
+        "session": "s-old", "stamp": w.digest("s-old").stamp, "reread": true,
+        "resolutions": [{"area": "wohnen", "kind": "decision", "topic": "power-contract",
+            "text": "The person decided about the power contract.", "quote": "Yes.", "position": 2}]
+    }))
+    .unwrap();
+    note_session(
+        &IntakeConfig::new(&w.data),
+        &d,
+        "2026-12-17T11:00:00.000Z",
+        By::Full,
+    )
+    .unwrap();
+    assert_eq!(read_records(&w.data).unwrap().len(), 2);
+}

@@ -260,10 +260,75 @@ impl Record {
     /// stored around the quote. Whitespace does not count.
     pub fn words_differ(&self, other: &Record) -> bool {
         let c = |x: &Option<String>| crate::transcript::collapse(x.as_deref().unwrap_or(""));
+        // Sentences cut by other rules, or shortened, are parts of each
+        // other.
+        let same = |a: &str, b: &str, part: fn(&str, &str) -> bool| {
+            a.is_empty() == b.is_empty() && (part(a, b) || part(b, a))
+        };
         match (&self.words, &other.words) {
             (Some(a), Some(b)) => a != b,
-            _ => c(&self.before) != c(&other.before) || c(&self.after) != c(&other.after),
+            _ => {
+                let front = |x: &Option<String>| c(x).trim_start_matches("...").to_string();
+                let back = |x: &Option<String>| c(x).trim_end_matches("...").to_string();
+                !same(&front(&self.before), &front(&other.before), |a, b| {
+                    a.ends_with(b)
+                }) || !same(&back(&self.after), &back(&other.after), |a, b| {
+                    a.starts_with(b)
+                })
+            }
         }
+    }
+
+    /// True when the record comes from a message whose own words are `own`
+    /// as far as it tells: by the digest; without one, when the sentences
+    /// stored before and after the quote still stand directly around it, or
+    /// nothing does where none is stored. How the sentences were cut or
+    /// shortened does not matter, nor a symbol or a list marker between them.
+    pub fn stands_in(&self, own: &str) -> bool {
+        if let Some(w) = &self.words {
+            return *w == words_digest(own);
+        }
+        let between = |t: &str| {
+            !t.chars().any(char::is_alphanumeric)
+                || t.strip_suffix(['.', ')'])
+                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+        };
+        let split = |x: &str| -> Vec<String> { x.split_whitespace().map(Into::into).collect() };
+        let own = split(own);
+        let quote = split(&self.quote);
+        let before = self.before.as_deref().unwrap_or("").trim();
+        let before = split(before.strip_prefix("...").unwrap_or(before));
+        let after = self.after.as_deref().unwrap_or("").trim();
+        let after = split(after.strip_suffix("...").unwrap_or(after));
+        // `next` gives the words from the quote outwards; `fits` compares
+        // the outermost one, which may be cut.
+        let side = |next: Vec<&String>, want: Vec<&String>, fits: fn(&str, &str) -> bool| {
+            let skips = next.iter().take_while(|t| between(t)).count();
+            if want.is_empty() {
+                return skips == next.len();
+            }
+            (0..=skips).any(|k| {
+                let have = &next[k..];
+                let last = want.len() - 1;
+                have.len() > last
+                    && have[..last] == want[..last]
+                    && fits(have[last].as_str(), want[last].as_str())
+            })
+        };
+        !quote.is_empty()
+            && (0..own.len()).any(|i| {
+                own[i..].starts_with(&quote)
+                    && side(
+                        own[..i].iter().rev().collect(),
+                        before.iter().rev().collect(),
+                        |a, b| a.ends_with(b),
+                    )
+                    && side(
+                        own[i + quote.len()..].iter().collect(),
+                        after.iter().collect(),
+                        |a, b| a.starts_with(b),
+                    )
+            })
     }
 
     /// True when `other` is of the same session, message and topic: another
@@ -361,6 +426,150 @@ impl Groups {
     }
 }
 
+/// The records by source: the versions of one record, and which of them
+/// stands for it.
+struct Sources {
+    index: BTreeMap<String, usize>,
+    groups: Groups,
+    /// How many versions come before each record.
+    depth: Vec<usize>,
+    /// Per source with a record that counts: the latest such version.
+    stands: BTreeMap<usize, usize>,
+    /// Per area and topic: one of the records that stand there.
+    topics: BTreeMap<(String, String), usize>,
+    /// The next version that counts, for an earlier one that counts.
+    next: Vec<Option<usize>>,
+}
+
+/// The order of statements of one record: time, position, session.
+fn stated_order(r: &Record) -> (&str, usize, &str) {
+    (r.when(), r.position, r.session.as_str())
+}
+
+impl Sources {
+    fn of(records: &[Record]) -> Sources {
+        let n = records.len();
+        let index: BTreeMap<String, usize> = records
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.id.clone(), i))
+            .collect();
+        let at = |id: &str| index.get(id).copied();
+        // The versions of one source, by their links alone.
+        let previous: Vec<Option<usize>> = records
+            .iter()
+            .map(|r| earlier_version(r, |id| at(id).map(|i| &records[i])).and_then(|o| at(&o.id)))
+            .collect();
+        let mut groups = Groups::new(n);
+        let mut depth = vec![0; n];
+        for i in 0..n {
+            let mut p = previous[i];
+            if let Some(p) = p {
+                groups.join(i, p);
+            }
+            // Bounded: links made by hand may run in a circle.
+            while let Some(x) = p
+                && depth[i] < n
+            {
+                depth[i] += 1;
+                p = previous[x];
+            }
+        }
+        // The latest version that counts stands for its source; an earlier
+        // one is superseded by the next that counts.
+        let mut next = vec![None; n];
+        let mut versions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for i in (0..n).filter(|i| records[*i].counts()) {
+            versions.entry(groups.of(i)).or_default().push(i);
+        }
+        let mut stands = BTreeMap::new();
+        let mut topics = BTreeMap::new();
+        for (s, mut l) in versions {
+            l.sort_by_key(|i| {
+                (
+                    depth[*i],
+                    stated_order(&records[*i]),
+                    records[*i].id.as_str(),
+                )
+            });
+            for w in l.windows(2) {
+                next[w[0]] = Some(w[1]);
+            }
+            if let Some(last) = l.last() {
+                stands.insert(s, *last);
+                let r = &records[*last];
+                topics
+                    .entry((r.area.clone(), r.topic.clone()))
+                    .or_insert(*last);
+            }
+        }
+        Sources {
+            index,
+            groups,
+            depth,
+            stands,
+            topics,
+            next,
+        }
+    }
+
+    fn standing(&self, i: usize) -> Option<usize> {
+        self.stands.get(&self.groups.of(i)).copied()
+    }
+
+    /// The record that stands for what the name `id` leads to in `area`: the
+    /// named record's source; when none of its versions counts, what it
+    /// replaced itself, and so on; when that ends nowhere, the topic of the
+    /// last one of them that has a record that counts. Bounded: names may
+    /// run in a circle.
+    fn reach(&self, records: &[Record], area: &str, id: &str) -> Option<usize> {
+        let mut path: Vec<usize> = Vec::new();
+        let mut at = self.index.get(id).copied();
+        while let Some(x) = at
+            && records[x].area == area
+            && !path.contains(&x)
+        {
+            if let Some(b) = self.standing(x) {
+                return (records[b].area == area).then_some(b);
+            }
+            path.push(x);
+            at = records[x]
+                .replaces
+                .as_deref()
+                .and_then(|y| self.index.get(y).copied());
+        }
+        path.iter().rev().find_map(|x| {
+            self.topics
+                .get(&(area.to_string(), records[*x].topic.clone()))
+                .copied()
+        })
+    }
+}
+
+/// A name that joins two sources into one decision.
+struct Link {
+    /// The record that names, and the record that stands for its source.
+    by: usize,
+    from: usize,
+    /// The record that stands for what the name leads to.
+    to: usize,
+}
+
+/// The names of records that count that lead to another source of their
+/// area.
+fn links(records: &[Record], s: &Sources) -> Vec<Link> {
+    records
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.counts())
+        .filter_map(|(by, r)| {
+            let from = s.standing(by).filter(|a| records[*a].area == r.area)?;
+            let to = s.reach(records, &r.area, r.replaces.as_deref()?)?;
+            (from != to).then_some(Link { by, from, to })
+        })
+        .collect()
+}
+
 /// What [`settle`] works out for each record, in the records' order: how
 /// many versions come before it, and for one that counts and is not
 /// current the id of the record that supersedes it.
@@ -370,75 +579,28 @@ struct Settled {
 }
 
 fn decide(records: &[Record]) -> Settled {
-    let n = records.len();
-    let index: BTreeMap<&str, usize> = records
+    let sources = Sources::of(records);
+    let stands = &sources.stands;
+    let order = |i: usize| stated_order(&records[i]);
+    let mut superseded_by: Vec<Option<String>> = sources
+        .next
         .iter()
-        .enumerate()
-        .map(|(i, r)| (r.id.as_str(), i))
+        .map(|x| x.map(|i| records[i].id.clone()))
         .collect();
-    let at = |id: &str| index.get(id).copied();
-    // The versions of one source, by their links alone.
-    let previous: Vec<Option<usize>> = records
-        .iter()
-        .map(|r| earlier_version(r, |id| at(id).map(|i| &records[i])).and_then(|o| at(&o.id)))
-        .collect();
-    let mut source = Groups::new(n);
-    let mut depth = vec![0; n];
-    for i in 0..n {
-        let mut p = previous[i];
-        if let Some(p) = p {
-            source.join(i, p);
-        }
-        // Bounded: links made by hand may run in a circle.
-        while let Some(x) = p
-            && depth[i] < n
-        {
-            depth[i] += 1;
-            p = previous[x];
-        }
-    }
-    let order = |i: usize| {
-        let r = &records[i];
-        (r.when(), r.position, r.session.as_str())
-    };
-    // The latest version that counts stands for its source; an earlier one
-    // is superseded by the next that counts.
-    let mut superseded_by: Vec<Option<String>> = vec![None; n];
-    let mut versions: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-    for i in (0..n).filter(|i| records[*i].counts()) {
-        versions.entry(source.of(i)).or_default().push(i);
-    }
-    let mut stands: BTreeMap<usize, usize> = BTreeMap::new();
-    for (s, mut l) in versions {
-        l.sort_by_key(|i| (depth[*i], order(*i), records[*i].id.as_str()));
-        for w in l.windows(2) {
-            superseded_by[w[0]] = Some(records[w[1]].id.clone());
-        }
-        if let Some(last) = l.last() {
-            stands.insert(s, *last);
-        }
-    }
     // Sources of one area linked by topic or by name are one decision.
-    let mut decision = Groups::new(n);
-    let mut topics: BTreeMap<(&str, &str), usize> = BTreeMap::new();
+    let mut decision = Groups::new(records.len());
     for i in stands.values().copied() {
         let r = &records[i];
-        let first = *topics.entry((&r.area, &r.topic)).or_insert(i);
-        decision.join(first, i);
-    }
-    let standing = |i: usize| stands.get(&source.of(i)).copied();
-    let mut names: Vec<(usize, usize)> = Vec::new();
-    for (i, r) in records.iter().enumerate().filter(|(_, r)| r.counts()) {
-        let Some(j) = r.replaces.as_deref().and_then(at) else {
-            continue;
-        };
-        if let (true, Some(a), Some(b)) = (records[j].counts(), standing(i), standing(j))
-            && a != b
-            && [j, a, b].iter().all(|x| records[*x].area == r.area)
-        {
-            decision.join(a, b);
-            names.push((a, b));
+        if let Some(first) = sources.topics.get(&(r.area.clone(), r.topic.clone())) {
+            decision.join(*first, i);
         }
+    }
+    let names: Vec<(usize, usize)> = links(records, &sources)
+        .into_iter()
+        .map(|l| (l.from, l.to))
+        .collect();
+    for (a, b) in &names {
+        decision.join(*a, *b);
     }
     // Of each decision the latest stated is current. At a tie, one that
     // another of the tied names is the earlier; then the order recorded.
@@ -468,9 +630,57 @@ fn decide(records: &[Record]) -> Settled {
         }
     }
     Settled {
-        depth,
+        depth: sources.depth,
         superseded_by,
     }
+}
+
+/// What is current for the name `id`: the current record of its decision,
+/// or for one that does not count of what it leads to ([`Sources::reach`]).
+/// The records are settled.
+pub(crate) fn live_for<'a>(records: &'a [Record], id: &str) -> Option<&'a Record> {
+    current_for(records, id).or_else(|| {
+        let s = Sources::of(records);
+        let area = &records[*s.index.get(id)?].area;
+        current_for(records, &records[s.reach(records, area, id)?].id)
+    })
+}
+
+/// How the topics of two records of one decision come together: the names
+/// on the shortest way from one topic to the other, each as the record that
+/// names and the record that stands for what it names. Empty when both have
+/// the same topic, or no name joins them.
+pub(crate) fn joined_by<'a>(
+    records: &'a [Record],
+    x: &Record,
+    y: &Record,
+) -> Vec<(&'a Record, &'a Record)> {
+    let links = links(records, &Sources::of(records));
+    let topic = |i: usize| (records[i].area.as_str(), records[i].topic.as_str());
+    let goal = (y.area.as_str(), y.topic.as_str());
+    let start = (x.area.as_str(), x.topic.as_str());
+    let mut ways = vec![(start, Vec::new())];
+    let mut k = 0;
+    while let Some((at, way)) = ways.get(k).cloned() {
+        if at == goal {
+            return way;
+        }
+        for l in &links {
+            let (a, b) = (topic(l.from), topic(l.to));
+            let to = match at {
+                t if t == a => b,
+                t if t == b => a,
+                _ => continue,
+            };
+            if ways.iter().all(|(t, _)| *t != to) {
+                let mut w = way.clone();
+                w.push((&records[l.by], &records[l.to]));
+                ways.push((to, w));
+            }
+        }
+        k += 1;
+    }
+    Vec::new()
 }
 
 /// The record that is current for the decision `id` belongs to, following
@@ -565,8 +775,9 @@ pub fn other_topics_line(
 /// the sources of one area that are linked by the same topic, or because one
 /// names the other in `replaces`, are one decision: the one stated latest
 /// is current, the others superseded by it, also a record that names one
-/// stated after it. A waiting or rejected record links nothing and stands
-/// for nothing. The result does not depend on the order of the records.
+/// stated after it. A waiting or rejected record stands for nothing and
+/// replaces nothing itself; a name of one leads on to what that one
+/// replaced, else to its topic. The result does not depend on the order of the records.
 pub fn settle(records: &mut [Record]) {
     let s = decide(records);
     let mut depth: BTreeMap<String, usize> = BTreeMap::new();

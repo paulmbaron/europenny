@@ -38,7 +38,7 @@ use crate::queue::{
 };
 use crate::record::{
     DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_for, current_topics,
-    earlier_version, parse, record_id, render, settle, version_id, words_digest,
+    earlier_version, live_for, parse, record_id, render, settle, version_id, words_digest,
 };
 use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
 
@@ -572,9 +572,11 @@ fn changes(
                                     .and_then(|p| before.get(p))
                                     .and_then(|p| version_reason(p, r)),
                             )
+                            .chain(joined_reason(before, after, r))
                             .collect();
                         (!reasons.is_empty()).then(|| reasons.join("; "))
                     }
+                    "superseded" | "confirmed" => joined_reason(before, after, r),
                     "not_in_latest_note" => {
                         Some("the latest note of its session no longer states it; it stays".into())
                     }
@@ -775,7 +777,8 @@ pub(crate) struct MessageRead<'a> {
 /// difference that only comes from how much of the chat is read is none. A
 /// pure decision.
 fn evidence_changed(old: &Record, new: &Record, read: &MessageRead) -> bool {
-    old.words_differ(new) || (old.quote_is_short() && asked_changed(old, new, read))
+    read.msg.is_some_and(|m| !old.stands_in(&m.own_text()))
+        || (old.quote_is_short() && asked_changed(old, new, read))
 }
 
 fn asked_changed(old: &Record, new: &Record, read: &MessageRead) -> bool {
@@ -790,26 +793,6 @@ fn asked_changed(old: &Record, new: &Record, read: &MessageRead) -> bool {
         return !o.ends_with(n) && !n.ends_with(o);
     }
     true
-}
-
-/// True when the message still holds the record's quote and, as far as the
-/// record tells, its other words are the same.
-fn holds_unchanged(m: &crate::transcript::TypedMessage, r: &Record) -> bool {
-    let text = |x: &Option<String>| crate::transcript::collapse(x.as_deref().unwrap_or(""));
-    let around = match m.check_quote(&r.quote) {
-        QuoteCheck::NotFound => return false,
-        QuoteCheck::Whole => Some((String::new(), String::new())),
-        QuoteCheck::Sentences { before, after, .. } => Some((before, after)),
-        _ => None,
-    };
-    match (&r.words, around) {
-        (Some(w), _) => *w == words_digest(&m.own_text()),
-        (None, Some((before, after))) => {
-            text(&r.before) == crate::transcript::collapse(&before)
-                && text(&r.after) == crate::transcript::collapse(&after)
-        }
-        (None, None) => true,
-    }
 }
 
 /// What a note's answer says when a resolution's quote and the words around
@@ -872,8 +855,9 @@ fn version_reason(old: &Record, new: &Record) -> Option<String> {
 /// and topic (its versions). The latest version (the one no other names as
 /// earlier) with the same words: `new` is that record (a retry adds
 /// nothing), unless the message changed around them ([`evidence_changed`]):
-/// then it is a new version like one with other words; when `new` names in `replaces` a record the latest one does not
-/// name yet, that record's id is returned for the caller to set (`Ok(Some)`).
+/// then it is a new version like one with other words; when `new` names in
+/// `replaces` a record the latest one does not name yet, that record's id is
+/// returned for the caller to set (`Ok(Some)`).
 /// Other words: a new version after the latest one, which it supersedes;
 /// words of an older version that come back are a new version too. A
 /// confirmed latest version is not replaced by another sentence of its
@@ -927,7 +911,9 @@ pub(crate) fn version_of(
     if !same_quote
         && latest.confirmed.is_some()
         && named != Some(latest.id.as_str())
-        && read.msg.is_some_and(|m| holds_unchanged(m, latest))
+        && read
+            .msg
+            .is_some_and(|m| m.holds_quote(&latest.quote) && latest.stands_in(&m.own_text()))
     {
         return Err(format!(
             "{} was confirmed by the person, and message {} still holds its words unchanged: another sentence of the same message does not replace it. Note that sentence under a topic of its own, or, when the person says it replaces {}, name {} in `replaces`",
@@ -962,27 +948,94 @@ pub(crate) fn replaces_problem(all: &[Record], id: &str, area: &str) -> Option<S
     }
 }
 
+/// Which record of another session states the same as `r` already: the same
+/// quote at the same time, from a message with the same words as far as
+/// both tell. Such a resolution adds no record of its own.
+fn same_elsewhere(all: &[Record], r: &Record) -> Option<usize> {
+    all.iter().position(|x| {
+        x.session != r.session
+            && x.same_statement(r)
+            && (x.words.is_none() || r.words.is_none() || x.words == r.words)
+    })
+}
+
+/// What is said when the resolution `r` is the record `there` of another
+/// session and names one in `replaces` that `there` does not replace: the
+/// name is not taken over, and how to give it, when that would be taken.
+/// `None` when nothing is lost. A pure decision.
+fn dropped_replaces(all: &[Record], there: &Record, r: &Record) -> Option<String> {
+    let x = r.replaces.as_deref()?;
+    let one = |id: &str| current_for(all, id).map(|c| c.id.as_str());
+    if x == there.id
+        || there.replaces.as_deref() == Some(x)
+        || (one(x).is_some() && one(x) == one(&there.id))
+    {
+        return None;
+    }
+    let current = |id: &str| one(id) == Some(id);
+    let mut s =
+        format!("; that record does not replace {x}, and this note's `replaces` was not stored");
+    if there.replaces.is_none()
+        && current(x)
+        && current(&there.id)
+        && all.iter().any(|o| o.id == x && o.area == there.area)
+    {
+        s.push_str(&format!(
+            ": to have it replaced, read session {} again (reread: true, attended) with that resolution naming {x}",
+            there.session
+        ));
+    }
+    Some(s)
+}
+
+/// The records of a note that act when it is stored: new ones, and ones
+/// that are there and name a record in `replaces` only now. Not the note
+/// sent again, nor what is not added (rejected before, or another session's
+/// record already).
+fn acting<'a>(all: &[Record], new: &'a [Record]) -> Vec<&'a Record> {
+    new.iter()
+        .filter(|r| match all.iter().find(|o| o.id == r.id) {
+            Some(o) => r.replaces.is_some() && o.replaces != r.replaces,
+            None => !all.iter().any(|x| x.blocks(r)) && same_elsewhere(all, r).is_none(),
+        })
+        .collect()
+}
+
+/// Set the record `r` replaces by name; one written before `previous`
+/// existed moves its earlier version there first.
+fn set_replaces(r: &mut Record, x: &str) {
+    if r.previous.is_none() {
+        r.previous = r.replaces.take();
+    }
+    r.replaces = Some(x.to_string());
+}
+
+/// A record as an answer names it: id, topic, quote and date.
+fn told(r: &Record) -> String {
+    let when = r.when();
+    format!(
+        "{} ({}: \"{}\", {})",
+        r.id,
+        r.topic,
+        europenny_facts::one_line(&r.quote),
+        when.get(..10).unwrap_or(when)
+    )
+}
+
 /// Why the records a note adds cannot replace what they name: a record that
 /// is superseded already (another one took its place, which the writer has
-/// not looked at), or one that two resolutions of the note name. A record
-/// that is there and names it already (the note sent again) stands, and so
-/// does a later version of the record that took its place, or the same
-/// statement from another session. A pure decision on the records.
+/// not looked at) or that the person rejected, or one that two resolutions
+/// of the note name. The note sent again stands, and so does a later version
+/// of the record that took its place. A pure decision on the records.
 pub(crate) fn stale_replaces(all: &[Record], new: &[Record]) -> Vec<String> {
     let mut settled = all.to_vec();
     settle(&mut settled);
     let mut out = Vec::new();
     let mut named: BTreeMap<&str, &str> = BTreeMap::new();
-    for r in new {
+    for r in acting(all, new) {
         let Some(x) = r.replaces.as_deref() else {
             continue;
         };
-        if all
-            .iter()
-            .any(|o| o.id == r.id && o.replaces.as_deref() == Some(x))
-        {
-            continue;
-        }
         if let Some(first) = named.insert(x, &r.topic) {
             out.push(format!(
                 "two resolutions name {x} in `replaces` ({first} and {}), and one record takes its place: name it in the one that does",
@@ -990,29 +1043,128 @@ pub(crate) fn stale_replaces(all: &[Record], new: &[Record]) -> Vec<String> {
             ));
             continue;
         }
-        let stale = settled
-            .iter()
-            .any(|o| o.id == x && o.state == RecordState::Superseded);
-        let Some(now) = current_for(&settled, x).filter(|_| stale) else {
+        let Some(old) = settled.iter().find(|o| o.id == x) else {
             continue;
         };
-        let own = settled.iter().any(|o| o.id == x && o.same_source(r));
-        if own || now.same_source(r) || (now.session != r.session && now.same_statement(r)) {
+        let what = match old.state {
+            RecordState::Superseded => "is superseded already",
+            RecordState::Rejected => "the person rejected",
+            RecordState::Current | RecordState::Proposed => continue,
+        };
+        let now = live_for(&settled, x);
+        if old.same_source(r) || now.is_some_and(|n| n.same_source(r)) {
             continue;
         }
-        let when = now.when();
+        let advice = match now {
+            None => "nothing is current in its place: leave `replaces` out".to_string(),
+            // Only a record of its own area can be named.
+            Some(n) if n.area != r.area => format!(
+                "current for it now is {} of the area {}, and a record replaces only one of its own area: note the resolution there if it replaces that one, else leave `replaces` out",
+                told(n),
+                n.area
+            ),
+            Some(n) => format!(
+                "current for it now is {}. Look at that one: name {} if this resolution replaces it, else leave `replaces` out",
+                told(n),
+                n.id
+            ),
+        };
         out.push(format!(
-            "resolution for message {} ({}): replaces names {x}, which is superseded already; current for it now is {} ({}: \"{}\", {}). Look at that one: name {} if this resolution replaces it, else leave `replaces` out",
-            r.position,
-            r.topic,
-            now.id,
-            now.topic,
-            europenny_facts::one_line(&now.quote),
-            when.get(..10).unwrap_or(when),
-            now.id
+            "resolution for message {} ({}): replaces names {x}, which {what}; {advice}",
+            r.position, r.topic
         ));
     }
     out
+}
+
+/// Why the records a note adds cannot stand as they are: together with what
+/// they name they would make one decision of two that each have a current
+/// record, and one of those would vanish behind the other. A current record
+/// that a later version of it takes the place of is not counted. A pure
+/// decision on the records.
+pub(crate) fn joining_replaces(all: &[Record], new: &[Record]) -> Vec<String> {
+    let acting = acting(all, new);
+    let mut was = all.to_vec();
+    settle(&mut was);
+    let mut then = all.to_vec();
+    for r in &acting {
+        match then.iter_mut().find(|o| o.id == r.id) {
+            Some(o) => {
+                if let Some(x) = &r.replaces {
+                    set_replaces(o, x);
+                }
+            }
+            None => then.push((*r).clone()),
+        }
+    }
+    settle(&mut then);
+    let now = |id: &str| current_for(&then, id).map(|c| c.id.clone());
+    let mut joined: BTreeMap<String, Vec<&Record>> = BTreeMap::new();
+    for r in was
+        .iter()
+        .filter(|r| r.state == RecordState::Current && !acting.iter().any(|a| a.same_source(r)))
+    {
+        if let Some(c) = now(&r.id) {
+            joined.entry(c).or_default().push(r);
+        }
+    }
+    joined
+        .into_iter()
+        .filter(|(_, l)| l.len() > 1)
+        .map(|(c, l)| {
+            let by: Vec<String> = acting
+                .iter()
+                .filter(|a| a.replaces.is_some() && now(&a.id).as_ref() == Some(&c))
+                .map(|a| format!("message {} ({})", a.position, a.topic))
+                .collect();
+            let names: Vec<String> = l.into_iter().map(told).collect();
+            format!(
+                "resolution for {}: its topic and what it names in `replaces` would make one decision of {} that are current now: {}. Give it the topic of the one it replaces, or a topic of its own with that one in `replaces`",
+                by.join(" and "),
+                names.len(),
+                names.join(" and ")
+            )
+        })
+        .collect()
+}
+
+/// Why a record is superseded by one of another topic, for its change line:
+/// the names that make the two topics one decision, and the way back when
+/// they are two things. `before` is what was there before the change. `None`
+/// when they share the topic. A pure function on settled records.
+fn joined_reason(
+    before: &BTreeMap<String, Record>,
+    after: &[Record],
+    x: &Record,
+) -> Option<String> {
+    let c = current_for(after, x.superseded_by.as_deref()?)?;
+    if c.replaces.as_deref() == Some(x.id.as_str()) {
+        return Some(format!("{} names it in `replaces`", c.id));
+    }
+    let way = crate::record::joined_by(after, x, c);
+    if way.is_empty() {
+        return None;
+    }
+    let steps: Vec<String> = way
+        .iter()
+        .map(|(by, to)| format!("{} ({}) replaces {} ({})", by.id, by.topic, to.id, to.topic))
+        .collect();
+    let started = way
+        .iter()
+        .find(|(by, _)| !before.get(&by.id).is_some_and(Record::counts));
+    let back = match started {
+        Some((by, _)) => format!("reject {} (decision_confirm)", by.id),
+        None => format!(
+            "read session {} again (session_note with reread: true, stating its other resolutions too) with {} under a topic of its own, then reject {} (decision_confirm), in this order",
+            c.session, c.id, c.id
+        ),
+    };
+    Some(format!(
+        "the topics {} and {} are one decision: {}. If they are two things, {back}",
+        x.topic,
+        c.topic,
+        steps.join("; ")
+    ))
 }
 
 /// What a note's answer says about topics: for each topic it opened in an
@@ -1612,7 +1764,12 @@ pub fn note_session(
             Err(e) => problems.push(format!("{at}: {e}")),
         }
     }
-    problems.extend(stale_replaces(&all, &records));
+    let stale = stale_replaces(&all, &records);
+    // An unattended run's record that joins two decisions waits instead.
+    if by == By::Full && stale.is_empty() {
+        problems.extend(joining_replaces(&all, &records));
+    }
+    problems.extend(stale);
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
     }
@@ -1654,16 +1811,14 @@ pub fn note_session(
             ));
             continue;
         }
-        if let Some(x) = all.iter_mut().find(|x| {
-            x.session != r.session
-                && x.same_statement(&r)
-                && (x.words.is_none() || r.words.is_none() || x.words == r.words)
-        }) {
+        if let Some(i) = same_elsewhere(&all, &r) {
+            let dropped = dropped_replaces(&all, &all[i], &r).unwrap_or_default();
+            let x = &mut all[i];
             if !x.also_in.contains(&r.session) {
                 x.also_in.push(r.session.clone());
             }
             not_added.push(format!(
-                "{} (message {}): the same statement, at the same time, is {} of session {}; noted there as also in this session",
+                "{} (message {}): the same statement, at the same time, is {} of session {}; noted there as also in this session{dropped}",
                 r.topic, r.position, x.id, x.session
             ));
             continue;
@@ -1676,10 +1831,7 @@ pub fn note_session(
     // existed moves its earlier version there first).
     for (id, x) in &name_on {
         if let Some(r) = all.iter_mut().find(|r| &r.id == id) {
-            if r.previous.is_none() {
-                r.previous = r.replaces.take();
-            }
-            r.replaces = Some(x.clone());
+            set_replaces(r, x);
         }
     }
     // A note never removes or changes a record of messages it does not
