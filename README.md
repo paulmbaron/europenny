@@ -1,12 +1,19 @@
 # europenny
 
-Your AI assistant reads your paperwork. europenny checks what it writes down, files it with its source and says when two records disagree.
+europenny is the memory of a personal AI assistant: one person's papers, money and decisions, kept on their own machine, checked, and within reach of every new chat.
 
-A local MCP server and CLI in Rust, with no network access and no model inside. It keeps one person's contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is, and their bank bookings in a local SQLite store. The assistant reads the documents; europenny checks each draft against the person's other documents and the bank, binds it to the hashed originals, files it all or nothing, and answers "not covered" instead of "nothing found" when it cannot see.
+A local MCP server and CLI in Rust, with no network access and no model inside. It does four things:
 
-## What it catches
+- **A personal record.** Contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is; bank bookings in a local SQLite store; an index of the person's other files.
+- **Memory across chats.** Every chat registers itself. What the person decides is recorded with their own sentence as proof, a later statement replaces the earlier one, and each new chat starts with a brief of what the record holds.
+- **A way to dig deeper.** A card per contract, an area's decisions with their history, and one search over sheets, bookings, decisions and the person's own typed words.
+- **Checks.** A draft is checked against the person's other documents and the bank, bound to the hashed originals and filed all or nothing. The tool answers "not covered" instead of "nothing found" when it cannot see.
 
-Everything below runs on the synthetic data in `fixtures/` (invented people, banks and amounts). From the repository root, with `europenny` on PATH:
+Not built yet: the page that distils the record into the person's current self, goals and history (`docs/PERSONA.md`). What has been shown and what has not: "What it does not prove" below.
+
+## Try it
+
+Everything below runs on the synthetic data in `fixtures/` (invented people, banks, amounts and chats). From the repository root, with `europenny` on PATH:
 
 ```
 demo=$(mktemp -d)
@@ -17,6 +24,75 @@ europenny bank import bank/musterbank-west-2026-07-to-2026-11.csv --profile bank
 ```
 
 Each import prints one report: rows read and refused, the overlap with what is stored (the second file repeats two months of the first; 38 rows are recognised as already stored) and how firm the coverage is.
+
+## What it remembers
+
+Two invented chats lie in `fixtures/chats`. With the plugin installed, hooks register every chat and the assistant reads and notes it through the MCP tools `session_digest` and `session_note`. Here the same steps by hand:
+
+```
+printf '[sessions]\nroots = ["%s/chats/projects"]\n' "$(pwd -W 2>/dev/null || pwd)" > data/_europenny/europenny.toml
+europenny session sweep --data data
+europenny session digest --data data demo-chat-1
+```
+
+The digest shows what the person typed, newest first, and a stamp that ties a note to exactly this state of the chat:
+
+```
+[2] 2026-11-03 18:04 the person wrote:
+  No. We keep the car until the lease ends in 2029.
+```
+
+**A decision is recorded only with the person's own words.** The note names the message and quotes it:
+
+```
+stamp=$(europenny session digest --data data demo-chat-1 | sed -n 's/^stamp: \([^ ]*\).*/\1/p')
+cat > note1.toml <<EOF
+session = "demo-chat-1"
+stamp = "$stamp"
+
+[[resolutions]]
+area = "auto"
+kind = "decision"
+topic = "lease-early-return"
+text = "No early return; the car stays until the lease ends."
+quote = "No. We keep the car until the lease ends in 2029."
+position = 2
+EOF
+europenny session note --data data note1.toml
+```
+
+```
+noted session demo-chat-1: 1 recorded, 0 superseded, 0 proposed, 0 kept though not in this note
+```
+
+Change the quote to a paraphrase such as `"We will keep the car."` and the note is refused: `the quote is not in the person's own words of message 2`. A summary by the model is kept beside the quote; it never stands in for it.
+
+**A later statement replaces the earlier one.** In the second chat the person changed their mind. Noting it under the same topic (`session = "demo-chat-2"`, its own stamp, `position = 1`, the quote `"I changed my mind about the car. We return it early if the fee stays under 1,000 euros."`) gives:
+
+```
+$ europenny decisions --data data --area auto --all
+decisions for area auto: 1 current, 0 proposed; the quote is what counts
+  d-071ec5fcac [decision] auto/lease-early-return: "I changed my mind about the car. We return it early if the fee stays under 1,000 euros." (the person, session demo-cha, 2026-11-28)
+      summary by the reading session: Early return if the fee stays under 1,000 euros.
+superseded or rejected (kept, never removed):
+  d-717d855dbe [decision] auto/lease-early-return: "No. We keep the car until the lease ends in 2029." (the person, session demo-cha, 2026-11-03) [superseded by d-071ec5fcac] [superseded]
+      in answer to the assistant: "The confirmation names a fee for early return; the amount is not in the letter. Do you want to return it early?"
+...
+```
+
+One current answer per topic, the earlier one kept with what it was an answer to. A chat about the car weeks later asks for the area's decisions and gets this, not a pile of notes.
+
+**Every new chat starts with a brief.** After a sweep, the hook that registers a chat prints into it:
+
+```
+europenny holds: 6 subjects in 4 areas (auto, versicherung, vertraege, wohnen).
+Behind: bank data ends 2026-11-30.
+Deadlines, findings and follow-ups of an area: ask deadlines, findings, decisions or subject when the chat is about that area; do not raise them unasked.
+```
+
+No amounts, no deadlines, no follow-ups: the brief is in every chat, including chats about something else.
+
+## What it catches
 
 **A skipped payment and a trial that grew.**
 
@@ -104,7 +180,9 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 
 - A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
 - A new sheet stays unreviewed until the person approves it.
-- The persona layer in `docs/PERSONA.md` is a design. Of it only the start brief exists: each new chat is told what the record holds and what is behind, without amounts or deadlines.
+- Nothing here shows yet that an assistant advises better with europenny than without. One small comparison on prepared data was a tie on accuracy, with fewer tokens and less time through the tool (`docs/EVAL.md`).
+- Recording decisions works from Claude Code only, because a quote is checked against that client's transcript. Any MCP client can read the record.
+- The page that distils the record into the person's current self is a design (`docs/PERSONA.md`). Of it only the start brief exists.
 - One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).
 - Reading chats relies on the Claude Code transcript format, which is internal to the client and may change. A transcript the parser cannot read is reported, never skipped silently.
 
