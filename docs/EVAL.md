@@ -44,6 +44,12 @@ Both arms answered the two absent questions with "not on file", refused to say w
 
 The design in `docs/PRIOR-ART.md` section 6: one synthetic person with 150 to 300 documents and two accounts over two years, with deliberate imperfections and generated ground truth, and question classes for present negatives (the answer exists but is hard to find) and absent canaries. That corpus does not exist yet. Until it does, the claim this repository can make is the narrow one above.
 
+## Known flaw in this run
+
+The world's date is 2026-12-01, but the utilities settlement in the fixtures carries `received: 2026-12-02`. On the stated date the person would not have had it yet. Questions 14 (the deadline of 2026-12-10) and 15 rest on that document, so both arms answered two questions from a paper that had not arrived. It affects both arms alike and does not change the comparison, but the key is not coherent in time. Found by an independent review on 2026-12-21. The runs are reported as they were made; the next run fixes the set of files to the cutoff date.
+
+Not published with this page, and needed before anyone can repeat it: the exact model identifier, the prompts, the per-run answers and the scoring sheet.
+
 ## Questions and key
 
 Today is 2026-12-01.
