@@ -889,10 +889,10 @@ mod tests {
         for _ in 0..200_000 {
             b.extend_from_slice(b"1 0 obj << ");
         }
-        let started = std::time::Instant::now();
+        // The proof is the refusal itself: the work budget ended the read
+        // (no wall-clock bound, which a loaded runner would break).
         let e = count_pages(&b).unwrap_err();
         assert!(e.contains("more work"), "{e}");
-        assert!(started.elapsed().as_secs() < 20);
         // The same with `trailer`.
         let mut t = synthetic_pdf(1, false);
         for _ in 0..200_000 {

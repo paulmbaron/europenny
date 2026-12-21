@@ -764,10 +764,10 @@ fn mark_takes_no_lock() {
     let w = World::new();
     let p = w.transcript("s-busy", &[typed("x", &day(10, 9))]);
     let held = JournalLock::acquire(&w.data).unwrap();
-    // A sweep waits for the lock and is refused; a mark does not wait.
-    let started = std::time::Instant::now();
+    // A sweep waits for the lock and is refused; a mark does not take it:
+    // with the lock held it still registers (one that took it would be
+    // refused as busy), so no wall-clock bound is needed.
     w.mark("s-busy", &p);
-    assert!(started.elapsed() < std::time::Duration::from_secs(1));
     assert_eq!(read_spool(&w.data).unwrap().marks.len(), 1);
     assert!(matches!(
         sweep(&w.data, NOW, false),
