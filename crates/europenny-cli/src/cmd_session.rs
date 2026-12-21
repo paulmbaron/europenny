@@ -53,10 +53,10 @@ enum Cmd {
     /// Fold the hooks' registrations into the queue and register transcripts
     /// in the transcript roots (configured, or learned from the hooks and
     /// then only from the time each was learned) that the queue misses or
-    /// that grew; then archive the person's typed messages into
-    /// _europenny/sessions/raw/ (at most 32 MiB of transcripts per sweep,
-    /// oldest first; --report says how many wait); then store the start
-    /// brief for the next chats in _europenny/sessions/brief.txt. Prints
+    /// that grew; then store the start brief's facts for the next chats in
+    /// _europenny/sessions/brief.json; then archive the person's typed
+    /// messages into _europenny/sessions/raw/ (at most 32 MiB of
+    /// transcripts per sweep, oldest first; --report says how many wait). Prints
     /// nothing unless --report. Does nothing when EUROPENNY_SESSION_RUN is
     /// set.
     Sweep {
@@ -300,38 +300,38 @@ pub fn run_mark(args: &[String]) -> i32 {
     0
 }
 
-/// The brief a starting chat is told at `now`: the stored one when there
-/// is one (dated when it is older than a day), else one built now within
-/// [`BRIEF_DEADLINE`]. A data folder made by this very call (`made`) is
-/// said here, not taken from the store.
+/// The brief a starting chat is told at `now`: made from the stored facts
+/// when there are some (said as of when once they are an hour old), else
+/// built now within [`BRIEF_DEADLINE`]. A data folder made by this very
+/// call (`made`) is said here, not taken from the store; the whole brief
+/// stays within its bound.
 fn start_text(data: &std::path::Path, made: bool, now: &str) -> Option<String> {
     match europenny_mcp::read_stored_brief(data) {
-        Some(s) if !made => Some(europenny_mcp::stored_brief_text(&s, now)),
-        Some(s) => Some(format!(
-            "{}\n{}",
-            europenny_mcp::created_line(&europenny_intake::shown(data)),
-            europenny_mcp::stored_brief_text(&s, now)
+        Some(s) => Some(europenny_mcp::stored_brief_text(
+            &s,
+            now,
+            made.then(|| europenny_intake::shown(data)),
         )),
         None => brief_within(data, made, BRIEF_DEADLINE),
     }
 }
 
-/// Build the start brief and store it for the next chats
-/// ([`europenny_mcp::STORED_BRIEF_FILE`]): the sweep's part, run after it,
-/// with the time it has. Why it could not be built or stored, if so.
-fn refresh_brief(data: &std::path::Path, now: &str) -> Result<(), String> {
-    let settings = Settings::new(data);
+/// Gather the start brief's facts with the sweep's settings and store
+/// them for the next chats ([`europenny_mcp::STORED_BRIEF_FILE`]): the
+/// sweep's part, with the time it has. Why they could not be gathered or
+/// stored, if so.
+fn refresh_brief(settings: &Settings, now: &str) -> Result<(), String> {
     let cache = BankCache::new();
     let run = ServerRun::new();
     let ctx = Ctx {
-        settings: &settings,
+        settings,
         today: chrono::Local::now().date_naive(),
         now: now.to_string(),
         cache: &cache,
         run: &run,
     };
-    let text = europenny_mcp::start_brief(&ctx, false)?;
-    europenny_mcp::store_brief(data, &text, now)
+    let facts = europenny_mcp::brief_facts(&ctx)?;
+    europenny_mcp::store_brief(&settings.data_dir, &facts, now)
 }
 
 /// How long the start brief may take before the hook gives up on it.
@@ -417,16 +417,17 @@ fn exec(cli: Cli) -> Result<i32> {
             // next chats, before it archives: a sweep cut off by the hook's
             // timeout while archiving has refreshed it. A failure there
             // never fails the sweep.
+            let brief_settings = settings(&common);
             let mut stored: Option<Result<(), String>> = None;
             let rep = sweep_with(&common.data, &now, dry_run, &mut || {
                 if !dry_run {
-                    stored = Some(refresh_brief(&common.data, &now));
+                    stored = Some(refresh_brief(&brief_settings, &now));
                 }
             });
             let stored = match stored {
                 Some(s) => s,
                 None if dry_run => Ok(()),
-                None => refresh_brief(&common.data, &now),
+                None => refresh_brief(&brief_settings, &now),
             };
             if quiet {
                 return Ok(0);
