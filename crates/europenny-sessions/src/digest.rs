@@ -62,6 +62,10 @@ pub struct SessionDigest {
     /// configured root shows them.
     #[serde(skip_serializing_if = "is_zero")]
     pub before_boundary: usize,
+    /// Typed messages left out because they carry no readable time and
+    /// come before anything typed since the boundary.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub untimed_before: usize,
     pub stats: ReadStats,
     pub page: usize,
     pub pages: usize,
@@ -242,6 +246,9 @@ pub fn session_digest(
             hidden.since.as_deref(),
         ));
     }
+    if hidden.untimed > 0 {
+        notes.push(crate::queue::untimed_line(hidden.untimed));
+    }
     if let Some(why) = from_archive.as_ref().map(|f| &f.why) {
         notes.push(format!(
             "{why}; it shows the person's typed messages as the archive keeps them, and the stamp names the archived part"
@@ -332,10 +339,10 @@ pub fn session_digest(
                 SessionError::refused(format!(
                     "there is no typed message at position {p}; this transcript has {}{}",
                     t.messages.len(),
-                    if hidden.count > 0 {
+                    if hidden.count + hidden.untimed > 0 {
                         format!(
                             " (and {} earlier ones before europenny began reading this client's chats, which are not shown)",
-                            hidden.count
+                            hidden.count + hidden.untimed
                         )
                     } else {
                         String::new()
@@ -388,6 +395,7 @@ pub fn session_digest(
         version: t.version.clone(),
         typed: t.messages.len(),
         before_boundary: hidden.count,
+        untimed_before: hidden.untimed,
         stats: t.stats.clone(),
         page,
         pages,
@@ -417,6 +425,8 @@ pub(crate) fn not_registered(session: &str, looked: bool) -> SessionError {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Hidden {
     pub count: usize,
+    /// Of them, without a readable time (counted apart).
+    pub untimed: usize,
     pub since: Option<String>,
 }
 
@@ -444,8 +454,13 @@ pub(crate) fn read_or_archive(
     let cfg = cfg.as_ref().map_err(String::as_str);
     crate::queue::entry_read_from(e, cfg).map_err(SessionError::refused)?;
     let (mut t, st, from) = read_whole_or_archive(data, e, marks)?;
-    let (count, since) = crate::queue::hide_entry(e, cfg, &mut t).map_err(SessionError::refused)?;
-    Ok((t, st, from, Hidden { count, since }))
+    let (left, since) = crate::queue::hide_entry(e, cfg, &mut t).map_err(SessionError::refused)?;
+    let hidden = Hidden {
+        count: left.before,
+        untimed: left.untimed,
+        since,
+    };
+    Ok((t, st, from, hidden))
 }
 
 /// [`read_or_archive`] before the boundary is applied.

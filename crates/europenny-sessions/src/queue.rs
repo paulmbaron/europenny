@@ -1447,24 +1447,70 @@ pub fn content_boundary(cfg: &SessionsConfig, transcript: &str) -> Option<String
     holding.or_else(|| cfg.learned_since.iter().max().cloned())
 }
 
-/// Leave out of `t` every typed message stamped before `since`, and every
-/// one without a readable time: what was typed before a learned root was
-/// learned is not read. Positions are not counted again, so the messages
-/// kept keep theirs. How many were left out.
-pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> usize {
-    let before = t.messages.len();
-    let times: Vec<Option<&str>> = t.messages.iter().map(|m| m.time.as_deref()).collect();
-    let keep = visible(&times, since);
-    let mut k = keep.into_iter();
-    t.messages.retain(|_| k.next().unwrap_or(false));
-    before - t.messages.len()
+/// What a boundary left out of a chat: typed messages stamped before it,
+/// and ones without a readable time that no message stamped after it
+/// precedes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Left {
+    pub before: usize,
+    pub untimed: usize,
 }
 
-/// Which of the typed messages stamped `times`, in their order, are read
-/// under the boundary `since`: the ones stamped at or after it. A pure
-/// decision on strings, shared by every path that reads a chat.
-pub(crate) fn visible(times: &[Option<&str>], since: &str) -> Vec<bool> {
-    times.iter().map(|t| typed_after(*t, since)).collect()
+impl Left {
+    pub fn total(self) -> usize {
+        self.before + self.untimed
+    }
+}
+
+/// Leave out of `t` what [`visible`] does not read under `since`: what was
+/// typed before a learned root was learned is not read. Positions are not
+/// counted again, so the messages kept keep theirs. What was left out.
+pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> Left {
+    let times: Vec<Option<&str>> = t.messages.iter().map(|m| m.time.as_deref()).collect();
+    let seen = visible(&times, since);
+    let mut left = Left::default();
+    for s in &seen {
+        match s {
+            Seen::Before => left.before += 1,
+            Seen::Untimed => left.untimed += 1,
+            Seen::After => {}
+        }
+    }
+    let mut k = seen.into_iter();
+    t.messages.retain(|_| k.next() == Some(Seen::After));
+    left
+}
+
+/// How a typed message stands to a chat's boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Seen {
+    /// Read: stamped at or after it, or without a readable time but after
+    /// a message that is.
+    After,
+    /// Stamped before it: not read.
+    Before,
+    /// Without a readable time and no message stamped after the boundary
+    /// before it: not read, counted apart.
+    Untimed,
+}
+
+/// How each of the typed messages stamped `times`, in their order, stands
+/// to the boundary `since`. A pure decision on strings, shared by every
+/// path that reads a chat.
+pub fn visible(times: &[Option<&str>], since: &str) -> Vec<Seen> {
+    let mut after = false;
+    times
+        .iter()
+        .map(|t| match t.and_then(crate::transcript::utc) {
+            Some(_) if typed_after(*t, since) => {
+                after = true;
+                Seen::After
+            }
+            Some(_) => Seen::Before,
+            None if after => Seen::After,
+            None => Seen::Untimed,
+        })
+        .collect()
 }
 
 /// True when a message stamped `time` lies at or after `since`, compared
@@ -1539,9 +1585,11 @@ pub(crate) fn hide_entry(
     e: &QueueEntry,
     cfg: Result<&SessionsConfig, &str>,
     t: &mut crate::transcript::Transcript,
-) -> Result<(usize, Option<String>), String> {
+) -> Result<(Left, Option<String>), String> {
     let since = entry_read_from(e, cfg)?.since().map(str::to_string);
-    let n = since.as_deref().map_or(0, |s| hide_before(t, s));
+    let n = since
+        .as_deref()
+        .map_or(Left::default(), |s| hide_before(t, s));
     Ok((n, since))
 }
 
@@ -1554,6 +1602,16 @@ pub(crate) fn before_boundary_line(n: usize, since: Option<&str>) -> String {
         "{n} earlier typed message{} of this chat lie{} before europenny began reading this client's chats{when}: not shown, archived, quotable or searchable; to have them read, name the transcripts folder in [sessions] roots of _europenny/europenny.toml",
         if n == 1 { "" } else { "s" },
         if n == 1 { "s" } else { "" }
+    )
+}
+
+/// The line a digest gives when typed messages without a readable time come
+/// before any message typed since the boundary.
+pub(crate) fn untimed_line(n: usize) -> String {
+    format!(
+        "{n} typed message{} of this chat carr{} no readable time and come before anything typed since europenny began reading this client's chats: not shown, archived, quotable or searchable",
+        if n == 1 { "" } else { "s" },
+        if n == 1 { "ies" } else { "y" }
     )
 }
 
@@ -2003,6 +2061,23 @@ pub fn sweep_with(
                 Probe::Unreadable(r) => {
                     e.state = State::Unreadable;
                     e.reason = Some(r);
+                }
+            }
+            // A chat never noted whose typed messages all lie before its
+            // boundary needs no note: settled here when the archive step
+            // does not see it (archiving off, its archive deleted).
+            let size = e.size.unwrap_or(0);
+            if e.state == State::New
+                && e.noted.is_none()
+                && !crate::archive::archiving(&cfg, e)
+                && e.read_from.as_ref().and_then(ReadFrom::since).is_some()
+                && size <= budget
+            {
+                budget -= size;
+                if let Ok(mut t) = read_transcript_file_at(path, size, Some(&e.session_id), &[])
+                    && let Ok((left, _)) = hide_entry(e, Ok(&cfg), &mut t)
+                {
+                    crate::archive::settle_before_boundary(e, &t, left.total());
                 }
             }
             e.probed.clone_from(&e.stamp);

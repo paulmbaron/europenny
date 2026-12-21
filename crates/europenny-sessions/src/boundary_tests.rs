@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use europenny_intake::IntakeConfig;
 use serde_json::json;
 
+use crate::queue::untimed_line;
 use crate::transcript::tests::{reply, typed};
 use crate::*;
 
@@ -197,12 +198,14 @@ fn a_digest_of_an_older_session_by_id_reads_nothing_before_the_boundary() {
             .iter()
             .all(|m| !m.text.contains("Stromvertrag"))
     );
-    // A message without a readable time counts as before the boundary.
+    // A message without a readable time and nothing typed since before it
+    // is not read either, and is said apart.
     let untimed = typed(NEW_WORDS, "not a time");
     w.transcript("p-older", "s-untimed", &[untimed]);
     let d = w.digest("s-untimed");
     assert_eq!(d.typed, 0);
-    assert!(d.render_text().contains("1 earlier typed message"));
+    assert_eq!((d.before_boundary, d.untimed_before), (0, 1));
+    assert!(d.render_text().contains("carries no readable time"));
 }
 
 #[test]
@@ -261,6 +264,35 @@ fn the_boundary_is_decided_on_strings() {
         content_boundary(&configured, &at("/a/projects/p/s.jsonl")),
         None
     );
+    // The boundary of a new chat, and of an entry: stamped wins, a legacy
+    // noted entry reads whole, an undecidable one is refused.
+    let s = at("/b/projects/p/s.jsonl");
+    assert_eq!(
+        boundary_for_new(&cfg, &s),
+        Ok(ReadFrom::Since("2026-12-05T00:00:00.000Z".into()))
+    );
+    assert_eq!(boundary_for_new(&configured, &s), Ok(ReadFrom::Whole));
+    let broken = SessionsConfig {
+        learned_problem: Some("damaged".into()),
+        ..cfg.clone()
+    };
+    assert!(boundary_for_new(&broken, &s).is_err());
+    assert!(boundary_for_new(&SessionsConfig::default(), &s).is_err());
+    let mut entries = Vec::new();
+    register(&mut entries, "s", &s, None, None, "T1", "hook");
+    let mut e = entries.remove(0);
+    assert!(entry_read_from(&e, Err("unreadable")).is_err());
+    assert!(stamp_read_from(&mut e, Ok(&broken)).is_err());
+    assert_eq!(e.read_from, None);
+    stamp_read_from(&mut e, Ok(&cfg)).unwrap();
+    stamp_read_from(&mut e, Ok(&configured)).unwrap();
+    assert_eq!(
+        entry_read_from(&e, Err("unreadable")).unwrap().since(),
+        Some("2026-12-05T00:00:00.000Z")
+    );
+    e.read_from = None;
+    e.noted = Some("T2".into());
+    assert_eq!(entry_read_from(&e, Ok(&broken)), Ok(ReadFrom::Whole));
     // Messages before it, and without a time, are left out; positions stay.
     let text = [
         typed("Vorher.", "2026-12-04T23:59:59Z"),
@@ -269,10 +301,50 @@ fn the_boundary_is_decided_on_strings() {
     ]
     .join("\n");
     let mut t = read_transcript(text.as_bytes(), u64::MAX, MAX_LINE_BYTES, None).unwrap();
-    assert_eq!(hide_before(&mut t, "2026-12-05T00:00:00.000Z"), 2);
+    assert_eq!(
+        hide_before(&mut t, "2026-12-05T00:00:00.000Z"),
+        Left {
+            before: 1,
+            untimed: 1
+        }
+    );
     assert_eq!(t.messages.len(), 1);
     assert_eq!(t.messages[0].position, 3);
     assert!(t.message(3).is_some() && t.message(1).is_none());
+    // Review item 5: one without a time that follows a message typed after
+    // the boundary is read; one before any such is counted apart.
+    let since = "2026-12-05T00:00:00.000Z";
+    assert_eq!(
+        visible(
+            &[
+                None,
+                Some("2026-12-06T00:00:00Z"),
+                None,
+                Some("2026-12-01T00:00:00Z"),
+                Some("kaputt")
+            ],
+            since
+        ),
+        [
+            Seen::Untimed,
+            Seen::After,
+            Seen::After,
+            Seen::Before,
+            Seen::After
+        ]
+    );
+    assert_eq!(
+        Left {
+            before: 2,
+            untimed: 1
+        }
+        .total(),
+        3
+    );
+    assert!(
+        untimed_line(2).contains("2 typed messages")
+            && !untimed_line(2).contains("before europenny began reading this client's chats:")
+    );
 }
 
 /// A chat resumed after the install in which nothing new was typed holds
@@ -570,4 +642,88 @@ fn an_unreadable_configuration_hides_nothing_more() {
         e.to_string().contains("cannot be decided") || e.to_string().contains("europenny.toml"),
         "{e}"
     );
+}
+
+/// Review item 4: a chat with only messages before its boundary is not
+/// left unread when the archive step never sees it (archiving off, or the
+/// person deleted its archive).
+#[test]
+fn an_all_before_chat_is_settled_without_the_archive() {
+    for off in [true, false] {
+        let w = Learned::new();
+        let p = w.transcript(
+            "p-old",
+            "s-old",
+            &[typed(OLD_WORDS, "2026-12-10T09:00:00Z")],
+        );
+        if off {
+            std::fs::write(
+                w.data.join("_europenny/europenny.toml"),
+                "[sessions]\narchive = false\n",
+            )
+            .unwrap();
+        }
+        w.mark("s-old", &p);
+        if !off {
+            // Archived with a later message, its archive deleted by the
+            // person, then the transcript rewritten to old messages only.
+            w.transcript("p-old", "s-old", &resumed_lines());
+            sweep(&w.data, "2026-12-16T12:00:20.000Z", false).unwrap();
+            assert_eq!(w.entry("s-old").state, State::New);
+            forget(&w.data, "s-old", "2026-12-16T12:00:40.000Z", false).unwrap();
+            w.transcript(
+                "p-old",
+                "s-old",
+                &[typed(OLD_WORDS, "2026-12-10T09:00:00Z")],
+            );
+            assert!(w.entry("s-old").forgotten.is_some());
+        }
+        let rep = sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+        let e = w.entry("s-old");
+        assert_eq!(e.state, State::Read, "off {off}: {e:?}");
+        assert_eq!(
+            e.reason.as_deref(),
+            Some(crate::archive::ALL_BEFORE_BOUNDARY)
+        );
+        assert_eq!(rep.unread, 1, "off {off}: only s-new is unread: {rep:?}");
+        assert!(w.archive_text("s-old").is_empty());
+    }
+}
+
+/// Review item 5: in a digest, a message without a time that comes after
+/// one typed since the boundary is shown; one before is counted in its own
+/// line, not as typed before europenny began reading.
+#[test]
+fn untimed_messages_are_said_apart() {
+    let w = Learned::new();
+    // A time that does not parse is no readable time.
+    let untimed_first = typed("Ohne Zeit vorne.", "x");
+    let untimed_later = typed("Ohne Zeit hinten.", "x");
+    let p = w.transcript(
+        "p-old",
+        "s-mixed",
+        &[
+            untimed_first,
+            typed(NEW_WORDS, "2026-12-16T09:00:00Z"),
+            untimed_later,
+        ],
+    );
+    w.mark("s-mixed", &p);
+    sweep(&w.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+    let d = w.digest("s-mixed");
+    assert_eq!(
+        (d.typed, d.before_boundary, d.untimed_before),
+        (2, 0, 1),
+        "{d:?}"
+    );
+    let text = d.render_text();
+    assert!(
+        text.contains("Ohne Zeit hinten") && !text.contains("Ohne Zeit vorne"),
+        "{text}"
+    );
+    assert!(
+        text.contains("1 typed message of this chat carries no readable time"),
+        "{text}"
+    );
+    assert!(!text.contains("earlier typed message"), "{text}");
 }

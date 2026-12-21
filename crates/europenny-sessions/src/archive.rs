@@ -633,7 +633,7 @@ pub(crate) fn take_in(
         return Ok(None);
     }
     let mut seen = t.clone();
-    let Ok((hidden, _)) = crate::queue::hide_entry(entry, Ok(&cfg), &mut seen) else {
+    let Ok((left, _)) = crate::queue::hide_entry(entry, Ok(&cfg), &mut seen) else {
         return Ok(None);
     };
     let t = &seen;
@@ -657,7 +657,7 @@ pub(crate) fn take_in(
     entry.archived = Some(stamp.to_string());
     entry.archived_parser = Some(PARSER_VERSION);
     entry.archived_position = step.last_position.or(entry.archived_position);
-    settle_before_boundary(entry, t, hidden);
+    settle_before_boundary(entry, t, left.total());
     Ok(Some(step))
 }
 
@@ -1492,6 +1492,9 @@ fn chat_messages(
                 let times: Vec<Option<&str>> =
                     s.messages.iter().map(|m| m.time.as_deref()).collect();
                 crate::queue::visible(&times, b)
+                    .into_iter()
+                    .map(|s| s == crate::queue::Seen::After)
+                    .collect()
             }
             Ok(None) => vec![true; s.messages.len()],
             Err(_) => vec![false; s.messages.len()],
