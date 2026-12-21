@@ -11,7 +11,7 @@ use europenny_facts::{KeyDef, TypeReading, Vocabulary};
 use europenny_intake::{
     DigestOptions, PullReport, PullRun, Since, WriteError, WriteRequest, digest, list_inbox,
     mark_read, note_inbox_file, payee_series, plan_write, pull_configured, recover,
-    review_all_clean, review_sheet, suggest_subjects, write_sheet,
+    review_all_clean, review_sheet, suggest_subjects, write_sheet_checked,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -85,15 +85,16 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_write",
-            description: "File a checked sheet. Changes files: moves the given inbox files to <vault>/akten/<id>.<ext> (copied, SHA-256 verified, never overwriting), writes <vault>/akten/<id>.md with reviewed: false, originals and source filled, then deletes the inbox copies. All or nothing; refused on any error, conflicts do not block. Then report to the person.",
+            description: "File a checked sheet with the receipt sheet_check gave for the same draft and originals; refused when the draft or an original changed since. Changes files: moves the given inbox files to <vault>/akten/<id>.<ext> (copied, SHA-256 verified, never overwriting), writes <vault>/akten/<id>.md with reviewed: false, originals and source filled, then deletes the inbox copies. All or nothing; refused on any error, conflicts do not block. Then report to the person.",
             input_schema: schema(
                 json!({
                     "draft": draft,
                     "originals": originals,
                     "vault": vault,
                     "new_vault": new_vault,
+                    "receipt": {"type": "string", "maxLength": 300, "description": "The receipt sheet_check gave for this draft and these originals."},
                 }),
-                &["draft", "originals"],
+                &["draft", "originals", "receipt"],
             ),
             read_only: false,
         },
@@ -178,7 +179,7 @@ Procedure
 2. Read every page. A value you cannot read is unknown, never a guess.
 3. subject_suggest with sender and refs. Reuse an existing subject key for the same matter.
 4. Draft the sheet. sheet_check it with its inbox files in page order as originals; fix every error, check again.
-5. sheet_write the same draft and originals: it files them and sets reviewed, originals and source.
+5. sheet_write the same draft and originals with its receipt: files them, sets reviewed, originals and source.
 6. Tell the person the facts, conflicts, warnings and deadlines.
 7. sheet_review only after the person's explicit ok.
 
@@ -190,7 +191,7 @@ type: contract, confirmation, invoice, settlement, notice, policy, tariff, paysl
 subject: stable key of the matter, e.g. gym-beispiel-fitness
 subject_type: kind of matter (optional), see Vocabulary
 counterparty: issuer as printed
-doc_date: date on the document
+doc_date: document date
 received: date it arrived (optional)
 source: mail:<id> for a mail; europenny sets it for inbox files
 read: {{extent: full or partial (a sheet is never a pointer), parts: pages read, e.g. \"1-3 of 5\" (required for partial), deadlines: checked or not_checked}}; full: you read every page
@@ -233,7 +234,7 @@ facts:
 deadlines:
   - {{date: 2026-12-31, what: \"Special termination right ends\", action: \"Decide whether to cancel\"}}
 ---
-A short note for a human reader.
+A short note.
 "
     )
 }
@@ -278,6 +279,7 @@ pub(crate) struct WriteArgs {
     originals: Vec<String>,
     vault: Option<String>,
     new_vault: Option<bool>,
+    receipt: Option<String>,
     format: Option<String>,
 }
 
@@ -603,6 +605,9 @@ pub(crate) fn sheet_check_coded(ctx: &Ctx<'_>, a: CheckArgs) -> Result<(String, 
     let plan = plan_write(&cfg, &base, &req, as_of).map_err(|e| e.to_string())?;
     let payments = draft_payments(ctx, &plan.check, as_of);
     let code = plan.exit_code();
+    // What sheet_write needs to file what was checked: none when it would
+    // be refused anyway.
+    let receipt = plan.can_write().then(|| plan.receipt(&a.draft));
     if format == Format::Json {
         let text = to_json(&json!({
             "can_write": plan.can_write(),
@@ -613,6 +618,7 @@ pub(crate) fn sheet_check_coded(ctx: &Ctx<'_>, a: CheckArgs) -> Result<(String, 
             "check": plan.check,
             "corrections": plan.corrections,
             "originals": plan.originals,
+            "receipt": receipt,
             "payments": payments.map(|(_, j)| j),
         }))?;
         return Ok((text, code));
@@ -626,12 +632,19 @@ pub(crate) fn sheet_check_coded(ctx: &Ctx<'_>, a: CheckArgs) -> Result<(String, 
         s.push_str(&text);
     }
     if plan.can_write() {
-        let _ = writeln!(s, "next: sheet_write with the same draft and originals");
+        let _ = writeln!(s, "receipt: {}", receipt.as_deref().unwrap_or_default());
+        let _ = writeln!(
+            s,
+            "next: sheet_write with the same draft and originals and this receipt"
+        );
     } else {
         let _ = writeln!(s, "next: fix the errors and call sheet_check again");
     }
     Ok((s, code))
 }
+
+/// The answer to a sheet_write without a receipt.
+const RECEIPT_MISSING: &str = "refused, nothing was changed: sheet_write needs the receipt sheet_check gave for this draft and these originals; call sheet_check with them and write with its receipt";
 
 pub(crate) fn sheet_write(ctx: &Ctx<'_>, a: WriteArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
@@ -642,7 +655,10 @@ pub(crate) fn sheet_write(ctx: &Ctx<'_>, a: WriteArgs) -> Result<String, String>
         originals: &a.originals,
         create_vault: a.new_vault.unwrap_or(false),
     };
-    match write_sheet(&cfg, &req, ctx.today) {
+    let Some(receipt) = a.receipt.as_deref().filter(|r| !r.trim().is_empty()) else {
+        return Err(RECEIPT_MISSING.to_string());
+    };
+    match write_sheet_checked(&cfg, &req, ctx.today, Some(receipt)) {
         Ok(out) => match format {
             Format::Json => to_json(&out),
             Format::Text => Ok(out.render_text()),
@@ -872,6 +888,18 @@ mod tests {
         call_tool(ctx, name, Some(&map))
     }
 
+    /// The sheet_write arguments `args` with the receipt sheet_check gives
+    /// for them (none when the check would refuse).
+    fn checked(ctx: &Ctx<'_>, mut args: Value) -> Value {
+        let mut c = args.clone();
+        c["format"] = json!("json");
+        let v: Value = serde_json::from_str(&call(ctx, "sheet_check", c).text).unwrap();
+        if let Some(r) = v["receipt"].as_str() {
+            args["receipt"] = json!(r);
+        }
+        args
+    }
+
     fn draft(name: &str) -> String {
         std::fs::read_to_string(fixtures().join("intake/drafts").join(name)).unwrap()
     }
@@ -1027,7 +1055,10 @@ mod tests {
         let out = call(
             &ctx,
             "sheet_write",
-            json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief.jpg", "eingang/2026-11-28-fitness-brief-2.jpg"]}),
+            checked(
+                &ctx,
+                json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief.jpg", "eingang/2026-11-28-fitness-brief-2.jpg"]}),
+            ),
         );
         assert!(!out.is_error, "{}", out.text);
         assert!(
@@ -1073,6 +1104,63 @@ mod tests {
         let out = call(&ctx, "intake_guide", json!({"format": "json"}));
         let v: Value = serde_json::from_str(&out.text).unwrap();
         assert!(v["guide"].as_str().unwrap().starts_with("europenny intake"));
+        drop(env.tmp);
+    }
+
+    /// Fault B: sheet_write files only what sheet_check checked. Without
+    /// the receipt it is refused; with a receipt from before an original
+    /// changed it is refused and names the file; checked again, it files.
+    #[test]
+    fn sheet_write_needs_the_receipt_of_what_was_checked() {
+        let env = IntakeEnv::new();
+        let ctx = env.ctx();
+        let good = draft("gym-price-letter.md");
+        let o = json!([
+            "eingang/2026-11-28-fitness-brief.jpg",
+            "eingang/2026-11-28-fitness-brief-2.jpg"
+        ]);
+        let out = call(&ctx, "sheet_write", json!({"draft": good, "originals": o}));
+        assert!(out.is_error && out.text.contains("receipt"), "{}", out.text);
+        let receipt_of = |ctx: &Ctx<'_>| {
+            let out = call(
+                ctx,
+                "sheet_check",
+                json!({"draft": good, "originals": o, "format": "json"}),
+            );
+            let v: Value = serde_json::from_str(&out.text).unwrap();
+            v["receipt"].as_str().unwrap().to_string()
+        };
+        let r = receipt_of(&ctx);
+        let text = call(&ctx, "sheet_check", json!({"draft": good, "originals": o})).text;
+        assert!(text.contains(&format!("receipt: {r}")), "{text}");
+        // The person replaces page 2 in the inbox after the check.
+        std::fs::write(
+            env.settings
+                .data_dir
+                .join("eingang/2026-11-28-fitness-brief-2.jpg"),
+            b"a rescanned page",
+        )
+        .unwrap();
+        let out = call(
+            &ctx,
+            "sheet_write",
+            json!({"draft": good, "originals": o, "receipt": r}),
+        );
+        assert!(out.is_error, "{}", out.text);
+        assert!(
+            out.text
+                .contains("the original eingang/2026-11-28-fitness-brief-2.jpg changed")
+                && out.text.contains("read it again"),
+            "{}",
+            out.text
+        );
+        let r2 = receipt_of(&ctx);
+        let out = call(
+            &ctx,
+            "sheet_write",
+            json!({"draft": good, "originals": o, "receipt": r2}),
+        );
+        assert!(!out.is_error, "{}", out.text);
         drop(env.tmp);
     }
 
@@ -1360,7 +1448,10 @@ mod tests {
         let out = call(
             &ctx,
             "sheet_write",
-            json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief.jpg"]}),
+            checked(
+                &ctx,
+                json!({"draft": draft("gym-price-letter.md"), "originals": ["eingang/2026-11-28-fitness-brief.jpg"]}),
+            ),
         );
         assert!(!out.is_error, "{}", out.text);
         assert_eq!(ctx.run.written(), 1);

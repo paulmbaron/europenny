@@ -151,7 +151,13 @@ fn every_tool_answers_in_time_on_a_grown_folder() {
             slow.push(format!("{tool}: {first:?} {repeat:?}"));
         }
     }
-    let a = args(json!({"draft": draft, "originals": [original]}));
+    let checked = args(json!({"draft": draft, "originals": [original], "format": "json"}));
+    let (_, check) = timed(&server, "sheet_check", &checked);
+    let receipt = serde_json::from_str::<serde_json::Value>(&check).unwrap()["receipt"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let a = args(json!({"draft": draft, "originals": [original], "receipt": receipt}));
     let (took, text) = timed(&server, "sheet_write", &a);
     eprintln!("sheet_write      {:>7.3} s", took.as_secs_f64());
     assert!(text.contains("written"), "{text}");

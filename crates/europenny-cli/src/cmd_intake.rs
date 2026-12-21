@@ -110,6 +110,13 @@ enum Cmd {
         /// Create the vault folder if it does not exist
         #[arg(long)]
         new_vault: bool,
+        /// The receipt `intake check` gave for this draft and these originals: the write is
+        /// refused when one of them changed since
+        #[arg(long, conflicts_with = "unchecked")]
+        receipt: Option<String>,
+        /// Write without a receipt, knowingly unchecked against what was read
+        #[arg(long)]
+        unchecked: bool,
     },
     /// Repair what an interrupted write left behind (every write runs this first);
     /// exit 0 repaired or nothing there, 1 something left that needs a look.
@@ -344,7 +351,15 @@ fn exec(cli: Cli) -> Result<i32> {
             originals,
             vault,
             new_vault,
+            receipt,
+            unchecked,
         } => {
+            if receipt.is_none() && !unchecked {
+                eprintln!(
+                    "europenny intake: refused, nothing was changed: give --receipt with the receipt europenny intake check gave for this draft and these originals, or --unchecked to write knowingly without one"
+                );
+                return Ok(2);
+            }
             let text = read_draft(&draft)?;
             let cfg = settings(&common).intake();
             let req = WriteRequest {
@@ -353,7 +368,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 originals: &originals,
                 create_vault: new_vault,
             };
-            match europenny_intake::write_sheet(&cfg, &req, today()) {
+            match europenny_intake::write_sheet_checked(&cfg, &req, today(), receipt.as_deref()) {
                 Ok(out) => {
                     if common.json {
                         print_json(&out)?;
@@ -665,8 +680,37 @@ mod tests {
         assert_eq!(run_args(&["check", "missing.md", "--data", &d]), 2);
         // Refused: an original outside the inbox.
         assert_eq!(
-            run_args(&["write", &good, "--data", &d, "--original", "../x.jpg"]),
+            run_args(&[
+                "write",
+                &good,
+                "--data",
+                &d,
+                "--unchecked",
+                "--original",
+                "../x.jpg"
+            ]),
             2
+        );
+        // Refused: neither a receipt nor --unchecked, or a receipt that is none.
+        let both = [
+            "--original",
+            "eingang/2026-11-28-fitness-brief.jpg",
+            "--original",
+            "eingang/2026-11-28-fitness-brief-2.jpg",
+        ];
+        let args = |extra: &[&str]| {
+            let mut a = vec!["write", good.as_str(), "--data", d.as_str()];
+            a.extend_from_slice(extra);
+            a.extend_from_slice(&both);
+            a.into_iter().map(String::from).collect::<Vec<_>>()
+        };
+        let run_vec = |v: Vec<String>| run_args(&v.iter().map(String::as_str).collect::<Vec<_>>());
+        assert_eq!(run_vec(args(&[])), 2);
+        assert_eq!(run_vec(args(&["--receipt", "r1-bogus"])), 2);
+        assert!(
+            tmp.path()
+                .join("eingang/2026-11-28-fitness-brief.jpg")
+                .exists()
         );
         assert_eq!(
             run_args(&[
@@ -674,6 +718,7 @@ mod tests {
                 &good,
                 "--data",
                 &d,
+                "--unchecked",
                 "--original",
                 "eingang/2026-11-28-fitness-brief.jpg",
                 "--original",
@@ -766,6 +811,7 @@ mod tests {
                 &d,
                 "--max-original-mb",
                 "0",
+                "--unchecked",
                 "--original",
                 page
             ]),

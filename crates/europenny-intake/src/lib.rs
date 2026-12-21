@@ -81,5 +81,5 @@ pub use suggest::{
 };
 pub use write::{
     MAX_ORIGINALS, PlannedOriginal, WriteError, WriteOutcome, WritePlan, WriteRequest, plan_write,
-    write_sheet,
+    receipt, receipt_problem, write_sheet, write_sheet_checked,
 };

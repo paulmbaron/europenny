@@ -331,6 +331,11 @@ fn intake_end_to_end_over_stdio() {
         text.contains("monthly_fee: here 49.90 EUR [document] vs 44.90 EUR [document]"),
         "{text}"
     );
+    let receipt = text
+        .lines()
+        .find_map(|l| l.strip_prefix("receipt: "))
+        .expect("a receipt")
+        .to_string();
 
     let (text, err) = s.call(
         7,
@@ -338,6 +343,7 @@ fn intake_end_to_end_over_stdio() {
         json!({
             "draft": draft("gym-price-letter.md"),
             "originals": ["eingang/2026-11-28-fitness-brief.jpg", "eingang/2026-11-28-fitness-brief-2.jpg"],
+            "receipt": receipt,
         }),
     );
     show("sheet_write", &text);

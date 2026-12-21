@@ -41,6 +41,7 @@ fn write_args<'a>(data: &'a str, draft: &'a str) -> Vec<&'a str> {
         draft,
         "--data",
         data,
+        "--unchecked",
         "--original",
         PAGES[0],
         "--original",

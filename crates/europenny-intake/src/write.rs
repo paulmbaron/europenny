@@ -114,9 +114,87 @@ pub struct WritePlan {
     manifest: Option<Manifest>,
 }
 
+/// The receipt's version prefix.
+const RECEIPT_PREFIX: &str = "r1";
+
+/// The receipt `sheet_check` gives for a draft and its originals in order
+/// (their inbox paths and SHA-256): `r1-<draft>-<original>...-<sum>`, 8 hex
+/// digits of each file's SHA-256 and 12 of one over all of them. A write
+/// that names it files only what was checked. A pure function.
+pub fn receipt(draft: &str, originals: &[(&str, &str)]) -> String {
+    let draft_sha = europenny_facts::sha256_hex(draft.as_bytes());
+    let mut all = format!("draft\n{draft_sha}\n");
+    let mut parts = vec![RECEIPT_PREFIX.to_string(), short(&draft_sha, 8)];
+    for (from, sha) in originals {
+        all.push_str(&format!("{from}\n{sha}\n"));
+        parts.push(short(sha, 8));
+    }
+    parts.push(short(&europenny_facts::sha256_hex(all.as_bytes()), 12));
+    parts.join("-")
+}
+
+fn short(hex: &str, n: usize) -> String {
+    hex.get(..n).unwrap_or(hex).to_string()
+}
+
+/// Why `given` is not the receipt of `draft` and `originals` as they are
+/// now, naming the file that changed; `None` when it is. A pure function.
+pub fn receipt_problem(given: &str, draft: &str, originals: &[(&str, &str)]) -> Option<String> {
+    let given = given.trim();
+    let now = receipt(draft, originals);
+    if given == now {
+        return None;
+    }
+    let again =
+        "read it again, check the draft with sheet_check and write with the receipt it gives";
+    let g: Vec<&str> = given.split('-').collect();
+    let n: Vec<&str> = now.split('-').collect();
+    if g.first() != Some(&RECEIPT_PREFIX) || g.len() < 3 {
+        return Some(format!(
+            "`{}` is not a receipt of sheet_check; check the draft with sheet_check and write with the receipt it gives",
+            europenny_facts::one_line(given)
+        ));
+    }
+    if g.len() != n.len() {
+        return Some(format!(
+            "the receipt is for {} original(s), this write names {}; check the draft with sheet_check and write with the receipt it gives",
+            g.len() - 3,
+            originals.len()
+        ));
+    }
+    if g.get(1) != n.get(1) {
+        return Some(format!(
+            "the draft changed since sheet_check gave this receipt; {again}"
+        ));
+    }
+    for (i, (from, _)) in originals.iter().enumerate() {
+        if g.get(i + 2) != n.get(i + 2) {
+            return Some(format!(
+                "the original {from} changed since sheet_check gave this receipt (or the originals are named in another order); {again}"
+            ));
+        }
+    }
+    Some(format!(
+        "the draft or an original changed since sheet_check gave this receipt; {again}"
+    ))
+}
+
 impl WritePlan {
     pub fn can_write(&self) -> bool {
         self.refusals.is_empty()
+    }
+
+    /// The receipt of this plan's draft (`draft`, as sent) and originals:
+    /// see [`receipt`].
+    pub fn receipt(&self, draft: &str) -> String {
+        receipt(draft, &self.receipt_originals())
+    }
+
+    fn receipt_originals(&self) -> Vec<(&str, &str)> {
+        self.originals
+            .iter()
+            .map(|o| (o.from.as_str(), o.sha256.as_str()))
+            .collect()
     }
 
     /// 2 when the write would be refused, else the check's code (1 when
@@ -1151,13 +1229,30 @@ fn execute(
 
 /// File a sheet and its originals, all or nothing (see the module docs).
 /// Takes the data folder's write lock and first recovers what an earlier
-/// interrupted write left behind.
+/// interrupted write left behind. Unchecked: no receipt is compared; the
+/// CLI's `--unchecked` and tests. Sessions write with
+/// [`write_sheet_checked`].
 pub fn write_sheet(
     cfg: &IntakeConfig,
     req: &WriteRequest<'_>,
     today: NaiveDate,
 ) -> Result<WriteOutcome, WriteError> {
+    write_sheet_checked(cfg, req, today, None)
+}
+
+/// [`write_sheet`] that, with a receipt from `sheet_check`, refuses under the
+/// write lock, right before filing, when the draft or any original is no
+/// longer what was checked, naming which.
+pub fn write_sheet_checked(
+    cfg: &IntakeConfig,
+    req: &WriteRequest<'_>,
+    today: NaiveDate,
+    checked: Option<&str>,
+) -> Result<WriteOutcome, WriteError> {
     let root = cfg.require_data()?;
+    let stale = |plan: &WritePlan| {
+        checked.and_then(|r| receipt_problem(r, req.draft, &plan.receipt_originals()))
+    };
     let (id, _) = draft_id_vault(cfg, req.draft, req.vault);
     let refused = |e: String| WriteError::Refused {
         reasons: vec![e],
@@ -1179,6 +1274,9 @@ pub fn write_sheet(
                     recovered: RecoveryReport::default(),
                 });
             }
+            if let Some(why) = stale(&plan) {
+                return Err(refused(why));
+            }
         }
     }
     let lock = WriteLock::acquire(root, id.as_deref()).map_err(refused)?;
@@ -1194,6 +1292,15 @@ pub fn write_sheet(
         return Err(WriteError::Refused {
             reasons: plan.refusals.clone(),
             plan: Some(Box::new(plan)),
+            recovered,
+        });
+    }
+    // The last look before filing, under the lock: the files are hashed
+    // again by this plan, and the copy verifies against these hashes.
+    if let Some(why) = stale(&plan) {
+        return Err(WriteError::Refused {
+            reasons: vec![why],
+            plan: None,
             recovered,
         });
     }
@@ -1609,6 +1716,86 @@ mod tests {
             let e = refused_untouched(root, &r);
             assert!(e.to_string().contains("Windows uses"), "{bad}: {e}");
         }
+    }
+
+    /// The receipt binds the draft and each original in order; a change
+    /// names what changed. A pure decision on strings.
+    #[test]
+    fn a_receipt_names_what_changed() {
+        let a = "a".repeat(64);
+        let b = "b".repeat(64);
+        let r = receipt("draft", &[("eingang/x.jpg", &a), ("eingang/y.jpg", &b)]);
+        assert!(r.starts_with("r1-") && r.split('-').count() == 5, "{r}");
+        assert!(r.chars().count() < 60, "short: {r}");
+        let now = |d: &str, y: &str| {
+            receipt_problem(
+                &r,
+                d,
+                &[("eingang/x.jpg", a.as_str()), ("eingang/y.jpg", y)],
+            )
+        };
+        assert_eq!(now("draft", &b), None);
+        assert!(now("draft 2", &b).unwrap().contains("the draft changed"));
+        let c = "c".repeat(64);
+        let why = now("draft", &c).unwrap();
+        assert!(why.contains("the original eingang/y.jpg changed"), "{why}");
+        assert!(why.contains("read it again"), "{why}");
+        assert!(
+            receipt_problem(&r, "draft", &[("eingang/x.jpg", &a)])
+                .unwrap()
+                .contains("for 2 original(s), this write names 1")
+        );
+        assert!(
+            receipt_problem("hello", "draft", &[])
+                .unwrap()
+                .contains("not a receipt")
+        );
+    }
+
+    /// Fault B: the receipt of sheet_check is compared under the write lock
+    /// right before filing; an original that changed after the check (here
+    /// while the write waits for the lock) refuses the write, untouched.
+    #[test]
+    fn a_write_with_a_stale_receipt_is_refused_and_names_the_file() {
+        let tmp = data_copy();
+        let root = tmp.path().to_path_buf();
+        let cfg = IntakeConfig::new(&root);
+        let good = draft("gym-price-letter.md");
+        let o = originals(&[P1, P2]);
+        let base = cfg.load_base().unwrap();
+        let plan = plan_write(&cfg, &base, &req(&good, &o), d(TODAY)).unwrap();
+        let r = plan.receipt(&good);
+        // The draft edited after the check.
+        let edited = format!("{good}\nEdited after the check.\n");
+        let before = tree_digest(&root);
+        let e = write_sheet_checked(&cfg, &req(&edited, &o), d(TODAY), Some(&r)).unwrap_err();
+        assert!(e.to_string().contains("the draft changed"), "{e}");
+        assert_eq!(tree_digest(&root), before);
+        // Page 2 replaced after the lock was taken.
+        let p2 = root.join(P2);
+        faults::hook("locked", move || {
+            std::fs::write(&p2, b"another page").unwrap()
+        });
+        let e = write_sheet_checked(&cfg, &req(&good, &o), d(TODAY), Some(&r)).unwrap_err();
+        faults::clear_hook();
+        assert!(
+            e.to_string()
+                .contains(&format!("the original {P2} changed")),
+            "{e}"
+        );
+        assert!(root.join(P1).exists() && root.join(P2).exists());
+        assert!(
+            !root
+                .join("vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md")
+                .exists()
+        );
+        // Checked again: the new receipt files it.
+        let base = cfg.load_base().unwrap();
+        let r2 = plan_write(&cfg, &base, &req(&good, &o), d(TODAY))
+            .unwrap()
+            .receipt(&good);
+        assert_ne!(r, r2);
+        write_sheet_checked(&cfg, &req(&good, &o), d(TODAY), Some(&r2)).unwrap();
     }
 
     #[test]
