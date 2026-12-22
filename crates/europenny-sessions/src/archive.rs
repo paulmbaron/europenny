@@ -24,6 +24,7 @@ use std::path::{Path, PathBuf};
 use europenny_intake::{JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
+use crate::agents::{AGENT_BYTES, add_agents, stamp_time};
 use crate::error::SessionError;
 use crate::names::{session_id_problem, transcript_path_problem};
 use crate::queue::{
@@ -31,8 +32,9 @@ use crate::queue::{
     read_own_file, read_queue, sessions_config, stat, store_queue,
 };
 use crate::transcript::{
-    PARSER_VERSION, ReadStats, Resume, Segment, Transcript, TranscriptError, TranscriptFormat,
-    TypedMessage, parse_stamp, read_transcript_file_at, read_transcript_file_resumed,
+    PARSER_VERSION, ReadStats, Resume, Segment, Touched, Transcript, TranscriptError,
+    TranscriptFormat, TypedMessage, parse_stamp, read_transcript_file_at,
+    read_transcript_file_resumed,
 };
 
 /// The folder below `_europenny/sessions` that holds the archive.
@@ -83,6 +85,20 @@ pub struct ArchivedMessage {
     pub reply_chars: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// How many more files the turn wrote than are kept.
+    #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
+    pub files_more: usize,
+    /// Files its shell commands name, and how many more they named.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+    #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
+    pub named_more: usize,
+    /// The folders the turn worked in.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    /// When the turn's last line was written, when later than `time`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     /// Typed while the assistant was working (parser 2 on).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
@@ -104,6 +120,11 @@ impl ArchivedMessage {
             reply: m.reply.clone(),
             reply_chars: m.reply_chars,
             files: m.files.clone(),
+            files_more: m.files_more,
+            named: m.named.clone(),
+            named_more: m.named_more,
+            folders: m.folders.clone(),
+            until: m.until.clone(),
             queued: m.queued,
             start: m.start,
             end: m.end,
@@ -122,6 +143,11 @@ impl ArchivedMessage {
             reply: self.reply.clone(),
             reply_chars: self.reply_chars,
             files: self.files.clone(),
+            files_more: self.files_more,
+            named: self.named.clone(),
+            named_more: self.named_more,
+            folders: self.folders.clone(),
+            until: self.until.clone(),
             queued: self.queued,
             start: self.start,
             end: self.end,
@@ -220,6 +246,8 @@ impl Stretch {
             stats_before: None,
             sources: Default::default(),
             prior: Vec::new(),
+            before_first: Default::default(),
+            agents_unread: 0,
             session_id: Some(session.to_string()),
             cwd: cwd.map(str::to_string),
             version: None,
@@ -474,6 +502,8 @@ pub struct ArchiveStep {
     /// (the archive moved on meanwhile): nothing was decided, nothing
     /// written.
     pub undecided: bool,
+    /// Subagent transcripts not read to their end.
+    pub agents_unread: usize,
 }
 
 /// The hash of the first `n` bytes of `t`, when it is known.
@@ -568,7 +598,23 @@ pub fn plan_append(
                 match last {
                     Some(l) if m.position < l.position => {}
                     Some(l) if m.position == l.position => {
-                        let a = ArchivedMessage::of(m);
+                        // What the archive knows of the turn stays: this
+                        // read takes only the subagents' newer files.
+                        let mut k = m.clone();
+                        k.files.clone_from(&l.files);
+                        k.folders.clone_from(&l.folders);
+                        k.until.clone_from(&l.until);
+                        k.named.clone_from(&l.named);
+                        k.files_more = k.files_more.max(l.files_more);
+                        k.named_more = k.named_more.max(l.named_more);
+                        k.touch(Touched {
+                            files: m.files.clone(),
+                            targets: m.named.clone(),
+                            mentions: Vec::new(),
+                            folders: m.folders.clone(),
+                            until: m.until.clone(),
+                        });
+                        let a = ArchivedMessage::of(&k);
                         if a != *l && a.segments == l.segments && a.time == l.time {
                             lines.push(ArchiveLine::Message(a));
                         }
@@ -617,6 +663,7 @@ pub fn plan_append(
         }
     }
     step.lines = lines.len();
+    step.agents_unread = t.agents_unread;
     (lines, step)
 }
 
@@ -852,7 +899,12 @@ fn read_for_archive(
     session: &str,
     archive: Option<&Archive>,
     marks: &[u64],
+    archived: Option<&str>,
 ) -> Result<(Transcript, u64), TranscriptError> {
+    let agents = |mut t: Transcript, read: u64, since| {
+        let n = add_agents(&mut t, path, session, since, AGENT_BYTES, None);
+        (t, read.saturating_add(n))
+    };
     let latest = archive.and_then(Archive::latest);
     let reach = latest.and_then(Stretch::reach);
     let mut m = marks.to_vec();
@@ -877,15 +929,17 @@ fn read_for_archive(
         };
         // Every byte is read: the part before is hashed, the rest parsed.
         match read_transcript_file_resumed(path, size, Some(session), &m, &resume) {
-            Ok(t) if known_hash(&t, n) == Some(h) => return Ok((t, size)),
+            Ok(t) if known_hash(&t, n) == Some(h) => {
+                return Ok(agents(t, size, archived.and_then(stamp_time)));
+            }
             _ => {
                 let t = read_transcript_file_at(path, size, Some(session), &m)?;
-                return Ok((t, size.saturating_mul(2)));
+                return Ok(agents(t, size.saturating_mul(2), None));
             }
         }
     }
     let t = read_transcript_file_at(path, size, Some(session), &m)?;
-    Ok((t, size))
+    Ok(agents(t, size, None))
 }
 
 /// What the sweep did for the archive.
@@ -1033,6 +1087,7 @@ pub(crate) fn pre_read(
         &e.session_id,
         before.as_ref().map(|(a, _)| a),
         &marks,
+        e.archived.as_deref(),
     );
     Ok(Some(PreRead {
         stamp,
@@ -1086,6 +1141,7 @@ pub(crate) fn archive_one(
                 session,
                 before.as_ref().map(|(a, _)| a),
                 &marks,
+                e.archived.as_deref(),
             );
             (st.stamp, st.size, before, read, e.clone())
         }
@@ -1194,6 +1250,13 @@ fn sweep_archive_with(
         match archive_one(data, id, now, &mut || {}, pre.remove(id)) {
             Ok(Some((step, parsed))) => {
                 a.bytes += parsed;
+                if step.agents_unread > 0 {
+                    a.warnings.push(format!(
+                        "session {id}: {} subagent transcripts were not read to their end (at most {} MB per chat and sweep); files they wrote may be missing in recent_work",
+                        step.agents_unread,
+                        AGENT_BYTES / (1024 * 1024)
+                    ));
+                }
                 if step.undecided {
                     // Moved meanwhile: the next sweep takes it.
                     a.remaining += 1;
@@ -1374,14 +1437,42 @@ pub fn forget(
     Ok(rep)
 }
 
-/// One typed message from the archive, for `search`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+/// One typed message, for `search` and `recent_work`, with what its turn
+/// touched.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ChatMessage {
     pub session: String,
     pub position: usize,
     pub time: Option<String>,
-    /// The person's own words, whitespace collapsed.
+    /// The person's own words, whitespace collapsed; empty when the message
+    /// held none (an image, a paste).
     pub text: String,
+    /// When its turn ended, as far as read.
+    pub until: Option<String>,
+    pub files: Vec<String>,
+    /// Files of the turn beyond those kept.
+    pub files_more: usize,
+    /// Files its shell commands name.
+    pub named: Vec<String>,
+    pub named_more: usize,
+    pub folders: Vec<String>,
+}
+
+impl ChatMessage {
+    pub(crate) fn of(session: &str, m: &TypedMessage) -> ChatMessage {
+        ChatMessage {
+            session: session.to_string(),
+            position: m.position,
+            time: m.time.clone(),
+            text: m.own_text(),
+            until: m.until.clone(),
+            files: m.files.clone(),
+            files_more: m.files_more,
+            named: m.named.clone(),
+            named_more: m.named_more,
+            folders: m.folders.clone(),
+        }
+    }
 }
 
 /// Every typed message the archive holds.
@@ -1401,6 +1492,17 @@ pub struct ChatArchive {
     /// of their chat (or whose chat has no boundary that can be decided):
     /// not searched.
     pub hidden: usize,
+    /// Per chat how far its archive goes: where `recent_work` reads on.
+    pub(crate) ends: std::collections::HashMap<String, ArchiveEnd>,
+}
+
+/// The end of a chat's archive.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub(crate) struct ArchiveEnd {
+    /// The transcript length archived.
+    pub reach: u64,
+    pub format: TranscriptFormat,
+    pub last: Option<TypedMessage>,
 }
 
 /// How many bytes of archive files one search reads afresh; files read
@@ -1426,6 +1528,7 @@ struct CachedChats {
     messages: Vec<ChatMessage>,
     skipped: usize,
     hidden: usize,
+    end: Option<ArchiveEnd>,
     /// The boundary it was read under ([`search_boundary`]): read again when
     /// it changes.
     boundary: Result<Option<String>, String>,
@@ -1436,6 +1539,8 @@ struct CachedChats {
 #[derive(Debug, Clone, Default)]
 pub struct ChatCache {
     files: std::collections::HashMap<String, CachedChats>,
+    /// What `recent_work` read of running chats.
+    pub(crate) live: std::collections::HashMap<String, crate::recent::LiveChat>,
 }
 
 /// Read every archive file: the typed messages of all stretches, a message
@@ -1525,6 +1630,13 @@ pub fn archived_chats_cached(
                     messages,
                     skipped: a.skipped,
                     hidden,
+                    end: a.latest().and_then(|s| {
+                        Some(ArchiveEnd {
+                            reach: s.reach()?.0,
+                            format: s.format,
+                            last: s.messages.last().map(ArchivedMessage::typed),
+                        })
+                    }),
                     boundary,
                 };
                 cache.files.insert(name.clone(), c.clone());
@@ -1534,6 +1646,9 @@ pub fn archived_chats_cached(
         out.sessions += 1;
         out.skipped += c.skipped;
         out.hidden += c.hidden;
+        if let Some(end) = c.end {
+            out.ends.insert(id.to_string(), end);
+        }
         kept.push((name, c.messages));
     }
     kept.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1579,25 +1694,25 @@ fn chat_messages(
                 }
                 continue;
             }
-            let text = m.typed().own_text();
-            if text.is_empty() {
+            let mut c = ChatMessage::of(id, &m.typed());
+            // An archive line from before folders were kept: the folder
+            // the chat started in.
+            if c.folders.is_empty() {
+                c.folders.extend(a.cwd.clone());
+            }
+            if c.text.is_empty() && c.files.is_empty() && c.folders.is_empty() {
                 continue;
             }
             // Without a time two messages with the same words cannot be
             // told to be one: both stay.
             if let Some(t) = &m.time {
-                let key = (t.clone(), text.clone());
+                let key = (t.clone(), c.text.clone());
                 if seen.contains(&key) {
                     continue;
                 }
                 seen.push(key);
             }
-            kept.push(ChatMessage {
-                session: id.to_string(),
-                position: m.position,
-                time: m.time.clone(),
-                text,
-            });
+            kept.push(c);
         }
     }
     kept.sort_by(|a, b| {

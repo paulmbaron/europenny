@@ -17,7 +17,9 @@
 //! messages in `sessions/raw/`). No file of the person is
 //! written, and a transcript is only ever read. See docs/SESSIONS.md.
 
+mod agents;
 mod archive;
+mod commands;
 mod digest;
 mod error;
 mod guide;
@@ -27,6 +29,7 @@ mod notefile;
 mod project;
 mod proof;
 mod queue;
+mod recent;
 mod record;
 mod setup;
 mod transcript;
@@ -78,10 +81,14 @@ pub use queue::{
     SPOOL_TMP_PREFIX, Seen, SessionsConfig, Spool, SpoolMark, Stat, State, SweepReport,
     after_learned, below_root, beyond_noted, boundary_for_new, content_boundary, coverage,
     entry_read_from, find_in_roots, gone_before_read, hide_before, in_reading_run, link_on_the_way,
-    mark, mark_start, newest, noted_part, now_text, parse_hook_input, partly_read, queue_view,
-    read_queue, read_spool, register, register_from_roots, sessions_config, settle_beyond,
-    spool_waiting, stamp_read_from, start_line, start_refusal, stat, stat_of, sweep, sweep_with,
-    tmp_is_young, visible,
+    mark, mark_start, newest, not_started, noted_part, now_text, parse_hook_input, partly_read,
+    queue_view, read_queue, read_spool, register, register_from_roots, sessions_config,
+    settle_beyond, spool_waiting, stamp_read_from, start_line, start_refusal, stat, stat_of, sweep,
+    sweep_with, tmp_is_young, visible,
+};
+pub use recent::{
+    ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, RecentRequest, RecentWork, Skip, WorkFile,
+    WorkPlace, WorkTouch, chat_work, normal_path, recent_work,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,
@@ -110,5 +117,7 @@ mod acceptance;
 mod archive_tests;
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod recent_tests;
 #[cfg(test)]
 mod replace_tests;

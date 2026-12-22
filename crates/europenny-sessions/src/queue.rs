@@ -924,6 +924,13 @@ impl QueueView {
         self.entries.iter().find(|e| e.session_id == id)
     }
 
+    /// Chats registered at their start that have not written a transcript:
+    /// running with nothing typed yet, or closed that way. Neither unread
+    /// nor gone.
+    pub fn not_started(&self) -> usize {
+        self.entries.iter().filter(|e| not_started(e)).count()
+    }
+
     fn with_state(&self, s: State) -> Vec<&QueueEntry> {
         let mut v: Vec<&QueueEntry> = self.entries.iter().filter(|e| e.state == s).collect();
         v.sort_by(|a, b| newest(b).cmp(newest(a)));
@@ -935,7 +942,7 @@ impl QueueView {
         let mut v: Vec<&QueueEntry> = self
             .entries
             .iter()
-            .filter(|e| e.state.is_unread())
+            .filter(|e| e.state.is_unread() && !not_started(e))
             .collect();
         v.sort_by(|a, b| newest(b).cmp(newest(a)));
         v
@@ -1182,6 +1189,35 @@ pub fn register_from_roots(
 }
 
 /// Sessions whose transcript went away before any note read them.
+/// True for a chat a hook registered whose transcript nobody has seen yet:
+/// the client writes the file only with the first message, after the
+/// SessionStart hook ran.
+pub fn not_started(e: &QueueEntry) -> bool {
+    e.state == State::New && e.stamp.is_none()
+}
+
+/// Look again at the chats whose transcript was never seen: one that is
+/// there now is an ordinary new chat, any other has not started. An entry
+/// an earlier version called gone for this reason is set right. In memory;
+/// a sweep stores it.
+fn look_for_unseen(entries: &mut [QueueEntry]) {
+    for e in entries {
+        if e.stamp.is_some()
+            || !matches!(e.state, State::New | State::Gone)
+            || transcript_path_problem(&e.transcript).is_some()
+        {
+            continue;
+        }
+        e.state = State::New;
+        e.reason = None;
+        if let Some(s) = stat(Path::new(&e.transcript)) {
+            e.size = Some(s.size);
+            e.modified = s.modified;
+            e.stamp = Some(s.stamp);
+        }
+    }
+}
+
 fn gone_unread(entries: &[QueueEntry]) -> usize {
     entries.iter().filter(|e| gone_before_read(e)).count()
 }
@@ -1304,7 +1340,8 @@ pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
             data_dir,
         )));
     }
-    let q = read_queue(data_dir)?;
+    let mut q = read_queue(data_dir)?;
+    look_for_unseen(&mut q.entries);
     let roots = sessions_config(data_dir).map_or(0, |c| c.roots.len());
     let view = QueueView {
         entries: q.entries,
@@ -1335,6 +1372,7 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     let spool = read_spool(data_dir)?;
     let mut entries = q.entries;
     fold(&mut entries, &spool.marks);
+    look_for_unseen(&mut entries);
     Ok(QueueView {
         entries,
         pending_marks: spool.marks.len(),
@@ -2120,6 +2158,7 @@ pub fn sweep_with(
         rep.warnings
             .push(format!("{n} registered chat(s) are not read yet: {why}"));
     }
+    look_for_unseen(&mut l.queue.entries);
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     let mut pre_reads = std::collections::HashMap::new();
@@ -2135,6 +2174,9 @@ pub fn sweep_with(
                 e.state = State::Unreadable;
                 e.reason = Some(p);
             }
+            continue;
+        }
+        if not_started(e) {
             continue;
         }
         let path = Path::new(&e.transcript);
@@ -2295,7 +2337,7 @@ pub fn sweep_with(
         .queue
         .entries
         .iter()
-        .filter(|e| e.state.is_unread())
+        .filter(|e| e.state.is_unread() && !not_started(e))
         .count();
     rep.changed = l.queue.entries != before || !l.consumed.is_empty() || !l.bad_spool.is_empty();
     if let (true, Some(lock)) = (rep.changed, &lock) {

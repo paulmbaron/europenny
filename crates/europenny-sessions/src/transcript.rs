@@ -32,8 +32,84 @@ pub const MAX_MESSAGE_CHARS: usize = 100_000;
 pub const PARSER_VERSION: u32 = 2;
 /// The most characters kept of an assistant reply.
 pub const MAX_REPLY_CHARS: usize = 600;
-/// The most files listed per turn.
-pub const MAX_TURN_FILES: usize = 20;
+/// The most files kept per turn; the rest is counted
+/// ([`TypedMessage::files_more`]), never dropped silently. The same bound
+/// holds for the folders of a turn.
+pub const MAX_TURN_FILES: usize = 200;
+/// The most files named in shell commands kept per turn, what a command
+/// writes to by its form first; the rest is counted
+/// ([`TypedMessage::named_more`]).
+pub const MAX_TURN_NAMED: usize = 100;
+
+/// What the assistant touched: the files its file tools wrote, the folders
+/// it worked in, and until when. Paths as the client gave them, each once.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Touched {
+    pub files: Vec<String>,
+    /// Files shell commands write to by their form, then others they name
+    /// ([`crate::commands`]).
+    pub targets: Vec<String>,
+    pub mentions: Vec<String>,
+    pub folders: Vec<String>,
+    /// The time of the last line (UTC, RFC 3339).
+    pub until: Option<String>,
+}
+
+impl Touched {
+    fn add(list: &mut Vec<String>, p: &str) {
+        let p = europenny_facts::one_line(p);
+        if !p.is_empty() && !list.contains(&p) {
+            list.push(p);
+        }
+    }
+
+    pub(crate) fn merge(&mut self, o: Touched) {
+        for f in &o.files {
+            Self::add(&mut self.files, f);
+        }
+        for f in &o.targets {
+            Self::add(&mut self.targets, f);
+        }
+        for f in &o.mentions {
+            Self::add(&mut self.mentions, f);
+        }
+        for f in &o.folders {
+            Self::add(&mut self.folders, f);
+        }
+        self.until = self.until.take().max(o.until);
+    }
+
+    /// Take in the blocks of an assistant line: the files written, and
+    /// what a shell command run in `cwd` names. The command itself is not
+    /// kept.
+    fn blocks(&mut self, blocks: &[RawBlock], cwd: Option<&str>) {
+        for b in blocks
+            .iter()
+            .filter(|b| b.kind.as_deref() == Some("tool_use"))
+        {
+            let Some(input) = &b.input else { continue };
+            match b.name.as_deref() {
+                Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit") => {
+                    if let Some(p) = input.file_path.as_ref().or(input.notebook_path.as_ref()) {
+                        Self::add(&mut self.files, p);
+                    }
+                }
+                Some(shell @ ("Bash" | "PowerShell")) => {
+                    if let Some(Lenient::Text(c)) = &input.command {
+                        let n = crate::commands::named_in(c, cwd, shell == "PowerShell");
+                        self.merge(Touched {
+                            targets: n.targets,
+                            mentions: n.mentions,
+                            folders: n.folders,
+                            ..Touched::default()
+                        });
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
 
 /// How the typed messages of a transcript were told apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -94,8 +170,24 @@ pub struct TypedMessage {
     pub reply: Option<String>,
     /// The length of that last text before it was shortened.
     pub reply_chars: usize,
-    /// Files the assistant wrote or edited in this turn.
+    /// Files the assistant and its subagents wrote or edited in this turn,
+    /// at most [`MAX_TURN_FILES`].
     pub files: Vec<String>,
+    /// How many more files the turn wrote.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_more: usize,
+    /// Files its shell commands name, at most [`MAX_TURN_NAMED`]: weaker
+    /// than `files`, a command may only have read them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub named: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub named_more: usize,
+    /// The folders the turn worked in.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub folders: Vec<String>,
+    /// The time of the turn's last line, when later than the message.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<String>,
     /// Typed while the assistant was working: the client wrote it as a
     /// `queued_command` attachment, not as a `user` line.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -110,7 +202,69 @@ pub struct TypedMessage {
     pub end: u64,
 }
 
+pub(crate) fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 impl TypedMessage {
+    /// A message whose line was not read, only what its turn touched.
+    pub(crate) fn unread(time: Option<String>) -> TypedMessage {
+        TypedMessage {
+            position: 0,
+            time,
+            segments: Vec::new(),
+            cut: false,
+            asked: None,
+            asked_from: None,
+            reply: None,
+            reply_chars: 0,
+            files: Vec::new(),
+            files_more: 0,
+            named: Vec::new(),
+            named_more: 0,
+            folders: Vec::new(),
+            until: None,
+            queued: false,
+            start: 0,
+            end: 0,
+        }
+    }
+
+    /// Add what was touched in this turn beyond what the message lists:
+    /// at most [`MAX_TURN_FILES`] files kept, the rest counted.
+    pub(crate) fn touch(&mut self, more: Touched) {
+        let mut all = Touched {
+            files: std::mem::take(&mut self.files),
+            targets: std::mem::take(&mut self.named),
+            mentions: Vec::new(),
+            folders: std::mem::take(&mut self.folders),
+            until: self.until.take(),
+        };
+        all.merge(more);
+        self.files_more = self
+            .files_more
+            .max(all.files.len().saturating_sub(MAX_TURN_FILES));
+        all.files.truncate(MAX_TURN_FILES);
+        all.folders.truncate(MAX_TURN_FILES);
+        let written = |f: &String| all.files.contains(f);
+        let mut named = all.targets;
+        named.extend(
+            all.mentions
+                .into_iter()
+                .filter(|m| !named.contains(m))
+                .collect::<Vec<_>>(),
+        );
+        named.retain(|f| !written(f));
+        self.named_more = self
+            .named_more
+            .max(named.len().saturating_sub(MAX_TURN_NAMED));
+        named.truncate(MAX_TURN_NAMED);
+        self.named = named;
+        self.files = all.files;
+        self.folders = all.folders;
+        self.until = all.until.filter(|u| Some(u) > self.time.as_ref());
+    }
+
     /// The message as shown: own words as typed, other blocks as a note.
     pub fn display(&self) -> String {
         let mut out = String::new();
@@ -734,6 +888,14 @@ pub struct Transcript {
     /// before the one it starts at.
     #[serde(skip)]
     pub prior: Vec<(usize, Option<String>)>,
+    /// What was touched before the first typed message read: in a read that
+    /// starts in the middle ([`read_tail`]) the turn of a message before it.
+    #[serde(skip)]
+    pub(crate) before_first: Touched,
+    /// Subagent transcripts not read to their end (the bound on what one
+    /// read takes): files they wrote may be missing.
+    #[serde(skip)]
+    pub(crate) agents_unread: usize,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
@@ -744,6 +906,28 @@ pub struct Transcript {
 }
 
 impl Transcript {
+    /// Nothing read.
+    pub(crate) fn empty(format: TranscriptFormat) -> Transcript {
+        Transcript {
+            format,
+            messages: Vec::new(),
+            read_bytes: 0,
+            read_hash: String::new(),
+            prefix_hashes: Vec::new(),
+            stats_before: None,
+            sources: BTreeMap::new(),
+            prior: Vec::new(),
+            before_first: Touched::default(),
+            agents_unread: 0,
+            session_id: None,
+            cwd: None,
+            version: None,
+            first_time: None,
+            last_time: None,
+            stats: ReadStats::default(),
+        }
+    }
+
     /// The typed message at `position`.
     pub fn message(&self, position: usize) -> Option<&TypedMessage> {
         position
@@ -992,10 +1176,20 @@ struct Origin {
     prompt_source: Option<String>,
 }
 
+/// A field that is text for the tools read here and may be anything for
+/// another tool.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum Lenient {
+    Text(String),
+    Other(serde::de::IgnoredAny),
+}
+
 #[derive(Debug, Deserialize)]
 struct RawInput {
     file_path: Option<String>,
     notebook_path: Option<String>,
+    command: Option<Lenient>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1060,7 +1254,7 @@ struct Candidate {
     reply: Option<String>,
     reply_time: Option<String>,
     reply_chars: usize,
-    files: Vec<String>,
+    touched: Touched,
     /// A `queued_command` attachment: typed while the assistant worked.
     queued: bool,
     /// The byte offset where its line starts.
@@ -1335,9 +1529,22 @@ struct Builder {
     /// as a candidate, as much as its last [`MAX_ASKED_CHARS`] + 1
     /// characters need.
     pending_text: AssistantText,
+    /// What was touched before the first candidate.
+    before_first: Touched,
+    /// A read that starts in the middle: the format known from elsewhere
+    /// and the typed messages before it.
+    tail: Option<(TranscriptFormat, usize)>,
 }
 
 impl Builder {
+    /// Where what is touched now belongs: the turn of the last candidate.
+    fn turn(&mut self) -> &mut Touched {
+        match self.candidates.last_mut() {
+            Some(c) => &mut c.touched,
+            None => &mut self.before_first,
+        }
+    }
+
     fn time(&mut self, ts: Option<&str>) -> Option<String> {
         let t = utc(ts?)?;
         if self.first_time.as_ref().is_none_or(|f| t < *f) {
@@ -1388,6 +1595,16 @@ impl Builder {
             (&self.expected, &raw.session_id),
             (Some(want), Some(got)) if want != got
         );
+        // Every line names the folder the chat works in at that moment.
+        let here = (!foreign).then(|| Touched {
+            folders: raw
+                .cwd
+                .iter()
+                .map(|c| europenny_facts::one_line(c))
+                .collect(),
+            until: raw.timestamp.as_deref().and_then(utc),
+            ..Touched::default()
+        });
         match raw.kind.as_deref() {
             Some("user" | "assistant") if foreign => {
                 // Another session's line in this file: counted, never read
@@ -1412,6 +1629,9 @@ impl Builder {
             Some("assistant") => self.assistant(raw),
             Some("attachment") => self.attachment(raw),
             _ => self.stats.skipped += 1,
+        }
+        if let Some(here) = here {
+            self.turn().merge(here);
         }
     }
 
@@ -1551,7 +1771,7 @@ impl Builder {
             reply: None,
             reply_time: None,
             reply_chars: 0,
-            files: Vec::new(),
+            touched: Touched::default(),
             queued,
             start: self.line_start,
             end: self.at,
@@ -1561,12 +1781,16 @@ impl Builder {
     fn assistant(&mut self, raw: RawLine) {
         self.stats.assistant_lines += 1;
         let time = self.common(&raw);
-        if raw.is_sidechain == Some(true) {
-            return;
-        }
+        let side = raw.is_sidechain == Some(true);
+        let cwd = raw.cwd;
         let Some(RawContent::Blocks(blocks)) = raw.message.and_then(|m| m.content) else {
             return;
         };
+        // A subagent's lines give what it touched, never its text.
+        self.turn().blocks(&blocks, cwd.as_deref());
+        if side {
+            return;
+        }
         for b in &blocks {
             if b.kind.as_deref() == Some("text") {
                 let t = b.text.as_deref().unwrap_or_default();
@@ -1578,32 +1802,14 @@ impl Builder {
         let Some(c) = self.candidates.last_mut() else {
             return;
         };
-        {
-            for b in blocks {
-                match b.kind.as_deref() {
-                    Some("text") => {
-                        let t = b.text.unwrap_or_default();
-                        if !t.trim().is_empty() {
-                            let (s, n) = cut_chars(t.trim(), MAX_REPLY_CHARS);
-                            c.reply = Some(s);
-                            c.reply_time.clone_from(&time);
-                            c.reply_chars = n;
-                        }
-                    }
-                    Some("tool_use") => {
-                        let writes = matches!(
-                            b.name.as_deref(),
-                            Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit")
-                        );
-                        let path = b.input.and_then(|i| i.file_path.or(i.notebook_path));
-                        if let (true, Some(p)) = (writes, path) {
-                            let p = europenny_facts::one_line(&p);
-                            if !c.files.contains(&p) && c.files.len() < MAX_TURN_FILES {
-                                c.files.push(p);
-                            }
-                        }
-                    }
-                    _ => {}
+        for b in blocks {
+            if b.kind.as_deref() == Some("text") {
+                let t = b.text.unwrap_or_default();
+                if !t.trim().is_empty() {
+                    let (s, n) = cut_chars(t.trim(), MAX_REPLY_CHARS);
+                    c.reply = Some(s);
+                    c.reply_time.clone_from(&time);
+                    c.reply_chars = n;
                 }
             }
         }
@@ -1625,7 +1831,7 @@ impl Builder {
                 ));
             }
         }
-        if !self.any_parsed {
+        if !self.any_parsed && self.tail.is_none() {
             return Err(TranscriptError::Unreadable(if self.stats.lines == 0 {
                 "the file is empty".into()
             } else {
@@ -1635,7 +1841,7 @@ impl Builder {
                 )
             }));
         }
-        if !self.any_user {
+        if !self.any_user && self.tail.is_none() {
             let types: Vec<String> = self
                 .unknown_types
                 .iter()
@@ -1652,16 +1858,22 @@ impl Builder {
                 }
             )));
         }
-        let format = match &self.resume {
-            Some(r) => r.format,
-            None if self.any_origin => TranscriptFormat::Origin,
-            None => TranscriptFormat::NoTypedMarker,
+        let format = match (&self.resume, &self.tail) {
+            (Some(r), _) => r.format,
+            (None, Some((f, _))) => *f,
+            _ if self.any_origin => TranscriptFormat::Origin,
+            _ => TranscriptFormat::NoTypedMarker,
         };
-        let base = self.resume.as_ref().map_or(0, |r| r.position_before);
+        let base = match (&self.resume, &self.tail) {
+            (Some(r), _) => r.position_before,
+            (None, Some((_, n))) => *n,
+            _ => 0,
+        };
         let mut first_asked = self.resume.as_ref().map(|r| r.asked.clone());
         // Keep the messages typed under the format's rule; what followed a
         // dropped candidate belongs to the turn before it.
         let mut messages: Vec<TypedMessage> = Vec::new();
+        let mut before_first = self.before_first;
         let mut stats = self.stats;
         // What a kept message answers: all assistant text since the kept
         // message before it, a dropped user line in between notwithstanding.
@@ -1693,7 +1905,7 @@ impl Builder {
                     }
                 };
                 sources.insert(position, source);
-                messages.push(TypedMessage {
+                let mut m = TypedMessage {
                     position,
                     time: c.time,
                     segments: c.segments,
@@ -1702,11 +1914,18 @@ impl Builder {
                     asked_from,
                     reply: c.reply,
                     reply_chars: c.reply_chars,
-                    files: c.files,
+                    files: Vec::new(),
+                    files_more: 0,
+                    named: Vec::new(),
+                    named_more: 0,
+                    folders: Vec::new(),
+                    until: None,
                     queued: c.queued,
                     start: c.start,
                     end: c.end,
-                });
+                };
+                m.touch(c.touched);
+                messages.push(m);
             } else if let Some(prev) = messages.last_mut() {
                 if c.reply.is_some() {
                     prev.reply = c.reply;
@@ -1715,11 +1934,9 @@ impl Builder {
                         s.reply = c.reply_time;
                     }
                 }
-                for f in c.files {
-                    if !prev.files.contains(&f) && prev.files.len() < MAX_TURN_FILES {
-                        prev.files.push(f);
-                    }
-                }
+                prev.touch(c.touched);
+            } else {
+                before_first.merge(c.touched);
             }
         }
         Ok(Transcript {
@@ -1737,6 +1954,8 @@ impl Builder {
             stats_before: None,
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
+            before_first,
+            agents_unread: 0,
         })
     }
 }
@@ -1766,7 +1985,7 @@ pub fn read_transcript_at<R: std::io::Read>(
     session: Option<&str>,
     marks: &[u64],
 ) -> Result<Transcript, TranscriptError> {
-    read_inner(reader, limit, max_line, session, marks, None)
+    read_inner(reader, limit, max_line, session, marks, Begin::Start)
 }
 
 /// Where a read starts again: at the line of the last archived typed
@@ -1806,7 +2025,108 @@ pub fn read_transcript_resumed<R: std::io::Read>(
     marks: &[u64],
     resume: &Resume,
 ) -> Result<Transcript, TranscriptError> {
-    read_inner(reader, limit, max_line, session, marks, Some(resume))
+    read_inner(
+        reader,
+        limit,
+        max_line,
+        session,
+        marks,
+        Begin::Message(resume),
+    )
+}
+
+/// Where a read begins.
+enum Begin<'a> {
+    Start,
+    /// At an archived message; the bytes before it are hashed.
+    Message(&'a Resume),
+    /// The reader stands in the middle of the file: the offset, the format
+    /// known and the typed messages before it.
+    Middle(u64, TranscriptFormat, usize),
+}
+
+/// A reader that ends when the time is up: the line it was in is then an
+/// unfinished one and left out.
+pub(crate) struct Until<R> {
+    pub inner: R,
+    pub deadline: std::time::Instant,
+}
+
+impl<R: std::io::Read> std::io::Read for Until<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if std::time::Instant::now() >= self.deadline {
+            return Ok(0);
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// Open a regular file at `start`; a link is refused.
+pub(crate) fn open_at(path: &Path, start: u64) -> Result<std::fs::File, TranscriptError> {
+    use std::io::Seek as _;
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(TranscriptError::Unreadable(
+            "it is a link or not a regular file; links are not followed".into(),
+        ));
+    }
+    let mut f = std::fs::File::open(path)?;
+    f.seek(std::io::SeekFrom::Start(start))?;
+    Ok(f)
+}
+
+/// Read only bytes `start..size` of a transcript, until `deadline`: for a
+/// view that needs what was touched lately, not for the archive or a note
+/// (its hash covers only this part). `known` is the format and the number
+/// of typed messages before `start`; a line cut at `start` is skipped. What
+/// was touched before the first typed message is in `before_first`.
+pub(crate) fn read_tail(
+    path: &Path,
+    start: u64,
+    size: u64,
+    session: &str,
+    known: (TranscriptFormat, usize),
+    deadline: std::time::Instant,
+) -> Result<Transcript, TranscriptError> {
+    let inner = open_at(path, start)?;
+    let from = if start == 0 {
+        Begin::Start
+    } else {
+        Begin::Middle(start, known.0, known.1)
+    };
+    read_inner(
+        Until { inner, deadline },
+        size.saturating_sub(start),
+        MAX_LINE_BYTES,
+        Some(session),
+        &[],
+        from,
+    )
+}
+
+/// The time of a line of a subagent's transcript and what it touched;
+/// `None` for a line that is not an assistant's.
+pub(crate) fn agent_line(bytes: &[u8]) -> Option<Touched> {
+    if !contains(bytes, b"\"assistant\"") {
+        return None;
+    }
+    let raw: RawLine = serde_json::from_slice(bytes).ok()?;
+    if raw.kind.as_deref() != Some("assistant") {
+        return None;
+    }
+    let mut t = Touched {
+        folders: raw
+            .cwd
+            .iter()
+            .map(|c| europenny_facts::one_line(c))
+            .collect(),
+        until: raw.timestamp.as_deref().and_then(utc),
+        ..Touched::default()
+    };
+    if let Some(RawContent::Blocks(b)) = raw.message.and_then(|m| m.content) {
+        t.blocks(&b, raw.cwd.as_deref());
+    }
+    Some(t)
 }
 
 #[cfg(test)]
@@ -1822,10 +2142,15 @@ fn read_inner<R: std::io::Read>(
     max_line: usize,
     session: Option<&str>,
     marks: &[u64],
-    resume: Option<&Resume>,
+    from: Begin<'_>,
 ) -> Result<Transcript, TranscriptError> {
     #[cfg(test)]
     PASSES.with(|c| c.set(c.get() + 1));
+    let (resume, middle) = match from {
+        Begin::Start => (None, None),
+        Begin::Message(r) => (Some(r), None),
+        Begin::Middle(at, f, n) => (None, Some((at, f, n))),
+    };
     let mut r = Hashing::new(
         BufReader::with_capacity(64 * 1024, reader.take(limit)),
         marks,
@@ -1834,8 +2159,12 @@ fn read_inner<R: std::io::Read>(
     let mut b = Builder {
         expected: session.map(str::to_string),
         resume: resume.cloned(),
+        tail: middle.map(|(_, f, n)| (f, n)),
         ..Builder::default()
     };
+    if let Some((at, _, _)) = middle {
+        r.count = at;
+    }
     if let Some(res) = resume {
         // Hash the archived part without parsing it.
         let mut left = res.start;
@@ -2347,6 +2676,11 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            files_more: 0,
+            named: vec![],
+            named_more: 0,
+            folders: vec![],
+            until: None,
             queued: false,
             start: 0,
             end: 0,
@@ -2472,6 +2806,11 @@ pub(crate) mod tests {
             reply: None,
             reply_chars: 0,
             files: vec![],
+            files_more: 0,
+            named: vec![],
+            named_more: 0,
+            folders: vec![],
+            until: None,
             queued: false,
             start: 0,
             end: 0,

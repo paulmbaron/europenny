@@ -15,7 +15,8 @@ use crate::queue::{
     register_from_roots, stat,
 };
 use crate::transcript::{
-    ReadStats, Transcript, TranscriptError, TranscriptFormat, TypedMessage, read_transcript_file_at,
+    ReadStats, Transcript, TranscriptError, TranscriptFormat, TypedMessage, is_zero,
+    read_transcript_file_at,
 };
 
 /// The most characters of one page.
@@ -24,6 +25,8 @@ pub const PAGE_CHARS: usize = 6_000;
 pub const MESSAGE_CHARS: usize = 2_000;
 /// The most characters of an assistant reply in a page.
 pub const REPLY_CHARS: usize = 300;
+/// The most files listed per turn; the rest is counted.
+const TURN_FILES: usize = 20;
 
 /// One turn as a digest shows it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -39,6 +42,9 @@ pub struct DigestTurn {
     pub reply: Option<String>,
     pub reply_chars: usize,
     pub files: Vec<String>,
+    /// Files of the turn beyond those listed.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_more: usize,
     /// Read by an earlier note: what it held is in the record already.
     pub noted: bool,
 }
@@ -94,10 +100,6 @@ pub struct DigestRequest {
     pub register: bool,
 }
 
-fn is_zero(n: &usize) -> bool {
-    *n == 0
-}
-
 fn cut(s: &str, from: usize, max: usize) -> (String, usize) {
     let n = s.chars().count();
     let shown: String = s.chars().skip(from).take(max).collect();
@@ -116,7 +118,8 @@ fn turn(m: &TypedMessage, offset: usize, max: usize, noted_up_to: usize) -> Dige
         offset,
         reply,
         reply_chars: m.reply_chars,
-        files: m.files.clone(),
+        files: m.files.iter().take(TURN_FILES).cloned().collect(),
+        files_more: m.files_more + m.files.len().saturating_sub(TURN_FILES),
         noted: m.position <= noted_up_to,
     }
 }
@@ -169,8 +172,13 @@ impl DigestTurn {
         if !self.files.is_empty() {
             let _ = writeln!(
                 s,
-                "  files written: {}",
-                europenny_facts::one_line(&self.files.join(", "))
+                "  files written: {}{}",
+                europenny_facts::one_line(&self.files.join(", ")),
+                if self.files_more > 0 {
+                    format!(" and {} more", self.files_more)
+                } else {
+                    String::new()
+                }
             );
         }
         s
@@ -261,6 +269,12 @@ pub fn session_digest(
             crate::archive::take_in_locked(data_dir, &e.session_id, &t, &st.stamp, &now_text())
     {
         notes.push(format!("not archived: {err}"));
+    }
+    if t.agents_unread > 0 {
+        notes.push(format!(
+            "{} subagent transcripts were not read to their end: files they wrote may be missing",
+            t.agents_unread
+        ));
     }
     if rewritten {
         notes.push(format!(
@@ -482,7 +496,18 @@ fn read_whole_or_archive(
     SessionError,
 > {
     match read_queued_at(&e.session_id, &e.transcript, marks) {
-        Ok((t, st)) => Ok((t, Some(st), None)),
+        Ok((mut t, st)) => {
+            let path = Path::new(&e.transcript);
+            crate::agents::add_agents(
+                &mut t,
+                path,
+                &e.session_id,
+                None,
+                crate::agents::AGENT_BYTES,
+                None,
+            );
+            Ok((t, Some(st), None))
+        }
         // Gone: the archive answers. Present but unreadable: the session
         // stays unreadable, and the archive is shown as what is known so
         // far (`FromArchive::gone` false, said in its line).
