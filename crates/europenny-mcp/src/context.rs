@@ -128,6 +128,8 @@ pub struct ServerRun {
     coverage: Mutex<Option<(String, Arc<IndexTodo>)>>,
     /// Archive files read for search, kept for the run.
     chats: Mutex<europenny_sessions::ChatCache>,
+    /// What was decided on the context stored with decisions.
+    views: Mutex<europenny_sessions::ViewCache>,
 }
 
 /// Move `counter` to `f` of its value in one atomic step; false, and the
@@ -168,6 +170,15 @@ impl ServerRun {
             &mut cache,
             europenny_sessions::CHAT_READ_BOUND,
         )
+    }
+
+    /// Run `f` with what the run keeps about stored context, so a chat is
+    /// read again for it only when its files changed.
+    pub(crate) fn with_views<T>(
+        &self,
+        f: impl FnOnce(&mut europenny_sessions::ViewCache) -> T,
+    ) -> T {
+        f(&mut lock(&self.views))
     }
 
     /// Reserve one sheet write under `limit`: false when the run has used

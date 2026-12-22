@@ -12,27 +12,32 @@
 //! A record written since that was so carries the boundary it was read under;
 //! an older one may hold what the assistant wrote before it. Such context is
 //! shown only when something proves it later: the archive or the transcript,
-//! read from the boundary, or a chat that began after it.
+//! read from the boundary, or a chat that began after it. A place that
+//! cannot be read proves nothing either way: it is never taken for empty.
 
-use std::collections::BTreeMap;
+use std::collections::HashMap;
 use std::path::Path;
 
 use europenny_intake::{JournalEntry, JournalLock};
 use serde::Serialize;
 
-use crate::digest::{read_or_archive, read_queued_at};
+use crate::archive::Archive;
+use crate::digest::read_queued_at;
 use crate::error::SessionError;
-use crate::note::{note_path, read_records};
-use crate::notefile::parse_note_file;
+use crate::note::{Change, note_path, read_records};
+use crate::notefile::{SessionNote, parse_note_file};
 use crate::queue::{
-    QueueEntry, SessionsConfig, entry_read_from, hide_before, queue_view, read_own_file,
-    sessions_config, typed_after,
+    QueueEntry, SessionsConfig, State, context_boundary, entry_read_from, hide_before, queue_view,
+    read_own_file, sessions_config, stat, typed_after,
 };
-use crate::record::{DECISIONS_NAME, Record, render};
-use crate::transcript::{TypedMessage, collapse};
+use crate::record::{DECISIONS_NAME, Record, RecordState, render};
+use crate::transcript::{Transcript, TypedMessage, collapse};
 
 /// Said of a record whose message nothing holds any more.
 pub const MESSAGE_GONE: &str = "its chat no longer holds this message, and no copy of it is kept: ask the person whether it still holds before relying on it (decision_confirm records their answer)";
+
+/// Said of a record whose chat was rewritten and not read again since.
+const CHAT_CHANGED: &str = "the chat was changed since this was noted: check with the person, or read the chat again, before relying on it";
 
 /// Said in place of context that is not shown.
 pub const WITHHELD: &str = "earlier context is withheld: nothing shows that it was written after europenny began reading this client's chats";
@@ -54,28 +59,103 @@ pub(crate) fn message_of<'a>(messages: &'a [TypedMessage], r: &Record) -> Option
     })
 }
 
-/// Every typed message the tool's archive of `session` holds, of all its
-/// stretches; none when there is no archive or it cannot be read.
-pub(crate) fn archived_messages(a: Option<&crate::archive::Archive>) -> Vec<TypedMessage> {
-    a.iter()
-        .flat_map(|a| &a.stretches)
-        .flat_map(|s| s.messages.iter().map(|m| m.typed()))
-        .collect()
+/// What looking in one place for a chat's typed messages gave.
+#[derive(Debug, Default)]
+pub(crate) struct Source {
+    pub messages: Vec<TypedMessage>,
+    /// Why a message not among them may still be there: the place could not
+    /// be read, or not all of it. `None` when it was read whole, or is gone.
+    pub problem: Option<String>,
 }
 
-/// True when the chat `session` holds the message of `r`, in its archive or
-/// its transcript as they are now.
-pub(crate) fn chat_holds(data: &Path, session: &str, r: &Record) -> bool {
-    let archive = crate::archive::read_archive(data, session).ok().flatten();
-    message_of(&archived_messages(archive.as_ref()), r).is_some()
-        || queue_view(data)
-            .ok()
-            .and_then(|q| q.find(session).cloned())
-            .and_then(|e| read_or_archive(data, &e, &[]).ok())
-            .is_some_and(|(t, ..)| message_of(&t.messages, r).is_some())
+/// The tool's archive of the chat `e` as `read` gave it, every stretch of
+/// it, from the boundary `since`.
+pub(crate) fn archive_source(
+    data: &Path,
+    e: &QueueEntry,
+    read: &Result<Option<Archive>, SessionError>,
+    since: Option<&str>,
+) -> Source {
+    let mut out = Source::default();
+    match read {
+        // Deleted at the person's word.
+        _ if e.forgotten.is_some() => {}
+        Err(err) => out.problem = Some(format!("the tool's archive cannot be read: {err}")),
+        Ok(None) => {
+            let dir = crate::archive::archive_path(data, &e.session_id);
+            if e.archived_position.is_some_and(|p| p > 0) && !folder_there(&dir) {
+                out.problem =
+                    Some("the folder of the tool's archive is not there to be read".into());
+            }
+        }
+        Ok(Some(a)) => {
+            for s in &a.stretches {
+                let mut t = s.transcript(&e.session_id, None);
+                if let Some(since) = since {
+                    hide_before(&mut t, since);
+                }
+                out.messages.append(&mut t.messages);
+            }
+            if a.skipped > 0 {
+                out.problem = Some(format!(
+                    "{} lines of the tool's archive cannot be read",
+                    a.skipped
+                ));
+            }
+        }
+    }
+    out
+}
+
+/// The transcript of the chat `e` as it is now, from the boundary `since`.
+/// It is gone only when the folder it was in is there without it: a drive
+/// that is not mounted takes the folder along.
+pub(crate) fn transcript_source(e: &QueueEntry, since: Option<&str>) -> Source {
+    let path = Path::new(&e.transcript);
+    let missing = matches!(
+        std::fs::symlink_metadata(path),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound
+    );
+    if missing && folder_there(path) {
+        return Source::default();
+    }
+    if missing {
+        return Source {
+            messages: Vec::new(),
+            problem: Some("the folder of its transcript is not there to be read".into()),
+        };
+    }
+    match read_queued_at(&e.session_id, &e.transcript, &[]) {
+        Err(err) => Source {
+            messages: Vec::new(),
+            problem: Some(format!("its transcript cannot be read: {err}")),
+        },
+        Ok((mut t, _)) => {
+            if let Some(since) = since {
+                hide_before(&mut t, since);
+            }
+            Source {
+                problem: damaged(&t),
+                messages: t.messages,
+            }
+        }
+    }
+}
+
+/// That lines of a transcript could not be read, when some could not. A pure
+/// decision.
+pub(crate) fn damaged(t: &Transcript) -> Option<String> {
+    let n = t.stats.unparsable + t.stats.too_long;
+    (n > 0).then(|| format!("{n} lines of its transcript cannot be read"))
+}
+
+fn folder_there(file: &Path) -> bool {
+    file.parent()
+        .is_some_and(|d| std::fs::metadata(d).is_ok_and(|m| m.is_dir()))
 }
 
 /// What may be shown of the context stored with a record.
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Context {
     /// All of it.
     Shown,
@@ -84,8 +164,8 @@ enum Context {
     /// Not `asked`; the sentences around the quote, of the message itself,
     /// when `sentences`.
     Withheld { sentences: bool },
-    /// None of it: the chat's boundary cannot be decided.
-    Undecided,
+    /// As `Withheld`, but not known to be earlier: why it cannot be decided.
+    Undecided { sentences: bool, why: String },
 }
 
 impl Context {
@@ -97,13 +177,9 @@ impl Context {
                 r.asked = Some(part);
                 true
             }
-            Context::Withheld { sentences } => {
+            Context::Withheld { sentences } | Context::Undecided { sentences, .. } => {
                 r.asked = None;
                 sentences
-            }
-            Context::Undecided => {
-                r.asked = None;
-                false
             }
         };
         if !sentences {
@@ -113,81 +189,146 @@ impl Context {
     }
 }
 
-/// Decides on stored context, reading each chat at most once and only when
-/// a record needs it.
-struct ContextReader<'a> {
-    data: &'a Path,
-    cfg: Result<SessionsConfig, String>,
-    entries: Vec<QueueEntry>,
-    /// The typed messages of a chat read from its boundary: its archive
-    /// (`true`) or its transcript.
-    read: BTreeMap<(String, bool), Vec<TypedMessage>>,
+/// The size and time of a chat's archive, transcript and note file.
+type Stamps = [Option<String>; 3];
+
+/// What was decided on stored context, kept for a server run: decided again
+/// only when the record, its chat's boundary or a file it rests on changed.
+#[derive(Debug, Default)]
+pub struct ViewCache {
+    verdicts: HashMap<String, (String, Stamps, Context)>,
 }
 
-impl ContextReader<'_> {
-    fn new(data: &Path) -> ContextReader<'_> {
+/// Decides on stored context, reading each chat at most once and only when
+/// a record needs it.
+pub(crate) struct ContextReader<'a> {
+    data: &'a Path,
+    cfg: Result<SessionsConfig, String>,
+    entries: Result<Vec<QueueEntry>, String>,
+    cache: Option<&'a mut ViewCache>,
+    /// Per chat: its boundary, and its files' stamps before they were read.
+    since: HashMap<String, Result<Option<String>, String>>,
+    stamps: HashMap<String, Stamps>,
+    /// A chat read from a boundary: its archive (`true`) or its transcript.
+    read: HashMap<(String, bool, Option<String>), Source>,
+    /// The blocks of a chat's note file.
+    notes: HashMap<String, Result<Vec<SessionNote>, String>>,
+}
+
+impl<'a> ContextReader<'a> {
+    pub(crate) fn new(data: &'a Path, cache: Option<&'a mut ViewCache>) -> ContextReader<'a> {
         ContextReader {
             data,
             cfg: sessions_config(data).map_err(|e| e.to_string()),
-            entries: queue_view(data).map(|q| q.entries).unwrap_or_default(),
-            read: BTreeMap::new(),
+            entries: queue_view(data)
+                .map(|q| q.entries)
+                .map_err(|e| format!("the queue cannot be read: {e}")),
+            cache,
+            since: HashMap::new(),
+            stamps: HashMap::new(),
+            read: HashMap::new(),
+            notes: HashMap::new(),
         }
     }
 
-    /// The boundary of the chat, `None` when it is read whole; `Err` when it
-    /// cannot be decided (as for `search`, also for a chat not in the queue).
-    fn since(&self, session: &str) -> Result<Option<String>, ()> {
-        let e = self.entries.iter().find(|e| e.session_id == session);
-        let cfg = self.cfg.as_ref().map_err(String::as_str);
-        entry_read_from(e.ok_or(())?, cfg)
-            .map(|r| r.since().map(str::to_string))
-            .map_err(|_| ())
+    fn entry(&self, session: &str) -> Result<&QueueEntry, String> {
+        let entries = self.entries.as_ref().map_err(String::clone)?;
+        entries
+            .iter()
+            .find(|e| e.session_id == session)
+            .ok_or_else(|| "its chat is not in the queue".to_string())
     }
 
-    fn messages(&mut self, session: &str, archive: bool, since: &str) -> &[TypedMessage] {
-        let (data, entries) = (self.data, &self.entries);
-        self.read
-            .entry((session.to_string(), archive))
-            .or_insert_with(|| {
-                let mut read = if archive {
-                    let a = crate::archive::read_archive(data, session).ok().flatten();
-                    a.iter()
-                        .flat_map(|a| &a.stretches)
-                        .map(|s| s.transcript(session, None))
-                        .collect()
-                } else {
-                    entries
-                        .iter()
-                        .find(|e| e.session_id == session)
-                        .and_then(|e| read_queued_at(session, &e.transcript, &[]).ok())
-                        .map(|(t, _)| t)
-                        .into_iter()
-                        .collect::<Vec<_>>()
-                };
-                for t in &mut read {
-                    hide_before(t, since);
+    /// The boundary of the chat's stored context ([`context_boundary`]).
+    fn since(&mut self, session: &str) -> Result<Option<String>, String> {
+        if let Some(s) = self.since.get(session) {
+            return s.clone();
+        }
+        let cfg = self.cfg.as_ref().map_err(String::as_str);
+        let s = self
+            .entry(session)
+            .and_then(|e| context_boundary(self.data, e, cfg));
+        self.since.insert(session.to_string(), s.clone());
+        s
+    }
+
+    fn source(&mut self, session: &str, archive: bool, since: Option<&str>) -> &Source {
+        let key = (session.to_string(), archive, since.map(str::to_string));
+        if !self.read.contains_key(&key) {
+            let s = match self.entry(session) {
+                Err(why) => Source {
+                    messages: Vec::new(),
+                    problem: Some(why),
+                },
+                Ok(e) if archive => {
+                    let a = crate::archive::read_archive(self.data, session);
+                    archive_source(self.data, e, &a, since)
                 }
-                read.into_iter().flat_map(|t| t.messages).collect()
-            })
+                Ok(e) => transcript_source(e, since),
+            };
+            self.read.insert(key.clone(), s);
+        }
+        self.read.entry(key).or_default()
+    }
+
+    /// Whether the chat `session` holds the message of `r`, in its archive
+    /// or its transcript as they are now; `Err` when that cannot be told.
+    pub(crate) fn holds(&mut self, session: &str, r: &Record) -> Result<bool, String> {
+        let cfg = self.cfg.as_ref().map_err(String::as_str);
+        let since = entry_read_from(self.entry(session)?, cfg)?;
+        let since = since.since();
+        if since.is_some_and(|s| !typed_after(r.stated.as_deref(), s)) {
+            return Err("it was typed before that chat is read from".into());
+        }
+        let mut problem = None;
+        for archive in [true, false] {
+            let s = self.source(session, archive, since);
+            if message_of(&s.messages, r).is_some() {
+                return Ok(true);
+            }
+            problem = problem.or_else(|| s.problem.clone());
+        }
+        problem.map_or(Ok(false), Err)
     }
 
     /// True when the chat of `r` began at or after `since`: by the first
     /// time in its transcript, as every note on it kept it. A note from the
     /// archive says nothing about the start.
-    fn began_after(&self, r: &Record, since: &str) -> bool {
-        r.from.is_none()
-            && read_own_file(&note_path(self.data, &r.session))
+    fn began_after(&mut self, r: &Record, since: &str) -> Result<bool, String> {
+        if r.from.is_some() {
+            return Ok(false);
+        }
+        let data = self.data;
+        let blocks = self.notes.entry(r.session.clone()).or_insert_with(|| {
+            let bad = |e: String| format!("the notes of its chat cannot be read: {e}");
+            match read_own_file(&note_path(data, &r.session)).map_err(|e| bad(e.to_string()))? {
+                Some(t) => parse_note_file(&t).map_err(bad),
+                None => Ok(Vec::new()),
+            }
+        });
+        let blocks = blocks.as_ref().map_err(String::clone)?;
+        Ok(blocks
+            .iter()
+            .any(|b| b.resolutions.iter().any(|x| x.id == r.id))
+            && blocks
+                .iter()
+                .all(|b| typed_after(b.started.as_deref(), since)))
+    }
+
+    fn stamps(&mut self, session: &str) -> Stamps {
+        if let Some(s) = self.stamps.get(session) {
+            return s.clone();
+        }
+        let of = |p: &Path| stat(p).map(|s| s.stamp);
+        let s = [
+            of(&crate::archive::archive_path(self.data, session)),
+            self.entry(session)
                 .ok()
-                .flatten()
-                .and_then(|t| parse_note_file(&t).ok())
-                .is_some_and(|blocks| {
-                    blocks
-                        .iter()
-                        .any(|b| b.resolutions.iter().any(|x| x.id == r.id))
-                        && blocks
-                            .iter()
-                            .all(|b| typed_after(b.started.as_deref(), since))
-                })
+                .and_then(|e| of(Path::new(&e.transcript))),
+            of(&note_path(self.data, session)),
+        ];
+        self.stamps.insert(session.to_string(), s.clone());
+        s
     }
 
     fn context(&mut self, r: &Record) -> Context {
@@ -197,23 +338,66 @@ impl ContextReader<'_> {
         let since = match self.since(&r.session) {
             Ok(None) => return Context::Shown,
             Ok(Some(s)) => s,
-            Err(()) => return Context::Undecided,
+            Err(why) => {
+                return Context::Undecided {
+                    sentences: false,
+                    why,
+                };
+            }
         };
         if typed_after(r.context_since.as_deref(), &since) {
             return Context::Shown;
         }
-        let mut sentences = typed_after(r.stated.as_deref(), &since);
+        let sentences = typed_after(r.stated.as_deref(), &since);
         if r.stated.is_some() && !sentences {
             return Context::Withheld { sentences };
         }
-        if (sentences && r.asked.is_none()) || self.began_after(r, &since) {
+        if sentences && r.asked.is_none() {
             return Context::Shown;
         }
+        if self.cache.is_none() {
+            return self.prove(r, &since, sentences);
+        }
+        let rests_on = format!(
+            "{:?}",
+            (
+                (&since, &r.session, r.position, &r.stated, &r.from),
+                (&r.quote, &r.before, &r.after, &r.asked, &r.words)
+            )
+        );
+        let stamps = self.stamps(&r.session);
+        if let Some((on, at, c)) = self.cache.as_ref().and_then(|c| c.verdicts.get(&r.id))
+            && *on == rests_on
+            && *at == stamps
+        {
+            return c.clone();
+        }
+        let c = self.prove(r, &since, sentences);
+        // A file that could not be read may be readable the next time.
+        if let Some(cache) = &mut self.cache
+            && !matches!(c, Context::Undecided { .. })
+        {
+            cache
+                .verdicts
+                .insert(r.id.clone(), (rests_on, stamps, c.clone()));
+        }
+        c
+    }
+
+    /// Look for what proves the context of `r` later than `since`.
+    fn prove(&mut self, r: &Record, since: &str, mut sentences: bool) -> Context {
+        let mut problem = match self.began_after(r, since) {
+            Ok(true) => return Context::Shown,
+            Ok(false) => None,
+            Err(why) => Some(why),
+        };
         let asked = collapse(r.asked.as_deref().unwrap_or(""));
         // The transcript, which costs more to read, only when the archive
         // does not say.
         for archive in [true, false] {
-            let Some(m) = message_of(self.messages(&r.session, archive, &since), r) else {
+            let s = self.source(&r.session, archive, Some(since));
+            problem = problem.or_else(|| s.problem.clone());
+            let Some(m) = message_of(&s.messages, r) else {
                 continue;
             };
             sentences = true;
@@ -230,15 +414,30 @@ impl ContextReader<'_> {
                 return Context::Later(part);
             }
         }
-        Context::Withheld { sentences }
+        match problem {
+            Some(why) => Context::Undecided { sentences, why },
+            None => Context::Withheld { sentences },
+        }
+    }
+
+    /// The chat was rewritten since its last note, and not read again.
+    fn rewritten(&self, session: &str) -> bool {
+        self.entry(session)
+            .is_ok_and(|e| e.state == State::Rewritten)
     }
 }
 
-/// The records as a view shows them: without context the chat's boundary
+/// `records` as a view shows them: without context the chat's boundary
 /// leaves out ([`Record::withheld`]), and with what to ask the person before
-/// relying on one ([`Record::review`]). Never written back.
-pub(crate) fn for_view(data: &Path, mut records: Vec<Record>) -> Vec<Record> {
-    let mut reader = ContextReader::new(data);
+/// relying on one ([`Record::review`]). Never written back. Give only the
+/// records the view shows: deciding on one may read its chat. A server keeps
+/// `cache` between its calls.
+pub fn records_for_view(
+    data: &Path,
+    mut records: Vec<Record>,
+    cache: &mut ViewCache,
+) -> Vec<Record> {
+    let mut reader = ContextReader::new(data, Some(cache));
     for r in &mut records {
         let c = reader.context(r);
         if !matches!(c, Context::Shown) {
@@ -247,19 +446,51 @@ pub(crate) fn for_view(data: &Path, mut records: Vec<Record>) -> Vec<Record> {
         } else if r.context_removed.is_some() {
             r.withheld = Some(REMOVED.to_string());
         }
-        r.review = if r.message_gone.is_some() {
-            Some(MESSAGE_GONE.to_string())
-        } else if r.withheld.is_some()
-            && r.asked.is_none()
-            && r.quote_is_short()
-            && r.confirmed.is_none()
-        {
-            Some(ANSWER_ALONE.to_string())
-        } else {
-            None
+        let open = r.confirmed.is_none();
+        let review = match r.state {
+            // Nobody relies on these.
+            RecordState::Superseded | RecordState::Rejected => None,
+            _ if r.message_gone.is_some() => Some(MESSAGE_GONE),
+            _ if open && r.withheld.is_some() && r.asked.is_none() && r.quote_is_short() => {
+                Some(ANSWER_ALONE)
+            }
+            RecordState::Current if open && reader.rewritten(&r.session) => Some(CHAT_CHANGED),
+            _ => None,
         };
+        r.review = review.map(str::to_string);
     }
     records
+}
+
+/// Leave out of `changes` the sentences around a quote that a view of the
+/// record (in `all`) does not show: what an answer and the run log say.
+pub(crate) fn hide_in_changes(data: &Path, changes: &mut [Change], all: &[Record]) {
+    let mut reader = ContextReader::new(data, None);
+    for c in changes {
+        if c.before.is_none() && c.after.is_none() {
+            continue;
+        }
+        let Some(r) = all.iter().find(|r| r.id == c.id) else {
+            continue;
+        };
+        // Not `asked`: a change does not carry it.
+        let mut r = Record {
+            asked: None,
+            ..r.clone()
+        };
+        reader.context(&r).strip(&mut r);
+        if r.before.is_none() && r.after.is_none() {
+            (c.before, c.after) = (None, None);
+            c.withheld = Some(WITHHELD.to_string());
+        }
+    }
+}
+
+/// A record whose context cannot be decided on now, and why.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Undecided {
+    pub id: String,
+    pub reason: String,
 }
 
 /// Which records hold context a view withholds. Ids only, never their text.
@@ -269,11 +500,16 @@ pub struct ContextReport {
     /// Records with context that is not shown to lie after the boundary:
     /// removed from them, or in a dry run what would be.
     pub affected: Vec<String>,
-    /// Records whose chat is not in the queue, or whose boundary cannot be
-    /// decided now: withheld in every view, and left as they are.
-    pub undecided: Vec<String>,
+    /// Records whose chat is not in the queue, whose boundary cannot be
+    /// decided now, or whose transcript or archive cannot be read: withheld
+    /// in every view, and left as they are.
+    pub undecided: Vec<Undecided>,
     pub warnings: Vec<String>,
 }
+
+/// The run log is only ever added to.
+const RUN_LOG_STAYS: &str =
+    "Lines already in the run log, which can hold the sentences around a quote, are not changed";
 
 impl ContextReport {
     pub fn render_text(&self) -> String {
@@ -282,20 +518,26 @@ impl ContextReport {
         s.push_str(&match (n, self.dry_run) {
             (0, _) => "no record holds earlier context to remove\n".to_string(),
             (_, true) => format!(
-                "dry run (nothing changed): {n} record(s) hold earlier context that no view shows: {}\n--remove deletes that text from them; the quote stays, and there is no undo\n",
+                "dry run (nothing changed): {n} record(s) hold earlier context that no view shows: {}\n--remove deletes that text from them; the quote stays, and there is no undo. {RUN_LOG_STAYS}\n",
                 self.affected.join(", ")
             ),
             (_, false) => format!(
-                "removed the earlier context of {n} record(s): {}\n",
+                "removed the earlier context of {n} record(s): {}\n{RUN_LOG_STAYS}\n",
                 self.affected.join(", ")
             ),
         });
         if !self.undecided.is_empty() {
             s.push_str(&format!(
-                "left as they are, withheld in every view: {} record(s) whose chat is not in the queue, or whose boundary cannot be decided now: {}\n",
-                self.undecided.len(),
-                self.undecided.join(", ")
+                "left as they are, withheld in every view: {} record(s) that cannot be decided on now\n",
+                self.undecided.len()
             ));
+            for u in &self.undecided {
+                s.push_str(&format!(
+                    "  {}: {}\n",
+                    u.id,
+                    europenny_facts::one_line(&u.reason)
+                ));
+            }
         }
         for w in &self.warnings {
             s.push_str(&format!("warning: {}\n", europenny_facts::one_line(w)));
@@ -317,7 +559,7 @@ pub fn old_context(data: &Path, now: &str, remove: bool) -> Result<ContextReport
         false => None,
     };
     let mut all = read_records(data)?;
-    let mut reader = ContextReader::new(data);
+    let mut reader = ContextReader::new(data, None);
     let mut rep = ContextReport {
         dry_run: !remove,
         ..ContextReport::default()
@@ -325,8 +567,11 @@ pub fn old_context(data: &Path, now: &str, remove: bool) -> Result<ContextReport
     for r in &mut all {
         match reader.context(r) {
             Context::Shown => continue,
-            Context::Undecided => {
-                rep.undecided.push(r.id.clone());
+            Context::Undecided { why, .. } => {
+                rep.undecided.push(Undecided {
+                    id: r.id.clone(),
+                    reason: why,
+                });
                 continue;
             }
             c => c.strip(r),
@@ -347,10 +592,4 @@ pub fn old_context(data: &Path, now: &str, remove: bool) -> Result<ContextReport
         )));
     }
     Ok(rep)
-}
-
-/// The decision records as a view shows them: what every reader that is not
-/// about to write them uses.
-pub fn shown_records(data: &Path) -> Result<Vec<Record>, SessionError> {
-    Ok(for_view(data, read_records(data)?))
 }

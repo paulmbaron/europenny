@@ -6,8 +6,8 @@ use std::fmt::Write as _;
 
 use europenny_sessions::{
     By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, ResolutionDraft, SetAction,
-    confirm, coverage, decision_summary, list_decisions, list_projects, note_session, project_card,
-    queue_view, session_digest, session_guide, sessions_config, set_project,
+    confirm, coverage, decision_summary, list_decisions_cached, list_projects, note_session,
+    project_card_cached, queue_view, session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -421,7 +421,10 @@ pub(crate) fn decisions(ctx: &Ctx<'_>, a: DecisionsArgs) -> Result<String, Strin
             Format::Text => Ok(sum.render_text()),
         };
     }
-    let l = list_decisions(&ctx.settings.data_dir, area, a.all.unwrap_or(false))
+    let (data, all) = (&ctx.settings.data_dir, a.all.unwrap_or(false));
+    let l = ctx
+        .run
+        .with_views(|v| list_decisions_cached(data, area, all, v))
         .map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&l),
@@ -488,7 +491,10 @@ pub(crate) struct ProjectArgs {
 
 pub(crate) fn project_tool(ctx: &Ctx<'_>, a: ProjectArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
-    let c = project_card(&ctx.settings.data_dir, &a.slug).map_err(|e| e.to_string())?;
+    let c = ctx
+        .run
+        .with_views(|v| project_card_cached(&ctx.settings.data_dir, &a.slug, v))
+        .map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&c),
         Format::Text => Ok(c.render_text()),
@@ -607,8 +613,23 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
     let data = &ctx.settings.data_dir;
     let words = crate::search::query_words(query);
     let mut missing = Vec::new();
-    let decisions = match europenny_sessions::shown_records(data) {
-        Ok(r) => crate::search::decision_hits(&r, &words),
+    let decisions = match europenny_sessions::read_records(data) {
+        Ok(mut r) => {
+            let mut hits = crate::search::decision_hits(&r, &words);
+            // What to ask first is decided for the hits only: it may read
+            // their chats.
+            r.retain(|r| hits.iter().any(|h| h.id == r.id));
+            let shown = ctx
+                .run
+                .with_views(|v| europenny_sessions::records_for_view(data, r, v));
+            for h in &mut hits {
+                h.review = shown
+                    .iter()
+                    .find(|r| r.id == h.id)
+                    .and_then(|r| r.review.clone());
+            }
+            hits
+        }
         Err(e) => {
             missing.push(format!(
                 "decisions not read ({})",
@@ -890,6 +911,86 @@ mod tests {
         assert_eq!(size(Some(10)), "1 KB");
         assert_eq!(size(Some(3 * 1024 * 1024)), "3.0 MB");
         assert_eq!(size(None), "size unknown");
+    }
+
+    /// search end to end: a decision whose chat was rewritten says so, after
+    /// the re-read that its message is gone, and neither after the person's
+    /// yes.
+    #[test]
+    fn search_says_what_to_ask_about_a_decision() {
+        const CHANGED: &str = "the chat was changed since this was noted";
+        const ASK: &str = "ask the person";
+        const QUOTE: &str = "Den Kellerraum geben wir zum Jahresende ab.";
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        std::fs::create_dir_all(data.join("wohnen/akten")).unwrap();
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("root/p")).unwrap();
+        let mut s = Settings::new(&data);
+        s.db_path = tmp.path().join("missing.db");
+        let root = tmp.path().join("root").to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            data.join("_europenny/europenny.toml"),
+            format!("[sessions]\nroots = [\"{root}\"]\narchive = false\n"),
+        )
+        .unwrap();
+        let first = typed("Guten Morgen, eine Frage.", "2026-12-10T08:00:00Z");
+        let t = tmp.path().join("root/p/s1.jsonl");
+        let all = format!("{first}\n{}\n", typed(QUOTE, "2026-12-10T09:00:00Z"));
+        std::fs::write(&t, all).unwrap();
+        let input = json!({"session_id": "s1", "transcript_path": t}).to_string();
+        europenny_sessions::mark(&data, input.as_bytes(), "2026-12-10T20:00:00.000Z", false)
+            .unwrap();
+        let note = |more: Value| {
+            let d = call(
+                &s,
+                "session_digest",
+                json!({"session": "s1", "format": "json"}),
+            );
+            let v: Value = serde_json::from_str(&d.text).unwrap();
+            let mut a = json!({"session": "s1", "stamp": v["stamp"]});
+            a.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let n = call(&s, "session_note", a);
+            assert!(!n.is_error, "{}", n.text);
+        };
+        // Whether search says `CHANGED` and `ASK`, the same in text and JSON.
+        let says = || {
+            let text = call(&s, "search", json!({"query": "kellerraum"})).text;
+            let v = call(
+                &s,
+                "search",
+                json!({"query": "kellerraum", "format": "json"}),
+            )
+            .text;
+            let v: Value = serde_json::from_str(&v).unwrap();
+            let review = v["decisions"][0]["review"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            assert!(text.contains(QUOTE), "{text}");
+            [CHANGED, ASK].map(|x| {
+                assert_eq!(text.contains(x), review.contains(x), "{text}");
+                review.contains(x)
+            })
+        };
+        note(
+            json!({"resolutions": [{"area": "wohnen", "kind": "decision",
+            "topic": "kellerraum", "text": "Gives it back.", "quote": QUOTE, "position": 2}]}),
+        );
+        assert_eq!(says(), [false, false]);
+        std::fs::write(&t, format!("{first}\n")).unwrap();
+        europenny_sessions::sweep(&data, "2026-12-18T09:00:00.000Z", false).unwrap();
+        assert_eq!(says(), [true, false]);
+        note(json!({"reread": true, "nothing": true}));
+        assert_eq!(says(), [false, true]);
+        let id = europenny_sessions::read_records(&data).unwrap()[0]
+            .id
+            .clone();
+        let c = call(&s, "decision_confirm", json!({"id": id, "answer": "yes"}));
+        assert!(!c.is_error, "{}", c.text);
+        assert_eq!(says(), [false, false]);
     }
 
     /// search: recorded decisions and the person's archived words come after

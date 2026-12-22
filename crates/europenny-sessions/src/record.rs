@@ -181,7 +181,7 @@ pub struct Record {
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<String>,
     /// What to ask the person before relying on it. Set for a view
-    /// ([`crate::shown_records`]) and never written: not in [`ORDER`].
+    /// ([`crate::records_for_view`]) and never written: not in [`ORDER`].
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
 }

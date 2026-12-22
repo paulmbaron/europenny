@@ -32,7 +32,10 @@ use crate::project::{
     Applied, GENERAL_AREA, NewProject, PROJECT_AREA_PREFIX, Project, ProjectSet, Registry,
     all_areas, apply_set, journal_applied, log_file_name, tell_line, unknown_project,
 };
-use crate::proof::{archived_messages, chat_holds, for_view, message_of};
+use crate::proof::{
+    ContextReader, ViewCache, archive_source, damaged, hide_in_changes, message_of,
+    records_for_view, transcript_source,
+};
 use crate::queue::{
     Beyond, Coverage, QUEUE_FILE, REWRITTEN, SESSIONS_DIR, State, beyond_noted, load_locked,
     noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
@@ -41,7 +44,9 @@ use crate::record::{
     DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_for, current_topics,
     earlier_version, live_for, parse, record_id, render, settle, version_id, words_digest,
 };
-use crate::transcript::{QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, parse_stamp};
+use crate::transcript::{
+    QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
+};
 
 /// Named once in a refused note: where the draft format is explained.
 pub const GUIDE_HINT: &str =
@@ -148,6 +153,10 @@ pub struct Change {
     pub before: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
+    /// That the sentences around the quote are not shown: nothing shows them
+    /// to lie after the chat's boundary.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
     /// The time of the typed message, and its session.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stated: Option<String>,
@@ -197,6 +206,9 @@ impl Change {
             "; summary by the reading session: {}",
             europenny_facts::one_line(&self.text)
         );
+        if let Some(x) = &self.withheld {
+            let _ = write!(s, " ({x})");
+        }
         if let Some(b) = &self.replaced_by {
             let _ = write!(s, " (replaced by {b})");
         }
@@ -562,6 +574,7 @@ fn changes(
                 quote: r.quote.clone(),
                 before: r.before.clone(),
                 after: r.after.clone(),
+                withheld: None,
                 stated: r.stated.clone(),
                 session: r.session.clone(),
                 text: r.text.clone(),
@@ -1649,6 +1662,27 @@ pub fn note_session(
         .clone()
         .or_else(|| entry.modified.clone())
         .unwrap_or_else(|| now.to_string());
+    // What is stored of the text around a quote goes by the boundary of
+    // stored context, which can be later than what is read of the chat: then
+    // it is taken from `bounded`, the transcript as read from there.
+    let mut context_since = hidden.since.clone();
+    let mut bounded = None;
+    if context_since.is_none() {
+        let sc = crate::queue::sessions_config(&data).map_err(|e| e.to_string());
+        let sc = sc.as_ref().map_err(String::as_str);
+        let since = crate::queue::context_boundary(&data, &entry, sc);
+        if since != Ok(None) {
+            let mut x = t.clone();
+            match &since {
+                Ok(Some(s)) => {
+                    crate::queue::hide_before(&mut x, s);
+                }
+                _ => x.messages.clear(),
+            }
+            bounded = Some(x);
+        }
+        context_since = since.ok().flatten();
+    }
     let mut records: Vec<Record> = Vec::new();
     for (i, r) in resolutions.iter().enumerate() {
         let at = format!("resolution {} ({})", i + 1, r.topic);
@@ -1660,7 +1694,20 @@ pub fn note_session(
                     .into(),
             );
         }
-        let msg = t.message(r.position).filter(|m| m.end <= bound);
+        // With `bounded`, the message with what may be stored of the text
+        // before it.
+        let later = bounded.as_ref().map(|b| b.message(r.position));
+        let msg = t
+            .message(r.position)
+            .filter(|m| m.end <= bound)
+            .map(|m| match later {
+                None => m.clone(),
+                Some(x) => TypedMessage {
+                    asked: x.and_then(|x| x.asked.clone()),
+                    ..m.clone()
+                },
+            });
+        let msg = msg.as_ref();
         let mut context: Context = (None, None);
         let earlier = r.position <= after;
         let blocked = if earlier {
@@ -1700,7 +1747,8 @@ pub fn note_session(
                 t.messages.len()
             )),
             Some(m) => match quote_problem(m, &r.quote, &mut reasons) {
-                Ok(c) => context = c,
+                Ok(c) if later.is_none_or(|x| x.is_some()) => context = c,
+                Ok(_) => {}
                 Err(e) => problems.push(format!("{at}: {e}")),
             },
         }
@@ -1728,7 +1776,7 @@ pub fn note_session(
             after: context.1,
             asked: msg.and_then(|m| m.asked.clone()),
             words: msg.map(|m| words_digest(&m.own_text())),
-            context_since: hidden.since.clone(),
+            context_since: context_since.clone(),
             context_removed: None,
             session: d.session.clone(),
             also_in: Vec::new(),
@@ -1777,7 +1825,7 @@ pub fn note_session(
         let msg = t.message(r.position).filter(|m| m.end <= bound);
         let read = MessageRead {
             msg,
-            asked_cut: t.sources.get(&r.position).is_some_and(|s| s.cut),
+            asked_cut: bounded.is_some() || t.sources.get(&r.position).is_some_and(|s| s.cut),
             asked_since: since_then
                 .as_ref()
                 .and_then(|x| x.message(r.position))
@@ -1866,10 +1914,23 @@ pub fn note_session(
     // position it had: a record it no longer states is marked, also one
     // whose message a rewritten transcript lost, and one it states again
     // loses the mark. A record whose message nothing holds is marked for the
-    // person, unless they confirmed it.
-    let archived = archive
-        .as_ref()
-        .map_or_else(|_| Vec::new(), |a| archived_messages(a.as_ref()));
+    // person, unless they confirmed it; one that may be held where nothing
+    // could be read is left as it is, and that is said.
+    let mut not_checked: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut reader = ContextReader::new(&data, None);
+    let mut own_problem = None;
+    let archived = if d.reread {
+        let a = archive_source(&data, &entry, &archive, hidden.since.as_deref());
+        own_problem = match &from_archive {
+            // Read from the archive: is the transcript gone, or not readable?
+            Some(_) => transcript_source(&entry, None).problem,
+            None => damaged(&t),
+        }
+        .or(a.problem);
+        a.messages
+    } else {
+        Vec::new()
+    };
     for r in all.iter_mut().filter(|r| r.state != RecordState::Rejected) {
         let own = r.session == d.session;
         if stated_now.contains(&r.id) {
@@ -1884,15 +1945,26 @@ pub fn note_session(
             let unseen = hidden.since.as_deref().is_some_and(|s| {
                 r.stated.is_some() && !crate::queue::typed_after(r.stated.as_deref(), s)
             });
+            let mut problem = own_problem.clone();
             let held = here.is_some()
                 || message_of(&archived, r).is_some()
                 || std::iter::once(&r.session)
                     .chain(&r.also_in)
-                    .any(|s| *s != d.session && chat_holds(&data, s, r));
+                    .filter(|s| **s != d.session)
+                    .any(|s| match reader.holds(s, r) {
+                        Ok(held) => held,
+                        Err(why) => {
+                            problem.get_or_insert(format!("session {s}: {why}"));
+                            false
+                        }
+                    });
             if held || r.confirmed.is_some() {
                 r.message_gone = None;
             } else if !unseen && r.message_gone.is_none() {
-                r.message_gone = Some(now.to_string());
+                match problem {
+                    Some(why) => not_checked.entry(why).or_default().push(r.id.clone()),
+                    None => r.message_gone = Some(now.to_string()),
+                }
             }
         }
     }
@@ -1908,7 +1980,8 @@ pub fn note_session(
         let was = was.into_iter().map(|r| (r.id.clone(), r)).collect();
         hold_unattended_replacements(&was, &mut all, &acting);
     }
-    let cs = changes(&before, &all, &new_ids, by);
+    let mut cs = changes(&before, &all, &new_ids, by);
+    hide_in_changes(&data, &mut cs, &all);
     let topics = topic_lines(&before, &all, &new_ids, &stated_now);
     // The earlier messages this note added a record for: a record of this
     // session that it stored now, or that the block it replaces added (the
@@ -2016,7 +2089,15 @@ pub fn note_session(
         "the queue",
     ]);
     let mut written = Vec::new();
-    let mut warnings = Vec::new();
+    let mut warnings: Vec<String> = not_checked
+        .iter()
+        .map(|(why, ids)| {
+            format!(
+                "whether a copy of the message of {} is still kept could not be checked ({why}); read this session again (reread: true) when it can be",
+                ids.join(", ")
+            )
+        })
+        .collect();
     // A failure names the stage in the answer and in the run log.
     let fail = |done: usize, e: SessionError| -> SessionError {
         let err = stage_err(&stages, done, e);
@@ -2289,7 +2370,8 @@ pub fn confirm(
     let rid = all[i].id.clone();
     let session = all[i].session.clone();
     settle(&mut all);
-    let cs = changes(&before, &all, &BTreeSet::new(), By::Full);
+    let mut cs = changes(&before, &all, &BTreeSet::new(), By::Full);
+    hide_in_changes(data, &mut cs, &all);
     lock.replace_tool_file(&[], DECISIONS_NAME, render(&all).as_bytes())?;
     let mut warnings = journal_changes(&lock, &session, &cs);
     warnings.extend(lock.note(
@@ -2329,12 +2411,29 @@ pub fn list_decisions(
     area: Option<&str>,
     all: bool,
 ) -> Result<DecisionList, SessionError> {
+    list_decisions_cached(data, area, all, &mut ViewCache::default())
+}
+
+/// [`list_decisions`] with what a server run keeps ([`ViewCache`]).
+pub fn list_decisions_cached(
+    data: &Path,
+    area: Option<&str>,
+    all: bool,
+    cache: &mut ViewCache,
+) -> Result<DecisionList, SessionError> {
     if !data.is_dir() {
         return Err(SessionError::DataNotFound(europenny_intake::shown(data)));
     }
     let mut records = read_records(data)?;
     records.retain(|r| area.is_none_or(|a| r.area == a));
-    let mut records = for_view(data, records);
+    let rejected: Vec<String> = records
+        .iter()
+        .filter(|r| r.state == RecordState::Rejected)
+        .map(|r| r.rejected.clone().unwrap_or_default())
+        .collect();
+    // Only what is listed is decided on.
+    records.retain(|r| all || matches!(r.state, RecordState::Current | RecordState::Proposed));
+    let mut records = records_for_view(data, records, cache);
     let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
     let coverage = queue_view(data)?.coverage(roots);
     // `general` first, then the areas in order.
@@ -2346,22 +2445,14 @@ pub fn list_decisions(
             .cloned()
             .collect()
     };
-    let rejected: Vec<&Record> = records
-        .iter()
-        .filter(|r| r.state == RecordState::Rejected)
-        .collect();
     Ok(DecisionList {
         area: area.map(str::to_string),
         all,
         rejected: rejected.len(),
-        last_rejected: rejected.iter().filter_map(|r| r.rejected.clone()).max(),
+        last_rejected: rejected.into_iter().filter(|t| !t.is_empty()).max(),
         current: pick(&[RecordState::Current]),
         proposed: pick(&[RecordState::Proposed]),
-        earlier: if all {
-            pick(&[RecordState::Superseded, RecordState::Rejected])
-        } else {
-            Vec::new()
-        },
+        earlier: pick(&[RecordState::Superseded, RecordState::Rejected]),
         coverage,
     })
 }

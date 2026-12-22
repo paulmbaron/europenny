@@ -1418,23 +1418,27 @@ impl SessionsConfig {
 pub fn sessions_config(data_dir: &Path) -> Result<SessionsConfig, SessionError> {
     let mut c = configured_sessions(data_dir)?;
     if c.roots.is_empty() {
-        let learned = match crate::setup::read_learned_roots(data_dir) {
-            Ok(l) => l,
-            Err(
-                crate::setup::RootsProblem::Damaged(why)
-                | crate::setup::RootsProblem::Unreadable(why),
-            ) => {
-                c.learned_problem = Some(why);
-                Vec::new()
-            }
-        };
-        if !learned.is_empty() {
-            c.learned = true;
-            c.learned_since = learned.iter().map(|l| l.learned.clone()).collect();
-            c.roots = learned.into_iter().map(|l| l.root).collect();
-        }
+        take_learned(&mut c, data_dir);
     }
     Ok(c)
+}
+
+/// Make the learned roots the roots of `c`.
+fn take_learned(c: &mut SessionsConfig, data_dir: &Path) {
+    let learned = match crate::setup::read_learned_roots(data_dir) {
+        Ok(l) => l,
+        Err(
+            crate::setup::RootsProblem::Damaged(why) | crate::setup::RootsProblem::Unreadable(why),
+        ) => {
+            c.learned_problem = Some(why);
+            Vec::new()
+        }
+    };
+    if !learned.is_empty() {
+        c.learned = true;
+        c.learned_since = learned.iter().map(|l| l.learned.clone()).collect();
+        c.roots = learned.into_iter().map(|l| l.root).collect();
+    }
 }
 
 /// True when a transcript modified at `modified` (from [`stat_of`]) is
@@ -1652,6 +1656,42 @@ pub fn entry_read_from(
         return Ok(ReadFrom::Whole);
     }
     boundary_for_new(cfg.map_err(undecided)?, &e.transcript)
+}
+
+/// The boundary that context stored with a record of the chat goes by, and
+/// what a new note of it stores; `None` below a root the person configured.
+/// As [`entry_read_from`], but `whole` on an entry is not taken for the
+/// person's word: a chat noted before boundaries were kept has it too. Below
+/// a learned root such a chat goes by that root's time, also while other
+/// roots are configured. `Err` when it cannot be decided.
+pub(crate) fn context_boundary(
+    data_dir: &Path,
+    e: &QueueEntry,
+    cfg: Result<&SessionsConfig, &str>,
+) -> Result<Option<String>, String> {
+    let configured = |c: &SessionsConfig| !c.learned && !c.roots.is_empty();
+    if let Ok(c) = cfg
+        && configured(c)
+        && below_root(&e.transcript, &c.roots)
+    {
+        return Ok(None);
+    }
+    if let Some(ReadFrom::Since(s)) = &e.read_from {
+        return Ok(Some(s.clone()));
+    }
+    let c = cfg.map_err(undecided)?;
+    if !configured(c) {
+        return boundary_for_new(c, &e.transcript).map(|r| r.since().map(str::to_string));
+    }
+    let mut learned = SessionsConfig::default();
+    take_learned(&mut learned, data_dir);
+    match &learned.learned_problem {
+        Some(why) => Err(undecided(why)),
+        None if below_root(&e.transcript, &learned.roots) => {
+            Ok(content_boundary(&learned, &e.transcript))
+        }
+        None => Ok(None),
+    }
 }
 
 /// Stamp the entry's boundary when it has none yet and it can be decided

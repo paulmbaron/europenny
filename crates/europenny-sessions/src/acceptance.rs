@@ -3651,7 +3651,89 @@ fn the_project_card_shows_a_lost_message() {
     };
     assert!(!card(&w).0.contains(ASK));
     w.transcript("s-card", &[typed(HELLO, &day(10, 9))]);
+    sweep(&w.data, NOW, false).unwrap();
+    let (text, json) = card(&w);
+    assert!(text.contains(CHANGED) && json.contains(CHANGED), "{text}");
     w.nothing_again("s-card");
     let (text, json) = card(&w);
     assert!(text.contains(ASK) && json.contains(ASK), "{text}");
+}
+
+/// The words of a record whose chat was rewritten and not read again.
+const CHANGED: &str = "the chat was changed since this was noted";
+
+/// Review, item 3: what cannot be read is not said to be gone. The tool's
+/// copy is damaged, or a chat that holds a copy cannot be read: no mark, and
+/// the note's answer says what could not be checked.
+#[test]
+fn a_read_error_marks_no_message_as_gone() {
+    let w = World::new();
+    w.stays("s-dam");
+    std::fs::write(archive_path(&w.data, "s-dam"), "nothing of it\n").unwrap();
+    w.transcript("s-dam", &[typed(HELLO, &day(10, 9))]);
+    let out = w.nothing_again("s-dam");
+    assert!(!w.asks(), "{}", w.shown().0);
+    assert!(out.render_text().contains("could not be checked"));
+    // Its archive deleted by the person: now nothing holds it.
+    forget(&w.data, "s-dam", NOW, false).unwrap();
+    w.nothing_again("s-dam");
+    assert!(w.asks());
+
+    let w = World::new();
+    w.without_archive();
+    let p = w.stays("s-orig");
+    let both = [typed(HELLO, &day(10, 9)), typed(STAYS, &day(10, 10))];
+    let copy = w.transcript("s-fork", &both);
+    w.mark("s-fork", &copy);
+    w.decide("s-fork", "stay-or-move", STAYS, 2).unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    std::fs::create_dir(&copy).unwrap();
+    std::fs::write(&p, typed(HELLO, &day(10, 9)) + "\n").unwrap();
+    w.nothing_again("s-orig");
+    assert!(!w.asks(), "{}", w.shown().0);
+    std::fs::remove_dir(&copy).unwrap();
+    w.nothing_again("s-orig");
+    assert!(w.asks(), "the copy is gone too");
+}
+
+/// Review, item 4: between the rewrite and the re-read every view says that
+/// the chat changed; the re-read or the person's yes ends it.
+#[test]
+fn a_rewritten_chat_not_read_again_is_said_with_its_decisions() {
+    let changed = |w: &World| {
+        let (text, json) = w.shown();
+        assert_eq!(text.contains(CHANGED), json.contains(CHANGED), "{text}");
+        text.contains(CHANGED)
+    };
+    let w = World::new();
+    w.stays("s-soft");
+    let rewrite = |w: &World| {
+        w.transcript("s-soft", &[typed(HELLO, &day(10, 9))]);
+        sweep(&w.data, NOW, false).unwrap();
+    };
+    assert!(!changed(&w));
+    rewrite(&w);
+    assert!(changed(&w), "{}", w.shown().0);
+    w.nothing_again("s-soft");
+    assert!(!changed(&w));
+
+    let w = World::new();
+    w.stays("s-soft");
+    rewrite(&w);
+    confirm(&w.data, &w.records()[0].id, true, NOW).unwrap();
+    assert!(!changed(&w), "the person's yes settles it");
+}
+
+/// Review, item 6: nobody relies on a rejected record, so nothing is asked
+/// about it.
+#[test]
+fn a_rejected_record_asks_for_nothing() {
+    let w = World::new();
+    w.without_archive();
+    w.stays("s-no");
+    w.transcript("s-no", &[typed(HELLO, &day(10, 9))]);
+    w.nothing_again("s-no");
+    assert!(w.asks());
+    confirm(&w.data, &w.records()[0].id, false, NOW).unwrap();
+    assert!(!w.asks(), "{}", w.shown().0);
 }
