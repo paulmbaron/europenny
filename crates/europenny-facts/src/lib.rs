@@ -26,7 +26,9 @@
 
 mod base;
 mod check;
+mod compare;
 pub mod coverage;
+mod due;
 pub mod edit;
 mod hash;
 pub mod index;
@@ -44,10 +46,12 @@ pub use base::{
     CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
+pub use compare::{Agreement, ROUNDING, compare, within_rounding};
 pub use coverage::{
     ContentGap, Coverage, DeadlineCheck, DeadlineGap, Extent, PageClaim, READ_FIELD_HELP, ReadFrom,
     ReadRecord,
 };
+pub use due::{Matter, same_deadlines};
 pub use hash::{sha256_copy, sha256_file, sha256_hex};
 pub use index::{
     Entry, EntryDeadline, EntryFact, EntryFile, FOLDER_ENTRY_NAME, INDEX_DIR, IndexBase,
@@ -59,7 +63,7 @@ pub use index::{
 };
 pub use index_card::{
     EntryMark, IndexDeadline, IndexDiffers, IndexDue, IndexFile, IndexPicture, IndexedFact,
-    IndexedSide, Unchecked, values_agree,
+    IndexedSide, Unchecked,
 };
 pub use model::person_aliases;
 pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Scope, Sheet, Status, Value};

@@ -75,7 +75,7 @@ The yardstick while building: would this have helped the first user? Each case b
 
 1. A rent paid by manual transfer was skipped for a month and nobody noticed for weeks. `europenny bank findings` must report a missing expected payment.
 2. A trial subscription at a token amount rolled into a much higher monthly price. Findings must report the amount change on a recurring series.
-3. A contract application stated one monthly rate and the later confirmation a rate one cent lower. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one.
+3. A contract application stated one monthly rate and the later confirmation another. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one. A rate one cent apart is rounding: it must not be put to the person at all.
 4. Notes said a contract ends on one day and the provider's letter says the next. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
 5. A settlement claimed a number of payments had been made. The bank store must be able to answer how many bookings went to that counterparty and their sum.
 6. A cancellation deadline was missed. `europenny facts deadlines` must list what is due within a window and what is overdue.

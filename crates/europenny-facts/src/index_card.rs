@@ -30,6 +30,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 
 use crate::base::SubjectCard;
+use crate::compare::compare;
 use crate::index::{Entry, IndexBase};
 use crate::model::{Fact, Level, Scope, Value};
 use crate::report::Side;
@@ -171,6 +172,8 @@ pub struct IndexDeadline {
     pub action: Option<String>,
     /// The described file.
     pub file: String,
+    /// The entry's kind, such as `ledger` or `invoice`.
+    pub kind: String,
     pub mark: EntryMark,
 }
 
@@ -223,6 +226,8 @@ pub struct IndexDue {
     pub subject: Option<String>,
     /// The described file.
     pub file: String,
+    /// The entry's kind, such as `ledger` or `invoice`.
+    pub kind: String,
     pub overdue: bool,
     /// Days from `as_of` to the date; negative when overdue.
     pub days_until: i64,
@@ -237,16 +242,6 @@ type Candidate<'a> = (&'a Entry, &'a Fact, Option<&'a str>, EntryMark);
 
 fn rank(e: &Entry, f: &Fact) -> Rank {
     (f.level.rank(), e.doc_date, e.indexed)
-}
-
-/// Two values agree: equal values, units that do not contradict (a unit on
-/// one side only does not).
-pub fn values_agree(a: &Value, au: Option<&str>, b: &Value, bu: Option<&str>) -> bool {
-    a == b
-        && match (au, bu) {
-            (Some(x), Some(y)) => x == y,
-            _ => true,
-        }
 }
 
 /// The first line of a text, trimmed.
@@ -282,17 +277,21 @@ impl IndexBase {
                 .iter()
                 .filter(|f| f.subject.as_deref() == Some(subject))
                 .collect();
-            out.files.push(IndexFile {
-                path: e.path.clone(),
-                kind: e.kind.clone(),
-                title: e.title.clone(),
-                summary: first_line(&e.summary),
-                doc_date: e.doc_date,
-                indexed: e.indexed,
-                mark: m,
-                skip: e.skip.clone(),
-                facts: mine.len(),
-            });
+            // The original of a sheet on this card is on the card already.
+            let on_card = |id: &String| card.is_some_and(|c| c.sheets.iter().any(|s| s.id == *id));
+            if !e.filed_as.as_ref().is_some_and(on_card) {
+                out.files.push(IndexFile {
+                    path: e.path.clone(),
+                    kind: e.kind.clone(),
+                    title: e.title.clone(),
+                    summary: first_line(&e.summary),
+                    doc_date: e.doc_date,
+                    indexed: e.indexed,
+                    mark: m,
+                    skip: e.skip.clone(),
+                    facts: mine.len(),
+                });
+            }
             if m == EntryMark::Gone {
                 continue;
             }
@@ -313,6 +312,7 @@ impl IndexBase {
                     what: d.deadline.what.clone(),
                     action: d.deadline.action.clone(),
                     file: e.path.clone(),
+                    kind: e.kind.clone(),
                     mark: m,
                 });
             }
@@ -328,6 +328,10 @@ impl IndexBase {
             mark: m,
         };
         for (key, mut cands) in by_key {
+            let def = vocab.key(&key);
+            let agree = |f: &Fact, v: &Value, unit: Option<&str>| {
+                compare(def, &f.value, f.unit.as_deref(), v, unit).agrees()
+            };
             let checked = card.and_then(|c| c.facts.iter().find(|cf| cf.key == key));
             // A sheet that says `unknown` does not hide a value an entry
             // knows: that value is shown as indexed, next to the unknown.
@@ -338,9 +342,7 @@ impl IndexBase {
             }
             if let Some(cf) = checked.filter(|cf| !cf.value.is_unknown()) {
                 for (e, f, loc, m) in cands {
-                    if f.value.is_unknown()
-                        || values_agree(&f.value, f.unit.as_deref(), &cf.value, cf.unit.as_deref())
-                    {
+                    if f.value.is_unknown() || agree(f, &cf.value, cf.unit.as_deref()) {
                         continue;
                     }
                     let per_document = cf.scope == Scope::Document
@@ -372,8 +374,7 @@ impl IndexBase {
                 .iter()
                 .skip(1)
                 .filter(|(_, o, _, _)| {
-                    !o.value.is_unknown()
-                        && !values_agree(&o.value, o.unit.as_deref(), &f.value, f.unit.as_deref())
+                    !o.value.is_unknown() && !agree(o, &f.value, f.unit.as_deref())
                 })
                 .map(|(oe, of, ol, om)| side(oe, of, *ol, *om))
                 .collect();
@@ -414,6 +415,7 @@ impl IndexBase {
                         action: d.deadline.action.clone(),
                         subject: d.subject.clone(),
                         file: e.path.clone(),
+                        kind: e.kind.clone(),
                         overdue: days_until < 0,
                         days_until,
                     }
@@ -599,28 +601,53 @@ mod tests {
         assert!(EntryMark::Current.is_current() && !EntryMark::Stale.is_current());
     }
 
+    /// An entry of a sheet's original gives way to the sheet: by its hash,
+    /// as far as the sheet was read.
     #[test]
-    fn values_agree_on_value_and_unit() {
-        let n = |s: &str| Value::Number(s.parse().unwrap());
-        assert!(values_agree(
-            &n("512.40"),
-            Some("EUR"),
-            &n("512.4"),
-            Some("EUR")
-        ));
-        assert!(values_agree(&n("512.40"), None, &n("512.40"), Some("EUR")));
-        assert!(!values_agree(
-            &n("512.40"),
-            Some("EUR"),
-            &n("512.40"),
-            Some("CHF")
-        ));
-        assert!(!values_agree(
-            &n("512.40"),
-            Some("EUR"),
-            &n("640.00"),
-            Some("EUR")
-        ));
+    fn a_filed_entry_gives_way_to_its_sheet() {
+        use std::sync::Arc;
+        let hash = "ab".repeat(32);
+        let filed = |read: &str, sha: &str| {
+            let text = format!(
+                "---\nid: 2026-12-01-x-ledger\ntitle: L\nvault: auto\ntype: letter\nsubject: lease-4711\ncounterparty: C\ndoc_date: 2026-12-01\nsource: x\nstatus: open\nreviewed: false\noriginals:\n  - {{file: auto/akten/2026-12-01-x-ledger.md.pdf, sha256: {hash}}}\n{read}---\n"
+            );
+            let loc = crate::Location {
+                vault: "auto",
+                file_stem: "2026-12-01-x-ledger",
+                rel_path: "auto/akten/2026-12-01-x-ledger.md",
+            };
+            let s = parse_sheet(&text, &loc, &Config::default()).sheet.unwrap();
+            let fb = FactBase::from_sheets(vec![s], vec![]);
+            let mut e = entry(LEDGER, "2026-12-01T10:00:00Z");
+            e.sha256 = Some(sha.into());
+            let idx = Arc::new(IndexBase::from_entries(vec![e])).with_filed(&fb);
+            (fb, idx)
+        };
+        let full = "read: {extent: full, deadlines: checked}\n";
+        let (fb, idx) = filed(full, &hash);
+        let e = &idx.entries()[0];
+        assert!(e.facts.is_empty() && e.deadlines.is_empty());
+        assert_eq!(e.filed_as.as_deref(), Some("2026-12-01-x-ledger"));
+        assert!(e.names_subject("lease-4711"));
+        let card = fb.card("lease-4711").unwrap();
+        let p = idx.picture("lease-4711", Some(&card), fb.vocabulary(), mark);
+        assert!(p.is_empty() && p.facts.is_empty() && p.deadlines.is_empty());
+        // Another file, or a sheet read in part: nothing gives way.
+        for (read, sha) in [
+            (full, "cd".repeat(32)),
+            (
+                "read: {extent: partial, parts: \"page 1 of 3\", deadlines: checked}\n",
+                hash.clone(),
+            ),
+        ] {
+            let (_, idx) = filed(read, &sha);
+            assert_eq!(idx.entries()[0].facts.len(), 4);
+            assert_eq!(idx.entries()[0].deadlines.len(), 2);
+        }
+        // Not read for deadlines: the entry's deadlines stay.
+        let (_, idx) = filed("read: {extent: full, deadlines: not_checked}\n", &hash);
+        assert!(idx.entries()[0].facts.is_empty());
+        assert_eq!(idx.entries()[0].deadlines.len(), 2);
     }
 
     #[test]

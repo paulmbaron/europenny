@@ -8,8 +8,10 @@ use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
 use crate::check::{
-    Candidate, Supersession, agree, group_by_key, resolve_scoped, side, subject_findings,
+    Candidate, KeyNames, Supersession, group_by_key, resolve_scoped, side, subject_findings,
 };
+use crate::compare::Agreement;
+use crate::due::{Matter, same_deadlines};
 use crate::model::{Config, Level, Scope, Sheet, Status, Value};
 use crate::parse::Parsed;
 use crate::parse::{Location, parse_sheet};
@@ -89,6 +91,12 @@ pub struct CardFact {
     /// said, never as a time the value applied.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub before: Vec<Side>,
+    /// What other sheets give for a standing key without contradicting the
+    /// value shown: an amount a cent away, the same thing in other words.
+    /// The newest sheet first; not a conflict (see "Comparison" in
+    /// docs/SCHEMA.md).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also: Vec<Side>,
 }
 
 impl CardFact {
@@ -133,6 +141,12 @@ pub struct DeadlineEntry {
     pub subject: String,
     /// Status of the sheet the deadline sits on; check it for `superseded` or `closed`.
     pub sheet_status: Option<Status>,
+    /// Other sheets that state the same deadline ([`crate::same_deadlines`]).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<String>,
+    /// The sheet is of a kind that each stand for themselves (an invoice).
+    #[serde(skip)]
+    pub per_document: bool,
 }
 
 /// A deadline relative to an `as_of` date.
@@ -334,6 +348,9 @@ impl SubjectCard {
                 );
                 let _ = writeln!(s, "{}", one_line(&line));
             }
+            for c in &f.also {
+                let _ = writeln!(s, "      also: {}", c.render());
+            }
             if let Some(u) = &f.newer_unknown {
                 let _ = writeln!(
                     s,
@@ -417,9 +434,13 @@ impl DeadlineEntry {
             Some(Status::Open) | None => String::new(),
             Some(s) => format!(" [sheet {s}]"),
         };
+        let mut places = self.sheet.clone();
+        if !self.also_in.is_empty() {
+            let _ = write!(places, "; also in {}", self.also_in.join(", "));
+        }
         one_line(&format!(
-            "{}{when} {subj}{}{action} ({}){status}",
-            self.date, self.what, self.sheet
+            "{}{when} {subj}{}{action} ({places}){status}",
+            self.date, self.what
         ))
     }
 }
@@ -701,6 +722,17 @@ impl FactBase {
         self.sheets.extend(parsed.sheet);
     }
 
+    /// The base without the sheet at `rel_path`, its issues and its risks: to
+    /// check a corrected version of it with [`FactBase::insert_parsed`].
+    pub fn without_sheet(&self, rel_path: &str) -> Self {
+        let mut base = self.clone();
+        base.sheets.retain(|s| s.path != rel_path);
+        base.load_issues
+            .retain(|f| f.path.as_deref() != Some(rel_path));
+        base.deadline_risks.retain(|r| r.path != rel_path);
+        base
+    }
+
     /// Warnings for originals listed under `originals`: one when the file is
     /// missing, and with `verify_hashes` one when its SHA-256 differs from the
     /// recorded one ("original changed after filing"). Hashing reads every
@@ -881,11 +913,7 @@ impl FactBase {
                     subject: subject.to_string(),
                     counterparties: counterparties(&sheets),
                     sheets: sheets.len(),
-                    open_deadlines: sheets
-                        .iter()
-                        .flat_map(|s| &s.deadlines)
-                        .filter(|d| !d.done)
-                        .count(),
+                    open_deadlines: open_entries(&sheets, &self.vocab).len(),
                     unresolved_conflicts: conflicts,
                     issues: structure
                         .iter()
@@ -929,11 +957,16 @@ impl FactBase {
                 };
                 let before = match scope {
                     Scope::Subject if res.competing.is_empty() => {
-                        replaced_values(&cands, &sup, (sheet, fact))
+                        replaced_values(&cands, &sup, &names, (sheet, fact))
                     }
                     _ => Vec::new(),
                 };
+                let also = match scope {
+                    Scope::Subject => also_given(&cands, &names, (sheet, fact), &before),
+                    _ => Vec::new(),
+                };
                 Some(CardFact {
+                    also,
                     before,
                     scope,
                     earlier: res.earlier.iter().map(side).collect(),
@@ -954,7 +987,7 @@ impl FactBase {
                 })
             })
             .collect();
-        let mut open: Vec<DeadlineEntry> = sheets.iter().copied().flat_map(open_entries).collect();
+        let mut open = open_entries(&sheets, &self.vocab);
         open.sort_by(|a, b| (a.date, &a.sheet, &a.what).cmp(&(b.date, &b.sheet, &b.what)));
         let mut refs: Vec<SheetRef> = sheets
             .iter()
@@ -988,10 +1021,9 @@ impl FactBase {
     /// Open deadlines that are overdue or due within `within_days` of `as_of`, soonest first.
     pub fn deadlines(&self, as_of: NaiveDate, within_days: i64) -> Vec<DueDeadline> {
         let limit = as_of + Duration::days(within_days);
-        let mut out: Vec<DueDeadline> = self
-            .sheets
-            .iter()
-            .flat_map(open_entries)
+        let sheets: Vec<&Sheet> = self.sheets.iter().collect();
+        let mut out: Vec<DueDeadline> = open_entries(&sheets, &self.vocab)
+            .into_iter()
             .filter(|d| d.date <= limit)
             .map(|entry| DueDeadline {
                 overdue: entry.date < as_of,
@@ -1032,6 +1064,7 @@ impl FactBase {
 pub(crate) fn replaced_values(
     cands: &[Candidate<'_>],
     sup: &Supersession<'_>,
+    names: &KeyNames,
     winner: Candidate<'_>,
 ) -> Vec<Side> {
     let mut chain: Vec<Candidate<'_>> = cands
@@ -1047,12 +1080,40 @@ pub(crate) fn replaced_values(
     let mut out = Vec::new();
     let mut newer = winner.1;
     for c in chain {
-        if !agree(c.1, newer) {
+        // Other words may well be another term; a cent is not another value.
+        if matches!(
+            names.compare(c.1, newer),
+            Agreement::Wording | Agreement::Differs
+        ) {
             out.push(side(&c));
         }
         newer = c.1;
     }
     out
+}
+
+/// The values of `cands` that read differently from the winner's without
+/// contradicting it, newest sheet first; those `before` names are left out.
+fn also_given(
+    cands: &[Candidate<'_>],
+    names: &KeyNames,
+    winner: Candidate<'_>,
+    before: &[Side],
+) -> Vec<Side> {
+    let mut found: Vec<&Candidate<'_>> = cands
+        .iter()
+        .filter(|c| {
+            !std::ptr::eq(c.0, winner.0)
+                && !c.1.value.is_unknown()
+                && !winner.1.value.is_unknown()
+                && !names.is_document(c)
+                && c.1.value != winner.1.value
+                && names.agree(c.1, winner.1)
+                && !before.iter().any(|b| b.sheet == c.0.id)
+        })
+        .collect();
+    found.sort_by(|a, b| (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id)));
+    found.into_iter().map(side).collect()
 }
 
 fn merged_refs(sheets: &[&Sheet]) -> Vec<CardRef> {
@@ -1070,17 +1131,50 @@ fn merged_refs(sheets: &[&Sheet]) -> Vec<CardRef> {
         .collect()
 }
 
-fn open_entries(s: &Sheet) -> Vec<DeadlineEntry> {
-    s.deadlines
+/// The open deadlines of `sheets`; one several sheets state is one entry, on
+/// a sheet in force when there is one, that names the others.
+fn open_entries(sheets: &[&Sheet], vocab: &Vocabulary) -> Vec<DeadlineEntry> {
+    let mut all: Vec<DeadlineEntry> = sheets
         .iter()
-        .filter(|d| !d.done)
-        .map(|d| DeadlineEntry {
+        .flat_map(|s| {
+            let per_document = vocab.per_document_type(s.doc_type.as_deref()).is_some();
+            s.deadlines
+                .iter()
+                .filter(|d| !d.done)
+                .map(move |d| DeadlineEntry {
+                    date: d.date,
+                    what: d.what.clone(),
+                    action: d.action.clone(),
+                    sheet: s.id.clone(),
+                    subject: s.subject.clone(),
+                    sheet_status: s.status,
+                    also_in: Vec::new(),
+                    per_document,
+                })
+        })
+        .collect();
+    all.sort_by_key(|d| matches!(d.sheet_status, Some(Status::Superseded | Status::Closed)));
+    let matters: Vec<Matter<'_>> = all
+        .iter()
+        .map(|d| Matter {
             date: d.date,
-            what: d.what.clone(),
-            action: d.action.clone(),
-            sheet: s.id.clone(),
-            subject: s.subject.clone(),
-            sheet_status: s.status,
+            subject: Some(&d.subject),
+            what: &d.what,
+            action: d.action.as_deref(),
+            place: &d.sheet,
+            per_document: d.per_document,
+        })
+        .collect();
+    same_deadlines(&matters)
+        .into_iter()
+        .map(|g| {
+            let mut first = all[g[0]].clone();
+            for i in &g[1..] {
+                first.also_in.push(all[*i].sheet.clone());
+                first.action = first.action.or_else(|| all[*i].action.clone());
+                first.per_document |= all[*i].per_document;
+            }
+            first
         })
         .collect()
 }
@@ -1163,6 +1257,129 @@ mod tests {
             })
             .collect();
         s
+    }
+
+    /// A cent of rounding and other words are settled with the newer
+    /// paper's value; the other stays on the full card. A real difference
+    /// beside them stays disputed.
+    #[test]
+    fn rounding_and_wording_are_settled_with_a_trace() {
+        let facts = |rate: &str, model: &str, fee: &str| {
+            [
+                format!("{{key: monthly_rate, value: {rate}, unit: EUR, level: document}}"),
+                format!("{{key: vehicle_model, value: \"{model}\", level: document}}"),
+                format!("{{key: setup_fee, value: {fee}, unit: EUR, level: document}}"),
+            ]
+        };
+        let make = |id: &str, f: [String; 3]| {
+            let f: Vec<&str> = f.iter().map(String::as_str).collect();
+            sheet(id, &[], &f)
+        };
+        let fb = FactBase::from_sheets(
+            vec![
+                make(
+                    "2026-01-01-a-x",
+                    facts("271.31", "Q 510 Kombi (used)", "90.00"),
+                ),
+                make("2026-02-01-b-x", facts("271.30", "Q 510", "95.00")),
+            ],
+            vec![],
+        );
+        let conflicts: Vec<_> = fb
+            .check()
+            .findings
+            .into_iter()
+            .filter(|f| f.kind == FindingKind::Conflict)
+            .collect();
+        assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+        assert_eq!(conflicts[0].key.as_deref(), Some("setup_fee"));
+        assert_eq!(fb.subjects()[0].unresolved_conflicts, 1);
+        let card = fb.card("s").unwrap();
+        let get = |k: &str| card.facts.iter().find(|f| f.key == k).unwrap();
+        for (key, value, also) in [
+            ("monthly_rate", "271.30", "271.31"),
+            ("vehicle_model", "Q 510", "Q 510 Kombi (used)"),
+        ] {
+            let f = get(key);
+            assert!(!f.disputed && f.competing.is_empty(), "{f:?}");
+            assert_eq!(f.value.to_string(), value);
+            assert_eq!(f.also.len(), 1);
+            assert_eq!(f.also[0].value.to_string(), also);
+            assert_eq!(f.also[0].sheet, "2026-01-01-a-x");
+        }
+        assert!(get("setup_fee").disputed);
+        let text = card.render_text();
+        assert!(
+            text.contains("also: 2026-01-01-a-x (document 271.31 EUR)"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_base_without_a_sheet_holds_nothing_of_it() {
+        let mut a = sheet("2026-01-01-a-x", &[], &[]);
+        a.path = "v/akten/a.md".into();
+        let mut b = sheet("2026-02-01-b-x", &[], &[]);
+        b.path = "v/akten/b.md".into();
+        let bad = Finding::structure(
+            Severity::Error,
+            "2026-01-01-a-x",
+            "v/akten/a.md",
+            Some("s"),
+            None,
+            "bad".into(),
+        );
+        let fb = FactBase::from_sheets(vec![a, b], vec![bad]);
+        let without = fb.without_sheet("v/akten/a.md");
+        assert_eq!(without.sheets().len(), 1);
+        assert!(without.load_issues().is_empty());
+        assert_eq!(fb.sheets().len(), 2);
+    }
+
+    #[test]
+    fn one_deadline_on_two_sheets_is_one_that_names_both() {
+        let on = |id: &str, what: &str, doc_type: &str, status: Status| {
+            let mut s = with_deadlines(sheet(id, &[], &[]), &[("2026-12-20", false)]);
+            s.deadlines[0].what = what.into();
+            s.doc_type = Some(doc_type.into());
+            s.status = Some(status);
+            s
+        };
+        let mut b = on(
+            "2026-02-01-b-x",
+            "Last day of the minimum term",
+            "letter",
+            Status::Open,
+        );
+        b.deadlines[0].action = Some("Cancel".into());
+        let fb = FactBase::from_sheets(
+            vec![
+                on(
+                    "2026-01-01-a-x",
+                    "Minimum term ends",
+                    "contract",
+                    Status::Superseded,
+                ),
+                b,
+                on(
+                    "2026-03-01-c-x",
+                    "Rechnung fällig",
+                    "rechnung",
+                    Status::Open,
+                ),
+                on("2026-03-02-d-x", "Rechnung fällig", "invoice", Status::Open),
+            ],
+            vec![],
+        );
+        let report = fb.deadline_report(d("2026-12-04"), 30);
+        // Two invoices of one day stay two; the sheet in force speaks.
+        assert_eq!(report.items.len(), 3, "{:?}", report.items);
+        assert_eq!(
+            report.items[0].render_line(),
+            "2026-12-20 (in 16 days) [s] Last day of the minimum term - Cancel (2026-02-01-b-x; also in 2026-01-01-a-x)"
+        );
+        assert_eq!(fb.card("s").unwrap().open_deadlines.len(), 3);
+        assert_eq!(fb.subjects()[0].open_deadlines, 3);
     }
 
     #[test]
@@ -1415,7 +1632,7 @@ mod tests {
             "2026-01-01-a-x",
             &[],
             &[
-                "{key: leasingrate, value: 512.41, unit: EUR, level: document}",
+                "{key: leasingrate, value: 498.00, unit: EUR, level: document}",
                 "{key: ends, value: 2027-01-16, level: user}",
             ],
         );
@@ -1446,7 +1663,7 @@ mod tests {
         assert!(card.render_text().contains("monthly_rate = 512.40 EUR"));
         assert!(
             card.render_text()
-                .contains("; written as leasingrate; before: 512.41 EUR in 2026-01-01-a-x]")
+                .contains("; written as leasingrate; before: 498.00 EUR in 2026-01-01-a-x]")
         );
         let json = serde_json::to_value(&card).unwrap();
         assert_eq!(json["facts"][1]["kind"], "number");
@@ -1876,7 +2093,7 @@ mod tests {
         write(
             root,
             "a/akten/2026-01-01-x-one.md",
-            &sheet("2026-01-01-x-one", "rate_pm", "512.41"),
+            &sheet("2026-01-01-x-one", "rate_pm", "498.00"),
         );
         write(
             root,

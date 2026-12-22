@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, HashMap};
 
 use rust_decimal::Decimal;
 
-use crate::check::{Candidate, KeyNames, Supersession, agree, group_by_key, resolve_scoped, side};
+use crate::check::{Candidate, KeyNames, Supersession, group_by_key, resolve_scoped, side};
+use crate::compare::ROUNDING;
 use crate::model::{Fact, Scope, Sheet, Value};
 use crate::report::{Finding, FindingKind, Severity};
 use crate::vocab::{KeyKind, KeyReading, TypeReading, Vocabulary};
@@ -315,10 +316,7 @@ pub(crate) fn vocab_findings(
                 continue;
             }
             let first = written[0];
-            let differ = written.iter().any(|f| {
-                f.value != first.value
-                    || matches!((&f.unit, &first.unit), (Some(a), Some(b)) if a != b)
-            });
+            let differ = written.iter().any(|f| !names.agree(f, first));
             if differ {
                 // Two names for one key with different values: a conflict like
                 // any other, inside one sheet.
@@ -447,7 +445,9 @@ fn scope_notes(
             let other = groups.get(canonical).and_then(|cands| {
                 cands
                     .iter()
-                    .filter(|c| !std::ptr::eq(c.0, *s) && !names.is_document(c) && !agree(c.1, f))
+                    .filter(|c| {
+                        !std::ptr::eq(c.0, *s) && !names.is_document(c) && !names.agree(c.1, f)
+                    })
                     .max_by(|a, b| (a.0.doc_date, &a.0.id).cmp(&(b.0.doc_date, &b.0.id)))
             });
             if let Some(o) = other {
@@ -526,14 +526,14 @@ fn known_different(vocab: &Vocabulary, a: &str, b: &str, value: &Value) -> bool 
         || matches!(value, Value::Date(_))
 }
 
-/// Not zero, and equal, or apart by at most 0.02 in the unit (rounding of
-/// cents), or by at most 0.01 percent of the larger.
+/// Not zero, and equal, or apart by at most [`ROUNDING`] in the unit, or by
+/// at most 0.01 percent of the larger.
 fn close(a: &Decimal, b: &Decimal) -> bool {
     if a.is_zero() || b.is_zero() {
         return false;
     }
     let diff = (a - b).abs();
-    diff <= Decimal::new(2, 2) || diff * Decimal::from(10_000) <= a.abs().max(b.abs())
+    diff <= ROUNDING || diff * Decimal::from(10_000) <= a.abs().max(b.abs())
 }
 
 /// Current facts of one subject under different names that may be one fact.
@@ -697,7 +697,7 @@ mod tests {
             sheet(
                 A,
                 "",
-                &["{key: leasingrate, value: 512.41, unit: EUR, level: document}"],
+                &["{key: leasingrate, value: 498.00, unit: EUR, level: document}"],
             ),
             sheet(
                 B,

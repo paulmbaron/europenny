@@ -756,3 +756,105 @@ fn snapshot(
     walk(dir, dir, &mut out);
     out
 }
+
+/// One deadline in a sheet and in the ledger is one line that names both,
+/// in either area; once the ledger itself is filed, the sheet alone speaks.
+#[test]
+fn one_deadline_is_one_line_and_a_filed_entry_falls_silent() {
+    let e = indexed("640.00", "lease-4711");
+    let data = e.settings.data_dir.clone();
+    let sheet = |vault: &str, id: &str, extra: &str| {
+        let text = format!(
+            "---\nid: {id}\ntitle: T\nvault: {vault}\ntype: letter\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-12-01\nsource: x\nread: {{extent: full, deadlines: checked}}\nstatus: open\nreviewed: false\n{extra}---\n"
+        );
+        std::fs::write(data.join(format!("{vault}/akten/{id}.md")), text).unwrap();
+    };
+    let list = |area: &str| {
+        call(
+            &e,
+            "deadlines",
+            json!({"as_of": "2026-12-04", "within_days": 120, "area": area}),
+        )
+    };
+    sheet(
+        "wohnen",
+        "2026-12-01-x-service",
+        "deadlines:\n  - {date: 2027-03-01, what: Service is due}\n",
+    );
+    let line = "2027-03-01 in 87d [lease-4711] Service is due (sheet 2026-12-01-x-service; also in auto/CAR-LEDGER.md)";
+    for area in ["wohnen", "auto"] {
+        let text = list(area);
+        assert!(text.contains(line), "{area}: {text}");
+        assert_eq!(text.matches("2027-03-01").count(), 1, "{area}: {text}");
+    }
+    let text = call(&e, "overview", json!({"as_of": "2027-02-15"}));
+    assert!(text.contains(" 5 overdue, 1 due within 30 days"), "{text}");
+
+    std::fs::remove_file(data.join("wohnen/akten/2026-12-01-x-service.md")).unwrap();
+    assert!(list("auto").contains("(indexed: auto/CAR-LEDGER.md)"));
+    let sha = europenny_facts::sha256_file(&data.join("auto/CAR-LEDGER.md")).unwrap();
+    let copy = "auto/akten/2026-12-01-x-ledger.md.txt";
+    std::fs::copy(data.join("auto/CAR-LEDGER.md"), data.join(copy)).unwrap();
+    sheet(
+        "auto",
+        "2026-12-01-x-ledger",
+        &format!("originals:\n  - {{file: {copy}, sha256: {sha}}}\n"),
+    );
+    assert!(!list("auto").contains("CAR-LEDGER"), "{}", list("auto"));
+    let text = call(&e, "subject", json!({"subject": "lease-4711"}));
+    assert!(!text.contains("CAR-LEDGER"), "{text}");
+    let text = call(&e, "files", json!({"path": "auto/CAR-LEDGER.md"}));
+    assert!(
+        text.contains("filed as sheet 2026-12-01-x-ledger"),
+        "{text}"
+    );
+}
+
+/// `subject` with a key gives that fact alone, in text and JSON; an
+/// unknown key gets the names on file.
+#[test]
+fn a_key_is_answered_alone_and_whole() {
+    let e = indexed("640.00", "lease-4711");
+    let ask = |key: &str, format: &str| {
+        call(
+            &e,
+            "subject",
+            json!({"subject": "lease-4711", "key": key, "format": format}),
+        )
+    };
+    let text = ask("leasingrate", "text");
+    for part in [
+        "  512.40 EUR [document] in 2026-03-20-beispiel-leasing-bestaetigung DISPUTED\n",
+        "  note: Page 1\n",
+        "  disagrees: 498.00 EUR [document] in 2026-03-02-beispiel-leasing-antrag\n",
+        "  disagrees: 640.00 EUR [user] [indexed: auto/CAR-LEDGER.md, Rates]\n",
+    ] {
+        assert!(text.contains(part), "{part}: {text}");
+    }
+    assert!(!text.contains("residual_value"), "{text}");
+    let v: Value = serde_json::from_str(&ask("leasingrate", "json")).unwrap();
+    assert_eq!(v["card"]["facts"].as_array().unwrap().len(), 1, "{v}");
+    let text = ask("colour", "text");
+    assert!(
+        text.contains("\nkeys on file: down_payment, end_date, "),
+        "{text}"
+    );
+}
+
+/// The amount of the sheet with the period spelled out is no difference;
+/// the same number for another period is.
+#[test]
+fn a_named_period_is_no_difference_another_period_is() {
+    for (unit, differs) in [("EUR/month", false), ("EUR/year", true)] {
+        let e = env();
+        let ledger =
+            draft("index-car-ledger.md").replacen("unit: EUR", &format!("unit: {unit}"), 1);
+        call(&e, "index_write", json!({"draft": ledger}));
+        let text = call(&e, "subject", json!({"subject": "lease-4711"}));
+        assert_eq!(
+            text.contains("differs from the checked"),
+            differs,
+            "{unit}: {text}"
+        );
+    }
+}

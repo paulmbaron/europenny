@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 use europenny_bank::Transaction;
 use europenny_facts::{
     CardFact, Entry, EntryMark, FactBase, FindingKind, IndexBase, Sheet, Status, SubjectCard,
-    values_agree,
+    compare,
 };
 use serde::Serialize;
 
@@ -592,6 +592,7 @@ impl CheckedValues<'_> {
 fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> Vec<Line> {
     let fresh = mark == EntryMark::Current;
     let mut lines = Vec::new();
+    let vocab = checked.fb.vocabulary();
     for f in &e.facts {
         let fact = &f.fact;
         let unit = fact
@@ -609,12 +610,14 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
         let tag = match f.subject.as_deref().and_then(|s| checked.get(s, &fact.key)) {
             Some(c) if fact.value.is_unknown() || c.value.is_unknown() => String::new(),
             Some(c)
-                if values_agree(
+                if compare(
+                    vocab.key(&c.key),
                     &fact.value,
                     fact.unit.as_deref(),
                     &c.value,
                     c.unit.as_deref(),
-                ) =>
+                )
+                .agrees() =>
             {
                 format!(" (same value as {})", c.sheet)
             }

@@ -155,6 +155,10 @@ impl Behind {
     /// `folder_files`, from the coverage walk).
     pub(crate) fn add_entry(&mut self, e: &Entry, deadlines: bool, folder_files_counted: bool) {
         self.entries += 1;
+        if e.filed_as.is_some() {
+            // The sheet that holds the file says how much was read.
+            return;
+        }
         let c = e.coverage();
         let name = named(&e.path, c.parts.as_deref());
         if e.is_folder() {

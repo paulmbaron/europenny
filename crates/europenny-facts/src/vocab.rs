@@ -65,6 +65,9 @@ pub enum KeyKind {
     Flag,
     /// A number or code that identifies something; usually in `refs` under the same name.
     Identifier,
+    /// One of a fixed set of classes (tax class, no-claims class): another
+    /// class is a contradiction, unlike other words for the same thing.
+    Class,
 }
 
 impl KeyKind {
@@ -78,6 +81,7 @@ impl KeyKind {
             KeyKind::Text => "text",
             KeyKind::Flag => "flag",
             KeyKind::Identifier => "identifier",
+            KeyKind::Class => "class",
         }
     }
 }

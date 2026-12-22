@@ -125,7 +125,8 @@ pub struct Side {
 }
 
 impl Side {
-    fn render(&self) -> String {
+    /// `<sheet> (<level> <value> <unit>)`, on one line.
+    pub fn render(&self) -> String {
         let unit = self
             .unit
             .as_deref()

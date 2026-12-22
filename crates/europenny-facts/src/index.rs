@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
@@ -144,6 +145,10 @@ pub struct Entry {
     pub entry_path: String,
     /// The most severe finding of this entry while loading, if any.
     pub issue: Option<Severity>,
+    /// The sheet that holds this file as its original; derived when reading
+    /// ([`IndexBase::with_filed`]), never written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filed_as: Option<String>,
 }
 
 impl Entry {
@@ -529,6 +534,7 @@ fn parse_inner(
     }
 
     Some(Entry {
+        filed_as: None,
         path,
         kind,
         title,
@@ -1043,6 +1049,42 @@ impl IndexBase {
             self.by_path.insert(e.path.clone(), self.entries.len());
             self.entries.push(e);
         }
+    }
+
+    /// The index as answers read it: an entry whose file (by SHA-256) is an
+    /// original of a sheet gives no facts and no deadlines, the sheet does.
+    /// The entry stays, with its subjects and `filed_as`. A sheet that says
+    /// it was read in part or not for deadlines takes over no more than it
+    /// read. No file is changed.
+    pub fn with_filed(self: Arc<Self>, fb: &crate::FactBase) -> Arc<Self> {
+        let sheets: BTreeMap<&str, &crate::Sheet> = fb
+            .sheets()
+            .iter()
+            .flat_map(|s| s.originals.iter().map(move |o| (o.sha256.as_str(), s)))
+            .collect();
+        let filed: Vec<(usize, &crate::Sheet)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_folder())
+            .filter_map(|(i, e)| Some((i, *sheets.get(e.sha256.as_deref()?)?)))
+            .filter(|(_, s)| s.coverage().extent != Some(crate::Extent::Partial))
+            .collect();
+        if filed.is_empty() {
+            return self;
+        }
+        let mut base = Self::clone(&self);
+        for (i, sheet) in filed {
+            let e = &mut base.entries[i];
+            e.subjects = e.all_subjects().into_iter().map(str::to_string).collect();
+            e.facts.clear();
+            if sheet.coverage().deadlines != Some(crate::DeadlineCheck::NotChecked) {
+                e.deadlines.clear();
+                e.filed_as = Some(sheet.id.clone());
+                base.deadline_risks.retain(|r| r.sheet != e.path);
+            }
+        }
+        Arc::new(base)
     }
 
     /// The loaded entries, in the order of their entry files.

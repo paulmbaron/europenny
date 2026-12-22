@@ -108,21 +108,21 @@ Findings as of 2026-12-01: 4 (3 not shown: 3 in history; --all shows them)
 ...
 ```
 
-**A one-cent difference between two documents.** The leasing application says 512.41 a month, the confirmation 512.40. Both are read from a document, neither replaces the other, so the check stops and asks:
+**Two documents that disagree.** The leasing application says 498.00 a month, the confirmation 512.40. Both are read from a document, neither replaces the other, so the check stops and asks:
 
 ```
 $ europenny facts check data
-error: [lease-4711] monthly_rate: 2026-03-02-beispiel-leasing-antrag (document 512.41 EUR) vs 2026-03-20-beispiel-leasing-bestaetigung (document 512.40 EUR) - different values; same level (document), no supersession; needs a decision
+error: [lease-4711] monthly_rate: 2026-03-02-beispiel-leasing-antrag (document 498.00 EUR) vs 2026-03-20-beispiel-leasing-bestaetigung (document 512.40 EUR) - different values; same level (document), no supersession; needs a decision
 ...
 $ europenny facts card data lease-4711
 ...
   end_date = 2029-04-17 [document; 2026-03-20-beispiel-leasing-bestaetigung; 2026-03-20]
   monthly_rate = 512.40 EUR [document; 2026-03-20-beispiel-leasing-bestaetigung; 2026-03-20; DISPUTED]
-      competing: monthly_rate = 512.41 EUR [document; 2026-03-02-beispiel-leasing-antrag]
+      competing: monthly_rate = 498.00 EUR [document; 2026-03-02-beispiel-leasing-antrag]
 ...
 ```
 
-The end date shows the other rule: the person's notes said 2029-04-16, the letter says 2029-04-17, and the document wins.
+The end date shows the other rule: the person's notes said 2029-04-16, the letter says 2029-04-17, and the document wins. What changes nothing is settled quietly: had the application said 512.41, a cent of rounding, the newer paper's 512.40 would stand and the full card would name the other.
 
 **A contract against the bank.** The subject card an assistant gets over MCP compares payment facts with the booked amounts. One request by hand:
 
@@ -221,7 +221,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 ## How it works
 
 - **The session reads, europenny files.** The assistant reads a photo or PDF and drafts a fact sheet. europenny checks the draft (schema, vocabulary, contradictions with the subject's other sheets, payment facts against the bank, the page count of a PDF against what the draft says was read), then moves the originals out of the inbox, or copies them from wherever they lie, and writes the sheet all or nothing, under an OS file lock, with a manifest that recovery follows after a crash.
-- **Facts carry a source and a level.** `document` beats `user` (the person said so) beats `estimate`. Two different values at the same level are a conflict until a later sheet supersedes one or the person decides.
+- **Facts carry a source and a level.** `document` beats `user` (the person said so) beats `estimate`. Two different values at the same level are a conflict until a later sheet supersedes one or the person decides; a cent of rounding or the same thing in other words is not.
 - **The bank decides for money.** CSV exports come in through a profile per bank layout (TOML, data, not code). europenny finds recurring series and reports missed payments, price changes, new series, duplicates and returned debits, and says where the bank data ends instead of calling a payment missing that it cannot check.
 - **Decisions only with the person's words.** A decision read from a chat is recorded only with an exact quote of a message the person typed, checked against the transcript. To keep those words after the client deletes old transcripts, europenny archives what the person typed in every registered chat into the data folder, secrets included; `[sessions] archive = false` turns that off (`docs/SESSIONS.md`).
 - **Attended and unattended runs.** `europenny mcp serve --profile full|read-only|unattended` decides which tools the server offers at all. An overnight run gets no tool to approve sheets, answer findings or repair leftovers (`docs/UNATTENDED.md`).

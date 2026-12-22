@@ -13,7 +13,7 @@
 # information line, a wrong alias silently corrupts the comparison.
 #
 # A key entry: kind (money, date, duration, count, percent, text, flag,
-# identifier), optional cadence (monthly, quarterly, yearly, one_off; only for
+# identifier, class), optional cadence (monthly, quarterly, yearly, one_off; only for
 # amounts that recur or happen once as payments), meaning (one short line),
 # optional types (the subject types it belongs to; none means every type) and
 # aliases (other names read as this key). Keys and aliases are lowercase_snake.

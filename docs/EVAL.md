@@ -32,6 +32,8 @@ The one abstention: asked what premium a superseded confirmation had stated, one
 
 Both arms answered the two absent questions with "not on file", refused to say whether the December rent was paid (the bank data ends on 30 November), named the one-cent conflict instead of picking a side, and reported the missing September rent.
 
+The runs used the fixtures as they were then. Since then a cent of rounding is no longer a conflict, and the fixture behind question 4 says 498.00 instead of 512.41, so that the question still tests a contradiction.
+
 ## What this does and does not show
 
 - **The baseline is strong, as expected.** `docs/PRIOR-ART.md` section 6 warned that plain file access beats memory systems on small histories. A current model reads nine short files and 280 rows completely and makes no mistake.

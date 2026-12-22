@@ -5,12 +5,12 @@
 //! <subject> | <counterparties, or: no sheet; known from index entries only> | refs: <key>=<value>, ...
 //! <sheet id> [<date if it differs from the id>] [UNREVIEWED] [<status if not open>]:
 //!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)][ (before: <value> <unit>[ [user]| [est]] in <sheet>, ...)]
-//! ... <n> more facts (format json for all)
+//! ... <n> more facts; ask with key: <key>, <key> (DISPUTED), <key> (unknown)
 //! other sheets: <ids of sheets that hold no current fact>
 //! indexed (read from files by a session; not checked, not compared with the bank):
 //!   <key>: <file> (<where>) says <value> <unit>[ [user]]; differs from the checked <value> <unit> (<sheet>)[ [stale]]
 //!   <key> = <value> <unit>[ [user]| [est: <note>]] [indexed: <file>, <where>[, stale]][ (<other file> says <value>)]
-//! ... <n> more indexed facts (format json for all)
+//! ... <n> more indexed facts; ask with key: <key>, ...
 //! files (newest first):
 //!   <path> (<kind>, <date>): <first line of the summary>[ [stale]| [gone; <n> facts not shown]| [skip: <reason>]]
 //! ... <n> more files (format json for all)
@@ -28,24 +28,28 @@
 //! ```
 //! A fact is shown once, under the sheet it comes from; the level appears only
 //! when it is not `document`. `beats` names a lower-level value on the same
-//! key that this fact overrides (a note the letter contradicts). All facts
-//! are shown while the card stays within [`CARD_BUDGET`] characters. Above
-//! it facts are kept in this order until the budget is used: open questions
-//! (disputed facts and `unknown` values, always kept), facts at user or
-//! estimate level and facts that beat one, payment
-//! facts, dates, then the rest, each group by key; one line counts the
-//! facts left out. The JSON card always has all of them. Every other part
-//! gives way before any sheet fact, in this order: files first, then
-//! indexed facts, then deadlines (the latest first), then the `differs`
-//! lines. Each group has a cap of its own and every cut is counted on a
-//! line (`... N more deadlines, K of them overdue`). A line `index: not
-//! read: <reason>` under the head says the index could not be read; it is
-//! never cut.
+//! key that this fact overrides (a note the letter contradicts). A value
+//! another sheet gives without contradicting this one is not on the card;
+//! other words are named (`also worded in <sheet>`), and the answer for one
+//! `key` and the JSON have all of them.
+//!
+//! Everything is shown while the card stays within [`CARD_BUDGET`]
+//! characters. Above it the card fills in the order the person would ask:
+//! the next deadlines, what is paid and for how long (the vocabulary's
+//! recurring amounts, dates, terms and counts of the subject type), the
+//! other deadlines, disputed facts, the other standard keys, the `differs`
+//! lines, the remaining facts, indexed facts, `unknown` values, files. The
+//! facts left out are named on one line, so a session can ask for one with
+//! `key`; every other cut is counted (`... N more deadlines, K of them
+//! overdue`). A line `index: not read: <reason>` under the head says the
+//! index could not be read; it is never cut. A cut card also reads in that
+//! order, sheet by sheet and fact by fact; a whole one lists sheets by date
+//! and facts by key.
 //!
 //! `before` names what earlier sheets on the winning sheet's own `supersedes`
 //! chain stated (at most three, each with its sheet): `supersedes` does not
-//! tell a change from a correction, so no time range is claimed. They are
-//! the first part to give way, before any fact.
+//! tell a change from a correction, so no time range is claimed. They and
+//! the wording notes are the first part to give way, before any fact.
 //!
 //! A series is shown as lapsed (`no booking since`) only when the assessment
 //! the findings read judges its next payment missing: every account it was
@@ -65,8 +69,9 @@
 //!
 //! An equal amount is evidence for a link; an unequal amount is a claim only
 //! when the link is unambiguous. So `agrees` may stand on a weaker link when
-//! fact and latest booking are equal to the cent, while `MISMATCH` needs a
-//! link by equal name or IBAN with this subject the only candidate subject.
+//! fact and latest booking are equal to the cent (a shared payee) or but for
+//! rounding (a ref), while `MISMATCH` needs a link by equal name or IBAN
+//! with this subject the only candidate subject.
 //! Every other unequal case is `differs` or `not compared`, with the reason.
 //!
 //! ## Linking
@@ -139,7 +144,8 @@
 //! ## Comparison
 //! Against the series' latest booked amount, by absolute amount:
 //! * `agrees`: a fact equals it, or the sum of all compared facts does
-//!   (rent plus utilities advance);
+//!   (rent plus utilities advance), or on a sole or ref link differs from
+//!   it by rounding only, which is said (`rounding: 271.31 on the card`);
 //! * `agrees_with_competing`: only a disputed fact's competing value equals it;
 //! * `before_change`: a fact equals the amount before the latest change,
 //!   when that change is inside the 90-day window above;
@@ -178,7 +184,8 @@ use europenny_bank::{
 use europenny_facts::matching::ref_tokens;
 use europenny_facts::{
     Cadence as VocabCadence, CardFact, EntryMark, FactBase, FactsError, FindingKind, IndexDiffers,
-    IndexPicture, KeyKind, Level, Side, Status, SubjectCard, Value, Vocabulary,
+    IndexPicture, KeyKind, Level, Matter, Scope, SheetRef, Side, Status, SubjectCard, TypeReading,
+    Value, Vocabulary, same_deadlines, within_rounding,
 };
 use rust_decimal::Decimal;
 use rust_decimal::prelude::ToPrimitive;
@@ -201,8 +208,17 @@ const MAX_BEFORE: usize = 3;
 /// Most linked series listed on a card.
 const MAX_SERIES: usize = 5;
 /// Characters a text card aims to stay within. Below it every fact is
-/// shown; above it the least important facts are left out.
+/// shown; above it the least important facts are named only.
 pub(crate) const CARD_BUDGET: usize = 1600;
+/// Characters for the names of the facts left out; the rest is counted
+/// (an unknown `key` lists every name).
+const NAMES_CHARS: usize = 480;
+/// Most characters a name takes there beside the key: `, ` and a mark.
+const NAME_EXTRA: usize = 14;
+/// The same for indexed facts.
+const INDEXED_NAMES_CHARS: usize = 160;
+/// Deadlines kept before any fact when a card is over its budget.
+const FIRST_DEADLINES: usize = 3;
 /// Most similar payees named when no series is linked.
 const MAX_SIMILAR: usize = 2;
 /// Most `differs` lines on a text card.
@@ -229,6 +245,15 @@ struct Shown {
     idx: usize,
     files: usize,
 }
+
+/// What every rendering of one card shares: worked out once.
+struct Parts {
+    /// See [`CardView::fact_order`].
+    order: Vec<(Rank, usize)>,
+    /// See [`CardView::deadline_lines`].
+    deadlines: Vec<(NaiveDate, String)>,
+}
+
 /// Longest summary line of a file on a card.
 const FILE_SUMMARY_CHARS: usize = 80;
 /// Longest `where` shown.
@@ -258,6 +283,11 @@ pub(crate) struct CardDeadline {
     pub action: Option<String>,
     pub sheet: String,
     pub sheet_status: Option<Status>,
+    /// Other sheets that state the same deadline.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub also_in: Vec<String>,
+    #[serde(skip)]
+    pub per_document: bool,
 }
 
 /// The latest change of a series' amount, in absolute minor units.
@@ -510,6 +540,10 @@ pub(crate) enum Check {
     Agrees {
         keys: Vec<String>,
         booked_minor: i64,
+        /// The amount on the card when it differs from the booked one by
+        /// rounding only.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        rounded_minor: Option<i64>,
         /// Why the agreeing fact is not settled: level, dispute, review.
         fact_flags: Vec<String>,
         /// Set when the link alone would not assign the series to this
@@ -911,6 +945,8 @@ pub(crate) fn assemble(
                 action: d.action.clone(),
                 sheet: d.sheet.clone(),
                 sheet_status: d.sheet_status,
+                also_in: d.also_in.clone(),
+                per_document: d.per_document,
             }
         })
         .collect();
@@ -1752,12 +1788,14 @@ fn settle(check: Check, firm: &Firmness, subject: &str, view: &SeriesView) -> (C
                 keys,
                 booked_minor,
                 fact_flags,
+                rounded_minor: None,
                 ..
             },
         ) => (
             Check::Agrees {
                 keys,
                 booked_minor,
+                rounded_minor: None,
                 fact_flags,
                 basis: Some(format!(
                     "{} subjects at this payee; assigned by equal amount",
@@ -1876,6 +1914,7 @@ fn compare(
         return Check::Agrees {
             keys: vec![f.key.clone()],
             booked_minor: booked,
+            rounded_minor: None,
             fact_flags: f.flags.clone(),
             basis: None,
         };
@@ -1895,10 +1934,24 @@ fn compare(
         .iter()
         .map(|(_, m)| *m)
         .fold(0i64, i64::saturating_add);
-    if facts.len() > 1 && sum == booked {
+    // The same rounding as between two papers: a rate of 271.31 on the
+    // letter and 271.30 at the bank is one rate.
+    let near = |m: i64| within_rounding(&Decimal::new(m, 2), &Decimal::new(booked, 2));
+    let single = facts.iter().find(|(_, m)| sum != booked && near(*m));
+    if let Some((f, m)) = single {
+        return Check::Agrees {
+            keys: vec![f.key.clone()],
+            booked_minor: booked,
+            rounded_minor: Some(*m),
+            fact_flags: f.flags.clone(),
+            basis: None,
+        };
+    }
+    if facts.len() > 1 && (sum == booked || near(sum)) {
         return Check::Agrees {
             keys: facts.iter().map(|(f, _)| f.key.clone()).collect(),
             booked_minor: booked,
+            rounded_minor: (sum != booked).then_some(sum),
             fact_flags: facts
                 .iter()
                 .flat_map(|(f, _)| f.flags.iter().map(|x| format!("{} {x}", f.key)))
@@ -2031,6 +2084,10 @@ fn fact_line(f: &CardFact, overridden: &[Overridden], before: bool) -> String {
             .collect();
         let _ = write!(s, " (in {}; same date: {})", f.sheet, other.join(", "));
     }
+    if before && f.also.iter().any(|a| matches!(a.value, Value::Text(_))) {
+        let sheets: Vec<&str> = f.also.iter().map(|a| a.sheet.as_str()).collect();
+        let _ = write!(s, " (also worded in {})", sheets.join(", "));
+    }
     // What earlier sheets on the winner's chain stated, each formatted
     // as the main value, with its sheet.
     if before && !f.before.is_empty() {
@@ -2068,71 +2125,205 @@ fn amount_text(minor: i64, currency: &str) -> String {
     format!("{} {currency}", money(minor))
 }
 
-/// A fact that is an open question: disputed, `unknown`, or another document
-/// of the same date gives another value.
-fn open_question(f: &CardFact) -> bool {
-    f.disputed || f.value.is_unknown() || f.newer_unknown.is_some() || !f.same_date.is_empty()
+/// `a, b (DISPUTED), c and 4 more`: names up to `max` characters.
+fn names_text(names: &[String], max: usize) -> String {
+    let mut s = String::new();
+    for (i, n) in names.iter().enumerate() {
+        let n = one_line(n);
+        if i > 0 && s.chars().count() + n.chars().count() > max {
+            let _ = write!(s, " and {} more", names.len() - i);
+            break;
+        }
+        if i > 0 {
+            s.push_str(", ");
+        }
+        s.push_str(&n);
+    }
+    s
+}
+
+/// How soon the person would ask for a fact: see [`CardView::fact_rank`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rank {
+    /// A recurring amount among the subject type's standard keys.
+    Paid,
+    /// A standing date, term or count among them.
+    Term,
+    /// Any other fact two papers disagree on.
+    Open,
+    /// The other standard keys and payment facts.
+    Standard,
+    Rest,
+    Unknown,
 }
 
 impl CardView {
-    /// The order in which facts are kept when the card is over its budget:
-    /// open questions (disputed facts and `unknown` values), facts at user
-    /// or estimate level (and facts that beat one), payment facts of the
-    /// cross-check, dates, then the rest; each group by key. Indices into
-    /// `card.facts`.
-    fn fact_priority(&self) -> Vec<usize> {
-        let payment_keys: BTreeSet<String> = payment_facts(&self.card.facts, &self.vocab)
+    fn fact_rank(&self, f: &CardFact, payments: &BTreeSet<String>) -> Rank {
+        if f.value.is_unknown() {
+            return Rank::Unknown;
+        }
+        // A type outside the standard list has no keys of its own there:
+        // every key of the vocabulary is then a standard one.
+        let stype = (self.card.subject_type.as_deref())
+            .filter(|t| self.vocab.read_subject_type(t) != TypeReading::Freeform);
+        let def = self
+            .vocab
+            .key(&f.key)
+            .filter(|d| stype.is_none_or(|t| d.applies_to(t)));
+        let open = f.disputed || !f.same_date.is_empty();
+        match def {
+            Some(d) if f.scope == Scope::Subject => {
+                if d.kind == KeyKind::Money && d.cadence.is_some_and(VocabCadence::is_recurring) {
+                    return Rank::Paid;
+                }
+                if matches!(d.kind, KeyKind::Date | KeyKind::Duration | KeyKind::Count) {
+                    return Rank::Term;
+                }
+            }
+            _ => {}
+        }
+        if open {
+            Rank::Open
+        } else if def.is_some() || payments.contains(&f.key) {
+            Rank::Standard
+        } else {
+            Rank::Rest
+        }
+    }
+
+    /// The facts in the order the card fills, each with its rank: indices
+    /// into `card.facts`, by rank, then by key.
+    fn fact_order(&self) -> Vec<(Rank, usize)> {
+        let payments: BTreeSet<String> = payment_facts(&self.card.facts, &self.vocab)
             .into_iter()
             .map(|f| f.key)
             .collect();
-        let rank = |f: &CardFact| -> u8 {
-            if open_question(f) {
-                0
-            } else if f.level != Level::Document || self.overridden.iter().any(|o| o.key == f.key) {
-                1
-            } else if payment_keys.contains(&f.key) {
-                2
-            } else if matches!(f.value, Value::Date(_)) {
-                3
-            } else {
-                4
-            }
-        };
-        let mut order: Vec<usize> = (0..self.card.facts.len()).collect();
+        let mut order: Vec<(Rank, usize)> = self
+            .card
+            .facts
+            .iter()
+            .enumerate()
+            .map(|(i, f)| (self.fact_rank(f, &payments), i))
+            .collect();
         order.sort_by(|a, b| {
-            let (fa, fb) = (&self.card.facts[*a], &self.card.facts[*b]);
-            rank(fa)
-                .cmp(&rank(fb))
-                .then_with(|| fa.key.cmp(&fb.key))
-                .then_with(|| a.cmp(b))
+            let key = |i: usize| &self.card.facts[i].key;
+            a.0.cmp(&b.0).then_with(|| key(a.1).cmp(key(b.1)))
         });
         order
+    }
+
+    /// Every key the subject has, on a sheet or in an index entry.
+    pub(crate) fn keys(&self) -> String {
+        let mut names: Vec<String> = self.card.facts.iter().map(|f| f.key.clone()).collect();
+        names.extend(self.index.facts.iter().map(|f| f.key.clone()));
+        names.sort();
+        names.dedup();
+        names_text(&names, usize::MAX)
+    }
+
+    /// Everything the card holds on `key` (its name on the card): the fact
+    /// in full with its whole note, what every other paper says, what index
+    /// entries say, and the bank part when the fact is a payment. Empty
+    /// when nothing is held.
+    pub(crate) fn render_key(&self, key: &str) -> String {
+        let mut s = String::new();
+        let mut line = |text: String| {
+            let _ = writeln!(s, "  {}", one_line(&text));
+        };
+        let full = |v: &Value, unit: Option<&str>, level: Level| {
+            let unit = unit.map(|u| format!(" {u}")).unwrap_or_default();
+            format!("{v}{unit} [{level}]")
+        };
+        for f in self.card.facts.iter().filter(|f| f.key == key) {
+            let mut head = format!(
+                "{} in {}",
+                full(&f.value, f.unit.as_deref(), f.level),
+                f.sheet
+            );
+            if f.disputed {
+                head.push_str(" DISPUTED");
+            }
+            if !f.reviewed {
+                head.push_str(" [UNREVIEWED]");
+            }
+            if let Some(w) = &f.written_as {
+                let _ = write!(head, " (written as {w})");
+            }
+            line(head);
+            if let Some(n) = &f.note {
+                line(format!("note: {n}"));
+            }
+            if let Some(u) = &f.newer_unknown {
+                line(format!("later: unknown in {u}"));
+            }
+            let beaten = self.overridden.iter().filter(|o| o.key == f.key);
+            let sides = (f.competing.iter().map(|c| ("disagrees", c)))
+                .chain(f.same_date.iter().map(|c| ("same date", c)))
+                .chain(beaten.map(|o| ("beats", &o.side)))
+                .chain(f.also.iter().map(|c| ("also, no contradiction", c)))
+                .chain(f.before.iter().map(|c| ("before", c)))
+                .chain(f.earlier.iter().map(|c| ("other document", c)));
+            for (what, c) in sides {
+                let value = full(&c.value, c.unit.as_deref(), c.level);
+                line(format!("{what}: {value} in {}", c.sheet));
+            }
+        }
+        for f in self.index.facts.iter().filter(|f| f.key == key) {
+            for (i, x) in std::iter::once(&f.side).chain(&f.others).enumerate() {
+                let value = full(&x.value, x.unit.as_deref(), x.level);
+                let tag = indexed_tag(&x.file, x.location.as_deref(), x.mark);
+                line(format!("{value} {tag}"));
+                if i == 0
+                    && let Some(n) = &f.note
+                {
+                    line(format!("note: {n}"));
+                }
+            }
+        }
+        for d in self.index.differs.iter().filter(|d| d.key == key) {
+            let x = &d.indexed;
+            let value = full(&x.value, x.unit.as_deref(), x.level);
+            let tag = indexed_tag(&x.file, x.location.as_deref(), x.mark);
+            let what = if d.per_document {
+                "other document"
+            } else {
+                "disagrees"
+            };
+            line(format!("{what}: {value} {tag}"));
+        }
+        if payment_facts(&self.card.facts, &self.vocab)
+            .iter()
+            .any(|f| f.key == key)
+        {
+            self.render_bank(&mut s);
+        }
+        s
     }
 
     /// The compact text card (see the module docs for the format). Every
     /// part is shown while the card stays within [`CARD_BUDGET`] characters
     /// (each index group and the deadlines up to their caps). Above it the
-    /// parts survive in this order: sheet facts by [`Self::fact_priority`]
-    /// (open questions always), then the `differs` lines, then deadlines
-    /// (earliest first), then indexed facts, then files. Each cut is
-    /// counted on a line of its own; the index notes (`index: not read`)
-    /// are never cut.
+    /// card fills in the order of the module docs until nothing more fits.
     pub(crate) fn render_text(&self) -> String {
-        let all = self.shown_all();
-        let text = self.render_with(&all);
+        let parts = Parts {
+            order: self.fact_order(),
+            deadlines: self.deadline_lines(),
+        };
+        let all = self.shown_all(&parts);
+        let text = self.render_with(&all, &parts);
         if text.chars().count() <= CARD_BUDGET {
             return text;
         }
-        let fits = |sh: &Shown| self.render_with(sh).chars().count() <= CARD_BUDGET;
+        let length = |sh: &Shown| self.render_with(sh, &parts).chars().count();
+        let fits = |sh: &Shown| length(sh) <= CARD_BUDGET;
         // The earlier values give way first.
         let plain = Shown {
             before: false,
             ..all.clone()
         };
         if fits(&plain) {
-            return self.render_with(&plain);
+            return self.render_with(&plain, &parts);
         }
-        // Sheet facts first, with nothing else shown.
         let mut sh = Shown {
             facts: vec![false; self.card.facts.len()],
             before: false,
@@ -2141,41 +2332,58 @@ impl CardView {
             idx: 0,
             files: 0,
         };
-        for i in self.fact_priority() {
-            sh.facts[i] = true;
-            if !fits(&sh) && !open_question(&self.card.facts[i]) {
-                sh.facts[i] = false;
-                break;
+        // A fact too long for the room left is passed over: a shorter one
+        // may still fit.
+        let facts = |sh: &mut Shown, ranks: std::ops::RangeInclusive<Rank>| {
+            let room = |sh: &Shown| CARD_BUDGET.saturating_sub(length(sh));
+            let mut left = room(sh);
+            for (_, i) in parts.order.iter().filter(|(r, _)| ranks.contains(r)) {
+                let f = &self.card.facts[*i];
+                // Showing it frees its name among those left out.
+                let freed = f.key.chars().count() + NAME_EXTRA;
+                if fact_line(f, &self.overridden, false).chars().count() > left + freed {
+                    continue;
+                }
+                sh.facts[*i] = true;
+                if fits(sh) {
+                    left = room(sh);
+                } else {
+                    sh.facts[*i] = false;
+                }
             }
-        }
-        // Then each group in turn, as far as the budget goes.
-        let groups: [fn(&mut Shown) -> &mut usize; 4] = [
-            |s| &mut s.differs,
-            |s| &mut s.deadlines,
-            |s| &mut s.idx,
-            |s| &mut s.files,
-        ];
-        let mut caps = all;
-        for g in groups {
-            let cap = *g(&mut caps);
-            while *g(&mut sh) < cap {
-                *g(&mut sh) += 1;
-                if !fits(&sh) {
-                    *g(&mut sh) -= 1;
+        };
+        let lines = |sh: &mut Shown, group: fn(&mut Shown) -> &mut usize, cap: usize| {
+            while *group(sh) < cap {
+                *group(sh) += 1;
+                if !fits(sh) {
+                    *group(sh) -= 1;
                     break;
                 }
             }
-        }
+        };
+        lines(
+            &mut sh,
+            |s| &mut s.deadlines,
+            all.deadlines.min(FIRST_DEADLINES),
+        );
+        facts(&mut sh, Rank::Paid..=Rank::Term);
+        lines(&mut sh, |s| &mut s.deadlines, all.deadlines);
+        facts(&mut sh, Rank::Open..=Rank::Standard);
+        lines(&mut sh, |s| &mut s.differs, all.differs);
+        facts(&mut sh, Rank::Rest..=Rank::Rest);
+        lines(&mut sh, |s| &mut s.idx, all.idx);
+        facts(&mut sh, Rank::Unknown..=Rank::Unknown);
+        lines(&mut sh, |s| &mut s.files, all.files);
         // The earlier values last, when they still fit.
         sh.before = true;
         if !fits(&sh) {
             sh.before = false;
         }
-        self.render_with(&sh)
+        self.render_with(&sh, &parts)
     }
 
     /// Everything, each group up to its cap.
-    fn shown_all(&self) -> Shown {
+    fn shown_all(&self, parts: &Parts) -> Shown {
         let differs = self
             .index
             .differs
@@ -2186,14 +2394,14 @@ impl CardView {
             facts: vec![true; self.card.facts.len()],
             before: true,
             differs: differs.min(MAX_CARD_DIFFERS),
-            deadlines: (self.deadlines.len() + self.index.deadlines.len()).min(MAX_CARD_DEADLINES),
+            deadlines: parts.deadlines.len().min(MAX_CARD_DEADLINES),
             idx: self.index.facts.len().min(MAX_CARD_INDEXED),
             files: self.index.files.len().min(MAX_CARD_FILES),
         }
     }
 
     /// The card with the parts `sh` names.
-    fn render_with(&self, sh: &Shown) -> String {
+    fn render_with(&self, sh: &Shown, parts: &Parts) -> String {
         let keep = &sh.facts;
         let c = &self.card;
         let cps = if c.sheets.is_empty() {
@@ -2216,15 +2424,43 @@ impl CardView {
             let _ = writeln!(s, "{}", one_line(n));
         }
         let mut idle: Vec<String> = Vec::new();
-        let hidden = keep.iter().filter(|k| !**k).count();
-        for sheet in &c.sheets {
+        let hidden: Vec<String> = parts
+            .order
+            .iter()
+            .filter(|(_, i)| !keep[*i])
+            .map(|(_, i)| {
+                let f = &c.facts[*i];
+                let mark = if f.disputed {
+                    " (DISPUTED)"
+                } else if !f.same_date.is_empty() {
+                    " (two values)"
+                } else if f.value.is_unknown() {
+                    " (unknown)"
+                } else {
+                    ""
+                };
+                format!("{}{mark}", f.key)
+            })
+            .collect();
+        // A cut card also reads in that order: the sheet with what the
+        // person would ask first, and on each sheet those facts, on top.
+        let mut shown: Vec<usize> = (0..c.facts.len()).collect();
+        let mut sheets: Vec<&SheetRef> = c.sheets.iter().collect();
+        if !hidden.is_empty() {
+            shown = parts.order.iter().map(|(_, i)| *i).collect();
+            sheets.sort_by_key(|s| {
+                let first = shown
+                    .iter()
+                    .position(|i| keep[*i] && c.facts[*i].sheet == s.id);
+                first.unwrap_or(usize::MAX)
+            });
+        }
+        for sheet in sheets {
             let on_sheet = c.facts.iter().filter(|f| f.sheet == sheet.id).count();
-            let facts: Vec<&CardFact> = c
-                .facts
+            let facts: Vec<&CardFact> = shown
                 .iter()
-                .zip(keep)
-                .filter(|(f, k)| **k && f.sheet == sheet.id)
-                .map(|(f, _)| f)
+                .filter(|i| keep[**i] && c.facts[**i].sheet == sheet.id)
+                .map(|i| &c.facts[*i])
                 .collect();
             let mut head = sheet.id.clone();
             match sheet.doc_date {
@@ -2251,14 +2487,19 @@ impl CardView {
                 let _ = writeln!(s, "{}", fact_line(f, &self.overridden, sh.before));
             }
         }
-        if hidden > 0 {
-            let _ = writeln!(s, "... {hidden} more facts (format json for all)");
+        if !hidden.is_empty() {
+            let _ = writeln!(
+                s,
+                "... {} more facts; ask with key: {}",
+                hidden.len(),
+                names_text(&hidden, NAMES_CHARS)
+            );
         }
         if !idle.is_empty() {
             let _ = writeln!(s, "other sheets: {}", idle.join(", "));
         }
         self.render_index(&mut s, sh);
-        self.render_deadlines(&mut s, sh.deadlines);
+        self.render_deadlines(&mut s, &parts.deadlines, sh.deadlines);
         if !c.issues.is_empty() {
             let _ = writeln!(s, "issues:");
             for i in &c.issues {
@@ -2275,57 +2516,81 @@ impl CardView {
 
     /// Sheet and index deadlines together, by date; the first `keep`, and
     /// a line that counts the rest and how many of them are overdue.
-    fn render_deadlines(&self, s: &mut String, keep: usize) {
-        let mut lines: Vec<(NaiveDate, String)> = Vec::new();
-        for d in &self.deadlines {
-            let action = d
-                .action
-                .as_deref()
-                .map(|a| format!(" - {}", short(&one_line(a), DEADLINE_TEXT_CHARS)))
-                .unwrap_or_default();
-            let status = match d.sheet_status {
-                Some(Status::Open) | None => String::new(),
-                Some(st) => format!(" [sheet {st}]"),
-            };
-            lines.push((
-                d.date,
-                format!(
-                    "  {} {}: {}{action}{status}",
-                    d.date,
-                    timing(d.days_until),
-                    short(&one_line(&d.what), DEADLINE_TEXT_CHARS)
-                ),
-            ));
-        }
-        for d in &self.index.deadlines {
-            let action = d
-                .action
-                .as_deref()
-                .map(|a| format!(" - {}", short(&one_line(a), DEADLINE_TEXT_CHARS)))
-                .unwrap_or_default();
-            lines.push((
-                d.date,
-                format!(
-                    "  {} {}: {}{action} {}",
-                    d.date,
-                    timing((d.date - self.as_of).num_days()),
-                    short(&one_line(&d.what), DEADLINE_TEXT_CHARS),
-                    indexed_tag(&d.file, None, d.mark)
-                ),
-            ));
-        }
+    /// The deadline lines by date, on a date sheets first; one that several
+    /// papers state is one line that names the others.
+    fn deadline_lines(&self) -> Vec<(NaiveDate, String)> {
+        let subject = Some(self.card.subject.as_str());
+        let matters: Vec<Matter<'_>> = self
+            .deadlines
+            .iter()
+            .map(|d| Matter {
+                date: d.date,
+                subject,
+                what: &d.what,
+                action: d.action.as_deref(),
+                place: &d.sheet,
+                per_document: d.per_document,
+            })
+            .chain(self.index.deadlines.iter().map(|d| Matter {
+                date: d.date,
+                subject,
+                what: &d.what,
+                action: d.action.as_deref(),
+                place: &d.file,
+                per_document: self.vocab.per_document_type(Some(&d.kind)).is_some(),
+            }))
+            .collect();
+        let sheets = self.deadlines.len();
+        let mut lines: Vec<(NaiveDate, String)> = same_deadlines(&matters)
+            .into_iter()
+            .map(|g| {
+                let m = &matters[g[0]];
+                let action = g
+                    .iter()
+                    .find_map(|i| matters[*i].action)
+                    .map(|a| format!(" - {}", short(&one_line(a), DEADLINE_TEXT_CHARS)))
+                    .unwrap_or_default();
+                let mut also: Vec<String> = Vec::new();
+                let mut tag = String::new();
+                if g[0] < sheets {
+                    let d = &self.deadlines[g[0]];
+                    also.extend(d.also_in.iter().cloned());
+                    if let Some(st) = d.sheet_status.filter(|s| *s != Status::Open) {
+                        tag = format!(" [sheet {st}]");
+                    }
+                } else {
+                    let d = &self.index.deadlines[g[0] - sheets];
+                    tag = format!(" {}", indexed_tag(&d.file, None, d.mark));
+                }
+                also.extend(g[1..].iter().map(|i| matters[*i].place.to_string()));
+                if !also.is_empty() {
+                    let _ = write!(tag, " (also in {})", also.join(", "));
+                }
+                let line = format!(
+                    "  {} {}: {}{action}{tag}",
+                    m.date,
+                    timing((m.date - self.as_of).num_days()),
+                    short(&one_line(m.what), DEADLINE_TEXT_CHARS)
+                );
+                (m.date, line)
+            })
+            .collect();
         // A stable sort keeps sheet deadlines ahead of index ones on a date.
         lines.sort_by_key(|(date, _)| *date);
+        lines
+    }
+
+    fn render_deadlines(&self, s: &mut String, lines: &[(NaiveDate, String)], keep: usize) {
         if lines.is_empty() {
             return;
         }
         let _ = writeln!(s, "deadlines:");
         let total = lines.len();
         let mut overdue_cut = 0;
-        for (i, (date, l)) in lines.into_iter().enumerate() {
+        for (i, (date, l)) in lines.iter().enumerate() {
             if i < keep {
                 let _ = writeln!(s, "{l}");
-            } else if date < self.as_of {
+            } else if *date < self.as_of {
                 overdue_cut += 1;
             }
         }
@@ -2406,10 +2671,13 @@ impl CardView {
                 let _ = writeln!(s, "  {}", one_line(&line));
             }
             if sh.idx < p.facts.len() {
+                let names: Vec<String> =
+                    p.facts.iter().skip(sh.idx).map(|f| f.key.clone()).collect();
                 let _ = writeln!(
                     s,
-                    "... {} more indexed facts (format json for all)",
-                    p.facts.len() - sh.idx
+                    "... {} more indexed facts; ask with key: {}",
+                    names.len(),
+                    names_text(&names, INDEXED_NAMES_CHARS)
                 );
             }
         }
@@ -2565,10 +2833,14 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
         Check::Agrees {
             keys,
             booked_minor,
+            rounded_minor,
             fact_flags,
             basis,
         } => {
             let mut flags = flags_text(fact_flags);
+            if let Some(m) = rounded_minor {
+                let _ = write!(flags, " (rounding: {} on the card)", money(*m));
+            }
             if let Some(b) = basis {
                 let _ = write!(flags, " ({b})");
             }
@@ -2774,7 +3046,7 @@ mod tests {
             "lease-4711 | Beispiel Leasing GmbH | refs: contract_no=BL-4711, plate=XX-AB 123\n"
         ));
         assert!(text.contains(
-            "  monthly_rate = 512.40 EUR DISPUTED vs 512.41 EUR (2026-03-02-beispiel-leasing-antrag)"
+            "  monthly_rate = 512.40 EUR DISPUTED vs 498.00 EUR (2026-03-02-beispiel-leasing-antrag)"
         ), "{text}");
         assert!(text.contains("  mileage_per_year = 13100-17099 km [est: Band derived from last three service records]"), "{text}");
         // Acceptance case 4: the letter's date beats the person's note, visibly.
@@ -2943,7 +3215,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("more indexed facts (format json for all)"),
+            text.contains("more indexed facts; ask with key: indexed_detail_0"),
             "{text}"
         );
         assert_eq!(text.matches("  notes/ledger-").count(), 0, "{text}");
@@ -2958,11 +3230,11 @@ mod tests {
         assert!(text.contains("  indexed_detail_01 = a long free-text value from a note [user] [indexed: notes/ledger-01.md, a heading of the ledger]\n"), "{text}");
     }
 
-    /// Checked facts survive first, then `differs`, then deadlines, then
+    /// Checked facts and the next deadlines survive, then `differs`, then
     /// indexed facts, then files; every group has a cap and says what it
     /// cut, and an overdue deadline that is cut is counted as overdue.
     #[test]
-    fn the_card_budget_keeps_checked_facts_then_differs_then_deadlines() {
+    fn the_card_budget_keeps_checked_facts_deadlines_then_differs() {
         let c = card_cases::lapsed();
         let mut v = case_view(c);
         let sheet_only = v.render_text();
@@ -2981,6 +3253,7 @@ mod tests {
                 what: format!("a long reminder from a ledger that needs doing, number {i:02}"),
                 action: Some("write to the landlord and keep a copy".into()),
                 file: "notes/ledger-00.md".into(),
+                kind: "ledger".into(),
                 mark: EntryMark::Unchecked(europenny_facts::Unchecked::BehindLink),
             })
             .collect();
@@ -2999,11 +3272,12 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("... 20 more indexed facts (format json for all)"),
+            text.contains("... 20 more indexed facts; ask with key: indexed_detail_00, "),
             "{text}"
         );
-        // Deadlines went before differs; what is cut is counted.
+        // The next deadlines stand; what is cut is counted.
         assert!(text.contains("more deadlines"), "{text}");
+        assert!(text.contains(", number 02 - "), "{text}");
         let shown_differs = text.matches("; differs from the checked").count();
         assert!((1..=MAX_CARD_DIFFERS).contains(&shown_differs), "{text}");
         assert!(
@@ -3226,13 +3500,13 @@ mod tests {
         ] {
             assert!(text.contains(k), "{k}: {text}");
         }
-        // The rest by key until the budget is used, then one count line.
+        // The rest by key until the budget is used, then the names left out.
         assert!(text.contains("  detail_0_00 = "), "{text}");
-        assert!(!text.contains("detail_4_01"), "{text}");
+        assert!(!text.contains("  detail_4_01 = "), "{text}");
         let shown = text.matches("  detail_").count();
         assert!(
             text.contains(&format!(
-                "\n... {} more facts (format json for all)\n",
+                "\n... {} more facts; ask with key: detail_0_",
                 30 - shown
             )),
             "{text}"
@@ -3511,7 +3785,7 @@ mod tests {
     }
 
     #[test]
-    fn r4d_unknown_values_rank_with_disputed_facts() {
+    fn r4d_an_unknown_value_is_shown_or_named_as_unknown() {
         let long = "a long free-text value that fills the line ".repeat(2);
         let mut c = card_with_sheets(&[12, 8, 5, 3, 2], long.trim());
         let mut unknown = card_cases::fact("zz_end_date", "1", "EUR");
@@ -3520,8 +3794,171 @@ mod tests {
         unknown.sheet = "2026-05-01-case-sheet-4".into();
         c.card.facts.push(unknown);
         let text = case_text(c);
+        // Last in line: it takes the room a long text did not fit in.
         assert!(text.contains("  zz_end_date = unknown\n"), "{text}");
-        assert!(text.contains("more facts (format json for all)"), "{text}");
+        let mut c = card_cases::lapsed();
+        for i in 0..150 {
+            let mut f = card_cases::fact(&format!("a_{i:02}"), "1", "EUR");
+            f.value = Value::Text("unknown".into());
+            c.card.facts.push(f);
+        }
+        let text = case_text(c);
+        assert!(text.contains(" (unknown)"), "{text}");
+    }
+
+    /// The card of a lease with three sheets and more than sixty facts:
+    /// what the person asks first is on it, the rest is named.
+    #[test]
+    fn a_full_card_answers_the_first_questions_and_names_the_rest() {
+        let long = "terms as printed on the back of the contract, second paragraph".to_string();
+        let mut c = card_with_sheets(&[20, 20, 12], &long);
+        c.card.subject_type = Some("lease".into());
+        let sheet = "2026-03-01-case-sheet-2".to_string();
+        let mut add = |key: &str, value: Value, unit: Option<&str>| {
+            let mut f = card_cases::fact(key, "1", "EUR");
+            f.value = value;
+            f.unit = unit.map(str::to_string);
+            f.sheet = sheet.clone();
+            c.card.facts.push(f);
+        };
+        let n = |s: &str| Value::Number(s.parse().unwrap());
+        add("monthly_rate", n("271.30"), Some("EUR"));
+        add("term_months", n("24"), Some("months"));
+        add("mileage_per_year", n("12000"), Some("km"));
+        add("end_date", Value::Date(d("2028-10-31")), None);
+        add("residual_value", n("9100"), Some("EUR"));
+        add("excess_km_charge", n("0.09"), Some("EUR"));
+        add("transfer_fee", Value::Text("unknown".into()), None);
+        add("registration_fee", Value::Text("unknown".into()), None);
+        add("a_note", n("65"), Some("EUR"));
+        let last = c.card.facts.len() - 1;
+        c.card.facts[last].disputed = true;
+        let note = "Page 3: ".to_string() + &"per kilometre above the allowance, net ".repeat(8);
+        let km = c
+            .card
+            .facts
+            .iter()
+            .position(|f| f.key == "excess_km_charge");
+        c.card.facts[km.unwrap()].note = Some(note.clone());
+        let mut v = case_view(c);
+        for (i, day) in ["2026-12-20", "2027-01-15", "2027-03-01", "2027-04-01"]
+            .iter()
+            .enumerate()
+        {
+            v.deadlines.push(CardDeadline {
+                date: d(day),
+                days_until: 1,
+                overdue: false,
+                what: format!("step {i} of the handover"),
+                action: None,
+                sheet: sheet.clone(),
+                sheet_status: Some(Status::Open),
+                also_in: vec![],
+                per_document: false,
+            });
+        }
+        let text = v.render_text();
+        eprintln!("{} characters:\n{text}", text.chars().count());
+        assert!(text.chars().count() <= CARD_BUDGET, "{text}");
+        for line in [
+            "  monthly_rate = 271.30 EUR\n",
+            "  term_months = 24 months\n",
+            "  mileage_per_year = 12000 km\n",
+            "  end_date = 2028-10-31\n",
+            "  a_note = 65 EUR DISPUTED",
+            "step 0 of the handover",
+            "step 3 of the handover",
+            " more facts; ask with key: ",
+        ] {
+            assert!(text.contains(line), "{line}: {text}");
+        }
+        // They stand on top, not below the other sheets' small print.
+        let first = text.lines().nth(2).unwrap();
+        assert_eq!(first, "  monthly_rate = 271.30 EUR", "{text}");
+        // A type outside the standard list loses none of them.
+        v.card.subject_type = Some("vehicle_lease".into());
+        let other = v.render_text();
+        assert!(other.contains("  mileage_per_year = 12000 km\n"), "{other}");
+        assert!(other.contains("  residual_value = 9100 EUR\n"), "{other}");
+        // A key asked for: the whole note, also of a fact left out.
+        let one = v.render_key("excess_km_charge");
+        assert!(one.starts_with("  0.09 EUR [document] in "), "{one}");
+        assert!(one.contains(note.trim()), "{one}");
+        assert!(v.render_key("nothing").is_empty());
+        assert!(v.keys().contains("detail_2_11, end_date, "), "{}", v.keys());
+    }
+
+    /// Everything other papers say on a key is in its answer; the card
+    /// itself only names other wording.
+    #[test]
+    fn a_key_shows_what_every_paper_says() {
+        let mut c = card_cases::lapsed();
+        let side = |value: Value, unit: Option<&str>| Side {
+            sheet: "2025-12-01-case-offer".into(),
+            value,
+            unit: unit.map(str::to_string),
+            level: Level::Document,
+        };
+        c.card.facts[0].also = vec![side(Value::Number("9.91".parse().unwrap()), Some("EUR"))];
+        let mut model = card_cases::fact("vehicle_model", "1", "EUR");
+        model.value = Value::Text("Q 510".into());
+        model.unit = None;
+        model.also = vec![side(Value::Text("Q 510 Kombi (used)".into()), None)];
+        c.card.facts.push(model);
+        let v = case_view(c);
+        let text = v.render_text();
+        assert!(text.contains("  monthly_fee = 9.90 EUR\n"), "{text}");
+        assert!(
+            text.contains("  vehicle_model = Q 510 (also worded in 2025-12-01-case-offer)\n"),
+            "{text}"
+        );
+        assert!(!text.contains("DISPUTED"), "{text}");
+        let one = v.render_key("monthly_fee");
+        assert!(
+            one.contains(
+                "  also, no contradiction: 9.91 EUR [document] in 2025-12-01-case-offer\n"
+            ),
+            "{one}"
+        );
+        assert!(one.contains("Beispielblatt Verlag: monthly"), "{one}");
+        assert!(v.render_key("vehicle_model").contains("Q 510 Kombi (used)"));
+    }
+
+    /// The bank check rounds as two papers do: a cent agrees and is said,
+    /// ten cents are a mismatch.
+    #[test]
+    fn a_cent_between_paper_and_bank_agrees_and_is_said() {
+        let with = |value: &str| {
+            let mut c = card_cases::debt_collector();
+            c.card.facts[0].value = Value::Number(value.parse().unwrap());
+            case_text(c)
+        };
+        assert!(
+            with("30.00")
+                .contains("agrees: monthly_fee = booked 29.99 EUR (rounding: 30.00 on the card)"),
+            "{}",
+            with("30.00")
+        );
+        assert!(with("30.09").contains("MISMATCH"), "{}", with("30.09"));
+    }
+
+    /// One deadline on a sheet and in a ledger is one line.
+    #[test]
+    fn a_deadline_stated_twice_is_one_line_on_the_card() {
+        let mut v = view("mobile-55443322");
+        let due = |what: &str| europenny_facts::IndexDeadline {
+            date: d("2027-08-12"),
+            what: what.into(),
+            action: Some("write to the provider".into()),
+            file: "vertraege/OPEN.md".into(),
+            kind: "ledger".into(),
+            mark: EntryMark::Current,
+        };
+        v.index.deadlines = vec![due("End of the minimum term"), due("Phone goes back")];
+        let text = v.render_text();
+        assert_eq!(text.matches("2027-08-12 in").count(), 2, "{text}");
+        assert!(text.contains("(also in vertraege/OPEN.md)"), "{text}");
+        assert!(text.contains(": Phone goes back - "), "{text}");
     }
 
     #[test]
@@ -4284,6 +4721,5 @@ mod tests {
             fact_line(&f, &[], true),
             "  k = 1 (in s1; same date: 2 in s2)"
         );
-        assert!(open_question(&f));
     }
 }

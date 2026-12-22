@@ -11,7 +11,9 @@ use chrono::NaiveDate;
 use europenny_bank::{
     CounterpartyQuery, Direction, Finding, FindingState, Severity, counterparty_report,
 };
-use europenny_facts::{DeadlineReport, DueDeadline, FactBase, LoadState, Status};
+use europenny_facts::{
+    DeadlineReport, DueDeadline, FactBase, LoadState, Matter, Status, same_deadlines,
+};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -214,7 +216,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
             input_schema: schema(
                 json!({
                     "subject": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Subject key, for example lease-4711 (see subjects)."},
-                    "key": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "A fact key asked for: the card answers found, not found, not covered, not read or unknown for it."},
+                    "key": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One fact instead of the card: found, not found, not covered, not read or unknown, then its value with the whole note, what every other paper says and the bank check of a payment."},
                     "as_of": as_of_prop(),
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_SUBJECT_LIMIT, "description": "With format json: at most this many facts per source sheet, and earlier values per fact; default 200. `truncated` says whether anything was left out."},
                 }),
@@ -851,7 +853,7 @@ pub(crate) fn to_json(v: &impl serde::Serialize) -> Result<String, String> {
 
 /// A due deadline in one line: `2026-11-20 OVERDUE 14d [subject] what`, with
 /// the action and sheet when `full`.
-fn deadline_line(d: &DueDeadline, full: bool) -> String {
+fn deadline_line(d: &DueDeadline, also_in: &[String], full: bool) -> String {
     let e = &d.entry;
     let mut s = format!(
         "{} {} [{}] {}",
@@ -864,7 +866,7 @@ fn deadline_line(d: &DueDeadline, full: bool) -> String {
         if let Some(a) = &e.action {
             let _ = write!(s, " - {}", one_line(a));
         }
-        let _ = write!(s, " (sheet {})", e.sheet);
+        let _ = write!(s, " (sheet {}{})", e.sheet, also_text(also_in));
     }
     match e.sheet_status {
         Some(Status::Open) | None => {}
@@ -873,6 +875,15 @@ fn deadline_line(d: &DueDeadline, full: bool) -> String {
         }
     }
     one_line(&s)
+}
+
+/// `; also in <place>, <place>`: where else the same deadline is stated.
+pub(crate) fn also_text(places: &[String]) -> String {
+    if places.is_empty() {
+        String::new()
+    } else {
+        format!("; also in {}", places.join(", "))
+    }
 }
 
 fn plural(n: usize, one: &str, many: &str) -> String {
@@ -915,8 +926,8 @@ fn facts_summary(
         .map(|f| f.sheet)
         .collect();
     let report = fb.deadline_report(as_of, 30);
-    let overdue = report.items.iter().filter(|d| d.overdue).count();
     let items = due_items(fb, &report, indexed);
+    let overdue = items.iter().filter(|d| d.overdue).count();
     let by_area = answer::by_area(items.iter().map(|d| (d.area.as_str(), d.overdue)));
     let nearest = items.first().map(|d| d.brief.clone());
     let scope = answer::Scope::default();
@@ -942,7 +953,8 @@ fn facts_summary(
         "load_state": fb.load_state(),
         "load_message": fb.load_state_message(),
         "deadlines_overdue": overdue,
-        "deadlines_due_within_30_days": report.items.len() - overdue,
+        "deadlines_due_within_30_days": items.len() - overdue,
+        "deadlines_from_index": items.iter().filter(|d| d.indexed).count(),
         "deadlines_by_area": by_area,
         "deadlines_nearest": nearest,
         "deadlines_answer": verdict,
@@ -1149,7 +1161,7 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
             )));
             let n = |v: &Value| v.as_u64().unwrap_or(0);
             let i = index.as_ref().unwrap_or(&Value::Null);
-            let from_index = n(&i["deadlines_overdue"]) + n(&i["deadlines_due_within_30_days"]);
+            let from_index = n(&f["deadlines_from_index"]);
             let tail = if from_index > 0 {
                 format!(" ({from_index} from index entries)")
             } else {
@@ -1161,8 +1173,8 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
             };
             out.push(OvLine::keep(format!(
                 "deadlines: {} overdue, {} due within 30 days{tail}{said}",
-                n(&f["deadlines_overdue"]) + n(&i["deadlines_overdue"]),
-                n(&f["deadlines_due_within_30_days"]) + n(&i["deadlines_due_within_30_days"])
+                n(&f["deadlines_overdue"]),
+                n(&f["deadlines_due_within_30_days"])
             )));
             let areas: Vec<answer::AreaDue> =
                 serde_json::from_value(f["deadlines_by_area"].clone()).unwrap_or_default();
@@ -1496,9 +1508,20 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
         Err(e) => return Err(e),
     };
     let cov = card_coverage(ctx, &view, key)?;
+    let canonical = match key {
+        Some(k) => ctx.facts()?.canonical_key(&view.card.subject, k),
+        None => String::new(),
+    };
     match format {
         Format::Json => {
             let mut v = serde_json::to_value(&view).map_err(|e| e.to_string())?;
+            if key.is_some() {
+                for list in ["/card/facts", "/index/facts", "/index/differs"] {
+                    if let Some(l) = v.pointer_mut(list).and_then(Value::as_array_mut) {
+                        l.retain(|f| f["key"] == canonical.as_str());
+                    }
+                }
+            }
             let truncated = limit_card_json(&mut v, limit);
             if let Value::Object(m) = &mut v {
                 m.insert("truncated".into(), Value::Bool(truncated));
@@ -1519,8 +1542,17 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
                     .map(|v| format!(": {v}"))
                     .unwrap_or_default();
                 let _ = writeln!(s, "{}: {}{value}", one_line(k), cov.answer.explained());
+                // One fact in full, or the names to choose from; the card
+                // is the answer without a key.
+                let held = view.render_key(&canonical);
+                if held.is_empty() {
+                    let _ = writeln!(s, "keys on file: {}", view.keys());
+                } else {
+                    s.push_str(&held);
+                }
+            } else {
+                s.push_str(&view.render_text());
             }
-            s.push_str(&view.render_text());
             let _ = writeln!(s, "{}", cov.line);
             Ok(s)
         }
@@ -1725,7 +1757,10 @@ fn limit_card_json(v: &mut Value, limit: usize) -> bool {
 /// a sheet lies in, the root of an entry's file.
 struct DueItem {
     date: NaiveDate,
+    /// Of the paper the line names first.
     area: String,
+    /// Of the other papers that state it.
+    other_areas: Vec<String>,
     overdue: bool,
     indexed: bool,
     /// On a sheet that is superseded or closed.
@@ -1734,43 +1769,104 @@ struct DueItem {
     brief: String,
 }
 
-/// Sheet and entry deadlines by date; on a date, sheets first.
+impl DueItem {
+    fn in_area(&self, area: Option<&str>) -> bool {
+        area.is_none_or(|x| self.area == x || self.other_areas.iter().any(|a| a == x))
+    }
+}
+
+/// Sheet and entry deadlines by date; on a date, sheets first. One that
+/// several papers state is one item, of the first of them, naming the
+/// others ([`same_deadlines`]); a retired sheet speaks last.
 fn due_items(fb: &FactBase, report: &DeadlineReport, indexed: &IndexDues) -> Vec<DueItem> {
+    enum Due<'a> {
+        Sheet(&'a DueDeadline),
+        Entry(&'a crate::index::MarkedDue),
+    }
+    let vocab = fb.vocabulary();
+    let retired = |d: &DueDeadline| {
+        matches!(
+            d.entry.sheet_status,
+            Some(Status::Superseded | Status::Closed)
+        )
+    };
+    let mut all: Vec<Due<'_>> = report.items.iter().map(Due::Sheet).collect();
+    all.extend(indexed.items.iter().map(Due::Entry));
+    all.sort_by_key(|d| matches!(d, Due::Sheet(d) if retired(d)));
+    let matters: Vec<Matter<'_>> = all
+        .iter()
+        .map(|d| match d {
+            Due::Sheet(d) => Matter {
+                date: d.entry.date,
+                subject: Some(&d.entry.subject),
+                what: &d.entry.what,
+                action: d.entry.action.as_deref(),
+                place: &d.entry.sheet,
+                per_document: d.entry.per_document,
+            },
+            Due::Entry(d) => Matter {
+                date: d.due.date,
+                subject: d.due.subject.as_deref(),
+                what: &d.due.what,
+                action: d.due.action.as_deref(),
+                place: &d.due.file,
+                per_document: vocab.per_document_type(Some(&d.due.kind)).is_some(),
+            },
+        })
+        .collect();
     let areas: HashMap<&str, &str> = fb
         .sheets()
         .iter()
         .map(|s| (s.id.as_str(), s.area()))
         .collect();
-    let mut out: Vec<DueItem> = report
-        .items
-        .iter()
-        .map(|d| DueItem {
-            date: d.entry.date,
-            area: areas
-                .get(d.entry.sheet.as_str())
-                .copied()
-                .unwrap_or_default()
-                .to_string(),
-            overdue: d.overdue,
-            indexed: false,
-            retired: matches!(
-                d.entry.sheet_status,
-                Some(Status::Superseded | Status::Closed)
-            ),
-            full: deadline_line(d, true),
-            brief: deadline_line(d, false),
+    let mut out: Vec<DueItem> = same_deadlines(&matters)
+        .into_iter()
+        .map(|g| {
+            let mut also: Vec<String> = Vec::new();
+            for i in &g {
+                match &all[*i] {
+                    Due::Sheet(d) => {
+                        also.push(d.entry.sheet.clone());
+                        also.extend(d.entry.also_in.iter().cloned());
+                    }
+                    Due::Entry(d) => also.push(d.due.file.clone()),
+                }
+            }
+            // The first is the place the line itself names.
+            let mut other_areas: Vec<String> = also
+                .iter()
+                .map(|place| match areas.get(place.as_str()) {
+                    Some(a) => (*a).to_string(),
+                    None => place.split('/').next().unwrap_or_default().to_string(),
+                })
+                .collect();
+            let area = other_areas.remove(0);
+            also.remove(0);
+            match &all[g[0]] {
+                Due::Sheet(d) => DueItem {
+                    date: d.entry.date,
+                    area,
+                    other_areas,
+                    overdue: d.overdue,
+                    indexed: false,
+                    retired: retired(d),
+                    full: deadline_line(d, &also, true),
+                    brief: deadline_line(d, &also, false),
+                },
+                Due::Entry(d) => DueItem {
+                    date: d.due.date,
+                    area,
+                    other_areas,
+                    overdue: d.due.overdue,
+                    indexed: true,
+                    retired: false,
+                    full: crate::index::due_line(d, &also, true),
+                    brief: crate::index::due_line(d, &also, false),
+                },
+            }
         })
         .collect();
-    out.extend(indexed.items.iter().map(|d| DueItem {
-        date: d.due.date,
-        area: d.due.file.split('/').next().unwrap_or_default().to_string(),
-        overdue: d.due.overdue,
-        indexed: true,
-        retired: false,
-        full: crate::index::due_line(d, true),
-        brief: crate::index::due_line(d, false),
-    }));
-    out.sort_by_key(|d| d.date);
+    out.sort_by_key(|d| (d.date, d.indexed));
     out
 }
 
@@ -1899,7 +1995,7 @@ impl DeadlineList {
     fn shown(&self) -> Vec<&DueItem> {
         self.items
             .iter()
-            .filter(|d| self.area.as_deref().is_none_or(|x| d.area == x))
+            .filter(|d| d.in_area(self.area.as_deref()))
             .collect()
     }
 
@@ -1947,9 +2043,7 @@ pub(crate) fn deadline_list(
     let behind = answer::behind(Some(&fb), &view.index, todo.as_deref(), scope, true);
     let unknown = answer::unknown_dates(Some(&fb), &view.index, scope);
     let all_missing = crate::index::not_looked_at(ctx, &view, area.as_deref());
-    let empty = items
-        .iter()
-        .all(|d| area.as_deref().is_some_and(|x| d.area != x));
+    let empty = !items.iter().any(|d| d.in_area(area.as_deref()));
     let answer = if empty {
         answer::empty_answer(
             behind.sheets + behind.entries == 0,
@@ -2035,7 +2129,11 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
     } = list;
     let area = list.area.as_deref();
     let shown = list.shown();
-    let by_area = answer::by_area(shown.iter().map(|d| (d.area.as_str(), d.overdue)));
+    let by_area = answer::by_area(
+        shown
+            .iter()
+            .map(|d| (area.unwrap_or(d.area.as_str()), d.overdue)),
+    );
     let ask = (!listing).then(|| {
         let names: Vec<&str> = areas.iter().map(String::as_str).collect();
         format!(
