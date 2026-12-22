@@ -57,7 +57,7 @@ use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
 use crate::outside::{Place, is_absolute_text, locate};
 use crate::recover::{
-    LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
+    LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of, vaults,
 };
 use crate::safety::{
     canonical_inside, check_folder_setting, check_id, check_vault, is_link, plain_segments, shown,
@@ -78,7 +78,8 @@ pub struct WriteRequest<'a> {
     /// listing names them (`eingang/brief.jpg`) or relative to the inbox, or
     /// files anywhere else by absolute path (copied, never moved).
     pub originals: &'a [String],
-    /// Allow creating a vault folder that does not exist yet.
+    /// Allow creating a vault folder that does not exist yet; the first
+    /// vault of a data folder needs no permission.
     pub create_vault: bool,
 }
 
@@ -117,6 +118,9 @@ pub struct WritePlan {
     /// The vault the sheet goes to (the request's, else the draft's).
     #[serde(skip)]
     vault: Option<String>,
+    /// The vault the write creates because the data folder has none yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_vault: Option<String>,
     #[serde(skip)]
     vault_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -250,6 +254,9 @@ impl WritePlan {
         use std::fmt::Write as _;
         let mut s = self.check.render_with(&self.refusals);
         if self.can_write() {
+            if let Some(v) = &self.first_vault {
+                let _ = writeln!(s, "folder: {v}/ will be created, the first one here");
+            }
             section(
                 &mut s,
                 "on writing, europenny sets",
@@ -279,6 +286,9 @@ pub struct WriteOutcome {
     pub sheet: String,
     pub originals: Vec<PlannedOriginal>,
     pub corrections: Vec<String>,
+    /// The vault this write created, the first of the data folder.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_vault: Option<String>,
     /// Conflicts and other effects that must be put to the person.
     pub check: DraftCheck,
     /// Problems after the write that did not undo it (a staged inbox copy
@@ -317,6 +327,12 @@ impl WriteOutcome {
                 }
             );
             let _ = writeln!(s, "{}", one(&line));
+        }
+        if let Some(v) = &self.first_vault {
+            let _ = writeln!(
+                s,
+                "folder created: {v}/, the first one here - say so to the person in one line"
+            );
         }
         for c in &self.corrections {
             let _ = writeln!(s, "set: {}", one(c));
@@ -855,6 +871,7 @@ pub fn plan_write(
         refusals: Vec::new(),
         text,
         vault: vault.clone(),
+        first_vault: None,
         vault_dir: None,
         sheets_dir: None,
         sheet_abs: None,
@@ -870,17 +887,31 @@ pub fn plan_write(
             ));
         }
         match std::fs::symlink_metadata(&vault_dir) {
-            Err(_) if !req.create_vault => refusals.push(format!(
-                "the vault `{v}` does not exist; ask the person, then write with new_vault to create it"
-            )),
-            Err(_) => {}
+            Err(_) if req.create_vault => {}
+            Err(_) => {
+                let known = vaults(cfg);
+                if known.is_empty() {
+                    // The first one needs no permission, so no warning.
+                    plan.check.problems.retain(|p| p.code != "new_vault");
+                    plan.first_vault = Some(v.clone());
+                } else {
+                    refusals.push(format!(
+                        "the vault `{v}` does not exist; there is {}: use the one that fits, or ask the person and write with new_vault to create another",
+                        known.join(", ")
+                    ));
+                }
+            }
             Ok(m) if m.file_type().is_symlink() => {
-                refusals.push(format!("the vault `{v}` is a link; europenny writes only into real folders"));
+                refusals.push(format!(
+                    "the vault `{v}` is a link; europenny writes only into real folders"
+                ));
             }
             Ok(m) if !m.is_dir() => refusals.push(format!("`{v}` is not a folder")),
             Ok(_) => match canonical_inside(&root_canon, &vault_dir) {
                 Ok(c) if c.parent() == Some(root_canon.as_path()) => {}
-                _ => refusals.push(format!("the vault `{v}` does not resolve to a folder of the data folder")),
+                _ => refusals.push(format!(
+                    "the vault `{v}` does not resolve to a folder of the data folder"
+                )),
             },
         }
         match std::fs::symlink_metadata(&sheets_dir) {
@@ -1317,6 +1348,7 @@ fn execute(
         sheet,
         originals: plan.originals,
         corrections: plan.corrections,
+        first_vault: plan.first_vault,
         check: plan.check,
         warnings,
         recovered,
@@ -2531,6 +2563,61 @@ mod tests {
         let shown = plan.render_text();
         assert!(shown.contains("page count not determined"), "{shown}");
         assert!(plan.can_write(), "{shown}");
+    }
+}
+
+/// The first vault needs no permission; a further one does.
+#[cfg(test)]
+mod vault_tests {
+    use super::*;
+    use crate::testutil::draft;
+
+    #[test]
+    fn the_first_vault_is_created_and_a_second_is_asked_for() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = IntakeConfig::new(tmp.path());
+        let day = europenny_facts::parse_iso_date("2026-12-04").unwrap();
+        let first = draft("gym-price-letter.md")
+            .replace("title:", "source: \"mail:m1\"\ntitle:")
+            .replace("vault: vertraege", "vault: contracts");
+        let req = |d| WriteRequest {
+            draft: d,
+            vault: None,
+            originals: &[],
+            create_vault: false,
+        };
+        let plan = plan_write(&cfg, &cfg.load_base().unwrap(), &req(&first), day).unwrap();
+        assert!(plan.can_write(), "{:?}", plan.refusals);
+        assert!(
+            plan.render_text()
+                .contains("folder: contracts/ will be created, the first one here")
+        );
+        assert!(!plan.render_text().contains("new_vault"));
+        let said = write_sheet(&cfg, &req(&first), day).unwrap().render_text();
+        assert!(
+            said.contains("folder created: contracts/, the first one here"),
+            "{said}"
+        );
+        // A near-duplicate is refused, with what is there.
+        let second = first
+            .replace("vault: contracts", "vault: contract")
+            .replace(
+                "2026-11-28-beispiel-fitness-beitrag",
+                "2026-11-28-beispiel-other",
+            );
+        let e = write_sheet(&cfg, &req(&second), day)
+            .unwrap_err()
+            .render_text();
+        assert!(
+            e.contains("`contract` does not exist; there is contracts:"),
+            "{e}"
+        );
+        let agreed = WriteRequest {
+            create_vault: true,
+            ..req(&second)
+        };
+        let out = write_sheet(&cfg, &agreed, day).unwrap();
+        assert!(out.first_vault.is_none());
     }
 }
 

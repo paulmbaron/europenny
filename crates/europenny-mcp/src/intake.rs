@@ -38,7 +38,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
     let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted sheet: markdown with YAML frontmatter (see intake_guide)."});
     let vault = json!({"type": "string", "maxLength": MAX_ARG, "description": "Vault folder; default the draft's `vault`."});
     let originals = json!({"type": "array", "maxItems": MAX_LIST_ITEMS, "items": {"type": "string", "maxLength": MAX_PATH_CHARS}, "description": "The document's files in page order: the full path of a file anywhere on this machine (Downloads, Desktop, a saved attachment; it is copied and stays where it is), or an inbox file as inbox lists it (it is moved). Empty for a mail with source mail:<id>."});
-    let new_vault = json!({"type": "boolean", "description": "Create the vault folder if it does not exist; only after the person agreed."});
+    let new_vault = json!({"type": "boolean", "description": "Create the vault folder if it does not exist; only after the person agreed. The first vault of a data folder is created without it."});
     vec![
         ToolDef {
             name: "inbox",
@@ -188,7 +188,7 @@ Procedure
 Fields
 id: YYYY-MM-DD-<sender>-<what>, document date, lowercase, hyphens
 title: short human title
-vault: existing top folder, e.g. vertraege
+vault: top folder; one that exists when it fits, else a short plain name in the person's language, e.g. contracts
 type: contract, confirmation, invoice, settlement, notice, policy, tariff, payslip, statement, tax or letter
 subject: stable key of the matter, e.g. gym-beispiel-fitness
 subject_type: kind of matter (optional), see Vocabulary
