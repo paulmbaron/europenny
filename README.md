@@ -175,16 +175,22 @@ The scope line is the point: a deadline list that does not say what it did not r
 
 ## Quickstart
 
-1. Put `europenny` on PATH: a release download, or `cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli` (Rust 1.89 or newer and a C compiler).
-2. In Claude Code: `claude plugin marketplace add pmb0ss/europenny`, then `claude plugin install europenny@europenny`, and name your data folder. A new folder is fine.
+```
+curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh     # macOS, Linux
+irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex          # Windows, in PowerShell
 
-From then on every chat registers itself and starts knowing what the record holds. europenny keeps a copy of what you type in Claude Code chats from that moment on, inside your data folder; `docs/SETUP.md` says how to turn that off and how to take the tool out again.
+claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
+```
 
-Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
+The first line gets the program, the last one installs the Claude Code plugin with the folder for your papers (a new one is fine). Then just start a chat and drop a paper in. Or paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
+
+europenny keeps a copy of what you type in Claude Code chats from then on, inside your data folder; `docs/SETUP.md` says how to turn that off and how to take the tool out again.
+
+Details, building it yourself, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
 
 ## How it works
 
-- **The session reads, europenny files.** The assistant reads a photo or PDF and drafts a fact sheet. europenny checks the draft (schema, vocabulary, contradictions with the subject's other sheets, payment facts against the bank, the page count of a PDF against what the draft says was read), then moves the originals and writes the sheet all or nothing, under an OS file lock, with a manifest that recovery follows after a crash.
+- **The session reads, europenny files.** The assistant reads a photo or PDF and drafts a fact sheet. europenny checks the draft (schema, vocabulary, contradictions with the subject's other sheets, payment facts against the bank, the page count of a PDF against what the draft says was read), then moves the originals out of the inbox, or copies them from wherever they lie, and writes the sheet all or nothing, under an OS file lock, with a manifest that recovery follows after a crash.
 - **Facts carry a source and a level.** `document` beats `user` (the person said so) beats `estimate`. Two different values at the same level are a conflict until a later sheet supersedes one or the person decides.
 - **The bank decides for money.** CSV exports come in through a profile per bank layout (TOML, data, not code). europenny finds recurring series and reports missed payments, price changes, new series, duplicates and returned debits, and says where the bank data ends instead of calling a payment missing that it cannot check.
 - **Decisions only with the person's words.** A decision read from a chat is recorded only with an exact quote of a message the person typed, checked against the transcript. To keep those words after the client deletes old transcripts, europenny archives what the person typed in every registered chat into the data folder, secrets included; `[sessions] archive = false` turns that off (`docs/SESSIONS.md`).

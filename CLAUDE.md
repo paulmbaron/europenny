@@ -3,7 +3,7 @@
 - Read `docs/VISION.md` first. It says what the tool is for and what it must never become; every change names the principle it serves, and a change that contradicts it is not made until the maintainer has changed the vision in its own commit.
 - Read `docs/ARCHITECTURE.md` and `docs/SCHEMA.md` before changing code. The acceptance cases in the architecture file are the yardstick: would this have helped the first user?
 - **No personal data in this repository, ever.** Fixtures and tests are synthetic: invented names, banks, amounts, IBANs. Never read from, copy from or reference a real data folder, mailbox or bank export. Real-data runs happen outside the repo and their output is never committed.
-- **Rust only.** No Python, no Node at build or run time. Stable toolchain, edition 2024.
+- **Rust only.** No Python, no Node at build or run time. Stable toolchain, edition 2024. The two shell scripts `install.sh` and `install.ps1` are the installer, not build or run time, and the only exception.
 - **Offline by default.** Nothing in M1 or M2 makes a network call. Model and mail access arrive later behind traits and explicit configuration.
 - Libraries return typed errors (`thiserror`); the CLI uses `anyhow`. No `unwrap` or `expect` outside tests. No `unsafe`.
 - Money is integer minor units (`i64` cents) plus a currency code. Never floats for money.
