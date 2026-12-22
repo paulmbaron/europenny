@@ -456,7 +456,9 @@ fn learned_folders_of_a_newer_version_are_not_set_aside() {
     };
     let elsewhere = |good: &str| field(good).replace("projects", "other/projects");
     type Newer<'a> = &'a dyn Fn(&str) -> String;
-    let cases: [(Newer, &str); 3] = [
+    let long = |good: &str| format!("{good}{}", " ".repeat(64 * 1024));
+    let cases: [(Newer, &str); 4] = [
+        (&long, "larger than"),
         (&field, "unknown field `later`"),
         (&many, "more than 8"),
         (&elsewhere, "unknown field `later`"),
@@ -577,6 +579,22 @@ fn an_unknown_setting_keeps_the_chat_registered() {
     assert!(!text(&w.start(&[]).stdout).contains(older));
 }
 
+/// The first message says the chats are copied only when they are, also
+/// beside a setting this version does not know.
+#[test]
+fn the_first_message_tells_no_copy_that_is_off() {
+    for (more, copied) in [("archive = false\n", false), ("", true)] {
+        let w = World::new();
+        w.write(
+            "_europenny/europenny.toml",
+            &format!("[sessions]\n{more}later = 1\n"),
+        );
+        let first = text(&w.start(&[]).stdout);
+        assert!(first.contains("europenny is on."), "{first}");
+        assert_eq!(first.contains("is copied there"), copied, "{first}");
+    }
+}
+
 #[test]
 fn a_bank_store_and_a_profile_of_a_newer_version() {
     let w = World::used();
@@ -595,8 +613,8 @@ fn a_bank_store_and_a_profile_of_a_newer_version() {
     refuses(&w, &import, "", "unknown field `later`");
 }
 
-/// Every file europenny writes, as a newer version may have left it: what
-/// it is called, how it differs, and whether the older program goes on
+/// The files europenny reads back that a newer version may have left: what
+/// each is called, how it differs, and whether the older program goes on
 /// without a word.
 fn future(w: &World) -> Vec<(&'static str, String, bool)> {
     const RAW: &str = "_europenny/sessions/raw/s-1.jsonl";

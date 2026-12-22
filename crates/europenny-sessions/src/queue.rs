@@ -463,7 +463,11 @@ pub fn mark_start(
     let line = start_line(&m, own, note.as_deref());
     let person = (line.is_some() && m.refused.is_none())
         .then(|| {
-            let copies = configured_sessions(data_dir).map_or(true, |c| c.archive_on());
+            // With a key this version does not know, what is known counts.
+            let copies = configured_sessions(data_dir)
+                .ok()
+                .or_else(|| known_settings(data_dir))
+                .is_none_or(|c| c.archive_on());
             crate::setup::tell_person_once(data_dir, made, copies)
         })
         .flatten();

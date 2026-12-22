@@ -32,7 +32,7 @@ pub const TRANSCRIPT_ROOT_NAME: &str = "projects";
 /// Transcript roots learned at most; more are refused, with the fix.
 pub const MAX_LEARNED_ROOTS: usize = 8;
 /// The largest learned-roots file read.
-const MAX_LEARNED_BYTES: u64 = 16 * 1024;
+const MAX_LEARNED_BYTES: u64 = 64 * 1024;
 
 /// There from the first start on a data folder, whatever its folders are
 /// called, until the person was told that europenny is on
@@ -198,8 +198,10 @@ fn read_roots_bytes(data_dir: &Path) -> Result<Option<Vec<u8>>, RootsProblem> {
         )));
     }
     if m.len() > MAX_LEARNED_BYTES {
-        return Err(RootsProblem::Damaged(format!(
-            "{LEARNED_ROOT_FILE} is larger than {MAX_LEARNED_BYTES} bytes"
+        // This version never writes as much.
+        return Err(RootsProblem::Damaged(europenny_facts::newer_version(
+            LEARNED_ROOT_FILE,
+            &format!("larger than {MAX_LEARNED_BYTES} bytes"),
         )));
     }
     std::fs::read(&path)
@@ -533,6 +535,9 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
             }
             Err(why) => (Err(RootsProblem::Damaged(why)), salvage_roots(&b)),
         },
+        Err(RootsProblem::Damaged(why)) if why.contains(europenny_facts::NEWER_VERSION) => {
+            return beside_newer(why, &[], transcript, session, CONFIGURE);
+        }
         Err(p) => (Err(p), Vec::new()),
     };
     let (current, history) = match file {
