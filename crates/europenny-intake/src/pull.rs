@@ -1626,6 +1626,7 @@ fn checked_source(source: &Path, drops: &[(PathBuf, (u64, u128))]) -> Result<Pat
 /// manifest's hash exists.
 pub(crate) fn recover_pull(
     cfg: &IntakeConfig,
+    known: &[IntakeConfig],
     path: &Path,
     act: bool,
     report: &mut RecoveryReport,
@@ -1690,7 +1691,7 @@ pub(crate) fn recover_pull(
         .ok()
         .and_then(|t| serde_json::from_str(&t).ok())
         .filter(|m: &PullManifest| m.version == MANIFEST_VERSION && m.kind == "pull");
-    let Some(manifest) = manifest else {
+    let Some(mut manifest) = manifest else {
         needs_look(
             format!(
                 "the pull manifest is not readable; contents: {}",
@@ -1700,6 +1701,9 @@ pub(crate) fn recover_pull(
         );
         return;
     };
+    for e in &mut manifest.entries {
+        e.target = crate::recover::respelled(cfg, known, &e.target);
+    }
     let inbox = cfg.inbox_path();
     let drops = checked_drops(cfg);
     // Validate every entry before acting on any.

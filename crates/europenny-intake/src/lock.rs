@@ -145,7 +145,9 @@ impl WriteLock {
     ) -> Result<WriteLock, String> {
         // Before anything is written, the lock file included.
         crate::config::Folders::known(data_dir)?;
-        Self::take(data_dir, id, wait)
+        let lock = Self::take(data_dir, id, wait)?;
+        crate::config::follow_table(data_dir);
+        Ok(lock)
     }
 
     /// The lock for set-up, which gives a data folder its names, and for a

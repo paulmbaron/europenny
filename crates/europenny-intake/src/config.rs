@@ -12,8 +12,7 @@ use crate::write::checkpoint;
 
 /// The names of the inbox folder and of the sheets folder inside each
 /// vault. [`Names::read`] is the one place that decides them.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Folders {
     pub inbox: String,
     pub sheets: String,
@@ -121,6 +120,27 @@ fn like_a_sheet(text: &str) -> bool {
 /// not depend on the settings file, which the person edits.
 const RECORD: &str = "folders.json";
 
+/// What [`RECORD`] holds.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Record {
+    inbox: String,
+    sheets: String,
+    /// The names the inbox had before, in use at a start or a write, each
+    /// once: recovery looks there, too.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    earlier_inboxes: Vec<String>,
+}
+
+impl Record {
+    fn names(&self) -> Folders {
+        Folders {
+            inbox: self.inbox.clone(),
+            sheets: self.sheets.clone(),
+        }
+    }
+}
+
 /// True when europenny worked in `data_dir` before: `_europenny` holds
 /// something beside the settings, which can be written before the first
 /// start, and the record, or cannot be read. A name that starts with a dot
@@ -165,7 +185,7 @@ struct Names {
     /// `[folders]` of the settings file.
     table: Option<FoldersTable>,
     /// What set-up recorded.
-    record: Option<Folders>,
+    record: Option<Record>,
     /// The names; `None` for a new folder, not yet set up.
     known: Option<Folders>,
 }
@@ -187,7 +207,7 @@ impl Names {
             r => r?,
         };
         let base = match &record {
-            Some(r) => Some(r.clone()),
+            Some(r) => Some(r.names()),
             None if both
                 || has_trace(data_dir)
                     .map_err(|e| problem(&format!("_europenny cannot be read ({e})")))?
@@ -210,6 +230,13 @@ impl Names {
         })
     }
 
+    /// True when the table names other folders than the record.
+    fn behind(&self) -> bool {
+        self.table.is_some()
+            && self.known.is_some()
+            && self.record.as_ref().map(Record::names) != self.known
+    }
+
     /// The names a new folder gets; `reserve` makes its inbox.
     fn choose(&self, data_dir: &Path, reserve: bool) -> Result<Folders, IntakeError> {
         let t = self.table.as_ref();
@@ -226,24 +253,51 @@ impl Names {
 }
 
 /// The record of set-up; `None` when there is none.
-fn record(data_dir: &Path) -> Result<Option<Folders>, IntakeError> {
+fn record(data_dir: &Path) -> Result<Option<Record>, IntakeError> {
     let bad = |e: String| problem(&format!("_europenny/{RECORD} cannot be read ({e})"));
     let text = match std::fs::read_to_string(data_dir.join("_europenny").join(RECORD)) {
         Ok(t) => t,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(bad(e.to_string())),
     };
-    let f: Folders = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
-    for n in [&f.inbox, &f.sheets] {
+    let r: Record = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    for n in [&r.inbox, &r.sheets].into_iter().chain(&r.earlier_inboxes) {
         check_vault(n, "").map_err(bad)?;
     }
-    Ok(Some(f))
+    Ok(Some(r))
 }
 
-fn write_record(data_dir: &Path, names: &Folders) -> std::io::Result<()> {
+/// Write the record for `names`, after the one that stood until now: its
+/// inbox joins the earlier ones, each kept once.
+fn write_record(data_dir: &Path, names: &Folders, old: Option<Record>) -> std::io::Result<()> {
+    let mut earlier = Vec::new();
+    if let Some(r) = old {
+        earlier = r.earlier_inboxes;
+        earlier.retain(|n| *n != r.inbox);
+        earlier.push(r.inbox);
+        earlier.retain(|n| *n != names.inbox);
+    }
+    let record = Record {
+        inbox: names.inbox.clone(),
+        sheets: names.sheets.clone(),
+        earlier_inboxes: earlier,
+    };
     let path = crate::safety::make_tool_dir(data_dir)?.join(RECORD);
-    let text = serde_json::to_string_pretty(names)?;
+    let text = serde_json::to_string_pretty(&record)?;
     crate::safety::replace_with_new_file(&path, text.as_bytes(), || Ok(()))
+}
+
+/// The record follows the table, for the day the table is lost and for
+/// recovery after the next change; the names stand without it. The write
+/// lock does this before every write, so an inbox something was moved
+/// through is always recorded.
+pub(crate) fn follow_table(data_dir: &Path) {
+    if let Ok(n) = Names::read(data_dir)
+        && n.behind()
+        && let Some(f) = &n.known
+    {
+        let _ = write_record(data_dir, f, n.record);
+    }
 }
 
 /// The inbox a new data folder gets: the first of [`inbox_names`] that is
@@ -349,16 +403,12 @@ impl Folders {
     /// this call did it; nothing changes in a folder used before, except
     /// that the record follows the table.
     pub fn set_up_new(data_dir: &Path) -> Result<bool, IntakeError> {
+        if Names::read(data_dir)?.behind() {
+            // The lock lets the record follow; the names stand without it.
+            let _ = crate::lock::WriteLock::acquire(data_dir, None);
+        }
         let to_do = || -> Result<Option<Names>, IntakeError> {
             let n = Names::read(data_dir)?;
-            // The record follows the table, for the day the table is lost;
-            // the names stand without it.
-            if n.table.is_some()
-                && n.record != n.known
-                && let Some(f) = &n.known
-            {
-                let _ = write_record(data_dir, f);
-            }
             // New, or cut off between the record and the table.
             let open = n.known.is_none()
                 || (n.record.is_some() && n.table.is_none() && !used_before(data_dir));
@@ -379,7 +429,7 @@ impl Folders {
             None => {
                 let f = names.choose(data_dir, true)?;
                 checkpoint("setup-reserved");
-                write_record(data_dir, &f).map_err(io_err(&own.join(RECORD)))?;
+                write_record(data_dir, &f, None).map_err(io_err(&own.join(RECORD)))?;
                 f
             }
         };
@@ -541,14 +591,23 @@ impl IntakeConfig {
 
     /// These settings for every inbox and sheets folder europenny may have
     /// written into: the ones in use first, then the ones of the table, the
-    /// record and the old names. Recovery looks for cut off writes in all.
+    /// record, its earlier inboxes and the old names. Recovery looks for cut
+    /// off writes in all; nothing else takes files from them.
     pub(crate) fn everywhere(&self) -> Vec<IntakeConfig> {
         let mut all = vec![self.clone()];
         let names = Names::read(&self.data_dir).ok();
         let (known, record) = names.map_or((None, None), |n| (n.known, n.record));
-        for f in [known, record, Some(Folders::default())]
+        let recorded = record.iter().flat_map(|r| {
+            let earlier = r.earlier_inboxes.iter().map(|inbox| Folders {
+                inbox: inbox.clone(),
+                ..r.names()
+            });
+            std::iter::once(r.names()).chain(earlier)
+        });
+        for f in known
             .into_iter()
-            .flatten()
+            .chain(recorded)
+            .chain([Folders::default()])
         {
             let facts = self.facts.clone().with_sheets_dir(&f.sheets);
             let c = self.clone().with_inbox_dir(&f.inbox).with_facts(facts);
@@ -803,6 +862,32 @@ mod tests {
         assert!(!Folders::set_up_new(&d).unwrap());
         std::fs::remove_file(settings_path(&d)).unwrap();
         assert_eq!(names(&d).unwrap(), ("post".into(), "papers".into()));
+    }
+
+    /// Earlier inboxes stay in the record, each once and never the one of
+    /// now; a name nothing was done under is no inbox.
+    #[test]
+    fn the_record_keeps_earlier_inboxes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dir(tmp.path(), "d", &[]);
+        assert!(Folders::set_up_new(&d).unwrap());
+        for (name, earlier) in [
+            ("post", &["inbox"][..]),
+            ("post", &["inbox"]),
+            ("mail", &["inbox", "post"]),
+            ("inbox", &["post", "mail"]),
+            ("mail", &["post", "inbox"]),
+        ] {
+            // Never in use: replaced before any start or write.
+            for n in ["typo", name] {
+                std::fs::write(settings_path(&d), format!("[folders]\ninbox = \"{n}\"\n")).unwrap();
+            }
+            Folders::set_up_new(&d).unwrap();
+            let t = std::fs::read_to_string(d.join("_europenny").join(RECORD)).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&t).unwrap();
+            assert_eq!(v["inbox"], name);
+            assert_eq!(v["earlier_inboxes"], serde_json::json!(earlier), "{name}");
+        }
     }
 
     /// File `given` with a small draft into a new vault, as a session would.

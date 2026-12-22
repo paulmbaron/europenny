@@ -591,6 +591,26 @@ fn a_pull_cut_off_under_the_old_names_is_recovered() {
     assert_eq!((dr + inb, st), (1, 0));
 }
 
+/// The inbox renamed in its case after a pull was cut off.
+#[test]
+fn a_pull_cut_off_in_a_renamed_inbox_is_recovered() {
+    let (data, drop, cfg) = setup();
+    let root = data.path();
+    put(&drop.path().join("eins.pdf"), b"first document");
+    faults::set(Some(&format!("crash:{}", POINTS[POINTS.len() - 1])));
+    let crashed = catch_unwind(AssertUnwindSafe(|| pull(&cfg, &fast(drop.path()))));
+    faults::set(None);
+    assert!(crashed.is_err());
+    std::fs::rename(root.join("eingang"), root.join("Eingang")).unwrap();
+    let r = crate::recover::recover(&cfg.with_inbox_dir("Eingang")).unwrap();
+    assert!(
+        r.leftovers.len() == 1
+            && r.leftovers[0].state == LeftoverState::Pull
+            && r.leftovers[0].done,
+        "{r:?}"
+    );
+}
+
 #[test]
 fn an_interrupted_pull_loses_nothing_and_recover_settles_it() {
     let files: [(&str, &[u8]); 3] = [

@@ -492,6 +492,30 @@ fn validate(
     })
 }
 
+/// A manifest's path in the inbox, spelled for the inbox `cfg` its staging
+/// folder lies in: the manifest may name that folder in another case, or by
+/// an earlier name the folder no longer has. Any other text stays as it is.
+pub(crate) fn respelled(cfg: &IntakeConfig, known: &[IntakeConfig], text: &str) -> String {
+    let Some((name, rest)) = text.split_once('/') else {
+        return text.to_string();
+    };
+    if name == cfg.inbox_dir || check_vault(name, "").is_err() {
+        return text.to_string();
+    }
+    let named = cfg.data_dir.join(name);
+    let same = match std::fs::symlink_metadata(&named) {
+        Ok(_) => !is_link(&named) && same_place(&named, &cfg.inbox_path()),
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::NotFound && known.iter().any(|k| k.inbox_dir == name)
+        }
+    };
+    if same {
+        format!("{}/{rest}", cfg.inbox_dir)
+    } else {
+        text.to_string()
+    }
+}
+
 /// Assess (`act` false) or recover (`act` true) every leftover. The caller
 /// holds the write lock when acting.
 pub(crate) fn run(
@@ -575,7 +599,7 @@ fn run_with(
                     &mut named,
                 );
             } else if name.starts_with(crate::pull::PULL_PREFIX) {
-                crate::pull::recover_pull(cfg, &path, act, &mut report);
+                crate::pull::recover_pull(cfg, &known, &path, act, &mut report);
             } else if lower.starts_with(STAGING_PREFIX) {
                 odd_staging(
                     cfg,
@@ -747,7 +771,7 @@ fn staging(
         }
         return;
     };
-    let manifest: Manifest = match serde_json::from_str(&text) {
+    let mut manifest: Manifest = match serde_json::from_str(&text) {
         Ok(m) => m,
         Err(e) => {
             needs_look(
@@ -760,6 +784,9 @@ fn staging(
             return;
         }
     };
+    for o in manifest.originals.iter_mut().filter(|o| !o.outside) {
+        o.source = respelled(cfg, known, &o.source);
+    }
     // Its sheets folder may be called as before, too.
     let checked = known.iter().map(|k| {
         let c = cfg.clone().with_facts(k.facts.clone());
@@ -1252,6 +1279,149 @@ mod tests {
         );
         assert!(!root.join(format!("vertraege/akten/{ID}.jpg")).exists());
         assert!(recover(&cfg).unwrap().is_clean());
+    }
+
+    /// The settings for the names `root` has now, after `inbox` was put into
+    /// the table; `None` keeps the table.
+    fn renamed(root: &Path, inbox: Option<&str>) -> IntakeConfig {
+        if let Some(n) = inbox {
+            let t = format!("[folders]\ninbox = \"{n}\"\n");
+            std::fs::write(root.join("_europenny/europenny.toml"), t).unwrap();
+        }
+        let f = crate::Folders::of(root, None, None).unwrap();
+        IntakeConfig::new(root)
+            .with_inbox_dir(&f.inbox)
+            .with_facts(europenny_facts::Config::default().with_sheets_dir(&f.sheets))
+    }
+
+    /// File `given` with the settings `cfg`.
+    fn file(cfg: &IntakeConfig, given: &str) -> Result<crate::WriteOutcome, String> {
+        let req = crate::WriteRequest {
+            draft: &gym(),
+            vault: None,
+            originals: &[given.to_string()],
+            create_vault: true,
+        };
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        crate::write_sheet(cfg, &req, day).map_err(|e| e.to_string())
+    }
+
+    /// A write that stops with its original staged in the inbox of now.
+    fn cut_off(cfg: &IntakeConfig) {
+        let doc = cfg.inbox_path().join("doc.jpg");
+        std::fs::create_dir_all(cfg.inbox_path()).unwrap();
+        std::fs::write(&doc, "ONLY COPY").unwrap();
+        faults::set(Some("crash:copied:0"));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            file(cfg, &format!("{}/doc.jpg", cfg.inbox_dir))
+        }));
+        faults::set(None);
+        assert!(r.is_err() && !doc.exists());
+    }
+
+    /// Another inbox in the table, once and twice, with a start or only a
+    /// write in between: a write cut off in an earlier inbox is still
+    /// listed and recovered there, and nothing else is taken from it.
+    #[test]
+    fn a_write_cut_off_in_an_earlier_inbox_is_recovered() {
+        for (later, start) in [
+            (&["post"][..], true),
+            (&["post", "mail"][..], true),
+            (&["post", "mail"][..], false),
+            (&["post", "inbox", "mail"][..], true),
+        ] {
+            for cut_at in 0..later.len() {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path();
+                assert!(crate::Folders::set_up_new(root).unwrap());
+                let mut cfg = renamed(root, None);
+                for (i, name) in later.iter().enumerate() {
+                    if i == cut_at {
+                        cut_off(&cfg);
+                    }
+                    cfg = renamed(root, Some(name));
+                    if start {
+                        assert!(!crate::Folders::set_up_new(root).unwrap());
+                    }
+                }
+                let at = ["inbox"].iter().chain(later).nth(cut_at).unwrap();
+                let base = cfg.load_base().unwrap();
+                let shown = crate::list_inbox(&cfg, &base).unwrap().notes.join("\n");
+                assert!(
+                    shown.contains(&format!("{at}/.europenny-staging-")),
+                    "{later:?} {cut_at}: {shown}"
+                );
+                let r = recover(&cfg).unwrap();
+                assert_eq!((r.exit_code(), r.leftovers.len()), (0, 1), "{r:?}");
+                let doc = root.join(at).join("doc.jpg");
+                assert_eq!(std::fs::read(&doc).unwrap(), b"ONLY COPY");
+                // Recovery is all: the earlier inbox is no inbox.
+                for given in [format!("{at}/doc.jpg"), shown_path(&doc)] {
+                    let e = file(&cfg, &given).unwrap_err();
+                    eprintln!("{given}: {e}");
+                    assert!(e.contains("inbox"), "{given}: {e}");
+                }
+                assert_eq!(std::fs::read(&doc).unwrap(), b"ONLY COPY");
+            }
+        }
+    }
+
+    fn shown_path(p: &Path) -> String {
+        crate::safety::shown(&std::fs::canonicalize(p).unwrap())
+    }
+
+    /// The inbox renamed on disk and in the table, in its case only or
+    /// altogether: the manifest's old name is the folder it lies in.
+    #[test]
+    fn a_renamed_inbox_is_recovered() {
+        for name in ["Eingang", "post"] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+            crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+            std::fs::rename(root.join("eingang"), root.join(name)).unwrap();
+            let cfg = renamed(root, Some(name));
+            let r = recover(&cfg).unwrap();
+            assert_eq!((r.exit_code(), r.leftovers.len()), (0, 1), "{name}: {r:?}");
+            assert_eq!(
+                std::fs::read(root.join(name).join("doc.jpg")).unwrap(),
+                b"ONLY COPY"
+            );
+            assert!(
+                r.render_text().contains(&format!("{name}/doc.jpg")),
+                "{r:?}"
+            );
+        }
+        // The case in the table only, where that is the same folder.
+        let tmp = data_copy();
+        let root = tmp.path();
+        if !root.join("EINGANG").is_dir() {
+            return;
+        }
+        std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+        crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+        let r = recover(&renamed(root, Some("Eingang"))).unwrap();
+        assert_eq!((r.exit_code(), r.leftovers.len()), (0, 1), "{r:?}");
+        assert_eq!(
+            std::fs::read(root.join("eingang/doc.jpg")).unwrap(),
+            b"ONLY COPY"
+        );
+    }
+
+    /// The manifest's inbox is another folder than the one it lies in: a
+    /// person looks, nothing is moved.
+    #[test]
+    fn a_manifest_of_another_inbox_needs_a_look() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+        crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+        let st = format!("{STAGING_PREFIX}{ID}");
+        std::fs::create_dir(root.join("post")).unwrap();
+        std::fs::rename(root.join("eingang").join(&st), root.join("post").join(&st)).unwrap();
+        let r = recover(&renamed(root, Some("post"))).unwrap();
+        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook, "{r:?}");
+        assert!(root.join("post").join(&st).join("1-doc.jpg").is_file());
     }
 
     /// Nothing is taken from a folder `_europenny` in the inbox, and it is
