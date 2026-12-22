@@ -131,7 +131,7 @@ fn the_fixture_folder_has_known_counts_and_one_orphan() {
     assert!(todo.not_covered.is_empty(), "{:?}", todo.not_covered);
     let text = todo.render_text();
     assert!(
-        text.starts_with("index: 0 of 5 files covered, 0 stale, 1 orphans"),
+        text.starts_with("index: 0 of 5 files described, 0 stale, 1 orphans"),
         "{text}"
     );
     assert!(text.contains("auto/recherche/ (unindexed)"), "{text}");

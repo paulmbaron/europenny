@@ -50,6 +50,8 @@ pub(crate) enum Kind {
     Decision,
     Project,
     Payee,
+    /// Known by its name on the disk only.
+    OnDisk,
 }
 
 impl Kind {
@@ -66,6 +68,7 @@ impl Kind {
             Kind::Decision => "decision",
             Kind::Project => "project",
             Kind::Payee => "payee",
+            Kind::OnDisk => "on disk",
         }
     }
 }
@@ -371,6 +374,10 @@ fn fits(
     let (mut found, mut missing) = (Vec::new(), Vec::new());
     let (mut clear, mut later) = (false, false);
     let named = w.words.iter().any(|k| seen[*k].name > 0.0);
+    // The folder of a file that is only a name completes the name.
+    if d.kind == Kind::OnDisk && !named {
+        return None;
+    }
     for k in &w.words {
         let s = &seen[*k];
         let typed = beside.map_or(0.0, |(_, m, how)| how * at(*k, m));

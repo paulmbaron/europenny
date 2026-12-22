@@ -11,6 +11,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::time::Duration;
 
 use europenny_bank::Transaction;
 use europenny_sessions::{
@@ -40,6 +41,8 @@ const FILES: usize = 3;
 const NOT_CURRENT: f64 = 0.4;
 const GONE: f64 = 0.5;
 const NOISE: f64 = 0.02;
+/// And what is known by its name only, not read.
+const NAME_ONLY: f64 = 0.5;
 
 /// What is searched. What a tool does not cover is empty.
 pub(crate) struct Sources<'a> {
@@ -54,6 +57,10 @@ pub(crate) struct Sources<'a> {
     pub work: Option<&'a ChatWork>,
     pub turns: Vec<&'a ChatMessage>,
     pub skip: Skip,
+    /// Files of the index roots that no entry of their own describes.
+    pub names: &'a [String],
+    /// The time for listing the folders the chats worked in.
+    pub list_time: Duration,
 }
 
 impl<'a> Sources<'a> {
@@ -70,6 +77,8 @@ impl<'a> Sources<'a> {
             work: None,
             turns: Vec::new(),
             skip: Skip::default(),
+            names: &[],
+            list_time: crate::on_disk::TIME,
         }
     }
 }
@@ -104,6 +113,8 @@ pub(crate) struct Answered {
     pub hits: Vec<Shown>,
     /// Those that hold some: no answer.
     pub nearest: Vec<Shown>,
+    /// Folders the chats worked in whose names were not all listed.
+    pub not_listed: usize,
 }
 
 impl Answered {
@@ -446,6 +457,44 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
     }
 }
 
+/// The files known by name only: those of the index roots, and those
+/// directly in the folders the chats worked in. The folders whose names were
+/// not all listed are counted.
+fn named(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk) -> usize {
+    let whole = |p: &String| data.join(p).to_string_lossy().replace('\\', "/");
+    let mut files: Vec<String> = src.names.iter().map(whole).collect();
+    let own = Skip::of(std::iter::once(&*data.to_string_lossy()));
+    let folders = items.all.iter().filter(|i| {
+        let of_work = matches!(i.of, Of::Path) && i.doc.kind == Kind::Folder && !i.noise;
+        // The walk of the data folder has its own rules.
+        of_work && !own.holds(&i.path) && crate::on_disk::here(&i.path)
+    });
+    let folders: Vec<String> = folders.map(|i| i.path.clone()).collect();
+    // When the disk stopped answering, it is not known which of them lie in
+    // a repository.
+    if folders.first().is_some_and(|f| disk.exists(f).is_none()) {
+        return folders.len();
+    }
+    let listed = crate::on_disk::list(folders, src.list_time);
+    files.extend(listed.files);
+    for path in files {
+        if items.at.contains_key(&key_of(&path)) {
+            continue;
+        }
+        let factor = match kind_of(&path) {
+            FileKind::Other => NAME_ONLY / 2.0,
+            _ => NAME_ONLY,
+        };
+        let above = parent(&path).unwrap_or("");
+        let near = above.rsplit('/').take(2).collect::<Vec<_>>().join(" ");
+        let i = items.at(&path, &key_of(&path), Kind::OnDisk);
+        let item = &mut items.all[i];
+        item.doc.text = fold(&near);
+        item.doc.factor = factor;
+    }
+    listed.cut
+}
+
 /// Links every item to the messages typed beside it; a turn whose message
 /// has no words (a picture) to the one before it.
 fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
@@ -521,6 +570,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
     let mut items = recorded(src, data, &mut booked, src.turns.len());
     let traces = traces(&src.turns);
     worked_on(&mut items, &traces, &src.skip, data, disk);
+    let not_listed = named(&mut items, src, data, disk);
     let chat_of = beside(&mut items, &src.turns);
     let typed: Vec<&str> = src
         .turns
@@ -570,6 +620,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
         total,
         hits: hits.into_iter().map(line).collect(),
         nearest: near.into_iter().map(line).collect(),
+        not_listed,
     }
 }
 
@@ -741,6 +792,10 @@ impl Show<'_, '_> {
                         "folder": t.folders.first(), "pasted": t.pasted, "more_messages": more});
                 }
             }
+            Of::Path if doc.kind == Kind::OnDisk => {
+                h.line = format!("on disk, not read: {}", item.path);
+                h.item = json!({"path": item.path});
+            }
             Of::Path => {
                 let how = item.turns.iter().map(|t| t.1).min();
                 let exists = match doc.kind {
@@ -883,6 +938,53 @@ mod tests {
         let lines = found(&at, &turns, &["ledger timeout"]);
         assert!(
             lines[0].starts_with("file ~/health/ledger.md"),
+            "{lines:#?}"
+        );
+    }
+
+    /// A script wrote the picture and no command named it: it is found by the
+    /// words of its name, in the folder the chat worked in and not below, after
+    /// what is described.
+    #[test]
+    fn a_name_on_disk_is_found_and_ranked_below() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().to_string_lossy().replace('\\', "/");
+        for d in ["work/print/below", "code/tool/.git", "tmp"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        for f in [
+            "work/print/shelf-bracket-front.png",
+            "work/print/below/bracket-old.png",
+            "code/tool/bracket.md",
+            "work/print/bracket.md",
+        ] {
+            std::fs::write(tmp.path().join(f), "x").unwrap();
+        }
+        let mut turns = [
+            turn("s", 1, "Render it once more.", &[]),
+            turn("s", 2, "And the tool.", &[]),
+            turn(
+                "s",
+                3,
+                "Describe the bracket.",
+                &[&format!("{at}/work/print/bracket.md")],
+            ),
+        ];
+        turns[0].folders = vec![format!("{at}/work/print")];
+        turns[1].folders = vec![format!("{at}/code/tool")];
+        let lines = found(&at, &turns, &["bracket"]);
+        assert!(
+            lines[0].starts_with("file ~/work/print/bracket.md"),
+            "{lines:#?}"
+        );
+        let disk: Vec<&String> = lines.iter().filter(|l| l.starts_with("on disk")).collect();
+        let want = "on disk, not read: ~/work/print/shelf-bracket-front.png";
+        assert_eq!(disk, [want], "{lines:#?}");
+        // The folder's name completes the file's, and says nothing alone.
+        assert_eq!(found(&at, &turns, &["print front"]), [want]);
+        let lines = found(&at, &turns, &["print"]);
+        assert!(
+            lines.iter().all(|l| !l.starts_with("on disk")),
             "{lines:#?}"
         );
     }

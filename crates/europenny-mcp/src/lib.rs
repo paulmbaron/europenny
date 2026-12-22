@@ -34,6 +34,7 @@ mod index;
 mod index_reading_tests;
 mod intake;
 mod items;
+mod on_disk;
 #[cfg(test)]
 mod question_tests;
 mod rank;

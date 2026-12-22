@@ -648,7 +648,7 @@ mod tests {
         let t = call_tool(&ctx, "index_todo", None);
         assert!(!t.is_error, "{}", t.text);
         assert!(
-            t.text.starts_with("index: 0 of 5 files covered"),
+            t.text.starts_with("index: 0 of 5 files described"),
             "{}",
             t.text
         );

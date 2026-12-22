@@ -255,10 +255,13 @@ fn files_and_the_report_only_todo_serve_a_read_only_server() {
     let text = call(&e, "files", json!({"folder": "auto"}));
     assert!(text.starts_with("2 index entries match"), "{text}");
     let text = call(&e, "index_todo", json!({}));
-    assert!(text.starts_with("index: 3 of 5 files covered"), "{text}");
+    assert!(
+        text.starts_with("index: 1 of 5 files described, 2 by folder only"),
+        "{text}"
+    );
     let text = call(&e, "overview", json!({}));
     assert!(
-        text.contains("\nindex: 3 of 5 files covered, 0 stale, 1 orphans\n"),
+        text.contains("\nindex: 1 of 5 files described, 2 by folder only, 0 stale, 1 orphans\n"),
         "{text}"
     );
     assert_eq!(snapshot(&e.settings.data_dir), before);
@@ -366,7 +369,7 @@ fn deadlines_and_overview_include_the_index() {
         "{text}"
     );
     assert!(
-        text.contains("\nindex: 3 of 5 files covered, 0 stale, 1 orphans\n"),
+        text.contains("\nindex: 1 of 5 files described, 2 by folder only, 0 stale, 1 orphans\n"),
         "{text}"
     );
     // A stale entry's deadline is listed, marked stale; a gone one is counted.

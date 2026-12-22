@@ -287,7 +287,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "search",
-            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body), bank bookings (payee, purpose, category; grouped by payee: a purpose or category hit shows the latest matching text, count, date range and sum) and index entries; then projects with their folders, files and repositories the chats worked on, recorded decisions and the person's own typed words from archived chats (not checked facts). Give several wordings in queries: the person's word, the word a document would use, and the other language (German and English). An item that holds every word of a wording is a hit; what holds only some comes after as nearest, with the words it holds, and is no answer. Answers found, not found, not covered, not read or unknown, and says what was searched.",
+            description: "Keyword search across fact sheets (title, counterparty, subject, refs, facts, notes, body), bank bookings (payee, purpose, category; grouped by payee: a purpose or category hit shows the latest matching text, count, date range and sum) and index entries; then projects with their folders, files and repositories the chats worked on, files known by name only (`on disk, not read`: open the file to know what it holds), recorded decisions and the person's own typed words from archived chats (not checked facts). Give several wordings in queries: the person's word, the word a document would use, and the other language (German and English). An item that holds every word of a wording is a hit; what holds only some comes after as nearest, with the words it holds, and is no answer. Answers found, not found, not covered, not read or unknown, and says what was searched.",
             input_schema: schema(
                 json!({
                     "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One wording; case, umlauts and their ae, oe, ue, ss forms do not matter."},
@@ -1206,13 +1206,13 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
             let risk = f["sheets_with_deadline_risk"].as_u64().unwrap_or(0);
             if risk > 0 {
                 out.push(OvLine::keep(format!(
-                    "  warning: deadlines may be missing from {risk} sheet(s); see deadlines"
+                    "  warning: {risk} sheet(s) may lack deadlines"
                 )));
             }
             let entry_risk = n(&i["entries_with_deadline_risk"]);
             if entry_risk > 0 {
                 out.push(OvLine::keep(format!(
-                    "  warning: deadlines may be missing from {entry_risk} index entr{}; see deadlines",
+                    "  warning: {entry_risk} index entr{} may lack deadlines",
                     if entry_risk == 1 { "y" } else { "ies" }
                 )));
             }
@@ -2754,11 +2754,17 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let txns = bank.as_ref().map_or(&[][..], |b| b.txns());
     // An unreadable index leaves the search to sheets and bookings, and says so.
     let index_note = view.not_read.then(|| view.notes.join("; "));
+    let todo = if view.not_read {
+        None
+    } else {
+        view.coverage(ctx).ok()
+    };
     let chats = crate::sessions::ChatData::load(ctx);
     let src = Sources {
         facts: Some(&fb),
         index: (!view.not_read).then_some(&view),
         txns,
+        names: todo.map_or(&[], |t| &t.by_name_only),
         ..chats.sources(ctx)
     };
     let found = crate::items::answer(&src, &asked, limit, &mut Disk::new(DISK));
@@ -2774,11 +2780,6 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             not_looked_at.push(format!("bank data ends {end}"));
         }
     }
-    let todo = if view.not_read {
-        None
-    } else {
-        view.coverage(ctx).ok()
-    };
     let behind = answer::behind(
         Some(&fb),
         &view.index,
@@ -2792,6 +2793,9 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let worked_on = |h: &Shown| matches!(h.kind, Kind::File | Kind::Repo | Kind::Folder);
     if !found.hits.iter().any(worked_on) {
         not_looked_at.splice(0..0, chats.not_swept());
+    }
+    if found.not_listed > 0 {
+        not_looked_at.push(format!("names in {} folders of chats", found.not_listed));
     }
     let verdict = if found.total == 0 {
         answer::empty_answer(
@@ -3070,10 +3074,10 @@ mod tests {
             ));
         }
         lines.push(OvLine::keep(
-            "  warning: deadlines may be missing from 2 sheet(s); see deadlines".into(),
+            "  warning: 2 sheet(s) may lack deadlines".into(),
         ));
         lines.push(OvLine::keep(format!(
-            "index: 3 of 5 files covered, 0 stale, 1 orphans, and 200 not observable ({})",
+            "index: 1 of 5 files described, 2 by folder only, 0 stale, 1 orphans, and 200 not observable ({})",
             "x".repeat(100)
         )));
         lines.push(OvLine::keep("findings: 1 alert, 2 warning, 3 info".into()));
@@ -3101,7 +3105,7 @@ mod tests {
         // The "more" line follows its list.
         let d = out.find("more deadlines").unwrap();
         assert!(
-            d < out.find("  warning: deadlines may be missing").unwrap(),
+            d < out.find("  warning: 2 sheet(s) may lack").unwrap(),
             "{out}"
         );
         // Within budget: unchanged.
@@ -3432,10 +3436,7 @@ mod tests {
             text.contains("\n  by area: auto 1 overdue, 1 due; "),
             "{text}"
         );
-        assert!(
-            text.contains("warning: deadlines may be missing from"),
-            "{text}"
-        );
+        assert!(text.contains("sheet(s) may lack deadlines"), "{text}");
         assert!(
             text.contains(
                 "bank: latest booking 2026-11-30, last import 2026-12-01, 10 obligations"

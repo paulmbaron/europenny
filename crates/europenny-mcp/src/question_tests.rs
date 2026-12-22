@@ -868,9 +868,9 @@ fn the_right_item_comes_first_or_among_the_first_five() {
         score.insert(name, (first, five, wrong));
     }
     eprintln!("{report}");
-    // A floor, a little under what was measured: 33 and 39 of 52.
+    // A floor, a little under what was measured: 46 and 50 of 52.
     let five = |name: &str| score[name].1;
-    assert!(five("search, first query") >= 37, "{report}");
-    assert!(five("search, two wordings") >= 41, "{report}");
+    assert!(five("search, first query") >= 45, "{report}");
+    assert!(five("search, two wordings") >= 49, "{report}");
     assert!(score.values().all(|s| s.2 == 0), "{report}");
 }
