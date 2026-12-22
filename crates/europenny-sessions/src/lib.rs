@@ -97,6 +97,7 @@ pub use queue::{
 pub use recent::{
     ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Reach, RecentRequest, RecentWork, Skip,
     WorkFile, WorkPlace, WorkTouch, archived_work, chat_work, normal_path, recent_work,
+    render_places,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,

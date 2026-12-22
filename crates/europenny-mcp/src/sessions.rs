@@ -6,7 +6,7 @@ use std::fmt::Write as _;
 
 use europenny_sessions::{
     By, Client, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest,
-    RecentWork, ResolutionDraft, SetAction, Skip, archived_work, confirm, coverage,
+    RecentWork, ResolutionDraft, SetAction, Skip, WorkPlace, archived_work, confirm, coverage,
     decision_summary, list_decisions_cached, list_projects, normal_path, note_session,
     project_card_cached, queue_view, recent_work, session_digest, session_guide, sessions_config,
     set_project,
@@ -31,7 +31,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
             description: "Which files, folders and git repositories the person's chats worked on, newest first: when, in which chat, the start of what the person asked there, and whether the path still exists. Ask it before saying that a file or repo cannot be found and before searching the disk widely; a chat that is still running is covered. Files come from the chats' file tools and, marked, from what their shell commands write to. Paths, times and the person's own words only, never file contents. Reads only.",
             input_schema: schema(
                 json!({
-                    "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One or two distinctive words of the name or the task; every word must be in the path or in what the person typed in the chat. Without it: the newest work."},
+                    "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One wording of a few words. Without it and queries: the newest work."},
+                    "queries": crate::search::queries_schema(),
                     "days": {"type": "integer", "minimum": 1, "maximum": 3660, "description": "Only the last so many days."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Most places listed; default 10."},
                 }),
@@ -203,6 +204,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 pub(crate) struct RecentArgs {
     #[serde(default)]
     query: String,
+    #[serde(default)]
+    queries: Vec<String>,
     days: Option<i64>,
     limit: Option<usize>,
     format: Option<String>,
@@ -231,16 +234,38 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
         .run
         .chat_work(&ctx.settings.data_dir)
         .map_err(|e| e.to_string())?;
-    let mut r = recent_work(
-        &work,
-        &Skip::here(&work.client),
-        &RecentRequest {
-            words: a.query.split_whitespace().map(str::to_string).collect(),
+    let skip = skipped(&work.client);
+    let find = |words: &str| {
+        let words = words.split_whitespace().map(str::to_string).collect();
+        let since = since.clone();
+        let req = RecentRequest {
+            words,
             since,
             limit,
             by_path_only: false,
-        },
-    );
+        };
+        recent_work(&work, &skip, &req)
+    };
+    let wordings = crate::search::wordings(&a.query, &a.queries)?;
+    let mut all: Vec<RecentWork> = wordings.iter().map(|w| find(w)).collect();
+    let mut r = if all.is_empty() {
+        find("")
+    } else {
+        all.remove(0)
+    };
+    for more in all {
+        r.join(more, limit);
+    }
+    // Words that match alone lead to the nearest.
+    let nearest: Vec<(String, RecentWork)> = r
+        .alone
+        .iter()
+        .map(|w| {
+            let mut n = find(w);
+            n.places.truncate(NEAREST_PLACES);
+            (w.clone(), n)
+        })
+        .collect();
     // Which documents a later reading into the index would start from.
     let view = crate::index::index_view(ctx);
     if !view.not_read {
@@ -267,10 +292,26 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
         });
     }
     match format {
-        Format::Json => to_json(&r),
-        Format::Text => Ok(r.render_text()),
+        Format::Json => {
+            let mut v = json!(r);
+            v["nearest"] = nearest
+                .iter()
+                .map(|(w, n)| json!({"holds": w, "places": n.places}))
+                .collect();
+            to_json(&v)
+        }
+        Format::Text => {
+            let mut s = r.render_text();
+            for (w, n) in &nearest {
+                let _ = write!(s, "nearest, holding only {w:?}:\n{}", n.render_places());
+            }
+            Ok(s)
+        }
     }
 }
+
+/// Places shown per word that matches alone.
+const NEAREST_PLACES: usize = 3;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -711,9 +752,18 @@ pub(crate) fn overview_lines(ctx: &Ctx<'_>) -> Vec<String> {
     }
 }
 
+/// The folders whose files are nobody's work.
+fn skipped(client: &[String]) -> Skip {
+    // Tests put their folders in the temporary folder.
+    if cfg!(test) {
+        Skip::of(client.iter().map(String::as_str))
+    } else {
+        Skip::here(client)
+    }
+}
+
 /// What `search` finds beyond the papers and the bank: recorded decisions
-/// and the person's typed messages in the tool's archive, ranked, and what
-/// the scope line has to say about them.
+/// and the person's typed messages in the tool's archive, ranked.
 pub(crate) struct ChatSearch {
     // One field per group, in the order search shows them.
     pub decisions: Vec<crate::search::DecisionHit>,
@@ -721,154 +771,158 @@ pub(crate) struct ChatSearch {
     /// Projects whose name, goal or folder holds every word.
     pub projects: Vec<ProjectHit>,
     /// Places the chats worked on whose path holds every word.
-    pub work: RecentWork,
+    pub work: Vec<WorkPlace>,
+}
+
+/// What the chat groups of a search read, once for all wordings.
+pub(crate) struct ChatData {
+    records: Vec<europenny_sessions::Record>,
+    archive: Option<europenny_sessions::ChatArchive>,
+    queue: Option<europenny_sessions::QueueView>,
+    projects: Vec<europenny_sessions::Project>,
     /// For the scope line: what could not be searched or may be missing.
     pub missing: Vec<String>,
 }
 
-/// Search the decisions and the archived chats for `query` (the token rule
-/// of `crate::rank`). Reads only; in every profile.
-pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
-    let data = &ctx.settings.data_dir;
-    let words = crate::search::query_words(query);
-    let mut missing = Vec::new();
-    let decisions = match europenny_sessions::read_records(data) {
-        Ok(mut r) => {
-            let mut hits = crate::search::decision_hits(&r, &words);
-            // What to ask first is decided for the hits only: it may read
-            // their chats.
-            r.retain(|r| hits.iter().any(|h| h.id == r.id));
-            let shown = ctx
-                .run
-                .with_views(|v| europenny_sessions::records_for_view(data, r, v));
-            for h in &mut hits {
-                h.review = shown
-                    .iter()
-                    .find(|r| r.id == h.id)
-                    .and_then(|r| r.review.clone());
-            }
-            hits
-        }
-        Err(e) => {
-            missing.push(format!(
-                "decisions not read ({})",
-                crate::text::short(&e.to_string(), 240)
-            ));
+impl ChatData {
+    /// Reads only; in every profile.
+    pub(crate) fn load(ctx: &Ctx<'_>) -> ChatData {
+        let data = &ctx.settings.data_dir;
+        let mut missing = Vec::new();
+        let failed = |what: &str, e: &europenny_sessions::SessionError| {
+            format!("{what} ({})", crate::text::short(&e.to_string(), 240))
+        };
+        let records = europenny_sessions::read_records(data).unwrap_or_else(|e| {
+            missing.push(failed("decisions not read", &e));
             Vec::new()
-        }
-    };
-    let archive_on = sessions_config(data).map_or(true, |c| c.archive_on());
-    let queue = queue_view(data);
-    let mut work = RecentWork::default();
-    let chats = match ctx.run.archived_chats(data) {
-        Ok(c) => {
-            if !c.unreadable.is_empty() {
-                missing.push(format!(
-                    "chats: {} archive files not read",
-                    c.unreadable.len()
-                ));
-            }
-            if c.skipped > 0 {
-                missing.push(format!(
-                    "chats: {} archive lines could not be read",
-                    c.skipped
-                ));
-            }
-            if c.not_searched > 0 {
-                missing.push(format!(
-                    "chats: {} older archive files not searched (at most {} MB read per search)",
-                    c.not_searched,
-                    europenny_sessions::CHAT_READ_BOUND / (1024 * 1024)
-                ));
-            }
-            if c.hidden > 0 {
-                missing.push(format!(
-                    "chats: {} typed messages from before europenny began reading were not searched",
-                    c.hidden
-                ));
-            }
-            if let Ok(v) = &queue {
-                let found: Vec<String> = query.split_whitespace().map(str::to_string).collect();
-                let turns = archived_work(&c, v, &found);
-                let req = RecentRequest {
-                    words: found,
-                    limit: WORK_HITS,
-                    by_path_only: true,
-                    ..RecentRequest::default()
-                };
-                work = recent_work(&turns, &Skip::here(&turns.client), &req);
-                if !work.not_covered.is_empty() {
-                    missing.push(format!(
-                        "what chats worked on: {}",
-                        work.not_covered.join(", ")
-                    ));
+        });
+        let archive = match ctx.run.archived_chats(data) {
+            Ok(c) => {
+                for (n, what) in [
+                    (c.unreadable.len(), "archive files not read".to_string()),
+                    (c.skipped, "archive lines could not be read".into()),
+                    (
+                        c.not_searched,
+                        format!(
+                            "older archive files not searched (at most {} MB read per search)",
+                            europenny_sessions::CHAT_READ_BOUND / (1024 * 1024)
+                        ),
+                    ),
+                    (
+                        c.hidden,
+                        "typed messages from before europenny began reading were not searched"
+                            .into(),
+                    ),
+                ] {
+                    if n > 0 {
+                        missing.push(format!("chats: {n} {what}"));
+                    }
                 }
+                Some(c)
             }
-            crate::search::chat_hits(c.messages(), &words)
+            Err(e) => {
+                missing.push(failed("chats: the archive was not read", &e));
+                None
+            }
+        };
+        let queue = queue_view(data).ok();
+        if let (Some(c), Some(v)) = (&archive, &queue) {
+            let gaps = archived_work(c, v, &[String::from("\0")]).not_covered();
+            if !gaps.is_empty() {
+                missing.push(format!("what chats worked on: {}", gaps.join(", ")));
+            }
         }
-        Err(e) => {
-            missing.push(format!(
-                "chats: the archive was not read ({})",
-                crate::text::short(&e.to_string(), 240)
-            ));
+        let cfg = sessions_config(data).ok();
+        let archive_on = cfg.as_ref().is_none_or(|c| c.archive_on());
+        if !archive_on {
+            missing.push("chats: not archived ([sessions] archive = false)".to_string());
+        }
+        if let Some(v) = &queue {
+            if !v.entries.is_empty() {
+                missing.push("files of chats since the last sweep: ask recent_work".to_string());
+            }
+            let cov = v.coverage(cfg.map_or(0, |c| c.all_roots().len()));
+            if cov.unread + cov.partly_read > 0 {
+                missing.push(format!(
+                    "chats: {} sessions unread, {} with unread parts (what was decided there may not be recorded yet)",
+                    cov.unread, cov.partly_read
+                ));
+            }
+            if cov.gone_unread > 0 {
+                missing.push(format!(
+                    "chats: {} sessions gone before they were read",
+                    cov.gone_unread
+                ));
+            }
+            if cov.lost_end > 0 {
+                missing.push(format!(
+                    "{} chats: the end was deleted before it was read",
+                    cov.lost_end
+                ));
+            }
+            // What the next sweep would take (the sweep's own decision, path
+            // check included).
+            let not_archived = europenny_sessions::archive_order(&v.entries).len();
+            if archive_on && not_archived > 0 {
+                missing.push(format!(
+                    "chats: {not_archived} sessions not archived yet (the next session sweep takes them)"
+                ));
+            }
+        }
+        let projects = europenny_sessions::read_projects(data).unwrap_or_else(|e| {
+            missing.push(failed("projects not read", &e));
             Vec::new()
-        }
-    };
-    if !archive_on {
-        missing.push("chats: not archived ([sessions] archive = false)".to_string());
-    }
-    if let Ok(v) = queue {
-        if !v.entries.is_empty() {
-            missing.push("files of chats since the last sweep: ask recent_work".to_string());
-        }
-        let roots = sessions_config(data).map_or(0, |c| c.all_roots().len());
-        let cov = v.coverage(roots);
-        if cov.unread + cov.partly_read > 0 {
-            missing.push(format!(
-                "chats: {} sessions unread, {} with unread parts (what was decided there may not be recorded yet)",
-                cov.unread, cov.partly_read
-            ));
-        }
-        if cov.gone_unread > 0 {
-            missing.push(format!(
-                "chats: {} sessions gone before they were read",
-                cov.gone_unread
-            ));
-        }
-        if cov.lost_end > 0 {
-            missing.push(format!(
-                "{} chats: the end was deleted before it was read",
-                cov.lost_end
-            ));
-        }
-        // What the next sweep would take (the sweep's own decision, path
-        // check included).
-        let not_archived = europenny_sessions::archive_order(&v.entries).len();
-        if archive_on && not_archived > 0 {
-            missing.push(format!(
-                "chats: {not_archived} sessions not archived yet (the next session sweep takes them)"
-            ));
+        });
+        ChatData {
+            records,
+            archive,
+            queue,
+            projects,
+            missing,
         }
     }
-    let projects = match europenny_sessions::read_projects(data) {
-        Ok(ps) => project_hits(ps, &words, data),
-        Err(e) => {
-            missing.push(format!(
-                "projects not read ({})",
-                crate::text::short(&e.to_string(), 240)
-            ));
-            Vec::new()
+
+    /// What holds every word of one wording.
+    pub(crate) fn find(&self, ctx: &Ctx<'_>, query: &str) -> ChatSearch {
+        let data = &ctx.settings.data_dir;
+        let words = crate::search::query_words(query);
+        let mut decisions = crate::search::decision_hits(&self.records, &words);
+        // What to ask first is decided for the hits only: it may read their
+        // chats.
+        let mut hit = self.records.clone();
+        hit.retain(|r| decisions.iter().any(|h| h.id == r.id));
+        let shown = ctx
+            .run
+            .with_views(|v| europenny_sessions::records_for_view(data, hit, v));
+        for h in &mut decisions {
+            let r = shown.iter().find(|r| r.id == h.id);
+            h.review = r.and_then(|r| r.review.clone());
         }
-    };
-    ChatSearch {
-        decisions,
-        chats,
-        projects,
-        work,
-        missing,
+        let mut work = Vec::new();
+        if let (Some(c), Some(v)) = (&self.archive, &self.queue) {
+            let words: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+            let turns = archived_work(c, v, &words);
+            let req = RecentRequest {
+                words,
+                limit: MAX_WORK,
+                by_path_only: true,
+                ..RecentRequest::default()
+            };
+            work = recent_work(&turns, &skipped(&turns.client), &req).places;
+        }
+        ChatSearch {
+            decisions,
+            chats: self.archive.as_ref().map_or(Vec::new(), |c| {
+                crate::search::chat_hits(c.messages(), &words)
+            }),
+            projects: project_hits(self.projects.clone(), &words, data),
+            work,
+        }
     }
 }
 
+/// Most places looked at per wording.
+const MAX_WORK: usize = 20;
 /// Most places a search shows; `recent_work` has them all.
 pub(crate) const WORK_HITS: usize = 3;
 
@@ -1010,7 +1064,14 @@ mod tests {
         let v: Value = serde_json::from_str(&r.text).unwrap();
         assert_eq!(v["places"][0]["how"], "written");
         assert_eq!(v["places"][0]["files"][0]["indexed"], false);
+        // Several wordings in one call, and what holds a part of the words.
+        for tool in ["recent_work", "search"] {
+            let r = call(&s, tool, json!({"queries": ["Pumpe", "depth Tiefe"]}));
+            assert!(!r.is_error, "{}", r.text);
+            assert!(r.text.contains("nearest, holding only") == (tool == "recent_work"));
+        }
         for bad in [
+            json!({"queries": ["a", "b", "c", "d", "e"]}),
             json!({"limit": 0}),
             json!({"days": 0}),
             json!({"format": "x"}),
@@ -1052,6 +1113,26 @@ mod tests {
         assert_eq!(
             (&v["work_total"], &v["projects_total"]),
             (&json!(1), &json!(1))
+        );
+        // A part of the words is no answer, and is named with what it holds.
+        let r = call(
+            &s,
+            "search",
+            json!({"queries": ["pump house", "pump-tool"]}),
+        );
+        assert!(
+            r.text.starts_with("2 hits for \"pump house\""),
+            "{}",
+            r.text
+        );
+        let r = call(&s, "search", json!({"queries": ["pump house", "Haus"]}));
+        assert!(r.text.starts_with("0 hits for "), "{}", r.text);
+        assert!(
+            r.text
+                .contains("nearest, holding only some of the words:\nproject pump-tool")
+                && r.text.contains("(holds: pump)"),
+            "{}",
+            r.text
         );
     }
 
@@ -1338,6 +1419,12 @@ mod tests {
         europenny_sessions::mark(&data, input.as_bytes(), "2026-12-10T20:00:00.000Z", false)
             .unwrap();
         europenny_sessions::sweep(&data, "2026-12-18T09:00:00.000Z", false).unwrap();
+        // All the gaps are in the JSON.
+        let scope = |s: &Settings, q: &str| {
+            let j = call(s, "search", json!({"query": q, "format": "json"})).text;
+            let j: Value = serde_json::from_str(&j).unwrap();
+            j["scope"].as_str().unwrap().to_string()
+        };
         // Archived but not read: the chats are found, the scope says unread.
         let r = call(&s, "search", json!({"query": "Keller"}));
         assert!(!r.is_error, "{}", r.text);
@@ -1354,14 +1441,9 @@ mod tests {
             r.text
         );
         assert!(r.text.contains("  ... 2 more; "), "{}", r.text);
+        assert!(scope(&s, "Keller").contains("chats: 1 sessions unread, 0 with unread parts"));
         assert!(
-            r.text
-                .contains("chats: 1 sessions unread, 0 with unread parts"),
-            "{}",
-            r.text
-        );
-        assert!(
-            r.text.starts_with("7 hits for \"keller\", showing 5"),
+            r.text.starts_with("7 hits for \"Keller\", showing 5"),
             "{}",
             r.text
         );
@@ -1401,7 +1483,7 @@ mod tests {
                 "{}",
                 r.text
             );
-            assert!(!r.text.contains("chats: 1 sessions unread"), "{}", r.text);
+            assert!(!scope(&s, "kellerraum").contains("sessions unread"));
             let j: Value = serde_json::from_str(
                 &call(
                     &s,
@@ -1439,24 +1521,14 @@ mod tests {
         std::fs::write(data.join("_europenny/europenny.toml"), "[sessions]\n").unwrap();
         let r = call(&s, "search", json!({"query": "Keller"}));
         assert!(r.text.contains("(4 messages)"), "{}", r.text);
-        assert!(
-            r.text.contains(
-                "chats: 3 typed messages from before europenny began reading were not searched"
-            ),
-            "{}",
-            r.text
-        );
+        assert!(scope(&s, "Keller").contains(
+            "chats: 3 typed messages from before europenny began reading were not searched"
+        ));
         std::fs::write(&q, text).unwrap();
         conf("");
         // Archiving off: the scope line says so.
         conf("archive = false\n");
-        let r = call(&s, "search", json!({"query": "Keller"}));
-        assert!(
-            r.text
-                .contains("chats: not archived ([sessions] archive = false)"),
-            "{}",
-            r.text
-        );
+        assert!(scope(&s, "Keller").contains("chats: not archived ([sessions] archive = false)"));
     }
 }
 

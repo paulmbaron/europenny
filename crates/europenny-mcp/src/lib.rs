@@ -33,6 +33,8 @@ mod index;
 #[cfg(test)]
 mod index_reading_tests;
 mod intake;
+#[cfg(test)]
+mod question_tests;
 mod rank;
 mod search;
 mod server;

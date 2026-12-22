@@ -11,6 +11,7 @@ europenny keeps one person's papers, bank bookings and decisions in their data f
 - A chat about the person's papers or money: start with `overview`.
 - A paper arrives: follow `intake_guide`. `inbox` lists what waits.
 - One contract or relationship: `subject`. Look up: `subjects`, `search`.
+- `search` and `recent_work` take several wordings in one call (`queries`): the person's word, the word a document would use, and the other language (German and English).
 - File or repo not found: ask `recent_work` before searching the disk.
 - Before advising in an area, read its `decisions`. When the person states a fact or decides something, record it in the same turn with `session_note`.
 - Deadlines, findings and follow-ups of an area (`deadlines`, `findings`, `decisions`) come up when the chat is about that area, never in another area's chat, and never as a list nobody asked for.

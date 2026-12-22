@@ -707,12 +707,12 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
         ),
         "{text}"
     );
+    // In short; the JSON has all of it.
     assert!(
-        text.contains(
-            "; not searched or behind: 5 files not indexed yet; 1 index entries whose file is gone; bank data ends 2026-11-30; "
-        ),
+        text.ends_with("; not complete: 5 files not indexed yet, 1 index entries whose file is gone, 3 more (format json)\n"),
         "{text}"
     );
+    assert!(text.len() < 300, "{text}");
     let v: Value = serde_json::from_str(&call(
         &e,
         "search",
@@ -720,6 +720,12 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
     ))
     .unwrap();
     assert_eq!(v["not_looked_at"][0], "5 files not indexed yet");
+    assert!(
+        v["scope"].as_str().unwrap().contains(
+            "; not searched or behind: 5 files not indexed yet; 1 index entries whose file is gone; bank data ends 2026-11-30; "
+        ),
+        "{v}"
+    );
     assert_eq!(v["answer"], "not_read");
     // A search with hits ends with the same scope line: silence would
     // claim the unindexed files were searched.
@@ -729,7 +735,7 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
         text.lines()
             .last()
             .unwrap()
-            .contains("not searched or behind: 5 files not indexed yet"),
+            .contains("not complete: 5 files not indexed yet"),
         "{text}"
     );
 }

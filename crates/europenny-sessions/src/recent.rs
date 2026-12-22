@@ -1265,6 +1265,11 @@ impl WorkTouch {
 }
 
 impl WorkPlace {
+    /// The place without its files, on one line.
+    pub fn line(&self) -> String {
+        self.render_line(&mut HashSet::new())
+    }
+
     /// `repo <path>, <time>, chat <id>: "<asked>"`; a link with its title.
     fn render_line(&self, said: &mut HashSet<(String, Option<usize>)>) -> String {
         let (title, note) = if self.kind == "link" {
@@ -1282,7 +1287,78 @@ impl WorkPlace {
     }
 }
 
+/// The places, one line each; below it a few files, those of one message
+/// on one line.
+pub fn render_places(places: &[WorkPlace]) -> String {
+    let mut s = String::new();
+    let mut said = HashSet::new();
+    for p in places {
+        let _ = writeln!(s, "{}", p.render_line(&mut said));
+        let mut groups: Vec<(&WorkTouch, Vec<String>)> = vec![(&p.last, Vec::new())];
+        for f in &p.files {
+            let rel = f
+                .path
+                .strip_prefix(&p.path)
+                .map_or(f.path.as_str(), |r| r.trim_start_matches('/'));
+            // Said of the whole place already.
+            let gone = if p.exists != Some(true) {
+                ""
+            } else {
+                gone(f.exists)
+            };
+            let name = format!("{rel}{}{gone}", f.how.tag());
+            match groups.iter_mut().find(|(l, _)| **l == f.last) {
+                Some(g) => g.1.push(name),
+                None => groups.push((&f.last, vec![name])),
+            }
+        }
+        for (last, names) in groups.iter().filter(|g| !g.1.is_empty()) {
+            let names = names.join(", ");
+            let _ = if **last == p.last {
+                writeln!(s, "  {names}")
+            } else {
+                writeln!(s, "  {names} ({})", last.render(&mut said))
+            };
+        }
+        let more = p.files_total - p.files.len();
+        let rest: Vec<String> = [(more, "more files"), (p.source_files, "source files")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{n} {what}"))
+            .collect();
+        if !rest.is_empty() {
+            let _ = writeln!(s, "  + {}", rest.join(", "));
+        }
+    }
+    s
+}
+
 impl RecentWork {
+    /// Take in what another wording of the same question found.
+    pub fn join(&mut self, more: RecentWork, limit: usize) {
+        for p in more.places {
+            if !self.places.iter().any(|q| q.path == p.path) {
+                self.places.push(p);
+            }
+        }
+        self.places_total = self
+            .places_total
+            .max(more.places_total)
+            .max(self.places.len());
+        self.places.truncate(limit);
+        for p in more.pastes {
+            if !self.pastes.contains(&p) {
+                self.pastes.push(p);
+            }
+        }
+        self.pastes_total = self.pastes_total.max(self.pastes.len());
+        self.only_left_out &= more.only_left_out;
+        self.alone.extend(more.alone);
+        if !self.places.is_empty() || !self.pastes.is_empty() {
+            self.alone.clear();
+        }
+    }
+
     /// Say of every document listed whether the index has an entry for it;
     /// `known` answers for a whole path.
     pub fn mark_indexed(&mut self, known: impl Fn(&str) -> bool) {
@@ -1293,50 +1369,8 @@ impl RecentWork {
         }
     }
 
-    /// The places, one line each; below it a few files, those of one message
-    /// on one line.
     pub fn render_places(&self) -> String {
-        let mut s = String::new();
-        let mut said = HashSet::new();
-        for p in &self.places {
-            let _ = writeln!(s, "{}", p.render_line(&mut said));
-            let mut groups: Vec<(&WorkTouch, Vec<String>)> = vec![(&p.last, Vec::new())];
-            for f in &p.files {
-                let rel = f
-                    .path
-                    .strip_prefix(&p.path)
-                    .map_or(f.path.as_str(), |r| r.trim_start_matches('/'));
-                // Said of the whole place already.
-                let gone = if p.exists != Some(true) {
-                    ""
-                } else {
-                    gone(f.exists)
-                };
-                let name = format!("{rel}{}{gone}", f.how.tag());
-                match groups.iter_mut().find(|(l, _)| **l == f.last) {
-                    Some(g) => g.1.push(name),
-                    None => groups.push((&f.last, vec![name])),
-                }
-            }
-            for (last, names) in groups.iter().filter(|g| !g.1.is_empty()) {
-                let names = names.join(", ");
-                let _ = if **last == p.last {
-                    writeln!(s, "  {names}")
-                } else {
-                    writeln!(s, "  {names} ({})", last.render(&mut said))
-                };
-            }
-            let more = p.files_total - p.files.len();
-            let rest: Vec<String> = [(more, "more files"), (p.source_files, "source files")]
-                .into_iter()
-                .filter(|(n, _)| *n > 0)
-                .map(|(n, what)| format!("{n} {what}"))
-                .collect();
-            if !rest.is_empty() {
-                let _ = writeln!(s, "  + {}", rest.join(", "));
-            }
-        }
-        s
+        render_places(&self.places)
     }
 
     pub fn render_text(&self) -> String {

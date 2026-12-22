@@ -415,6 +415,47 @@ impl ScopeLine<'_> {
         self.render_with(true)
     }
 
+    /// One short sentence: what was searched and the first gaps of `gaps`; the
+    /// rest is counted and stands whole in the JSON answer.
+    pub(crate) fn render_short(&self, gaps: &[String]) -> String {
+        let empty = Behind::default();
+        let head = ScopeLine {
+            missing: &[],
+            behind: &Behind {
+                sheets: self.behind.sheets,
+                entries: self.behind.entries,
+                ..empty
+            },
+            ..*self
+        }
+        .render_with(false);
+        let mut all = gaps.to_vec();
+        let read = [
+            (&self.behind.read_in_part, "read in part"),
+            (&self.behind.pointers, "indexed as pointers only"),
+            (&self.behind.not_recorded, "with no reading record"),
+        ];
+        for (list, what) in read.iter().filter(|(l, _)| !l.is_empty()) {
+            all.push(format!("{} sources {what}", list.len()));
+        }
+        if self.behind.folder_files > 0 {
+            all.push(format!(
+                "{} files known only through their folder",
+                self.behind.folder_files
+            ));
+        }
+        let shown: Vec<String> = all.iter().take(2).map(|g| short(g, 90)).collect();
+        match all.len() {
+            0 => head,
+            n if n > shown.len() => format!(
+                "{head}; not complete: {}, {} more (format json)",
+                shown.join(", "),
+                n - shown.len()
+            ),
+            _ => format!("{head}; not complete: {}", shown.join(", ")),
+        }
+    }
+
     /// The same line with counts only, no source names: for a page with a
     /// length budget (the digest, a card).
     pub(crate) fn render_counts(&self) -> String {

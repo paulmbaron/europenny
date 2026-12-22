@@ -92,6 +92,34 @@ pub(crate) struct Hit {
     pub exact: bool,
 }
 
+/// Most wordings of one question.
+pub(crate) const MAX_WORDINGS: usize = 4;
+
+/// The `queries` argument.
+pub(crate) fn queries_schema() -> serde_json::Value {
+    serde_json::json!({"type": "array", "maxItems": MAX_WORDINGS,
+        "items": {"type": "string", "maxLength": crate::tools::MAX_ARG_CHARS},
+        "description": "One to four wordings of the same question in one call: the person's word, the word a document would use, and the other language (German and English)."})
+}
+
+/// The wordings of a question, from `query` and `queries`, each once.
+pub(crate) fn wordings(query: &str, queries: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = Vec::new();
+    for q in std::iter::once(query).chain(queries.iter().map(String::as_str)) {
+        let q = q.trim();
+        if !q.is_empty() && !out.iter().any(|x| x == q) {
+            out.push(q.to_string());
+        }
+    }
+    if out.len() > MAX_WORDINGS {
+        return Err(format!(
+            "at most {MAX_WORDINGS} wordings, got {}",
+            out.len()
+        ));
+    }
+    Ok(out)
+}
+
 /// Split a query into folded words.
 pub(crate) fn query_words(query: &str) -> Vec<String> {
     query.split_whitespace().map(fold).collect()
@@ -103,14 +131,17 @@ fn count(hay: &str, word: &str) -> usize {
 
 /// Whether a fact on a sheet is the value the subject's card shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FactState {
+pub(crate) struct FactState {
     current: bool,
     /// Appended to the fact line, for example ` [user]` or ` (beaten by ...)`.
     tag: String,
 }
 
+/// Per `(sheet, key)`.
+pub(crate) type FactStates = HashMap<(String, String), FactState>;
+
 /// The state of every `(sheet, key)` fact, from the subjects' cards.
-fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
+pub(crate) fn fact_states(fb: &FactBase) -> FactStates {
     let mut states: HashMap<(String, String), FactState> = HashMap::new();
     // The current fact per (subject, key): its sheet.
     // The current fact per (subject, key): its sheet and its value text.
@@ -785,6 +816,7 @@ fn entry_hit_checked(
 
 /// Ranked hits over sheets and bookings, at most `limit`, and the total
 /// number of matching items.
+#[cfg(test)]
 pub(crate) fn search(
     fb: &FactBase,
     txns: &[Transaction],
@@ -797,6 +829,7 @@ pub(crate) fn search(
 /// Ranked hits over sheets, bookings and index entries (`index`), at most
 /// `limit`, and the total number of matching items. Index hits rank with
 /// the others; on a full tie they come after sheets and payees.
+#[cfg(test)]
 pub(crate) fn search_all(
     fb: &FactBase,
     txns: &[Transaction],
@@ -804,24 +837,37 @@ pub(crate) fn search_all(
     words: &[String],
     limit: usize,
 ) -> (Vec<Hit>, usize) {
+    let groups = search_groups(fb, &fact_states(fb), txns, index.as_ref(), words);
+    let total = groups.iter().map(Vec::len).sum();
+    (take_in_turn(groups, limit), total)
+}
+
+/// Every hit for one wording: sheets, payees and index entries, each group
+/// ranked. `states` ([`fact_states`]) serves all wordings of a question.
+pub(crate) fn search_groups(
+    fb: &FactBase,
+    states: &FactStates,
+    txns: &[Transaction],
+    index: Option<&IndexInput<'_>>,
+    words: &[String],
+) -> [Vec<Hit>; 3] {
     if words.is_empty() {
-        return (Vec::new(), 0);
+        return [Vec::new(), Vec::new(), Vec::new()];
     }
     let terms = query_terms(&words.join(" "));
-    let states = fact_states(fb);
     // Sheets: every sheet is a document of the group; what matches is
     // decided as before, the score only orders.
     let sheets = fb.sheets();
     let corpus = Corpus::new(
         sheets
             .iter()
-            .map(|s| tokens(&sheet_text(s, &states)))
+            .map(|s| tokens(&sheet_text(s, states)))
             .collect(),
         &terms,
     );
     let mut sheet_hits: Vec<Hit> = Vec::new();
     for (i, s) in sheets.iter().enumerate() {
-        if let Some(mut h) = sheet_hit(s, &states, words) {
+        if let Some(mut h) = sheet_hit(s, states, words) {
             h.score = corpus.score(i);
             sheet_hits.push(h);
         }
@@ -848,11 +894,22 @@ pub(crate) fn search_all(
     for g in [&mut sheet_hits, &mut bank_hits, &mut index_hits] {
         rank_group(g);
     }
-    let total = sheet_hits.len() + bank_hits.len() + index_hits.len();
-    (
-        take_in_turn([sheet_hits, bank_hits, index_hits], limit),
-        total,
-    )
+    [sheet_hits, bank_hits, index_hits]
+}
+
+/// What several wordings found, as one list: the first of each, then the
+/// second of each, and what `key` says is the same once.
+pub(crate) fn fuse<T>(lists: Vec<Vec<T>>, key: impl Fn(&T) -> String) -> Vec<T> {
+    let mut seen = std::collections::HashSet::new();
+    let mut lists: Vec<_> = lists.into_iter().map(Vec::into_iter).collect();
+    let mut out = Vec::new();
+    loop {
+        let row: Vec<T> = lists.iter_mut().filter_map(Iterator::next).collect();
+        if row.is_empty() {
+            return out;
+        }
+        out.extend(row.into_iter().filter(|x| seen.insert(key(x))));
+    }
 }
 
 /// Order one group: current hits first (a value that is not current, a
@@ -874,7 +931,7 @@ fn rank_group(hits: &mut [Hit]) {
 /// At most `limit` hits, taken from the groups in turn (the best of each,
 /// then the second of each, ...), shown group by group in the order given:
 /// a large group never hides the best hit of another. A pure decision.
-fn take_in_turn<const N: usize>(groups: [Vec<Hit>; N], limit: usize) -> Vec<Hit> {
+pub(crate) fn take_in_turn<const N: usize>(groups: [Vec<Hit>; N], limit: usize) -> Vec<Hit> {
     let mut take = [0usize; N];
     let mut left = limit;
     while left > 0 {
@@ -1287,6 +1344,14 @@ mod tests {
         let names: Vec<&str> = shown.iter().map(|h| h.name.as_str()).collect();
         assert_eq!(names, ["d", "c", "a", "x"]);
         assert!(take_in_turn::<2>([Vec::new(), Vec::new()], 3).is_empty());
+    }
+
+    #[test]
+    fn wordings_are_fused_by_rank_each_item_once() {
+        let l = |x: &[&str]| x.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let all = fuse(vec![l(&["a", "b", "c"]), l(&["d", "a"])], String::clone);
+        assert_eq!(all, ["a", "d", "b", "c"]);
+        assert!(fuse(Vec::<Vec<String>>::new(), String::clone).is_empty());
     }
 
     /// The score and the group are in the JSON, three decimals.
