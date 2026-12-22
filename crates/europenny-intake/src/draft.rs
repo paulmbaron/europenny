@@ -264,12 +264,16 @@ pub(crate) fn check_text(
                 check.problems.push(Problem::error("bad_id", e));
             }
             if let Some(s) = base.sheets().iter().find(|s| &s.id == i) {
+                let how = if s.reviewed.is_reviewed() {
+                    "; it is reviewed and never overwritten: choose another id, and name this one in `supersedes` when the new sheet replaces it"
+                } else if cfg.outside_originals {
+                    "; for another paper choose another id; to correct this unreviewed sheet write it again with the same id and vault, no originals and no `source`"
+                } else {
+                    "; choose another id"
+                };
                 check.problems.push(Problem::error(
                     "id_exists",
-                    format!(
-                        "the id `{i}` is already used by {}; choose another id",
-                        s.path
-                    ),
+                    format!("the id `{i}` is already used by {}{how}", s.path),
                 ));
             } else if base.load_issues().iter().any(|f| &f.sheet == i) {
                 check.problems.push(Problem::error(

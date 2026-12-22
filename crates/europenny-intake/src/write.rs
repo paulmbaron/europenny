@@ -37,6 +37,9 @@
 //! For the tests that kill a real write, `EUROPENNY_TEST_PAUSE_AT=<point>`
 //! makes the write stop at a named point and wait (see `checkpoint`).
 //!
+//! A write that corrects an unreviewed sheet has no originals and replaces
+//! one file (see `correct.rs`): of the steps only 0 and 1 apply to it.
+//!
 //! When a step from 2 to 5 fails, the steps done so far are undone in
 //! reverse order: written files and created folders are removed, inbox
 //! files are renamed back. What could not be undone is reported.
@@ -51,6 +54,7 @@ use serde::Serialize;
 
 use crate::config::IntakeConfig;
 use crate::config::{Folders, NEW_INBOX, NOT_THE_INBOX, OWN_INBOX};
+use crate::correct::{self, Correction};
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, filed_hashes, human_size};
@@ -126,6 +130,9 @@ pub struct WritePlan {
     /// The vault the write creates because the data folder has none yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_vault: Option<String>,
+    /// Set when the write replaces an unreviewed sheet of the same id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<Correction>,
     #[serde(skip)]
     vault_dir: Option<PathBuf>,
     #[serde(skip)]
@@ -262,6 +269,13 @@ impl WritePlan {
             if let Some(v) = &self.first_vault {
                 let _ = writeln!(s, "folder: {v}/ will be created, the first one here");
             }
+            if let Some(c) = &self.corrects {
+                let _ = writeln!(
+                    s,
+                    "corrects the unreviewed sheet of this id; the earlier version is kept as {}",
+                    c.kept
+                );
+            }
             section(
                 &mut s,
                 "on writing, europenny sets",
@@ -294,6 +308,9 @@ pub struct WriteOutcome {
     /// The vault this write created, the first of the data folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub first_vault: Option<String>,
+    /// Set when this write replaced an unreviewed sheet of the same id.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub corrects: Option<Correction>,
     /// Conflicts and other effects that must be put to the person.
     pub check: DraftCheck,
     /// Problems after the write that did not undo it (a staged inbox copy
@@ -314,10 +331,19 @@ impl WriteOutcome {
         use std::fmt::Write as _;
         let one = europenny_facts::one_line;
         let mut s = one(&format!(
-            "written: {} (subject {}, reviewed: false)",
-            self.sheet, self.subject
+            "{}: {} (subject {}, reviewed: false)",
+            if self.corrects.is_some() {
+                "corrected"
+            } else {
+                "written"
+            },
+            self.sheet,
+            self.subject
         ));
         s.push('\n');
+        if let Some(c) = &self.corrects {
+            let _ = writeln!(s, "the earlier version is kept as {}", c.kept);
+        }
         for o in &self.originals {
             let line = format!(
                 "original {}: {} -> {} (sha256 {}){}",
@@ -759,6 +785,10 @@ pub fn plan_write(
         }
     }
     let (id, vault) = draft_id_vault(cfg, req.draft, req.vault);
+    // A correction is checked against the base without the sheet it replaces.
+    let old = correct::corrected(cfg, base, req, id.as_deref(), vault.as_deref()).cloned();
+    let without = old.as_ref().map(|s| base.without_sheet(&s.path));
+    let base = without.as_ref().unwrap_or(base);
     // What a write would recover first: its removals do not block the plan.
     let pending = crate::recover::run(cfg, base, false).unwrap_or_default();
     let id_ok = id.as_deref().is_some_and(|i| check_id(i).is_ok());
@@ -833,7 +863,7 @@ pub fn plan_write(
             // say it for one outside.
             if outside && let Some(ids) = filed.get(&sha256) {
                 refusals.push(format!(
-                    "`{given}` is filed already: it is the same file as an original of {}; for a corrected sheet write no originals and name the filed copy as source",
+                    "`{given}` is filed already: it is the same file as an original of {}; to correct that sheet while it is unreviewed, write it again with its id and no originals; once it is reviewed, write a new sheet that supersedes it, with no originals and the filed copy as source",
                     ids.join(", ")
                 ));
                 continue;
@@ -878,7 +908,15 @@ pub fn plan_write(
             "remove the `originals` field: europenny fills it when it files the originals".into(),
         );
     }
-    let (text, corrections) = match prepare_text(cfg, req.draft, &planned) {
+    let prepared = match &old {
+        None => prepare_text(cfg, req.draft, &planned),
+        Some(old) => correct::carry_over(req.draft, old).and_then(|(draft, mut said)| {
+            let (text, more) = prepare_text(cfg, &draft, &planned)?;
+            said.extend(more);
+            Ok((text, said))
+        }),
+    };
+    let (text, corrections) = match prepared {
         Ok(x) => x,
         Err(e) => {
             refusals.push(format!("cannot prepare the sheet: {e}"));
@@ -886,12 +924,21 @@ pub fn plan_write(
         }
     };
     let mut check = check_text(cfg, base, &text, vault.as_deref(), today, true);
+    if old.is_some() {
+        // The file of this id is the one being replaced.
+        check.problems.retain(|p| p.code != "id_exists");
+    }
     // A claim of `full` is held against the pages of the originals, where
     // the tool can count them (PDFs, photos one page each).
+    let mut paper: Vec<PathBuf> = planned.iter().map(|p| p.from_abs.clone()).collect();
+    if let Some(s) = &old {
+        paper.extend(s.originals.iter().map(|o| root.join(&o.file)));
+        paper.retain(|p| p.is_file());
+    }
     if let Some(read) = check.sheet.as_ref().and_then(|s| s.read.clone())
-        && !planned.is_empty()
+        && !paper.is_empty()
     {
-        let files: Vec<&Path> = planned.iter().map(|p| p.from_abs.as_path()).collect();
+        let files: Vec<&Path> = paper.iter().map(PathBuf::as_path).collect();
         let total = crate::read_check::page_total(&files);
         let pages_seen = check.sheet.as_ref().and_then(|s| s.pages_seen.clone());
         check.problems.extend(crate::read_check::read_problems(
@@ -929,6 +976,7 @@ pub fn plan_write(
         text,
         vault: vault.clone(),
         first_vault: None,
+        corrects: None,
         vault_dir: None,
         sheets_dir: None,
         sheet_abs: None,
@@ -1009,7 +1057,14 @@ pub fn plan_write(
             }
         }
         let sheet_abs = sheets_dir.join(format!("{i}.md"));
-        if std::fs::symlink_metadata(&sheet_abs).is_ok() && !pending.cleared.contains(&sheet_abs) {
+        if old.is_some() {
+            match correct::plan(&root_canon, i, &sheet_abs) {
+                Ok(c) => plan.corrects = Some(c),
+                Err(e) => refusals.push(e),
+            }
+        } else if std::fs::symlink_metadata(&sheet_abs).is_ok()
+            && !pending.cleared.contains(&sheet_abs)
+        {
             taken.push(format!(
                 "{v}/{}/{i}.md already exists; nothing is overwritten - choose another id",
                 cfg.facts.sheets_dir()
@@ -1257,6 +1312,27 @@ fn execute(
             recovered,
         });
     };
+    if let Some(c) = &plan.corrects {
+        correct::replace(cfg, c, sheet_abs, &plan.text, lock).map_err(|error| {
+            WriteError::Failed {
+                step: "correcting the sheet".into(),
+                error,
+                undo_problems: Vec::new(),
+            }
+        })?;
+        return Ok(WriteOutcome {
+            id: plan.check.id.clone().unwrap_or_default(),
+            subject: plan.check.subject.clone().unwrap_or_default(),
+            sheet: plan.check.path.clone().unwrap_or_default(),
+            originals: Vec::new(),
+            corrections: plan.corrections,
+            first_vault: None,
+            corrects: plan.corrects,
+            check: plan.check,
+            warnings: Vec::new(),
+            recovered,
+        });
+    }
     let mut journal: Vec<Undo> = Vec::new();
     let fail = |journal: Vec<Undo>, step: &str, error: String| WriteError::Failed {
         step: step.to_string(),
@@ -1422,6 +1498,7 @@ fn execute(
         originals: plan.originals,
         corrections: plan.corrections,
         first_vault: plan.first_vault,
+        corrects: None,
         check: plan.check,
         warnings,
         recovered,
@@ -1534,8 +1611,13 @@ pub fn write_sheet_checked(
             for o in &out.originals {
                 e = e.path(format!("{} -> {}", o.from, o.to), o.sha256.clone());
             }
+            let corrected = out
+                .corrects
+                .as_ref()
+                .map(|c| format!("; corrected, earlier version {}", c.kept))
+                .unwrap_or_default();
             e.detail(format!(
-                "subject {}; {} conflicts, {} warnings",
+                "subject {}{corrected}; {} conflicts, {} warnings",
                 out.subject,
                 out.check.conflicts.len(),
                 out.warnings.len()

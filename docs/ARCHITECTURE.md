@@ -47,6 +47,7 @@ The tool holds no model provider and no key. A scheduled run without a person is
   <vault>/sheets/<id>.md      (older folders: akten/) fact sheets, originals next to them or referenced
   _europenny/OPEN-ITEMS.md       deadlines and open items across vaults
   _europenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
+  _europenny/replaced/<id>-*.md   earlier versions of sheets corrected before their review
   _europenny/europenny.toml         configuration
   _europenny/folders.json        the folder names, recorded at set-up
   _europenny/europenny.db           derived store, never committed

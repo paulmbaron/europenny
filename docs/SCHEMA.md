@@ -85,6 +85,8 @@ An original is an inbox file, which is moved, or, with the person present, an im
 
 **The receipt.** `sheet_check` (and `europenny intake check`) ends with a receipt for the draft, the vault it is filed into and its originals in order: `r2-`, 8 hex digits of the SHA-256 of the draft, of the vault name and of each original, and 12 of one SHA-256 over all of them. `sheet_write` needs it, in every profile that offers it, and refuses under the write lock, right before filing, when the draft or any original no longer matches, naming which file changed and saying to read it again, or when it is written into another vault than the one checked; `europenny intake write` takes it as `--receipt`, or writes knowingly unchecked with `--unchecked`. The receipt proves that what is filed is what was checked. It does not prove that the session read the file it checked: a file replaced between the session reading it and `sheet_check` hashing it is filed as checked. That gap stays.
 
+### Correcting a sheet
+A sheet that is still `reviewed: false` is corrected by checking and writing it again: the whole sheet, the same `id` and `vault`, no originals and no `source` (or the same). The source and `originals` are carried over, the paper is not touched, the earlier version is kept as `_europenny/replaced/<id>-<hash>.md` and named in the run log, and the sheet counts as filed anew for the digest. `sheet_check` says beforehand that the write corrects. Only in a chat with the person, not on the unattended or read-only server and not on the command line. A reviewed sheet is never overwritten: write a new one with `supersedes`.
 
 ## Integrity rules
 The check compares facts across all sheets that share a `subject`.
