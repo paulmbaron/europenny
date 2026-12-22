@@ -633,7 +633,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         Err(e) => {
             missing.push(format!(
                 "decisions not read ({})",
-                crate::text::short(&e.to_string(), 120)
+                crate::text::short(&e.to_string(), 240)
             ));
             Vec::new()
         }
@@ -671,7 +671,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         Err(e) => {
             missing.push(format!(
                 "chats: the archive was not read ({})",
-                crate::text::short(&e.to_string(), 120)
+                crate::text::short(&e.to_string(), 240)
             ));
             Vec::new()
         }

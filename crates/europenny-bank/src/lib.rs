@@ -81,7 +81,7 @@ pub use csv_import::{
 };
 pub use date::{Date, days_in_month};
 pub use encoding::{Encoding, decode_single_byte};
-pub use error::{BankError, Result};
+pub use error::{BankError, NEWER_VERSION, Result};
 pub use findings::{
     Acknowledgement, DataHorizon, Finding, FindingKind, FindingsConfig, PeriodNote, Severity,
     UNCHECKED_LISTED, UncheckedPayment, UncheckedPeriod, data_horizon, finding_id, findings,

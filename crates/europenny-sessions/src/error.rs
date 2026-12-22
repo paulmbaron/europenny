@@ -30,6 +30,17 @@ impl SessionError {
     pub fn refused(reason: impl Into<String>) -> SessionError {
         SessionError::Refused(vec![reason.into()])
     }
+
+    /// The refusal of a file of the tool that did not parse for the reason
+    /// `why`: written by a newer version when it holds a field this one
+    /// does not know, else `damaged`.
+    pub(crate) fn not_parsed(file: &str, why: &str, damaged: String) -> SessionError {
+        SessionError::refused(if europenny_facts::is_unknown_field(why) {
+            europenny_facts::newer_version(file, why)
+        } else {
+            damaged
+        })
+    }
 }
 
 /// The error of reading `path`.

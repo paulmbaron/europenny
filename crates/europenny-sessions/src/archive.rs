@@ -246,7 +246,8 @@ impl Archive {
 /// stretch whose number does not rise, and any line before the header are
 /// skipped and counted; the same position again with the same words is the
 /// turn read again later (a longer reply) and replaces the line before.
-/// Refused (`Err`): no header, or the header of another session. A pure
+/// Refused (`Err`): no header, the header of another session, or one of a
+/// newer version. A pure
 /// decision on the text.
 pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
     let mut header: Option<(String, Option<String>)> = None;
@@ -265,6 +266,12 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                 cwd,
                 ..
             } => {
+                if header.is_none() && version > ARCHIVE_VERSION {
+                    return Err(format!(
+                        "is not read: {} (archive version {version}, this program knows {ARCHIVE_VERSION})",
+                        europenny_facts::NEWER_VERSION
+                    ));
+                }
                 if header.is_some() || version != ARCHIVE_VERSION {
                     skipped += 1;
                     continue;

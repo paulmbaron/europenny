@@ -383,6 +383,8 @@ pub struct MarkStart {
     /// What the person is told, at the first registered start of a chat on
     /// a data folder europenny was never on before, and never again.
     pub person: Option<String>,
+    /// False when the transcript was refused: `line` says why.
+    pub registered: bool,
 }
 
 /// [`mark`], with the line a starting session is told and whether the
@@ -457,6 +459,7 @@ pub fn mark_start(
         line,
         person,
         made,
+        registered: m.refused.is_none(),
     })
 }
 
@@ -601,7 +604,9 @@ fn queue_path(data_dir: &Path) -> PathBuf {
         .join(QUEUE_NAME)
 }
 
-/// Read the queue; a missing queue is empty.
+/// Read the queue; a missing queue is empty. A line with a field this
+/// version does not know is an error: taken for a damaged one, its chat
+/// would be registered a second time.
 pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
     let mut q = QueueFile::default();
     let Some(text) = read_own_file(&queue_path(data_dir))? else {
@@ -610,6 +615,12 @@ pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<QueueEntry>(line) {
             Ok(e) if session_id_problem(&e.session_id).is_none() => q.entries.push(e),
+            Err(e) if europenny_facts::is_unknown_field(&e.to_string()) => {
+                return Err(SessionError::refused(europenny_facts::newer_version(
+                    QUEUE_FILE,
+                    &e.to_string(),
+                )));
+            }
             _ => q.bad_lines.push(line.to_string()),
         }
     }

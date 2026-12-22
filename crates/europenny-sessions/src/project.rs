@@ -487,7 +487,7 @@ pub fn read_projects(data: &Path) -> Result<Vec<Project>, SessionError> {
     match read_own_file(&path_of(data))? {
         None => Ok(Vec::new()),
         Some(t) => parse_projects(&t).map_err(|e| {
-            SessionError::refused(format!(
+            SessionError::not_parsed(PROJECTS_FILE, &e, format!(
                 "{PROJECTS_FILE} does not have the shape europenny writes ({e}); undo the hand edit or move the file away"
             ))
         }),
@@ -1882,6 +1882,9 @@ pub fn list_projects(data: &Path, all: bool) -> Result<ProjectList, SessionError
 pub fn overview_line(data: &Path) -> Option<String> {
     let ps = match read_projects(data) {
         Ok(ps) => ps,
+        Err(e) if e.to_string().contains(europenny_facts::NEWER_VERSION) => {
+            return Some(format!("projects: {e}"));
+        }
         Err(_) => {
             return Some(format!(
                 "projects: {PROJECTS_FILE} does not parse; projects and project notes are refused until it is fixed (projects says why)"
@@ -1951,7 +1954,7 @@ pub fn project_card_cached(
     let pick = |f: &dyn Fn(&Record) -> bool| -> Vec<Record> {
         records.iter().filter(|r| f(r)).cloned().collect()
     };
-    let (notes, _) = read_notes(data);
+    let (notes, _) = read_notes(data)?;
     let mut mine: Vec<_> = notes
         .iter()
         .filter(|n| n.log.iter().any(|l| l.area == area))

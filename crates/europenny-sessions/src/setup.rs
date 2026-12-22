@@ -217,8 +217,12 @@ pub fn parse_learned_roots(bytes: &[u8]) -> Result<Vec<LearnedRoot>, String> {
 /// [`parse_learned_roots`], with the history of earlier roots (entries of
 /// it that are not transcript roots are left out of it).
 fn parse_roots_file(bytes: &[u8]) -> Result<RootsFile, String> {
-    let mut f: RootsFile = serde_json::from_slice(bytes)
-        .map_err(|_| format!("{LEARNED_ROOT_FILE} is not a list of transcript roots"))?;
+    let mut f: RootsFile = serde_json::from_slice(bytes).map_err(|e| match e.to_string() {
+        why if europenny_facts::is_unknown_field(&why) => {
+            europenny_facts::newer_version(LEARNED_ROOT_FILE, &why)
+        }
+        _ => format!("{LEARNED_ROOT_FILE} is not a list of transcript roots"),
+    })?;
     if f.roots.len() > MAX_LEARNED_ROOTS {
         return Err(format!(
             "{LEARNED_ROOT_FILE} names more than {MAX_LEARNED_ROOTS} roots"
@@ -493,6 +497,13 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
         Ok(None) => (Ok(RootsFile::default()), Vec::new()),
         Ok(Some(b)) => match parse_roots_file(&b) {
             Ok(f) => (Ok(f), Vec::new()),
+            // A newer version's file is whole: it is left as it is.
+            Err(why) if why.contains(europenny_facts::NEWER_VERSION) => {
+                return HookRoots {
+                    roots: Err(why),
+                    note,
+                };
+            }
             Err(why) => (Err(RootsProblem::Damaged(why)), salvage_roots(&b)),
         },
         Err(p) => (Err(p), Vec::new()),
