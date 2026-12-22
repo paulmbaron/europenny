@@ -9,12 +9,17 @@ use crate::archive::{ChatCache, ChatMessage, Sums, archived_chats_cached};
 use crate::disk::Disk;
 use crate::recent::{
     ChatWork, LIVE_BYTES, Reach, RecentRequest, RecentWork, Skip, chat_work_within, normal_path,
-    recent_work, recent_work_on,
+    recent_work_on,
 };
 use crate::transcript::{MAX_TURN_FILES, MAX_TURN_NAMED, read_transcript};
 use crate::{State, mark_start, queue_view, read_archive, read_queue, sweep};
 
 const NOW: &str = "2026-12-20T12:00:00.000Z";
+
+/// With so much time for the disk that no load of the machine shows.
+fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentWork {
+    crate::recent::recent_work(work, skip, req, Duration::from_secs(120))
+}
 
 fn typed(text: &str, ts: &str, cwd: &str) -> String {
     json!({"type": "user", "timestamp": ts, "isSidechain": false, "cwd": cwd,
@@ -342,36 +347,68 @@ fn a_chat_before_its_transcript_is_neither_gone_nor_unread() {
 }
 
 #[test]
-fn a_chat_that_ended_or_is_a_day_old_without_a_transcript_is_gone() {
+fn what_the_disk_did_not_say_in_time_is_not_gone() {
+    let w = World::new();
+    let cwd = w.path("work");
+    let lines: Vec<String> = ["a/plan.md", "b/plan.md", "c/plan.csv"]
+        .iter()
+        .enumerate()
+        .map(|(i, f)| {
+            let ts = format!("2026-12-20T1{i}:00:00Z");
+            typed("Go on.", &ts, &cwd) + "\n" + &write(&w.file(&format!("work/{f}")), &ts, &cwd)
+        })
+        .collect();
+    w.chat("a", &lines);
+    sweep_registers(&w, "a");
+    let work = w.work();
+    for words in ["", "plan"] {
+        let r = recent_work(&work, &Skip::default(), &ask(words));
+        let late = crate::recent::recent_work(&work, &Skip::default(), &ask(words), Duration::ZERO);
+        assert_eq!(paths(&r).len(), 3);
+        assert_eq!(paths(&late), paths(&r));
+        assert!(r.places.iter().all(|p| p.exists == Some(true)));
+        let mut files = late.places.iter().flat_map(|p| &p.files);
+        assert!(files.all(|f| f.exists.is_none()));
+        let text = late.render_text();
+        assert!(text.contains("[not checked]") && !text.contains("no longer there"));
+    }
+}
+
+#[test]
+fn only_a_compacted_chat_without_a_transcript_is_gone() {
     let w = World::new();
     let now = crate::now_text();
     hook(&w, "ended", "SessionStart", &now);
     hook(&w, "ended", "SessionEnd", &now);
+    // What comes after the compaction does not take the proof back.
     hook(&w, "compacted", "PreCompact", &now);
+    hook(&w, "compacted", "SessionEnd", &now);
     hook(&w, "old", "SessionStart", "2026-01-01T00:00:00.000Z");
+    hook(&w, "old", "SessionEnd", "2026-01-01T00:01:00.000Z");
     hook(&w, "new", "SessionStart", &now);
     // Folded in memory, stored by a sweep, and stable after it.
-    for _ in 0..3 {
+    for i in 0..3 {
         let v = queue_view(&w.data()).unwrap();
-        let mut gone: Vec<&str> = v.gone().iter().map(|e| e.session_id.as_str()).collect();
-        gone.sort_unstable();
-        assert_eq!(gone, ["compacted", "ended", "old"]);
-        assert_eq!((v.unread().len(), v.not_started()), (0, 1));
-        assert_eq!(crate::coverage(&w.data()).unwrap().gone_unread % 3, 0);
+        let gone: Vec<&str> = v.gone().iter().map(|e| e.session_id.as_str()).collect();
+        assert_eq!(gone, ["compacted"]);
+        assert_eq!((v.unread().len(), v.not_started()), (0, 2));
+        // Opened and closed a day ago: no longer listed.
+        assert!(v.find("old").is_none());
+        let c = crate::coverage(&w.data()).unwrap();
+        assert_eq!((c.gone_unread, c.unread), (usize::from(i > 0), 0));
         sweep(&w.data(), &now, false).unwrap();
     }
     let r = w.find("").render_text();
     assert!(
-        r.contains("3 chats deleted before they were archived, 1 chats registered"),
+        r.contains("1 chats deleted before they were archived, 2 chats registered"),
         "{r}"
     );
-    // One that goes on after all is an ordinary chat.
-    w.chat(
-        "ended",
-        &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")],
-    );
+    // Those that go on after all are ordinary chats.
+    for id in ["ended", "old"] {
+        w.chat(id, &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")]);
+    }
     let v = queue_view(&w.data()).unwrap();
-    assert_eq!((v.gone().len(), v.unread().len()), (2, 1));
+    assert_eq!((v.gone().len(), v.unread().len()), (1, 2));
 }
 
 #[test]
@@ -512,7 +549,7 @@ fn paths_in_one_form() {
         ],
         ..ChatWork::default()
     };
-    let mut disk = Disk::with_probe(|_| false);
+    let mut disk = Disk::with(std::time::Duration::ZERO, |_| None);
     let r = recent_work_on(&work, &Skip::default(), &ask("a.md"), &mut disk);
     let mut found = paths(&r);
     found.sort();
@@ -945,7 +982,7 @@ fn what_lies_beyond_the_listed_places_is_counted_and_not_asked_for() {
         limit: 3,
         ..ask("x.md")
     };
-    let mut disk = Disk::with_probe(|_| false);
+    let mut disk = Disk::with(std::time::Duration::ZERO, |_| None);
     let r = recent_work_on(&work, &Skip::default(), &few, &mut disk);
     assert_eq!((r.places.len(), r.places_total), (3, 50));
     assert!(r.render_text().starts_with("50 places, showing 3\n"));

@@ -468,7 +468,7 @@ impl DueDeadline {
 /// All parsed sheets of a data folder plus the problems found while loading.
 #[derive(Debug, Clone)]
 pub struct FactBase {
-    sheets: Vec<Sheet>,
+    pub(crate) sheets: Vec<Sheet>,
     load_issues: Vec<Finding>,
     deadline_risks: Vec<DeadlineRisk>,
     sheets_dir: String,
@@ -476,6 +476,8 @@ pub struct FactBase {
     vocab: Vocabulary,
     /// Why the data folder's vocabulary file could not be used (an error finding).
     vocab_issue: Option<Finding>,
+    /// What `with_settled` closed.
+    pub(crate) closed: Vec<crate::Closed>,
 }
 
 /// The standard vocabulary, or an empty one if the embedded packs were broken
@@ -597,6 +599,7 @@ impl FactBase {
             data_dir: Some(data_dir.to_path_buf()),
             vocab,
             vocab_issue,
+            closed: Vec::new(),
         })
     }
 
@@ -611,6 +614,7 @@ impl FactBase {
             data_dir: None,
             vocab: standard_vocab(),
             vocab_issue: None,
+            closed: Vec::new(),
         }
     }
 

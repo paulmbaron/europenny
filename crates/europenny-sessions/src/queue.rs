@@ -912,11 +912,13 @@ fn fold(entries: &mut Vec<QueueEntry>, marks: &[(String, SpoolMark)]) -> usize {
             e.reason = Some(r.clone());
             changed += 1;
         }
-        // A hook of a running chat takes it back.
+        // A compaction proves that something was typed; a chat that only
+        // began, or ended too, may hold nothing.
         if e.stamp.is_none() && matches!(e.state, State::New | State::Gone) {
-            let ended = matches!(m.event.as_deref(), Some("SessionEnd" | "PreCompact"));
-            e.state = if ended { State::Gone } else { State::New };
-            e.reason = ended.then(|| ENDED_UNSEEN.to_string());
+            let compacted = m.event.as_deref() == Some("PreCompact")
+                || e.reason.as_deref() == Some(COMPACTED_UNSEEN);
+            e.state = if compacted { State::Gone } else { State::New };
+            e.reason = compacted.then(|| COMPACTED_UNSEEN.to_string());
         }
     }
     changed
@@ -969,7 +971,7 @@ impl QueueView {
 
     /// Chats registered at their start that have not written a transcript:
     /// running with nothing typed yet, or closed that way. Neither unread
-    /// nor gone.
+    /// nor gone, and after a day not among the entries any more.
     pub fn not_started(&self) -> usize {
         self.entries.iter().filter(|e| not_started(e)).count()
     }
@@ -1242,27 +1244,31 @@ pub fn register_from_roots(
     Ok(l.queue.entries.into_iter().find(|e| e.session_id == id))
 }
 
-/// True for a chat a hook registered in the last day whose transcript
-/// nobody has seen yet: the client writes the file only with the first
+/// True for a chat a hook registered whose transcript nobody has seen yet: the client writes the file only with the first
 /// message, after the SessionStart hook ran.
 pub fn not_started(e: &QueueEntry) -> bool {
     e.state == State::New && e.stamp.is_none()
 }
 
-/// Why a chat is gone that a hook reported at its end, or as compacted,
-/// without a transcript.
-const ENDED_UNSEEN: &str = "it ended or was compacted, and no transcript is at its path";
-/// Why a chat is gone that has shown no transcript for a day.
-const NEVER_SEEN: &str = "no transcript appeared at its path within a day";
+/// A chat that has not started within a day of its last hook: a window opened
+/// and closed. No view lists it.
+fn never_started(e: &QueueEntry, now: &str) -> bool {
+    let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    not_started(e)
+        && time(now)
+            .zip(time(&e.last_marked))
+            .is_some_and(|(n, m)| n - m > chrono::TimeDelta::days(1))
+}
+
+/// Why a chat is gone that a hook reported as compacted, without a
+/// transcript.
+const COMPACTED_UNSEEN: &str = "it was compacted, and no transcript is at its path";
 
 /// Look again at the chats whose transcript was never seen: one that is
 /// there now is an ordinary new chat. Any other has not started, and is gone
-/// when a hook reported its end or a day has passed since the last hook. An
-/// entry an earlier version called gone too soon is set right. In memory; a
-/// sweep stores it.
-fn look_for_unseen(entries: &mut [QueueEntry], now: &str) {
-    let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
-    let day = chrono::TimeDelta::days(1);
+/// only when a hook reported a compaction. An entry an earlier version called
+/// gone too soon is set right. In memory; a sweep stores it.
+fn look_for_unseen(entries: &mut [QueueEntry]) {
     for e in entries {
         if e.stamp.is_some()
             || !matches!(e.state, State::New | State::Gone)
@@ -1270,18 +1276,15 @@ fn look_for_unseen(entries: &mut [QueueEntry], now: &str) {
         {
             continue;
         }
-        let ended = e.reason.as_deref() == Some(ENDED_UNSEEN);
-        let old = time(now)
-            .zip(time(&e.last_marked))
-            .is_some_and(|(n, m)| n - m > day);
+        let compacted = e.reason.as_deref() == Some(COMPACTED_UNSEEN);
         (e.state, e.reason) = (State::New, None);
         if let Some(s) = stat(Path::new(&e.transcript)) {
             e.size = Some(s.size);
             e.modified = s.modified;
             e.stamp = Some(s.stamp);
-        } else if ended || old {
+        } else if compacted {
             e.state = State::Gone;
-            e.reason = Some(if ended { ENDED_UNSEEN } else { NEVER_SEEN }.to_string());
+            e.reason = Some(COMPACTED_UNSEEN.to_string());
         }
     }
 }
@@ -1477,7 +1480,7 @@ pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
         )));
     }
     let mut q = read_queue(data_dir)?;
-    look_for_unseen(&mut q.entries, &now_text());
+    look_for_unseen(&mut q.entries);
     let roots = sessions_config(data_dir).map_or(0, |c| c.all_roots().len());
     let view = QueueView {
         pending_marks: spool_waiting(data_dir),
@@ -1502,7 +1505,11 @@ fn open_view(data_dir: &Path, entries: Vec<QueueEntry>) -> QueueView {
     let cfg = sessions_config(data_dir).map_err(|e| e.to_string());
     let cfg = cfg.as_ref().map_err(String::as_str);
     let mut v = QueueView::default();
+    let now = now_text();
     for e in entries {
+        if never_started(&e, &now) {
+            continue;
+        }
         match closed(cfg, &e.transcript) {
             Some(why) => v.closed.push((e, why)),
             None => v.entries.push(e),
@@ -1540,7 +1547,7 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     let mut entries = q.entries;
     fold(&mut entries, &spool.marks);
     follow_packing(&mut entries);
-    look_for_unseen(&mut entries, &now_text());
+    look_for_unseen(&mut entries);
     Ok(QueueView {
         pending_marks: spool.marks.len(),
         bad_lines: q.bad_lines.len(),
@@ -2538,7 +2545,7 @@ pub fn sweep_with(
         rep.warnings
             .push(format!("{n} registered chat(s) are not read yet: {why}"));
     }
-    look_for_unseen(&mut l.queue.entries, now);
+    look_for_unseen(&mut l.queue.entries);
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     let mut pre_reads = std::collections::HashMap::new();

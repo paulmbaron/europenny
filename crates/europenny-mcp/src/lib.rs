@@ -39,6 +39,9 @@ mod rank;
 mod search;
 mod server;
 mod sessions;
+mod settled;
+#[cfg(test)]
+mod settled_tests;
 #[cfg(test)]
 mod stranger_tests;
 mod text;
@@ -57,7 +60,7 @@ pub use brief::{
     stored_brief_problem, stored_brief_text, unsafe_char,
 };
 pub use context::{
-    BankCache, Ctx, DEFAULT_RUN_LIMIT, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
+    BankCache, Ctx, DEFAULT_RUN_LIMIT, Facts, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
     ToolProfile,
 };
 pub use error::McpError;

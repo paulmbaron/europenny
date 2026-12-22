@@ -121,12 +121,29 @@ impl IndexCache {
 
 /// The loaded sheets with what a search asks of them, worked out once.
 #[derive(Debug)]
-pub(crate) struct Facts {
+pub struct Facts {
     base: FactBase,
     states: OnceLock<crate::search::FactStates>,
 }
 
+/// The sheets as read, and with the deadlines closed that were settled when
+/// last asked.
+#[derive(Debug)]
+struct KeptFacts {
+    /// [`facts_fingerprint`].
+    key: String,
+    read: Arc<Facts>,
+    settled: Option<(Settled, Arc<IndexBase>, Arc<Facts>)>,
+}
+
+type Settled = Vec<(europenny_facts::DeadlineRef, String)>;
+
 impl Facts {
+    fn of(base: FactBase) -> Arc<Facts> {
+        let states = OnceLock::new();
+        Arc::new(Facts { base, states })
+    }
+
     /// Which values are current, and why the others are not.
     pub(crate) fn states(&self) -> &crate::search::FactStates {
         self.states
@@ -188,8 +205,7 @@ pub struct ServerRun {
     sheet_writes: AtomicUsize,
     index_writes: AtomicUsize,
     index: IndexCache,
-    /// The sheets, keyed on [`facts_fingerprint`].
-    facts: Mutex<Option<(String, Arc<Facts>)>>,
+    facts: Mutex<Option<KeptFacts>>,
     /// The report-only coverage, keyed on `coverage_fingerprint`.
     coverage: Mutex<Option<(String, Arc<IndexTodo>)>>,
     /// Archive files read for search, kept for the run.
@@ -692,21 +708,45 @@ impl Ctx<'_> {
             .get_or_load(&self.settings.data_dir, &self.settings.config())
     }
 
-    /// The sheets, from the run's cache while no sheet changed.
-    pub(crate) fn facts(&self) -> Result<Arc<Facts>, String> {
+    /// The fact sheets, with every deadline read as done that the person's
+    /// words or a booking settle. What cannot be read for that closes
+    /// nothing: the deadline stays open. The sheets are read again only when
+    /// one changed; what is settled is asked at each call.
+    pub fn facts(&self) -> Result<Arc<Facts>, String> {
         let (data, cfg) = (&self.settings.data_dir, self.settings.config());
         let key = facts_fingerprint(data, &cfg);
         let mut slot = lock(&self.run.facts);
-        if let Some((k, facts)) = slot.as_ref()
-            && *k == key
+        let kept = match slot.take().filter(|k| k.key == key) {
+            Some(k) => k,
+            None => KeptFacts {
+                key,
+                read: Facts::of(
+                    FactBase::load(data, &cfg)
+                        .map_err(|e| format!("cannot read the fact sheets: {e}"))?,
+                ),
+                settled: None,
+            },
+        };
+        let kept = slot.insert(kept);
+        let mut said = europenny_sessions::settled_deadlines(data).unwrap_or_default();
+        said.extend(crate::settled::payments(self, &kept.read).booked);
+        if said.is_empty() {
+            return Ok(Arc::clone(&kept.read));
+        }
+        let index = self.index().unwrap_or_default();
+        if let Some((s, i, facts)) = &kept.settled
+            && *s == said
+            && Arc::ptr_eq(i, &index)
         {
             return Ok(Arc::clone(facts));
         }
-        let base =
-            FactBase::load(data, &cfg).map_err(|e| format!("cannot read the fact sheets: {e}"))?;
-        let states = OnceLock::new();
-        let facts = Arc::new(Facts { base, states });
-        *slot = Some((key, Arc::clone(&facts)));
+        let base = kept
+            .read
+            .base
+            .clone()
+            .with_settled(Arc::clone(&index), &said);
+        let facts = Facts::of(base);
+        kept.settled = Some((said, index, Arc::clone(&facts)));
         Ok(facts)
     }
 

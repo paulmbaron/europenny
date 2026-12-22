@@ -5,9 +5,9 @@
 use std::fmt::Write as _;
 
 use europenny_sessions::{
-    By, Client, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest,
-    RecentWork, ResolutionDraft, SetAction, Skip, WorkPlace, archived_work, confirm, coverage,
-    decision_summary, list_decisions_cached, list_projects, normal_path, note_session,
+    By, Client, DISK_TIME, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet,
+    RecentRequest, RecentWork, ResolutionDraft, SetAction, Skip, WorkPlace, archived_work, confirm,
+    coverage, decision_summary, list_decisions_cached, list_projects, normal_path, note_session,
     project_card_cached, queue_view, recent_work, session_digest, session_guide, sessions_config,
     set_project,
 };
@@ -18,6 +18,13 @@ use crate::context::{Ctx, ToolProfile};
 use crate::text::one_line;
 use crate::tools::{Format, MAX_ARG_CHARS, ToolDef, format_of, schema, to_json};
 
+/// How long an answer waits for the disk: in tests so long that no load of
+/// the machine shows.
+const DISK: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(120)
+} else {
+    DISK_TIME
+};
 /// Most sessions `session_queue` lists by default.
 const DEFAULT_QUEUE_LIMIT: usize = 30;
 /// Most sessions `session_queue` lists at all.
@@ -65,7 +72,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "session_note",
-            description: "Store what one read session holds: resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
+            description: "Store what one read session holds: resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "maxLength": 100, "description": "The session read."},
@@ -103,7 +110,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "key": {"type": "string", "maxLength": 120, "description": "For a fact: the fact key."},
                             "value": {"type": ["string", "integer", "boolean"], "description": "For a fact: the value; a decimal as text, for example \"512.40\"."},
                             "unit": {"type": "string", "maxLength": 20, "description": "For a fact: the unit, for example EUR."},
-                            "replaces": {"type": "string", "maxLength": 20, "description": "The id of a record of the same area this one replaces whatever its topic (from current topics in the digest)."}
+                            "replaces": {"type": "string", "maxLength": 20, "description": "The id of a record of the same area this one replaces whatever its topic (from current topics in the digest)."},
+                            "settles": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}, "description": "The open deadlines the quote says are paid, cancelled or done, each as \"<sheet id or indexed file> | <YYYY-MM-DD>\", with \" | <its words>\" when the paper has several on that date; the sheet id or file alone for all of its deadlines. One quote may settle several. Only what the person's words mean; an unknown or ambiguous one is refused with the open ones."}
                         }
                     }},
                     "log": {"type": "array", "maxItems": 20, "items": {
@@ -244,7 +252,7 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
             limit,
             by_path_only: false,
         };
-        recent_work(&work, &skip, &req)
+        recent_work(&work, &skip, &req, DISK)
     };
     let wordings = crate::search::wordings(&a.query, &a.queries)?;
     let mut all: Vec<RecentWork> = wordings.iter().map(|w| find(w)).collect();
@@ -785,6 +793,12 @@ pub(crate) struct ChatData {
 }
 
 impl ChatData {
+    /// Where files of chats are found that no sweep has read yet.
+    pub(crate) fn not_swept(&self) -> Option<String> {
+        let chats = self.queue.as_ref().is_some_and(|v| !v.entries.is_empty());
+        chats.then(|| "files of chats since the last sweep: ask recent_work".to_string())
+    }
+
     /// Reads only; in every profile.
     pub(crate) fn load(ctx: &Ctx<'_>) -> ChatData {
         let data = &ctx.settings.data_dir;
@@ -838,9 +852,6 @@ impl ChatData {
             missing.push("chats: not archived ([sessions] archive = false)".to_string());
         }
         if let Some(v) = &queue {
-            if !v.entries.is_empty() {
-                missing.push("files of chats since the last sweep: ask recent_work".to_string());
-            }
             let cov = v.coverage(cfg.map_or(0, |c| c.all_roots().len()));
             if cov.unread + cov.partly_read > 0 {
                 missing.push(format!(
@@ -908,7 +919,7 @@ impl ChatData {
                 by_path_only: true,
                 ..RecentRequest::default()
             };
-            work = recent_work(&turns, &skipped(&turns.client), &req).places;
+            work = recent_work(&turns, &skipped(&turns.client), &req, DISK).places;
         }
         ChatSearch {
             decisions,
@@ -1104,6 +1115,7 @@ mod tests {
             r.text
         );
         assert!(r.text.contains(&format!("where: {folder}")), "{}", r.text);
+        assert!(!r.text.contains("ask recent_work"), "{}", r.text);
         let r = call(
             &s,
             "search",

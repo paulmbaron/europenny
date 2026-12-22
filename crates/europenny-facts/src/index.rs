@@ -846,7 +846,7 @@ pub struct EntryFile {
 /// is still listed in [`IndexBase::files`] and has a finding.
 #[derive(Debug, Clone, Default)]
 pub struct IndexBase {
-    entries: Vec<Entry>,
+    pub(crate) entries: Vec<Entry>,
     by_path: BTreeMap<String, usize>,
     files: Vec<EntryFile>,
     issues: Vec<Finding>,

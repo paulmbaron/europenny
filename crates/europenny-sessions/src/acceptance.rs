@@ -3767,3 +3767,67 @@ fn a_rejected_record_asks_for_nothing() {
     confirm(&w.data, &w.records()[0].id, false, NOW).unwrap();
     assert!(!w.asks(), "{}", w.shown().0);
 }
+
+/// "Paid" names the deadline it settles: kept in the fields every program
+/// knows, added to a record of the same words that lacked it, ended by a
+/// later statement.
+#[test]
+fn what_a_statement_settles_is_kept_with_the_record() {
+    let w = World::new();
+    let sheet = w
+        .data
+        .join("auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md");
+    let text = std::fs::read_to_string(&sheet).unwrap();
+    let due = "deadlines:\n  - {date: 2026-12-01, what: First rate due}\n---\nConfirmation.";
+    std::fs::write(&sheet, text.replace("---\nConfirmation.", due)).unwrap();
+    let paper = "2026-03-20-beispiel-leasing-bestaetigung";
+    let say = |id: &str, quote: &str, at: &str, reread: bool, more: serde_json::Value| {
+        let p = w.transcript(id, &[typed(quote, at)]);
+        w.mark(id, &p);
+        let mut r = json!({"area": "auto", "kind": "decision", "topic": "first-rate",
+            "text": "The first rate.", "quote": quote, "position": 1});
+        for (k, v) in more.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        w.note(json!({"session": id, "stamp": w.stamp(id), "reread": reread, "resolutions": [r]}))
+    };
+    let quote = "The first lease rate is paid.";
+    say("s-paid", quote, &day(10, 9), false, json!({})).unwrap();
+    assert!(settled_deadlines(&w.data).unwrap().is_empty());
+    let settles = json!({"settles": [paper]});
+    say("s-paid", quote, &day(10, 9), true, settles.clone()).unwrap();
+    let now = settled_deadlines(&w.data).unwrap();
+    assert_eq!(
+        now[0].0.to_string(),
+        format!("{paper} | 2026-12-01 | First rate due")
+    );
+    assert!(now[0].1.contains(quote) && now[0].1.contains("2026-12-10, chat s-paid"));
+    assert_eq!(w.records().len(), 1);
+    let file = std::fs::read_to_string(w.data.join(DECISIONS_FILE)).unwrap();
+    assert!(file.contains("- key: \"settles\"\n- value: \"2026-03-20-"));
+    // Not beside a fact's fields, and never by a name that fits nothing.
+    let both = json!({"settles": [paper], "kind": "fact", "subject": "lease-4711", "key": "x"});
+    for (more, why) in [
+        (both, "settles goes without subject"),
+        (
+            json!({"settles": ["2026"]}),
+            "no open deadline of such a sheet",
+        ),
+    ] {
+        let e = say(
+            "s-no",
+            "The second rate is paid too.",
+            &day(11, 9),
+            false,
+            more,
+        );
+        assert!(e.unwrap_err().to_string().contains(why), "{why}");
+    }
+    let back = "No, that rate was sent back, it is open.";
+    let out = say("s-back", back, &day(12, 9), false, json!({})).unwrap();
+    assert!(
+        out.warnings.iter().any(|x| x.starts_with("open again: ")),
+        "{out:?}"
+    );
+    assert!(settled_deadlines(&w.data).unwrap().is_empty());
+}

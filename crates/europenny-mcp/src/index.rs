@@ -111,9 +111,10 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
             }
         }
     };
-    // An entry whose file has been filed gives way to its sheet.
+    // An entry whose file has been filed gives way to its sheet, and what is
+    // settled is closed here too.
     let index = match &facts {
-        Ok(fb) => index.with_filed(fb),
+        Ok(fb) => index.with_filed(fb).with_closed(fb.closed()),
         Err(_) => index,
     };
     IndexView {
