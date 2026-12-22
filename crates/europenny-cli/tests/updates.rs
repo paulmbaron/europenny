@@ -178,10 +178,21 @@ fn a_newer_plugin_is_told_again_after_two_weeks() {
             .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
     };
     assert_eq!(&w.read(told)[..10], &ago(0)[..10]);
+    // A file without a time counts from when it was written.
     for quiet in [ago(13), ago(-30), String::new(), "x".into()] {
         w.write(told, &quiet);
         assert_eq!(text(&w.start(&new).stdout), plain, "{quiet}");
     }
+    w.write(told, "");
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(15 * 24 * 3600);
+    let file = std::fs::File::options()
+        .write(true)
+        .open(w.data.join(told))
+        .unwrap();
+    file.set_modified(old).unwrap();
+    drop(file);
+    assert_eq!(hint(&w.start(&new)).unwrap().0, person);
+    std::fs::remove_file(w.data.join("_europenny/sessions/update-reminded-99.0.0")).unwrap();
     w.write(told, &ago(15));
     assert_eq!(hint(&w.start(&new)).unwrap().0, person);
     assert_eq!(text(&w.start(&new).stdout), plain);
@@ -381,7 +392,25 @@ fn files_of_a_newer_version_are_refused_in_plain_words() {
             .replace("- stamp:", "- later: 1\n- stamp:"),
     );
     refuses(&w, &["session", "note", "-"], &draft, field);
+    // A block this version does not know, there and in the chat's own note.
+    let block = "\n## later thing\n- area: \"general\"\n";
+    w.write(other, &(own.replace("\"s-1\"", "\"s-2\"") + block));
+    refuses(
+        &w,
+        &["session", "note", "-"],
+        &draft,
+        "unknown block `later",
+    );
     std::fs::remove_file(w.data.join(other)).unwrap();
+    let rel = "_europenny/sessions/notes/s-1.md";
+    w.write(rel, &format!("{own}{block}"));
+    refuses(
+        &w,
+        &["session", "note", "-"],
+        &draft,
+        "unknown block `later",
+    );
+    w.write(rel, &own);
 
     let queue = "_europenny/sessions/queue.jsonl";
     let lines = w.read(queue);
@@ -408,39 +437,150 @@ fn files_of_a_newer_version_are_refused_in_plain_words() {
     refuses(&w, &["session", "digest", "s-1"], "", "unknown variant");
 }
 
+/// The list is left as it is, the chat is registered all the same: from a
+/// folder the list names, and from one only the newer version could add.
 #[test]
 fn learned_folders_of_a_newer_version_are_not_set_aside() {
-    let w = World::used();
     let rel = "_europenny/sessions/transcript-root.json";
+    let field = |good: &str| good.replacen('{', "{\"later\": 1,", 1);
+    let many = |good: &str| {
+        let mut v: Value = serde_json::from_str(good).unwrap();
+        let roots = v["roots"].as_array_mut().unwrap();
+        for i in 0..8 {
+            let mut r = roots[0].clone();
+            let root = r["root"].as_str().unwrap().replace("projects", "other");
+            r["root"] = format!("{root}{i}/projects").into();
+            roots.push(r);
+        }
+        v.to_string()
+    };
+    let elsewhere = |good: &str| field(good).replace("projects", "other/projects");
+    type Newer<'a> = &'a dyn Fn(&str) -> String;
+    let cases: [(Newer, &str); 3] = [
+        (&field, "unknown field `later`"),
+        (&many, "more than 8"),
+        (&elsewhere, "unknown field `later`"),
+    ];
+    for (newer, detail) in cases {
+        let w = World::used();
+        let newer = newer(&w.read(rel));
+        w.write(rel, &newer);
+        let at = w.spool();
+        let line = text(&w.start(&[]).stdout);
+        assert!(!line.contains("is not registered"), "{line}");
+        assert!(line.contains(NEWER) && line.contains(detail), "{line}");
+        assert!(!line.contains("remove"), "{line}");
+        assert_eq!(w.spool(), at + 1);
+        // What is read of the chat waits for the newer version.
+        run(&["session", "sweep", "--data", w.data()], "", false);
+        let out = run(&["session", "digest", "s-1", "--data", w.data()], "", false);
+        let said = text(&out.stdout) + &text(&out.stderr);
+        assert!(said.contains(NEWER), "{said}");
+        assert!(!said.contains("or name the transcripts folder"), "{said}");
+        assert_eq!(w.read(rel), newer);
+        let aside = |p: &&PathBuf| p.to_string_lossy().contains("set-aside");
+        assert_eq!(w.files().keys().filter(aside).count(), 0);
+    }
+}
+
+/// The names of the folders: a record of a newer version is left as it is.
+/// With both names in the settings everything works; without, the refusal
+/// does not send the person to the plugin's settings.
+#[test]
+fn a_folder_record_of_a_newer_version() {
+    let (w, draft) = noted();
+    let rel = "_europenny/folders.json";
     let newer = w.read(rel).replacen('{', "{\"later\": 1,", 1);
     w.write(rel, &newer);
+    let line = text(&w.start(&[]).stdout);
+    assert!(!line.contains("is not registered"), "{line}");
+    let sweep = run(&["session", "sweep", "--data", w.data()], "", false);
+    assert_eq!(sweep.status.code(), Some(0), "{}", text(&sweep.stderr));
+    let out = note(&w, &draft);
+    assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+    assert_eq!(w.read(rel), newer);
+    w.write("_europenny/europenny.toml", "");
     let line = text(&w.start(&[]).stdout);
     assert!(
         line.contains("is not registered") && line.contains(NEWER),
         "{line}"
     );
-    assert!(!line.contains("remove"), "{line}");
+    assert!(!line.contains("set the data folder"), "{line}");
     assert_eq!(w.read(rel), newer);
-    let aside = w
-        .files()
-        .keys()
-        .filter(|p| p.to_string_lossy().contains("set-aside"))
-        .count();
-    assert_eq!(aside, 0);
+}
+
+/// A chat the newer version archived, cut by its newer rules: the older one
+/// reads and notes the chat, and leaves the archive and what the queue says
+/// of it alone.
+#[test]
+fn an_archive_cut_by_newer_rules_is_not_added_to() {
+    let raw = "_europenny/sessions/raw/s-1.jsonl";
+    let queue = "_europenny/sessions/queue.jsonl";
+    let newer = |t: &str, key: &str| {
+        let own = format!("\"{key}\":{}", europenny_sessions::PARSER_VERSION);
+        assert!(t.contains(&own), "{t}");
+        t.replace(&own, &format!("\"{key}\":99"))
+    };
+    for (in_raw, in_queue) in [(true, true), (true, false), (false, true)] {
+        let (w, _) = noted();
+        if in_raw {
+            w.write(raw, &newer(&w.read(raw), "parser"));
+        }
+        if in_queue {
+            w.write(queue, &newer(&w.read(queue), "archived_parser"));
+        }
+        let kept = w.read(raw);
+        let archived = |w: &World| {
+            let v: Value = serde_json::from_str(w.read(queue).lines().next().unwrap()).unwrap();
+            ["archived", "archived_parser", "archived_position"].map(|k| v[k].clone())
+        };
+        let entry = archived(&w);
+        let quote = "Wir behalten die Garage.";
+        let chat = std::fs::read_to_string(&w.chat).unwrap();
+        std::fs::write(&w.chat, chat + &typed(quote)).unwrap();
+        for _ in 0..2 {
+            let sweep = run(&["session", "sweep", "--data", w.data()], "", false);
+            let said = text(&sweep.stdout);
+            assert_eq!(sweep.status.code(), Some(0), "{}", text(&sweep.stderr));
+            assert!(!said.contains("archive:"), "{said}");
+        }
+        let out = note(&w, &draft(&w, "garage", quote, 3));
+        assert_eq!(out.status.code(), Some(0), "{}", text(&out.stderr));
+        assert!(!text(&out.stdout).contains("not archived"));
+        assert_eq!(w.read(raw), kept, "{in_raw} {in_queue}");
+        assert_eq!(archived(&w), entry, "{in_raw} {in_queue}");
+    }
+}
+
+/// A setting this version does not know does not lose the registration.
+#[test]
+fn an_unknown_setting_keeps_the_chat_registered() {
+    let w = World::used();
+    let rel = "_europenny/europenny.toml";
+    let toml = w.read(rel);
+    let older = "or this europenny is older than the setting";
+    w.write(rel, &format!("{toml}\n[sessions]\nlater = 1\n"));
+    let at = w.spool();
+    let line = text(&w.start(&[]).stdout);
+    assert!(!line.contains("is not registered"), "{line}");
+    assert!(line.contains("`later`") && line.contains(older), "{line}");
+    assert_eq!(w.spool(), at + 1);
+    let sweep = run(&["session", "sweep", "--data", w.data()], "", false);
+    let err = text(&sweep.stderr);
+    assert!(err.contains(older), "{err}");
+    // The rest still counts, and other mistakes are mistakes.
+    for bad in ["later = 1\nroots = [\"/elsewhere/projects\"]", "roots = 5"] {
+        w.write(rel, &format!("{toml}\n[sessions]\n{bad}\n"));
+        let line = text(&w.start(&[]).stdout);
+        assert!(line.contains("is not registered"), "{line}");
+    }
+    assert!(!text(&w.start(&[]).stdout).contains(older));
 }
 
 #[test]
 fn a_bank_store_and_a_profile_of_a_newer_version() {
     let w = World::used();
-    let db = w.data.join("_europenny/europenny.db");
-    europenny_bank::Store::create_at_version(&db, europenny_bank::SCHEMA_VERSION).unwrap();
-    rusqlite::Connection::open(&db)
-        .unwrap()
-        .execute(
-            "INSERT INTO schema_migrations (version, name) VALUES (99, 'later')",
-            [],
-        )
-        .unwrap();
+    newer_store(&w);
     refuses(&w, &["bank", "findings"], "", "99");
     let bank = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bank");
     let csv = bank.join("musterbank-west-2025-10-to-2026-08.csv");
@@ -453,4 +593,231 @@ fn a_bank_store_and_a_profile_of_a_newer_version() {
         &format!("later = 1\n{profile}"),
     );
     refuses(&w, &import, "", "unknown field `later`");
+}
+
+/// Every file europenny writes, as a newer version may have left it: what
+/// it is called, how it differs, and whether the older program goes on
+/// without a word.
+fn future(w: &World) -> Vec<(&'static str, String, bool)> {
+    const RAW: &str = "_europenny/sessions/raw/s-1.jsonl";
+    const QUEUE: &str = "_europenny/sessions/queue.jsonl";
+    const NOTE: &str = "_europenny/sessions/notes/s-1.md";
+    const ROOTS: &str = "_europenny/sessions/transcript-root.json";
+    let field = |t: String| t.replacen('{', "{\"later\": 1,", 1);
+    let parser = |t: String, key: &str| {
+        let own = format!("\"{key}\":{}", europenny_sessions::PARSER_VERSION);
+        assert!(t.contains(&own), "{t}");
+        t.replace(&own, &format!("\"{key}\":99"))
+    };
+    let block = "\n## later thing\n- area: \"general\"\n";
+    let note = w.read(NOTE);
+    let raw = w.read(RAW);
+    let write = "{\"europenny_manifest\": 2, \"later\": 1}";
+    let pull = "{\"version\": 2, \"kind\": \"pull\", \"later\": 1}";
+    let bank = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bank/profiles");
+    let profile = std::fs::read_to_string(bank.join("musterbank-west.toml")).unwrap();
+    vec![
+        (QUEUE, parser(w.read(QUEUE), "archived_parser"), true),
+        (RAW, parser(raw.clone(), "parser"), true),
+        (
+            RAW,
+            raw.replacen("\"version\":1", "\"version\":2", 1),
+            false,
+        ),
+        (RAW, format!("{raw}{{\"kind\":\"later\"}}\n"), false),
+        (QUEUE, field(w.read(QUEUE)), false),
+        (NOTE, format!("{note}{block}"), false),
+        (
+            "_europenny/sessions/notes/s-2.md",
+            note.replace("\"s-1\"", "\"s-2\"") + block,
+            false,
+        ),
+        (
+            "_europenny/decisions.md",
+            w.read("_europenny/decisions.md") + "- later: 1\n",
+            false,
+        ),
+        (
+            "_europenny/projects.md",
+            "# Projects\n\n## move-out\n- later: 1\n".into(),
+            false,
+        ),
+        (ROOTS, field(w.read(ROOTS)), false),
+        (
+            "_europenny/folders.json",
+            field(w.read("_europenny/folders.json")),
+            true,
+        ),
+        (
+            "inbox/.europenny-staging-2026-01-01-later/europenny-manifest.json",
+            write.into(),
+            false,
+        ),
+        (
+            "inbox/.europenny-pull-later/europenny-manifest.json",
+            pull.into(),
+            false,
+        ),
+        (
+            "_europenny/profiles/west.toml",
+            format!("later = 1\n{profile}"),
+            false,
+        ),
+    ]
+}
+
+/// Every hook event, then every command a chat or the hooks run. Whatever a
+/// command says, `kept` stays as it is byte for byte; what it refuses, it
+/// refuses with the way out. True when any of them said so.
+fn older_program_runs(w: &World, draft: &str, kept: &[(&str, Vec<u8>)], case: &str) -> bool {
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures");
+    let sheet = fixtures.join("intake/drafts/gym-price-letter.md");
+    let csv = fixtures.join("bank/musterbank-west-2025-10-to-2026-08.csv");
+    let pages = [
+        "2026-11-28-fitness-brief.jpg",
+        "2026-11-28-fitness-brief-2.jpg",
+    ];
+    std::fs::create_dir_all(w.data.join("inbox")).unwrap();
+    for p in pages {
+        std::fs::copy(
+            fixtures.join("intake/eingang").join(p),
+            w.data.join("inbox").join(p),
+        )
+        .unwrap();
+    }
+    std::fs::create_dir_all(w.data.join("vertraege")).unwrap();
+    let pages = pages.map(|p| format!("inbox/{p}"));
+    let same = |what: &str| {
+        for (rel, bytes) in kept {
+            let now = std::fs::read(w.data.join(rel)).ok();
+            assert!(now.as_ref() == Some(bytes), "{case}: {what} changed {rel}");
+        }
+    };
+    let mut said = false;
+    for (event, more) in [
+        ("SessionStart", vec![]),
+        ("SessionStart", vec!["--plugin-version", "99.0.0"]),
+        ("PreCompact", vec![]),
+        ("SessionEnd", vec![]),
+    ] {
+        // Exit code 0 is asserted there.
+        let line = text(&w.hook(event, &more, false).stdout);
+        if line.contains("is not registered") {
+            assert!(line.contains("update europenny"), "{case}: {line}");
+        }
+        assert!(!line.contains("set the data folder"), "{case}: {line}");
+        said |= line.contains("written by a newer europenny");
+        same(event);
+    }
+    let commands: [&[&str]; 12] = [
+        &["session", "sweep", "--report"],
+        &["session", "queue"],
+        &["session", "digest", "s-1"],
+        &["session", "note", "-"],
+        &["decisions"],
+        &["projects"],
+        &["intake", "list"],
+        &["intake", "recover"],
+        &[
+            "intake",
+            "write",
+            sheet.to_str().unwrap(),
+            "--unchecked",
+            "--original",
+            &pages[0],
+            "--original",
+            &pages[1],
+        ],
+        &["bank", "import", csv.to_str().unwrap(), "--profile", "west"],
+        &["bank", "findings"],
+        &["digest"],
+    ];
+    for c in commands {
+        let mut args = c.to_vec();
+        args.extend(["--data", w.data()]);
+        let stdin = if c.contains(&"note") { draft } else { "" };
+        let out = run(&args, stdin, false);
+        let (answer, err) = (text(&out.stdout), text(&out.stderr));
+        // 1 is "done, with something to look at" for the filing commands.
+        if out.status.code() != Some(0) && answer.is_empty() {
+            // After an import that was refused there is nothing to ask.
+            let empty = c[0] == "bank" && err.contains("no bank data");
+            assert!(empty || err.contains(NEWER), "{case}: {c:?}: {err}");
+        }
+        said |= answer.contains(NEWER) || err.contains(NEWER);
+        same(&c.join(" "));
+    }
+    said
+}
+
+/// This version meets what later ones leave in the data folder: each file
+/// alone, then all at once.
+#[test]
+fn this_version_meets_the_future() {
+    let (w, draft) = noted();
+    w.write(
+        "_europenny/profiles/west.toml",
+        &std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../fixtures/bank/profiles/musterbank-west.toml"),
+        )
+        .unwrap(),
+    );
+    let good = w.files();
+    let restore = || {
+        std::fs::remove_dir_all(&w.data).unwrap();
+        for (p, b) in &good {
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, b).unwrap();
+        }
+    };
+    // As it is, everything works and says nothing of it.
+    assert!(!older_program_runs(&w, &draft, &[], "today"));
+    restore();
+    let cases = future(&w);
+    for (rel, newer, silent) in &cases {
+        w.write(rel, newer);
+        let kept = match (*rel, silent) {
+            // The entry's archive fields stay, the rest is this version's.
+            ("_europenny/sessions/queue.jsonl", true) => vec![],
+            _ => vec![(*rel, newer.clone().into_bytes())],
+        };
+        let case = format!("{rel}: {}", newer.lines().last().unwrap());
+        assert_eq!(
+            older_program_runs(&w, &draft, &kept, &case),
+            !silent,
+            "{case}"
+        );
+        if kept.is_empty() {
+            let q = w.read(rel);
+            assert!(q.contains("\"archived_parser\":99"), "{q}");
+            let raw = "_europenny/sessions/raw/s-1.jsonl";
+            assert_eq!(w.read(raw).as_bytes(), good[&w.data.join(raw)]);
+        }
+        restore();
+    }
+    // All at once: of two forms of one file the later one.
+    let mut kept: BTreeMap<&str, Vec<u8>> = BTreeMap::new();
+    for (rel, newer, _) in &cases {
+        w.write(rel, newer);
+        kept.insert(rel, newer.clone().into_bytes());
+    }
+    let db = "_europenny/europenny.db";
+    newer_store(&w);
+    kept.insert(db, std::fs::read(w.data.join(db)).unwrap());
+    let kept: Vec<_> = kept.into_iter().collect();
+    assert!(older_program_runs(&w, &draft, &kept, "all"));
+}
+
+/// A bank store with a schema version this program does not know.
+fn newer_store(w: &World) {
+    let db = w.data.join("_europenny/europenny.db");
+    europenny_bank::Store::create_at_version(&db, europenny_bank::SCHEMA_VERSION).unwrap();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "INSERT INTO schema_migrations (version, name) VALUES (99, 'later')",
+            [],
+        )
+        .unwrap();
 }

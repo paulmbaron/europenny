@@ -6,13 +6,15 @@
 pub const NEWER_VERSION: &str = "this was written by a newer europenny; restart this chat, and if that does not help say \"update europenny\"";
 
 /// True when `why`, the reason a strict parser gives, is a field it does
-/// not know or a value it does not know in a field it does: what a newer
-/// version adds to a file europenny writes itself. Text quoted from the
+/// not know, a value it does not know in a field it does, or a block it
+/// does not know: what a newer version adds to a file europenny writes itself. Text quoted from the
 /// file does not count. A pure decision.
 pub fn is_newer_data(why: &str) -> bool {
-    why.lines()
-        .flat_map(|l| l.split(": "))
-        .any(|part| part.starts_with("unknown field `") || part.starts_with("unknown variant `"))
+    why.lines().flat_map(|l| l.split(": ")).any(|part| {
+        ["unknown field `", "unknown variant `", "unknown block `"]
+            .iter()
+            .any(|u| part.starts_with(u))
+    })
 }
 
 /// The refusal of `file`: the plain words, then the detail, without the
@@ -32,6 +34,7 @@ mod tests {
             "unknown field `x`, expected `a` or `b`",
             "line 4: the record d-1 is not complete: unknown field `x`",
             "unknown variant `x`, expected `a`",
+            "block 2: line 9: unknown block `later x`",
             "TOML parse error at line 1\n  |\nunknown field `x`, expected `a`",
         ] {
             assert!(is_newer_data(yes), "{yes}");
