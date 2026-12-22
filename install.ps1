@@ -33,22 +33,29 @@ function Install-Europenny {
     $base = if ($env:EUROPENNY_BASE_URL) { $env:EUROPENNY_BASE_URL } else { "$repo/releases/latest/download" }
     $dir = if ($env:EUROPENNY_INSTALL_DIR) { $env:EUROPENNY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\europenny' }
 
+    $build = "Build it instead (needs Rust and a C compiler): cargo install --locked --git $repo europenny-cli"
+
     # A 32-bit PowerShell names the real processor in the second variable.
     $arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($arch -ne 'AMD64' -and $arch -ne 'ARM64') {
-        throw "europenny install: there is no ready-made program for Windows on $arch. Build it instead (needs Rust and a C compiler): cargo install --locked --git $repo europenny-cli"
+        throw "europenny install: there is no ready-made program for Windows on $arch. $build"
     }
 
     function Get-ReleaseFile([string]$Name, [string]$To) {
-        if ($base -match '^https?://') {
-            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
-            Invoke-WebRequest -UseBasicParsing -Uri "$base/$Name" -OutFile $To
-        } else {
-            Copy-Item -LiteralPath (Join-Path $base $Name) -Destination $To
+        try {
+            if ($base -match '^https?://') {
+                [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+                Invoke-WebRequest -UseBasicParsing -Uri "$base/$Name" -OutFile $To
+            } else {
+                Copy-Item -LiteralPath (Join-Path $base $Name) -Destination $To
+            }
+        } catch {
+            throw "europenny install: could not get $Name from $base ($($_.Exception.Message)); there may be no release yet. $build"
         }
     }
 
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('europenny-install-' + [Guid]::NewGuid().ToString('N'))
+    $new = $null
     New-Item -ItemType Directory -Path $tmp | Out-Null
     try {
         $sums = Join-Path $tmp 'SHA256SUMS'
@@ -57,7 +64,7 @@ function Install-Europenny {
         $found = Get-Content -LiteralPath $sums |
             Where-Object { $_ -match "^([0-9a-f]{64}) [ *](europenny-v[0-9A-Za-z.+-]+-$target)\.zip$" } |
             Select-Object -First 1
-        if (-not $found) { throw "europenny install: the release at $base has no archive for $target" }
+        if (-not $found) { throw "europenny install: the release at $base has no archive for $target. $build" }
         $null = $found -match "^([0-9a-f]{64}) [ *](europenny-v[0-9A-Za-z.+-]+-$target)\.zip$"
         $want = $Matches[1]
         $name = $Matches[2]
@@ -74,7 +81,8 @@ function Install-Europenny {
             throw "europenny install: $name.zip does not hold the program"
         }
 
-        $entries = @($env:Path -split ';') + @([Environment]::GetEnvironmentVariable('Path', 'User') -split ';')
+        # What a new terminal gets: the PATH of the user and of the machine.
+        $entries = foreach ($scope in 'User', 'Machine') { [Environment]::GetEnvironmentVariable('Path', $scope) -split ';' }
         $onPath = @($entries | Where-Object { $_ -and $_.TrimEnd('\') -eq $dir.TrimEnd('\') }).Count -gt 0
         if ($env:EUROPENNY_DRY_RUN) {
             Write-Host "Dry run: the checksum is right; would put europenny.exe into $dir. Nothing was installed."
@@ -84,17 +92,32 @@ function Install-Europenny {
 
         New-Item -ItemType Directory -Force -Path $dir | Out-Null
         $exe = Join-Path $dir 'europenny.exe'
+        # Started once beside its place, then renamed into it: a program that
+        # does not run, or cannot take the place, replaces nothing.
+        $new = Join-Path $dir ('europenny.new-' + [Guid]::NewGuid().ToString('N') + '.exe')
+        Copy-Item -LiteralPath $program -Destination $new
+        $version = try { & $new --version } catch { $null }
+        if (-not $version -or $LASTEXITCODE -ne 0) {
+            throw "europenny install: the program does not start here; what was installed before is unchanged. It may need the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe - or: $build"
+        }
+        # What an earlier upgrade could not remove while it ran.
+        Get-ChildItem -LiteralPath $dir -Filter 'europenny.old-*.exe' | Remove-Item -Force -ErrorAction SilentlyContinue
+        $old = Join-Path $dir ('europenny.old-' + [Guid]::NewGuid().ToString('N') + '.exe')
         try {
-            Copy-Item -LiteralPath $program -Destination $exe -Force
+            if (Test-Path -LiteralPath $exe) {
+                [IO.File]::Replace($new, $exe, $old)
+            } else {
+                [IO.File]::Move($new, $exe)
+            }
         } catch {
+            if (-not (Test-Path -LiteralPath $exe) -and (Test-Path -LiteralPath $old)) { [IO.File]::Move($old, $exe) }
             throw "europenny install: $exe cannot be replaced ($($_.Exception.Message)). Close Claude Code, which runs it, and try again."
         }
         Write-Host "Installed $exe"
-        $version = try { & $exe --version } catch { $null }
-        if ($version) {
-            Write-Host $version
-        } else {
-            Write-Host "It did not start. It may need the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe"
+        Write-Host $version
+        Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+        if (Test-Path -LiteralPath $old) {
+            Write-Host "The old program still runs; restart Claude Code to use the new one. The next install removes $old"
         }
         if (-not $onPath) {
             Add-EuropennyUserPath $dir
@@ -105,6 +128,7 @@ function Install-Europenny {
         Write-Host '  claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME\papers"'
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
+        if ($new) { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }
     }
 }
 

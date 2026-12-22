@@ -175,18 +175,37 @@ The scope line is the point: a deadline list that does not say what it did not r
 
 ## Quickstart
 
-```
-curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh     # macOS, Linux
-irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex          # Windows, in PowerShell
+1. The program. macOS and Linux, in a terminal:
 
+```
+curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
+```
+
+Windows, in PowerShell:
+
+```
+irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
+```
+
+2. The plugin, in a new terminal, with the folder for your papers (a new one is fine):
+
+```
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
 ```
 
-The first line gets the program, the last one installs the Claude Code plugin with the folder for your papers (a new one is fine). Then just start a chat and drop a paper in. Or paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
+Then just start a chat and drop a paper in. On macOS and Linux the script may print a PATH line to add to your shell profile first.
+
+The other way to get the program, on any system with Rust 1.89 or newer and a C compiler:
+
+```
+cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
+```
+
+Or paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
 
 europenny keeps a copy of what you type in Claude Code chats from then on, inside your data folder; `docs/SETUP.md` says how to turn that off and how to take the tool out again.
 
-Details, building it yourself, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
+Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
 
 ## How it works
 

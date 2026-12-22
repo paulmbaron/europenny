@@ -15,6 +15,9 @@ fail() {
     exit 1
 }
 
+BUILD="Build it instead (needs Rust and a C compiler):
+  cargo install --locked --git $REPO europenny-cli"
+
 target() {
     case "$(uname -s) $(uname -m)" in
         "Linux x86_64" | "Linux amd64") echo x86_64-unknown-linux-gnu ;;
@@ -38,8 +41,15 @@ sha256() {
     fi
 }
 
+cleanup() {
+    [ -z "$tmp" ] || rm -rf "$tmp"
+    [ -z "$new" ] || rm -f "$new"
+}
+
 main() {
     dry=
+    tmp=
+    new=
     for a in "$@"; do
         case "$a" in
             --dry-run) dry=1 ;;
@@ -49,21 +59,22 @@ main() {
     BASE=${EUROPENNY_BASE_URL:-$REPO/releases/latest/download}
     dir=${EUROPENNY_INSTALL_DIR:-$HOME/.local/bin}
     t=$(target)
-    [ -n "$t" ] || fail "there is no ready-made program for $(uname -s) $(uname -m). Build it instead (needs Rust and a C compiler):
-  cargo install --locked --git $REPO europenny-cli"
+    [ -n "$t" ] || fail "there is no ready-made program for $(uname -s) $(uname -m). $BUILD"
+    command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 ||
+        fail "neither sha256sum nor shasum is on this system, so a download cannot be checked; nothing was installed. $BUILD"
 
-    tmp=$(mktemp -d)
-    trap 'rm -rf "$tmp"' EXIT
+    trap cleanup EXIT
     trap 'exit 1' HUP INT TERM
-    fetch SHA256SUMS "$tmp/SHA256SUMS" || fail "could not get SHA256SUMS from $BASE"
+    tmp=$(mktemp -d)
+    fetch SHA256SUMS "$tmp/SHA256SUMS" || fail "could not get SHA256SUMS from $BASE; there may be no release yet. $BUILD"
     # The one archive for this system, by the name the release gives it.
     line=$(grep -E "^[0-9a-f]{64} [ *]europenny-v[0-9A-Za-z.+-]+-$t\.tar\.gz\$" "$tmp/SHA256SUMS" | head -n 1) || true
-    [ -n "$line" ] || fail "the release at $BASE has no archive for $t"
+    [ -n "$line" ] || fail "the release at $BASE has no archive for $t. $BUILD"
     want=${line%% *}
     file=${line#*europenny-}
     name=europenny-${file%.tar.gz}
     echo "Getting $name.tar.gz"
-    fetch "$name.tar.gz" "$tmp/archive.tar.gz" || fail "could not get $name.tar.gz from $BASE"
+    fetch "$name.tar.gz" "$tmp/archive.tar.gz" || fail "could not get $name.tar.gz from $BASE. $BUILD"
     [ "$(sha256 "$tmp/archive.tar.gz")" = "$want" ] ||
         fail "$name.tar.gz does not have the checksum SHA256SUMS names; nothing was installed"
     tar -xzf "$tmp/archive.tar.gz" -C "$tmp" "$name/europenny" ||
@@ -74,13 +85,17 @@ main() {
         return 0
     fi
     mkdir -p "$dir"
-    # A new file renamed into place, so a running europenny is not written into.
-    cp "$tmp/$name/europenny" "$dir/.europenny.new.$$"
-    chmod 755 "$dir/.europenny.new.$$"
-    mv -f "$dir/.europenny.new.$$" "$dir/europenny"
+    # Started once beside its place, then renamed into it: a program that does
+    # not run replaces nothing, and a running europenny is not written into.
+    new="$dir/.europenny.new.$$"
+    cp "$tmp/$name/europenny" "$new"
+    chmod 755 "$new"
+    version=$("$new" --version) ||
+        fail "the program does not start here; what was installed before is unchanged. This system may be too old for it. $BUILD"
+    mv -f "$new" "$dir/europenny"
+    new=
     echo "Installed $dir/europenny"
-    "$dir/europenny" --version || echo "It did not start. This system may be too old for the ready-made program; build it instead:
-  cargo install --locked --git $REPO europenny-cli"
+    echo "$version"
     case ":$PATH:" in
         *":$dir:"*) ;;
         *)

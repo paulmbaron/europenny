@@ -44,6 +44,24 @@ fn the_scripts_know_every_target_of_the_release() {
     assert!(ps1.is_ascii() && sh.is_ascii());
 }
 
+/// Each install line can be pasted alone: no comment behind it (zsh would
+/// hand it to `sh` as arguments), and one system per block.
+#[test]
+fn the_install_lines_stand_alone() {
+    for doc in ["README.md", "docs/SETUP.md"] {
+        let text = std::fs::read_to_string(root().join(doc)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        for script in ["install.sh | sh", "install.ps1 | iex"] {
+            let i = lines
+                .iter()
+                .position(|l| l.ends_with(script))
+                .unwrap_or_else(|| panic!("{doc}: no line ends with {script}"));
+            assert_eq!((lines[i - 1], lines[i + 1]), ("```", "```"), "{doc}");
+        }
+        assert!(text.contains("cargo install --locked --git"), "{doc}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn the_shell_installer() {
@@ -126,6 +144,36 @@ fn the_shell_installer() {
         "{}",
         said(&o)
     );
+    // A program that does not start leaves the installed one, and nothing
+    // else, in the folder.
+    script(
+        &tmp.path().join(name).join("europenny"),
+        "#!/bin/sh\nexit 126\n",
+    );
+    let tar = Command::new("tar")
+        .arg("-C")
+        .arg(tmp.path())
+        .arg("-czf")
+        .arg(release.join(&archive))
+        .arg(name)
+        .status()
+        .unwrap();
+    assert!(tar.success());
+    write_sums(&release, &archive);
+    let before = std::fs::read(&installed).unwrap();
+    let o = run("Darwin", "arm64", &[]);
+    assert!(
+        !o.status.success() && said(&o).contains("cargo install"),
+        "{}",
+        said(&o)
+    );
+    assert_eq!(std::fs::read(&installed).unwrap(), before);
+    assert_eq!(
+        std::fs::read_dir(installed.parent().unwrap())
+            .unwrap()
+            .count(),
+        1
+    );
     // An archive that is not the one SHA256SUMS names.
     std::fs::remove_file(&installed).unwrap();
     std::fs::write(release.join(&archive), "other").unwrap();
@@ -136,6 +184,16 @@ fn the_shell_installer() {
         said(&o)
     );
     assert!(!installed.exists());
+    // No archive, then no release at all: the other way is named.
+    for gone in [release.join(&archive), release.join("SHA256SUMS")] {
+        std::fs::remove_file(gone).unwrap();
+        let o = run("Darwin", "arm64", &[]);
+        assert!(
+            !o.status.success() && said(&o).contains("cargo install"),
+            "{}",
+            said(&o)
+        );
+    }
 }
 
 #[cfg(windows)]
@@ -168,15 +226,19 @@ fn the_powershell_installer() {
         c.output().unwrap()
     };
     let archive = format!("{name}.zip");
-    let o = powershell(
-        "Compress-Archive -Path $env:T_FROM -DestinationPath $env:T_TO -CompressionLevel NoCompression",
-        &[
-            ("T_FROM", &tmp.path().join(name)),
-            ("T_TO", &release.join(&archive)),
-        ],
-    );
-    assert!(o.status.success(), "{}", said(&o));
-    write_sums(&release, &archive);
+    let pack = || {
+        let _ = std::fs::remove_file(release.join(&archive));
+        let o = powershell(
+            "Compress-Archive -Path $env:T_FROM -DestinationPath $env:T_TO -CompressionLevel NoCompression",
+            &[
+                ("T_FROM", &tmp.path().join(name)),
+                ("T_TO", &release.join(&archive)),
+            ],
+        );
+        assert!(o.status.success(), "{}", said(&o));
+        write_sums(&release, &archive);
+    };
+    pack();
     let dir = tmp.path().join("programs");
     let path_file = tmp.path().join("path.txt");
     let script = root().join("install.ps1");
@@ -188,7 +250,8 @@ fn the_powershell_installer() {
             if dry {
                 "$env:EUROPENNY_DRY_RUN = '1'; "
             } else {
-                ""
+                // On this process's PATH only, which counts for nothing.
+                "$env:Path += ';' + $env:EUROPENNY_INSTALL_DIR; "
             }
         );
         powershell(
@@ -223,6 +286,47 @@ fn the_powershell_installer() {
     }
     let added = std::fs::read_to_string(&path_file).unwrap();
     assert_eq!(added.lines().next(), dir.to_str(), "{added}");
+    let exe = dir.join("europenny.exe");
+    let before = std::fs::read(&exe).unwrap();
+    // A new program that does not start: the old one, and nothing else, is
+    // left.
+    let kept = |o: Output, why: &str| {
+        assert!(
+            !o.status.success() && said(&o).contains(why),
+            "{}",
+            said(&o)
+        );
+        assert_eq!(std::fs::read(&exe).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    };
+    let packed = tmp.path().join(name).join("europenny.exe");
+    std::fs::write(&packed, "no program").unwrap();
+    pack();
+    kept(run(false), "cargo install");
+    std::fs::copy(env!("CARGO_BIN_EXE_europenny"), &packed).unwrap();
+    pack();
+    let mut running = Command::new(&exe)
+        .args(["mcp", "serve", "--read-only", "--data"])
+        .arg(tmp.path().join("none"))
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let o = run(false);
+    drop(running.stdin.take());
+    let _ = running.wait();
+    // A running program is replaced; the old one goes with the next install.
+    assert!(
+        o.status.success() && said(&o).contains("restart Claude Code"),
+        "{}",
+        said(&o)
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    let o = run(false);
+    assert!(o.status.success(), "{}", said(&o));
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(&dir).unwrap();
     std::fs::write(release.join(&archive), "other").unwrap();
     let o = run(false);
@@ -232,4 +336,13 @@ fn the_powershell_installer() {
         said(&o)
     );
     assert!(!dir.exists());
+    for gone in [release.join(&archive), release.join("SHA256SUMS")] {
+        std::fs::remove_file(gone).unwrap();
+        let o = run(false);
+        assert!(
+            !o.status.success() && said(&o).contains("cargo install"),
+            "{}",
+            said(&o)
+        );
+    }
 }

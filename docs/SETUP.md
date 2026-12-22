@@ -1,11 +1,18 @@
 # Setting europenny up with Claude Code
 
-**1. The program.** One line in a terminal:
+**1. The program.** One line. macOS and Linux, in a terminal:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh     # macOS, Linux
-irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex          # Windows, in PowerShell
+curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
 ```
+
+Windows, in PowerShell:
+
+```
+irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
+```
+
+macOS and Linux: if the script prints an `export PATH=...` line, add it to your shell profile (`~/.zshrc`, `~/.bashrc` or `~/.profile`); without it neither you nor Claude Code finds the program.
 
 **2. The plugin, with the folder for your papers.** One line in a new terminal; `papers` in your home folder is only an example:
 
@@ -21,9 +28,9 @@ What you type in Claude Code chats is copied into that folder from then on; "Wha
 
 ## More about the two lines
 
-**The program.** The script takes the archive of the latest release for your system, checks it against `SHA256SUMS` and puts the program into `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\europenny`). It needs no admin rights. On Windows it adds that folder to your PATH when it is missing; on macOS and Linux it prints the line for your shell profile and changes nothing itself. To look first, download the script and run it with `--dry-run` (Windows: set `$env:EUROPENNY_DRY_RUN = 1`).
+**The program.** The script takes the archive of the latest release for your system, checks it against `SHA256SUMS` and puts the program into `~/.local/bin` (Windows: `%LOCALAPPDATA%\Programs\europenny`). It starts the new program once before it replaces an older one, and needs no admin rights. On Windows it adds that folder to your PATH when it is missing; on macOS and Linux it prints the line for your shell profile and changes nothing itself. To look first, download the script and run it with `--dry-run` (Windows: set `$env:EUROPENNY_DRY_RUN = 1`).
 
-There are ready-made programs for Linux and macOS on x86_64, macOS on Apple silicon and Windows. On another system, or to build it yourself (Rust 1.89 or newer and a C compiler):
+There are ready-made programs for Linux and macOS on x86_64, macOS on Apple silicon and Windows. On another system, before the first release, or to build it yourself (Rust 1.89 or newer and a C compiler):
 
 ```
 cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
@@ -40,11 +47,11 @@ claude plugin install europenny@europenny
 
 `claude plugin install` in a terminal does not ask for the folder: name it with `/plugin configure europenny@europenny` inside a chat. `/plugin install europenny@europenny` inside a chat asks for it.
 
-**The folder.** A new folder is fine as long as the folder it sits in exists; europenny sets it up on first use, with an `inbox` folder in it, and the first chat says that it was created just now, so a mistyped path shows at once. A folder that already holds your papers is fine too: europenny moves nothing in it.
+**The folder.** A new folder is fine as long as the folder it sits in exists; europenny sets it up on first use, with an `inbox` folder in it, and the first chat says that it was created just now, so a mistyped path shows at once. A folder that already holds your papers is fine too: europenny leaves them where they are and adds its own folders beside them. If it has an `inbox` folder with something in it, that one stays yours and europenny uses `europenny-inbox`; the first chat names it.
 
-**A paper** can lie anywhere: Downloads, the Desktop, an attachment you saved. Tell the chat which file it is. europenny copies it into your folder and leaves the original where it is. What you put into `inbox` waits there until a chat files it, and is then moved.
+**A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat has no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
 
-After an upgrade (run the first line again, with Claude Code closed on Windows), restart the chats that are open: their server is still the older one, and it refuses a `decisions.md` with fields it does not know.
+After an upgrade (run the first line again), restart the chats that are open: their server is still the older one, and it refuses a `decisions.md` with fields it does not know.
 
 ## If something does not work
 - **An error at each start of a chat that `europenny` is not found:** the program is not on the PATH Claude Code sees. Run `europenny --version` in a new terminal; when that works, restart Claude Code, else repeat step 1.
@@ -58,7 +65,7 @@ archive = false
 ```
 
 ## What then happens on its own
-- **Each chat registers itself.** At its start a hook runs `europenny session mark`. The chat learns its session id and a short brief: the areas and the number of subjects europenny holds, the active projects, how many chats are not yet read and where the bank data ends. Counts and names only: deadlines, findings and follow-ups of an area are asked from the tools when the chat is about that area. The very first chat also tells you, once, that europenny is on, which folder it uses and that what you type is copied there. A chat that cannot be registered says so in that first line, with the reason and the one thing that fixes it.
+- **Each chat registers itself.** At its start a hook runs `europenny session mark`. The chat learns its session id and a short brief: the areas and the number of subjects europenny holds, the active projects, how many chats are not yet read and where the bank data ends. Counts and names only: deadlines, findings and follow-ups of an area are asked from the tools when the chat is about that area. The very first chat on a new data folder also tells you, once, that europenny is on, which folder it uses, where the inbox is and that what you type is copied there. A chat that cannot be registered says so in that first line, with the reason and the one thing that fixes it.
 - **The chat archive fills.** A quiet background sweep at each start and at each end folds the registrations into the queue, finds chats no hook reported and keeps the copy described above; the end sweep leaves the next chat a brief that is up to date.
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped, and when it is learned again it gets its first time back where that is known. The moment each chat is read from is fixed on its queue entry when it is registered, so losing or rebuilding this file never shows a chat more or less of itself.
@@ -68,7 +75,7 @@ archive = false
 Nothing is written outside the data folder, and nothing goes over the network.
 
 ## The names of the folders
-A new data folder gets `inbox` for what waits and a folder `sheets` inside each top folder. The names stand in `_europenny/europenny.toml` and can be others; a data folder from before this setting, without the table, keeps `eingang` and `akten`:
+A new data folder gets `inbox` for what waits (`europenny-inbox` when you have an `inbox` with something in it) and a folder `sheets` inside each top folder. The names stand in `_europenny/europenny.toml` and can be others; a data folder used before this setting, without the table, keeps `eingang` and `akten`. When the names cannot be told, because the file is damaged or gone, every tool says so and how to correct it:
 
 ```toml
 [folders]
