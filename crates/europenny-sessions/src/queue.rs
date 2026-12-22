@@ -925,9 +925,20 @@ pub struct QueueView {
     pub bad_kept: usize,
 }
 
+/// The characters of a session id an answer shows where they name one
+/// session.
+pub(crate) const SHORT_ID: usize = 8;
+
 impl QueueView {
+    /// The entry of a session, by its id or by a start of it, at least
+    /// [`SHORT_ID`] characters long, that no other session has.
     pub fn find(&self, id: &str) -> Option<&QueueEntry> {
-        self.entries.iter().find(|e| e.session_id == id)
+        let whole = self.entries.iter().find(|e| e.session_id == id);
+        let mut starts = self
+            .entries
+            .iter()
+            .filter(|e| id.len() >= SHORT_ID && e.session_id.starts_with(id));
+        whole.or_else(|| starts.next().filter(|_| starts.next().is_none()))
     }
 
     /// Chats registered at their start that have not written a transcript:

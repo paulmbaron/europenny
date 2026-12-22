@@ -8,7 +8,7 @@
 //! and the person's own words only, never what a file holds; the disk is
 //! asked only whether a path exists and where the nearest `.git` is.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -23,7 +23,8 @@ use crate::kinds::{FileKind, is_link, kind_of};
 use crate::names::{is_network_or_device, transcript_path_problem};
 use crate::pointers::pointers_due;
 use crate::queue::{
-    QueueEntry, SessionsConfig, State, hide_entry, newest, queue_view, sessions_config, stat,
+    QueueEntry, SHORT_ID, SessionsConfig, State, hide_entry, newest, queue_view, sessions_config,
+    stat,
 };
 use crate::transcript::{
     MAX_TURN_FILES, MAX_TURN_NAMED, MAX_TURN_READ, Touched, Transcript, TranscriptError,
@@ -39,10 +40,11 @@ pub const LIVE_TIME: Duration = Duration::from_secs(2);
 /// The newest paths a call looks at; older ones are counted.
 const MAX_PATHS: usize = 2_000;
 /// The most characters shown of what the person asked.
-const ASKED_CHARS: usize = 120;
-/// Files listed per place in text and in JSON.
-const TEXT_FILES: usize = 5;
-const JSON_FILES: usize = 20;
+const ASKED_CHARS: usize = 90;
+/// Files listed per place; more words find the others.
+const PLACE_FILES: usize = 4;
+/// Other copies of a repository named on its line.
+const COPIES: usize = 3;
 
 /// The part of a chat read beyond its archive.
 #[derive(Debug, Clone)]
@@ -432,12 +434,19 @@ pub struct WorkTouch {
     /// When that turn ended, as far as read.
     pub time: Option<String>,
     pub session: String,
+    /// The id as text shows it: its start where no other chat has the same.
+    #[serde(skip)]
+    pub short: String,
     /// The typed message; absent when its number is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
     /// The start of what the person typed; empty when no own words of the
-    /// turn were read.
+    /// chat up to here are known.
     pub asked: String,
+    /// The turn's message has no own words that are known: `asked` is from
+    /// the nearest message before it that has.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub asked_earlier: bool,
 }
 
 /// How a chat came by something, the strongest first: what the person
@@ -510,6 +519,9 @@ pub struct WorkPlace {
     /// Files of a repository that are no documents or pictures: the repository stands
     /// for them.
     pub source_files: usize,
+    /// Worktrees and clones of the same repository that match too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub copies: Vec<String>,
 }
 
 /// A turn whose message held pasted text.
@@ -525,8 +537,8 @@ pub struct WorkPaste {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct RecentWork {
     /// With words: places with a matching path first, then by [`Reach`],
-    /// then newest first. Without: newest first. In both, one of which
-    /// nothing named is there, and one with only scripts in it, come later.
+    /// then newest first. Without: newest first. In both, one that is not
+    /// there any more, and one with only scripts in it, come later.
     pub places: Vec<WorkPlace>,
     pub places_total: usize,
     /// Turns with pasted text whose own words hold every word asked for;
@@ -554,7 +566,6 @@ struct Found<'a> {
     title: Option<String>,
     file: bool,
     how: Reach,
-    /// Asked of the disk for a path no file tool wrote.
     exists: Option<bool>,
     by_path: bool,
     turn: &'a ChatMessage,
@@ -563,7 +574,13 @@ struct Found<'a> {
 impl Found<'_> {
     /// Not there, and nothing says that it ever was.
     fn weak(&self) -> bool {
-        self.exists == Some(false)
+        self.exists == Some(false) && !matches!(self.how, Reach::Written | Reach::WorkedIn)
+    }
+
+    /// What is there comes first, then what was, then what may never have
+    /// been.
+    fn missing(&self) -> u8 {
+        u8::from(self.exists == Some(false)) + u8::from(self.weak())
     }
 
     /// 0 for a document or link, 1 for a picture, 2 for a script or a folder
@@ -591,13 +608,102 @@ fn start_of(text: &str) -> String {
     text.chars().take(ASKED_CHARS).collect::<String>() + "..."
 }
 
-fn touch(m: &ChatMessage) -> WorkTouch {
-    WorkTouch {
-        time: when(m).map(str::to_string),
-        session: m.session.clone(),
-        position: (m.position > 0).then_some(m.position),
-        asked: start_of(&m.text),
+/// What the origin of a file is told from: the chats' own words in order,
+/// and their short ids.
+struct Origins<'a>(HashMap<&'a str, (String, Vec<&'a ChatMessage>)>);
+
+impl<'a> Origins<'a> {
+    fn of(turns: &'a [ChatMessage]) -> Origins<'a> {
+        let mut chats: HashMap<&str, (String, Vec<&ChatMessage>)> = HashMap::new();
+        for m in turns {
+            let c = chats.entry(m.session.as_str()).or_default();
+            if !m.text.is_empty() {
+                c.1.push(m);
+            }
+        }
+        let start = |id: &str| id.get(..SHORT_ID).unwrap_or(id).to_string();
+        let mut starts: HashMap<String, usize> = HashMap::new();
+        for id in chats.keys() {
+            *starts.entry(start(id)).or_default() += 1;
+        }
+        for (id, c) in &mut chats {
+            let s = start(id);
+            c.0 = if starts.get(&s) == Some(&1) {
+                s
+            } else {
+                id.to_string()
+            };
+            c.1.sort_by(|a, b| a.time.cmp(&b.time));
+        }
+        Origins(chats)
     }
+
+    fn touch(&self, m: &ChatMessage) -> WorkTouch {
+        let chat = self.0.get(m.session.as_str());
+        let earlier = chat
+            .filter(|_| m.text.is_empty())
+            .and_then(|(_, said)| said.iter().rev().find(|x| x.time.as_deref() <= when(m)));
+        let said = earlier.copied().unwrap_or(m);
+        WorkTouch {
+            time: when(m).map(str::to_string),
+            session: m.session.clone(),
+            short: chat.map_or_else(|| m.session.clone(), |c| c.0.clone()),
+            position: (said.position > 0).then_some(said.position),
+            asked: start_of(&said.text),
+            asked_earlier: earlier.is_some(),
+        }
+    }
+}
+
+/// For a folder that is gone, the highest folder that went with it, so that
+/// a deleted copy is one place; `folder` itself when it is there.
+fn standing(folder: &str, there: &mut HashMap<String, bool>) -> String {
+    let mut is = |p: &str| {
+        *there
+            .entry(key_of(p))
+            .or_insert_with(|| exists(p) != Some(false))
+    };
+    let mut top = folder;
+    while !is(top) {
+        match parent(top) {
+            Some(up) if is(up) => return top.to_string(),
+            Some(up) => top = up,
+            None => break,
+        }
+    }
+    folder.to_string()
+}
+
+/// What the copies of one repository have in common: the address it was
+/// cloned from, else the folder that holds its history (a worktree names it
+/// in its `.git` file). Never shown: an address may hold a key.
+fn family_of(root: &str) -> Option<String> {
+    let small = |p: &Path| {
+        let m = std::fs::symlink_metadata(p).ok()?;
+        (m.is_file() && m.len() <= 256 * 1024 && !europenny_intake::not_local(&m))
+            .then(|| std::fs::read_to_string(p).ok())
+            .flatten()
+    };
+    let git = Path::new(root).join(".git");
+    let history = match small(&git) {
+        Some(f) => {
+            let dir = f.lines().find_map(|l| l.strip_prefix("gitdir:"))?.trim();
+            let dir = normal_path(dir, cfg!(windows))?;
+            let end = dir.rfind("/worktrees/")?;
+            dir.get(..end)?.to_string()
+        }
+        None => format!("{root}/.git"),
+    };
+    let config = small(&Path::new(&history).join("config")).unwrap_or_default();
+    let origin = config
+        .lines()
+        .map(str::trim)
+        .skip_while(|l| *l != "[remote \"origin\"]")
+        .skip(1)
+        .take_while(|l| !l.starts_with('['))
+        .find_map(|l| l.strip_prefix("url")?.trim_start().strip_prefix('='))
+        .map(|u| u.trim().trim_end_matches('/').trim_end_matches(".git"));
+    Some(origin.map_or_else(|| key_of(&history), str::to_lowercase))
 }
 
 /// The nearest folder from `path` up that holds `.git` (a folder, or the
@@ -630,6 +736,8 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
         .iter()
         .map(|w| fold(w).replace('\\', "/"))
         .collect();
+    let origins = Origins::of(&work.turns);
+    let touch = |m: &ChatMessage| origins.touch(m);
     let mut turns: Vec<&ChatMessage> = work
         .turns
         .iter()
@@ -753,20 +861,17 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
     kept.sort_by_key(|f| !f.by_path);
     out.older_paths = kept.len().saturating_sub(MAX_PATHS);
     kept.truncate(MAX_PATHS);
-    // What was not written by a file tool counts for less when it is not
-    // there: the name may never have been a file's.
-    for f in &mut kept {
-        if !is_link(&f.path) && !matches!(f.how, Reach::Written | Reach::WorkedIn) {
-            f.exists = exists(&f.path);
-        }
+    for f in kept.iter_mut().filter(|f| !is_link(&f.path)) {
+        f.exists = exists(&f.path);
     }
     // How strong it is orders only what matches equally well.
     let strength = |how: Reach| if words.is_empty() { Reach::Given } else { how };
-    kept.sort_by_key(|f| (!f.by_path, f.weak(), f.low(), strength(f.how)));
+    kept.sort_by_key(|f| (!f.by_path, f.missing(), f.low(), strength(f.how)));
     let mut known = HashMap::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    // A place, its files, and whether all of it is weak or low.
-    let mut places: Vec<(WorkPlace, Vec<Found>, bool, u8)> = Vec::new();
+    let mut there = HashMap::new();
+    // A place, its files, and the least that is missing and low in it.
+    let mut places: Vec<(WorkPlace, Vec<Found>, u8, u8)> = Vec::new();
     for f in kept {
         let link = is_link(&f.path);
         let folder = if f.file { parent(&f.path) } else { None }.unwrap_or(&f.path);
@@ -780,7 +885,11 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
             _ => "folder",
         };
         let low = if link || in_repo { 0 } else { f.low() };
-        let path = repo.unwrap_or_else(|| folder.to_string());
+        let path = match repo {
+            Some(r) => r,
+            None if link => f.path.clone(),
+            None => standing(folder, &mut there),
+        };
         let i = *at.entry(key_of(&path)).or_insert_with(|| {
             places.push((
                 WorkPlace {
@@ -794,15 +903,16 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
                     files: Vec::new(),
                     files_total: 0,
                     source_files: 0,
+                    copies: Vec::new(),
                 },
                 Vec::new(),
-                f.weak(),
+                f.missing(),
                 low,
             ));
             places.len() - 1
         });
-        let (p, files, all_weak, all_low) = &mut places[i];
-        *all_weak &= f.weak();
+        let (p, files, all_missing, all_low) = &mut places[i];
+        *all_missing = f.missing().min(*all_missing);
         *all_low = low.min(*all_low);
         if !f.weak() {
             p.how = p.how.min(f.how);
@@ -826,8 +936,19 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
             .then_with(|| b.last.time.cmp(&a.last.time))
             .then_with(|| a.path.cmp(&b.path))
     });
-    out.places_total = places.len();
-    out.places = places
+    // Copies of one repository are one place: the first of them.
+    let mut families: HashMap<String, usize> = HashMap::new();
+    let mut apart: Vec<(WorkPlace, Vec<Found>, u8, u8)> = Vec::new();
+    for x in places {
+        let family = (x.0.kind == "repo").then(|| family_of(&x.0.path)).flatten();
+        let first = family.map(|f| *families.entry(f).or_insert(apart.len()));
+        match first.and_then(|i| apart.get_mut(i)) {
+            Some(p) => p.0.copies.push(x.0.path),
+            None => apart.push(x),
+        }
+    }
+    out.places_total = apart.len();
+    out.places = apart
         .into_iter()
         .take(req.limit)
         .map(|(mut p, files, _, _)| {
@@ -836,9 +957,9 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
             }
             p.files = files
                 .into_iter()
-                .take(JSON_FILES)
+                .take(PLACE_FILES)
                 .map(|f| WorkFile {
-                    exists: exists(&f.path),
+                    exists: f.exists,
                     how: f.how,
                     indexed: None,
                     last: touch(f.turn),
@@ -916,23 +1037,25 @@ fn gone(exists: Option<bool>) -> &'static str {
 }
 
 impl WorkTouch {
-    fn render(&self) -> String {
-        let asked = if self.asked.is_empty() {
-            "(what was asked there was not read)".to_string()
+    /// `<time>, chat <short id>: "<asked>"`, the words left out when `said`
+    /// has this message already.
+    fn render(&self, said: &mut HashSet<(String, Option<usize>)>) -> String {
+        let origin = format!("{}, chat {}", minute(self.time.as_deref()), self.short);
+        if !said.insert((self.session.clone(), self.position)) {
+            return origin;
+        }
+        let earlier = if self.asked_earlier { " earlier" } else { "" };
+        if self.asked.is_empty() {
+            format!("{origin}: (nothing typed there is known)")
         } else {
-            format!("\"{}\"", self.asked)
-        };
-        format!(
-            "{}, chat {}: {asked}",
-            minute(self.time.as_deref()),
-            self.session
-        )
+            format!("{origin}:{earlier} \"{}\"", self.asked)
+        }
     }
 }
 
 impl WorkPlace {
     /// `repo <path>, <time>, chat <id>: "<asked>"`; a link with its title.
-    pub fn render_line(&self) -> String {
+    fn render_line(&self, said: &mut HashSet<(String, Option<usize>)>) -> String {
         let (title, note) = if self.kind == "link" {
             let title = self.title.iter().map(|t| format!("\"{t}\" ")).collect();
             (title, self.how.tag())
@@ -943,7 +1066,7 @@ impl WorkPlace {
             "{} {title}{}{note}, {}",
             self.kind,
             self.path,
-            self.last.render()
+            self.last.render(said)
         )
     }
 }
@@ -959,31 +1082,57 @@ impl RecentWork {
         }
     }
 
-    /// The places, one line each with their newest files below.
+    /// The places, one line each; below it a few files, those of one message
+    /// on one line, and where else the repository lies.
     pub fn render_places(&self) -> String {
         let mut s = String::new();
+        let mut said = HashSet::new();
         for p in &self.places {
-            let _ = writeln!(s, "{}", p.render_line());
-            for f in p.files.iter().take(TEXT_FILES) {
+            let _ = writeln!(s, "{}", p.render_line(&mut said));
+            let mut groups: Vec<(&WorkTouch, Vec<String>)> = vec![(&p.last, Vec::new())];
+            for f in &p.files {
                 let rel = f
                     .path
                     .strip_prefix(&p.path)
                     .map_or(f.path.as_str(), |r| r.trim_start_matches('/'));
-                let last = if f.last == p.last {
-                    String::new()
-                } else if f.last.session == p.last.session && f.last.position == p.last.position {
-                    format!(", {}", minute(f.last.time.as_deref()))
+                // Said of the whole place already.
+                let gone = if p.exists == Some(false) {
+                    ""
                 } else {
-                    format!(", {}", f.last.render())
+                    gone(f.exists)
                 };
-                let named = f.how.tag();
-                let _ = writeln!(s, "  {rel}{named}{}{last}", gone(f.exists));
+                let name = format!("{rel}{}{gone}", f.how.tag());
+                match groups.iter_mut().find(|(l, _)| **l == f.last) {
+                    Some(g) => g.1.push(name),
+                    None => groups.push((&f.last, vec![name])),
+                }
             }
-            if p.files_total > TEXT_FILES {
-                let _ = writeln!(s, "  +{} more files", p.files_total - TEXT_FILES);
+            for (last, names) in groups.iter().filter(|g| !g.1.is_empty()) {
+                let names = names.join(", ");
+                let _ = if **last == p.last {
+                    writeln!(s, "  {names}")
+                } else {
+                    writeln!(s, "  {names} ({})", last.render(&mut said))
+                };
             }
-            if p.source_files > 0 {
-                let _ = writeln!(s, "  source files: {}", p.source_files);
+            let more = p.files_total - p.files.len();
+            let rest: Vec<String> = [(more, "more files"), (p.source_files, "source files")]
+                .into_iter()
+                .filter(|(n, _)| *n > 0)
+                .map(|(n, what)| format!("{n} {what}"))
+                .collect();
+            if !rest.is_empty() {
+                let _ = writeln!(s, "  + {}", rest.join(", "));
+            }
+            if !p.copies.is_empty() {
+                let shown: Vec<&str> = p.copies.iter().take(COPIES).map(String::as_str).collect();
+                let more = p.copies.len() - shown.len();
+                let more = if more > 0 {
+                    format!(", {more} more")
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(s, "  other copies: {}{more}", shown.join(", "));
             }
         }
         s
@@ -1020,7 +1169,7 @@ impl RecentWork {
                 s,
                 "pasted text, {} characters, content not kept, {}",
                 p.chars,
-                p.last.render()
+                p.last.render(&mut HashSet::new())
             );
         }
         if self.pastes_total > self.pastes.len() {

@@ -52,7 +52,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
             description: "The compact text of one queued session's transcript, from the end backwards in pages: the person's typed messages in full with their position, the assistant's last text of each turn shortened, the files written; no tool output, no thinking. Pasted and injected text shows as a note and is never the person's words. Gives the stamp session_note needs. A running session not yet registered is found in the transcript roots by its id and registered (not in the read-only profile).",
             input_schema: schema(
                 json!({
-                    "session": {"type": "string", "maxLength": 100, "description": "The session id, as session_queue lists it."},
+                    "session": {"type": "string", "maxLength": 100, "description": "The session id, as session_queue lists it, or its start as recent_work shows it."},
                     "page": {"type": "integer", "minimum": 1, "description": "Page 1 is the newest; default 1."},
                     "position": {"type": "integer", "minimum": 1, "description": "One typed message in full instead of a page."},
                     "offset": {"type": "integer", "minimum": 0, "description": "With position: characters to skip, as the digest says."},

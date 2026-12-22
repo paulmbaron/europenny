@@ -262,7 +262,7 @@ fn a_huge_transcript_stays_within_the_bound_and_its_end_is_read() {
     let r = w.find("late.rs");
     assert_eq!(paths(&r), [f.as_str()]);
     assert_eq!(r.places[0].last.position, None);
-    assert!(r.render_text().contains("was not read"));
+    assert!(r.render_text().contains("nothing typed there is known"));
     assert!(
         r.not_covered[0].contains("only in their newest part"),
         "{r:?}"
@@ -373,20 +373,25 @@ fn turn(session: &str, time: &str, text: &str, files: &[&str], folders: &[&str])
 
 #[test]
 fn the_view_orders_filters_and_leaves_noise_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let base = normal_path(&tmp.path().to_string_lossy(), cfg!(windows)).unwrap();
+    let file = format!("{base}/none/app/a.rs");
+    let odd = format!("{base}/none/./app//a.rs");
+    let gone = format!("{base}/none");
     let work = ChatWork {
         turns: vec![
             turn(
                 "a",
                 "2026-12-01T09:00:00Z",
                 "Größe ändern",
-                &["C:\\none\\app\\a.rs"],
-                &["C:\\none"],
+                &[&odd],
+                &[&gone],
             ),
             turn(
                 "b",
                 "2026-12-10T09:00:00Z",
                 "again",
-                &["c:/none/app/a.rs", "/tmp/x/a.rs"],
+                &[&file, "/scratch/x/a.rs"],
                 &[],
             ),
             turn(
@@ -399,17 +404,22 @@ fn the_view_orders_filters_and_leaves_noise_out() {
         ],
         ..ChatWork::default()
     };
-    let skip = Skip::of(["/tmp", "/home/m/.claude"].into_iter());
+    let skip = Skip::of(["/scratch", "/home/m/.claude"].into_iter());
     let r = recent_work(&work, &skip, &ask(""));
-    // One file under two spellings, its newest chat first; both noise out.
-    assert_eq!(r.places[0].path, "C:/none/app");
+    // One file under two spellings, its newest chat first; the folder that
+    // went with it is the place; both noise out.
+    assert_eq!(r.places[0].path, gone);
     assert_eq!(
         (r.places[0].files_total, r.places[0].last.session.as_str()),
         (1, "b")
     );
-    assert_eq!((r.places_total, r.left_out), (2, 2));
+    assert_eq!((r.places_total, r.left_out), (1, 2));
     assert_eq!(r.places[0].files[0].exists, Some(false));
-    assert!(r.render_text().contains("a.rs [no longer there]"));
+    let text = r.render_text();
+    assert!(
+        text.contains("none [no longer there], ") && text.contains("  app/a.rs\n"),
+        "{text}"
+    );
     // Words of the turn, folded; the path separator either way.
     let r = recent_work(&work, &skip, &ask("groesse"));
     assert_eq!(r.places[0].last.session, "a");
@@ -788,4 +798,104 @@ fn timing_of_the_second_read_of_80_chats() {
     let t = Instant::now();
     assert_eq!(w.find("f7-3.csv").places.len(), 1);
     eprintln!("recent_work, cold: {:?}", t.elapsed());
+}
+
+#[test]
+fn one_line_of_origin_and_copies_do_not_crowd_out() {
+    let w = World::new();
+    let origin = "[core]\n[remote \"origin\"]\n\turl = https://key@example.org/tool.git\n";
+    w.file("tool/.git/HEAD");
+    std::fs::write(w.tmp.path().join("tool/.git/config"), origin).unwrap();
+    // Two worktrees, a clone, and another repository without an origin.
+    for t in ["one", "two"] {
+        w.file(&format!("wt/{t}/tool-notes.md"));
+        let link = format!("gitdir: {}/.git/worktrees/{t}\n", w.path("tool"));
+        std::fs::write(w.tmp.path().join(format!("wt/{t}/.git")), link).unwrap();
+    }
+    w.file("clone/.git/HEAD");
+    let slash = origin.replace("tool.git", "tool/");
+    std::fs::write(w.tmp.path().join("clone/.git/config"), slash).unwrap();
+    w.file("other/.git/HEAD");
+    let main: Vec<String> = (0..9)
+        .map(|i| w.file(&format!("tool/tool-{i}.md")))
+        .collect();
+    let main: Vec<&str> = main.iter().map(String::as_str).collect();
+    let far = [
+        w.path("wt/one/tool-notes.md"),
+        w.path("wt/two/tool-notes.md"),
+        w.file("clone/tool-c.md"),
+        w.file("other/tool-o.md"),
+    ];
+    let far: Vec<&str> = far.iter().map(String::as_str).collect();
+    let (a, b) = ("aaaaaaaa-1111-2222", "bbbbbbbb-1111-2222");
+    let work = ChatWork {
+        turns: vec![
+            turn(a, "2026-12-01T09:00:00Z", "First things.", &far, &[]),
+            turn(b, "2026-12-02T09:00:00Z", "Then these.", &main[..2], &[]),
+            turn(a, "2026-12-03T09:00:00Z", "Go on.", &main[2..], &[]),
+        ],
+        ..ChatWork::default()
+    };
+    let r = recent_work(&work, &Skip::default(), &ask("tool"));
+    let shown: Vec<&str> = r.places.iter().map(|p| p.path.as_str()).collect();
+    assert_eq!(shown, [w.path("tool"), w.path("other")]);
+    assert_eq!((r.places[0].files.len(), r.places[0].files_total), (4, 9));
+    let text = r.render_places();
+    let want = format!(
+        "repo {}, 2026-12-03 09:00 UTC, chat aaaaaaaa: \"Go on.\"\n  tool-2.md, tool-3.md, tool-4.md, tool-5.md\n  + 5 more files\n  other copies: {}, {}, {}\nrepo {},",
+        w.path("tool"),
+        w.path("clone"),
+        w.path("wt/one"),
+        w.path("wt/two"),
+        w.path("other"),
+    );
+    assert!(text.starts_with(&want), "{text}\n{want}");
+    assert!(!text.contains("key@"));
+    let r = recent_work(&work, &Skip::default(), &ask("tool-1.md"));
+    assert!(r.render_text().contains("chat bbbbbbbb: \"Then these.\""));
+    // Two chats that start alike keep their whole ids.
+    let mut alike = work.clone();
+    alike.turns[1].session = "aaaaaaaa-9999".into();
+    let r = recent_work(&alike, &Skip::default(), &ask("tool-1.md"));
+    assert!(r.render_text().contains("chat aaaaaaaa-9999:"));
+}
+
+#[test]
+fn a_turn_without_words_shows_the_message_before_it() {
+    let mut image = turn("a", "2026-12-02T09:00:00Z", "", &["/gone/x.md"], &[]);
+    image.position = 2;
+    let work = ChatWork {
+        turns: vec![
+            image,
+            turn("a", "2026-12-01T09:00:00Z", "Draw the plan.", &[], &[]),
+            turn("b", "2026-12-01T10:00:00Z", "Another chat.", &[], &[]),
+            turn("c", "2026-12-01T10:00:00Z", "", &["/gone/y.md"], &[]),
+        ],
+        ..ChatWork::default()
+    };
+    let r = recent_work(&work, &Skip::default(), &ask("x.md"));
+    let last = &r.places[0].last;
+    assert_eq!((last.position, last.asked_earlier), (Some(1), true));
+    assert!(
+        r.render_text()
+            .contains("chat a: earlier \"Draw the plan.\"")
+    );
+    let r = recent_work(&work, &Skip::default(), &ask("y.md"));
+    assert!(r.render_text().contains("(nothing typed there is known)"));
+}
+
+#[test]
+fn a_session_is_found_by_an_unambiguous_start_of_its_id() {
+    let w = World::new();
+    for id in ["abcdefgh-1", "abcdefgh-2", "bbcdefgh-1"] {
+        w.chat(id, &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")]);
+        sweep_registers(&w, id);
+    }
+    let v = queue_view(&w.data()).unwrap();
+    let id = |s: &str| v.find(s).map(|e| e.session_id.clone());
+    assert_eq!(id("bbcdefgh").as_deref(), Some("bbcdefgh-1"));
+    assert_eq!(id("abcdefgh-2").as_deref(), Some("abcdefgh-2"));
+    assert_eq!((id("abcdefgh"), id("bbcdefg")), (None, None));
+    let d = crate::session_digest(&w.data(), "bbcdefgh", crate::DigestRequest::default());
+    assert_eq!(d.unwrap().session, "bbcdefgh-1");
 }
