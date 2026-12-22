@@ -53,11 +53,12 @@ use crate::config::IntakeConfig;
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, filed_hashes, human_size};
+use crate::index_scope::default_roots;
 use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
 use crate::outside::{Place, is_absolute_text, locate};
 use crate::recover::{
-    LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of, vaults,
+    LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
 };
 use crate::safety::{
     canonical_inside, check_folder_setting, check_id, check_vault, is_link, plain_segments, shown,
@@ -536,8 +537,8 @@ fn target_ext(name: &str) -> String {
 }
 
 /// Resolve one original the session named: a regular file in the inbox, or,
-/// named by its absolute path, one outside the data folder where the rules
-/// of `outside.rs` and the settings allow it. The canonical path, the path
+/// named by its absolute path, one anywhere else where the rules of
+/// `outside.rs` and the settings allow it. The canonical path, the path
 /// as recorded and whether it lies outside.
 fn resolve_original(
     cfg: &IntakeConfig,
@@ -549,7 +550,7 @@ fn resolve_original(
     }
     if !cfg.outside_originals {
         return Err(format!(
-            "`{given}` is not named inside the inbox {}/: this server runs without the person (read-only or unattended profile), and only the full profile files a document from where it lies",
+            "`{given}` is not named inside the inbox {}/, and this runs without the person (a read-only or unattended server, or a reading run), where only inbox files are filed; leave it for a chat with the person",
             cfg.inbox_dir
         ));
     }
@@ -580,7 +581,7 @@ fn resolve_in_inbox(
     }
     let inbox_canon = &canonical_inside(root_canon, &inbox).map_err(|_| {
         format!(
-            "there is no inbox folder {}/ in the data folder, so `{given}` is not in it; name a file elsewhere by its full path",
+            "there is no inbox folder {}/ in the data folder, so `{given}` is not in it; ask the person where the file is",
             cfg.inbox_dir
         )
     })?;
@@ -595,7 +596,7 @@ fn resolve_in_inbox(
         .join("/");
     let meta = std::fs::symlink_metadata(&abs).map_err(|_| {
         format!(
-            "`{given}` is not in the inbox {}/ (call inbox for the names; a file elsewhere is named by its full path)",
+            "`{given}` is not in the inbox {}/; call inbox for the names, or ask the person where the file is",
             cfg.inbox_dir
         )
     })?;
@@ -888,19 +889,31 @@ pub fn plan_write(
         }
         match std::fs::symlink_metadata(&vault_dir) {
             Err(_) if req.create_vault => {}
-            Err(_) => {
-                let known = vaults(cfg);
-                if known.is_empty() {
+            Err(_) => match default_roots(root, &cfg.inbox_dir) {
+                Ok(known) if known.is_empty() => {
                     // The first one needs no permission, so no warning.
                     plan.check.problems.retain(|p| p.code != "new_vault");
                     plan.first_vault = Some(v.clone());
-                } else {
+                }
+                Ok(known) => {
+                    let more = known.len().saturating_sub(MAX_SECTION);
+                    let more = if more > 0 {
+                        format!(" and {more} more")
+                    } else {
+                        String::new()
+                    };
                     refusals.push(format!(
-                        "the vault `{v}` does not exist; there is {}: use the one that fits, or ask the person and write with new_vault to create another",
-                        known.join(", ")
+                        "the vault `{v}` does not exist; the data folder has {}{more}: use the one that fits, or ask the person and write with new_vault to create another",
+                        known
+                            .iter()
+                            .take(MAX_SECTION)
+                            .map(String::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", ")
                     ));
                 }
-            }
+                Err(e) => refusals.push(format!("the vault `{v}` does not exist: {e}")),
+            },
             Ok(m) if m.file_type().is_symlink() => {
                 refusals.push(format!(
                     "the vault `{v}` is a link; europenny writes only into real folders"
@@ -2572,6 +2585,34 @@ mod vault_tests {
     use super::*;
     use crate::testutil::draft;
 
+    /// Folders the person already has are named, not joined by another.
+    #[test]
+    fn the_first_vault_is_asked_for_beside_other_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        for d in ["Wohnen", "Auto/2024", "eingang", "_europenny", ".git"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let cfg = IntakeConfig::new(tmp.path());
+        let day = europenny_facts::parse_iso_date("2026-12-04").unwrap();
+        let of = |vault: &str| {
+            let t = draft("gym-price-letter.md")
+                .replace("title:", "source: \"mail:m1\"\ntitle:")
+                .replace("vault: vertraege", &format!("vault: {vault}"));
+            let req = WriteRequest {
+                draft: &t,
+                vault: None,
+                originals: &[],
+                create_vault: false,
+            };
+            plan_write(&cfg, &cfg.load_base().unwrap(), &req, day).unwrap()
+        };
+        let plan = of("home");
+        assert!(!plan.can_write());
+        let e = plan.refusals.join("\n");
+        assert!(e.contains("Auto, Wohnen") && !e.contains("eingang"), "{e}");
+        assert!(of("Wohnen").can_write());
+    }
+
     #[test]
     fn the_first_vault_is_created_and_a_second_is_asked_for() {
         let tmp = tempfile::tempdir().unwrap();
@@ -2609,7 +2650,7 @@ mod vault_tests {
             .unwrap_err()
             .render_text();
         assert!(
-            e.contains("`contract` does not exist; there is contracts:"),
+            e.contains("`contract` does not exist") && e.contains("contracts"),
             "{e}"
         );
         let agreed = WriteRequest {
@@ -2763,14 +2804,15 @@ mod outside_tests {
             &c.clone().with_outside_originals(false),
             std::slice::from_ref(&file),
         );
-        assert!(e.contains("only the full profile"), "{e}");
+        assert!(e.contains("without the person"), "{e}");
         let mk = |rel: &str| {
             let p = dl.path().join(rel);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, "x").unwrap();
             p.to_string_lossy().into_owned()
         };
-        let sheet = "vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md";
+        let sheet = "vertraege/akten/filed.pdf";
+        std::fs::write(data.path().join(sheet), "x").unwrap();
         for (given, why) in [
             (mk(".claude/notes.txt"), "hidden folder"),
             (mk(".secret.txt"), "hidden"),
@@ -2782,9 +2824,12 @@ mod outside_tests {
             (dl.path().to_string_lossy().into_owned(), "not an image"),
             (
                 data.path().join(sheet).to_string_lossy().into_owned(),
-                "not in its inbox",
+                "sheets folder",
             ),
             ("//server/share/x.pdf".to_string(), "network"),
+            (mk("notes.md"), "not an image"),
+            (mk("other/_europenny/x.pdf"), "another europenny"),
+            (mk("other/home/x.pdf"), "another europenny"),
         ] {
             let e = refused(&c, std::slice::from_ref(&given));
             assert!(e.contains(why), "{given}: {e}");
@@ -2810,6 +2855,43 @@ mod outside_tests {
         assert!(e.contains("passes through a link"), "{e}");
         let big = c.clone().with_max_original_mb(0);
         assert!(refused(&big, &[file]).contains("above the limit"));
+    }
+
+    /// A paper that lies in the data folder, not in the inbox, is copied
+    /// like any other.
+    #[test]
+    fn a_paper_in_the_data_folder_is_copied_and_stays() {
+        let data = data_copy();
+        let c = cfg(data.path());
+        let put = |rel: &str| {
+            let p = data.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, b"%PDF-1.4 synthetic letter").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        for (rel, why) in [
+            ("_europenny/scan.pdf", "belongs to europenny"),
+            ("vertraege/akten/scan.pdf", "sheets folder"),
+            ("vertraege/AKTEN/scan.pdf", "sheets folder"),
+            ("vertraege/.keys/scan.pdf", "hidden"),
+            ("vertraege/notes.txt", "not an image"),
+            // A second stream of a file, not a paper.
+            #[cfg(windows)]
+            ("vertraege/notes.txt:scan.pdf", "not a plain path"),
+        ] {
+            let e = refused(&c, &[put(rel)]);
+            assert!(e.contains(why), "{rel}: {e}");
+        }
+        assert!(crate::testutil::dir_link(
+            &data.path().join("linked"),
+            &data.path().join("vertraege")
+        ));
+        let given = put("vertraege/2026/Letter.pdf");
+        let e = refused(&c, &[put("linked/2026/Letter.pdf")]);
+        assert!(e.contains("through a link"), "{e}");
+        let out = write_sheet(&c, &req(&text(), std::slice::from_ref(&given)), today()).unwrap();
+        assert!(out.originals[0].outside);
+        assert!(Path::new(&given).is_file() && data.path().join(COPY).is_file());
     }
 
     /// The full path of an inbox file is that inbox file: moved as ever.

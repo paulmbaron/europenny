@@ -23,6 +23,9 @@ pub struct Settings {
     pub data_dir: PathBuf,
     /// The bank store; it may be missing.
     pub db_path: PathBuf,
+    /// True in a reading run, whatever the profile: decided here for the
+    /// server and the command line.
+    pub reading_run: bool,
     /// Why the folder names cannot be known (a damaged settings file):
     /// every tool answers with it.
     pub folders_problem: Option<String>,
@@ -239,6 +242,7 @@ impl Settings {
             run_limit: DEFAULT_RUN_LIMIT,
             max_original_mb: europenny_intake::DEFAULT_MAX_ORIGINAL_MB,
             created_now: false,
+            reading_run: europenny_sessions::in_reading_run(),
         }
         .with_folders(None, None)
     }
@@ -273,7 +277,7 @@ impl Settings {
             .with_facts(self.config())
             .with_max_original_mb(self.max_original_mb)
             // Without the person, documents come from the inbox only.
-            .with_outside_originals(self.profile == ToolProfile::Full);
+            .with_outside_originals(self.profile == ToolProfile::Full && !self.reading_run);
         // Tests put their drop folders in temporary folders, which lie in
         // AppData; a build for use always applies every system folder.
         #[cfg(test)]

@@ -403,7 +403,7 @@ pub fn is_area_name(name: &str, inbox_dir: &str) -> bool {
 
 /// Every top-level folder of the data folder that is not hidden (`.` or
 /// `_`), not the inbox and not a link.
-fn default_roots(data_dir: &Path, inbox_dir: &str) -> Result<Vec<String>, IntakeError> {
+pub(crate) fn default_roots(data_dir: &Path, inbox_dir: &str) -> Result<Vec<String>, IntakeError> {
     let mut out: Vec<String> = Vec::new();
     for name in top_names(data_dir)? {
         let is_dir = std::fs::symlink_metadata(data_dir.join(&name))

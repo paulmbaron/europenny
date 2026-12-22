@@ -71,8 +71,8 @@ fn only_the_full_profile_takes_a_full_path() {
         "folder/".repeat(60)
     );
     for (profile, why) in [
-        (crate::ToolProfile::ReadOnly, "only the full profile"),
-        (crate::ToolProfile::Unattended, "only the full profile"),
+        (crate::ToolProfile::ReadOnly, "without the person"),
+        (crate::ToolProfile::Unattended, "without the person"),
         (crate::ToolProfile::Full, "is not there"),
     ] {
         let mut s = Settings::new(&data);

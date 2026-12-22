@@ -143,27 +143,11 @@ fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     assert_eq!(spool_count(&w.data), 1);
     // At a session's start: registered, and exactly one line for the
-    // session on stdout; nothing under the reading run's variable. The
-    // very first start answers in JSON, with a message for the person.
+    // session on stdout; nothing under the reading run's variable.
     let mut start: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
     start["hook_event_name"] = serde_json::json!("SessionStart");
     let start = start.to_string();
-    let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
     let id = start_id(&start);
-    let first: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    let person = first["systemMessage"].as_str().unwrap();
-    assert!(
-        person.starts_with("europenny is on.") && person.contains("archive = false"),
-        "{person}"
-    );
-    let context = first["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(
-        context.contains(&id) && context.ends_with(europenny_mcp::NOTHING_RECORDED),
-        "{context}"
-    );
-    assert_eq!(first["hookSpecificOutput"]["hookEventName"], "SessionStart");
     let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
@@ -172,7 +156,7 @@ fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
             europenny_mcp::NOTHING_RECORDED
         )
     );
-    assert_eq!(spool_count(&w.data), 3);
+    assert_eq!(spool_count(&w.data), 2);
     let out = run(
         &["session", "mark", "--data", d],
         start.as_bytes(),
@@ -557,6 +541,77 @@ fn copy_tree(from: &Path, to: &Path) {
 /// transcript root is learned from the hook, the chat learns its id and
 /// the start brief (counts and names only), quickly; at its end the hook
 /// prints nothing; the sweep then finds the chats without configuration.
+/// The very first start on a new data folder answers in JSON, with a
+/// message for the person; the next one in plain lines.
+#[test]
+fn the_first_start_ever_tells_the_person() {
+    let w = world();
+    let data = w.data.with_file_name("papers");
+    let d = data.to_str().unwrap();
+    let mut start: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
+    start["hook_event_name"] = serde_json::json!("SessionStart");
+    let start = start.to_string();
+    let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
+    let first: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let person = first["systemMessage"].as_str().unwrap();
+    assert!(
+        person.starts_with("europenny is on.")
+            && person.contains("its folder inbox")
+            && person.contains("archive = false"),
+        "{person}"
+    );
+    let context = session_text(&out.stdout);
+    assert!(
+        context.contains(&start_id(&start))
+            && context
+                .trim_end()
+                .ends_with(europenny_mcp::NOTHING_RECORDED),
+        "{context}"
+    );
+    let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
+    assert!(out.stdout.starts_with(b"europenny: this chat is session"));
+}
+
+/// A reading run files nothing from outside the inbox: the variable is
+/// enough, whatever the command.
+#[test]
+fn a_reading_run_takes_no_outside_original() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    let paper = w.data.with_file_name("paper.pdf");
+    std::fs::write(&paper, "%PDF-1.4 synthetic").unwrap();
+    let draft = w.data.with_file_name("draft.md");
+    std::fs::write(&draft, "---\nid: 2026-12-01-x\n---\n").unwrap();
+    for cmd in ["check", "write"] {
+        let args = [
+            "intake",
+            cmd,
+            "--data",
+            d,
+            draft.to_str().unwrap(),
+            "--original",
+            paper.to_str().unwrap(),
+        ];
+        let mut args = args.to_vec();
+        if cmd == "write" {
+            args.push("--unchecked");
+        }
+        let said = |env| {
+            let o = run(&args, b"", env);
+            assert!(!o.status.success());
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&o.stdout),
+                String::from_utf8_lossy(&o.stderr)
+            )
+        };
+        let t = said(Some(("EUROPENNY_SESSION_RUN", "1")));
+        assert!(t.contains("without the person"), "{cmd}: {t}");
+        let t = said(None);
+        assert!(!t.contains("without the person"), "{cmd}: {t}");
+    }
+}
+
 /// What the session reads of a start: plain text, or at the first start
 /// ever the context in the hook's JSON.
 fn session_text(stdout: &[u8]) -> String {

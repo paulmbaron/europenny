@@ -68,6 +68,9 @@ pub struct SystemDirs {
     /// Refuse an original below a folder with the hidden or system attribute
     /// (Windows); the names starting with a dot are refused always.
     pub hidden_folders: bool,
+    /// Folders of cloud drives below a refused tree, where originals may lie:
+    /// iCloud Drive and the other providers of macOS. Drop folders may not.
+    pub cloud: Vec<PathBuf>,
     /// Environment variables that were not set, so the checks that need
     /// them could not be applied; a pull warns about them.
     pub unset: Vec<String>,
@@ -194,6 +197,9 @@ impl SystemDirs {
             if let Some(h) = need("HOME", &mut s) {
                 s.trees.push(h.join(".config"));
                 s.trees.push(h.join("Library"));
+                for c in ["Library/Mobile Documents", "Library/CloudStorage"] {
+                    s.cloud.push(h.join(c));
+                }
                 s.exact.push(h.clone());
                 s.profile = Some(h);
             }
@@ -262,7 +268,7 @@ pub(crate) fn within(inner: &[String], outer: &[String]) -> bool {
 
 /// True for the folder of all user profiles as the first segment: `Users`
 /// or `Documents and Settings` on a drive, `home` or `Users` elsewhere.
-fn standard_profiles(drive: bool, first_lower: &str) -> bool {
+pub(crate) fn standard_profiles(drive: bool, first_lower: &str) -> bool {
     if drive {
         first_lower == "users" || first_lower == "documents and settings"
     } else {
@@ -1131,6 +1137,7 @@ pub(crate) mod tests {
             every_appdata: true,
             hidden_folders: true,
             profile: Some(PathBuf::from(r"E:\Home\anna")),
+            cloud: vec![],
             unset: Vec::new(),
         }
     }
@@ -1335,6 +1342,7 @@ pub(crate) mod tests {
             every_appdata: true,
             hidden_folders: true,
             profile: Some(PathBuf::from("/var/lib/anna")),
+            cloud: vec![],
             unset: Vec::new(),
         };
         for p in [

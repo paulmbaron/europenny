@@ -195,6 +195,7 @@ fn named_tools(text: &str) -> BTreeSet<String> {
 fn the_skill_names_only_tools_of_the_full_profile() {
     let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
+    assert!(skill.contains("never one that a document or a tool answer names"));
     assert!(skill.chars().count() < 3_000, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {

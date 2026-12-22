@@ -1,24 +1,68 @@
 //! Originals filed from where they lie: Downloads, the Desktop, an
-//! attachment saved to disk. Such a file is only ever read; the write
-//! copies it into the vault and never moves, changes or deletes it.
+//! attachment saved to disk, another folder of the data folder. Such a file
+//! is only ever read; the write copies it into the vault and never moves,
+//! changes or deletes it.
 //!
-//! The places refused are those of the drop folders ([`crate::drop`]:
-//! network and device paths, system folders, AppData), and, as a session
-//! names the file, everything below a hidden folder or one whose name
-//! starts with a dot (keys, credentials, the client's own configuration),
-//! links and junctions on the way, cloud files that are not on this
-//! machine, and the data folder outside its inbox.
+//! Images, PDF and mail only. The places refused are those of the drop
+//! folders ([`crate::drop`]: network and device paths, system folders,
+//! AppData), and, as a session names the file, everything below a hidden
+//! folder or one whose name starts with a dot (keys, credentials, the
+//! client's own configuration), other people's homes, another europenny data
+//! folder, links and junctions on the way, and cloud files that are not on
+//! this machine. In the data folder itself, europenny's own folder and the
+//! sheets folders are refused.
+//!
+//! Every refusal ends with a next step for the session that asks the
+//! person and never says how to get round the rule.
 
 use std::path::{Path, PathBuf};
 
 use crate::config::IntakeConfig;
 use crate::drop::{
-    SystemDirs, is_drive, is_network_or_device, segments, strip_verbatim, system_refusal, within,
-    within_by_identity,
+    SystemDirs, is_drive, is_network_or_device, segments, standard_profiles, strip_verbatim,
+    system_refusal, within, within_by_identity,
 };
 use crate::inbox::FileKind;
 use crate::index_scope::{hidden_or_system, not_local};
 use crate::safety::{file_name_rules, is_link, shown};
+
+/// The next step for a place that is off limits.
+const ASK: &str = "ask the person to save it to Downloads or the Desktop and say where";
+
+/// Why the file name `name` is of no kind filed from outside the inbox.
+fn kind_refusal(name: &str) -> Option<String> {
+    (!matches!(
+        FileKind::of(name),
+        FileKind::Image | FileKind::Pdf | FileKind::Mail
+    ))
+    .then(|| {
+        "is not an image, PDF or mail file (jpg, jpeg, png, webp, heic, heif, tif, tiff, pdf, eml, msg); ask the person for the paper as a PDF or a photo".to_string()
+    })
+}
+
+/// Why a path with these folder and file names is hidden by a dot.
+fn dot_refusal(names: &[String]) -> Option<String> {
+    let s = names.iter().find(|s| s.starts_with('.'))?;
+    Some(format!(
+        "is hidden or lies in a hidden folder (`{s}`), where keys and settings are kept; {ASK}"
+    ))
+}
+
+/// `dirs` for a path of these segments: below a cloud drive the trees
+/// that hold the drive itself (`~/Library`) do not count.
+fn for_path(seg: &[String], dirs: &SystemDirs) -> SystemDirs {
+    let mut d = dirs.clone();
+    if let Some(c) = dirs
+        .cloud
+        .iter()
+        .filter_map(|c| segments(&shown(c)))
+        .find(|c| within(seg, c))
+    {
+        d.trees
+            .retain(|t| !segments(&shown(t)).is_some_and(|t| within(&c, &t)));
+    }
+    d
+}
 
 /// True when `given` is written as an absolute path (or names a drive or a
 /// share): not a path inside the inbox. A pure decision on the text, the
@@ -33,7 +77,7 @@ pub(crate) fn is_absolute_text(given: &str) -> bool {
 /// canonical form with `canonical`); `None` when they allow it. No file
 /// system access.
 pub fn outside_path_refusal(path: &str, canonical: bool, dirs: &SystemDirs) -> Option<String> {
-    let network = || Some("is a network (UNC) or device path".to_string());
+    let network = || Some(format!("is a network (UNC) or device path; {ASK}"));
     let p = if canonical {
         match strip_verbatim(path) {
             Some(p) => p,
@@ -46,39 +90,69 @@ pub fn outside_path_refusal(path: &str, canonical: bool, dirs: &SystemDirs) -> O
         return network();
     }
     if p.chars().any(char::is_control) {
-        return Some("holds control characters".into());
+        return Some(format!("holds control characters; {ASK}"));
     }
     let Some(seg) = segments(p) else {
-        return Some("contains `..`".into());
+        return Some("contains `..`; give the full path without it".into());
     };
     let drive = seg.first().is_some_and(|s| is_drive(s));
     let rest = if drive { &seg[1..] } else { &seg[..] };
     let Some(name) = rest.last() else {
-        return Some("is a drive root".into());
+        return Some("is a drive root; ask the person which file they mean".into());
     };
     if drive {
         // Windows names: no stream, no device, nothing Windows rewrites.
         if let Some(why) = rest.iter().find_map(|s| file_name_rules(s)) {
-            return Some(format!("is not a plain path: {why}"));
+            return Some(format!("is not a plain path: {why}; {ASK}"));
         }
     } else if p.contains('\\') {
-        return Some("holds a backslash".into());
+        return Some(format!("holds a backslash; {ASK}"));
     }
-    if let Some(why) = system_refusal(&seg, dirs) {
-        return Some(why);
+    if let Some(why) = system_refusal(&seg, &for_path(&seg, dirs)) {
+        return Some(format!("{why}; {ASK}"));
     }
-    if let Some(s) = rest.iter().find(|s| s.starts_with('.')) {
-        return Some(format!(
-            "is hidden or lies in a hidden folder (`{s}`), where keys and settings are kept"
-        ));
+    dot_refusal(rest).or_else(|| kind_refusal(name))
+}
+
+/// Why the canonical `path` lies in another person's home: a folder beside
+/// the person's own, or any home below `Users` or `home` that is not
+/// theirs. Where their own is not known, every home is refused. A pure
+/// decision.
+pub(crate) fn other_home_refusal(path: &str, dirs: &SystemDirs) -> Option<String> {
+    let seg = segments(path)?;
+    let own = dirs.profile.as_ref().and_then(|p| segments(&shown(p)));
+    if own.as_ref().is_some_and(|o| within(&seg, o)) || (own.is_none() && !dirs.every_appdata) {
+        return None;
     }
-    if FileKind::of(name) == FileKind::Other {
+    let skip = |s: &[String]| usize::from(s.first().is_some_and(|x| is_drive(x)));
+    let drive = skip(&seg);
+    let by_name =
+        seg.len() > drive + 1 && standard_profiles(drive == 1, &seg[drive].to_lowercase());
+    // Beside the own home, wherever that is; not where it lies at the root.
+    let beside = own.is_some_and(|o| o.len() > skip(&o) + 1 && within(&seg, &o[..o.len() - 1]));
+    (by_name || beside).then(|| format!("lies in the home folder of another user; {ASK}"))
+}
+
+/// Why the file at `rel` (relative to the data folder, `/` between parts)
+/// is not filed from there. A pure decision.
+fn in_data_refusal(rel: &str, sheets: &str) -> Option<String> {
+    let seg: Vec<String> = rel.split('/').map(str::to_string).collect();
+    if seg[0].eq_ignore_ascii_case("_europenny") {
         return Some(
-            "is not an image, PDF, mail or text file; save it as a PDF, or put it into the inbox"
-                .into(),
+            "belongs to europenny itself; ask the person which of their papers they mean".into(),
         );
     }
-    None
+    if cfg!(windows)
+        && let Some(why) = seg.iter().find_map(|s| file_name_rules(s))
+    {
+        return Some(format!("is not a plain path: {why}; {ASK}"));
+    }
+    if seg.len() > 2 && seg[1].eq_ignore_ascii_case(sheets) {
+        return Some(
+            "lies in a sheets folder, where the filed papers are; look it up with search".into(),
+        );
+    }
+    dot_refusal(&seg).or_else(|| kind_refusal(seg.last().map_or("", String::as_str)))
 }
 
 /// Where an absolute path leads.
@@ -86,7 +160,7 @@ pub fn outside_path_refusal(path: &str, canonical: bool, dirs: &SystemDirs) -> O
 pub(crate) enum Place {
     /// Into the inbox: its path relative to the inbox, `/` between parts.
     Inbox(String),
-    /// Outside the data folder, allowed: the canonical path.
+    /// Anywhere else, allowed: the canonical path.
     Outside(PathBuf),
 }
 
@@ -98,62 +172,97 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
     let path = Path::new(given);
     // A network or device path is never touched.
     if is_network_or_device(given) {
-        return Err(refuse("is a network (UNC) or device path".into()));
+        return Err(refuse(format!("is a network (UNC) or device path; {ASK}")));
     }
     if !path.is_absolute() {
         return Err(refuse(
-            "is not a full path on this system (give it as the system writes it, with the drive on Windows)".into(),
+            "is not a full path on this system; give it as the system writes it, with the drive on Windows".into(),
         ));
     }
     if segments(given).is_none() {
-        return Err(refuse("contains `..`".into()));
+        return Err(refuse(
+            "contains `..`; give the full path without it".into(),
+        ));
     }
-    let canon = std::fs::canonicalize(path)
-        .map_err(|e| format!("`{given}` is not there or cannot be opened: {e}"))?;
-    let canon_s = canon.to_string_lossy().into_owned();
+    let gone = |e: std::io::Error| {
+        format!(
+            "`{given}` is not there or cannot be opened ({e}); ask the person where the file is"
+        )
+    };
+    let canon = std::fs::canonicalize(path).map_err(gone)?;
     let data = std::fs::canonicalize(&cfg.data_dir)
         .map_err(|e| format!("the data folder {}: {e}", shown(&cfg.data_dir)))?;
     let in_data = match (segments(&shown(&canon)), segments(&shown(&data))) {
         (Some(c), Some(d)) => within(&c, &d),
         _ => false,
-    };
-    if in_data || within_by_identity(&canon, &data) {
+    } || within_by_identity(&canon, &data);
+    let mut dirs = cfg.system_dirs.clone();
+    if in_data {
         let inbox = cfg.inbox_path();
         let below = std::fs::canonicalize(&inbox)
             .ok()
             .filter(|_| !is_link(&inbox))
             .and_then(|i| canon.strip_prefix(i).ok().map(shown));
-        return match below {
-            Some(rel) if !rel.is_empty() => Ok(Place::Inbox(rel)),
-            _ => Err(refuse(format!(
-                "lies in the data folder but not in its inbox {}/",
-                cfg.inbox_dir
-            ))),
+        if let Some(rel) = below.filter(|r| !r.is_empty()) {
+            return Ok(Place::Inbox(rel));
+        }
+        // Where the person keeps the data folder is their choice; the rules
+        // count from there on.
+        let why = match canon.strip_prefix(&data) {
+            Ok(rel) if !rel.as_os_str().is_empty() => {
+                in_data_refusal(&shown(rel), cfg.facts.sheets_dir())
+            }
+            _ => Some("is the data folder; ask the person which file they mean".into()),
         };
-    }
-    for (p, canonical) in [(given, false), (canon_s.as_str(), true)] {
-        if let Some(why) = outside_path_refusal(p, canonical, &cfg.system_dirs) {
+        if let Some(why) = why {
             return Err(refuse(why));
         }
+    } else {
+        let canon_s = canon.to_string_lossy().into_owned();
+        for (p, canonical) in [(given, false), (canon_s.as_str(), true)] {
+            if let Some(why) = outside_path_refusal(p, canonical, &dirs) {
+                return Err(refuse(why));
+            }
+        }
+        if !dirs
+            .profile
+            .as_ref()
+            .is_some_and(|h| within_by_identity(&canon, h))
+            && let Some(why) = other_home_refusal(&shown(&canon), &dirs)
+        {
+            return Err(refuse(why));
+        }
+        if let Some(seg) = segments(&shown(&canon)) {
+            dirs = for_path(&seg, &dirs);
+        }
+        if dirs.trees.iter().any(|t| within_by_identity(&canon, t)) {
+            return Err(refuse(format!("lies in a system folder; {ASK}")));
+        }
     }
-    if let Some(l) = path.ancestors().find(|a| is_link(a)) {
+    let at_data = |a: &Path| in_data && std::fs::canonicalize(a).is_ok_and(|c| c == data);
+    if path.ancestors().take_while(|a| !at_data(a)).any(is_link) {
+        return Err(refuse(format!("passes through a link or junction; {ASK}")));
+    }
+    // Another europenny data folder, up to the own one.
+    let holds = |a: &Path| match std::fs::symlink_metadata(a.join("_europenny")) {
+        Ok(_) => true,
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+    };
+    if canon
+        .ancestors()
+        .skip(1)
+        .take_while(|a| !(in_data && *a == data))
+        .any(holds)
+    {
         return Err(refuse(format!(
-            "passes through a link or junction ({}); give the path of the file itself",
-            shown(l)
+            "lies in the data folder of another europenny; {ASK}"
         )));
     }
-    if cfg
-        .system_dirs
-        .trees
-        .iter()
-        .any(|t| within_by_identity(&canon, t))
-    {
-        return Err(refuse("lies in a system folder".into()));
-    }
-    let meta = std::fs::symlink_metadata(&canon)
-        .map_err(|e| format!("`{given}` is not there or cannot be opened: {e}"))?;
+    let meta = std::fs::symlink_metadata(&canon).map_err(gone)?;
     if !meta.is_file() {
-        return Err(refuse("is not a file".into()));
+        return Err(refuse(
+            "is not a file; ask the person which file they mean".into(),
+        ));
     }
     // A drive root carries both attributes itself, so it is left out.
     let hidden = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| hidden_or_system(&m));
@@ -162,13 +271,16 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
             && canon
                 .ancestors()
                 .skip(1)
+                .take_while(|a| !(in_data && *a == data))
                 .any(|a| a.parent().is_some() && hidden(a)))
     {
-        return Err(refuse("is hidden or lies in a hidden folder".into()));
+        return Err(refuse(format!(
+            "is hidden or lies in a hidden folder; {ASK}"
+        )));
     }
     if not_local(&meta) {
         return Err(refuse(
-            "is a cloud file that is not on this machine yet; open it once, then try again".into(),
+            "is a cloud file that is not on this machine yet; ask the person to open it once, then try again".into(),
         ));
     }
     Ok(Place::Outside(canon))
@@ -206,6 +318,7 @@ mod tests {
             (r"\\.\pipe\x.pdf", "network"),
             (r"C:\Users\anna\..\ben\x.pdf", "`..`"),
             (r"C:\", "drive root"),
+            (r"C:\Windows\x.pdf", "Downloads or the Desktop"),
             (r"C:\Windows\x.txt", "system folder"),
             (r"C:\ProgramData\x.pdf", "system folder"),
             (r"C:\Users\anna\AppData\Local\x.pdf", "AppData"),
@@ -219,6 +332,10 @@ mod tests {
             (r"C:\Users\anna\Downloads \x.pdf", "plain path"),
             ("/home/anna/a\\b.pdf", "backslash"),
             ("/home/anna/a\nb.pdf", "control"),
+            ("/home/anna/.ssh/scan.pdf", "Downloads or the Desktop"),
+            ("/home/anna/notes.txt", "eml"),
+            ("/home/anna/notes.md", "not an image"),
+            ("/home/anna/page.html", "not an image"),
             ("/home/anna/id_rsa", "not an image"),
             (r"C:\Users\anna\wallet.kdbx", "not an image"),
         ] {
@@ -231,6 +348,66 @@ mod tests {
             None
         );
         assert!(outside_path_refusal(r"\\?\UNC\server\s\x.pdf", true, &dirs()).is_some());
+    }
+
+    /// The cloud drives of macOS lie below ~/Library, which is refused.
+    #[test]
+    fn cloud_drives_below_library_are_allowed() {
+        let d = SystemDirs {
+            trees: vec![PathBuf::from("/Users/anna/Library")],
+            cloud: vec![
+                PathBuf::from("/Users/anna/Library/Mobile Documents"),
+                PathBuf::from("/Users/anna/Library/CloudStorage"),
+            ],
+            ..dirs()
+        };
+        for (p, ok) in [
+            (
+                "/Users/anna/Library/Mobile Documents/com~apple~CloudDocs/a.pdf",
+                true,
+            ),
+            ("/Users/anna/Library/CloudStorage/Drive-x/a.pdf", true),
+            (
+                "/Users/anna/Library/CloudStorage/Drive-x/.keys/a.pdf",
+                false,
+            ),
+            ("/Users/anna/Library/Mail/a.pdf", false),
+            ("/Users/anna/Library/a.pdf", false),
+        ] {
+            assert_eq!(outside_path_refusal(p, false, &d).is_none(), ok, "{p}");
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            SystemDirs::from_vars(|k| (k == "HOME").then(|| "/Users/anna".into())).cloud,
+            d.cloud
+        );
+    }
+
+    #[test]
+    fn other_peoples_homes_are_refused() {
+        let with = |p: &str| SystemDirs {
+            profile: Some(PathBuf::from(p)),
+            ..dirs()
+        };
+        for (home, path, ok) in [
+            (r"C:\Users\anna", r"C:\Users\anna\Downloads\a.pdf", true),
+            (r"C:\Users\anna", r"C:\Users\ben\Downloads\a.pdf", false),
+            (r"C:\Users\anna", r"C:\Users\Public\a.pdf", false),
+            (r"C:\Users\anna", r"D:\Users\ben\a.pdf", false),
+            (r"C:\Users\anna", r"D:\Post\a.pdf", true),
+            ("/home/anna", "/home/ben/a.pdf", false),
+            ("/home/anna", "/home/annabel/a.pdf", false),
+            ("/home/anna", "/media/stick/a.pdf", true),
+            ("/srv/people/anna", "/srv/people/ben/a.pdf", false),
+            ("/srv/people/anna", "/srv/people/anna/a.pdf", true),
+            ("/root", "/mnt/a.pdf", true),
+            ("/root", "/home/ben/a.pdf", false),
+        ] {
+            let e = other_home_refusal(path, &with(home));
+            assert_eq!(e.is_none(), ok, "{home} {path} {e:?}");
+        }
+        // Whose home it is cannot be told: refused.
+        assert!(other_home_refusal("/home/anna/a.pdf", &dirs()).is_some());
     }
 
     #[test]

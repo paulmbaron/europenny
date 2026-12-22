@@ -313,14 +313,6 @@ fn sheets_dirs(cfg: &IntakeConfig) -> Vec<PathBuf> {
     out
 }
 
-/// The vaults of the data folder: its top folders with a sheets folder.
-pub(crate) fn vaults(cfg: &IntakeConfig) -> Vec<String> {
-    sheets_dirs(cfg)
-        .iter()
-        .filter_map(|s| Some(s.parent()?.file_name()?.to_string_lossy().into_owned()))
-        .collect()
-}
-
 /// Names of the entries directly in `dir`, sorted.
 pub(crate) fn names_in(dir: &Path) -> Vec<String> {
     let mut v: Vec<String> = std::fs::read_dir(dir)

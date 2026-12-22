@@ -57,7 +57,13 @@ impl Session {
     }
 
     fn start_with(data: &Path, db: &Path, extra: &[&str]) -> Session {
+        Session::start_env(data, db, extra, "")
+    }
+
+    /// `run`: the value of the reading run's variable, empty for none.
+    fn start_env(data: &Path, db: &Path, extra: &[&str], run: &str) -> Session {
         let mut child = Command::new(europenny())
+            .env("EUROPENNY_SESSION_RUN", run)
             .args(["mcp", "serve", "--data"])
             .arg(data)
             .arg("--db")
@@ -545,6 +551,34 @@ fn a_new_data_folder_is_set_up_and_answers() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+}
+
+/// Under the reading run's variable the server takes no original from
+/// outside the inbox, the full profile included.
+#[test]
+fn a_reading_run_server_takes_no_outside_original() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("papers");
+    std::fs::create_dir(&data).unwrap();
+    let paper = tmp.path().join("paper.pdf");
+    std::fs::write(&paper, "%PDF-1.4 synthetic").unwrap();
+    for (run, refused) in [("1", true), ("", false)] {
+        let mut s = Session::start_env(&data, &data.join("_europenny/europenny.db"), &[], run);
+        s.request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "0"}}),
+        );
+        s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        let (text, _) = s.call(
+            2,
+            "sheet_check",
+            json!({"draft": "---\nid: 2026-12-01-x\n---\n", "originals": [paper]}),
+        );
+        assert_eq!(text.contains("without the person"), refused, "{text}");
+        drop(s.stdin.take());
+        let _ = s.child.wait();
+    }
 }
 
 /// The read-only profile writes nothing: a missing data folder stays
