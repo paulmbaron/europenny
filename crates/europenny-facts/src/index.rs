@@ -31,11 +31,12 @@ use crate::yaml::{Node, Resolved, parse_yaml};
 pub const INDEX_DIR: &str = "_europenny/index";
 /// The file name of a folder entry inside its folder's index folder.
 pub const FOLDER_ENTRY_NAME: &str = "_folder.md";
-/// Most facts one entry holds.
+/// Most facts one draft gives. A stored entry may hold more: a later draft
+/// adds to it, and none of its facts has to go to make room.
 pub const MAX_ENTRY_FACTS: usize = 60;
-/// Most deadlines one entry holds.
+/// Most deadlines one draft gives.
 pub const MAX_ENTRY_DEADLINES: usize = 30;
-/// Largest entry file, in bytes.
+/// Largest draft, in bytes.
 pub const MAX_ENTRY_BYTES: usize = 16 * 1024;
 /// Longest summary, in characters.
 pub const MAX_SUMMARY_CHARS: usize = 500;
@@ -56,9 +57,6 @@ pub const STANDARD_KINDS: [&str; 12] = [
 ];
 /// The fields europenny writes itself; a draft that carries one is refused.
 pub const STAMP_FIELDS: [&str; 4] = ["sha256", "size", "modified", "indexed"];
-/// Room the stamp lines take in a written entry, in bytes: the check keeps a
-/// draft this far below [`MAX_ENTRY_BYTES`] so the write cannot fail on size.
-pub const STAMP_BYTES: usize = 170;
 
 const ENTRY_FIELDS: &[&str] = &[
     "path",
@@ -176,8 +174,8 @@ impl Entry {
         self.all_subjects().contains(subject)
     }
 
-    /// True when the entry holds as many facts or deadlines as an entry
-    /// may: it must say whether the file holds more (`read.more`).
+    /// True when the entry holds as many facts or deadlines as one draft
+    /// may give: it must say whether the file holds more (`read.more`).
     pub fn at_limit(&self) -> bool {
         self.facts.len() >= MAX_ENTRY_FACTS || self.deadlines.len() >= MAX_ENTRY_DEADLINES
     }
@@ -305,6 +303,28 @@ pub fn parse_entry(text: &str, location: Option<&str>, cfg: &Config) -> ParsedEn
     }
 }
 
+/// What a draft of this size gives too much of. An entry that exists takes
+/// the rest from a further draft.
+pub(crate) fn over_limits(bytes: usize, facts: usize, deadlines: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    if bytes > MAX_ENTRY_BYTES {
+        out.push(format!(
+            "the draft is {bytes} bytes; at most {MAX_ENTRY_BYTES} (16 KB): keep the facts a later question would ask for and say in the summary that the rest is in the file"
+        ));
+    }
+    if facts > MAX_ENTRY_FACTS {
+        out.push(format!(
+            "{facts} facts; at most {MAX_ENTRY_FACTS} in one draft: an entry is a pointer, not a copy - give the amounts, dates, identifiers, parties, decisions and current state a later question would ask for; what does not fit adds a second draft of the same path"
+        ));
+    }
+    if deadlines > MAX_ENTRY_DEADLINES {
+        out.push(format!(
+            "{deadlines} deadlines; at most {MAX_ENTRY_DEADLINES} in one draft: give the open and coming ones; what does not fit adds a second draft of the same path"
+        ));
+    }
+    out
+}
+
 fn parse_inner(
     text: &str,
     location: Option<&str>,
@@ -312,15 +332,6 @@ fn parse_inner(
     cfg: &Config,
     cx: &mut Ctx<'_>,
 ) -> Option<Entry> {
-    if text.len() > MAX_ENTRY_BYTES {
-        cx.err(
-            None,
-            format!(
-                "the entry is {} bytes; at most {MAX_ENTRY_BYTES} (16 KB): keep the facts a later question would ask for and say in the summary that the rest is in the file",
-                text.len()
-            ),
-        );
-    }
     let Some((front, body)) = split_frontmatter(text) else {
         cx.err(None, "no YAML frontmatter between `---` lines");
         return None;
@@ -433,23 +444,11 @@ fn parse_inner(
 
     let fact_items = list_items(cx, &map, "facts", false).unwrap_or_default();
     let deadline_items = list_items(cx, &map, "deadlines", true).unwrap_or_default();
-    if fact_items.len() > MAX_ENTRY_FACTS {
-        cx.err(
-            None,
-            format!(
-                "{} facts; at most {MAX_ENTRY_FACTS}: an entry is a pointer, not a copy - keep the amounts, dates, identifiers, parties, decisions and current state a later question would ask for",
-                fact_items.len()
-            ),
-        );
-    }
-    if deadline_items.len() > MAX_ENTRY_DEADLINES {
-        cx.err(
-            None,
-            format!(
-                "{} deadlines; at most {MAX_ENTRY_DEADLINES}: keep the open and coming ones",
-                deadline_items.len()
-            ),
-        );
+    // The limits are the draft's; a stored entry grows by updates.
+    if location.is_none() {
+        for e in over_limits(text.len(), fact_items.len(), deadline_items.len()) {
+            cx.err(None, e);
+        }
     }
     if skip.is_some() && (!fact_items.is_empty() || !deadline_items.is_empty()) {
         cx.err(

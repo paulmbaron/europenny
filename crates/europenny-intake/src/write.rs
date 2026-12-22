@@ -587,7 +587,7 @@ fn resolve_original(
         let at = InboxPath::given(given, &cfg.inbox_dir)?;
         return resolve_in_inbox(cfg, root_canon, given, &at).map(|(p, at)| (p, Some(at)));
     }
-    if !cfg.outside_originals {
+    if !cfg.person_present {
         return Err(format!(
             "`{given}` is not named inside the inbox {}/, and this runs without the person (a read-only or unattended server, or a reading run), where only inbox files are filed; leave it for a chat with the person",
             cfg.inbox_dir
@@ -2868,7 +2868,7 @@ mod outside_tests {
     fn cfg(root: &Path) -> IntakeConfig {
         IntakeConfig::new(root)
             .with_system_dirs(SystemDirs::none())
-            .with_outside_originals(true)
+            .with_person_present(true)
     }
 
     fn paper(dir: &Path) -> String {
@@ -2977,7 +2977,7 @@ mod outside_tests {
         let c = cfg(data.path());
         // Without the person: by the name of the rule.
         let e = refused(
-            &c.clone().with_outside_originals(false),
+            &c.clone().with_person_present(false),
             std::slice::from_ref(&file),
         );
         assert!(e.contains("without the person"), "{e}");

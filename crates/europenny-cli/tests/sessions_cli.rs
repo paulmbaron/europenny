@@ -1035,3 +1035,58 @@ fn recent_lists_what_a_chat_was_given() {
     );
     assert!(!o.status.success());
 }
+
+/// The command line replaces a whole index entry only for the person: a
+/// reading run is refused, an update is not.
+#[test]
+fn a_reading_run_replaces_no_index_entry() {
+    let w = world();
+    std::fs::write(w.data.join("wohnen/notes.md"), "synthetic\n").unwrap();
+    let data = w.data.to_str().unwrap();
+    let env = Some(("EUROPENNY_SESSION_RUN", "1"));
+    let stat = run(
+        &["index", "stat", "--data", data, "--json", "wohnen/notes.md"],
+        b"",
+        None,
+    );
+    let stat: serde_json::Value = serde_json::from_slice(&stat.stdout).unwrap();
+    let stamp = stat["source_sha256"].as_str().unwrap();
+    let write = |rest: &str, env| {
+        let draft = format!(
+            "---\npath: wohnen/notes.md\nsource_sha256: {stamp}\nread: {{extent: full, deadlines: checked}}\n{rest}---\n"
+        );
+        let out = run(
+            &["index", "write", "--data", data, "-"],
+            draft.as_bytes(),
+            env,
+        );
+        (
+            out.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let head = "kind: note\ntitle: Notes\nsummary: Synthetic.\n";
+    let fact = "facts: [{key: colour, value: red, level: user, subject: flat-1}]\n";
+    let (code, text) = write(&format!("{head}{fact}"), env);
+    assert_ne!(code, Some(2), "{text}");
+    let whole = format!("{head}new_document: other notes\n");
+    let (code, text) = write(&whole, env);
+    assert!(
+        code == Some(2) && text.contains("person's own session"),
+        "{text}"
+    );
+    let (code, text) = write(&fact.replace("red", "blue"), env);
+    assert!(
+        code != Some(2) && text.contains("replaced colour [flat-1]: red -> blue"),
+        "{text}"
+    );
+    let (code, text) = write(&whole, None);
+    assert!(
+        code != Some(2) && text.contains("dropped colour [flat-1]: blue"),
+        "{text}"
+    );
+}

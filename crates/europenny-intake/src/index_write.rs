@@ -15,9 +15,10 @@ use chrono::{SubsecRound, Utc};
 use europenny_facts::edit::append_header_lines;
 use europenny_facts::edit::{header_has, set_header_value};
 use europenny_facts::{
-    Entry, EntryFile, FOLDER_ENTRY_NAME, Finding, INDEX_DIR, IndexBase, MAX_ENTRY_BYTES,
-    STAMP_BYTES, Severity, entries_to_remove, entry_location, entry_target, entry_vocab_findings,
-    index_root_problem, one_line, parse_entry, sha256_file, sha256_hex, stamp_fields_given,
+    ChangeKind, Entry, EntryChange, EntryFile, EntryUpdate, FOLDER_ENTRY_NAME, FactBase, Finding,
+    INDEX_DIR, IndexBase, KeyReading, NEW_DOCUMENT, Severity, entries_to_remove, entry_location,
+    entry_target, entry_vocab_findings, index_root_problem, one_line, parse_entry, sha256_file,
+    sha256_hex, stamp_fields_given, update_entry,
 };
 use serde::Serialize;
 
@@ -34,33 +35,39 @@ use crate::safety::{canonical_inside, is_link, shown};
 
 /// The procedure, the fields and one example, for `index guide` and the
 /// MCP tool `index_guide`. A test keeps it under 3,000 characters.
-pub const INDEX_GUIDE: &str = "europenny index: you read a file of the data folder and draft its entry; europenny checks and writes it. The file is never moved or changed.
+pub const INDEX_GUIDE: &str = "europenny index: you read a file of the data folder and draft its entry; europenny checks and writes it, never the file.
 
 Procedure
-1. index_todo: counts and the next files (stale first), with stamps for small local files.
-2. Take the file's stamp (index_stat or index_todo) before you read it, then read it. Draft one entry with the stamp as source_sha256: what it holds, when to open it, the facts and deadlines a later question would ask for.
-3. index_check the draft; fix every error, check again.
-4. index_write the same draft: refused if the file changed since the stamp (read it again; the stamp shows no change, not that you read it); europenny adds sha256, size, modified and indexed and replaces an older entry of the same path only.
-5. When you change a file of the data folder, or write a durable fact into it, refresh its entry before the session ends.
+1. index_todo: the next files (stale first), with stamps for small ones.
+2. Take the file's stamp (index_stat or index_todo), then read it. Draft one entry with the stamp as source_sha256 and the facts and deadlines a later question would ask for.
+3. index_check the draft; fix every error.
+4. index_write it: refused if the file changed since the stamp (read it again).
+5. When you change a file of the data folder, refresh its entry before the session ends.
+
+A path with an entry (stale): files with the path shows it. Compare, then draft only path, source_sha256, read and what changed:
+- new and changed facts and deadlines: the same key, or the same date and words, replaces the old one
+- drop: [{key: old_rate, why: contract ended}, {date: 2027-03-01, what: Service due, why: done}] for what no longer holds
+- new_document: <why>, only with the person: another document is there now, the old entry goes
+All else stays word for word, title and summary too. index_check lists kept, replaced, dropped, new.
 
 Fields
-path: relative to the data folder, forward slashes; a folder ends with / and covers its files without an entry of their own (a research dump, exports); it counts as a pointer unless read says otherwise, its deadlines never as complete
+path: relative to the data folder, forward slashes; a folder ends with / and covers its files without an entry of their own, a pointer unless read says otherwise
 source_sha256: the stamp taken before reading
 read: {extent: full, partial or pointer (not read for content), parts: what you read, e.g. \"pages 1-3 of 9\", deadlines: checked or not_checked}
 kind: ledger, note, draft, letter, contract, invoice, statement, research, export, photo, data or other
-title: short human title
-summary: one paragraph, at most 500 characters: what the file holds and when to open it
-subjects: subject keys the file concerns; reuse existing keys
+title: short title
+summary: at most 500 characters: what the file holds, when to open it
+subjects: subject keys; reuse existing ones
 doc_date: the date the content speaks for (optional)
-skip: a reason instead of facts, for a duplicate, generated output or a superseded draft
-facts: {key, value, unit, level, note, subject, where}; subject optional when the entry names one subject; where: a heading, page or line
+skip: a reason instead of facts, for a duplicate or generated output
+facts: {key, value, unit, level, note, subject, where}; subject optional when the entry names one; where: heading, page or line
 deadlines: {date, what, action, subject}
 Never write sha256, size, modified or indexed.
 
 Levels
-document: the file is the issuer's document. user: the person's own statement. estimate: calculated, inferred or from an assistant without a named source; note names the inputs.
+document: the file is the issuer's document. user: the person's own statement. estimate: calculated, inferred or without a named source; note names the inputs.
 
-Limits: 60 facts, 30 deadlines, 16 KB; at a limit say more: true or more: false in read. A long ledger gets amounts, dates, identifiers, parties, decisions and current state. Sheets, their originals, the inbox and hidden files are not indexed.
+Limits per draft: 60 facts, 30 deadlines, 16 KB; at a limit say more: true or more: false in read; a second draft adds more. Sheets, their originals, the inbox and hidden files are not indexed.
 
 Example
 ---
@@ -69,7 +76,7 @@ source_sha256: ba24ce862d0c11249442798f2c043feab3c899a0d3e6e8e64f4de5bcb82941e2
 read: {extent: full, deadlines: checked}
 kind: ledger
 title: Car ledger
-summary: Lease rate, mileage and workshop visits since 2026. Open it for the payment history.
+summary: Lease rate and mileage since 2026. Open it for payments.
 subjects: [lease-4711]
 doc_date: 2026-11-30
 facts:
@@ -96,8 +103,11 @@ pub struct EntryCheck {
     /// Where the entry would be written, relative to the data folder.
     pub location: Option<String>,
     pub folder: bool,
-    /// An entry for this path exists and would be replaced.
+    /// An entry for this path exists; the draft updates it.
     pub replaces: bool,
+    /// What the draft changes in the existing entry, and how much stays.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<EntryUpdate>,
     /// Errors and warnings of the entry's fields, as the loader gives them.
     pub structure: Vec<Finding>,
     /// `stamp_given`, `out_of_scope`, `missing`, `link`, `spelling`,
@@ -107,8 +117,12 @@ pub struct EntryCheck {
     /// Vocabulary notes on the facts: aliases and kind mismatches
     /// (warnings), unknown keys and kinds (information).
     pub vocabulary: Vec<Finding>,
+    /// The entry as it would be written: the draft, or the existing entry
+    /// with the draft's changes in it.
     #[serde(skip)]
     pub entry: Option<Entry>,
+    #[serde(skip)]
+    text: String,
 }
 
 fn finding_text(f: &Finding) -> String {
@@ -197,11 +211,16 @@ impl EntryCheck {
             "{what} for {}{}",
             one_line(self.path.as_deref().unwrap_or("(no path)")),
             if self.replaces {
-                " (replaces the existing entry)"
+                " (updates the existing entry)"
             } else {
                 ""
             }
         );
+        if let Some(u) = &self.update {
+            for line in u.lines() {
+                let _ = writeln!(s, "{line}");
+            }
+        }
         let blocking = self.blocking();
         let warnings = self.warnings();
         if blocking.is_empty() {
@@ -381,21 +400,116 @@ fn location_problems(
     }
 }
 
+/// The text of the entry of `path` that is there now, also where its folder
+/// or file is still spelled in another case (see [`case_step`]). `None`
+/// when there is none, or none that may be replaced: [`location_problems`]
+/// says why.
+fn stored_entry(cfg: &IntakeConfig, root: &Path, path: &str) -> Option<String> {
+    let location = entry_location(path)?;
+    if index_root_problem(root).is_some() {
+        return None;
+    }
+    let data: Vec<&str> = path.trim_end_matches('/').split('/').collect();
+    let fixed = INDEX_DIR.split('/').count();
+    let mut file = root.to_path_buf();
+    for (i, seg) in location.split('/').enumerate() {
+        let step = match data.get(i.wrapping_sub(fixed)) {
+            Some(d) => {
+                let above = data[..i - fixed]
+                    .iter()
+                    .fold(root.to_path_buf(), |p, s| p.join(s));
+                let suffix = if seg == *d { "" } else { ".md" };
+                case_step(&names_in(&file).ok()?, &names_in(&above).ok()?, seg, suffix)
+            }
+            None => CaseStep::Exact,
+        };
+        match step {
+            CaseStep::Exact => file.push(seg),
+            CaseStep::Rename(old) => file.push(old),
+            CaseStep::New | CaseStep::Beside => return None,
+        }
+        if is_link(&file) {
+            return None;
+        }
+    }
+    let text = std::fs::read_to_string(file).ok()?;
+    may_replace(&text, path, &cfg.facts, &location).ok()?;
+    Some(text)
+}
+
+/// `key` as the vocabulary reads it for `subject`.
+fn canonical_key(base: &FactBase, key: &str, subject: Option<&str>) -> String {
+    let stype = subject.and_then(|s| base.subject_type(s));
+    match base.vocabulary().read_key(key, stype.as_deref()) {
+        KeyReading::Alias { canonical } => canonical,
+        _ => key.to_string(),
+    }
+}
+
 /// Check an entry draft against the data folder: fields and limits, that
 /// the path is in scope and exists, that the entry location is free of
-/// clashes, and the vocabulary notes. Writes nothing.
+/// clashes, and the vocabulary notes. A draft for a path that has an entry
+/// is checked as that entry with the draft's changes in it. Writes nothing.
 pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeError> {
     let root = cfg.require_data()?;
-    let parsed = parse_entry(text, None, &cfg.facts);
+    let base = cfg.load_base()?;
+    let mut parsed = parse_entry(text, None, &cfg.facts);
+    let path = parsed.entry.as_ref().map(|e| e.path.clone());
+    let mut whole = text.to_string();
+    let mut update = None;
+    let mut problems = Vec::new();
+    let new_document = header_has(text, NEW_DOCUMENT).unwrap_or(false);
+    if let Some(p) = &path
+        && let Some(old) = stored_entry(cfg, root, p)
+    {
+        match update_entry(&old, text, &|k, s| canonical_key(&base, k, s)) {
+            Ok(u) => {
+                whole = u.text.clone();
+                parsed = parse_entry(&whole, entry_location(p).as_deref(), &cfg.facts);
+                update = Some(u);
+            }
+            Err(e) => {
+                parsed.issues.clear();
+                problems.extend(
+                    e.into_iter()
+                        .map(|m| problem(Severity::Error, "not_applied", m)),
+                );
+            }
+        }
+        if new_document && !cfg.person_present {
+            problems.push(problem(
+                Severity::Error,
+                "person_only",
+                format!(
+                    "`{NEW_DOCUMENT}` replaces the whole entry, which needs the person's own session; leave the entry as it is and report the file"
+                ),
+            ));
+        }
+    } else if new_document || header_has(text, "drop").unwrap_or(false) {
+        problems.push(problem(
+            Severity::Error,
+            "no_entry",
+            format!("no entry exists for this path: leave out `drop` and `{NEW_DOCUMENT}`"),
+        ));
+    }
+    if let Some(u) = &update {
+        problems.extend(
+            u.same_day
+                .iter()
+                .map(|m| problem(Severity::Info, "same_day", m.clone())),
+        );
+    }
     let mut check = EntryCheck {
-        path: parsed.entry.as_ref().map(|e| e.path.clone()),
+        path,
         location: None,
         folder: parsed.entry.as_ref().is_some_and(Entry::is_folder),
         replaces: false,
+        update,
         structure: parsed.issues,
-        problems: Vec::new(),
+        problems,
         vocabulary: Vec::new(),
         entry: parsed.entry,
+        text: whole,
     };
     // Written by a version that let them in; kept, never shown.
     let old = entries_to_remove(root);
@@ -433,19 +547,6 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
                     .map(|f| format!("`{f}`"))
                     .collect::<Vec<_>>()
                     .join(", ")
-            ),
-        ));
-    }
-    // The loader refuses an entry over the limit; the draft also leaves room
-    // for the stamp lines, so a draft the check passes cannot fail at write.
-    if text.len() <= MAX_ENTRY_BYTES && text.len() + STAMP_BYTES > MAX_ENTRY_BYTES {
-        check.problems.push(problem(
-            Severity::Error,
-            "too_large",
-            format!(
-                "the draft is {} bytes; with the stamp lines europenny adds it would pass {MAX_ENTRY_BYTES} (16 KB): keep it under {} bytes",
-                text.len(),
-                MAX_ENTRY_BYTES - STAMP_BYTES
             ),
         ));
     }
@@ -488,7 +589,6 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
             .problems
             .extend(crate::read_check::read_problems(read, None, &total));
     }
-    let base = cfg.load_base()?;
     for sheet in base.sheets() {
         if sheet.originals.iter().any(|o| o.file == entry.path) {
             check.problems.push(problem(
@@ -513,6 +613,10 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
     if let Some(location) = entry_location(&entry.path) {
         if target_ok {
             let (problems, replaces) = location_problems(cfg, root, &location, &entry.path);
+            // An entry that is there is only ever updated.
+            if replaces && problems.is_empty() && check.can_write() && check.update.is_none() {
+                check.problems.push(unread_entry(&location));
+            }
             check.problems.extend(problems);
             check.replaces = replaces;
         }
@@ -538,8 +642,26 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
             ));
         }
     }
-    check.vocabulary = entry_vocab_findings(&entry, &base);
+    // Of an update only what the draft names: the rest was checked when it
+    // was written.
+    let mut named = entry;
+    if let Some(u) = &check.update {
+        named
+            .facts
+            .retain(|f| u.named.contains(&(f.subject.clone(), f.fact.key.clone())));
+    }
+    check.vocabulary = entry_vocab_findings(&named, &base);
     Ok(check)
+}
+
+fn unread_entry(location: &str) -> Problem {
+    problem(
+        Severity::Error,
+        "location_unreadable",
+        format!(
+            "the entry at {location} could not be read to keep what it holds; nothing is written over it"
+        ),
+    )
 }
 
 /// The procedure a draft without `source_sha256` is refused with.
@@ -689,10 +811,15 @@ impl EntryWritten {
         let _ = writeln!(
             s,
             "{} the entry for {}{covered}: {}",
-            if self.replaced { "replaced" } else { "wrote" },
+            if self.replaced { "updated" } else { "wrote" },
             one_line(&self.path),
             self.location
         );
+        if let Some(u) = &self.check.update {
+            for line in u.lines() {
+                let _ = writeln!(s, "{line}");
+            }
+        }
         section(&mut s, "warnings", &self.check.warnings(), "warnings");
         section(
             &mut s,
@@ -958,7 +1085,8 @@ fn replace_via_tmp(target: &Path, text: &str) -> Result<(), IntakeError> {
 /// Check the draft, hash the file (or the folder's listing), and write the
 /// entry with `sha256`, `size`, `modified` and `indexed` added, under the
 /// write lock, through a temporary file and a rename. An existing entry of
-/// the same path is replaced. A refused draft changes nothing: everything
+/// the same path is updated ([`update_entry`]); what was replaced or dropped
+/// goes into the run log. A refused draft changes nothing: everything
 /// that can be checked without the lock is checked before the lock is
 /// taken, so a refused draft does not even make the lock file; under the
 /// lock the check runs again and the file's stamp must still be the
@@ -1027,13 +1155,7 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
         lines.push(format!("modified: {}", time_text(m)));
     }
     lines.push(format!("indexed: {indexed}"));
-    let stamped = append_header_lines(text, &lines)?;
-    if stamped.len() > MAX_ENTRY_BYTES {
-        return Err(IntakeError::Refused(vec![format!(
-            "with the stamps added the entry is {} bytes; at most {MAX_ENTRY_BYTES}: shorten it",
-            stamped.len()
-        )]));
-    }
+    let stamped = append_header_lines(&check.text, &lines)?;
     let verify = parse_entry(&stamped, Some(&location), &cfg.facts);
     let errors: Vec<String> = verify
         .issues
@@ -1082,12 +1204,21 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
         }
     }
     let replaced = std::fs::symlink_metadata(&target).is_ok();
+    if replaced && check.update.is_none() {
+        return Err(IntakeError::Refused(vec![unread_entry(&location).message]));
+    }
     replace_via_tmp(&target, &stamped)?;
     let mut detail = format!(
         "{} entry of {} (sha256 {sha256}, {size} bytes)",
-        if replaced { "replaced" } else { "new" },
+        if replaced { "updated" } else { "new" },
         entry.path
     );
+    if let Some(u) = &check.update {
+        let gone = u.changes.iter().filter(|c| c.kind != ChangeKind::New);
+        for line in std::iter::once(u.kept()).chain(gone.map(EntryChange::line)) {
+            detail.push_str(&format!("; {line}"));
+        }
+    }
     if !renamed.is_empty() {
         detail.push_str(&format!("; renamed in the index: {}", renamed.join(", ")));
     }

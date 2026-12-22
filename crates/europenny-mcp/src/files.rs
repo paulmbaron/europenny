@@ -427,11 +427,15 @@ fn one_entry(
                 .map(|a| format!(" - {a}"))
                 .unwrap_or_default();
             let done = if d.deadline.done { " [done]" } else { "" };
+            let subject = match (&d.subject, subjects.len()) {
+                (Some(x), n) if n > 1 => format!(" [{x}]"),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 s,
                 "  {}",
                 one_line(&format!(
-                    "{} {}{action}{done}",
+                    "{} {}{action}{done}{subject}",
                     d.deadline.date, d.deadline.what
                 ))
             );

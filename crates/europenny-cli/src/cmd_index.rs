@@ -147,7 +147,8 @@ fn intake_cfg(c: &Common) -> Result<IntakeConfig> {
     let facts = facts.with_aliases_of(&c.data);
     Ok(IntakeConfig::new(&c.data)
         .with_inbox_dir(&names.inbox)
-        .with_facts(facts))
+        .with_facts(facts)
+        .with_person_present(!europenny_sessions::in_reading_run()))
 }
 
 /// Run the MCP `files` tool, so the CLI and the server give the same text

@@ -272,9 +272,9 @@ pub(crate) fn check_text(
                     || crate::correct::was_reviewed(&cfg.data_dir, i)
                 {
                     "; it is or was reviewed and is never overwritten: choose another id, and name this one in `supersedes` when the new sheet replaces it"
-                } else if cfg.outside_originals && s.path == rel {
+                } else if cfg.person_present && s.path == rel {
                     "; for another paper choose another id; to correct this unreviewed sheet write it again with the same id and vault, no originals and no `source`"
-                } else if cfg.outside_originals {
+                } else if cfg.person_present {
                     "; choose another id, and name this one in `supersedes` when the new sheet replaces it (a sheet is corrected in place only as <vault>/<sheets folder>/<id>.md)"
                 } else {
                     "; choose another id"

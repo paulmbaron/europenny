@@ -421,8 +421,9 @@ impl Settings {
             .with_inbox_dir(&self.inbox_dir)
             .with_facts(self.config())
             .with_max_original_mb(self.max_original_mb)
-            // Without the person, documents come from the inbox only.
-            .with_outside_originals(self.profile == ToolProfile::Full && !self.reading_run);
+            // Without the person, documents come from the inbox only and an
+            // index entry is not replaced whole.
+            .with_person_present(self.profile == ToolProfile::Full && !self.reading_run);
         // Tests put their drop folders in temporary folders, which lie in
         // AppData; a build for use always applies every system folder.
         #[cfg(test)]

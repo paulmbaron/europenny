@@ -6,7 +6,7 @@
 //! originals and the same `source` (or none), replaces the sheet file. The
 //! originals and the source are carried over, never touched; the earlier
 //! version is kept in `_europenny/replaced/`. Only with the person present
-//! ([`IntakeConfig::outside_originals`]), and never for a reviewed sheet:
+//! ([`IntakeConfig::person_present`]), and never for a reviewed sheet:
 //! that one is replaced by a new sheet with `supersedes`.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,7 +176,7 @@ pub(crate) fn corrected<'a>(
     vault: Option<&str>,
 ) -> Option<&'a Sheet> {
     let (id, vault) = (id?, vault?);
-    if !cfg.outside_originals || !req.originals.is_empty() {
+    if !cfg.person_present || !req.originals.is_empty() {
         return None;
     }
     let mut same = base.sheets().iter().filter(|s| s.id == id);
@@ -340,7 +340,7 @@ mod tests {
     /// with the person.
     fn filed() -> (tempfile::TempDir, IntakeConfig) {
         let tmp = data_copy();
-        let cfg = IntakeConfig::new(tmp.path()).with_outside_originals(true);
+        let cfg = IntakeConfig::new(tmp.path()).with_person_present(true);
         let o = ["eingang/2026-11-28-fitness-brief.jpg".to_string()];
         write(&cfg, &draft("gym-price-letter.md"), &o).unwrap();
         (tmp, cfg)
@@ -406,7 +406,7 @@ mod tests {
         let mail = text.replace("title:", "source: \"mail:m1\"\ntitle:");
         assert!(refused(&cfg, &mail, &[]).contains("for another paper choose another id"));
         // Without the person nothing is corrected.
-        let alone = cfg.clone().with_outside_originals(false);
+        let alone = cfg.clone().with_person_present(false);
         let e = refused(&alone, &text, &[]);
         assert!(e.contains("; choose another id"), "{e}");
         // A draft with an error.
