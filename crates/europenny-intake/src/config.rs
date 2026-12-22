@@ -203,7 +203,8 @@ impl Names {
         // Then nothing else is needed, not even a record that can be read.
         let both = inbox.is_some() && sheets.is_some();
         let record = match record(data_dir) {
-            Err(_) if both => None,
+            // A newer version's record is never written over.
+            Err(e) if both && !e.to_string().contains(europenny_facts::NEWER_VERSION) => None,
             r => r?,
         };
         let base = match &record {
@@ -260,7 +261,15 @@ fn record(data_dir: &Path) -> Result<Option<Record>, IntakeError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(bad(e.to_string())),
     };
-    let r: Record = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    let r: Record = serde_json::from_str(&text).map_err(|e| match e.to_string() {
+        why if europenny_facts::is_newer_data(&why) => {
+            IntakeError::Refused(vec![europenny_facts::newer_version(
+                &format!("_europenny/{RECORD}"),
+                &why,
+            )])
+        }
+        why => bad(why),
+    })?;
     for n in [&r.inbox, &r.sheets].into_iter().chain(&r.earlier_inboxes) {
         check_vault(n, "").map_err(bad)?;
     }
@@ -843,6 +852,35 @@ mod tests {
             std::fs::remove_file(settings_path(&d)).unwrap();
             assert_eq!(names(&d).unwrap().0, "inbox");
         }
+    }
+
+    /// A record of a newer version is refused in its own words and never
+    /// written over, also when the table names both folders.
+    #[test]
+    fn a_record_of_a_newer_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dir(tmp.path(), "d", &[]);
+        assert!(Folders::set_up_new(&d).unwrap());
+        let path = d.join("_europenny").join(RECORD);
+        let newer = std::fs::read_to_string(&path)
+            .unwrap()
+            .replacen('{', "{\"later\": 1,", 1);
+        std::fs::write(&path, &newer).unwrap();
+        std::fs::write(
+            settings_path(&d),
+            "[folders]\ninbox = \"post\"\nsheets = \"sheets\"\n",
+        )
+        .unwrap();
+        for e in [
+            names(&d).unwrap_err().to_string(),
+            Folders::set_up_new(&d).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains(europenny_facts::NEWER_VERSION), "{e}");
+            assert!(e.contains(RECORD) && e.contains("`later`"), "{e}");
+            assert!(!e.contains("correct"), "{e}");
+        }
+        drop(crate::lock::WriteLock::acquire(&d, None));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
     /// The person renames in the table, before the first start or later: the

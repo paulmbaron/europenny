@@ -517,7 +517,7 @@ pub(crate) fn read_notes(data: &Path) -> Result<(Vec<SessionNote>, usize), Sessi
             .map(|t| parse_note_file(&t))
         {
             Some(Ok(blocks)) => out.extend(current_blocks(blocks)),
-            Some(Err(why)) if europenny_facts::is_unknown_field(&why) => {
+            Some(Err(why)) if europenny_facts::is_newer_data(&why) => {
                 return Err(SessionError::refused(europenny_facts::newer_version(
                     &note_file(&name),
                     &why,

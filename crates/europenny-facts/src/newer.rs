@@ -6,12 +6,13 @@
 pub const NEWER_VERSION: &str = "this was written by a newer europenny; restart this chat, and if that does not help say \"update europenny\"";
 
 /// True when `why`, the reason a strict parser gives, is a field it does
-/// not know: what a newer version adds. Text quoted from the file does not
-/// count. A pure decision.
-pub fn is_unknown_field(why: &str) -> bool {
+/// not know or a value it does not know in a field it does: what a newer
+/// version adds to a file europenny writes itself. Text quoted from the
+/// file does not count. A pure decision.
+pub fn is_newer_data(why: &str) -> bool {
     why.lines()
         .flat_map(|l| l.split(": "))
-        .any(|part| part.starts_with("unknown field `"))
+        .any(|part| part.starts_with("unknown field `") || part.starts_with("unknown variant `"))
 }
 
 /// The refusal of `file`: the plain words, then the detail, without the
@@ -26,20 +27,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_a_field_the_parser_does_not_know_is_newer() {
+    fn only_what_the_parser_does_not_know_is_newer() {
         for yes in [
             "unknown field `x`, expected `a` or `b`",
             "line 4: the record d-1 is not complete: unknown field `x`",
+            "unknown variant `x`, expected `a`",
             "TOML parse error at line 1\n  |\nunknown field `x`, expected `a`",
         ] {
-            assert!(is_unknown_field(yes), "{yes}");
+            assert!(is_newer_data(yes), "{yes}");
         }
         for no in [
             "missing field `x`",
-            "unknown variant `x`, expected `a`",
+            "invalid type: integer `5`, expected string",
             "invalid type: string \"unknown field `x`\", expected u32",
         ] {
-            assert!(!is_unknown_field(no), "{no}");
+            assert!(!is_newer_data(no), "{no}");
         }
         assert_eq!(
             newer_version(

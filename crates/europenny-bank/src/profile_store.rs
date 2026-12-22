@@ -102,10 +102,14 @@ pub fn named_profile(name: &str, data_dir: Option<&Path>) -> Result<Profile> {
             }
         )));
     }
-    // It was checked when it was stored: a field this version does not know
+    // It was checked when it was stored: what this version does not know
     // comes from a newer one.
     Profile::load(&path).map_err(|e| match e {
-        BankError::Profile(why) if why.lines().any(|l| l.starts_with("unknown field `")) => {
+        BankError::Profile(why)
+            if why.lines().any(|l| {
+                l.starts_with("unknown field `") || l.starts_with("unknown variant `")
+            }) =>
+        {
             let short = why.lines().last().unwrap_or_default();
             BankError::Profile(format!(
                 "{EUROPENNY_DIR}/{PROFILES_DIR}/{name}.toml: {NEWER_VERSION} ({})",

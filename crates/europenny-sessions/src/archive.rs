@@ -254,9 +254,18 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
     let mut stretches: Vec<Stretch> = Vec::new();
     let mut skipped = 0;
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
-        let Ok(l) = serde_json::from_str::<ArchiveLine>(line) else {
-            skipped += 1;
-            continue;
+        let l = match serde_json::from_str::<ArchiveLine>(line) {
+            Ok(l) => l,
+            Err(e) if europenny_facts::is_newer_data(&e.to_string()) => {
+                return Err(europenny_facts::newer_version(
+                    "is not read",
+                    &e.to_string(),
+                ));
+            }
+            Err(_) => {
+                skipped += 1;
+                continue;
+            }
         };
         match l {
             ArchiveLine::Header {

@@ -1687,9 +1687,16 @@ pub(crate) fn recover_pull(
         );
         return;
     }
-    let manifest: Option<PullManifest> = std::fs::read_to_string(&manifest_path)
+    let text = std::fs::read_to_string(&manifest_path).unwrap_or_default();
+    let parsed = serde_json::from_str::<PullManifest>(&text).map_err(|e| e.to_string());
+    if let Some(l) =
+        crate::recover::newer_leftover(&shown_p, &text, "version", parsed.as_ref().err())
+    {
+        report.leftovers.push(l);
+        return;
+    }
+    let manifest = parsed
         .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
         .filter(|m: &PullManifest| m.version == MANIFEST_VERSION && m.kind == "pull");
     let Some(mut manifest) = manifest else {
         needs_look(

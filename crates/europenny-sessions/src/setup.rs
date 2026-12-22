@@ -218,7 +218,7 @@ pub fn parse_learned_roots(bytes: &[u8]) -> Result<Vec<LearnedRoot>, String> {
 /// it that are not transcript roots are left out of it).
 fn parse_roots_file(bytes: &[u8]) -> Result<RootsFile, String> {
     let mut f: RootsFile = serde_json::from_slice(bytes).map_err(|e| match e.to_string() {
-        why if europenny_facts::is_unknown_field(&why) => {
+        why if europenny_facts::is_newer_data(&why) => {
             europenny_facts::newer_version(LEARNED_ROOT_FILE, &why)
         }
         _ => format!("{LEARNED_ROOT_FILE} is not a list of transcript roots"),

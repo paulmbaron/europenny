@@ -604,8 +604,8 @@ fn queue_path(data_dir: &Path) -> PathBuf {
         .join(QUEUE_NAME)
 }
 
-/// Read the queue; a missing queue is empty. A line with a field this
-/// version does not know is an error: taken for a damaged one, its chat
+/// Read the queue; a missing queue is empty. A line with a field or
+/// a value this version does not know is an error: taken for a damaged one, its chat
 /// would be registered a second time.
 pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
     let mut q = QueueFile::default();
@@ -615,7 +615,7 @@ pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<QueueEntry>(line) {
             Ok(e) if session_id_problem(&e.session_id).is_none() => q.entries.push(e),
-            Err(e) if europenny_facts::is_unknown_field(&e.to_string()) => {
+            Err(e) if europenny_facts::is_newer_data(&e.to_string()) => {
                 return Err(SessionError::refused(europenny_facts::newer_version(
                     QUEUE_FILE,
                     &e.to_string(),

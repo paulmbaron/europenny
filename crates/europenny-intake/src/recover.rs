@@ -684,6 +684,47 @@ fn remove(
     removed.push(rel(cfg, p));
 }
 
+/// What a newer version left in a JSON file that states its version under
+/// `key`: a higher version than `known`, or what the parser's `error` says
+/// ([`europenny_facts::is_newer_data`]). `None` when it is not a newer version's file. A pure
+/// decision.
+pub(crate) fn newer_json(text: &str, key: &str, known: u32, error: Option<&str>) -> Option<String> {
+    let version = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|v| v.get(key)?.as_u64())
+        .filter(|v| *v > u64::from(known));
+    match version {
+        Some(v) => Some(format!("version {v}, this program knows {known}")),
+        None => error
+            .filter(|e| europenny_facts::is_newer_data(e))
+            .map(str::to_string),
+    }
+}
+
+/// The leftover of a write or pull that a newer version did not finish, when
+/// the manifest `text` of the staging folder `path` is one of its: only
+/// that version knows how to settle it, so nothing in it is touched.
+pub(crate) fn newer_leftover(
+    path: &str,
+    text: &str,
+    version_key: &str,
+    error: Option<&String>,
+) -> Option<Leftover> {
+    let detail = newer_json(
+        text,
+        version_key,
+        MANIFEST_VERSION,
+        error.map(String::as_str),
+    )?;
+    Some(Leftover {
+        path: path.to_string(),
+        state: LeftoverState::NeedsLook,
+        detail: europenny_facts::newer_version("the manifest", &detail),
+        action: "left untouched, and to be left as it is: the newer europenny finishes it".into(),
+        done: false,
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn staging(
     cfg: &IntakeConfig,
@@ -771,7 +812,12 @@ fn staging(
         }
         return;
     };
-    let mut manifest: Manifest = match serde_json::from_str(&text) {
+    let parsed = serde_json::from_str::<Manifest>(&text).map_err(|e| e.to_string());
+    if let Some(l) = newer_leftover(&shown_p, &text, "europenny_manifest", parsed.as_ref().err()) {
+        report.leftovers.push(l);
+        return;
+    }
+    let mut manifest = match parsed {
         Ok(m) => m,
         Err(e) => {
             needs_look(
@@ -1045,6 +1091,11 @@ fn loose(
     sheet_files: &HashSet<String>,
     report: &mut RecoveryReport,
 ) {
+    // They may belong to a write only a newer version can read.
+    let newer = report
+        .leftovers
+        .iter()
+        .any(|l| l.detail.contains(europenny_facts::NEWER_VERSION));
     for d in sheets_dirs(cfg) {
         for n in names_in(&d) {
             let p = d.join(&n);
@@ -1073,7 +1124,12 @@ fn loose(
                 } else {
                     "an empty file no write's manifest names".into()
                 },
-                action: "not touched: europenny removes only what a manifest says it created; open it, keep what is a document, delete the rest".into(),
+                action: if newer {
+                    "not touched: it may belong to the unfinished write of the newer europenny; leave it until that one is settled"
+                } else {
+                    "not touched: europenny removes only what a manifest says it created; open it, keep what is a document, delete the rest"
+                }
+                .into(),
                 done: false,
             });
         }
@@ -1675,6 +1731,70 @@ mod tests {
         assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
         assert!(!st.exists());
         write(root, &gym(), &[P1, P2]).unwrap();
+    }
+
+    #[test]
+    fn a_higher_version_is_newer_whatever_else_the_file_holds() {
+        let of = |text, error| newer_json(text, "v", 1, error);
+        let version = Some("version 2, this program knows 1".to_string());
+        assert_eq!(of("{\"v\": 2}", Some("missing field `x`")), version);
+        assert_eq!(of("{\"v\": 2}", None), version);
+        assert_eq!(of("{\"v\": 1}", Some("missing field `x`")), None);
+        assert_eq!(of("{\"v\": 1}", None), None);
+        assert_eq!(of("{\"v\": 0}", None), None);
+        assert_eq!(of("{\"v\": \"2\"}", None), None);
+        assert_eq!(of("not json", Some("expected value")), None);
+        assert!(of("{}", Some("unknown field `x`")).is_some());
+    }
+
+    /// A write or pull a newer version left unfinished: said in the shared
+    /// words, untouched, and its loose files are not offered for deletion.
+    #[test]
+    fn a_manifest_of_a_newer_version_is_left_alone() {
+        let own = Manifest::new(ID, &format!("vertraege/akten/{ID}.md"), &"0".repeat(64)).to_json();
+        let pull = "{\"version\": 1, \"kind\": \"pull\", \"entries\": []}";
+        let newer = |text: &str| text.replacen('{', "{\"later\": 1,", 1);
+        for (folder, manifest, detail) in [
+            (
+                format!("{STAGING_PREFIX}{ID}"),
+                newer(&own),
+                "unknown field `later`",
+            ),
+            (
+                format!("{STAGING_PREFIX}{ID}"),
+                "{\"europenny_manifest\": 2, \"name\": \"x\"}".to_string(),
+                "version 2",
+            ),
+            (
+                format!("{}x", crate::pull::PULL_PREFIX),
+                newer(pull),
+                "unknown field `later`",
+            ),
+            (
+                format!("{}x", crate::pull::PULL_PREFIX),
+                pull.replace("1", "2"),
+                "version 2",
+            ),
+        ] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            let st = root.join("eingang").join(folder);
+            std::fs::create_dir(&st).unwrap();
+            std::fs::write(st.join(MANIFEST), &manifest).unwrap();
+            std::fs::write(st.join("1"), "a staged file").unwrap();
+            std::fs::write(root.join("vertraege/akten/reserved.jpg"), "").unwrap();
+            let before = tree_digest(root);
+            let r = rec(root);
+            assert_eq!(tree_digest(root), before);
+            assert_eq!(r.leftovers.len(), 2, "{r:?}");
+            let l = &r.leftovers[0];
+            assert_eq!(l.state, LeftoverState::NeedsLook);
+            assert!(l.detail.contains(europenny_facts::NEWER_VERSION), "{l:?}");
+            assert!(l.detail.contains(detail), "{l:?}");
+            for l in &r.leftovers {
+                assert!(!l.action.contains("delete the"), "{l:?}");
+            }
+        }
     }
 
     #[test]
