@@ -663,7 +663,7 @@ pub struct WorkFile {
 /// A git repository, a folder in none, or a page on the web.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkPlace {
-    /// `repo`, `folder` or `link`.
+    /// `repo`, `folder` or `page`.
     pub kind: &'static str,
     /// The path, or the link.
     pub path: String,
@@ -936,7 +936,7 @@ pub(crate) fn recent_work_on(
     // The folder a chat worked in says nothing beside a file.
     if places
         .iter()
-        .any(|p| !p.files.is_empty() || p.place.kind == "link")
+        .any(|p| !p.files.is_empty() || p.place.kind == "page")
     {
         places.retain(|p| {
             p.place.kind != "folder" || p.place.how != Reach::WorkedIn || !p.files.is_empty()
@@ -1001,7 +1001,7 @@ fn gather<'a>(
             None if places.len() < most => {
                 let repo = (!link).then(|| disk.repo_of(folder)).flatten();
                 let (kind, path, worktree) = match repo {
-                    _ if link => ("link", f.path.clone(), false),
+                    _ if link => ("page", f.path.clone(), false),
                     Some((root, worktree)) => ("repo", root, worktree),
                     None => ("folder", disk.standing(folder), false),
                 };
@@ -1054,7 +1054,7 @@ fn gather<'a>(
     }
     for g in &mut places {
         let p = &mut g.place;
-        if p.kind == "link" {
+        if p.kind == "page" {
             continue;
         }
         p.exists = disk.exists(&p.path);
@@ -1125,7 +1125,7 @@ impl WorkTouch {
 impl WorkPlace {
     /// `repo <path>, <time>, chat <id>: "<asked>"`; a link with its title.
     fn render_line(&self, said: &mut HashSet<(String, Option<usize>)>) -> String {
-        let (title, note) = if self.kind == "link" {
+        let (title, note) = if self.kind == "page" {
             let title = self.title.iter().map(|t| format!("\"{t}\" ")).collect();
             (title, self.how.tag())
         } else {

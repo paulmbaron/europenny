@@ -48,7 +48,7 @@ impl Answer {
             Answer::Found => "found",
             Answer::NotFound => "not found (all in scope was looked at)",
             Answer::NotCovered => "not covered (no data: not indexed or not observable)",
-            Answer::NotRead => "not read (a source in scope was not read for it)",
+            Answer::NotRead => "not read (some papers were not read in full yet)",
             Answer::Unknown => "unknown (stored as unknown: looked at, could not tell)",
             Answer::NoSuchArea => "no such area (not a folder of the data folder)",
             Answer::NoSuchSubject => "no such subject (no sheet and no index entry names it)",

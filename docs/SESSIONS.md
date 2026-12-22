@@ -40,7 +40,7 @@ A link is kept without its query and fragment, which may carry a key, and not at
 
 Caps per turn: 200 written, 100 named, 100 read; what is cut is counted and said.
 
-What counts, by one rule (`crates/europenny-sessions/src/kinds.rs`): a document counts anywhere. Source, build and configuration files inside a git repository (nearest folder up with `.git`) are not listed, the repository is; outside one they are listed, after the rest. An image counts when the person named its path, a file tool wrote it or a command writes to it by its form; it ranks below the documents. One a script writes is not seen, and pasted images never are. A pasted text is told by its length beside the words typed with it, never by its content; without words it is only counted.
+What counts, by one rule (`crates/europenny-sessions/src/kinds.rs`): a document counts anywhere. Source, build and configuration files inside a git repository (nearest folder up with `.git`) are not listed, the repository is; outside one they are listed, after the rest. An image counts when the person named its path, a file tool wrote it or a command writes to it by its form; it ranks below the documents. One a script writes is not seen, and pasted images never are. Pasted text is found by words only (below).
 
 Order: without words newest first; within one time given, written, named, read. What is not on the disk any more comes later. A deleted folder is one place, at the highest folder that went with it. A worktree is a place of its own; in an answer to words it counts less than a main checkout. Its `.git` file is not read.
 
@@ -51,6 +51,7 @@ With words, `recent_work` and `search` use one catalogue and one ranking (`items
 - **A folder says nothing about the words typed in it**: only its path is searched, unless a folder is asked for.
 - **Words for a kind** (`repo`, `folder`, `Ordner`, `Projekt`, ...) put items of that kind first and need not occur.
 - **Names on disk are the weakest kind** (`on disk, not read: <path>`): files nothing describes, found by their name, such as a picture a script saved. They are the files of the index roots without an entry of their own, and the files directly in the folders the chats worked in: not in the home folder or its Downloads, Desktop or Documents, not in a repository, not in hidden, tool, system or temporary folders (`on_disk.rs`). Read at each call in at most 400 ms, 5,000 entries a folder and 20,000 names; what was cut is said, nothing is stored and no file opened.
+- **Pasted text comes last** (`pasted in chat <id> message <n>`): one hit per chat with its best block, marked as from elsewhere. It is after the person's words, papers and files whatever its score, and the files of its turn are not found by it.
 - An answer holds every word of one wording. What holds a part comes in a second block, "nearest", with the words it holds and those it does not, and never counts as found.
 
 The disk is asked only about the first places, twice as many as are listed, and only whether a path is there and where the nearest `.git` is: never on a network path, and by one thread that is waited for one second in all, so a drive or mount that hangs holds up nothing. What was not answered is marked `not checked`; the places beyond are counted by folder.

@@ -184,7 +184,7 @@ impl Shown {
 }
 
 /// Where the rest of an item is.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 enum Of<'a> {
     #[default]
     Path,
@@ -194,6 +194,8 @@ enum Of<'a> {
     Decision(usize),
     Project(usize),
     Chat,
+    /// Its pasted blocks: number among the typed texts, turn, block.
+    Pasted(Vec<(usize, usize, usize)>),
 }
 
 #[derive(Default)]
@@ -562,6 +564,30 @@ fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
     chat_of
 }
 
+/// One item per chat for what was pasted into it: text from elsewhere,
+/// linked to no file, so that it brings up nothing but itself.
+fn pasted(items: &mut Items<'_>, turns: &[&ChatMessage], typed: &mut Vec<String>, first: usize) {
+    let mut chats: BTreeMap<&str, Item> = BTreeMap::new();
+    for (n, m) in turns.iter().enumerate() {
+        for (b, p) in m.pastes.iter().enumerate() {
+            let at = first + typed.len();
+            typed.push(fold(&p.text));
+            let item = chats.entry(&m.session).or_insert_with(|| Item {
+                doc: doc(Kind::Pasted, "", ""),
+                path: m.session.clone(),
+                ..Item::default()
+            });
+            item.doc.beside.push((at, 1.0));
+            item.doc.date = item.doc.date.take().max(when(m).map(str::to_string));
+            match &mut item.of {
+                Of::Pasted(blocks) => blocks.push((at, n, b)),
+                of => *of = Of::Pasted(vec![(at, n, b)]),
+            }
+        }
+    }
+    items.all.extend(chats.into_values());
+}
+
 /// The answer to `asked` from `src`: at most `limit` items that hold every
 /// word of a wording, then the nearest.
 pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut Disk) -> Answered {
@@ -572,6 +598,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
     worked_on(&mut items, &traces, &src.skip, data, disk);
     let not_listed = named(&mut items, src, data, disk);
     let chat_of = beside(&mut items, &src.turns);
+    pasted(&mut items, &src.turns, &mut booked, src.turns.len());
     let typed: Vec<&str> = src
         .turns
         .iter()
@@ -585,7 +612,8 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
         .collect();
     let mut found = rank(asked, &docs, &typed, &chat_of);
     // Temporary files only when there is nothing else.
-    if found.iter().any(|m| m.full && !items.all[m.doc].noise) {
+    let real = |m: &Match| !items.all[m.doc].noise && docs[m.doc].kind != Kind::Pasted;
+    if found.iter().any(|m| m.full && real(m)) {
         found.retain(|m| !items.all[m.doc].noise);
     }
     let mut total = found.iter().filter(|m| m.full).count();
@@ -655,7 +683,11 @@ impl Show<'_, '_> {
             h.score = shown_score(m.score * less);
             all.push((m, h, quoted));
         }
-        all.sort_by(|a, b| b.1.score.total_cmp(&a.1.score));
+        let last = |h: &Shown| h.kind == Kind::Pasted;
+        all.sort_by(|a, b| {
+            let by_kind = last(&a.1).cmp(&last(&b.1));
+            by_kind.then_with(|| b.1.score.total_cmp(&a.1.score))
+        });
         let (mut out, mut left) = (Vec::new(), 0);
         for (m, mut h, quoted) in all {
             if out.len() == limit {
@@ -709,15 +741,15 @@ impl Show<'_, '_> {
             h.more
                 .extend(origin.iter().map(|o| format!("worked on {o}")));
         };
-        match item.of {
-            Of::Sheet(i) => {
+        match &item.of {
+            &Of::Sheet(i) => {
                 let hit = self
                     .src
                     .facts
                     .and_then(|f| Some(sheet_hit(f.sheets().get(i)?, f.states(), &words)));
                 paper(hit, &mut h);
             }
-            Of::Entry(i) => {
+            &Of::Entry(i) => {
                 let hit = self
                     .src
                     .index
@@ -728,11 +760,11 @@ impl Show<'_, '_> {
                     });
                 paper(hit, &mut h);
             }
-            Of::Payee(p) => {
+            &Of::Payee(p) => {
                 let list = self.src.txns.iter().filter(|t| t.payee == p);
                 paper(payee_hit(p, &list.collect::<Vec<_>>(), &words), &mut h);
             }
-            Of::Decision(i) => {
+            &Of::Decision(i) => {
                 let r = self.src.records[i].clone();
                 let id = r.id.clone();
                 // What to ask first is decided for the hits only: it may
@@ -748,7 +780,7 @@ impl Show<'_, '_> {
                     return (h, less, vec![(d.session, Some(d.position))]);
                 }
             }
-            Of::Project(i) => {
+            &Of::Project(i) => {
                 let p = crate::sessions::project_hit(&self.src.projects[i], self.src.data);
                 h.line = p.render_line();
                 h.item = json!(p);
@@ -780,7 +812,7 @@ impl Show<'_, '_> {
                             .map_or(String::new(), |f| format!(" [in {}]", one_line(f))),
                         match t.pasted {
                             0 => String::new(),
-                            n => format!(" [with {n} characters pasted, not kept]"),
+                            n => format!(" [with {n} characters pasted]"),
                         },
                         match more {
                             0 => String::new(),
@@ -790,6 +822,25 @@ impl Show<'_, '_> {
                     h.item = json!({"session": t.session, "position": t.position,
                         "date": day(t.time.as_deref()), "snippet": snippet,
                         "folder": t.folders.first(), "pasted": t.pasted, "more_messages": more});
+                }
+            }
+            Of::Pasted(blocks) => {
+                let block = blocks.iter().find(|x| Some(x.0) == m.beside);
+                let found = block.and_then(|(_, n, b)| {
+                    let t = self.src.turns.get(*n)?;
+                    Some((t, t.pastes.get(*b)?))
+                });
+                if let Some((t, p)) = found {
+                    let snippet = around(&p.text, &words);
+                    let date = day(t.time.as_deref());
+                    h.line = format!(
+                        "pasted in chat {} message {}, {}, text from elsewhere, not the person's words: \"{snippet}\"",
+                        one_line(&t.session),
+                        t.position,
+                        date.as_deref().unwrap_or("undated"),
+                    );
+                    h.item = json!({"session": t.session, "position": t.position,
+                        "date": date, "from_elsewhere": true, "snippet": snippet});
                 }
             }
             Of::Path if doc.kind == Kind::OnDisk => {
@@ -985,6 +1036,60 @@ mod tests {
         let lines = found(&at, &turns, &["print"]);
         assert!(
             lines.iter().all(|l| !l.starts_with("on disk")),
+            "{lines:#?}"
+        );
+    }
+
+    /// What was pasted is found, once per chat, marked and after everything
+    /// else; it does not bring up what the chat worked on.
+    #[test]
+    fn pasted_text_is_found_last_and_raises_nothing() {
+        let at = "C:/none";
+        let pasted = |mut m: ChatMessage, texts: &[&str]| {
+            let of = |t: &&str| europenny_sessions::Paste {
+                text: t.to_string(),
+                more: 0,
+            };
+            m.pastes = texts.iter().map(of).collect::<Vec<_>>().into();
+            m
+        };
+        let ledger = format!("{at}/health/ledger.md");
+        let mut turns = vec![pasted(
+            turn("s", 1, "Compare this with ours.", &[&ledger]),
+            &[
+                "The glacier tariff starts in May.",
+                "A second glacier offer.",
+            ],
+        )];
+        // Only the paste holds the word: one hit, and no file.
+        let lines = found(at, &turns, &["glacier"]);
+        assert_eq!(lines.len(), 1, "{lines:#?}");
+        assert!(lines[0].starts_with("pasted in chat s message 1, 2026-12-01, text from elsewhere, not the person's words: \""), "{lines:#?}");
+        assert!(lines[0].contains("glacier"), "{lines:#?}");
+        // The file is found by its own words, and the paste is not.
+        let lines = found(at, &turns, &["ledger"]);
+        assert!(
+            lines[0].starts_with("file ~/health/ledger.md"),
+            "{lines:#?}"
+        );
+        assert!(lines.iter().all(|l| !l.starts_with("pasted")), "{lines:#?}");
+        // The person's words and a file, however weak, come before it.
+        let lines = found(at, &turns, &["compare", "tariff"]);
+        assert!(lines.iter().any(|l| l.starts_with("file ")), "{lines:#?}");
+        let last = lines.iter().position(|l| l.starts_with("pasted"));
+        assert_eq!(last, Some(lines.len() - 1), "{lines:#?}");
+        turns.push(turn(
+            "t",
+            2,
+            "Is the glacier far away from the old town and the lake?",
+            &[],
+        ));
+        turns.push(turn("u", 3, "Go on.", &[&format!("{at}/x/myglaciers.py")]));
+        let lines = found(at, &turns, &["glacier"]);
+        let kinds: Vec<&str> = lines.iter().filter_map(|l| l.split(' ').next()).collect();
+        assert_eq!(kinds.last(), Some(&"pasted"), "{lines:#?}");
+        assert!(
+            kinds.contains(&"chat") && kinds.contains(&"file"),
             "{lines:#?}"
         );
     }

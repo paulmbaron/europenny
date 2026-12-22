@@ -707,10 +707,10 @@ fn what_came_in_is_before_what_was_made_and_read() {
             order,
             [
                 ("folder", Reach::Given),
-                ("link", Reach::Given),
+                ("page", Reach::Given),
                 ("folder", Reach::Written),
                 ("repo", Reach::Written),
-                ("link", Reach::Written),
+                ("page", Reach::Written),
                 ("folder", Reach::Read),
                 ("folder", Reach::Written),
                 ("folder", Reach::Written),

@@ -705,7 +705,7 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
     // searched and the sources read in part (a fixture sheet saw page 1 of 2).
     assert!(
         text.starts_with(
-            "0 hits for \"zyxwvut\": not read (a source in scope was not read for it)\nscope: "
+            "0 hits for \"zyxwvut\": not read (some papers were not read in full yet)\nscope: "
         ),
         "{text}"
     );
@@ -1099,7 +1099,7 @@ fn a_near_key_is_answered_with_its_value() {
     };
     let text = ask("monthly_rate", "text");
     assert!(
-        text.starts_with("monthly_rate: no fact of that name; close ones on file; not read (a source in scope was not read for it)\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
+        text.starts_with("monthly_rate: no fact of that name; close ones on file; not read (some papers were not read in full yet)\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
         "{text}"
     );
     let v: Value = serde_json::from_str(&ask("monthly_rate", "json")).unwrap();

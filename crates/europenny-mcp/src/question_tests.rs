@@ -781,9 +781,9 @@ impl Household {
     }
 }
 
-const KINDS: [&str; 15] = [
-    "sheet", "index", "payee", "project", "decision", "chat", "repo", "folder", "link", "page",
-    "file", "paper", "worktree", "on disk", "pasted",
+const KINDS: [&str; 14] = [
+    "sheet", "index", "payee", "project", "decision", "chat", "repo", "folder", "page", "file",
+    "paper", "worktree", "on disk", "pasted",
 ];
 
 /// The hits of a text answer: a line that starts with a kind, with the

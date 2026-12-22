@@ -52,6 +52,8 @@ pub(crate) enum Kind {
     Payee,
     /// Known by its name on the disk only.
     OnDisk,
+    /// Text from elsewhere, pasted into a chat: not the person's words.
+    Pasted,
 }
 
 impl Kind {
@@ -69,6 +71,7 @@ impl Kind {
             Kind::Project => "project",
             Kind::Payee => "payee",
             Kind::OnDisk => "on disk",
+            Kind::Pasted => "pasted",
         }
     }
 }
@@ -295,11 +298,15 @@ pub(crate) fn rank(
             asked.words.iter().enumerate().map(one).collect()
         })
         .collect();
-    let n = docs.len() as f64;
+    // Pasted text comes after everything else and does not say how rare a
+    // word is there.
+    let pasted = |d: &Doc| d.kind == Kind::Pasted;
+    let n = docs.iter().filter(|d| !pasted(d)).count() as f64;
     let rare: Vec<f64> = (0..asked.words.len())
         .map(|k| {
             let df = docs.iter().zip(&seen).filter(|(d, s)| {
-                s[k].name > 0.0 || s[k].text > 0.0 || d.beside.iter().any(|(m, _)| at(k, *m) > 0.0)
+                let typed = || d.beside.iter().any(|(m, _)| at(k, *m) > 0.0);
+                !pasted(d) && (s[k].name > 0.0 || s[k].text > 0.0 || typed())
             });
             let df = df.count() as f64;
             (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
@@ -330,6 +337,7 @@ pub(crate) fn rank(
         let (x, y) = (&docs[a.doc], &docs[b.doc]);
         b.full
             .cmp(&a.full)
+            .then_with(|| pasted(x).cmp(&pasted(y)))
             .then_with(|| b.score.total_cmp(&a.score))
             .then_with(|| y.date.cmp(&x.date))
             .then_with(|| x.name.cmp(&y.name))
