@@ -9,13 +9,15 @@
 //! ([`IntakeConfig::outside_originals`]), and never for a reviewed sheet:
 //! that one is replaced by a new sheet with `supersedes`.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 use europenny_facts::edit::{append_header_lines, header_has, set_header_value, yaml_quote};
-use europenny_facts::{FactBase, Location, Reviewed, Sheet, parse_sheet};
+use europenny_facts::{Deadline, Fact, FactBase, Location, Reviewed, Sheet, one_line, parse_sheet};
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
+use crate::journal::{JournalEntry, append, read_journal};
 use crate::lock::WriteLock;
 use crate::safety::{
     canonical_inside, is_link, replace_tool_file, replace_with_new_file, tool_subdir,
@@ -30,9 +32,115 @@ const KEPT_DIR: &str = "replaced";
 pub struct Correction {
     /// Where the earlier version is kept, relative to the data folder.
     pub kept: String,
+    /// What the new version changes: old and new.
+    pub changes: Vec<String>,
+    /// The sheet's path, relative to the data folder.
+    #[serde(skip)]
+    sheet: String,
+    #[serde(skip)]
+    id: String,
     /// SHA-256 of the version the plan read.
     #[serde(skip)]
     old_sha256: String,
+}
+
+impl Correction {
+    /// The sheet and its hash as the plan read it, for the receipt.
+    pub(crate) fn replaces(&self) -> (&str, &str) {
+        (&self.sheet, &self.old_sha256)
+    }
+
+    /// For the run log.
+    pub(crate) fn said(&self) -> String {
+        let n = self.changes.len();
+        format!("; corrected ({n} changes), earlier version {}", self.kept)
+    }
+}
+
+/// True when the run log has a review of the sheet `id`, also one undone
+/// later: the person has seen it, so it is never corrected in place. A run
+/// log that cannot be read counts as one.
+pub(crate) fn was_reviewed(data_dir: &Path, id: &str) -> bool {
+    match read_journal(data_dir) {
+        Err(_) => true,
+        Ok(j) => j
+            .entries
+            .iter()
+            .any(|e| e.op.starts_with("review") && e.ids.iter().any(|i| i == id)),
+    }
+}
+
+/// What `new` changes in `old`, each as old and new. An error when it is
+/// about another subject: that is another paper, not a correction.
+pub(crate) fn changes(old: &Sheet, new: &Sheet) -> Result<Vec<String>, String> {
+    if old.subject != new.subject {
+        return Err(format!(
+            "the sheet `{}` belongs to the subject `{}`, the draft to `{}`: a correction keeps the subject; choose another id, and name this one in `supersedes` when the new sheet replaces it",
+            old.id, old.subject, new.subject
+        ));
+    }
+    let day = |d: Option<chrono::NaiveDate>| d.map(|d| d.to_string()).unwrap_or_default();
+    let fields = |s: &Sheet| {
+        [
+            ("title", s.title.clone()),
+            ("type", s.doc_type.clone().unwrap_or_default()),
+            ("counterparty", s.counterparty.clone()),
+            ("doc_date", day(s.doc_date)),
+            (
+                "status",
+                s.status.map(|x| x.to_string()).unwrap_or_default(),
+            ),
+            ("supersedes", s.supersedes.join(", ")),
+            (
+                "refs",
+                (s.refs.iter().map(|(k, v)| format!("{k}={v}")))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            ),
+        ]
+    };
+    let mut out = Vec::new();
+    let mut say = |what: &str, a: Option<&str>, b: Option<&str>| {
+        let shown = |v: Option<&str>| match v {
+            None | Some("") => "nothing".to_string(),
+            Some(v) => v.to_string(),
+        };
+        if a != b {
+            out.push(one_line(&format!("{what}: {} -> {}", shown(a), shown(b))));
+        }
+    };
+    for ((what, a), (_, b)) in fields(old).iter().zip(fields(new).iter()) {
+        say(what, Some(a), Some(b));
+    }
+    let facts = |s: &Sheet| -> BTreeMap<String, String> {
+        let text = |f: &Fact| {
+            let unit = f.unit.as_deref().map(|u| format!(" {u}"));
+            format!("{}{} [{}]", f.value, unit.unwrap_or_default(), f.level)
+        };
+        s.facts.iter().map(|f| (f.key.clone(), text(f))).collect()
+    };
+    let (a, b) = (facts(old), facts(new));
+    let keys: BTreeSet<&String> = a.keys().chain(b.keys()).collect();
+    for k in keys {
+        let get = |m: &BTreeMap<String, String>| m.get(k).cloned();
+        say(&format!("fact {k}"), get(&a).as_deref(), get(&b).as_deref());
+    }
+    let deadlines = |s: &Sheet| -> Vec<String> {
+        let text = |d: &Deadline| {
+            let action = d.action.as_deref().map(|a| format!(" - {a}"));
+            let done = if d.done { " (done)" } else { "" };
+            format!("{} {}{}{done}", d.date, d.what, action.unwrap_or_default())
+        };
+        s.deadlines.iter().map(text).collect()
+    };
+    let (a, b) = (deadlines(old), deadlines(new));
+    for d in a.iter().filter(|d| !b.contains(d)) {
+        say("deadline", Some(d), None);
+    }
+    for d in b.iter().filter(|d| !a.contains(d)) {
+        say("deadline", None, Some(d));
+    }
+    Ok(out)
 }
 
 /// The sheet `req` corrects; `None` when it is an ordinary write (then a
@@ -51,7 +159,11 @@ pub(crate) fn corrected<'a>(
     let mut same = base.sheets().iter().filter(|s| s.id == id);
     let old = same.next()?;
     let rel = format!("{vault}/{}/{id}.md", cfg.facts.sheets_dir());
-    if same.next().is_some() || old.path != rel || old.reviewed != Reviewed::Draft(false) {
+    if same.next().is_some()
+        || old.path != rel
+        || old.reviewed != Reviewed::Draft(false)
+        || was_reviewed(&cfg.data_dir, id)
+    {
         return None;
     }
     let nowhere = Location {
@@ -98,27 +210,42 @@ pub(crate) fn carry_over(draft: &str, old: &Sheet) -> Result<(String, Vec<String
     Ok((text, said))
 }
 
-/// Plan the replacement of `sheet` (absolute): a real file inside the data
-/// folder. Reads only.
-pub(crate) fn plan(root_canon: &Path, id: &str, sheet: &Path) -> Result<Correction, String> {
+/// Plan the replacement of `old` at `sheet` (absolute): a real file inside
+/// the data folder. Reads only.
+pub(crate) fn plan(
+    root_canon: &Path,
+    old: &Sheet,
+    sheet: &Path,
+    changes: Vec<String>,
+) -> Result<Correction, String> {
+    let id = &old.id;
     if is_link(sheet) {
         return Err(format!(
             "the sheet `{id}` is a link; europenny edits only real files"
         ));
     }
     canonical_inside(root_canon, sheet)?;
-    let old = std::fs::read(sheet).map_err(|e| format!("cannot read `{id}`: {e}"))?;
-    let old_sha256 = europenny_facts::sha256_hex(&old);
+    let bytes = std::fs::read(sheet).map_err(|e| format!("cannot read `{id}`: {e}"))?;
+    let old_sha256 = europenny_facts::sha256_hex(&bytes);
     // Shorter than an id may be, so that the hash fits.
     let start: String = id.chars().take(100).collect();
     let kept = format!(
         "_europenny/{KEPT_DIR}/{start}-{}.md",
         old_sha256.get(..12).unwrap_or(&old_sha256)
     );
-    Ok(Correction { kept, old_sha256 })
+    Ok(Correction {
+        kept,
+        changes,
+        sheet: old.path.clone(),
+        id: id.clone(),
+        old_sha256,
+    })
 }
 
-/// Keep the earlier version, then replace the sheet in one step.
+/// Keep the earlier version, log what follows, then replace the sheet in
+/// one step. The log line comes first, with the hash of the new version: a
+/// run that dies in between leaves a change the digest shows, never one
+/// nobody hears of. Without that line nothing is replaced.
 pub(crate) fn replace(
     cfg: &IntakeConfig,
     c: &Correction,
@@ -135,9 +262,28 @@ pub(crate) fn replace(
     let kept = replace_tool_file(&dir, name, &old)?;
     if let Some(l) = lock {
         l.verify("commit")?;
+        let entry = JournalEntry::new("sheet_write", "ok_correcting")
+            .id(c.id.clone())
+            .path(
+                c.sheet.clone(),
+                europenny_facts::sha256_hex(text.as_bytes()),
+            )
+            .detail(format!("about to be replaced{}", c.said()));
+        append(l, &cfg.data_dir, &entry).map_err(|e| format!("the run log: {e}"))?;
     }
-    replace_with_new_file(sheet, text.as_bytes(), || crate::write::fault("correct"))
-        .map_err(|e| e.to_string())?;
+    replace_with_new_file(sheet, text.as_bytes(), || crate::write::fault("correct")).map_err(
+        |e| {
+            // The log says again what the file holds: the old version.
+            if let Some(l) = lock {
+                let entry = JournalEntry::new("sheet_write", "ok_not_corrected")
+                    .id(c.id.clone())
+                    .path(c.sheet.clone(), c.old_sha256.clone())
+                    .detail(format!("the earlier version stays: {e}"));
+                let _ = crate::journal::note(l, &cfg.data_dir, &entry);
+            }
+            e.to_string()
+        },
+    )?;
     Ok(kept)
 }
 
@@ -145,7 +291,7 @@ pub(crate) fn replace(
 mod tests {
     use super::*;
     use crate::testutil::{data_copy, draft, tree_digest};
-    use crate::write::{WriteError, WriteOutcome, plan_write, write_sheet};
+    use crate::write::{WriteError, WriteOutcome, plan_write, write_sheet, write_sheet_checked};
 
     const ID: &str = "2026-11-28-beispiel-fitness-beitrag";
     const SHEET: &str = "vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md";
@@ -258,7 +404,9 @@ mod tests {
         let path = tmp.path().join(SHEET);
         let old = std::fs::read_to_string(&path).unwrap();
         let canon = std::fs::canonicalize(tmp.path()).unwrap();
-        let c = plan(&canon, ID, &path).unwrap();
+        let base = cfg.load_base().unwrap();
+        let sheet = base.sheets().iter().find(|s| s.id == ID).unwrap();
+        let c = plan(&canon, sheet, &path, Vec::new()).unwrap();
         std::fs::write(&path, format!("{old}more\n")).unwrap();
         let e = replace(&cfg, &c, &path, "new", None).unwrap_err();
         assert!(e.contains("changed meanwhile"), "{e}");
@@ -271,7 +419,150 @@ mod tests {
         let other = tempfile::tempdir().unwrap();
         let f = other.path().join("x.md");
         std::fs::write(&f, "x").unwrap();
-        assert!(plan(&canon, "x", &f).is_err());
+        assert!(plan(&canon, sheet, &f, Vec::new()).is_err());
+    }
+
+    /// A hand edit between check and write is noticed by the receipt.
+    #[test]
+    fn a_hand_edit_after_the_check_is_not_overwritten() {
+        let (tmp, cfg) = filed();
+        let path = tmp.path().join(SHEET);
+        let fixed = draft("gym-price-letter.md").replace("value: 49.90", "value: 47.90");
+        let check = || {
+            let base = cfg.load_base().unwrap();
+            let plan = plan_write(&cfg, &base, &request(&fixed, &[]), day()).unwrap();
+            assert!(plan.can_write(), "{:?}", plan.refusals);
+            plan.receipt(&fixed)
+        };
+        let write = |r: &str| write_sheet_checked(&cfg, &request(&fixed, &[]), day(), Some(r));
+        let receipt = check();
+        let edited = std::fs::read_to_string(&path)
+            .unwrap()
+            .replace("title: ", "title: By hand, ");
+        std::fs::write(&path, &edited).unwrap();
+        let e = write(&receipt).unwrap_err().render_text();
+        assert!(e.contains(&format!("{SHEET} changed since")), "{e}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        // Checked again, the change shows and the write stands.
+        let out = write(&check()).unwrap();
+        let said = out.render_text();
+        assert!(said.contains("  - title: By hand, "), "{said}");
+        assert!(
+            said.contains("fact monthly_fee: 49.90 EUR [document] -> 47.90 EUR [document]"),
+            "{said}"
+        );
+    }
+
+    /// Old and new of everything that matters; another subject is refused.
+    #[test]
+    fn a_correction_says_what_it_changes() {
+        let (tmp, cfg) = filed();
+        let text = draft("gym-price-letter.md");
+        let base = cfg.load_base().unwrap();
+        let plan_of = |t: &str| plan_write(&cfg, &base, &request(t, &[]), day()).unwrap();
+        assert_eq!(plan_of(&text).corrects.unwrap().changes, [""; 0]);
+        let new = text
+            .replace(
+                "status: open",
+                "status: closed\nsupersedes: 2025-09-20-beispiel-fitness-mitgliedschaft",
+            )
+            .replace(
+                "{key: fee_change_from, value: 2026-09-01",
+                "{key: other_date, value: 2026-09-01",
+            )
+            .replace("date: 2026-12-31", "date: 2027-01-31");
+        let p = plan_of(&new);
+        let said = p.render_text();
+        for line in [
+            "status: open -> closed",
+            "supersedes: nothing -> 2025-09-20-beispiel-fitness-mitgliedschaft",
+            "fact fee_change_from: 2026-09-01 [document] -> nothing",
+            "fact other_date: nothing -> 2026-09-01 [document]",
+            "deadline: 2026-12-31 Special termination right ends - Decide whether to cancel -> nothing",
+            "deadline: nothing -> 2027-01-31 Special termination right ends - Decide whether to cancel",
+        ] {
+            assert!(said.contains(line), "{line}: {said}");
+        }
+        let other = text.replace("subject: gym-beispiel-fitness", "subject: gym-other");
+        let p = plan_of(&other);
+        assert!(!p.can_write());
+        assert!(
+            p.refusals
+                .iter()
+                .any(|r| r.contains("a correction keeps the subject")),
+            "{:?}",
+            p.refusals
+        );
+        drop(tmp);
+    }
+
+    /// Reviewed once, also when undone: never corrected in place.
+    #[test]
+    fn a_sheet_ever_reviewed_is_not_corrected() {
+        let (_tmp, cfg) = filed();
+        crate::review_sheet(&cfg, ID, Some(day()), day()).unwrap();
+        crate::review_sheet(&cfg, ID, None, day()).unwrap();
+        let base = cfg.load_base().unwrap();
+        let s = base.sheets().iter().find(|s| s.id == ID).unwrap();
+        assert_eq!(s.reviewed, Reviewed::Draft(false));
+        let e = write(&cfg, &draft("gym-price-letter.md"), &[]).unwrap_err();
+        let e = e.render_text();
+        assert!(
+            e.contains("is or was reviewed") && e.contains("supersedes"),
+            "{e}"
+        );
+    }
+
+    /// The change is in the run log before the sheet is replaced: a failure
+    /// in between leaves a line, not a silent change.
+    #[test]
+    fn the_intent_is_logged_before_the_sheet_is_replaced() {
+        let (tmp, cfg) = filed();
+        let fixed = draft("gym-price-letter.md").replace("value: 49.90", "value: 47.90");
+        write(&cfg, &fixed, &[]).unwrap();
+        let log = read_journal(tmp.path()).unwrap().entries;
+        let last: Vec<&str> = log
+            .iter()
+            .rev()
+            .take(2)
+            .map(|e| e.outcome.as_str())
+            .collect();
+        assert!(
+            last[0].starts_with("ok") && last[1] == "ok_correcting",
+            "{last:?}"
+        );
+        assert_eq!(log[log.len() - 1].hashes, log[log.len() - 2].hashes);
+        // The replacement fails: the sheet stands, and the log says both.
+        let again = fixed.replace("value: 47.90", "value: 46.90");
+        crate::write::faults::set(Some("correct"));
+        let r = write(&cfg, &again, &[]);
+        crate::write::faults::set(None);
+        assert!(r.is_err());
+        let sheet = europenny_facts::sha256_file(&tmp.path().join(SHEET)).unwrap();
+        let log = read_journal(tmp.path()).unwrap().entries;
+        let said: Vec<&crate::journal::JournalEntry> = log
+            .iter()
+            .rev()
+            .filter(|e| e.outcome.starts_with("ok"))
+            .take(2)
+            .collect();
+        assert_eq!(said[0].outcome, "ok_not_corrected");
+        assert_eq!(said[0].hashes, [sheet]);
+        assert_eq!(said[1].outcome, "ok_correcting");
+    }
+
+    /// A sheet in a folder below the sheets folder cannot be corrected in
+    /// place, and the refusal does not say it can.
+    #[test]
+    fn a_sheet_in_a_subfolder_gets_advice_that_works() {
+        let (tmp, cfg) = filed();
+        let dir = tmp.path().join("vertraege/akten/2026");
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::rename(tmp.path().join(SHEET), dir.join(format!("{ID}.md"))).unwrap();
+        let e = write(&cfg, &draft("gym-price-letter.md"), &[]).unwrap_err();
+        let e = e.render_text();
+        assert!(!e.contains("write it again with the same id"), "{e}");
+        assert!(e.contains("name this one in `supersedes`"), "{e}");
     }
 
     #[test]

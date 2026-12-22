@@ -153,6 +153,9 @@ const RECEIPT_PREFIX: &str = "r2";
 /// `r2-<draft>-<vault>-<original>...-<sum>`, 8 hex digits of the SHA-256 of
 /// each and 12 of one over all of them. A write that names it files only
 /// what was checked, into the vault it was checked for. A pure function.
+///
+/// A write that corrects a sheet passes that sheet as the one entry of
+/// `originals`, so that an edit made after the check is noticed.
 pub fn receipt(draft: &str, vault: &str, originals: &[(&str, &str)]) -> String {
     let draft_sha = europenny_facts::sha256_hex(draft.as_bytes());
     let vault_sha = europenny_facts::sha256_hex(vault.as_bytes());
@@ -200,7 +203,7 @@ pub fn receipt_problem(
     }
     if g.len() != n.len() {
         return Some(format!(
-            "the receipt is for {} original(s), this write names {}; check the draft with sheet_check and write with the receipt it gives",
+            "the receipt is for {} file(s), this write is about {}; check the draft with sheet_check and write with the receipt it gives",
             g.len() - 4,
             originals.len()
         ));
@@ -219,7 +222,7 @@ pub fn receipt_problem(
     for (i, (from, _)) in originals.iter().enumerate() {
         if g.get(i + 3) != n.get(i + 3) {
             return Some(format!(
-                "the original {from} changed since sheet_check gave this receipt (or the originals are named in another order); {again}"
+                "{from} changed since sheet_check gave this receipt (or the originals are named in another order); {again}"
             ));
         }
     }
@@ -244,9 +247,11 @@ impl WritePlan {
     }
 
     fn receipt_originals(&self) -> Vec<(&str, &str)> {
+        let replaced = self.corrects.iter().map(|c| c.replaces());
         self.originals
             .iter()
             .map(|o| (o.from.as_str(), o.sha256.as_str()))
+            .chain(replaced)
             .collect()
     }
 
@@ -275,6 +280,7 @@ impl WritePlan {
                     "corrects the unreviewed sheet of this id; the earlier version is kept as {}",
                     c.kept
                 );
+                section(&mut s, "changes", &c.changes, "changes");
             }
             section(
                 &mut s,
@@ -343,6 +349,7 @@ impl WriteOutcome {
         s.push('\n');
         if let Some(c) = &self.corrects {
             let _ = writeln!(s, "the earlier version is kept as {}", c.kept);
+            section(&mut s, "changed", &c.changes, "changes");
         }
         for o in &self.originals {
             let line = format!(
@@ -1057,8 +1064,10 @@ pub fn plan_write(
             }
         }
         let sheet_abs = sheets_dir.join(format!("{i}.md"));
-        if old.is_some() {
-            match correct::plan(&root_canon, i, &sheet_abs) {
+        if let Some(old) = &old {
+            let changes = plan.check.sheet.as_ref();
+            let changes = changes.map_or(Ok(Vec::new()), |new| correct::changes(old, new));
+            match changes.and_then(|c| correct::plan(&root_canon, old, &sheet_abs, c)) {
                 Ok(c) => plan.corrects = Some(c),
                 Err(e) => refusals.push(e),
             }
@@ -1611,11 +1620,8 @@ pub fn write_sheet_checked(
             for o in &out.originals {
                 e = e.path(format!("{} -> {}", o.from, o.to), o.sha256.clone());
             }
-            let corrected = out
-                .corrects
-                .as_ref()
-                .map(|c| format!("; corrected, earlier version {}", c.kept))
-                .unwrap_or_default();
+            let corrected = out.corrects.as_ref().map(Correction::said);
+            let corrected = corrected.unwrap_or_default();
             e.detail(format!(
                 "subject {}{corrected}; {} conflicts, {} warnings",
                 out.subject,
@@ -2033,12 +2039,12 @@ mod tests {
         assert!(now("draft 2", &b).unwrap().contains("the draft changed"));
         let c = "c".repeat(64);
         let why = now("draft", &c).unwrap();
-        assert!(why.contains("the original eingang/y.jpg changed"), "{why}");
+        assert!(why.contains("eingang/y.jpg changed"), "{why}");
         assert!(why.contains("read it again"), "{why}");
         assert!(
             receipt_problem(&r, "draft", "vertraege", &[("eingang/x.jpg", &a)])
                 .unwrap()
-                .contains("for 2 original(s), this write names 1")
+                .contains("for 2 file(s), this write is about 1")
         );
         assert!(
             receipt_problem("hello", "draft", "vertraege", &[])
@@ -2082,11 +2088,7 @@ mod tests {
         });
         let e = write_sheet_checked(&cfg, &req(&good, &o), d(TODAY), Some(&r)).unwrap_err();
         faults::clear_hook();
-        assert!(
-            e.to_string()
-                .contains(&format!("the original {P2} changed")),
-            "{e}"
-        );
+        assert!(e.to_string().contains(&format!("{P2} changed")), "{e}");
         assert!(root.join(P1).exists() && root.join(P2).exists());
         assert!(
             !root

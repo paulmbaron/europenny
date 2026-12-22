@@ -87,7 +87,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_write",
-            description: "File a checked sheet with the receipt sheet_check gave for the same draft and originals; refused when the draft or an original changed since. Changes files: copies the originals into the vault's sheets folder as <id>.<ext> (SHA-256 verified, never overwriting), writes the sheet <id>.md beside them with reviewed: false, originals and source filled, then deletes the inbox copies; a file from elsewhere stays where it is, unchanged. All or nothing; refused on any error, conflicts do not block. Corrects a sheet that is still reviewed: false when given its id again with no originals and no source: these are carried over, the earlier version is kept in _europenny/replaced/; a reviewed sheet is never overwritten (write a new one with supersedes). Then report to the person.",
+            description: "File a checked sheet with the receipt sheet_check gave for the same draft and originals; refused when the draft, an original or the sheet it corrects changed since. Changes files: copies the originals into the vault's sheets folder as <id>.<ext> (SHA-256 verified, never overwriting), writes the sheet <id>.md beside them with reviewed: false, originals and source filled, then deletes the inbox copies; a file from elsewhere stays where it is, unchanged. All or nothing; refused on any error, conflicts do not block. Corrects a sheet that is still reviewed: false when given its id again with no originals and no source: these are carried over, the earlier version is kept in _europenny/replaced/; a reviewed sheet is never overwritten (write a new one with supersedes). Then report to the person.",
             input_schema: schema(
                 json!({
                     "draft": draft,
@@ -618,6 +618,7 @@ pub(crate) fn sheet_check_coded(ctx: &Ctx<'_>, a: CheckArgs) -> Result<(String, 
             "read_as": plan.check.read_as,
             "check": plan.check,
             "corrections": plan.corrections,
+            "corrects": plan.corrects,
             "first_vault": plan.first_vault,
             "originals": plan.originals,
             "receipt": receipt,
@@ -1215,7 +1216,7 @@ mod tests {
         assert!(out.is_error, "{}", out.text);
         assert!(
             out.text
-                .contains("the original eingang/2026-11-28-fitness-brief-2.jpg changed")
+                .contains("eingang/2026-11-28-fitness-brief-2.jpg changed")
                 && out.text.contains("read it again"),
             "{}",
             out.text
