@@ -37,8 +37,7 @@ pub const MAX_REPLY_CHARS: usize = 600;
 /// ([`TypedMessage::files_more`]), never dropped silently. The same bound
 /// holds for the folders of a turn.
 pub const MAX_TURN_FILES: usize = 200;
-/// The most files named in shell commands kept per turn, what a command
-/// writes to by its form first; the rest is counted
+/// The most files shell commands write kept per turn; the rest is counted
 /// ([`TypedMessage::named_more`]).
 pub const MAX_TURN_NAMED: usize = 100;
 
@@ -51,10 +50,10 @@ pub const MAX_TURN_READ: usize = 100;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Touched {
     pub files: Vec<String>,
-    /// Files shell commands write to by their form, then others they name
-    /// ([`crate::commands`]).
+    /// Files shell commands write to by their form ([`crate::commands`]),
+    /// and how many more whose path is not known.
     pub targets: Vec<String>,
-    pub mentions: Vec<String>,
+    pub unresolved: usize,
     /// Documents its file tool read.
     pub read: Vec<String>,
     /// Pages it published.
@@ -79,9 +78,7 @@ impl Touched {
         for f in &o.targets {
             Self::add(&mut self.targets, f);
         }
-        for f in &o.mentions {
-            Self::add(&mut self.mentions, f);
-        }
+        self.unresolved += o.unresolved;
         for f in &o.read {
             Self::add(&mut self.read, f);
         }
@@ -124,7 +121,7 @@ impl Touched {
                         let n = crate::commands::named_in(c, cwd, shell == "PowerShell");
                         self.merge(Touched {
                             targets: n.targets,
-                            mentions: n.mentions,
+                            unresolved: n.unresolved,
                             folders: n.folders,
                             ..Touched::default()
                         });
@@ -201,12 +198,15 @@ pub struct TypedMessage {
     /// How many more files the turn wrote.
     #[serde(skip_serializing_if = "is_zero")]
     pub files_more: usize,
-    /// Files its shell commands name, at most [`MAX_TURN_NAMED`]: weaker
-    /// than `files`, a command may only have read them.
+    /// Files its shell commands write to, at most [`MAX_TURN_NAMED`]: weaker
+    /// than `files`, a command may have failed.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub named: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub named_more: usize,
+    /// Write targets of its commands whose path is not known.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unresolved: usize,
     /// Documents the assistant read in this turn, at most
     /// [`MAX_TURN_READ`].
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -256,6 +256,7 @@ impl TypedMessage {
             files_more: 0,
             named: Vec::new(),
             named_more: 0,
+            unresolved: 0,
             read: Vec::new(),
             read_more: 0,
             pages: Vec::new(),
@@ -273,7 +274,7 @@ impl TypedMessage {
         let mut all = Touched {
             files: std::mem::take(&mut self.files),
             targets: std::mem::take(&mut self.named),
-            mentions: Vec::new(),
+            unresolved: self.unresolved,
             read: std::mem::take(&mut self.read),
             pages: std::mem::take(&mut self.pages),
             folders: std::mem::take(&mut self.folders),
@@ -285,15 +286,9 @@ impl TypedMessage {
             .max(all.files.len().saturating_sub(MAX_TURN_FILES));
         all.files.truncate(MAX_TURN_FILES);
         all.folders.truncate(MAX_TURN_FILES);
-        let written = |f: &String| all.files.contains(f);
+        self.unresolved = all.unresolved;
         let mut named = all.targets;
-        named.extend(
-            all.mentions
-                .into_iter()
-                .filter(|m| !named.contains(m))
-                .collect::<Vec<_>>(),
-        );
-        named.retain(|f| !written(f));
+        named.retain(|f| !all.files.contains(f));
         self.named_more = self
             .named_more
             .max(named.len().saturating_sub(MAX_TURN_NAMED));
@@ -941,6 +936,9 @@ pub struct Transcript {
     /// read takes): files they wrote may be missing.
     #[serde(skip)]
     pub(crate) agents_unread: usize,
+    /// The subagents' transcripts were looked at.
+    #[serde(skip)]
+    pub(crate) agents_read: bool,
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
@@ -964,6 +962,7 @@ impl Transcript {
             prior: Vec::new(),
             before_first: Touched::default(),
             agents_unread: 0,
+            agents_read: false,
             session_id: None,
             cwd: None,
             version: None,
@@ -1887,7 +1886,7 @@ impl Builder {
                 _ => None,
             };
             if let (Some("tool_use"), Some(id), Some(name)) = (b.kind.as_deref(), &b.id, &b.name)
-                && publishes(name, title.as_deref())
+                && publishes(name)
             {
                 self.publishing.insert(id.clone(), title);
             }
@@ -2024,6 +2023,7 @@ impl Builder {
                     files_more: 0,
                     named: Vec::new(),
                     named_more: 0,
+                    unresolved: 0,
                     read: Vec::new(),
                     read_more: 0,
                     pages: Vec::new(),
@@ -2065,6 +2065,7 @@ impl Builder {
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
             before_first,
             agents_unread: 0,
+            agents_read: false,
         })
     }
 }
@@ -2788,6 +2789,7 @@ pub(crate) mod tests {
             files_more: 0,
             named: vec![],
             named_more: 0,
+            unresolved: 0,
             read: Vec::new(),
             read_more: 0,
             pages: Vec::new(),
@@ -2921,6 +2923,7 @@ pub(crate) mod tests {
             files_more: 0,
             named: vec![],
             named_more: 0,
+            unresolved: 0,
             read: Vec::new(),
             read_more: 0,
             pages: Vec::new(),

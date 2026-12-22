@@ -1079,14 +1079,14 @@ fn around(text: &str, query: &[String]) -> String {
 /// ([`holds_all`], as every group matches), ranked by BM25 over all
 /// archived messages: score, then date (newest first), then session and
 /// position.
-pub(crate) fn chat_hits(
-    chats: &[europenny_sessions::ChatMessage],
+pub(crate) fn chat_hits<'a>(
+    chats: impl IntoIterator<Item = &'a europenny_sessions::ChatMessage>,
     words: &[String],
 ) -> Vec<ChatHit> {
     let terms = query_terms(&words.join(" "));
     // A message without own words (an image) is kept for its files only.
     let chats: Vec<&europenny_sessions::ChatMessage> =
-        chats.iter().filter(|m| !m.text.is_empty()).collect();
+        chats.into_iter().filter(|m| !m.text.is_empty()).collect();
     let corpus = Corpus::new(chats.iter().map(|m| tokens(&m.text)).collect(), &terms);
     let mut out: Vec<ChatHit> = chats
         .iter()

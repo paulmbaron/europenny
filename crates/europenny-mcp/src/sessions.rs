@@ -6,9 +6,9 @@ use std::fmt::Write as _;
 
 use europenny_sessions::{
     By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest, RecentWork,
-    ResolutionDraft, SetAction, Skip, confirm, coverage, decision_summary, list_decisions_cached,
-    list_projects, normal_path, note_session, project_card_cached, queue_view, recent_work,
-    session_digest, session_guide, sessions_config, set_project,
+    ResolutionDraft, SetAction, Skip, archived_work, confirm, coverage, decision_summary,
+    list_decisions_cached, list_projects, normal_path, note_session, project_card_cached,
+    queue_view, recent_work, session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -27,10 +27,10 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "recent_work",
-            description: "Which files, folders and git repositories the person's chats worked on, newest first: when, in which chat, the start of what the person asked there, and whether the path still exists. Ask it before saying that a file or repo cannot be found and before searching the disk widely; a chat that is still running is covered. Files come from the chats' file tools and, marked, from their shell commands. Paths, times and the person's own words only, never file contents. Reads only.",
+            description: "Which files, folders and git repositories the person's chats worked on, newest first: when, in which chat, the start of what the person asked there, and whether the path still exists. Ask it before saying that a file or repo cannot be found and before searching the disk widely; a chat that is still running is covered. Files come from the chats' file tools and, marked, from what their shell commands write to. Paths, times and the person's own words only, never file contents. Reads only.",
             input_schema: schema(
                 json!({
-                    "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One or two distinctive words of the name or the task; every word must be in the path or in what the person asked. Without it: the newest work."},
+                    "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One or two distinctive words of the name or the task; every word must be in the path or in what the person typed in the chat. Without it: the newest work."},
                     "days": {"type": "integer", "minimum": 1, "maximum": 3660, "description": "Only the last so many days."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Most places listed; default 10."},
                 }),
@@ -226,20 +226,24 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
         ),
         Some(d) => return Err(format!("days must be 1 to 3660, got {d}")),
     };
-    let r = recent(
-        ctx,
+    let work = ctx
+        .run
+        .chat_work(&ctx.settings.data_dir)
+        .map_err(|e| e.to_string())?;
+    let mut r = recent_work(
+        &work,
+        &Skip::here(&work.client),
         &RecentRequest {
             words: a.query.split_whitespace().map(str::to_string).collect(),
             since,
             limit,
             by_path_only: false,
         },
-    )?;
+    );
     // Which documents a later reading into the index would start from.
-    let mut r = r;
     let view = crate::index::index_view(ctx);
     if !view.not_read {
-        let data = normal_path(&ctx.settings.data_dir.to_string_lossy(), cfg!(windows));
+        let data = normal_path(&ctx.settings.data_dir.to_string_lossy(), "");
         let entries: std::collections::HashSet<String> = view
             .index
             .entries()
@@ -265,15 +269,6 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
         Format::Json => to_json(&r),
         Format::Text => Ok(r.render_text()),
     }
-}
-
-/// The recent work for `req`, the noise of this machine left out.
-fn recent(ctx: &Ctx<'_>, req: &RecentRequest) -> Result<RecentWork, String> {
-    let work = ctx
-        .run
-        .chat_work(&ctx.settings.data_dir)
-        .map_err(|e| e.to_string())?;
-    Ok(recent_work(&work, &Skip::here(&work.client), req))
 }
 
 #[derive(Debug, Deserialize)]
@@ -745,6 +740,8 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         }
     };
     let archive_on = sessions_config(data).map_or(true, |c| c.archive_on());
+    let queue = queue_view(data);
+    let mut work = RecentWork::default();
     let chats = match ctx.run.archived_chats(data) {
         Ok(c) => {
             if !c.unreadable.is_empty() {
@@ -772,7 +769,24 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
                     c.hidden
                 ));
             }
-            crate::search::chat_hits(&c.messages, &words)
+            if let Ok(v) = &queue {
+                let found: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+                let turns = archived_work(&c, v, &found);
+                let req = RecentRequest {
+                    words: found,
+                    limit: WORK_HITS,
+                    by_path_only: true,
+                    ..RecentRequest::default()
+                };
+                work = recent_work(&turns, &Skip::here(&turns.client), &req);
+                if !work.not_covered.is_empty() {
+                    missing.push(format!(
+                        "what chats worked on: {}",
+                        work.not_covered.join(", ")
+                    ));
+                }
+            }
+            crate::search::chat_hits(c.messages(), &words)
         }
         Err(e) => {
             missing.push(format!(
@@ -785,7 +799,10 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
     if !archive_on {
         missing.push("chats: not archived ([sessions] archive = false)".to_string());
     }
-    if let Ok(v) = queue_view(data) {
+    if let Ok(v) = queue {
+        if !v.entries.is_empty() {
+            missing.push("files of chats since the last sweep: ask recent_work".to_string());
+        }
         let roots = sessions_config(data).map_or(0, |c| c.roots.len());
         let cov = v.coverage(roots);
         if cov.unread + cov.partly_read > 0 {
@@ -825,22 +842,6 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
             Vec::new()
         }
     };
-    let work = recent(
-        ctx,
-        &RecentRequest {
-            words: query.split_whitespace().map(str::to_string).collect(),
-            limit: WORK_HITS,
-            by_path_only: true,
-            ..RecentRequest::default()
-        },
-    )
-    .unwrap_or_else(|e| {
-        missing.push(format!(
-            "what chats worked on was not read ({})",
-            crate::text::short(&e, 240)
-        ));
-        RecentWork::default()
-    });
     ChatSearch {
         decisions,
         chats,
@@ -979,7 +980,7 @@ mod tests {
             format!("repo {}", whole("code/pump-tool")),
             "chat s1: \"Plan the depth check.\"".into(),
             "docs/plan.md [no longer there]".into(),
-            "no index entry: 1 of the 1 documents".into(),
+            "scope: 1 chats".into(),
         ] {
             assert!(r.text.contains(&part), "{part}: {}", r.text);
         }
@@ -998,7 +999,16 @@ mod tests {
         ] {
             assert!(call(&s, "recent_work", bad).is_error);
         }
-        // A session that only searches finds it too, and the project's folder.
+        // A session that only searches finds it once it is archived, and the
+        // project's folder; before, it is told where to ask.
+        let r = call(&s, "search", json!({"query": "pump-tool"}));
+        assert!(
+            r.text.contains("since the last sweep: ask recent_work"),
+            "{}",
+            r.text
+        );
+        assert!(!r.text.contains("worked on in chats"), "{}", r.text);
+        europenny_sessions::sweep(&data, "2026-12-18T09:03:00.000Z", false).unwrap();
         let folder = whole("code/pump-tool");
         let p = call(
             &s,

@@ -21,6 +21,7 @@ mod agents;
 mod archive;
 mod commands;
 mod digest;
+mod disk;
 mod error;
 mod guide;
 mod kinds;
@@ -40,9 +41,9 @@ mod update;
 pub use archive::{
     ARCHIVE_VERSION, ARCHIVED_FROM, Archive, ArchiveLine, ArchiveStep, ArchiveSweep,
     ArchivedMessage, CHAT_READ_BOUND, ChatArchive, ChatCache, ChatMessage, ForgetReport,
-    FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, archive_order, archive_path,
-    archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond, parse_archive,
-    plan_append, read_archive,
+    FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, Sums, archive_order,
+    archive_path, archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond,
+    parse_archive, plan_append, read_archive,
 };
 pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
@@ -90,7 +91,7 @@ pub use queue::{
 };
 pub use recent::{
     ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Reach, RecentRequest, RecentWork, Skip,
-    WorkFile, WorkPlace, WorkTouch, chat_work, normal_path, recent_work,
+    WorkFile, WorkPlace, WorkTouch, archived_work, chat_work, normal_path, recent_work,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,

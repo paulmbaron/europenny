@@ -5,10 +5,11 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
-use crate::archive::{ChatCache, ChatMessage, archived_chats_cached};
+use crate::archive::{ChatCache, ChatMessage, Sums, archived_chats_cached};
+use crate::disk::Disk;
 use crate::recent::{
     ChatWork, LIVE_BYTES, Reach, RecentRequest, RecentWork, Skip, chat_work_within, normal_path,
-    recent_work,
+    recent_work, recent_work_on,
 };
 use crate::transcript::{MAX_TURN_FILES, MAX_TURN_NAMED, read_transcript};
 use crate::{State, mark_start, queue_view, read_archive, read_queue, sweep};
@@ -178,8 +179,8 @@ fn a_file_one_chat_wrote_is_found_by_the_next_archived_or_not() {
     let r = w.find("new.md");
     assert_eq!(paths(&r), [g]);
     assert_eq!(r.places[0].last.session, "a");
-    assert_eq!(r.places[1].last.session, "b");
-    assert!(!r.places[1].by_path);
+    // The folder the asking chat works in is no line beside a file.
+    assert_eq!(r.places.len(), 1);
     std::fs::remove_file(w.transcript("a")).unwrap();
     check(&w.find("depth.rs"));
     assert!(w.find("nothing-like-this").places.is_empty());
@@ -288,16 +289,28 @@ fn a_huge_transcript_stays_within_the_bound_and_its_end_is_read() {
     }
 }
 
+fn hook(w: &World, id: &str, event: &str, at: &str) {
+    let input = json!({"session_id": id, "transcript_path": w.transcript(id),
+        "hook_event_name": event});
+    mark_start(&w.data(), input.to_string().as_bytes(), at, false).unwrap();
+}
+
 #[test]
 fn a_chat_before_its_transcript_is_neither_gone_nor_unread() {
     let w = World::new();
-    sweep_registers(&w, "s");
-    let rep = sweep(&w.data(), NOW, false).unwrap();
+    let now = crate::now_text();
+    hook(&w, "s", "SessionStart", &now);
+    let rep = sweep(&w.data(), &now, false).unwrap();
     assert_eq!((rep.gone, rep.unread), (0, 0));
-    let v = queue_view(&w.data()).unwrap();
-    assert_eq!(
-        (v.gone().len(), v.unread().len(), v.not_started()),
-        (0, 0, 1)
+    let counts = || {
+        let v = queue_view(&w.data()).unwrap();
+        (v.gone().len(), v.unread().len(), v.not_started())
+    };
+    assert_eq!(counts(), (0, 0, 1));
+    let r = w.find("").render_text();
+    assert!(
+        r.contains("1 chats registered that have no transcript yet"),
+        "{r}"
     );
     // What an earlier version wrote is set right.
     let q = w.data().join(crate::QUEUE_FILE);
@@ -312,24 +325,53 @@ fn a_chat_before_its_transcript_is_neither_gone_nor_unread() {
     .unwrap();
     assert_eq!(read_queue(&w.data()).unwrap().entries[0].state, State::Gone);
     assert_eq!(crate::coverage(&w.data()).unwrap().gone_unread, 0);
-    assert_eq!(queue_view(&w.data()).unwrap().not_started(), 1);
+    assert_eq!(counts(), (0, 0, 1));
     // The transcript appears: normal without a sweep, and after one.
     w.chat("s", &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")]);
     assert_eq!(crate::coverage(&w.data()).unwrap().unread, 1);
-    let v = queue_view(&w.data()).unwrap();
-    assert_eq!(
-        (v.gone().len(), v.unread().len(), v.not_started()),
-        (0, 1, 0)
-    );
-    sweep(&w.data(), NOW, false).unwrap();
+    assert_eq!(counts(), (0, 1, 0));
+    sweep(&w.data(), &now, false).unwrap();
     assert_eq!(read_queue(&w.data()).unwrap().entries[0].state, State::New);
     // Seen once and deleted: gone (its archive answers).
     std::fs::remove_file(w.transcript("s")).unwrap();
-    sweep(&w.data(), NOW, false).unwrap();
+    sweep(&w.data(), &now, false).unwrap();
     assert_eq!(
         read_queue(&w.data()).unwrap().entries[0].state,
         State::Archived
     );
+}
+
+#[test]
+fn a_chat_that_ended_or_is_a_day_old_without_a_transcript_is_gone() {
+    let w = World::new();
+    let now = crate::now_text();
+    hook(&w, "ended", "SessionStart", &now);
+    hook(&w, "ended", "SessionEnd", &now);
+    hook(&w, "compacted", "PreCompact", &now);
+    hook(&w, "old", "SessionStart", "2026-01-01T00:00:00.000Z");
+    hook(&w, "new", "SessionStart", &now);
+    // Folded in memory, stored by a sweep, and stable after it.
+    for _ in 0..3 {
+        let v = queue_view(&w.data()).unwrap();
+        let mut gone: Vec<&str> = v.gone().iter().map(|e| e.session_id.as_str()).collect();
+        gone.sort_unstable();
+        assert_eq!(gone, ["compacted", "ended", "old"]);
+        assert_eq!((v.unread().len(), v.not_started()), (0, 1));
+        assert_eq!(crate::coverage(&w.data()).unwrap().gone_unread % 3, 0);
+        sweep(&w.data(), &now, false).unwrap();
+    }
+    let r = w.find("").render_text();
+    assert!(
+        r.contains("3 chats deleted before they were archived, 1 chats registered"),
+        "{r}"
+    );
+    // One that goes on after all is an ordinary chat.
+    w.chat(
+        "ended",
+        &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")],
+    );
+    let v = queue_view(&w.data()).unwrap();
+    assert_eq!((v.gone().len(), v.unread().len()), (2, 1));
 }
 
 #[test]
@@ -347,8 +389,10 @@ fn the_cap_per_turn_counts_what_it_cuts() {
     assert_eq!((m.files.len(), m.files_more), (MAX_TURN_FILES, 5));
     assert_eq!((m.named.len(), m.named_more), (MAX_TURN_NAMED, 3));
     assert_eq!(m.until.as_deref(), Some("2026-12-20T09:02:00.000Z"));
+    let turns = vec![ChatMessage::of("a", m.clone())];
     let work = ChatWork {
-        turns: vec![ChatMessage::of("a", m)],
+        sums: Sums::of(&turns),
+        turns,
         ..ChatWork::default()
     };
     let r = recent_work(&work, &Skip::default(), &ask("")).render_text();
@@ -374,7 +418,7 @@ fn turn(session: &str, time: &str, text: &str, files: &[&str], folders: &[&str])
 #[test]
 fn the_view_orders_filters_and_leaves_noise_out() {
     let tmp = tempfile::tempdir().unwrap();
-    let base = normal_path(&tmp.path().to_string_lossy(), cfg!(windows)).unwrap();
+    let base = normal_path(&tmp.path().to_string_lossy(), "").unwrap();
     let file = format!("{base}/none/app/a.rs");
     let odd = format!("{base}/none/./app//a.rs");
     let gone = format!("{base}/none");
@@ -441,23 +485,45 @@ fn the_view_orders_filters_and_leaves_noise_out() {
 
 #[test]
 fn paths_in_one_form() {
-    for (p, windows, want) in [
-        ("C:\\a\\.\\b\\..\\c\\", true, Some("C:/a/c")),
-        ("c:/a", false, Some("C:/a")),
-        ("/c/Users/m", true, Some("C:/Users/m")),
-        ("/c/Users/m", false, Some("/c/Users/m")),
-        ("/home/m//x", false, Some("/home/m/x")),
-        ("\\\\host\\share\\x", true, Some("//host/share/x")),
-        ("a/b", false, None),
-        ("", false, None),
+    for (p, drives, want) in [
+        ("C:\\a\\.\\b\\..\\c\\", "", Some("C:/a/c")),
+        ("c:/a", "", Some("C:/a")),
+        ("/c/Users/m", "DC", Some("C:/Users/m")),
+        ("/c/Users/m", "", Some("/c/Users/m")),
+        ("/w/pump.md", "C", Some("/w/pump.md")),
+        ("/home/m//x", "C", Some("/home/m/x")),
+        ("\\\\host\\share\\x", "C", Some("//host/share/x")),
+        ("a/b", "", None),
+        ("", "", None),
     ] {
-        assert_eq!(normal_path(p, windows).as_deref(), want, "{p}");
+        assert_eq!(normal_path(p, drives).as_deref(), want, "{p}");
     }
+    // Git Bash's form is one path with the client's, on a drive in use.
+    let work = ChatWork {
+        turns: vec![
+            turn("a", "2026-12-01T09:00:00Z", "x", &["/q/p/a.md"], &["Q:\\p"]),
+            turn(
+                "a",
+                "2026-12-02T09:00:00Z",
+                "y",
+                &["Q:\\p\\a.md", "/w/a.md"],
+                &[],
+            ),
+        ],
+        ..ChatWork::default()
+    };
+    let mut disk = Disk::with_probe(|_| false);
+    let r = recent_work_on(&work, &Skip::default(), &ask("a.md"), &mut disk);
+    let mut found = paths(&r);
+    found.sort();
+    assert_eq!(found, ["/w/a.md", "Q:/p/a.md"]);
+    assert!(r.places.iter().all(|p| p.exists.is_none()));
+    assert!(r.render_text().contains("folder Q:/p [not checked], "));
     let s = Skip::here(&[]);
     assert!(s.holds("C:/Users/m/AppData/Local/Temp/x/y"));
     assert!(!s.holds("C:/Users/m/temporary/y"));
     let t = std::env::temp_dir().join("x");
-    assert!(s.holds(&normal_path(&t.to_string_lossy(), cfg!(windows)).unwrap()));
+    assert!(s.holds(&normal_path(&t.to_string_lossy(), "").unwrap()));
     assert!(!Skip::of(["/tmp"].into_iter()).holds("/tmpfile/x"));
 }
 
@@ -526,7 +592,7 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
     let at = |m: u32| format!("2026-12-20T09:{m:02}:00Z");
     let call = json!({"type": "assistant", "timestamp": at(6), "isSidechain": false, "cwd": cwd,
         "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1",
-            "name": "mcp__pages__create", "input": {"title": "Lease summary"}}]}})
+            "name": "mcp__pages__publish_version", "input": {"title": "Lease summary"}}]}})
     .to_string();
     let result = json!({"type": "user", "timestamp": at(7), "isSidechain": false, "cwd": cwd,
         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
@@ -602,10 +668,7 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
     let mut r = w.find("lease");
     r.mark_indexed(|p| p == given);
     assert_eq!(r.places[0].files[0].indexed, Some(true));
-    assert!(
-        r.render_text()
-            .contains("no index entry: 3 of the 4 documents")
-    );
+    assert_eq!(r.places[1].files.len(), 0);
 }
 
 impl World {
@@ -636,6 +699,8 @@ impl World {
             "folders",
             "until",
             "pointers",
+            "unresolved",
+            "work",
         ];
         for e in read_queue(&self.data()).unwrap().entries {
             let raw = crate::archive_path(&self.data(), &e.session_id);
@@ -643,7 +708,6 @@ impl World {
                 strip(raw, &work);
             }
         }
-        strip(self.data().join(crate::QUEUE_FILE), &["archived_pointers"]);
     }
     fn raw(&self, id: &str) -> String {
         std::fs::read_to_string(crate::archive_path(&self.data(), id)).unwrap()
@@ -691,7 +755,6 @@ fn an_earlier_archive_gains_what_the_chat_worked_on() {
         let mut q = read_queue(&w.data()).unwrap().entries;
         q.retain(|e| e.session_id != "gone");
         for e in &mut q {
-            e.archived_pointers = None;
             e.probed = None;
         }
         let notes = w.data().join("_europenny/sessions/notes/old.md");
@@ -705,7 +768,10 @@ fn an_earlier_archive_gains_what_the_chat_worked_on() {
     let before = (state(), ["old", "mid", "gone"].map(|i| w.raw(i)));
     assert!(w.find("first-old").places.is_empty());
     let scope = w.find("old").render_text();
-    assert!(scope.contains("3 earlier chats known only by"), "{scope}");
+    assert!(
+        scope.contains("2 earlier chats known only by") && scope.contains("(the next sweeps read"),
+        "{scope}"
+    );
 
     // The newest first, one per sweep under a small bound.
     let step = || {
@@ -716,8 +782,8 @@ fn an_earlier_archive_gains_what_the_chat_worked_on() {
     };
     sweep(&w.data(), NOW, true).unwrap();
     assert_eq!(w.raw("mid"), before.1[1], "a dry run writes nothing");
-    // The deleted transcript is tried and left; `mid` comes before `old`.
-    assert_eq!(step(), (1, 2));
+    // The deleted transcript does not wait; `mid` comes before `old`.
+    assert_eq!(step(), (1, 1));
     assert!(!w.find("first-mid").places.is_empty());
     assert!(w.find("first-old").places.is_empty());
     let rep = sweep(&w.data(), NOW, false).unwrap();
@@ -801,21 +867,18 @@ fn timing_of_the_second_read_of_80_chats() {
 }
 
 #[test]
-fn one_line_of_origin_and_copies_do_not_crowd_out() {
+fn worktrees_are_places_of_their_own_after_the_main_checkout() {
     let w = World::new();
-    let origin = "[core]\n[remote \"origin\"]\n\turl = https://key@example.org/tool.git\n";
     w.file("tool/.git/HEAD");
-    std::fs::write(w.tmp.path().join("tool/.git/config"), origin).unwrap();
-    // Two worktrees, a clone, and another repository without an origin.
     for t in ["one", "two"] {
         w.file(&format!("wt/{t}/tool-notes.md"));
-        let link = format!("gitdir: {}/.git/worktrees/{t}\n", w.path("tool"));
-        std::fs::write(w.tmp.path().join(format!("wt/{t}/.git")), link).unwrap();
+        // Where it points is never asked.
+        std::fs::write(
+            w.tmp.path().join(format!("wt/{t}/.git")),
+            "gitdir: //host/share/tool/.git/worktrees/x\n",
+        )
+        .unwrap();
     }
-    w.file("clone/.git/HEAD");
-    let slash = origin.replace("tool.git", "tool/");
-    std::fs::write(w.tmp.path().join("clone/.git/config"), slash).unwrap();
-    w.file("other/.git/HEAD");
     let main: Vec<String> = (0..9)
         .map(|i| w.file(&format!("tool/tool-{i}.md")))
         .collect();
@@ -823,41 +886,119 @@ fn one_line_of_origin_and_copies_do_not_crowd_out() {
     let far = [
         w.path("wt/one/tool-notes.md"),
         w.path("wt/two/tool-notes.md"),
-        w.file("clone/tool-c.md"),
-        w.file("other/tool-o.md"),
     ];
     let far: Vec<&str> = far.iter().map(String::as_str).collect();
     let (a, b) = ("aaaaaaaa-1111-2222", "bbbbbbbb-1111-2222");
     let work = ChatWork {
         turns: vec![
-            turn(a, "2026-12-01T09:00:00Z", "First things.", &far, &[]),
             turn(b, "2026-12-02T09:00:00Z", "Then these.", &main[..2], &[]),
             turn(a, "2026-12-03T09:00:00Z", "Go on.", &main[2..], &[]),
+            turn(a, "2026-12-04T09:00:00Z", "The branches.", &far, &[]),
         ],
         ..ChatWork::default()
     };
     let r = recent_work(&work, &Skip::default(), &ask("tool"));
-    let shown: Vec<&str> = r.places.iter().map(|p| p.path.as_str()).collect();
-    assert_eq!(shown, [w.path("tool"), w.path("other")]);
+    let shown: Vec<(&str, bool)> = r
+        .places
+        .iter()
+        .map(|p| (p.path.as_str(), p.worktree))
+        .collect();
+    let [main_at, one, two] = ["tool", "wt/one", "wt/two"].map(|p| w.path(p));
+    assert_eq!(
+        shown,
+        [(main_at.as_str(), false), (&one, true), (&two, true)]
+    );
     assert_eq!((r.places[0].files.len(), r.places[0].files_total), (4, 9));
-    let text = r.render_places();
+    let text = r.render_text();
     let want = format!(
-        "repo {}, 2026-12-03 09:00 UTC, chat aaaaaaaa: \"Go on.\"\n  tool-2.md, tool-3.md, tool-4.md, tool-5.md\n  + 5 more files\n  other copies: {}, {}, {}\nrepo {},",
-        w.path("tool"),
-        w.path("clone"),
-        w.path("wt/one"),
-        w.path("wt/two"),
-        w.path("other"),
+        "3 places\nrepo {main_at}, 2026-12-03 09:00 UTC, chat aaaaaaaa: \"Go on.\"\n  tool-2.md, tool-3.md, tool-4.md, tool-5.md\n  + 5 more files\nrepo {one}, 2026-12-04",
     );
     assert!(text.starts_with(&want), "{text}\n{want}");
-    assert!(!text.contains("key@"));
+    // Without words the newest is first, and the main checkout is among the
+    // few that are listed.
+    let r = recent_work(&work, &Skip::default(), &ask(""));
+    assert_eq!(r.places[0].path, one);
+    let few = RecentRequest {
+        limit: 2,
+        ..ask("tool")
+    };
+    let r = recent_work(&work, &Skip::default(), &few);
+    assert_eq!((r.places[0].path.as_str(), r.places_total), (&*main_at, 3));
     let r = recent_work(&work, &Skip::default(), &ask("tool-1.md"));
     assert!(r.render_text().contains("chat bbbbbbbb: \"Then these.\""));
     // Two chats that start alike keep their whole ids.
     let mut alike = work.clone();
-    alike.turns[1].session = "aaaaaaaa-9999".into();
+    alike.turns[0].session = "aaaaaaaa-9999".into();
     let r = recent_work(&alike, &Skip::default(), &ask("tool-1.md"));
     assert!(r.render_text().contains("chat aaaaaaaa-9999:"));
+}
+
+#[test]
+fn what_lies_beyond_the_listed_places_is_counted_and_not_asked_for() {
+    let files: Vec<String> = (0..50).map(|i| format!("Q:/d{i}/x.md")).collect();
+    let files: Vec<&str> = files.iter().map(String::as_str).collect();
+    let work = ChatWork {
+        turns: vec![turn("a", "2026-12-01T09:00:00Z", "x", &files, &["Q:/d1"])],
+        ..ChatWork::default()
+    };
+    let few = RecentRequest {
+        limit: 3,
+        ..ask("x.md")
+    };
+    let mut disk = Disk::with_probe(|_| false);
+    let r = recent_work_on(&work, &Skip::default(), &few, &mut disk);
+    assert_eq!((r.places.len(), r.places_total), (3, 50));
+    assert!(r.render_text().starts_with("50 places, showing 3\n"));
+}
+
+/// "make a heating calculator", then "go on" writes the file: earlier words
+/// of the chat count, after what matches better, and only for what the chat
+/// made. Words that match nothing together are named when they match alone.
+#[test]
+fn earlier_words_of_the_chat_match_and_single_words_are_named() {
+    let work = ChatWork {
+        turns: vec![
+            turn(
+                "a",
+                "2026-12-01T09:00:00Z",
+                "Make a heating calculator.",
+                &[],
+                &[],
+            ),
+            ChatMessage {
+                read: vec!["/r/manual.pdf".into()],
+                position: 2,
+                ..turn(
+                    "a",
+                    "2026-12-01T10:00:00Z",
+                    "Go on.",
+                    &["/r/calc.xlsx"],
+                    &["/r"],
+                )
+            },
+            turn("b", "2026-12-02T09:00:00Z", "Go on.", &["/s/other.md"], &[]),
+            turn(
+                "c",
+                "2026-11-01T09:00:00Z",
+                "The heating.",
+                &["/t/calc.md"],
+                &[],
+            ),
+        ],
+        ..ChatWork::default()
+    };
+    let r = recent_work(&work, &Skip::default(), &ask("heating calc"));
+    assert_eq!(paths(&r), ["/t/calc.md", "/r/calc.xlsx"]);
+    let r = recent_work(&work, &Skip::default(), &ask("heating calculator"));
+    assert_eq!(paths(&r), ["/r/calc.xlsx"]);
+    let r = recent_work(&work, &Skip::default(), &ask("heating pump other"));
+    assert!(r.places.is_empty());
+    assert!(
+        r.render_text()
+            .contains("each of these words matches alone: heating, other\n"),
+        "{}",
+        r.render_text()
+    );
 }
 
 #[test]
@@ -897,5 +1038,169 @@ fn a_session_is_found_by_an_unambiguous_start_of_its_id() {
     assert_eq!(id("abcdefgh-2").as_deref(), Some("abcdefgh-2"));
     assert_eq!((id("abcdefgh"), id("bbcdefg")), (None, None));
     let d = crate::session_digest(&w.data(), "bbcdefgh", crate::DigestRequest::default());
-    assert_eq!(d.unwrap().session, "bbcdefgh-1");
+    let d = d.unwrap();
+    assert_eq!(d.session, "bbcdefgh-1");
+    // The note takes the same start, and stores the whole id.
+    let note = |session: &str| {
+        let draft = json!({"session": session, "stamp": d.stamp, "resolutions": [
+            {"area": "general", "kind": "decision", "topic": "greeting", "text": "Hello.",
+                "quote": "Hello there.", "position": 1}]});
+        crate::note_session(
+            &europenny_intake::IntakeConfig::new(w.data()),
+            &serde_json::from_value(draft).unwrap(),
+            NOW,
+            crate::By::Full,
+        )
+    };
+    assert!(note("abcdefgh").is_err());
+    note("bbcdefgh").unwrap();
+    let stored = std::fs::read_to_string(w.data().join("_europenny/decisions.md")).unwrap();
+    assert!(stored.contains("bbcdefgh-1"), "{stored}");
+}
+
+/// The queue in the form the version before this one reads: it refuses a
+/// field it does not know, so every chat open during an update would fail.
+#[test]
+fn the_queue_has_no_field_an_older_program_refuses() {
+    const KNOWN: [&str; 22] = [
+        "session_id",
+        "transcript",
+        "cwd",
+        "first_seen",
+        "last_marked",
+        "size",
+        "modified",
+        "stamp",
+        "state",
+        "reason",
+        "noted",
+        "noted_stamp",
+        "read_bytes",
+        "read_position",
+        "probed",
+        "source",
+        "archived",
+        "archived_parser",
+        "archived_position",
+        "forgotten",
+        "lost_bytes",
+        "read_from",
+    ];
+    let w = World::new();
+    w.chat("a", &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")]);
+    sweep(&w.data(), NOW, false).unwrap();
+    w.as_before_pointers();
+    let rep = sweep(&w.data(), NOW, false).unwrap();
+    assert_eq!(rep.archive.reread, 1);
+    crate::archive::forget(&w.data(), "a", NOW, false).unwrap();
+    let text = std::fs::read_to_string(w.data().join(crate::QUEUE_FILE)).unwrap();
+    for l in text.lines().filter(|l| l.contains("session_id")) {
+        let v: serde_json::Value = serde_json::from_str(l).unwrap();
+        for k in v.as_object().unwrap().keys() {
+            assert!(KNOWN.contains(&k.as_str()), "{k}");
+        }
+    }
+}
+
+/// A digest takes a chat in without reading its subagents' transcripts,
+/// page by page; the next sweep reads the chat again for them.
+#[test]
+fn a_digest_leaves_the_subagents_to_the_sweep() {
+    let w = World::new();
+    let cwd = w.path("work");
+    w.chat("a", &[typed("Plan it.", "2026-12-20T08:00:00Z", &cwd)]);
+    sweep(&w.data(), NOW, false).unwrap();
+    assert!(w.raw("a").contains("\"work\":1"));
+    w.more("a", &typed("Make it.", "2026-12-20T09:00:00Z", &cwd));
+    let sub = w.tmp.path().join("client/projects/p/a/subagents");
+    std::fs::create_dir_all(&sub).unwrap();
+    let line = write(&format!("{cwd}/by-agent.md"), "2026-12-20T09:10:00Z", &cwd);
+    std::fs::write(sub.join("agent-1.jsonl"), line + "\n").unwrap();
+    let req = crate::DigestRequest {
+        register: true,
+        ..crate::DigestRequest::default()
+    };
+    let d = crate::session_digest(&w.data(), "a", req).unwrap();
+    assert!(!d.render_text().contains("by-agent.md"));
+    let raw = w.raw("a");
+    let last = raw.lines().last().unwrap();
+    assert!(raw.contains("Make it.") && !raw.contains("by-agent.md"));
+    assert!(
+        last.contains("\"read\"") && !last.contains("\"work\""),
+        "{last}"
+    );
+    let a = sweep(&w.data(), NOW, false).unwrap().archive;
+    assert_eq!((a.reread, a.reread_left), (1, 0));
+    assert_eq!(paths(&w.find("by-agent")), [format!("{cwd}/by-agent.md")]);
+    let a = sweep(&w.data(), NOW, false).unwrap().archive;
+    assert_eq!((a.reread, a.reread_left), (0, 0));
+}
+
+#[test]
+fn the_scope_names_chats_left_out_and_promises_no_sweep_when_the_archive_is_off() {
+    let w = World::new();
+    let say = |id: &str| w.chat(id, &[typed("Hello there.", "2026-12-20T09:00:00Z", "/w")]);
+    say("kept");
+    sweep(&w.data(), NOW, false).unwrap();
+    w.as_before_pointers();
+    say("fresh");
+    let outside = json!({"session_id": "out", "hook_event_name": "SessionStart",
+        "transcript_path": w.tmp.path().join("elsewhere/p/out.jsonl")});
+    mark_start(&w.data(), outside.to_string().as_bytes(), NOW, false).unwrap();
+    let scope = || w.find("nothing").render_text();
+    let on = scope();
+    for part in [
+        "1 chats outside the transcript roots, never read",
+        "1 chats not registered yet",
+        "(the next sweeps read them again, newest first)",
+    ] {
+        assert!(on.contains(part), "{part}: {on}");
+    }
+    let toml = w.data().join("_europenny/europenny.toml");
+    let text = std::fs::read_to_string(&toml).unwrap();
+    std::fs::write(
+        &toml,
+        text.replace("[sessions]\n", "[sessions]\narchive = false\n"),
+    )
+    .unwrap();
+    let off = scope();
+    assert!(
+        off.contains("1 earlier chats known only by") && !off.contains("read them again"),
+        "{off}"
+    );
+}
+
+/// What `search` takes from the archive is what `recent_work` finds there.
+#[test]
+fn search_finds_by_path_what_is_archived() {
+    let w = World::new();
+    let cwd = w.path("work");
+    let f = w.file("work/pump/plan.md");
+    let image = json!({"type": "user", "timestamp": "2026-12-20T10:00:00Z", "isSidechain": false,
+        "cwd": cwd, "origin": {"kind": "human", "promptSource": "typed"},
+        "message": {"role": "user", "content": [{"type": "image", "source": {}}]}})
+    .to_string();
+    w.chat(
+        "a",
+        &[
+            typed("Draw the plan.", "2026-12-20T09:00:00Z", &cwd),
+            image,
+            write(&f, "2026-12-20T10:01:00Z", &cwd),
+            write(&format!("{cwd}/other.md"), "2026-12-20T10:01:00Z", &cwd),
+        ],
+    );
+    sweep(&w.data(), NOW, false).unwrap();
+    let archive = crate::archived_chats(&w.data()).unwrap();
+    let view = queue_view(&w.data()).unwrap();
+    let req = RecentRequest {
+        by_path_only: true,
+        ..ask("Pump plan")
+    };
+    let found = crate::archived_work(&archive, &view, &req.words);
+    let r = recent_work(&found, &Skip::default(), &req);
+    assert_eq!(paths(&r), [f.as_str()]);
+    assert_eq!(r.places[0].last.asked, "Draw the plan.");
+    assert_eq!(r, recent_work(&w.work(), &Skip::default(), &req));
+    let none = crate::archived_work(&archive, &view, &["draw".to_string()]);
+    assert!(none.turns.is_empty());
 }

@@ -270,12 +270,6 @@ pub fn session_digest(
     {
         notes.push(format!("not archived: {err}"));
     }
-    if t.agents_unread > 0 {
-        notes.push(format!(
-            "{} subagent transcripts were not read to their end: files they wrote may be missing",
-            t.agents_unread
-        ));
-    }
     if rewritten {
         notes.push(format!(
             "{REWRITTEN}; nothing is shown as already noted, and a note on it needs reread: true (full profile)"
@@ -496,18 +490,7 @@ fn read_whole_or_archive(
     SessionError,
 > {
     match read_queued_at(&e.session_id, &e.transcript, marks) {
-        Ok((mut t, st)) => {
-            let path = Path::new(&e.transcript);
-            crate::agents::add_agents(
-                &mut t,
-                path,
-                &e.session_id,
-                None,
-                crate::agents::AGENT_BYTES,
-                None,
-            );
-            Ok((t, Some(st), None))
-        }
+        Ok((t, st)) => Ok((t, Some(st), None)),
         // Gone: the archive answers. Present but unreadable: the session
         // stays unreadable, and the archive is shown as what is known so
         // far (`FromArchive::gone` false, said in its line).

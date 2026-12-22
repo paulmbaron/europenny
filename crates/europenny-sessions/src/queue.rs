@@ -139,11 +139,6 @@ pub struct QueueEntry {
     /// the stamp is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_parser: Option<u32>,
-    /// The version of what the archive keeps of each turn's work (files,
-    /// folders, documents, pages; [`crate::pointers`]) for the whole chat:
-    /// absent when it was archived before those were kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archived_pointers: Option<u32>,
     /// The last typed position the archive holds (its latest stretch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_position: Option<usize>,
@@ -820,7 +815,6 @@ pub fn register(
             source: source.to_string(),
             archived: None,
             archived_parser: None,
-            archived_pointers: None,
             archived_position: None,
             forgotten: None,
             lost_bytes: None,
@@ -904,6 +898,12 @@ fn fold(entries: &mut Vec<QueueEntry>, marks: &[(String, SpoolMark)]) -> usize {
             e.state = State::Refused;
             e.reason = Some(r.clone());
             changed += 1;
+        }
+        // A hook of a running chat takes it back.
+        if e.stamp.is_none() && matches!(e.state, State::New | State::Gone) {
+            let ended = matches!(m.event.as_deref(), Some("SessionEnd" | "PreCompact"));
+            e.state = if ended { State::Gone } else { State::New };
+            e.reason = ended.then(|| ENDED_UNSEEN.to_string());
         }
     }
     changed
@@ -1205,19 +1205,27 @@ pub fn register_from_roots(
     Ok(l.queue.entries.into_iter().find(|e| e.session_id == id))
 }
 
-/// Sessions whose transcript went away before any note read them.
-/// True for a chat a hook registered whose transcript nobody has seen yet:
-/// the client writes the file only with the first message, after the
-/// SessionStart hook ran.
+/// True for a chat a hook registered in the last day whose transcript
+/// nobody has seen yet: the client writes the file only with the first
+/// message, after the SessionStart hook ran.
 pub fn not_started(e: &QueueEntry) -> bool {
     e.state == State::New && e.stamp.is_none()
 }
 
+/// Why a chat is gone that a hook reported at its end, or as compacted,
+/// without a transcript.
+const ENDED_UNSEEN: &str = "it ended or was compacted, and no transcript is at its path";
+/// Why a chat is gone that has shown no transcript for a day.
+const NEVER_SEEN: &str = "no transcript appeared at its path within a day";
+
 /// Look again at the chats whose transcript was never seen: one that is
-/// there now is an ordinary new chat, any other has not started. An entry
-/// an earlier version called gone for this reason is set right. In memory;
-/// a sweep stores it.
-fn look_for_unseen(entries: &mut [QueueEntry]) {
+/// there now is an ordinary new chat. Any other has not started, and is gone
+/// when a hook reported its end or a day has passed since the last hook. An
+/// entry an earlier version called gone too soon is set right. In memory; a
+/// sweep stores it.
+fn look_for_unseen(entries: &mut [QueueEntry], now: &str) {
+    let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let day = chrono::TimeDelta::days(1);
     for e in entries {
         if e.stamp.is_some()
             || !matches!(e.state, State::New | State::Gone)
@@ -1225,16 +1233,23 @@ fn look_for_unseen(entries: &mut [QueueEntry]) {
         {
             continue;
         }
-        e.state = State::New;
-        e.reason = None;
+        let ended = e.reason.as_deref() == Some(ENDED_UNSEEN);
+        let old = time(now)
+            .zip(time(&e.last_marked))
+            .is_some_and(|(n, m)| n - m > day);
+        (e.state, e.reason) = (State::New, None);
         if let Some(s) = stat(Path::new(&e.transcript)) {
             e.size = Some(s.size);
             e.modified = s.modified;
             e.stamp = Some(s.stamp);
+        } else if ended || old {
+            e.state = State::Gone;
+            e.reason = Some(if ended { ENDED_UNSEEN } else { NEVER_SEEN }.to_string());
         }
     }
 }
 
+/// Sessions whose transcript went away before any note read them.
 fn gone_unread(entries: &[QueueEntry]) -> usize {
     entries.iter().filter(|e| gone_before_read(e)).count()
 }
@@ -1358,7 +1373,7 @@ pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
         )));
     }
     let mut q = read_queue(data_dir)?;
-    look_for_unseen(&mut q.entries);
+    look_for_unseen(&mut q.entries, &now_text());
     let roots = sessions_config(data_dir).map_or(0, |c| c.roots.len());
     let view = QueueView {
         entries: q.entries,
@@ -1389,7 +1404,7 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     let spool = read_spool(data_dir)?;
     let mut entries = q.entries;
     fold(&mut entries, &spool.marks);
-    look_for_unseen(&mut entries);
+    look_for_unseen(&mut entries, &now_text());
     Ok(QueueView {
         entries,
         pending_marks: spool.marks.len(),
@@ -2082,6 +2097,26 @@ fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> 
     out
 }
 
+/// How many transcripts of the roots a sweep would register: those the
+/// queue does not have, one from before a learned root apart.
+pub(crate) fn unregistered(cfg: &SessionsConfig, entries: &[QueueEntry]) -> usize {
+    let known: std::collections::HashSet<&str> =
+        entries.iter().map(|e| e.session_id.as_str()).collect();
+    let mut rep = SweepReport::default();
+    let mut n = 0;
+    for (k, root) in cfg.roots.iter().enumerate() {
+        let since = cfg.learned_since.get(k).filter(|_| cfg.learned);
+        n += list_root(root, &mut rep)
+            .iter()
+            .filter(|(id, _, st)| {
+                !known.contains(id.as_str())
+                    && since.is_none_or(|s| after_learned(st.modified.as_deref(), s))
+            })
+            .count();
+    }
+    n
+}
+
 /// Fold the spool into the queue, register transcripts in the configured
 /// roots that the queue misses or that changed, mark the ones that are gone,
 /// and take a short look at new ones. Under the write lock; one run log
@@ -2175,7 +2210,7 @@ pub fn sweep_with(
         rep.warnings
             .push(format!("{n} registered chat(s) are not read yet: {why}"));
     }
-    look_for_unseen(&mut l.queue.entries);
+    look_for_unseen(&mut l.queue.entries, now);
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     let mut pre_reads = std::collections::HashMap::new();

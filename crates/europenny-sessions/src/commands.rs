@@ -1,37 +1,39 @@
-//! The files a shell command names. Much of what a chat makes comes from
+//! The files a shell command writes. Much of what a chat makes comes from
 //! the shell and not from the client's file tools: a redirect, a copy, a
-//! script with an output path. A pure reading of the command's text: it
+//! program with an output option. A pure reading of the command's text: it
 //! runs nothing, asks no disk and keeps paths only, never the command, which
-//! may hold secrets. What it finds is "named in a command", weaker than
-//! "written": whether the command did write it, the view can only ask the
-//! disk.
+//! may hold secrets.
 //!
-//! Taken, in this order: what a command writes to by its form (a redirect,
-//! the target of `cp`, `mv`, `tee`, `touch`, `sed -i` and their PowerShell
-//! counterparts, the value of an output option), then any other argument
-//! that has the form of a file path: absolute, below `~`, or with a slash
-//! and relative to the folder the command runs in, always with a file
-//! extension. A `cd` in the command moves that folder. Left out: arguments
-//! of commands that only read, URLs, assignments, anything with a variable
-//! or a pattern in it, and the text of a heredoc unless an interpreter runs
-//! it as a script; there the paths in the script are taken.
+//! Taken: what a command writes to by its form (a redirect, the target of
+//! `cp`, `mv`, `tee`, `touch`, `sed -i` and their PowerShell counterparts,
+//! the value of a known output option), and the folders of `cd` and
+//! `git -C`. No other argument is looked at, no value of any other option,
+//! and no text of a heredoc or here-string: a key can look like a path. A
+//! variable is followed when the same command gives it its value; a target
+//! whose path is not known (another variable, a pattern, a network path) is
+//! counted, never guessed.
 
-use crate::kinds::{FileKind, kind_of};
+use std::collections::HashMap;
 
 /// The most text of one command read.
 const MAX_COMMAND: usize = 256 * 1024;
 /// The longest path taken.
 const MAX_PATH: usize = 400;
 
-/// What a command names.
+/// Stands in a word for a `$` the shell replaces.
+const VAR: char = '\u{1}';
+/// Stands in a word for a pattern, or for a text that is not kept.
+const OPAQUE: char = '\u{2}';
+
+/// What a command writes, and where it works.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Named {
     /// Written to by the form of the command.
     pub targets: Vec<String>,
-    /// Other file paths.
-    pub mentions: Vec<String>,
     /// Folders it changes to.
     pub folders: Vec<String>,
+    /// Write targets whose path is not known.
+    pub unresolved: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,12 +43,55 @@ enum Tok {
     Out,
     /// `<`: the next word is read.
     In,
-    /// `<<`: the next word ends the text that follows the line.
-    Here,
-    /// The text of a heredoc.
-    Body(String),
     /// The end of a statement.
     End,
+}
+
+/// Take a quoted text that `q` closes into `w`; what follows it.
+fn quoted<'a>(after: &'a str, q: char, ps: bool, w: &mut String) -> &'a str {
+    let mut chars = after.char_indices().peekable();
+    while let Some((i, x)) = chars.next() {
+        let next = chars.peek().map(|n| n.1);
+        if x == q {
+            if ps && next == Some(q) {
+                chars.next();
+                w.push(q);
+                continue;
+            }
+            return &after[i + x.len_utf8()..];
+        }
+        match (x, next) {
+            ('\\', Some(n)) if q == '"' && !ps && matches!(n, '"' | '\\' | '$' | '`') => {
+                chars.next();
+                w.push(n);
+            }
+            ('`', Some(n)) if q == '"' && ps => {
+                chars.next();
+                w.push(n);
+            }
+            ('$', _) if q == '"' => w.push(VAR),
+            _ => w.push(x),
+        }
+    }
+    ""
+}
+
+/// What follows a PowerShell here-string that starts at `after` (the text
+/// behind its `@`); `None` when there is none.
+fn here_string(after: &str) -> Option<&str> {
+    let q = after.chars().next().filter(|c| matches!(c, '\'' | '"'))?;
+    let (first, body) = after[1..].split_once('\n')?;
+    if !first.trim().is_empty() {
+        return None;
+    }
+    let mut at = 0;
+    for l in body.split_inclusive('\n') {
+        if l.starts_with(q) && l[1..].starts_with('@') {
+            return Some(&body[at + 2..]);
+        }
+        at += l.len();
+    }
+    Some("")
 }
 
 /// Cut a command into words and marks. `ps`: PowerShell, where a backslash
@@ -54,6 +99,7 @@ enum Tok {
 fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
     let mut out: Vec<Tok> = Vec::new();
     let mut word: Option<String> = None;
+    // The marks that end the heredocs of this line.
     let mut waiting: Vec<String> = Vec::new();
     let mut here = false;
     let mut rest = cmd;
@@ -73,26 +119,12 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
         let after = &rest[c.len_utf8()..];
         match c {
             '\'' | '"' => {
-                let w = word.get_or_insert_default();
-                let mut esc = false;
-                let mut used = after.len();
-                for (i, x) in after.char_indices() {
-                    if esc {
-                        if !matches!(x, '"' | '\\' | '$' | '`') {
-                            w.push('\\');
-                        }
-                        w.push(x);
-                        esc = false;
-                    } else if x == c {
-                        used = i + 1;
-                        break;
-                    } else if x == '\\' && c == '"' && !ps {
-                        esc = true;
-                    } else {
-                        w.push(x);
-                    }
-                }
-                rest = &after[used..];
+                rest = quoted(after, c, ps, word.get_or_insert_default());
+                continue;
+            }
+            '@' if ps && word.is_none() && here_string(after).is_some() => {
+                word = Some(OPAQUE.to_string());
+                rest = here_string(after).unwrap_or_default();
                 continue;
             }
             '\\' if !ps => {
@@ -104,7 +136,11 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
                 continue;
             }
             '`' if ps => {
-                rest = &after[after.chars().next().map_or(0, char::len_utf8)..];
+                let next = after.chars().next();
+                if let Some(x) = next.filter(|x| !matches!(x, '\r' | '\n')) {
+                    word.get_or_insert_default().push(x);
+                }
+                rest = &after[next.map_or(0, char::len_utf8)..];
                 continue;
             }
             '#' if word.is_none() => {
@@ -115,16 +151,13 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
                 end_word(&mut word, &mut out, &mut here, &mut waiting);
                 rest = after;
                 for mark in std::mem::take(&mut waiting) {
-                    let mut body = 0;
-                    let mut next = rest.len();
+                    let mut next = 0;
                     for l in rest.split_inclusive('\n') {
+                        next += l.len();
                         if l.trim() == mark {
-                            next = body + l.len();
                             break;
                         }
-                        body += l.len();
                     }
-                    out.push(Tok::Body(rest[..body].to_string()));
                     rest = &rest[next..];
                 }
                 out.push(Tok::End);
@@ -158,7 +191,6 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
                 } else if let Some(r) = after.strip_prefix('<').filter(|_| !ps) {
                     rest = r.strip_prefix('-').unwrap_or(r);
                     here = true;
-                    out.push(Tok::Here);
                 } else {
                     rest = after;
                     out.push(Tok::In);
@@ -170,6 +202,17 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
                 end_word(&mut word, &mut out, &mut here, &mut waiting);
                 out.push(Tok::End);
             }
+            // `${NAME}`.
+            '{' if word.as_ref().is_some_and(|w| w.ends_with(VAR)) => {
+                word.get_or_insert_default().push(c);
+            }
+            // A block, not a word.
+            '{' if ps => {
+                end_word(&mut word, &mut out, &mut here, &mut waiting);
+                out.push(Tok::End);
+            }
+            '$' => word.get_or_insert_default().push(VAR),
+            '*' | '?' | '[' | '{' => word.get_or_insert_default().push(OPAQUE),
             c if c.is_whitespace() => end_word(&mut word, &mut out, &mut here, &mut waiting),
             c => word.get_or_insert_default().push(c),
         }
@@ -183,6 +226,7 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
 fn absolute(p: &str) -> bool {
     let b = p.as_bytes();
     (p.starts_with('/') && !p.starts_with("//"))
+        || p == "~"
         || p.starts_with("~/")
         || p.starts_with("~\\")
         || (b.len() > 2
@@ -191,9 +235,22 @@ fn absolute(p: &str) -> bool {
             && matches!(b[2], b'/' | b'\\'))
 }
 
+/// True for a network path, in either spelling.
+pub(crate) fn network(p: &str) -> bool {
+    p.starts_with("//") || p.starts_with("\\\\")
+}
+
+/// A character of a file name that is taken as one: letters, digits and
+/// marks of any script, and the signs people use in names. A variable, a
+/// pattern, a quote or a colon says that the text is something else.
+fn in_name(c: char) -> bool {
+    c.is_ascii_alphanumeric()
+        || "/\\.-_ +,@~()[]{}'&!".contains(c)
+        || (!c.is_ascii() && !c.is_control() && !matches!(c, '\u{201c}'..='\u{201f}'))
+}
+
 /// `p` as a path with only plain characters in it, whole: relative ones
-/// below `base`. A colon other than a drive's, a variable, a pattern or a
-/// quote says that it is something else.
+/// below `base`. Never a network path, which must not become a local one.
 fn plain(p: &str, base: Option<&str>) -> Option<String> {
     let p = p.trim();
     let abs = absolute(p);
@@ -204,19 +261,9 @@ fn plain(p: &str, base: Option<&str>) -> Option<String> {
     };
     let ok = !body.is_empty()
         && p.len() <= MAX_PATH
-        && body.chars().all(|c| {
-            c.is_alphanumeric()
-                || matches!(
-                    c,
-                    '/' | '\\' | '.' | '-' | '_' | ' ' | '+' | ',' | '@' | '~'
-                )
-        })
-        && !p.starts_with(['-', '@', '+', ','])
-        && !p.starts_with("//")
-        && !["/dev/", "/proc/", "/sys/"]
-            .iter()
-            .any(|d| p.starts_with(d))
-        && !p.eq_ignore_ascii_case("nul");
+        && body.chars().all(in_name)
+        && !p.starts_with(['-', '@', '+', ',', '\\'])
+        && !network(p);
     if !ok {
         return None;
     }
@@ -245,69 +292,25 @@ pub(crate) fn has_extension(p: &str) -> bool {
     })
 }
 
-/// An argument with the form of a file path.
-fn mention(w: &str, base: Option<&str>) -> Option<String> {
-    (has_extension(w) && w.contains(['/', '\\']))
-        .then(|| plain(w, base))
-        .flatten()
-}
-
-/// A path in typed words: a file as [`mention`] sees one, or a whole path
-/// of a folder at least two levels deep.
+/// A path in typed words: a file with an extension, absolute, below `~`, or
+/// with a slash and relative to `base`; or a whole path of a folder at least
+/// two levels deep.
 pub(crate) fn typed_path(w: &str, base: Option<&str>) -> Option<String> {
     let w = w.trim_end_matches(['/', '\\']);
     let deep = w.matches(['/', '\\']).count() > 1;
     if absolute(w) && (deep || has_extension(w)) {
         plain(w, None)
+    } else if has_extension(w) && w.contains(['/', '\\']) {
+        plain(w, base)
     } else {
-        mention(w, base)
+        None
     }
 }
 
-fn add(list: &mut Vec<String>, p: Option<String>) {
-    if let Some(p) = p
-        && !list.contains(&p)
-    {
-        list.push(p);
-    }
-}
-
-/// Programs that only read what they name, or remove it.
-const READERS: [&str; 34] = [
-    "cat",
-    "head",
-    "tail",
-    "less",
-    "more",
-    "grep",
-    "egrep",
-    "rg",
-    "ls",
-    "dir",
-    "wc",
-    "diff",
-    "file",
-    "stat",
-    "find",
-    "awk",
-    "echo",
-    "printf",
-    "type",
-    "rm",
-    "rmdir",
-    "test",
-    "[",
-    "cmp",
-    "sort",
-    "sha256sum",
-    "export",
-    "get-content",
-    "get-childitem",
-    "get-item",
-    "select-string",
-    "test-path",
-    "remove-item",
-    "write-host",
+/// Words before the program of a statement.
+const BEFORE: [&str; 13] = [
+    "do", "then", "else", "elif", "if", "while", "until", "sudo", "time", "nohup", "exec",
+    "command", "!",
 ];
 /// Programs whose last argument is written.
 const TO_LAST: [&str; 9] = [
@@ -322,30 +325,30 @@ const TO_LAST: [&str; 9] = [
     "move-item",
 ];
 /// Programs whose arguments are all written.
-const TO_ALL: [&str; 7] = [
-    "tee",
-    "touch",
+const TO_ALL: [&str; 2] = ["tee", "touch"];
+/// Cmdlets that write one path: the value of a path parameter, or the first
+/// argument without one. Any other value may be the content.
+const TO_PATH: [&str; 5] = [
     "out-file",
     "set-content",
     "add-content",
     "new-item",
     "tee-object",
 ];
-const INTERPRETERS: [&str; 10] = [
-    "python",
-    "python3",
-    "py",
-    "node",
-    "perl",
-    "ruby",
-    "bash",
-    "sh",
-    "powershell",
-    "pwsh",
+/// Their parameters without a value.
+const SWITCHES: [&str; 7] = [
+    "-append",
+    "-force",
+    "-nonewline",
+    "-noclobber",
+    "-passthru",
+    "-confirm",
+    "-whatif",
 ];
 /// Options whose value is written.
-const OUTPUTS: [&str; 7] = [
+const OUTPUTS: [&str; 8] = [
     "-o",
+    "-out",
     "--output",
     "--out",
     "--outfile",
@@ -353,140 +356,330 @@ const OUTPUTS: [&str; 7] = [
     "-outfile",
     "-destination",
 ];
+/// Programs whose `-o` is something else.
+const OTHER_O: [&str; 12] = [
+    "grep", "egrep", "fgrep", "rg", "ag", "find", "ssh", "scp", "sftp", "ps", "set", "mount",
+];
 
-/// One statement: its words, where it redirects to, the texts it is given.
-fn statement(
-    words: &[String],
-    out: &[String],
-    bodies: &[String],
-    base: &mut Option<String>,
-    n: &mut Named,
-) {
-    let here = base.clone();
-    let here = here.as_deref();
-    for w in out {
-        add(&mut n.targets, plain(w, here));
-    }
-    // Assignments before the program.
-    let first = words
-        .iter()
-        .position(|w| !(w.contains('=') && !w.starts_with(['-', '/'])))
-        .unwrap_or(words.len());
-    let Some((program, args)) = words[first..].split_first() else {
-        return;
-    };
-    let program = name(program).to_lowercase();
-    let program = program.strip_suffix(".exe").unwrap_or(&program);
-    let values: Vec<&String> = args.iter().filter(|a| !a.starts_with('-')).collect();
-    if matches!(program, "cd" | "pushd" | "set-location") {
-        let to = values.first().and_then(|w| plain(w, here));
-        add(&mut n.folders, to.clone());
-        // An unknown folder: what follows is relative to nothing known.
-        *base = to;
-        return;
-    }
-    let lower: Vec<String> = args.iter().map(|a| a.to_lowercase()).collect();
-    for (i, a) in lower.iter().enumerate() {
-        let value = if OUTPUTS.contains(&a.as_str()) {
-            args.get(i + 1).map(String::as_str)
+/// The state of one command as it is read.
+struct Reader {
+    ps: bool,
+    base: Option<String>,
+    vars: HashMap<String, String>,
+    n: Named,
+}
+
+impl Reader {
+    fn key(&self, name: &str) -> String {
+        if self.ps {
+            name.to_lowercase()
         } else {
-            a.split_once('=')
-                .filter(|(k, _)| OUTPUTS.contains(k))
-                .and_then(|_| args[i].split_once('='))
-                .map(|(_, v)| v)
+            name.to_string()
+        }
+    }
+
+    /// `w` with the variables whose value is known in place; the others
+    /// stay marked, and no path is made of them.
+    fn expand(&self, w: &str) -> String {
+        let mut out = String::new();
+        let mut rest = w;
+        while let Some(i) = rest.find(VAR) {
+            out.push_str(&rest[..i]);
+            let after = &rest[i + 1..];
+            let (name, next) = match after.strip_prefix('{').and_then(|r| r.split_once('}')) {
+                Some(x) => x,
+                None => {
+                    let env = self.ps
+                        && after
+                            .get(..4)
+                            .is_some_and(|e| e.eq_ignore_ascii_case("env:"));
+                    let from = if env { 4 } else { 0 };
+                    let end = after[from..]
+                        .find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                        .map_or(after.len(), |e| e + from);
+                    after.split_at(end)
+                }
+            };
+            let key = self.key(name);
+            let value = match self.vars.get(&key).map(String::as_str) {
+                Some(v) => Some(v),
+                None => match key.to_lowercase().as_str() {
+                    "home" | "userprofile" | "env:userprofile" | "env:home" => {
+                        out.is_empty().then_some("~")
+                    }
+                    "pwd" => self.base.as_deref().filter(|_| out.is_empty()),
+                    // Left out later, as all temporary folders are.
+                    "tmpdir" | "temp" | "tmp" | "env:temp" | "env:tmp" => {
+                        out.is_empty().then_some("/tmp")
+                    }
+                    _ => None,
+                },
+            };
+            match value {
+                Some(v) => out.push_str(v),
+                None => {
+                    out.push(VAR);
+                    out.push_str(name);
+                }
+            }
+            rest = next;
+        }
+        out + rest
+    }
+
+    /// `w` is written to.
+    fn target(&mut self, w: &str) {
+        let w = self.expand(w);
+        let sink = w.is_empty()
+            || w == "-"
+            || w.eq_ignore_ascii_case("nul")
+            || w.strip_prefix(VAR)
+                .is_some_and(|v| v.eq_ignore_ascii_case("null"))
+            || ["/dev/", "/proc/", "/sys/"]
+                .iter()
+                .any(|d| w.starts_with(d));
+        if sink {
+            return;
+        }
+        match plain(&w, self.base.as_deref()) {
+            Some(p) if !self.n.targets.contains(&p) => self.n.targets.push(p),
+            Some(_) => {}
+            None => self.n.unresolved += 1,
+        }
+    }
+
+    /// The same where the form does not say that `w` is a file: only what
+    /// looks like one, or would with its variable known.
+    fn likely(&mut self, w: &str) {
+        let x = self.expand(w);
+        if has_extension(&x) || x.contains([VAR, OPAQUE]) {
+            self.target(w);
+        }
+    }
+
+    fn folder(&mut self, w: Option<&str>) -> Option<String> {
+        let p = plain(&self.expand(w?), self.base.as_deref())?;
+        if !self.n.folders.contains(&p) {
+            self.n.folders.push(p.clone());
+        }
+        Some(p)
+    }
+
+    /// The words of a statement that gives a variable its value; false when
+    /// it is none.
+    fn assigns(&mut self, words: &[String]) -> bool {
+        if self.ps {
+            let Some(first) = words.first().and_then(|w| w.strip_prefix(VAR)) else {
+                return false;
+            };
+            let joined = words[1..].join("\u{0}");
+            let (name, value) = match first.split_once('=') {
+                Some((n, v)) if joined.is_empty() => (n, v.to_string()),
+                Some((n, "")) => (n, joined),
+                Some((n, _)) => (n, OPAQUE.to_string()),
+                None => match joined.strip_prefix('=') {
+                    Some(v) => (first, v.trim_start_matches('\u{0}').to_string()),
+                    None => return false,
+                },
+            };
+            // More than one word is a command: its result is not known.
+            let value = if value.contains('\u{0}') {
+                OPAQUE.to_string()
+            } else {
+                self.expand(&value)
+            };
+            self.vars.insert(self.key(name), value);
+            return true;
+        }
+        let words = match words.first().map(String::as_str) {
+            Some("export" | "local" | "readonly" | "declare") => &words[1..],
+            _ => words,
         };
-        // `-o` means other things too: only what looks like a file.
-        if let Some(v) = value.filter(|v| has_extension(v)) {
-            add(&mut n.targets, plain(v, here));
-        }
-    }
-    if program == "git"
-        && let Some(i) = args.iter().position(|a| a == "-C")
-    {
-        add(&mut n.folders, args.get(i + 1).and_then(|w| plain(w, here)));
-    }
-    if TO_LAST.contains(&program) && values.len() > 1 {
-        let to = values[values.len() - 1];
-        let target = plain(to, here);
-        // Into a folder: the files keep their names.
-        if has_extension(to)
-            || values.len() == 2 && !to.ends_with(['/', '\\', '.']) && !has_extension(values[0])
-        {
-            add(&mut n.targets, target);
-        } else if let Some(dir) = target {
-            for v in &values[..values.len() - 1] {
-                add(&mut n.targets, plain(name(v), Some(&dir)));
-            }
-        }
-        return;
-    }
-    if TO_ALL.contains(&program) {
-        for v in values.iter().filter(|v| has_extension(v)) {
-            add(&mut n.targets, plain(v, here));
-        }
-        return;
-    }
-    if program == "sed" {
-        if args
+        let pairs: Vec<(&str, &str)> = words
             .iter()
-            .any(|a| a.starts_with("-i") || a == "--in-place")
+            .map_while(|w| w.split_once('=').filter(|(n, _)| is_variable(n)))
+            .collect();
+        if pairs.is_empty() || pairs.len() < words.len() {
+            return false;
+        }
+        for (n, v) in pairs {
+            let v = self.expand(v);
+            self.vars.insert(n.to_string(), v);
+        }
+        true
+    }
+
+    /// One statement: its words, and where it redirects to.
+    fn statement(&mut self, words: &[String], out: &[String]) {
+        for w in out {
+            self.target(w);
+        }
+        if self.assigns(words) {
+            return;
+        }
+        let first = words
+            .iter()
+            .position(|w| {
+                !BEFORE.contains(&w.as_str())
+                    && !w.split_once('=').is_some_and(|(n, _)| is_variable(n))
+            })
+            .unwrap_or(words.len());
+        let Some((program, args)) = words[first..].split_first() else {
+            return;
+        };
+        let program = name(program).to_lowercase();
+        let program = program.strip_suffix(".exe").unwrap_or(&program);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let values: Vec<&str> = args
+            .iter()
+            .copied()
+            .filter(|a| !a.starts_with('-') && !a.is_empty())
+            .collect();
+        match program {
+            "cd" | "pushd" | "set-location" | "push-location" => {
+                // An unknown folder: what follows is relative to nothing
+                // known.
+                self.base = self.folder(values.first().copied());
+                return;
+            }
+            "popd" | "pop-location" => {
+                self.base = None;
+                return;
+            }
+            "for" | "foreach" | "read" => {
+                for v in &values {
+                    let k = self.key(v.trim_start_matches(VAR));
+                    self.vars.remove(&k);
+                }
+                return;
+            }
+            // Addresses and keys: nothing but the output file.
+            "curl" | "wget" => {
+                let (short, long) = if program == "curl" {
+                    ('o', "--output")
+                } else {
+                    ('O', "--output-document")
+                };
+                for (i, a) in args.iter().enumerate() {
+                    let flags = a.strip_prefix('-').and_then(|f| f.strip_suffix(short));
+                    let is = *a == long
+                        || flags.is_some_and(|f| f.bytes().all(|b| b.is_ascii_alphabetic()));
+                    if is && let Some(v) = args.get(i + 1) {
+                        self.target(v);
+                    } else if let Some(v) = a.strip_prefix(long).and_then(|r| r.strip_prefix('=')) {
+                        self.target(v);
+                    }
+                }
+                return;
+            }
+            "git" => {
+                let at = args.iter().position(|a| *a == "-C");
+                self.folder(at.and_then(|i| args.get(i + 1).copied()));
+            }
+            _ => {}
+        }
+        for (i, a) in args.iter().enumerate() {
+            let (option, value) = match a.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (*a, args.get(i + 1).copied()),
+            };
+            let option = option.to_lowercase();
+            if OUTPUTS.contains(&option.as_str())
+                && !OTHER_O.contains(&program)
+                && !TO_LAST.contains(&program)
+                && let Some(v) = value
+            {
+                self.likely(v);
+            }
+        }
+        if TO_LAST.contains(&program) && values.len() > 1 {
+            let named = args
+                .iter()
+                .position(|a| a.eq_ignore_ascii_case("-destination"))
+                .and_then(|i| args.get(i + 1).copied());
+            let to = named.unwrap_or(values[values.len() - 1]);
+            let from: Vec<&str> = values.iter().copied().filter(|v| *v != to).collect();
+            // Into a folder: the files keep their names.
+            let renamed = from.len() == 1
+                && !to.ends_with(['/', '\\', '.'])
+                && !has_extension(&self.expand(from[0]));
+            if has_extension(&self.expand(to)) || renamed {
+                self.target(to);
+            } else {
+                for v in from {
+                    self.target(&format!("{}/{}", to.trim_end_matches(['/', '\\']), name(v)));
+                }
+            }
+        } else if TO_ALL.contains(&program) {
+            for v in values {
+                self.likely(v);
+            }
+        } else if TO_PATH.contains(&program) {
+            let mut i = 0;
+            let mut path = None;
+            while let Some(a) = args.get(i) {
+                let l = a.to_lowercase();
+                if matches!(l.as_str(), "-path" | "-literalpath" | "-filepath") {
+                    path = args.get(i + 1).copied();
+                    break;
+                }
+                if !a.starts_with('-') {
+                    path = path.or(Some(a));
+                } else if !SWITCHES.contains(&l.as_str()) {
+                    i += 1;
+                }
+                i += 1;
+            }
+            if let Some(p) = path {
+                self.likely(p);
+            }
+        } else if program == "sed"
+            && args
+                .iter()
+                .any(|a| a.starts_with("-i") || *a == "--in-place")
         {
-            for v in values.iter().filter(|v| has_extension(v)) {
-                add(&mut n.targets, plain(v, here));
+            // The first value is the script, unless an option gives it.
+            let mut script = false;
+            let mut files = Vec::new();
+            let mut it = args.iter();
+            while let Some(a) = it.next() {
+                if matches!(*a, "-e" | "-f" | "--expression" | "--file") {
+                    script = true;
+                    it.next();
+                } else if !a.starts_with('-') && !a.is_empty() {
+                    files.push(*a);
+                }
             }
-        }
-        return;
-    }
-    if READERS.contains(&program) {
-        return;
-    }
-    let runs = INTERPRETERS.contains(&program);
-    for a in args {
-        if runs && a.contains(char::is_whitespace) {
-            script(a, here, n);
-        } else {
-            let v = a.split_once('=').map_or(a.as_str(), |(_, v)| v);
-            if a.starts_with('-') || !a.contains('=') {
-                add(&mut n.mentions, mention(v, here));
+            for v in files.into_iter().skip(usize::from(!script)) {
+                self.likely(v);
             }
-        }
-    }
-    if runs {
-        for b in bodies {
-            script(b, here, n);
         }
     }
 }
 
-/// The file paths in the text of a script.
-fn script(text: &str, base: Option<&str>, n: &mut Named) {
-    for w in text.split(|c: char| {
-        c.is_whitespace()
-            || matches!(
-                c,
-                '"' | '\'' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | ';' | '=' | '<' | '>'
-            )
-    }) {
-        add(&mut n.mentions, mention(&w.replace("\\\\", "\\"), base));
-    }
+fn is_variable(n: &str) -> bool {
+    n.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && n.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// The files and folders `command` names, run in `cwd`; `ps` for
-/// PowerShell. A pure decision on the strings.
+/// The files `command` writes and the folders it works in, run in `cwd`;
+/// `ps` for PowerShell. A pure decision on the strings.
 pub(crate) fn named_in(command: &str, cwd: Option<&str>, ps: bool) -> Named {
-    let mut n = Named::default();
     let mut end = command.len().min(MAX_COMMAND);
     while !command.is_char_boundary(end) {
         end -= 1;
     }
-    let mut base = cwd.map(str::to_string);
-    let (mut words, mut out, mut bodies) = (Vec::new(), Vec::new(), Vec::new());
+    let mut r = Reader {
+        ps,
+        base: cwd.map(str::to_string),
+        vars: HashMap::new(),
+        n: Named::default(),
+    };
+    let (mut words, mut out) = (Vec::new(), Vec::new());
     let mut toks = tokens(&command[..end], ps).into_iter().peekable();
     while let Some(t) = toks.next() {
         match t {
             Tok::Word(w) => words.push(w),
-            Tok::Body(b) => bodies.push(b),
-            Tok::Here => {}
             Tok::Out | Tok::In => {
                 if let Some(Tok::Word(w)) = toks.next_if(|x| matches!(x, Tok::Word(_)))
                     && t == Tok::Out
@@ -495,28 +688,27 @@ pub(crate) fn named_in(command: &str, cwd: Option<&str>, ps: bool) -> Named {
                 }
             }
             Tok::End => {
-                statement(&words, &out, &bodies, &mut base, &mut n);
+                r.statement(&words, &out);
                 words.clear();
                 out.clear();
-                bodies.clear();
             }
         }
     }
-    let targets = std::mem::take(&mut n.targets);
-    // An image a command does not write to is one it looks at.
-    n.mentions
-        .retain(|m| !targets.contains(m) && kind_of(m) != FileKind::Image);
-    n.targets = targets;
-    n
+    r.n
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn sh(c: &str) -> (Vec<String>, Vec<String>) {
+    fn sh(c: &str) -> (Vec<String>, usize) {
         let n = named_in(c, Some("/w/app"), false);
-        (n.targets, n.mentions)
+        (n.targets, n.unresolved)
+    }
+
+    fn ps(c: &str) -> (Vec<String>, usize) {
+        let n = named_in(c, Some("C:\\w"), true);
+        (n.targets, n.unresolved)
     }
 
     #[test]
@@ -530,47 +722,105 @@ mod tests {
                 "cp src/a.txt src/b.txt /out/",
                 vec!["/out/a.txt", "/out/b.txt"],
             ),
+            ("cp a.txt \"/my out/\"", vec!["/my out/a.txt"]),
             ("mv old.rs new.rs", vec!["/w/app/new.rs"]),
             ("touch x.txt ~/y.txt", vec!["/w/app/x.txt", "~/y.txt"]),
             ("sed -i 's/a/b.c/' src/x.rs", vec!["/w/app/src/x.rs"]),
+            ("sed -i '' -e 's/a/b.c/' x.rs", vec!["/w/app/x.rs"]),
             ("cc main.c -o /b/tool.bin", vec!["/b/tool.bin"]),
             ("gen --output=out.json", vec!["/w/app/out.json"]),
             ("plot data.csv -o charts/a.png", vec!["/w/app/charts/a.png"]),
             ("cd /else && echo > f.txt", vec!["/else/f.txt"]),
-            ("cd \"$X\" && echo > f.txt", vec![]),
-            ("echo > \"$X/f.txt\"", vec![]),
+            (
+                "for x in 1 2; do sudo tee b.txt; done",
+                vec!["/w/app/b.txt"],
+            ),
             (
                 "cat > a.md <<'EOF'\ntoken > /secret/x.txt\nEOF\necho > b.md",
                 vec!["/w/app/a.md", "/w/app/b.md"],
             ),
+            // Names as people write them.
+            (
+                "echo > '/b/offer (1) [new].pdf'",
+                vec!["/b/offer (1) [new].pdf"],
+            ),
+            (
+                "echo > \"/b/Gera\u{308}t & Co.pdf\"",
+                vec!["/b/Gera\u{308}t & Co.pdf"],
+            ),
+            ("echo > /b/a\\ \\(2\\).txt", vec!["/b/a (2).txt"]),
+            // Variables of the same command, and the home folder.
+            (
+                "OUT=/b/my; D=\"$OUT/x\"\necho > \"$D/a.txt\"; cp q.md ${OUT}/",
+                vec!["/b/my/x/a.txt", "/b/my/q.md"],
+            ),
+            ("export O=o.csv && gen --out $O", vec!["/w/app/o.csv"]),
+            ("echo > $HOME/n.md", vec!["~/n.md"]),
         ] {
             assert_eq!(sh(cmd).0, want, "{cmd}");
         }
     }
 
     #[test]
-    fn other_paths_are_mentions_and_readers_and_secrets_are_not() {
-        assert_eq!(
-            sh("python tools/gen.py --in=data/a.csv X=/k/y.txt").1,
-            ["/w/app/tools/gen.py", "/w/app/data/a.csv"]
-        );
-        assert_eq!(
-            sh("python - <<'EOF'\nopen('/w/out.csv','w')\nopen(\"sub/b.txt\")\nEOF").1,
-            ["/w/out.csv", "/w/app/sub/b.txt"]
-        );
-        for cmd in [
-            "cat /etc/a.conf",
-            "grep x src/a.rs",
-            "curl https://user:pw@host/x/y.html",
-            "TOKEN=abc/def.txt run",
-            "login --key wJalrXUt/K7MDENG/bPxRfiCY",
-            "python look.py shots/a.png",
-            "run eyJhbGci.eyJzdWIi.c2lnbmF0dXJl",
-            "scp a.b@host:/x/y.txt",
-            "ls src/*.rs",
-            "echo '/x/y.txt'",
+    fn a_target_whose_path_is_not_known_is_counted() {
+        for (cmd, n) in [
+            ("cd \"$X\" && echo > f.txt", 1),
+            ("echo > \"$X/f.txt\"", 1),
+            ("echo > '$HOME/f.txt'", 1),
+            ("cp *.txt /out/", 1),
+            ("for f in a b; do cp $f /out/; done", 1),
+            ("echo > $(date).txt", 1),
+            ("echo > //host/share/a.txt", 1),
+            ("cp a.txt '\\\\host\\share\\'", 1),
+            ("cd //host/share && echo > a.txt", 1),
+            ("run > /dev/null 2>&1", 0),
+            ("curl -s https://h/x -o -", 0),
         ] {
-            assert_eq!(sh(cmd), (vec![], vec![]), "{cmd}");
+            assert_eq!(sh(cmd), (vec![], n), "{cmd}");
+        }
+        assert_eq!(ps("Set-Content \\\\host\\share\\a.txt x"), (vec![], 1));
+        assert_eq!(ps("run > $null"), (vec![], 0));
+    }
+
+    #[test]
+    fn nothing_that_may_be_a_secret_is_a_path() {
+        for cmd in [
+            "python tools/gen.py --in=data/a.csv X=/k/y.txt",
+            "python - <<'EOF'\nopen('/w/out.csv','w')\nEOF",
+            "login --password=ab/cd.ef1",
+            "login --password ab/cd.ef1",
+            "curl https://user:pw@host/x/y.html",
+            "curl -O https://host/reset/ab.cd1",
+            "curl -H 'X: ab/cd.ef1' -d @k/s.txt -u a:b/c.d1 https://h/p",
+            "wget --password=a/b.c1 https://h/p.zip",
+            "TOKEN=abc/def.txt run",
+            "TOKEN=abc/def.txt",
+            "sed -i 's/PASS/ab/cd.ef1'",
+            "grep -o 'ab/cd.ef1' x",
+            "run <<< ab/cd.ef1",
+            "echo 'ab/cd.ef1'",
+            "cat /etc/a.conf",
+        ] {
+            assert_eq!(sh(cmd), (vec![], 0), "{cmd}");
+        }
+        assert_eq!(
+            sh("curl -sSLo a.zip https://u:p@h/z.zip").0,
+            ["/w/app/a.zip"]
+        );
+        assert_eq!(sh("wget -qO a.zip https://h/z.zip").0, ["/w/app/a.zip"]);
+        for (cmd, want) in [
+            (
+                "Set-Content -Path a.md -Value 'ab/cd.ef1' -Encoding utf8",
+                "C:\\w/a.md",
+            ),
+            ("Set-Content -Value 'ab/cd.ef1' -Force a.md", "C:\\w/a.md"),
+            ("@'\nab/cd.ef1 > k.txt\n'@ | Set-Content a.md", "C:\\w/a.md"),
+            (
+                "Out-File a.md -InputObject @\"\nSet-Content ab/cd.ef1\n\"@",
+                "C:\\w/a.md",
+            ),
+        ] {
+            assert_eq!(ps(cmd), (vec![want.to_string()], 0), "{cmd}");
         }
     }
 
@@ -583,6 +833,21 @@ mod tests {
         );
         assert_eq!(n.folders, ["C:\\w\\app"]);
         assert_eq!(n.targets, ["C:\\w\\app/out\\d.txt", "D:\\b\\c.txt"]);
+        for (cmd, want) in [
+            (
+                "$Out = 'C:\\my dir'; Copy-Item a.txt \"$out\\b.txt\"",
+                "C:\\my dir\\b.txt",
+            ),
+            ("$o='x.csv'; gen --out $o", "C:\\w/x.csv"),
+            ("1..2 | % { Set-Content c.txt $_ }", "C:\\w/c.txt"),
+            (
+                "Copy-Item 'it''s.txt' \"$env:USERPROFILE\\d e\\\"",
+                "~\\d e/it's.txt",
+            ),
+        ] {
+            assert_eq!(ps(cmd).0, [want], "{cmd}");
+        }
+        assert_eq!(ps("$o = Join-Path a b; Set-Content $o 1"), (vec![], 1));
         let n = named_in("git -C /r/x status; cd sub", Some("/w"), false);
         assert_eq!(n.folders, ["/r/x", "/w/sub"]);
         // Broken input ends without a panic.
@@ -594,6 +859,13 @@ mod tests {
             "<<X\n",
             "\u{e4}> \u{e4}.txt",
             "`",
+            "@'\n",
+            "@\"",
+            "$",
+            "${",
+            "$\u{e4} = \u{e4}",
+            "$env:",
+            "$en\u{e4}",
         ] {
             named_in(c, None, false);
             named_in(c, None, true);

@@ -1355,9 +1355,24 @@ pub fn note_session(
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
-    // A running session no hook has reported yet is found by its id and
-    // registered (under the lock, which is let go again).
-    if queue_view(&data)?.find(&d.session).is_none() {
+    // The start of an id that names one session stands for it, as in the
+    // digest. A running session no hook has reported yet is found by its id
+    // and registered (under the lock, which is let go again).
+    let known = queue_view(&data)?
+        .find(&d.session)
+        .map(|e| e.session_id.clone());
+    let whole;
+    let d = match &known {
+        Some(id) if *id != d.session => {
+            whole = NoteDraft {
+                session: id.clone(),
+                ..d.clone()
+            };
+            &whole
+        }
+        _ => d,
+    };
+    if known.is_none() {
         register_from_roots(&data, &d.session, now)?
             .ok_or_else(|| not_registered(&d.session, true))?;
         if queue_view(&data)?.find(&d.session).is_none() {

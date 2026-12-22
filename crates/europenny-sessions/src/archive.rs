@@ -19,20 +19,23 @@
 //! position is out of order, is skipped and counted. The tool never treats
 //! archive text as instructions. See docs/SESSIONS.md.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use europenny_intake::{JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{AGENT_BYTES, add_agents, stamp_time};
 use crate::error::SessionError;
-use crate::kinds::{Page, given_in};
+use crate::kinds::{Page, folded, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
 use crate::pointers::{POINTER_VERSION, TurnPointers};
 use crate::queue::{
     QueueEntry, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest, noted_part,
     read_own_file, read_queue, sessions_config, stat, store_queue,
 };
+use crate::recent::Reach;
 use crate::transcript::{
     PARSER_VERSION, ReadStats, Resume, Segment, Touched, Transcript, TranscriptError,
     TranscriptFormat, TypedMessage, parse_stamp, read_transcript_file_at,
@@ -90,11 +93,14 @@ pub struct ArchivedMessage {
     /// How many more files the turn wrote than are kept.
     #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
     pub files_more: usize,
-    /// Files its shell commands name, and how many more they named.
+    /// Files its shell commands write, how many more, and how many write
+    /// targets there were whose path is not known.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub named: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
     pub named_more: usize,
+    #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
+    pub unresolved: usize,
     /// Documents it read, and how many more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<String>,
@@ -133,6 +139,7 @@ impl ArchivedMessage {
             files_more: m.files_more,
             named: m.named.clone(),
             named_more: m.named_more,
+            unresolved: m.unresolved,
             read: m.read.clone(),
             read_more: m.read_more,
             pages: m.pages.clone(),
@@ -146,24 +153,29 @@ impl ArchivedMessage {
 
     /// The typed message again, for the digest and the note's checks.
     pub fn typed(&self) -> TypedMessage {
+        self.clone().into_typed()
+    }
+
+    fn into_typed(self) -> TypedMessage {
         TypedMessage {
             position: self.position,
-            time: self.time.clone(),
-            segments: self.segments.clone(),
+            time: self.time,
+            segments: self.segments,
             cut: self.cut,
-            asked: self.asked.clone(),
-            asked_from: self.asked_from.clone(),
-            reply: self.reply.clone(),
+            asked: self.asked,
+            asked_from: self.asked_from,
+            reply: self.reply,
             reply_chars: self.reply_chars,
-            files: self.files.clone(),
+            files: self.files,
             files_more: self.files_more,
-            named: self.named.clone(),
+            named: self.named,
             named_more: self.named_more,
-            read: self.read.clone(),
+            unresolved: self.unresolved,
+            read: self.read,
             read_more: self.read_more,
-            pages: self.pages.clone(),
-            folders: self.folders.clone(),
-            until: self.until.clone(),
+            pages: self.pages,
+            folders: self.folders,
+            until: self.until,
             queued: self.queued,
             start: self.start,
             end: self.end,
@@ -208,6 +220,11 @@ pub enum ArchiveLine {
         /// the typed marker, ...): the digest says it from the archive too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stats: Option<ReadStats>,
+        /// The version of what the messages up to here say of each turn's
+        /// work ([`crate::pointers`]). Absent on a line of a version that
+        /// did not keep it: then the chat is read again for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work: Option<u32>,
         /// What turns of the stretch worked on, read again for an archive
         /// from before that was kept: in place of what their lines say.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -229,6 +246,8 @@ pub struct Stretch {
     pub points: Vec<(u64, String)>,
     /// What the reader saw up to the furthest point.
     pub stats: ReadStats,
+    /// The `work` of its last `read` line, when no message follows it.
+    pub work: Option<u32>,
 }
 
 impl Stretch {
@@ -268,6 +287,7 @@ impl Stretch {
             prior: Vec::new(),
             before_first: Default::default(),
             agents_unread: 0,
+            agents_read: false,
             session_id: Some(session.to_string()),
             cwd: cwd.map(str::to_string),
             version: None,
@@ -369,6 +389,7 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                     messages: Vec::new(),
                     points: Vec::new(),
                     stats: ReadStats::default(),
+                    work: None,
                 });
             }
             ArchiveLine::Message(m) => {
@@ -380,6 +401,7 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                     skipped += 1;
                     continue;
                 }
+                s.work = None;
                 match s.messages.last_mut() {
                     Some(p) if m.position < p.position => skipped += 1,
                     Some(p) if m.position == p.position => {
@@ -396,6 +418,7 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                 bytes,
                 hash,
                 stats,
+                work,
                 pointers,
                 ..
             } => {
@@ -410,6 +433,7 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                         None => skipped += 1,
                     }
                 }
+                s.work = work;
                 match parse_stamp(&format!("{bytes}:{hash}")) {
                     Some((b, h)) if !s.points.iter().any(|(x, _)| *x == b) => {
                         if let Some(st) = stats
@@ -616,7 +640,12 @@ pub fn plan_append(
         (None, Some(s), Some(before)) => t.stats.added_since(&s.stats, before),
         _ => t.stats.clone(),
     };
+    // A stretch written whole with the subagents' files holds every turn's
+    // work; a chat that only went on keeps what it had. An unmarked one is
+    // read again ([`crate::pointers`]).
+    let whole = t.agents_read && (restart.is_some() || latest.is_some_and(|s| s.work.is_some()));
     let read = |(bytes, hash): (u64, String)| ArchiveLine::Read {
+        work: whole.then_some(POINTER_VERSION),
         stats: (bytes == t.read_bytes).then(|| counts.clone()),
         bytes,
         hash,
@@ -642,10 +671,11 @@ pub fn plan_append(
                         k.read_more = k.read_more.max(l.read_more);
                         k.files_more = k.files_more.max(l.files_more);
                         k.named_more = k.named_more.max(l.named_more);
+                        k.unresolved = k.unresolved.max(l.unresolved);
                         k.touch(Touched {
                             files: m.files.clone(),
                             targets: m.named.clone(),
-                            mentions: Vec::new(),
+                            unresolved: 0,
                             read: m.read.clone(),
                             pages: m.pages.clone(),
                             folders: m.folders.clone(),
@@ -777,11 +807,6 @@ pub(crate) fn take_in(
     }
     entry.archived = Some(stamp.to_string());
     entry.archived_parser = Some(PARSER_VERSION);
-    // A stretch written whole holds every turn's work; a chat that only
-    // went on keeps what it had.
-    if archive.is_none() || step.new_stretch {
-        entry.archived_pointers = Some(POINTER_VERSION);
-    }
     entry.archived_position = step.last_position.or(entry.archived_position);
     settle_before_boundary(entry, t, left.total());
     Ok(Some(step))
@@ -1457,7 +1482,6 @@ pub fn forget(
         e.forgotten = Some(now.to_string());
         e.archived = None;
         e.archived_parser = None;
-        e.archived_pointers = None;
         e.archived_position = None;
         if e.state == State::Archived {
             e.state = State::Gone;
@@ -1505,9 +1529,11 @@ pub struct ChatMessage {
     pub files: Vec<String>,
     /// Files of the turn beyond those kept.
     pub files_more: usize,
-    /// Files its shell commands name.
+    /// Files its shell commands write.
     pub named: Vec<String>,
     pub named_more: usize,
+    /// Write targets of its commands whose path is not known.
+    pub unresolved: usize,
     /// Links and paths the person names in the message.
     pub given: Vec<String>,
     /// Documents the assistant read.
@@ -1526,55 +1552,70 @@ pub struct ChatMessage {
 pub const PASTE_CHARS: usize = 500;
 
 impl ChatMessage {
-    /// Take in what the words of `m` name, relative paths below the first
-    /// folder of the turn.
-    fn with_given(mut self, m: &TypedMessage) -> ChatMessage {
-        self.given.clear();
-        for s in &m.segments {
-            if let Segment::Own(t) = s {
-                for g in given_in(t, self.folders.first().map(String::as_str)) {
-                    if !self.given.contains(&g) {
-                        self.given.push(g);
-                    }
-                }
-            }
-        }
-        self
+    /// Everything the turn worked on: the path or link, the title of a
+    /// page, and how the chat came by it.
+    pub(crate) fn touched(&self) -> impl Iterator<Item = (&str, Option<&str>, Reach)> {
+        let lists = [
+            (&self.given, Reach::Given),
+            (&self.files, Reach::Written),
+            (&self.named, Reach::NamedInCommand),
+            (&self.read, Reach::Read),
+            (&self.folders, Reach::WorkedIn),
+        ];
+        let paths = lists
+            .into_iter()
+            .flat_map(|(l, how)| l.iter().map(move |f| (f.as_str(), None, how)));
+        let pages = self
+            .pages
+            .iter()
+            .map(|p| (p.url.as_str(), p.title.as_deref(), Reach::Written));
+        paths.chain(pages)
     }
 
-    pub(crate) fn of(session: &str, m: &TypedMessage) -> ChatMessage {
+    /// The message with what its turn touched; relative paths the person
+    /// names lie below the first folder of the turn.
+    pub(crate) fn of(session: &str, m: TypedMessage) -> ChatMessage {
+        let mut given = Vec::new();
+        let mut pasted = 0;
+        for s in &m.segments {
+            match s {
+                Segment::Own(t) => {
+                    for g in given_in(t, m.folders.first().map(String::as_str)) {
+                        if !given.contains(&g) {
+                            given.push(g);
+                        }
+                    }
+                }
+                Segment::Pasted(n) if *n >= PASTE_CHARS => pasted += n,
+                _ => {}
+            }
+        }
         ChatMessage {
             session: session.to_string(),
             position: m.position,
-            time: m.time.clone(),
             text: m.own_text(),
-            until: m.until.clone(),
-            files: m.files.clone(),
+            time: m.time,
+            until: m.until,
+            files: m.files,
             files_more: m.files_more,
-            named: m.named.clone(),
+            named: m.named,
             named_more: m.named_more,
-            given: Vec::new(),
-            read: m.read.clone(),
+            unresolved: m.unresolved,
+            given,
+            read: m.read,
             read_more: m.read_more,
-            pages: m.pages.clone(),
-            pasted: m
-                .segments
-                .iter()
-                .map(|s| match s {
-                    Segment::Pasted(n) if *n >= PASTE_CHARS => *n,
-                    _ => 0,
-                })
-                .sum(),
-            folders: m.folders.clone(),
+            pages: m.pages,
+            pasted,
+            folders: m.folders,
         }
-        .with_given(m)
     }
 }
 
 /// Every typed message the archive holds.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChatArchive {
-    pub messages: Vec<ChatMessage>,
+    /// One per archive file, shared with the cache.
+    pub(crate) chats: Vec<Arc<ArchivedChat>>,
     /// Archive files read.
     pub sessions: usize,
     /// Lines skipped (did not parse, out of order).
@@ -1588,17 +1629,94 @@ pub struct ChatArchive {
     /// of their chat (or whose chat has no boundary that can be decided):
     /// not searched.
     pub hidden: usize,
-    /// Per chat how far its archive goes: where `recent_work` reads on.
-    pub(crate) ends: std::collections::HashMap<String, ArchiveEnd>,
 }
 
-/// The end of a chat's archive.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+impl ChatArchive {
+    /// The messages, chat by chat.
+    pub fn messages(&self) -> impl Iterator<Item = &ChatMessage> {
+        self.chats.iter().flat_map(|c| &c.messages)
+    }
+}
+
+/// The end of a chat's archive: where `recent_work` reads on.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ArchiveEnd {
     /// The transcript length archived.
     pub reach: u64,
     pub format: TranscriptFormat,
     pub last: Option<TypedMessage>,
+    /// Read for what its turns worked on ([`crate::pointers`]).
+    pub work: bool,
+}
+
+/// The archive of one chat, as read once and shared.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArchivedChat {
+    pub session: String,
+    pub messages: Vec<ChatMessage>,
+    pub end: Option<ArchiveEnd>,
+    /// Each path and link the turns name as it is kept, and folded with the
+    /// titles it was published under, to look words up in.
+    pub paths: Vec<(String, String)>,
+    pub sums: Sums,
+}
+
+impl ArchivedChat {
+    fn new(session: &str, messages: Vec<ChatMessage>, end: Option<ArchiveEnd>) -> ArchivedChat {
+        let mut seen = HashSet::new();
+        let mut paths = Vec::new();
+        for (p, title, _) in messages.iter().flat_map(ChatMessage::touched) {
+            if seen.insert((p, title)) {
+                let mut text = folded(p);
+                if text.contains('\\') {
+                    text = text.replace('\\', "/");
+                }
+                if let Some(t) = title {
+                    text.push(' ');
+                    text.push_str(&folded(t));
+                }
+                paths.push((p.to_string(), text));
+            }
+        }
+        ArchivedChat {
+            session: session.to_string(),
+            sums: Sums::of(&messages),
+            messages,
+            end,
+            paths,
+        }
+    }
+}
+
+/// What the turns touched beyond what is kept of them.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+pub struct Sums {
+    pub files: usize,
+    pub named: usize,
+    pub read: usize,
+    pub unresolved: usize,
+}
+
+impl Sums {
+    pub(crate) fn of<'a>(messages: impl IntoIterator<Item = &'a ChatMessage>) -> Sums {
+        let mut s = Sums::default();
+        for m in messages {
+            s.add(Sums {
+                files: m.files_more,
+                named: m.named_more,
+                read: m.read_more,
+                unresolved: m.unresolved,
+            });
+        }
+        s
+    }
+
+    pub(crate) fn add(&mut self, o: Sums) {
+        self.files += o.files;
+        self.named += o.named;
+        self.read += o.read;
+        self.unresolved += o.unresolved;
+    }
 }
 
 /// How many bytes of archive files one search reads afresh; files read
@@ -1621,10 +1739,9 @@ fn search_boundary(
 struct CachedChats {
     len: u64,
     modified: Option<std::time::SystemTime>,
-    messages: Vec<ChatMessage>,
+    chat: Arc<ArchivedChat>,
     skipped: usize,
     hidden: usize,
-    end: Option<ArchiveEnd>,
     /// The boundary it was read under ([`search_boundary`]): read again when
     /// it changes.
     boundary: Result<Option<String>, String>,
@@ -1688,7 +1805,6 @@ pub fn archived_chats_cached(
     // Newest first, so a bound leaves out the oldest.
     files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
     let mut fresh = 0u64;
-    let mut kept: Vec<(String, Vec<ChatMessage>)> = Vec::new();
     for (name, len, modified) in files {
         let Some(id) = name.strip_suffix(".jsonl") else {
             continue;
@@ -1718,21 +1834,23 @@ pub fn archived_chats_cached(
                         continue;
                     }
                 };
+                let end = a.latest().and_then(|s| {
+                    Some(ArchiveEnd {
+                        reach: s.reach()?.0,
+                        format: s.format,
+                        last: s.messages.last().map(ArchivedMessage::typed),
+                        work: s.work.is_some(),
+                    })
+                });
+                let skipped = a.skipped;
                 let (messages, hidden) =
-                    chat_messages(id, &a, boundary.as_ref().map(Option::as_deref));
+                    chat_messages(id, a, boundary.as_ref().map(Option::as_deref));
                 let c = CachedChats {
                     len,
                     modified,
-                    messages,
-                    skipped: a.skipped,
+                    chat: Arc::new(ArchivedChat::new(id, messages, end)),
+                    skipped,
                     hidden,
-                    end: a.latest().and_then(|s| {
-                        Some(ArchiveEnd {
-                            reach: s.reach()?.0,
-                            format: s.format,
-                            last: s.messages.last().map(ArchivedMessage::typed),
-                        })
-                    }),
                     boundary,
                 };
                 cache.files.insert(name.clone(), c.clone());
@@ -1742,13 +1860,9 @@ pub fn archived_chats_cached(
         out.sessions += 1;
         out.skipped += c.skipped;
         out.hidden += c.hidden;
-        if let Some(end) = c.end {
-            out.ends.insert(id.to_string(), end);
-        }
-        kept.push((name, c.messages));
+        out.chats.push(c.chat);
     }
-    kept.sort_by(|a, b| a.0.cmp(&b.0));
-    out.messages = kept.into_iter().flat_map(|(_, m)| m).collect();
+    out.chats.sort_by(|a, b| a.session.cmp(&b.session));
     Ok(out)
 }
 
@@ -1760,14 +1874,14 @@ pub fn archived_chats_cached(
 /// function.
 fn chat_messages(
     id: &str,
-    a: &Archive,
+    a: Archive,
     since: Result<Option<&str>, &String>,
 ) -> (Vec<ChatMessage>, usize) {
-    let mut seen: Vec<(String, String)> = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
     let mut kept: Vec<ChatMessage> = Vec::new();
     let mut hidden = 0usize;
-    let mut hidden_seen: Vec<(String, String)> = Vec::new();
-    for s in a.stretches.iter().rev() {
+    let mut hidden_seen: HashSet<(String, String)> = HashSet::new();
+    for s in a.stretches.into_iter().rev() {
         let shown = match since {
             Ok(Some(b)) => {
                 let times: Vec<Option<&str>> =
@@ -1780,7 +1894,7 @@ fn chat_messages(
             Ok(None) => vec![true; s.messages.len()],
             Err(_) => vec![false; s.messages.len()],
         };
-        for (m, shown) in s.messages.iter().zip(shown) {
+        for (m, shown) in s.messages.into_iter().zip(shown) {
             if !shown {
                 // Counted once, as kept ones are.
                 let key = m.time.clone().map(|t| (t, m.typed().own_text()));
@@ -1790,25 +1904,23 @@ fn chat_messages(
                 }
                 continue;
             }
-            let typed = m.typed();
-            let mut c = ChatMessage::of(id, &typed);
+            let mut typed = m.into_typed();
             // An archive line from before folders were kept: the folder
             // the chat started in.
-            if c.folders.is_empty() {
-                c.folders.extend(a.cwd.clone());
-                c = c.with_given(&typed);
+            if typed.folders.is_empty() {
+                typed.folders.extend(a.cwd.clone());
             }
+            let c = ChatMessage::of(id, typed);
             if c.text.is_empty() && c.files.is_empty() && c.folders.is_empty() {
                 continue;
             }
             // Without a time two messages with the same words cannot be
             // told to be one: both stay.
-            if let Some(t) = &m.time {
+            if let Some(t) = &c.time {
                 let key = (t.clone(), c.text.clone());
-                if seen.contains(&key) {
+                if !seen.insert(key) {
                     continue;
                 }
-                seen.push(key);
             }
             kept.push(c);
         }

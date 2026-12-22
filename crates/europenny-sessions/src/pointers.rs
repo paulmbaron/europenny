@@ -6,7 +6,14 @@
 //! appends what the turns worked on to a `read` line. The messages, their
 //! positions, the points read and the stamps stay as they are, no stretch
 //! starts, and a chat whose transcript is gone keeps what it has.
+//!
+//! That a chat was read for this stands in the last `read` line of its
+//! archive (`work`), not in the queue: a version that does not know a field
+//! of the queue refuses it, and a chat open during an update runs one.
+//! Such a version, a digest and a note append a line without it, and the
+//! chat is read again.
 
+use std::io::{Read as _, Seek as _, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use europenny_intake::{JournalEntry, JournalLock};
@@ -14,15 +21,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{AGENT_BYTES, add_agents};
 use crate::archive::{
-    ArchiveLine, ArchivedMessage, RAW_FOLDER, archiving, by_newer, known_hash, latest_by_newer,
-    read_archive_print, write_lines,
+    ArchiveLine, ArchivedMessage, RAW_FOLDER, archive_path, archiving, by_newer, known_hash,
+    latest_by_newer, read_archive_print, write_lines,
 };
 use crate::error::SessionError;
 use crate::kinds::Page;
 use crate::names::transcript_path_problem;
-use crate::queue::{
-    QueueEntry, SessionsConfig, State, SweepReport, newest, read_queue, store_queue,
-};
+use crate::queue::{QueueEntry, SessionsConfig, State, SweepReport, newest, read_queue};
 use crate::transcript::{
     Touched, Transcript, TranscriptError, TypedMessage, is_zero, read_transcript_file_at,
 };
@@ -42,6 +47,8 @@ pub struct TurnPointers {
     pub named: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
     pub named_more: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub unresolved: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub read: Vec<String>,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -62,6 +69,7 @@ impl TurnPointers {
             files_more: m.files_more,
             named: m.named,
             named_more: m.named_more,
+            unresolved: m.unresolved,
             read: m.read,
             read_more: m.read_more,
             pages: m.pages,
@@ -75,6 +83,7 @@ impl TurnPointers {
         m.files_more = self.files_more;
         m.named = self.named;
         m.named_more = self.named_more;
+        m.unresolved = self.unresolved;
         m.read = self.read;
         m.read_more = self.read_more;
         m.pages = self.pages;
@@ -83,17 +92,41 @@ impl TurnPointers {
     }
 }
 
-/// True for an archived chat whose transcript was still there when last
-/// looked at and that was not read for what it worked on. A pure decision.
-pub(crate) fn pointers_due(e: &QueueEntry) -> bool {
-    !matches!(
-        e.state,
-        State::Own | State::Refused | State::Gone | State::Archived | State::Unreadable
-    ) && e.forgotten.is_none()
+/// True for an archived chat this version may read again. A pure decision.
+pub(crate) fn may_reread(e: &QueueEntry) -> bool {
+    !matches!(e.state, State::Own | State::Refused | State::Unreadable)
+        && e.forgotten.is_none()
         && e.archived.is_some()
-        && e.archived_pointers.is_none()
         && !by_newer(e)
         && transcript_path_problem(&e.transcript).is_none()
+}
+
+/// True when the transcript is there, on this machine.
+pub(crate) fn at_hand(e: &QueueEntry) -> bool {
+    std::fs::symlink_metadata(&e.transcript)
+        .is_ok_and(|m| m.is_file() && !europenny_intake::not_local(&m))
+}
+
+/// The most bytes of a `read` line without pointers.
+const LAST_LINE: u64 = 8 * 1024;
+
+/// True when the archive's last line says that the chat was read for what
+/// it worked on. Reads the end of the file only.
+fn marked(data: &Path, session: &str) -> bool {
+    let end = || -> std::io::Result<Vec<u8>> {
+        let mut f = std::fs::File::open(archive_path(data, session))?;
+        let len = f.metadata()?.len();
+        f.seek(SeekFrom::Start(len.saturating_sub(LAST_LINE)))?;
+        let mut v = Vec::new();
+        f.take(LAST_LINE).read_to_end(&mut v)?;
+        Ok(v)
+    };
+    let end = end().unwrap_or_default();
+    let line = end.trim_ascii_end().rsplit(|b| *b == b'\n').next();
+    matches!(
+        line.map(serde_json::from_slice::<ArchiveLine>),
+        Some(Ok(ArchiveLine::Read { work: Some(_), .. }))
+    )
 }
 
 /// What the turns of `t` worked on beyond what the archived `messages` say:
@@ -112,11 +145,12 @@ fn gained(messages: &[ArchivedMessage], t: &Transcript) -> Vec<TurnPointers> {
             let mut k = l.typed();
             k.files_more = k.files_more.max(m.files_more);
             k.named_more = k.named_more.max(m.named_more);
+            k.unresolved = k.unresolved.max(m.unresolved);
             k.read_more = k.read_more.max(m.read_more);
             k.touch(Touched {
                 files: m.files.clone(),
                 targets: m.named.clone(),
-                mentions: Vec::new(),
+                unresolved: 0,
                 read: m.read.clone(),
                 pages: m.pages.clone(),
                 folders: m.folders.clone(),
@@ -136,52 +170,46 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
         return Ok(None);
     };
     let path = PathBuf::from(&e.transcript);
-    if std::fs::symlink_metadata(&path).map_or(true, |m| europenny_intake::not_local(&m)) {
-        return Ok(None);
-    }
     let before = read_archive_print(data, session)?;
     if latest_by_newer(before.as_ref()) {
         return Ok(None);
     }
     let stretch = before.as_ref().and_then(|(a, _)| a.latest());
-    let mut line = None;
-    let mut read = 0;
-    if let Some((s, (n, h))) = stretch.and_then(|s| Some((s, s.reach()?))) {
-        match read_transcript_file_at(&path, n, Some(session), &[]) {
-            Ok(mut t) if known_hash(&t, n) == Some(h) => {
-                read = n + add_agents(&mut t, &path, session, None, AGENT_BYTES, None);
-                let pointers = gained(&s.messages, &t);
-                line = (!pointers.is_empty()).then(|| ArchiveLine::Read {
-                    bytes: n,
-                    hash: h.to_string(),
-                    at: now.to_string(),
-                    stats: None,
-                    pointers,
-                });
-            }
-            Err(TranscriptError::Io(_)) => return Ok(None),
-            // Rewritten or unreadable since: a changed transcript is taken
-            // in anew by the archive step, with what its turns worked on.
-            _ => read = n,
-        }
-    }
-    let lock = JournalLock::acquire(data)?;
-    let mut q = read_queue(data)?;
-    let now_print = read_archive_print(data, session)?;
-    let same = now_print.as_ref().map(|(_, p)| p) == before.as_ref().map(|(_, p)| p);
-    let Some(e) = q
-        .entries
-        .iter_mut()
-        .find(|e| e.session_id == session)
-        .filter(|e| same && pointers_due(e))
-    else {
+    let Some((s, (n, h))) = stretch.and_then(|s| Some((s, s.reach()?))) else {
         return Ok(None);
     };
-    if let Some(l) = line {
-        write_lines(&lock, session, &[l])?;
+    let (pointers, read) = match read_transcript_file_at(&path, n, Some(session), &[]) {
+        Ok(mut t) if known_hash(&t, n) == Some(h) => {
+            let agents = add_agents(&mut t, &path, session, None, AGENT_BYTES, None);
+            (gained(&s.messages, &t), n + agents)
+        }
+        Err(TranscriptError::Io(_)) => return Ok(None),
+        // Rewritten or unreadable since: a changed transcript is taken in
+        // anew by the archive step, with what its turns worked on.
+        _ => (Vec::new(), n),
+    };
+    let line = |work, pointers| ArchiveLine::Read {
+        bytes: n,
+        hash: h.to_string(),
+        at: now.to_string(),
+        stats: None,
+        work,
+        pointers,
+    };
+    // The mark on a line of its own, so that the end of the file tells.
+    let mut lines = vec![line(Some(POINTER_VERSION), Vec::new())];
+    if !pointers.is_empty() {
+        lines.insert(0, line(None, pointers));
     }
-    e.archived_pointers = Some(POINTER_VERSION);
-    store_queue(&lock, &q)?;
+    let lock = JournalLock::acquire(data)?;
+    let q = read_queue(data)?;
+    let now_print = read_archive_print(data, session)?;
+    let same = now_print.as_ref().map(|(_, p)| p) == before.as_ref().map(|(_, p)| p);
+    let still = |e: &QueueEntry| e.session_id == session && may_reread(e);
+    if !same || !q.entries.iter().any(still) {
+        return Ok(None);
+    }
+    write_lines(&lock, session, &lines)?;
     Ok(Some(read))
 }
 
@@ -198,7 +226,9 @@ pub(crate) fn sweep_pointers(
     let entries = read_queue(data)?.entries;
     let mut due: Vec<&QueueEntry> = entries
         .iter()
-        .filter(|e| archiving(cfg, e) && pointers_due(e))
+        .filter(|e| {
+            archiving(cfg, e) && may_reread(e) && at_hand(e) && !marked(data, &e.session_id)
+        })
         .collect();
     let a = &mut rep.archive;
     if dry_run {
