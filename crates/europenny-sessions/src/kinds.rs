@@ -4,7 +4,9 @@
 //! data sheet, a plan, a page) counts wherever it lies. Any other file (source,
 //! build, configuration) counts by itself only outside a git repository,
 //! and ranks low there; inside one the repository is the item. An image
-//! counts only when the person named its path: screenshots do not.
+//! counts when the person named its path, a file tool wrote it or a command
+//! writes to it, and ranks below the documents: a picture the chat made, not
+//! a screenshot it looked at.
 
 /// The kind of a file, by its extension.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

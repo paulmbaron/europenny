@@ -16,6 +16,8 @@
 //! or a pattern in it, and the text of a heredoc unless an interpreter runs
 //! it as a script; there the paths in the script are taken.
 
+use crate::kinds::{FileKind, kind_of};
+
 /// The most text of one command read.
 const MAX_COMMAND: usize = 256 * 1024;
 /// The longest path taken.
@@ -501,7 +503,9 @@ pub(crate) fn named_in(command: &str, cwd: Option<&str>, ps: bool) -> Named {
         }
     }
     let targets = std::mem::take(&mut n.targets);
-    n.mentions.retain(|m| !targets.contains(m));
+    // An image a command does not write to is one it looks at.
+    n.mentions
+        .retain(|m| !targets.contains(m) && kind_of(m) != FileKind::Image);
     n.targets = targets;
     n
 }
@@ -531,6 +535,7 @@ mod tests {
             ("sed -i 's/a/b.c/' src/x.rs", vec!["/w/app/src/x.rs"]),
             ("cc main.c -o /b/tool.bin", vec!["/b/tool.bin"]),
             ("gen --output=out.json", vec!["/w/app/out.json"]),
+            ("plot data.csv -o charts/a.png", vec!["/w/app/charts/a.png"]),
             ("cd /else && echo > f.txt", vec!["/else/f.txt"]),
             ("cd \"$X\" && echo > f.txt", vec![]),
             ("echo > \"$X/f.txt\"", vec![]),
@@ -559,6 +564,7 @@ mod tests {
             "curl https://user:pw@host/x/y.html",
             "TOKEN=abc/def.txt run",
             "login --key wJalrXUt/K7MDENG/bPxRfiCY",
+            "python look.py shots/a.png",
             "run eyJhbGci.eyJzdWIi.c2lnbmF0dXJl",
             "scp a.b@host:/x/y.txt",
             "ls src/*.rs",

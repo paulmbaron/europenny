@@ -8,7 +8,7 @@
 //! and the person's own words only, never what a file holds; the disk is
 //! asked only whether a path exists and where the nearest `.git` is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -507,7 +507,7 @@ pub struct WorkPlace {
     pub last: WorkTouch,
     pub files: Vec<WorkFile>,
     pub files_total: usize,
-    /// Files of a repository that are no documents: the repository stands
+    /// Files of a repository that are no documents or pictures: the repository stands
     /// for them.
     pub source_files: usize,
 }
@@ -533,9 +533,10 @@ pub struct RecentWork {
     /// none are listed when no words are asked for.
     pub pastes: Vec<WorkPaste>,
     pub pastes_total: usize,
-    /// Matching paths in temporary folders or the client's own, and images
-    /// the person did not name.
+    /// Matching paths in temporary folders or the client's own, images
+    /// (screenshots) apart.
     pub left_out: usize,
+    pub left_out_images: usize,
     /// Nothing else matched, so those are what is listed.
     pub only_left_out: bool,
     /// Older matching paths not looked at.
@@ -565,12 +566,16 @@ impl Found<'_> {
         self.exists == Some(false)
     }
 
-    /// A script, or a folder in which nothing else is known.
-    fn low(&self) -> bool {
-        match self.how {
-            Reach::Given => false,
-            Reach::WorkedIn => true,
-            _ => self.file && kind_of(&self.path) == FileKind::Other,
+    /// 0 for a document or link, 1 for a picture, 2 for a script or a folder
+    /// in which nothing else is known.
+    fn low(&self) -> u8 {
+        match (self.how, kind_of(&self.path)) {
+            (Reach::Given, _) => 0,
+            (Reach::WorkedIn, _) => 2,
+            _ if !self.file => 0,
+            (_, FileKind::Document) => 0,
+            (_, FileKind::Image) => 1,
+            (_, FileKind::Other) => 2,
         }
     }
 }
@@ -643,7 +648,6 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
     let mut paths: HashMap<&str, Option<(String, String)>> = HashMap::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
     let mut found: Vec<Found> = Vec::new();
-    let mut images: HashSet<String> = HashSet::new();
     let mut pastes: Vec<WorkPaste> = Vec::new();
     for m in &turns {
         let asked = fold(&m.text);
@@ -691,10 +695,6 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
             if !hit {
                 continue;
             }
-            if !link && how != Reach::Given && kind_of(path) == FileKind::Image {
-                images.insert(key_of(path));
-                continue;
-            }
             // A folder the person names is one; it has no extension.
             let file = !link
                 && how != Reach::WorkedIn
@@ -724,12 +724,16 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
             }
         }
     }
-    images.retain(|k| !seen.contains_key(k));
     let (noise, mut kept): (Vec<Found>, Vec<Found>) = found
         .into_iter()
         .partition(|f| !is_link(&f.path) && skip.holds(&f.path));
+    let images = noise
+        .iter()
+        .filter(|f| kind_of(&f.path) == FileKind::Image)
+        .count();
     let mut out = RecentWork {
-        left_out: noise.len() + images.len(),
+        left_out: noise.len() - images,
+        left_out_images: images,
         chats: work.chats,
         pastes_total: pastes.len(),
         newest_first: words.is_empty(),
@@ -741,7 +745,7 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
     }
     if kept.is_empty() && !words.is_empty() && !noise.is_empty() {
         out.only_left_out = true;
-        out.left_out = images.len();
+        (out.left_out, out.left_out_images) = (0, 0);
         kept = noise;
     }
     // Paths that match by themselves first: what the asking chat has just
@@ -762,7 +766,7 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
     let mut known = HashMap::new();
     let mut at: HashMap<String, usize> = HashMap::new();
     // A place, its files, and whether all of it is weak or low.
-    let mut places: Vec<(WorkPlace, Vec<Found>, bool, bool)> = Vec::new();
+    let mut places: Vec<(WorkPlace, Vec<Found>, bool, u8)> = Vec::new();
     for f in kept {
         let link = is_link(&f.path);
         let folder = if f.file { parent(&f.path) } else { None }.unwrap_or(&f.path);
@@ -775,7 +779,7 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
             (_, true) => "repo",
             _ => "folder",
         };
-        let low = !link && !in_repo && f.low();
+        let low = if link || in_repo { 0 } else { f.low() };
         let path = repo.unwrap_or_else(|| folder.to_string());
         let i = *at.entry(key_of(&path)).or_insert_with(|| {
             places.push((
@@ -799,14 +803,14 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
         });
         let (p, files, all_weak, all_low) = &mut places[i];
         *all_weak &= f.weak();
-        *all_low &= low;
+        *all_low = low.min(*all_low);
         if !f.weak() {
             p.how = p.how.min(f.how);
             if when(f.turn) > p.last.time.as_deref() {
                 p.last = touch(f.turn);
             }
         }
-        if f.file && in_repo && kind_of(&f.path) != FileKind::Document {
+        if f.file && in_repo && kind_of(&f.path) == FileKind::Other {
             p.source_files += usize::from(!f.weak());
         } else if f.file {
             p.files_total += 1;
@@ -1035,11 +1039,11 @@ impl RecentWork {
                 docs().filter(|f| f.indexed.is_some()).count()
             );
         }
-        if self.left_out > 0 {
+        if self.left_out + self.left_out_images > 0 {
             let _ = writeln!(
                 s,
-                "left out: {} images, or paths in temporary folders or the client's own folder",
-                self.left_out
+                "left out: {} paths and {} images in temporary folders or the client's own folder",
+                self.left_out, self.left_out_images
             );
         }
         if self.older_paths > 0 {

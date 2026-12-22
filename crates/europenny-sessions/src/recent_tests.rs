@@ -546,7 +546,8 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
     for _ in 0..2 {
         let r = w.find("lease");
         let order: Vec<(&str, Reach)> = r.places.iter().map(|p| (p.kind, p.how)).collect();
-        // One turn, so equal strength is ordered by path. The script is last.
+        // One turn, so equal strength is ordered by path. The picture the
+        // chat made comes after the documents, the script last.
         assert_eq!(
             order,
             [
@@ -557,19 +558,26 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
                 ("link", Reach::Written),
                 ("folder", Reach::Read),
                 ("folder", Reach::Written),
+                ("folder", Reach::Written),
             ],
             "{r:#?}"
         );
         assert_eq!(
             paths(&r),
-            [&given, &made, &doc, &read, &script].map(String::clone)
+            [&given, &made, &doc, &read, &shot, &script].map(String::clone)
         );
         assert_eq!(r.places[4].title.as_deref(), Some("Lease summary"));
         assert_eq!(r.places[4].path, "https://example.org/p/7");
         assert_eq!(r.places[3].source_files, 1);
-        assert_eq!(r.left_out, 1, "the image");
+        // The same picture in a temporary folder is left out, and counted
+        // apart.
+        let temp = w.path("shots");
+        let skip = Skip::of(std::iter::once(temp.as_str()));
+        let r = recent_work(&w.work(), &skip, &ask("lease"));
+        assert_eq!((r.left_out, r.left_out_images), (0, 1));
+        assert!(r.render_text().contains("0 paths and 1 images in"));
         // The paste: by the words typed beside it, never by itself.
-        assert!(r.pastes.is_empty());
+        assert!(w.find("lease").pastes.is_empty());
         let r = w.find("compare");
         assert_eq!((r.pastes_total, r.pastes[0].chars), (1, 800));
         let text = r.render_text();
