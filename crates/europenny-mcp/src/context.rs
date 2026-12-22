@@ -175,6 +175,20 @@ impl ServerRun {
         )
     }
 
+    /// Every chat's turns with the files and folders they touched, through
+    /// the same cache and bound, and beyond the archive what running chats
+    /// wrote since ([`europenny_sessions::chat_work`]).
+    pub fn chat_work(
+        &self,
+        data: &std::path::Path,
+    ) -> Result<europenny_sessions::ChatWork, europenny_sessions::SessionError> {
+        europenny_sessions::chat_work(
+            data,
+            &mut lock(&self.chats),
+            europenny_sessions::CHAT_READ_BOUND,
+        )
+    }
+
     /// Run `f` with what the run keeps about stored context, so a chat is
     /// read again for it only when its files changed.
     pub(crate) fn with_views<T>(

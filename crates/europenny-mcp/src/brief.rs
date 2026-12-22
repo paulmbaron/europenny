@@ -29,6 +29,10 @@ const NAMES_CHARS: usize = 130;
 /// The closing line: where an area's matters come from, and when.
 pub const BRIEF_RULE: &str = "Deadlines, findings and follow-ups of an area: ask deadlines, findings, decisions or subject when the chat is about that area; do not raise them unasked.";
 
+/// Where a file or repository of another chat is found.
+pub const WORK_RULE: &str =
+    "A file or repo from another chat: ask recent_work before searching the disk.";
+
 /// The line for a data folder that holds nothing yet.
 pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. If the person brings a paper, a contract or a bank matter, offer once, in one sentence, what europenny can do with it (intake_guide); otherwise do not mention europenny.";
 
@@ -282,6 +286,7 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         lines.push(format!("Behind: {}.", behind.join("; ")));
     }
     if !f.is_empty() {
+        lines.push(WORK_RULE.to_string());
         lines.push(BRIEF_RULE.to_string());
     }
     lines.join("\n")
@@ -648,7 +653,7 @@ mod tests {
         assert_eq!(
             render_brief(&f),
             format!(
-                "europenny holds: 1 subject in 2 areas (auto, wohnen); active projects: move-2027.\nBehind: 2 chats not yet read since 2026-12-01 (session_queue); 1 chat not registered (session_queue); bank data ends 2026-11-30.\n{BRIEF_RULE}"
+                "europenny holds: 1 subject in 2 areas (auto, wohnen); active projects: move-2027.\nBehind: 2 chats not yet read since 2026-12-01 (session_queue); 1 chat not registered (session_queue); bank data ends 2026-11-30.\n{WORK_RULE}\n{BRIEF_RULE}"
             )
         );
         // Many long names: still within the budget, the rest counted.

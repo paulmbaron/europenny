@@ -81,6 +81,20 @@ enum Cmd {
         #[command(flatten)]
         common: Common,
     },
+    /// Files, folders and repositories the chats worked on, newest first:
+    /// when, in which chat, what was asked there, whether it still exists.
+    Recent {
+        #[command(flatten)]
+        common: Common,
+        /// Every word must be in the path or in what was asked
+        words: Vec<String>,
+        /// Only the last so many days
+        #[arg(long)]
+        days: Option<i64>,
+        /// Most places listed
+        #[arg(long)]
+        limit: Option<usize>,
+    },
     /// Sessions not yet read, newest first.
     Queue {
         #[command(flatten)]
@@ -531,6 +545,22 @@ fn exec(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Guide { common } => via_tool(&common, "session_guide", Map::new()),
+        Cmd::Recent {
+            common,
+            words,
+            days,
+            limit,
+        } => {
+            let mut a = Map::new();
+            a.insert("query".into(), json!(words.join(" ")));
+            if let Some(d) = days {
+                a.insert("days".into(), json!(d));
+            }
+            if let Some(l) = limit {
+                a.insert("limit".into(), json!(l));
+            }
+            via_tool(&common, "recent_work", a)
+        }
         Cmd::Queue { common, limit } => {
             let mut a = Map::new();
             if let Some(l) = limit {

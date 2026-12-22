@@ -187,8 +187,8 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        // 35 and the 6 bank tools offered (5 are held back).
-        assert_eq!(tools.len(), 41);
+        // 36 and the 6 bank tools offered (5 are held back).
+        assert_eq!(tools.len(), 42);
         let ack = tools.iter().find(|t| t.name == "finding_state").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -210,26 +210,26 @@ mod tests {
             digest.annotations.as_ref().unwrap().destructive_hint,
             Some(false)
         );
-        // Read-only servers list 25 (21 and 4 reading bank tools):
+        // Read-only servers list 26 (22 and 4 reading bank tools):
         // the writing tools are hidden; index_todo is listed in its
         // report-only form, as read-only.
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            41
+            42
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert!(
             listed
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
-        // Unattended servers list the 35 of the unattended run (30 and 5
+        // Unattended servers list the 36 of the unattended run (31 and 5
         // bank tools).
         settings.profile = crate::context::ToolProfile::Unattended;
-        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 35);
+        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 36);
         // The held-back tools keep their annotations for when they are
         // offered.
         let tools = to_tools(crate::tools::every_definition());

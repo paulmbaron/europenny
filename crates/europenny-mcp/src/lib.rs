@@ -49,10 +49,10 @@ pub use bank_tools::{
 };
 pub use brief::{
     BRIEF_CHARS, BRIEF_RULE, BriefFacts, Holdings, NOT_READ_IN_FULL, NOTHING_RECORDED,
-    STORED_BRIEF_BYTES, STORED_BRIEF_FILE, StoredBrief, brief_area_ok, brief_clean, brief_facts,
-    brief_leftover_name, created_line, fit_list, parse_stored_brief, read_stored_brief,
-    render_brief, start_brief, store_brief, stored_brief_file, stored_brief_problem,
-    stored_brief_text, unsafe_char,
+    STORED_BRIEF_BYTES, STORED_BRIEF_FILE, StoredBrief, WORK_RULE, brief_area_ok, brief_clean,
+    brief_facts, brief_leftover_name, created_line, fit_list, parse_stored_brief,
+    read_stored_brief, render_brief, start_brief, store_brief, stored_brief_file,
+    stored_brief_problem, stored_brief_text, unsafe_char,
 };
 pub use context::{
     BankCache, Ctx, DEFAULT_RUN_LIMIT, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
