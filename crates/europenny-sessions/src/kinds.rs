@@ -51,27 +51,16 @@ pub(crate) fn is_link(s: &str) -> bool {
     s.starts_with("https://") || s.starts_with("http://")
 }
 
-/// Parts of an address that let whoever has it in.
-const KEYS: [&str; 10] = [
-    "reset", "password", "token", "verify", "confirm", "invite", "magic", "login", "auth",
-    "activate",
-];
-
-/// `link` as it is kept: without its query, which may carry a key; `None`
-/// when it has a name or key before the host, a fragment, or a part that
-/// says that the address itself is a key.
+/// `link` as it is kept: without its query and fragment, which may carry a
+/// key; `None` when it has a name or password before the host.
 fn safe(link: &str) -> Option<&str> {
-    let link = link.split_once('?').map_or(link, |(l, _)| l);
-    let key = |part: &str| {
-        part.split(|c: char| !c.is_ascii_alphanumeric())
-            .any(|w| KEYS.iter().any(|k| w.eq_ignore_ascii_case(k)))
-    };
-    let path = link
-        .split_once("://")?
-        .1
-        .split_once('/')
-        .map_or("", |x| x.1);
-    (!link.contains(['@', '#']) && !path.split('/').any(key)).then_some(link)
+    let host = link.split_once("://")?.1.split('/').next()?;
+    (!host.contains('@')).then(|| link.split(['?', '#']).next().unwrap_or(link))
+}
+
+/// What ends a link in a text.
+fn ends_link(c: char) -> bool {
+    c.is_whitespace() || "\"'`<>()[]{}\\,|".contains(c)
 }
 
 /// The web links in a text, as they are kept, each once, in order.
@@ -84,9 +73,7 @@ pub(crate) fn links_in(text: &str) -> Vec<String> {
             rest = &rest[4..];
             continue;
         }
-        let end = rest
-            .find(|c: char| c.is_whitespace() || "\"'`<>()[]{}\\,|".contains(c))
-            .unwrap_or(rest.len());
+        let end = rest.find(ends_link).unwrap_or(rest.len());
         let link = rest[..end].trim_end_matches(['.', ';', ':', '!', '?', '*']);
         if let Some(link) = safe(link)
             && link.len() > "https://".len()
@@ -184,8 +171,12 @@ pub(crate) fn publishes(tool: &str) -> bool {
 }
 
 /// The page such a call made, from its result: only when the result names
-/// exactly one link.
+/// exactly one link, and that without a fragment, which may be its key.
 pub(crate) fn page_of(result: &str, title: Option<String>) -> Option<Page> {
+    let fragment = |w: &str| w.contains("://") && w.contains('#');
+    if result.split(ends_link).any(fragment) {
+        return None;
+    }
     let mut links = links_in(result);
     let url = links.pop().filter(|_| links.is_empty())?;
     let title = title.or_else(|| {
@@ -259,10 +250,13 @@ mod tests {
             ),
             ("at \\\\host\\share\\a.md and //host/share/b.md", vec![]),
             (
-                "https://user:pw@host/p https://h/reset/a1b2 https://h/x#k",
-                vec![],
+                "https://user:pw@host/p https://u:p#w@h/x https://h/@me/x#k",
+                vec!["https://h/@me/x"],
             ),
-            ("https://h/password-reset?t=1 --password=ab/cd.ef1", vec![]),
+            (
+                "https://h/d/1/edit#gid=0, https://h/auth/setup?t=1#install --password=ab/cd.ef1",
+                vec!["https://h/d/1/edit", "https://h/auth/setup"],
+            ),
         ] {
             assert_eq!(given_in(text, Some("/w")), want, "{text}");
         }
@@ -290,6 +284,7 @@ mod tests {
             "https://example.org/a https://example.org/b",
             "https://user:pw@example.org/a",
             "https://example.org/a#key",
+            "https://example.org/a?b=1#key",
             "done",
         ] {
             assert_eq!(page_of(r, Some("T".into())), None, "{r}");
