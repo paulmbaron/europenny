@@ -149,7 +149,7 @@ pub struct NoteDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     /// `recorded`, `superseded`, `superseded_on_arrival`, `proposed`,
-    /// `current_again`, `not_in_latest_note`, `message_gone`, `confirmed`,
+    /// `completed`, `current_again`, `not_in_latest_note`, `message_gone`, `confirmed`,
     /// `rejected`.
     pub what: String,
     pub id: String,
@@ -652,6 +652,9 @@ fn changes(
                 (RecordState::Superseded, RecordState::Current) => whats.push("current_again"),
                 _ => {}
             }
+            if o.settles() != r.settles() {
+                whats.push("completed");
+            }
             if o.confirmed.is_none() && r.confirmed.is_some() && !whats.contains(&"confirmed") {
                 whats.push("confirmed");
             }
@@ -698,6 +701,16 @@ fn changes(
                             .chain(joined_reason(before, after, r))
                             .collect();
                         (!reasons.is_empty()).then(|| reasons.join("; "))
+                    }
+                    "completed" => {
+                        let list = |r: &Record| -> String {
+                            let all: Vec<String> =
+                                r.settles().iter().map(ToString::to_string).collect();
+                            all.join("; ")
+                        };
+                        let was = old.map(list).filter(|w| !w.is_empty());
+                        let was = was.map_or(String::new(), |w| format!(", before: {w}"));
+                        Some(format!("settles {}{was}", list(r)))
                     }
                     "superseded" | "confirmed" => joined_reason(before, after, r),
                     "not_in_latest_note" => {
@@ -1619,6 +1632,22 @@ pub fn note_session(
                 && !(resent_own(x) && topic.is_none_or(|t| x.id == record_id(&d.session, pos, t)))
         })
     };
+    // The record of the same words under the same topic, which `settles` is
+    // added to: that touches no other record, so it needs no newer digest.
+    let completes = |r: &ResolutionDraft| {
+        let words = crate::transcript::collapse(&r.quote);
+        by == By::Full
+            && !r.settles.is_empty()
+            && all.iter().any(|x| {
+                x.session == d.session
+                    && x.position == r.position
+                    && x.topic == r.topic
+                    && crate::transcript::collapse(&x.quote) == words
+                    && x.rejected.is_none()
+                    && (x.key.is_none() || !x.settles().is_empty())
+                    && !all.iter().any(|y| y.previous.as_ref() == Some(&x.id))
+            })
+    };
     // A note stored from the same digest (the same stamp) that covered the
     // earlier message `pos`: another run read what this one read and was
     // first. Its records are what that digest showed; adding to them would
@@ -1831,12 +1860,14 @@ pub fn note_session(
         let msg = msg.as_ref();
         let mut context: Context = (None, None);
         let earlier = r.position <= after;
-        let blocked = if earlier {
+        let completed = earlier && completes(r);
+        let blocked = if earlier && !completed {
             in_the_way(r.position, Some(&r.topic))
         } else {
             None
         };
-        let raced = earlier && by == By::Full && blocked.is_none() && same_digest(r.position);
+        let raced =
+            earlier && !completed && by == By::Full && blocked.is_none() && same_digest(r.position);
         if earlier && by == By::Full && blocked.is_none() && !raced {
             adding.insert(r.position);
         }
@@ -1851,8 +1882,8 @@ pub fn note_session(
                     r.position,
                     match blocked {
                         Some(x) if by == By::Full => format!(
-                            " (it has a record, {}: a note adds a record for an earlier message only when it has none)",
-                            x.id
+                            " (it has a record, {}, topic {}: a note adds a record for an earlier message only when it has none; settles is added to a record by its own words under its topic)",
+                            x.id, x.topic
                         ),
                         _ => String::new(),
                     }
@@ -2161,8 +2192,25 @@ pub fn note_session(
     };
     let fresh = own_earlier(&|r| new_ids.contains(&r.id));
     let with_own = own_earlier(&|r| new_ids.contains(&r.id) || resent_own(r));
-    let resent = resent_block
-        .is_some_and(|b| to > after || b.adds_earlier.iter().all(|p| with_own.contains(p)));
+    let log: Vec<NoteLog> = logs
+        .iter()
+        .map(|x| NoteLog {
+            area: x.area.clone(),
+            done: europenny_facts::one_line(x.done.trim()),
+            open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
+            files: x
+                .files
+                .iter()
+                .map(|f| europenny_facts::one_line(f.trim()))
+                .collect(),
+        })
+        .collect();
+    // A block that added no record is this note's only with the same lines.
+    let resent = resent_block.is_some_and(|b| {
+        to > after
+            || b.adds_earlier.iter().all(|p| with_own.contains(p))
+                && (!b.adds_earlier.is_empty() || b.log == log)
+    });
     let adds_earlier = if resent { with_own } else { fresh };
     // A record an earlier block added stays that block's when this note does
     // not replace it: listed once, so its log line shows once.
@@ -2200,19 +2248,7 @@ pub fn note_session(
                 proposal_reason: r.proposal_reason.clone(),
             })
             .collect(),
-        log: logs
-            .iter()
-            .map(|x| NoteLog {
-                area: x.area.clone(),
-                done: europenny_facts::one_line(x.done.trim()),
-                open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
-                files: x
-                    .files
-                    .iter()
-                    .map(|f| europenny_facts::one_line(f.trim()))
-                    .collect(),
-            })
-            .collect(),
+        log,
     };
     // One block per note, appended; the same note sent again (its stage
     // failed before the queue moved on, or corrected) replaces its own
