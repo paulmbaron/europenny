@@ -34,7 +34,7 @@ Each principle ends with the question a reviewer asks of a change.
 9. **The person's own files, on their own machine.** Plain markdown in their folder, readable without the tool, versioned with git. Offline by default. No account, no telemetry. This repository never holds personal data. *Would the data still be usable if the tool vanished tomorrow?*
 10. **Papers are never harmed.** Originals are not modified. Nothing outside the tool's own folder is deleted, moved or overwritten, and every command that removes something has a dry run. *Can this change delete, move or overwrite a file the person owns, on any path, through any link?*
 11. **A first-time user gets the same.** Nothing a new person receives may depend on what an earlier user set up by hand. Country knowledge lives in packs; the plumbing is general. *How does a new person with another bank, in another country, get this in their first ten minutes?*
-12. **Small and plain.** Rust only, few dependencies, plain text output with a structured twin. A simple concept carried through beats a feature. *Which principle does this serve, and what could be removed instead?*
+12. **Small and plain.** Rust only, apart from the two install scripts, few dependencies, plain text output with a structured twin. A simple concept carried through beats a feature. *Which principle does this serve, and what could be removed instead?*
 
 ## What it is not
 - Not an advisor. Advice, judgement and conversation are the session's work.
