@@ -66,6 +66,7 @@ pub use note::{
     MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, QUESTION_FOLLOWS,
     ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary, draft_problems,
     list_decisions, list_decisions_cached, matter_topic, note_session, read_records,
+    settled_deadlines,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
