@@ -2480,8 +2480,9 @@ mod tests {
             (learned[0].root.as_str(), learned[0].learned.as_str()),
             (root.as_str(), later)
         );
-        // The person's settings file is not written.
-        assert!(!data.join("_europenny/europenny.toml").exists());
+        // The learned root is not written into the person's settings file.
+        let settings = std::fs::read_to_string(data.join("_europenny/europenny.toml")).unwrap();
+        assert!(!settings.contains("roots"), "{settings}");
         let c = sessions_config(&data).unwrap();
         assert!(c.learned && c.roots == [root.clone()] && c.learned_since == [later]);
         let v = queue_view(&data).unwrap();

@@ -40,11 +40,13 @@ struct Common {
     #[arg(long, value_name = "STORE", hide = true)]
     db: Option<PathBuf>,
     /// Name of the inbox folder inside the data folder
-    #[arg(long, default_value = "eingang")]
-    inbox: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    inbox: Option<String>,
     /// Name of the folder inside each vault that holds the sheets
-    #[arg(long, default_value = "akten")]
-    sheets_dir: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    sheets_dir: Option<String>,
     /// Name accepted as the `user` level (repeatable)
     #[arg(long = "user-alias", value_name = "NAME")]
     user_alias: Vec<String>,
@@ -214,16 +216,17 @@ enum Cmd {
     },
 }
 
-fn settings(c: &Common) -> Settings {
-    let mut s = Settings::new(&c.data);
+fn settings(c: &Common) -> Result<Settings> {
+    let mut s = Settings::new(&c.data).with_folders(c.inbox.as_deref(), c.sheets_dir.as_deref());
     if let Some(db) = &c.db {
         s.db_path = db.clone();
     }
-    s.sheets_dir = c.sheets_dir.clone();
     s.user_aliases = c.user_alias.clone();
-    s.inbox_dir = c.inbox.clone();
     s.max_original_mb = c.max_original_mb;
-    s
+    match &s.folders_problem {
+        Some(why) => bail!("{why}"),
+        None => Ok(s),
+    }
 }
 
 fn read_draft(arg: &str) -> Result<String> {
@@ -245,11 +248,11 @@ fn today() -> NaiveDate {
 /// The intake settings for drop folders. Tests put their drop folders in
 /// temporary folders, which lie in AppData; a build for use always applies
 /// every system folder.
-fn intake_cfg(c: &Common) -> europenny_intake::IntakeConfig {
-    let cfg = settings(c).intake();
+fn intake_cfg(c: &Common) -> Result<europenny_intake::IntakeConfig> {
+    let cfg = settings(c)?.intake();
     #[cfg(test)]
     let cfg = cfg.with_system_dirs(europenny_intake::SystemDirs::none());
-    cfg
+    Ok(cfg)
 }
 
 fn print_json<T: serde::Serialize>(v: &T) -> Result<()> {
@@ -268,7 +271,7 @@ fn run_tool<F>(c: &Common, today: NaiveDate, mut args: Map<String, Value>, call:
 where
     F: FnOnce(&Ctx<'_>, &Map<String, Value>) -> (ToolOutput, i32),
 {
-    let settings = settings(c);
+    let settings = settings(c)?;
     let cache = BankCache::new();
     let run = ServerRun::new();
     let ctx = Ctx {
@@ -297,7 +300,7 @@ where
 fn exec(cli: Cli) -> Result<i32> {
     match cli.cmd {
         Cmd::List(c) => {
-            let cfg = settings(&c).intake();
+            let cfg = settings(&c)?.intake();
             let base = cfg.load_base()?;
             let listing = list_inbox(&cfg, &base)?;
             if c.json {
@@ -363,7 +366,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 return Ok(2);
             }
             let text = read_draft(&draft)?;
-            let cfg = settings(&common).intake();
+            let cfg = settings(&common)?.intake();
             let req = WriteRequest {
                 draft: &text,
                 vault: vault.as_deref(),
@@ -386,7 +389,7 @@ fn exec(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Recover(c) => {
-            let report = recover(&settings(&c).intake())?;
+            let report = recover(&settings(&c)?.intake())?;
             if c.json {
                 print_json(&report)?;
             } else {
@@ -402,7 +405,7 @@ fn exec(cli: Cli) -> Result<i32> {
             all_clean,
             until,
         } => {
-            let cfg = settings(&common).intake();
+            let cfg = settings(&common)?.intake();
             if all_clean {
                 let Some(until) = until.filter(|u| !u.trim().is_empty()) else {
                     bail!(
@@ -440,7 +443,7 @@ fn exec(cli: Cli) -> Result<i32> {
             what,
             undo,
         } => {
-            let cfg = settings(&common).intake();
+            let cfg = settings(&common)?.intake();
             let out = mark_deadline_done(&cfg, &id, date, &what, !undo)?;
             if common.json {
                 print_json(&out)?;
@@ -457,7 +460,7 @@ fn exec(cli: Cli) -> Result<i32> {
             adopt_existing,
         } => {
             let out = drop_init(
-                &intake_cfg(&common),
+                &intake_cfg(&common)?,
                 &folder,
                 &DropInitOptions {
                     label: label.as_deref(),
@@ -482,7 +485,7 @@ fn exec(cli: Cli) -> Result<i32> {
             // `--from` obeys the same rule as the configuration: the folder
             // must have been set up with drop-init.
             let reports = pull_configured(
-                &intake_cfg(&common),
+                &intake_cfg(&common)?,
                 &PullRun {
                     from: from.as_deref(),
                     move_duplicates: !keep_duplicates,
@@ -500,7 +503,7 @@ fn exec(cli: Cli) -> Result<i32> {
             Ok(reports.iter().map(PullReport::exit_code).max().unwrap_or(0))
         }
         Cmd::Note { common, file, text } => {
-            let cfg = settings(&common).intake();
+            let cfg = settings(&common)?.intake();
             let rel = note_inbox_file(&cfg, &file, &text)?;
             if common.json {
                 print_json(&json!({"noted": rel}))?;

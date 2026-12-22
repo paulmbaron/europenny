@@ -35,11 +35,13 @@ struct Common {
     #[arg(long)]
     data: PathBuf,
     /// Name of the inbox folder inside the data folder
-    #[arg(long, default_value = "eingang")]
-    inbox: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    inbox: Option<String>,
     /// Name of the folder inside each vault that holds the sheets
-    #[arg(long, default_value = "akten")]
-    sheets_dir: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    sheets_dir: Option<String>,
     /// Name accepted as the `user` level (repeatable)
     #[arg(long = "user-alias", value_name = "NAME")]
     user_alias: Vec<String>,
@@ -161,16 +163,14 @@ struct ConfirmCli {
 }
 
 fn settings(c: &Common) -> Settings {
-    let mut s = Settings::new(&c.data);
+    let mut s = Settings::new(&c.data).with_folders(c.inbox.as_deref(), c.sheets_dir.as_deref());
     // The reading run's variable marks an unattended run: its notes are
     // stored as such, under the unattended rules, and it cannot answer for
     // the person. A person's own shell does not set it.
     if in_reading_run() {
         s.profile = ToolProfile::Unattended;
     }
-    s.sheets_dir = c.sheets_dir.clone();
     s.user_aliases = c.user_alias.clone();
-    s.inbox_dir = c.inbox.clone();
     s
 }
 

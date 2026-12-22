@@ -228,8 +228,9 @@ enum Command {
         at: StoreAt,
         /// The data folder's inbox, relative to it: a source there is not
         /// yet filed.
-        #[arg(long, default_value = "eingang")]
-        inbox: String,
+        /// (default: [folders] of the data folder's europenny.toml)
+        #[arg(long)]
+        inbox: Option<String>,
         /// Copy a store above 256 MB into memory anyway.
         #[arg(long)]
         allow_large: bool,
@@ -247,8 +248,9 @@ enum Command {
         at: StoreAt,
         /// The data folder's inbox, relative to it: a source there is not
         /// yet filed.
-        #[arg(long, default_value = "eingang")]
-        inbox: String,
+        /// (default: [folders] of the data folder's europenny.toml)
+        #[arg(long)]
+        inbox: Option<String>,
         /// Print JSON.
         #[arg(long)]
         json: bool,
@@ -608,6 +610,11 @@ fn statement_source(data: &Path, source: &str) -> std::result::Result<(String, S
     let canon = europenny_intake::canonical_inside(&root, &path)?;
     let bytes = std::fs::read(&canon).map_err(|e| format!("{source}: {e}"))?;
     Ok((segs.join("/"), europenny_facts::sha256_hex(&bytes)))
+}
+
+/// The inbox folder's name for the data folder `data`.
+fn inbox_name(data: &Path, given: Option<&str>) -> Result<String> {
+    Ok(europenny_intake::Folders::of(data, given, None)?.inbox)
 }
 
 /// The line for a statement source still in the inbox.
@@ -1249,7 +1256,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                 Some(d) => match statement_source(&d, &parsed.source) {
                     Err(e) => (parsed.source.clone(), None, Some(format!("source: {e}"))),
                     Ok((rel, sha)) => {
-                        let refusal = inbox_source(&rel, &inbox);
+                        let refusal = inbox_source(&rel, &inbox_name(&d, inbox.as_deref())?);
                         (rel, Some(sha), refusal)
                     }
                 },
@@ -1299,7 +1306,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
             };
             let (rel, sha) = statement_source(&data, &parsed.source)
                 .map_err(|e| anyhow::anyhow!("nothing was stored: source: {e}"))?;
-            if let Some(e) = inbox_source(&rel, &inbox) {
+            if let Some(e) = inbox_source(&rel, &inbox_name(&data, inbox.as_deref())?) {
                 bail!("nothing was stored: {e}");
             }
             // The store's own lock: a store in a data folder logs there.

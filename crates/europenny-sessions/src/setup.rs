@@ -577,7 +577,9 @@ pub fn create_problem(path: &str, parent_is_dir: bool) -> Option<String> {
 }
 
 /// Make the data folder ready for first use: the folder itself when it is
-/// missing (see [`create_problem`]) and its `_europenny/` folder. Nothing
+/// missing (see [`create_problem`]), its `_europenny/` folder and, for a
+/// folder europenny never worked in, the folder names and the inbox
+/// ([`europenny_intake::Folders::set_up_new`]). Nothing
 /// outside the data folder is written. True when the data folder was made.
 pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
     // The person's data folder may itself be reached through a link, as
@@ -607,6 +609,8 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
         Err(e) => return Err(io_err(data_dir)(e)),
     };
     europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
+    europenny_intake::Folders::set_up_new(data_dir)
+        .map_err(|e| SessionError::refused(e.to_string()))?;
     Ok(made)
 }
 

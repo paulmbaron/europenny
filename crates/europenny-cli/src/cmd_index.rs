@@ -34,11 +34,13 @@ struct Common {
     #[arg(long)]
     data: PathBuf,
     /// Name of the inbox folder inside the data folder
-    #[arg(long, default_value = "eingang")]
-    inbox: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    inbox: Option<String>,
     /// Name of the folder inside each vault that holds the sheets
-    #[arg(long, default_value = "akten")]
-    sheets_dir: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    sheets_dir: Option<String>,
     /// Name accepted as the `user` level (repeatable)
     #[arg(long = "user-alias", value_name = "NAME")]
     user_alias: Vec<String>,
@@ -135,24 +137,25 @@ enum Cmd {
     },
 }
 
-fn intake_cfg(c: &Common) -> IntakeConfig {
+fn intake_cfg(c: &Common) -> Result<IntakeConfig> {
+    let names =
+        europenny_intake::Folders::of(&c.data, c.inbox.as_deref(), c.sheets_dir.as_deref())?;
     let facts = c.user_alias.iter().fold(
-        Config::default().with_sheets_dir(&c.sheets_dir),
+        Config::default().with_sheets_dir(&names.sheets),
         |cfg, a| cfg.with_user_alias(a),
     );
     let facts = facts.with_aliases_of(&c.data);
-    IntakeConfig::new(&c.data)
-        .with_inbox_dir(&c.inbox)
-        .with_facts(facts)
+    Ok(IntakeConfig::new(&c.data)
+        .with_inbox_dir(&names.inbox)
+        .with_facts(facts))
 }
 
 /// Run the MCP `files` tool, so the CLI and the server give the same text
 /// and JSON.
 fn files_via_tool(c: &Common, mut args: Map<String, Value>) -> Result<()> {
-    let mut settings = Settings::new(&c.data);
-    settings.sheets_dir = c.sheets_dir.clone();
+    let mut settings =
+        Settings::new(&c.data).with_folders(c.inbox.as_deref(), c.sheets_dir.as_deref());
     settings.user_aliases = c.user_alias.clone();
-    settings.inbox_dir = c.inbox.clone();
     let cache = BankCache::new();
     let run = ServerRun::new();
     let ctx = Ctx {
@@ -213,7 +216,7 @@ fn exec(cli: Cli) -> Result<i32> {
             report_only,
         } => {
             let todo = index_todo(
-                &intake_cfg(&common),
+                &intake_cfg(&common)?,
                 &TodoOptions {
                     root: root.as_deref(),
                     limit,
@@ -260,7 +263,7 @@ fn exec(cli: Cli) -> Result<i32> {
         }
         Cmd::Check { common, draft } => {
             let text = read_draft(&draft)?;
-            let check = check_entry(&intake_cfg(&common), &text)?;
+            let check = check_entry(&intake_cfg(&common)?, &text)?;
             if common.json {
                 print_json(&json!({
                     "can_write": check.can_write(),
@@ -274,7 +277,7 @@ fn exec(cli: Cli) -> Result<i32> {
         }
         Cmd::Write { common, draft } => {
             let text = read_draft(&draft)?;
-            match write_entry(&intake_cfg(&common), &text) {
+            match write_entry(&intake_cfg(&common)?, &text) {
                 Ok(out) => {
                     if common.json {
                         print_json(&out)?;
@@ -296,7 +299,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 }
             }
         }
-        Cmd::Stat { common, path } => match index_stat(&intake_cfg(&common), &path) {
+        Cmd::Stat { common, path } => match index_stat(&intake_cfg(&common)?, &path) {
             Ok(stamp) => {
                 if common.json {
                     print_json(&stamp)?;
@@ -318,7 +321,7 @@ fn exec(cli: Cli) -> Result<i32> {
             }
         },
         Cmd::Prune { common } => {
-            let out = prune_index(&intake_cfg(&common))?;
+            let out = prune_index(&intake_cfg(&common)?)?;
             if common.json {
                 print_json(&out)?;
             } else {

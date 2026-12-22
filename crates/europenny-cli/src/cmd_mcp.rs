@@ -31,14 +31,16 @@ enum Command {
         #[arg(long, value_name = "STORE", hide = true)]
         db: Option<PathBuf>,
         /// Name of the folder inside each vault that holds the sheets.
-        #[arg(long, default_value = "akten")]
-        sheets_dir: String,
+        /// (default: [folders] of the data folder's europenny.toml)
+        #[arg(long)]
+        sheets_dir: Option<String>,
         /// Name accepted as the `user` level (repeatable).
         #[arg(long = "user-alias", value_name = "NAME")]
         user_alias: Vec<String>,
         /// Name of the inbox folder inside the data folder.
-        #[arg(long, default_value = "eingang")]
-        inbox: String,
+        /// (default: [folders] of the data folder's europenny.toml)
+        #[arg(long)]
+        inbox: Option<String>,
         /// Which tools the server offers: full (default, every tool),
         /// read-only (only the tools that read; the digest without
         /// mark_read; nothing is written, the data folder is not made) or
@@ -79,13 +81,11 @@ fn settings(cmd: Command) -> Settings {
         run_limit,
         max_original_mb,
     } = cmd;
-    let mut s = Settings::new(data);
+    let mut s = Settings::new(data).with_folders(inbox.as_deref(), sheets_dir.as_deref());
     if let Some(db) = db {
         s.db_path = db;
     }
-    s.sheets_dir = sheets_dir;
     s.user_aliases = user_alias;
-    s.inbox_dir = inbox;
     s.profile = match (profile, read_only) {
         (Some(p), _) => p,
         (None, true) => ToolProfile::ReadOnly,
@@ -126,10 +126,19 @@ pub fn run(args: &[String]) -> i32 {
             return code;
         }
     };
+    let Command::Serve {
+        inbox, sheets_dir, ..
+    } = &parsed.command;
+    let (inbox, sheets_dir) = (inbox.clone(), sheets_dir.clone());
+    // A new folder gets its folder names when it is set up, so they are
+    // read again after it.
     let mut settings = settings(parsed.command);
     if let Some(r) = set_up(&settings) {
         match r {
-            Ok(made) => settings.created_now = made,
+            Ok(made) => {
+                settings = settings.with_folders(inbox.as_deref(), sheets_dir.as_deref());
+                settings.created_now = made;
+            }
             Err(e) => eprintln!(
                 "europenny mcp: the data folder {} is not ready: {e}; serving anyway, every tool will report it",
                 settings.data_dir.display()

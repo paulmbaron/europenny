@@ -25,8 +25,9 @@ struct Common {
     /// Data folder
     data_dir: PathBuf,
     /// Name of the folder inside each vault that holds the sheets
-    #[arg(long, default_value = "akten")]
-    sheets_dir: String,
+    /// (default: [folders] of the data folder's europenny.toml)
+    #[arg(long)]
+    sheets_dir: Option<String>,
     /// Name accepted as the `user` level (repeatable)
     #[arg(long = "user-alias", value_name = "NAME")]
     user_alias: Vec<String>,
@@ -192,7 +193,8 @@ fn vocab_json(vocab: &Vocabulary, subject_type: Option<&str>) -> serde_json::Val
 }
 
 fn load(c: &Common) -> Result<FactBase> {
-    let mut cfg = Config::default().with_sheets_dir(&c.sheets_dir);
+    let names = europenny_intake::Folders::of(&c.data_dir, None, c.sheets_dir.as_deref())?;
+    let mut cfg = Config::default().with_sheets_dir(&names.sheets);
     for a in &c.user_alias {
         cfg = cfg.with_user_alias(a);
     }
@@ -217,8 +219,7 @@ fn subject_line(s: &SubjectSummary) -> String {
 /// The MCP `deadlines` tool over every area, as text or pretty JSON.
 fn deadlines_via_tool(c: &Common, as_of: NaiveDate, within: i64) -> Result<String, String> {
     use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, call_tool};
-    let mut settings = Settings::new(&c.data_dir);
-    settings.sheets_dir = c.sheets_dir.clone();
+    let mut settings = Settings::new(&c.data_dir).with_folders(None, c.sheets_dir.as_deref());
     settings.user_aliases = c.user_alias.clone();
     let cache = BankCache::new();
     let run = ServerRun::new();
@@ -426,7 +427,7 @@ mod tests {
         let tmp = folder(SHEET);
         let mut common = Common {
             data_dir: tmp.path().to_path_buf(),
-            sheets_dir: "akten".into(),
+            sheets_dir: Some("akten".into()),
             user_alias: Vec::new(),
             json: false,
         };

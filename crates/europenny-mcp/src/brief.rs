@@ -285,8 +285,8 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
 /// empty; a missing data folder is an error.
 pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
     let data = &ctx.settings.data_dir;
-    if !data.is_dir() {
-        return Err(crate::context::no_data_message(data));
+    if let Some(why) = ctx.settings.unusable() {
+        return Err(why);
     }
     let mut held = Holdings::default();
     let mut areas: BTreeSet<String> = BTreeSet::new();

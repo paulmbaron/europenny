@@ -19,8 +19,7 @@ use serde_json::{Map, Value, json};
 use crate::answer::{self, Answer};
 use crate::card::{self, SeriesView};
 use crate::context::{
-    Bank, BankState, Ctx, ToolProfile, bank_date, display, no_bank_message, no_data_message,
-    parse_date,
+    Bank, BankState, Ctx, ToolProfile, bank_date, display, no_bank_message, parse_date,
 };
 use crate::index::IndexDues;
 use crate::search::{IndexInput, query_words, search, search_all};
@@ -676,8 +675,8 @@ pub fn call_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -
 /// tools run them through every other check.
 pub(crate) fn run_tool(ctx: &Ctx<'_>, name: &str, args: Option<&Map<String, Value>>) -> ToolOutput {
     let known = every_definition().iter().any(|t| t.name == name);
-    if known && !ctx.settings.data_dir.is_dir() {
-        return ToolOutput::error(no_data_message(&ctx.settings.data_dir));
+    if known && let Some(why) = ctx.settings.unusable() {
+        return ToolOutput::error(why);
     }
     if let Some(why) = profile_refusal(ctx.settings.profile, name, args) {
         return ToolOutput::error(why);
@@ -834,11 +833,8 @@ fn shown_ids(ctx: &Ctx<'_>, name: &str, text: String) -> String {
 /// (0 clean, 1 something to put to the person, 2 not writable), taken from
 /// the same plan: the data folder is read once. An error output has code 2.
 pub fn call_sheet_check(ctx: &Ctx<'_>, args: Option<&Map<String, Value>>) -> (ToolOutput, i32) {
-    if !ctx.settings.data_dir.is_dir() {
-        return (
-            ToolOutput::error(no_data_message(&ctx.settings.data_dir)),
-            2,
-        );
+    if let Some(why) = ctx.settings.unusable() {
+        return (ToolOutput::error(why), 2);
     }
     let json = args
         .and_then(|a| a.get("format"))

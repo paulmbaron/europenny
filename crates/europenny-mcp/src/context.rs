@@ -23,6 +23,9 @@ pub struct Settings {
     pub data_dir: PathBuf,
     /// The bank store; it may be missing.
     pub db_path: PathBuf,
+    /// Why the folder names cannot be known (a damaged settings file):
+    /// every tool answers with it.
+    pub folders_problem: Option<String>,
     /// Name of the sheets folder inside each vault.
     pub sheets_dir: String,
     /// Names accepted as the `user` level.
@@ -220,20 +223,46 @@ impl ServerRun {
 }
 
 impl Settings {
-    /// Defaults: the store at `<data>/_europenny/europenny.db`, sheets in `akten`,
-    /// the inbox `eingang`, the full profile.
+    /// Defaults: the store at `<data>/_europenny/europenny.db`, the data
+    /// folder's own folder names, the full profile.
     pub fn new(data_dir: impl Into<PathBuf>) -> Self {
         let data_dir = data_dir.into();
+        let names = europenny_intake::Folders::default();
         Settings {
             db_path: data_dir.join("_europenny").join("europenny.db"),
             data_dir,
-            sheets_dir: "akten".to_string(),
+            folders_problem: None,
+            sheets_dir: names.sheets,
             user_aliases: Vec::new(),
-            inbox_dir: "eingang".to_string(),
+            inbox_dir: names.inbox,
             profile: ToolProfile::Full,
             run_limit: DEFAULT_RUN_LIMIT,
             max_original_mb: europenny_intake::DEFAULT_MAX_ORIGINAL_MB,
             created_now: false,
+        }
+        .with_folders(None, None)
+    }
+
+    /// The folder names decided again with those given on the command line
+    /// ([`europenny_intake::Folders::of`]).
+    pub fn with_folders(mut self, inbox: Option<&str>, sheets: Option<&str>) -> Self {
+        match europenny_intake::Folders::of(&self.data_dir, inbox, sheets) {
+            Ok(f) => {
+                self.folders_problem = None;
+                self.inbox_dir = f.inbox;
+                self.sheets_dir = f.sheets;
+            }
+            Err(e) => self.folders_problem = Some(e.to_string()),
+        }
+        self
+    }
+
+    /// Why no tool can answer from this data folder, if so.
+    pub(crate) fn unusable(&self) -> Option<String> {
+        if self.data_dir.is_dir() {
+            self.folders_problem.clone()
+        } else {
+            Some(no_data_message(&self.data_dir))
         }
     }
 

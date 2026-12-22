@@ -43,8 +43,8 @@ The tool holds no model provider and no key. A scheduled run without a person is
 ## Data folder layout (defaults, configurable)
 ```
 <data>/
-  eingang/                    inbox for photos, PDFs, saved mails
-  <vault>/akten/<id>.md       fact sheets, originals next to them or referenced
+  inbox/                      photos, PDFs, saved mails that wait (older folders: eingang/)
+  <vault>/sheets/<id>.md      (older folders: akten/) fact sheets, originals next to them or referenced
   _europenny/OPEN-ITEMS.md       deadlines and open items across vaults
   _europenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
   _europenny/europenny.toml         configuration
