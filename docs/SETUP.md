@@ -74,7 +74,7 @@ Then restart the chats that are open: they still work with the older version, an
 - **An error at each start of a chat that `europenny` is not found:** the program is not on the PATH Claude Code sees. Run `europenny --version` in a new terminal; when that works, restart Claude Code, else repeat step 1.
 
 ## What is kept from the moment you install it
-From then on, what you type in every Claude Code chat of this Claude Code configuration folder, in every project, is copied into the data folder (`_europenny/sessions/raw/`), secrets you type included, together with a shortened piece of the assistant's text per turn. The copy lets europenny read a chat after Claude Code has deleted its transcript. To keep no copy, add this to `_europenny/europenny.toml` in the data folder (leave what is in the file already); the chats are still registered and read while their transcripts exist:
+From then on, what you type in every Claude Code chat of this Claude Code configuration folder, in every project, is copied into the data folder (`_europenny/sessions/raw/`), secrets you type included, what you paste as well (up to 64 KB per block), together with a shortened piece of the assistant's text per turn. The copy lets europenny read a chat after Claude Code has deleted its transcript. To keep no copy, add this to `_europenny/europenny.toml` in the data folder (leave what is in the file already); the chats are still registered and read while their transcripts exist:
 
 ```toml
 [sessions]

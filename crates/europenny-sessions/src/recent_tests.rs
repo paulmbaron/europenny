@@ -694,13 +694,14 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
         let r = w.find("compare");
         assert_eq!((r.pastes_total, r.pastes[0].chars), (1, 800));
         let text = r.render_text();
-        assert!(text.contains("pasted text, 800 characters, content not kept"));
+        assert!(text.contains("pasted text, 800 characters, at position 2, "));
         let r = w.find("");
         assert!(r.pastes.is_empty() && r.pastes_total == 1);
         assert!(r.render_text().contains("pasted text in 1 more message"));
         sweep(&w.data(), NOW, false).unwrap();
         let raw = std::fs::read_to_string(crate::archive_path(&w.data(), "a")).unwrap();
-        assert!(!raw.contains("PRIVATE") && !raw.contains("OUTPUT"), "{raw}");
+        assert_eq!(raw.matches("PRIVATE PRIVATE").count(), 50, "kept once");
+        assert!(!raw.contains("OUTPUT"), "{raw}");
     }
     let mut r = w.find("lease");
     r.mark_indexed(|p| p == given);
@@ -735,6 +736,7 @@ impl World {
             "pages",
             "folders",
             "until",
+            "pastes",
             "pointers",
             "unresolved",
             "work",
@@ -1147,7 +1149,7 @@ fn a_digest_leaves_the_subagents_to_the_sweep() {
     let cwd = w.path("work");
     w.chat("a", &[typed("Plan it.", "2026-12-20T08:00:00Z", &cwd)]);
     sweep(&w.data(), NOW, false).unwrap();
-    assert!(w.raw("a").contains("\"work\":1"));
+    assert!(w.raw("a").contains("\"work\":2"));
     w.more("a", &typed("Make it.", "2026-12-20T09:00:00Z", &cwd));
     let sub = w.tmp.path().join("client/projects/p/a/subagents");
     std::fs::create_dir_all(&sub).unwrap();

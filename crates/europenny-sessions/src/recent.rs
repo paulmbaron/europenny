@@ -738,7 +738,7 @@ pub struct WorkPlace {
 /// A turn whose message held pasted text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkPaste {
-    /// Its length; the content is not kept.
+    /// Its length; `session_digest` with the position shows the content.
     pub chars: usize,
     #[serde(flatten)]
     pub last: WorkTouch,
@@ -1383,8 +1383,9 @@ impl RecentWork {
         for p in &self.pastes {
             let _ = writeln!(
                 s,
-                "pasted text, {} characters, content not kept, {}",
+                "pasted text, {} characters, at position {}, {}",
                 p.chars,
+                p.last.position.unwrap_or(0),
                 p.last.render(&mut HashSet::new())
             );
         }
