@@ -1,0 +1,79 @@
+# Use europenny with Codex
+
+A decision typed in Claude Code can guide the next Codex chat, and one typed in Codex the next Claude Code chat. A letter filed in one appears on the same subject card in the other. Both use the same local folder; each starts its own copy of the program.
+
+**Before you start: what it keeps.** Once europenny runs on a computer where Codex keeps its chats, what you type in every local Codex chat, in every project, is copied into your europenny folder, passwords and keys included if you type them. It stays on your machine. This needs no setup and happens also when you only installed europenny for Claude Code. To leave Codex out, put this into `_europenny/europenny.toml` in that folder:
+
+```toml
+[sessions]
+leave_out = ["codex"]
+```
+
+`archive = false` in the same place keeps no copy of any chat.
+
+## Connect once
+
+Use local Codex with the [europenny binary](SETUP.md) on your PATH. Skip the Claude Code plugin if you only use Codex.
+
+Choose the folder before running the command. If you already use Claude Code, use the **exact same absolute path** as its plugin's `data_dir`. The example uses `$HOME/papers`. A typo in full mode can create a second, empty record.
+
+For reading and filing, including imports and changes to the record, run this in a terminal or PowerShell:
+
+```sh
+codex mcp add europenny -- europenny mcp serve --data "$HOME/papers" --profile full
+```
+
+For questions only, use this line instead. Read-only mode leaves the folder untouched, so it needs an existing record and collects no chats:
+
+```sh
+codex mcp add europenny -- europenny mcp serve --data "$HOME/papers" --profile read-only
+```
+
+This registers the server for all projects. Both profiles can return private information, including excerpts from chats in the folder. What a tool returns in a conversation goes to that client's model.
+
+Check the registration with `codex mcp get europenny`. If the desktop app cannot find the program, use the absolute path of the executable in place of the second `europenny`. Restart Codex, open a fresh chat and ask for a read:
+
+> Use europenny's overview. Tell me which areas are covered and whether any sources are behind. Change nothing.
+
+If the record looks empty, compare the configured paths before filing anything. Remove a wrong registration with `codex mcp remove europenny`, then add the correct one.
+
+## Teach Codex when to look
+
+The optional [europenny skill](../codex/skills/europenny/SKILL.md) helps Codex find the relevant project, tell a proposal from a decision and check how current the evidence is. The server works without it. Copy the folder `codex/skills/europenny` of this repository into your Codex home under `skills/` (normally `~/.codex/skills/europenny/SKILL.md`), or ask Codex:
+
+> Use $skill-installer to install https://github.com/pmb0ss/europenny/tree/main/codex/skills/europenny
+
+Restart Codex. Try a question about a subject already on file:
+
+> $europenny What did I decide about returning the car early? Check the latest offer against my condition. Cite the decision and the offer, and flag anything still unreviewed.
+
+## How your Codex chats are read
+
+- **Found, not configured.** A sweep looks for `sessions` and `archived_sessions` in the Codex home (`CODEX_HOME`, else `~/.codex`). When they are there it remembers the folder and the time. Codex's own files are only ever read.
+- **When.** Codex runs no europenny hook. A sweep runs beside the server when Codex starts it with the full profile, and with every Claude Code chat if you use the plugin. What you type after that is taken by the next one. `europenny session sweep --data <folder> --report` runs one now.
+- **From when.** What you typed before europenny first found Codex is not read. To have the past read too, name the folder: `roots = ["C:/Users/you/.codex/sessions"]` under `[sessions]`. Naming roots switches the learning of Claude Code's folders off, so name those as well; they are then read whole too.
+- **You are told once**, at the start of a later chat, that Codex chats are copied and how to leave them out.
+- **Only what you typed can be quoted.** It is taken from what Codex marks as user input. The context an editor adds before your request, the quoted question before an answer, and tagged blocks are not your words. Turns an automation started are left out and counted, and so are turns copied from the chat a fork came from. Threads started by a subagent, by `codex exec` or by another program are not read. A long paste is not marked as one by Codex and counts as typed.
+
+## What carries over
+
+| | In Codex |
+|---|---|
+| Look up a project, decision, paper, payment or deadline | Yes. Read again when another client is working on the record. |
+| File a letter, index a document, import a statement | Yes, with the full profile. |
+| What you decide in a Codex chat | Copied by the next sweep; a later session in either client notes it with your exact words (`session_queue`, `session_digest`, `session_note`). Not in the same turn: a Codex chat is not told its own session id. |
+| Files a chat wrote or named in a command, folders, published pages (`recent_work`) | Yes. Not what its subagents wrote. |
+| A brief when a chat starts | In the server's instructions, as the last sweep stored it (full profile). How much of it the model sees is up to Codex; ask for the overview when in doubt. |
+| Registering at the start, before a compaction and at the end | No hooks: sweeps do it. |
+| A chat Codex has compressed (`.jsonl.zst`, after some days) | Read from europenny's copy. One compressed before any sweep saw it cannot be read, and the sweep's report counts it. |
+| Codex in the cloud, or on another computer | No. |
+
+## When Codex changes
+
+The format of Codex's files is internal to it. europenny reads the two shapes found in the public source of openai/codex as of 2026-12-22 (commit `faa74c6`). A file it cannot read is listed as unreadable with the reason; a line of a kind it does not know is counted, and the chat's digest says so.
+
+## Disconnect
+
+Run `codex mcp remove europenny`, and remove the skill's folder from your Codex home if you installed it. Restart Codex. As long as europenny runs for another client, Codex chats are still read: set `leave_out` as above to stop that. The folder with your papers stays; `europenny session forget <session> --data <folder>` deletes the copy of one chat.
+
+See the [Codex MCP guide](https://developers.openai.com/codex/mcp/) and [skills guide](https://developers.openai.com/codex/skills/) for client configuration.

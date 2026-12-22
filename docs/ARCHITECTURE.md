@@ -66,7 +66,7 @@ The tool holds no model provider and no key. A scheduled run without a person is
 | `europenny-cli` | M1 | The `europenny` binary |
 | `europenny-mcp` | M2 | MCP server over facts, subjects, books, intake, index and sessions; the subject card and the bank cross-check; search |
 | `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; an unattended run is a headless session against the unattended profile |
-| `europenny-sessions` | D1 | Register chat sessions (hook spool, sweep), read transcripts line by line, check and store session notes; decisions with quotes, proposals, area logs (`docs/SESSIONS.md`) |
+| `europenny-sessions` | D1 | Register chat sessions (hook spool, sweep, clients without hooks found by the sweep), read the transcripts of each client (Claude Code, Codex) line by line into one form, check and store session notes; decisions with quotes, proposals, area logs (`docs/SESSIONS.md`) |
 
 Not crates: mail connectors (attachments into the inbox, noise sorted out by rule) are not built and are decided when a user needs them. The German pack is not a crate of its own; its vocabulary is `crates/europenny-facts/packs/de.toml`, compiled into `europenny-facts`.
 
