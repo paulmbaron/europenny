@@ -105,6 +105,9 @@ fn a_codex_chat_is_found_archived_and_read_from_when_it_was_found() {
         (rep.found.len(), rep.added, rep.archive.sessions),
         (0, 1, 1)
     );
+    // What its turns worked on is kept from the start: no second reading.
+    assert!(w.entry(THREAD).unwrap().archived_pointers.is_some());
+    assert_eq!((rep.archive.reread, rep.archive.reread_left), (0, 0));
     let d = w.digest(THREAD).unwrap();
     assert_eq!(
         (d.client, d.typed, d.before_boundary),

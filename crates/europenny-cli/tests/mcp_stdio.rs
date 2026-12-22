@@ -696,7 +696,7 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     let (q, err) = s.call(2, "session_queue", json!({}));
     assert!(!err && q.contains(&format!("{ID} (Codex)")), "{q}");
     let (q, _) = s.call(3, "session_queue", json!({"format": "json"}));
-    assert!(q.contains("\"client\": \"codex\""), "{q}");
+    assert!(q.contains(r#""client":"codex""#), "{q}");
     let (w, _) = s.call(4, "recent_work", json!({"query": "advert"}));
     assert!(w.contains("Codex chat 0199"), "{w}");
     end(s);
