@@ -6007,10 +6007,15 @@ bookings = [
                 )
                 .unwrap();
         }
-        assert!(matches!(
-            Store::open(&path),
-            Err(BankError::SchemaTooNew { found: 99, .. })
-        ));
+        let before = std::fs::read(&path).unwrap();
+        let e = Store::open(&path).err().unwrap();
+        assert!(matches!(e, BankError::SchemaTooNew { found: 99, .. }));
+        assert!(
+            e.to_string().starts_with(crate::NEWER_VERSION) && e.to_string().contains("99"),
+            "{e}"
+        );
+        assert!(Store::open_read_only(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
     }
 
     const PENDING: &str =

@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::error::{BankError, Result};
+use crate::error::{BankError, NEWER_VERSION, Result};
 use crate::profile::Profile;
 
 /// The folder of the data folder that europenny owns.
@@ -102,7 +102,22 @@ pub fn named_profile(name: &str, data_dir: Option<&Path>) -> Result<Profile> {
             }
         )));
     }
-    Profile::load(&path)
+    // It was checked when it was stored: what this version does not know
+    // comes from a newer one.
+    Profile::load(&path).map_err(|e| match e {
+        BankError::Profile(why)
+            if why.lines().any(|l| {
+                l.starts_with("unknown field `") || l.starts_with("unknown variant `")
+            }) =>
+        {
+            let short = why.lines().last().unwrap_or_default();
+            BankError::Profile(format!(
+                "{EUROPENNY_DIR}/{PROFILES_DIR}/{name}.toml: {NEWER_VERSION} ({})",
+                short.split(", expected ").next().unwrap_or(short)
+            ))
+        }
+        e => e,
+    })
 }
 
 /// Names of the profiles stored in `data_dir`, sorted. Files whose name is

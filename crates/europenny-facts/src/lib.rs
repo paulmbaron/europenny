@@ -33,6 +33,7 @@ pub mod index;
 pub mod index_card;
 pub mod matching;
 mod model;
+mod newer;
 mod parse;
 mod report;
 pub mod vocab;
@@ -62,6 +63,7 @@ pub use index_card::{
 };
 pub use model::person_aliases;
 pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Scope, Sheet, Status, Value};
+pub use newer::{NEWER_VERSION, is_newer_data, newer_version};
 pub use parse::{
     Location, Parsed, has_control_chars, is_relative_inside, parse_iso_date, parse_sheet,
     split_frontmatter, valid_key,

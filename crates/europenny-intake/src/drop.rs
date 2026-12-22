@@ -766,10 +766,13 @@ pub fn validate_drop(cfg: &IntakeConfig, e: &DropEntry) -> Result<PathBuf, Intak
     if !meta.is_file() || is_link(&mp) || meta.len() > MAX_MARKER_BYTES {
         return Err(no("its .europenny-drop is not a marker europenny wrote"));
     }
-    let m: Marker = std::fs::read_to_string(&mp)
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .ok_or_else(|| no("its .europenny-drop is not a marker europenny wrote"))?;
+    let text = std::fs::read_to_string(&mp).unwrap_or_default();
+    let parsed = serde_json::from_str::<Marker>(&text).map_err(|e| e.to_string());
+    let error = parsed.as_ref().err().map(String::as_str);
+    if let Some(d) = crate::recover::newer_json(&text, "europenny_drop", MARKER_VERSION, error) {
+        return Err(refuse(europenny_facts::newer_version(&shown(&mp), &d)));
+    }
+    let m = parsed.map_err(|_| no("its .europenny-drop is not a marker europenny wrote"))?;
     let data = std::fs::canonicalize(&cfg.data_dir).map_err(io_err(&cfg.data_dir))?;
     if m.europenny_drop != MARKER_VERSION || e.token.is_empty() || m.token != e.token {
         return Err(no("its marker's token does not match the configuration"));

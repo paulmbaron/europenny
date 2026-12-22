@@ -383,6 +383,8 @@ pub struct MarkStart {
     /// What the person is told, at the first registered start of a chat on
     /// a data folder europenny was never on before, and never again.
     pub person: Option<String>,
+    /// False when the transcript was refused: `line` says why.
+    pub registered: bool,
 }
 
 /// [`mark`], with the line a starting session is told and whether the
@@ -402,11 +404,18 @@ pub fn mark_start(
     if !own {
         // The roots: the configured ones, else the ones learned from the
         // hooks, this one included.
-        let roots = match configured_sessions(data_dir) {
-            Err(e) => Err(crate::setup::refusal(
-                &format!("the settings cannot be read ({e})"),
-                "correct [sessions] in _europenny/europenny.toml in the data folder",
-            )),
+        let mut settings = configured_sessions(data_dir);
+        // A key this version does not know does not cost the registration
+        // when the rest of the settings can be used; it is said.
+        let mut unknown = None;
+        if let Err(e) = &settings
+            && let Some(c) = known_settings(data_dir)
+        {
+            unknown = Some(settings_refusal(e));
+            settings = Ok(c);
+        }
+        let roots = match settings {
+            Err(e) => Err(settings_refusal(&e)),
             Ok(c) if !c.roots.is_empty() => {
                 if below_root(&m.transcript, &c.roots) {
                     Ok(c.roots)
@@ -423,6 +432,12 @@ pub fn mark_start(
                 h.roots
             }
         };
+        if let Some(u) = unknown {
+            note = Some(match note {
+                Some(n) => format!("{u}. {n}"),
+                None => u,
+            });
+        }
         match roots {
             Err(why) => m.refused = Some(why),
             Ok(roots) => {
@@ -457,6 +472,7 @@ pub fn mark_start(
         line,
         person,
         made,
+        registered: m.refused.is_none(),
     })
 }
 
@@ -484,9 +500,18 @@ pub fn start_line(m: &SpoolMark, own: bool, note: Option<&str>) -> Option<String
     Some(europenny_facts::one_line(&line))
 }
 
+/// Why `[sessions]` cannot be used, with the fix.
+fn settings_refusal(e: &SessionError) -> String {
+    crate::setup::refusal(
+        &format!("the settings cannot be read ({e})"),
+        "correct [sessions] in _europenny/europenny.toml in the data folder",
+    )
+}
+
 /// The line for a starting session whose registration failed outright
 /// (`why`: the data folder cannot be made or written, or the hook input
-/// is not understood), with the fix; `None` unless the input names the
+/// is not understood), with the fix unless `why` holds it (files of a newer
+/// version); `None` unless the input names the
 /// event `SessionStart`. A pure decision on the bytes.
 pub fn start_refusal(input: &[u8], why: &str, own: bool) -> Option<String> {
     if own {
@@ -505,11 +530,16 @@ pub fn start_refusal(input: &[u8], why: &str, own: bool) -> Option<String> {
     } else {
         "set the data folder of the europenny plugin to a folder that exists, or one whose parent exists, and that can be written"
     };
+    let fix = if why.contains(europenny_facts::NEWER_VERSION) {
+        String::new()
+    } else {
+        format!("; to fix it, {fix}")
+    };
     let who = id.map_or("this chat".to_string(), |i| {
         format!("this chat (session {i})")
     });
     Some(europenny_facts::one_line(&format!(
-        "europenny: {who} is not registered, so what is decided here is not collected: {why}; to fix it, {fix}."
+        "europenny: {who} is not registered, so what is decided here is not collected: {why}{fix}."
     )))
 }
 
@@ -601,7 +631,9 @@ fn queue_path(data_dir: &Path) -> PathBuf {
         .join(QUEUE_NAME)
 }
 
-/// Read the queue; a missing queue is empty.
+/// Read the queue; a missing queue is empty. A line with a field or
+/// a value this version does not know is an error: taken for a damaged one, its chat
+/// would be registered a second time.
 pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
     let mut q = QueueFile::default();
     let Some(text) = read_own_file(&queue_path(data_dir))? else {
@@ -610,6 +642,12 @@ pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         match serde_json::from_str::<QueueEntry>(line) {
             Ok(e) if session_id_problem(&e.session_id).is_none() => q.entries.push(e),
+            Err(e) if europenny_facts::is_newer_data(&e.to_string()) => {
+                return Err(SessionError::refused(europenny_facts::newer_version(
+                    QUEUE_FILE,
+                    &e.to_string(),
+                )));
+            }
             _ => q.bad_lines.push(line.to_string()),
         }
     }
@@ -1611,8 +1649,14 @@ pub(crate) fn typed_after(time: Option<&str>, since: &str) -> bool {
 
 /// Why no boundary can be decided: the reason, and what to do.
 fn undecided(why: &str) -> String {
+    // A newer version's list says what to do itself.
+    let fix = if why.contains(europenny_facts::NEWER_VERSION) {
+        ""
+    } else {
+        ": the next chat's hook learns the transcript root again, or name the transcripts folder in [sessions] roots of _europenny/europenny.toml"
+    };
     format!(
-        "the moment europenny began reading this client's chats cannot be decided ({why}), so nothing of a chat registered since is read until it can: the next chat's hook learns the transcript root again, or name the transcripts folder in [sessions] roots of _europenny/europenny.toml"
+        "the moment europenny began reading this client's chats cannot be decided ({why}), so nothing of a chat registered since is read until it can{fix}"
     )
 }
 
@@ -1756,12 +1800,31 @@ fn configured_sessions(data_dir: &Path) -> Result<SessionsConfig, SessionError> 
         return Ok(SessionsConfig::default());
     };
     let f: File = toml::from_str(&text).map_err(|e| {
+        let why = e.to_string();
+        let older = if europenny_facts::is_newer_data(&why) {
+            "; correct it, or this europenny is older than the setting: say \"update europenny\""
+        } else {
+            ""
+        };
         SessionError::refused(format!(
-            "_europenny/europenny.toml [sessions]: {}",
-            europenny_facts::one_line(e.to_string().trim())
+            "_europenny/europenny.toml [sessions]: {}{older}",
+            europenny_facts::one_line(why.trim())
         ))
     })?;
     Ok(f.sessions.unwrap_or_default())
+}
+
+/// `[sessions]` without the keys this version does not know; `None` when
+/// the rest cannot be used either. Only for registering a chat: what reads
+/// chats waits until the settings are right.
+fn known_settings(data_dir: &Path) -> Option<SessionsConfig> {
+    let path = data_dir.join("_europenny").join("europenny.toml");
+    let mut file: toml::Table = read_own_file(&path).ok()??.parse().ok()?;
+    let toml::Value::Table(mut sessions) = file.remove("sessions")? else {
+        return None;
+    };
+    sessions.retain(|k, _| k == "roots" || k == "archive");
+    sessions.try_into().ok()
 }
 
 /// What a sweep did.

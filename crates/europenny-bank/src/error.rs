@@ -2,6 +2,11 @@
 
 use std::path::PathBuf;
 
+/// What is said of a store or a profile a newer version wrote; the text of
+/// `europenny_facts::NEWER_VERSION`, which this crate does not depend on (a
+/// test of the CLI compares them).
+pub const NEWER_VERSION: &str = "this was written by a newer europenny; restart this chat, and if that does not help say \"update europenny\"";
+
 /// Everything that can go wrong in the bank crate.
 #[derive(Debug, thiserror::Error)]
 pub enum BankError {
@@ -44,7 +49,7 @@ pub enum BankError {
     Store(#[from] rusqlite::Error),
 
     /// The store was written by a newer version of europenny.
-    #[error("store schema version {found} is newer than this build supports ({supported})")]
+    #[error("{said} (store schema version {found}, this program supports {supported})", said = NEWER_VERSION)]
     SchemaTooNew { found: i64, supported: i64 },
 
     /// A write was refused before anything changed; the text says why and

@@ -482,7 +482,7 @@ pub fn read_records(data: &Path) -> Result<Vec<Record>, SessionError> {
     match read_own_file(&decisions_path(data))? {
         None => Ok(Vec::new()),
         Some(t) => parse(&t).map_err(|e| {
-            SessionError::refused(format!(
+            SessionError::not_parsed(DECISIONS_FILE, &e, format!(
                 "{DECISIONS_FILE} does not have the shape europenny writes ({e}); it is not overwritten - undo the hand edit or move the file away"
             ))
         }),
@@ -497,13 +497,14 @@ pub(crate) fn note_path(data: &Path, session: &str) -> std::path::PathBuf {
 }
 
 /// Every block of every note file that still speaks (see
-/// [`current_blocks`]), and how many files could not be read.
-pub(crate) fn read_notes(data: &Path) -> (Vec<SessionNote>, usize) {
+/// [`current_blocks`]), and how many files could not be read. A file a
+/// newer version wrote is an error: a log made without it would lose it.
+pub(crate) fn read_notes(data: &Path) -> Result<(Vec<SessionNote>, usize), SessionError> {
     let dir = data.join("_europenny").join(SESSIONS_DIR).join(NOTES_DIR);
     let mut out = Vec::new();
     let mut bad = 0;
     let Ok(rd) = std::fs::read_dir(&dir) else {
-        return (out, 0);
+        return Ok((out, 0));
     };
     for e in rd.filter_map(Result::ok) {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -516,10 +517,21 @@ pub(crate) fn read_notes(data: &Path) -> (Vec<SessionNote>, usize) {
             .map(|t| parse_note_file(&t))
         {
             Some(Ok(blocks)) => out.extend(current_blocks(blocks)),
+            Some(Err(why)) if europenny_facts::is_newer_data(&why) => {
+                return Err(SessionError::refused(europenny_facts::newer_version(
+                    &note_file(&name),
+                    &why,
+                )));
+            }
             _ => bad += 1,
         }
     }
-    (out, bad)
+    Ok((out, bad))
+}
+
+/// A note file as it is named to the person.
+fn note_file(name: &str) -> String {
+    format!("_europenny/{SESSIONS_DIR}/{NOTES_DIR}/{name}")
 }
 
 /// What changed between the records before and after: states, flags and
@@ -1470,7 +1482,7 @@ pub fn note_session(
     let earlier_blocks = match read_own_file(&note_path(&data, &d.session))? {
         None => Vec::new(),
         Some(text) => parse_note_file(&text).map_err(|e| {
-            SessionError::refused(format!(
+            SessionError::not_parsed(&note_file(&note_name), &e, format!(
                 "_europenny/{SESSIONS_DIR}/{NOTES_DIR}/{note_name} does not have the shape europenny writes ({e}); it is not overwritten - undo the hand edit or move the file away"
             ))
         })?,
@@ -2090,6 +2102,12 @@ pub fn note_session(
     }
     touched.retain(|a| known.contains(a));
 
+    // The area logs are made from every note: one that a newer version wrote
+    // stops this note before anything is written.
+    let (mut notes, unreadable) = read_notes(&data)?;
+    notes.retain(|n| n.session != d.session);
+    notes.extend(current_blocks(blocks.clone()));
+
     let mut stages: Vec<&str> = Vec::new();
     let projects_stage = reg.projects_changed;
     if projects_stage {
@@ -2149,7 +2167,6 @@ pub fn note_session(
     written.push(DECISIONS_FILE.to_string());
     done += 1;
     warnings.extend(journal_changes(&lock, &d.session, &cs));
-    let (notes, unreadable) = read_notes(&data);
     for a in &touched {
         let name = log_file_name(a);
         lock.replace_tool_file(

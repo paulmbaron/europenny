@@ -30,6 +30,7 @@ mod queue;
 mod record;
 mod setup;
 mod transcript;
+mod update;
 
 pub use archive::{
     ARCHIVE_VERSION, ARCHIVED_FROM, Archive, ArchiveLine, ArchiveStep, ArchiveSweep,
@@ -101,6 +102,7 @@ pub use transcript::{
     read_transcript, read_transcript_at, read_transcript_file, read_transcript_file_at,
     read_transcript_file_resumed, read_transcript_resumed, segments_of, sentences,
 };
+pub use update::{UPDATE_REMINDED_PREFIX, UPDATE_TOLD_PREFIX, newer_plugin, tell_update};
 
 #[cfg(test)]
 mod acceptance;

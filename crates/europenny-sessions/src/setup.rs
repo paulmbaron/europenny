@@ -217,11 +217,17 @@ pub fn parse_learned_roots(bytes: &[u8]) -> Result<Vec<LearnedRoot>, String> {
 /// [`parse_learned_roots`], with the history of earlier roots (entries of
 /// it that are not transcript roots are left out of it).
 fn parse_roots_file(bytes: &[u8]) -> Result<RootsFile, String> {
-    let mut f: RootsFile = serde_json::from_slice(bytes)
-        .map_err(|_| format!("{LEARNED_ROOT_FILE} is not a list of transcript roots"))?;
+    let mut f: RootsFile = serde_json::from_slice(bytes).map_err(|e| match e.to_string() {
+        why if europenny_facts::is_newer_data(&why) => {
+            europenny_facts::newer_version(LEARNED_ROOT_FILE, &why)
+        }
+        _ => format!("{LEARNED_ROOT_FILE} is not a list of transcript roots"),
+    })?;
     if f.roots.len() > MAX_LEARNED_ROOTS {
-        return Err(format!(
-            "{LEARNED_ROOT_FILE} names more than {MAX_LEARNED_ROOTS} roots"
+        // This version never writes more.
+        return Err(europenny_facts::newer_version(
+            LEARNED_ROOT_FILE,
+            &format!("more than {MAX_LEARNED_ROOTS} roots"),
         ));
     }
     for l in &f.roots {
@@ -475,6 +481,35 @@ pub struct HookRoots {
     pub note: Option<String>,
 }
 
+/// The roots a chat is registered by when a newer version wrote the list,
+/// which is whole and left as it is: the ones it names (`known`) and the
+/// chat's own. Nothing is learned; the newer version decides from when on
+/// the chat is read. A pure decision.
+fn beside_newer(
+    why: String,
+    known: &[LearnedRoot],
+    transcript: &str,
+    session: &str,
+    fix: &str,
+) -> HookRoots {
+    let mut roots: Vec<String> = known.iter().map(|l| l.root.clone()).collect();
+    if !below_root(transcript, &roots) {
+        match root_of_transcript(transcript, session) {
+            Ok(r) => roots.push(r),
+            Err(e) => {
+                return HookRoots {
+                    roots: Err(refusal(&e, fix)),
+                    note: Some(why),
+                };
+            }
+        }
+    }
+    HookRoots {
+        roots: Ok(roots),
+        note: Some(why),
+    }
+}
+
 /// Learn from a hook when no root is configured: read the learned roots
 /// (a damaged file set aside), drop the ones whose folder is gone, add the
 /// transcript's root when it is new and there is room, and write the list
@@ -493,6 +528,9 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
         Ok(None) => (Ok(RootsFile::default()), Vec::new()),
         Ok(Some(b)) => match parse_roots_file(&b) {
             Ok(f) => (Ok(f), Vec::new()),
+            Err(why) if why.contains(europenny_facts::NEWER_VERSION) => {
+                return beside_newer(why, &salvage_roots(&b), transcript, session, CONFIGURE);
+            }
             Err(why) => (Err(RootsProblem::Damaged(why)), salvage_roots(&b)),
         },
         Err(p) => (Err(p), Vec::new()),

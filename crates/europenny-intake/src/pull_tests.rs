@@ -997,6 +997,15 @@ fn a_pull_needs_the_marker_europenny_wrote() {
     // Not a marker europenny wrote.
     std::fs::write(d.join(DROP_MARKER), b"{}").unwrap();
     refused(&cfg, d, "not a marker europenny wrote");
+    // One a newer version wrote.
+    let text = String::from_utf8(marker.clone()).unwrap();
+    for newer in [
+        text.replacen('{', "{\"later\": 1,", 1),
+        text.replace("\"europenny_drop\": 1", "\"europenny_drop\": 2"),
+    ] {
+        std::fs::write(d.join(DROP_MARKER), newer).unwrap();
+        refused(&cfg, d, europenny_facts::NEWER_VERSION);
+    }
     std::fs::write(d.join(DROP_MARKER), &marker).unwrap();
     // A token that does not match the configuration.
     std::fs::write(

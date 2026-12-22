@@ -186,6 +186,8 @@ struct Names {
     table: Option<FoldersTable>,
     /// What set-up recorded.
     record: Option<Record>,
+    /// The record is a newer version's: it is never written over.
+    newer: bool,
     /// The names; `None` for a new folder, not yet set up.
     known: Option<Folders>,
 }
@@ -202,9 +204,12 @@ impl Names {
         };
         // Then nothing else is needed, not even a record that can be read.
         let both = inbox.is_some() && sheets.is_some();
-        let record = match record(data_dir) {
-            Err(_) if both => None,
-            r => r?,
+        let (record, newer) = match record(data_dir) {
+            Err(e) if both => {
+                let newer = e.to_string().contains(europenny_facts::NEWER_VERSION);
+                (newer.then(|| known_part(data_dir)).flatten(), newer)
+            }
+            r => (r?, false),
         };
         let base = match &record {
             Some(r) => Some(r.names()),
@@ -226,13 +231,16 @@ impl Names {
         Ok(Names {
             table,
             record,
+            newer,
             known,
         })
     }
 
-    /// True when the table names other folders than the record.
+    /// True when the table names other folders than the record, which is
+    /// this version's to write.
     fn behind(&self) -> bool {
-        self.table.is_some()
+        !self.newer
+            && self.table.is_some()
             && self.known.is_some()
             && self.record.as_ref().map(Record::names) != self.known
     }
@@ -260,11 +268,43 @@ fn record(data_dir: &Path) -> Result<Option<Record>, IntakeError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(bad(e.to_string())),
     };
-    let r: Record = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    let r: Record = serde_json::from_str(&text).map_err(|e| match e.to_string() {
+        why if europenny_facts::is_newer_data(&why) => {
+            IntakeError::Refused(vec![europenny_facts::newer_version(
+                &format!("_europenny/{RECORD}"),
+                &why,
+            )])
+        }
+        why => bad(why),
+    })?;
     for n in [&r.inbox, &r.sheets].into_iter().chain(&r.earlier_inboxes) {
         check_vault(n, "").map_err(bad)?;
     }
     Ok(Some(r))
+}
+
+/// The names a newer version's record holds where this version looks for
+/// them, `None` when they are not there: recovery looks into its earlier
+/// inboxes, too.
+fn known_part(data_dir: &Path) -> Option<Record> {
+    #[derive(Deserialize)]
+    struct Known {
+        inbox: String,
+        sheets: String,
+        #[serde(default)]
+        earlier_inboxes: Vec<String>,
+    }
+    let text = std::fs::read_to_string(data_dir.join("_europenny").join(RECORD)).ok()?;
+    let k: Known = serde_json::from_str(&text).ok()?;
+    let named = |n: &String| check_vault(n, "").is_ok();
+    if !(named(&k.inbox) && named(&k.sheets) && k.earlier_inboxes.iter().all(named)) {
+        return None;
+    }
+    Some(Record {
+        inbox: k.inbox,
+        sheets: k.sheets,
+        earlier_inboxes: k.earlier_inboxes,
+    })
 }
 
 /// Write the record for `names`, after the one that stood until now: its
@@ -843,6 +883,49 @@ mod tests {
             std::fs::remove_file(settings_path(&d)).unwrap();
             assert_eq!(names(&d).unwrap().0, "inbox");
         }
+    }
+
+    /// A record of a newer version is never written over. Both names in the
+    /// table are enough to work with; without them it is refused in its own
+    /// words.
+    #[test]
+    fn a_record_of_a_newer_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dir(tmp.path(), "d", &[]);
+        assert!(Folders::set_up_new(&d).unwrap());
+        let path = d.join("_europenny").join(RECORD);
+        let newer = std::fs::read_to_string(&path).unwrap().replacen(
+            '{',
+            "{\"later\": 1, \"earlier_inboxes\": [\"old\"],",
+            1,
+        );
+        std::fs::write(&path, &newer).unwrap();
+        let table = "[folders]\ninbox = \"post\"\nsheets = \"papers\"\n";
+        std::fs::write(settings_path(&d), table).unwrap();
+        assert_eq!(names(&d).unwrap(), ("post".into(), "papers".into()));
+        assert!(!Folders::set_up_new(&d).unwrap());
+        drop(crate::lock::WriteLock::acquire(&d, None).unwrap());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
+        // Recovery still looks where the newer version's inbox was before.
+        let inboxes: Vec<String> = IntakeConfig::new(&d)
+            .everywhere()
+            .into_iter()
+            .map(|c| c.inbox_dir)
+            .collect();
+        for n in ["post", "inbox", "old"] {
+            assert!(inboxes.iter().any(|i| i == n), "{n}: {inboxes:?}");
+        }
+        std::fs::write(settings_path(&d), "[folders]\ninbox = \"post\"\n").unwrap();
+        for e in [
+            names(&d).unwrap_err().to_string(),
+            Folders::set_up_new(&d).unwrap_err().to_string(),
+        ] {
+            assert!(e.contains(europenny_facts::NEWER_VERSION), "{e}");
+            assert!(e.contains(RECORD) && e.contains("`later`"), "{e}");
+            assert!(!e.contains("correct"), "{e}");
+        }
+        drop(crate::lock::WriteLock::acquire(&d, None));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), newer);
     }
 
     /// The person renames in the table, before the first start or later: the
