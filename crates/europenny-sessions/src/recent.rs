@@ -409,11 +409,33 @@ pub(crate) fn chat_work_within(
 
 // ------------------------------------------------------------------ paths
 
+/// The short way of [`normal_path`], for a path with a drive in which only
+/// the slashes may need a change: nearly all that a client names.
+fn plain_path(p: &str) -> Option<String> {
+    let slash = |c: u8| c == b'/' || c == b'\\';
+    let [letter, b':', rest @ ..] = p.as_bytes() else {
+        return None;
+    };
+    let last = rest.last().copied()?;
+    let plain = letter.is_ascii_alphabetic()
+        && rest.iter().all(u8::is_ascii_graphic)
+        && slash(rest[0])
+        && !slash(last)
+        && !rest
+            .windows(2)
+            .any(|w| slash(w[0]) && (slash(w[1]) || w[1] == b'.'));
+    let upper = letter.to_ascii_uppercase() as char;
+    plain.then(|| format!("{upper}{}", p[1..].replace('\\', "/")))
+}
+
 /// A path in one form: forward slashes, no `.` parts or slash at the end,
 /// and Git Bash's `/c/x` as `C:/x` for the letters in `drives`: elsewhere
 /// `/w/x` is a folder like any other. A network path keeps its two slashes.
 /// `None` for a relative one. A pure decision.
 pub fn normal_path(p: &str, drives: &str) -> Option<String> {
+    if let Some(p) = plain_path(p) {
+        return Some(p);
+    }
     let mut s = one_line(p);
     let b = s.as_bytes();
     let drive = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';

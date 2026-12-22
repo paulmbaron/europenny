@@ -15,7 +15,7 @@ use std::path::Path;
 use europenny_bank::Transaction;
 use europenny_sessions::{
     ChatMessage, ChatWork, Disk, FileKind, Origins, Project, Reach, Record, RecordState, Skip,
-    key_of, kind_of, normal_path, parent, traces,
+    Trace, key_of, kind_of, normal_path, parent, traces,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -194,8 +194,8 @@ struct Item<'a> {
     title: Option<String>,
     /// The turns that touched it, by number, and how.
     turns: Vec<(usize, Reach)>,
-    /// Paths of the files in a repository or folder, with the turns.
-    files: Vec<(String, Vec<(usize, Reach)>)>,
+    /// The files in a repository or folder, by their number in the traces.
+    files: Vec<usize>,
     worktree: bool,
     noise: bool,
 }
@@ -219,9 +219,9 @@ impl<'a> Items<'a> {
         i
     }
 
-    /// The item at `path`, made when there is none.
-    fn at(&mut self, path: &str, kind: Kind) -> &mut Item<'a> {
-        let i = match self.at.get(&key_of(path)) {
+    /// The number of the item at `path`, made when there is none.
+    fn at(&mut self, path: &str, key: &str, kind: Kind) -> usize {
+        match self.at.get(key) {
             Some(i) => *i,
             None => {
                 let name = path.rsplit('/').next().unwrap_or(path);
@@ -230,12 +230,11 @@ impl<'a> Items<'a> {
                     path: path.to_string(),
                     ..Item::default()
                 };
-                self.at.insert(key_of(path), self.all.len());
+                self.at.insert(key.to_string(), self.all.len());
                 self.all.push(item);
                 self.all.len() - 1
             }
-        };
-        &mut self.all[i]
+        }
     }
 }
 
@@ -373,32 +372,59 @@ fn recorded<'a>(
     items
 }
 
-/// What the chats touched, and the chats.
-fn worked_on(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk) {
+/// The folder of a file, a folder itself.
+fn folder_of(t: &Trace) -> &str {
+    let above = if t.file { parent(&t.path) } else { None };
+    above.unwrap_or(&t.path)
+}
+
+/// What the chats touched.
+fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, disk: &mut Disk) {
     let data = normal_path(&data.to_string_lossy(), "").map(|d| key_of(&d));
+    let places = traces.iter().filter(|t| !t.path.contains("://"));
+    disk.look_for_repos(places.map(folder_of));
     let papers = items.all.len();
-    for t in traces(&src.turns) {
-        let link = t.path.contains("://");
-        let noise = !link && src.skip.holds(&t.path);
+    items.all.reserve(traces.len());
+    items.at.reserve(traces.len());
+    // Per folder of a file, or folder: its item, whether it lies in a
+    // repository and whether it is noise.
+    let mut places: HashMap<&str, (usize, bool, bool)> = HashMap::new();
+    for (n, t) in traces.iter().enumerate() {
         if let Some(i) = items.at.get(&t.key).copied().filter(|i| *i < papers) {
             items.all[i].turns.extend(&t.turns);
             continue;
         }
-        if link {
-            let page = items.at(&t.path, Kind::Page);
+        if t.path.contains("://") {
+            let i = items.at(&t.path, &t.key, Kind::Page);
+            let page = &mut items.all[i];
             page.doc.name = fold(&format!("{} {}", t.title.as_deref().unwrap_or(""), t.path));
-            page.title = t.title;
+            page.title.clone_from(&t.title);
             page.turns.extend(&t.turns);
             continue;
         }
-        let folder = if t.file { parent(&t.path) } else { None }.unwrap_or(&t.path);
-        // The data folder may be a repository: its folders are areas.
-        let repo = disk
-            .repo_of(folder)
-            .filter(|(root, _)| Some(key_of(root)) != data);
+        let folder = folder_of(t);
+        let (at, in_repo, noise) = *places.entry(folder).or_insert_with(|| {
+            let noise = skip.holds(folder);
+            // The data folder may be a repository: its folders are areas.
+            let repo = disk
+                .repo_of(folder)
+                .filter(|(root, _)| Some(key_of(root)) != data);
+            let in_repo = repo.is_some();
+            let i = match repo {
+                Some((root, worktree)) => {
+                    let i = items.at(&root, &key_of(&root), Kind::Repo);
+                    items.all[i].worktree = worktree;
+                    i
+                }
+                None => items.at(folder, &key_of(folder), Kind::Folder),
+            };
+            items.all[i].noise = noise;
+            (i, in_repo, noise)
+        });
         let kind = kind_of(&t.path);
-        if t.file && (repo.is_none() || kind != FileKind::Other) {
-            let f = items.at(&t.path, Kind::File);
+        if t.file && (!in_repo || kind != FileKind::Other) {
+            let i = items.at(&t.path, &t.key, Kind::File);
+            let f = &mut items.all[i];
             f.noise = noise;
             f.doc.factor = match kind {
                 FileKind::Document => 1.0,
@@ -407,27 +433,15 @@ fn worked_on(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut D
             };
             f.turns.extend(&t.turns);
         }
-        let place = match repo {
-            Some((root, worktree)) => {
-                let r = items.at(&root, Kind::Repo);
-                r.worktree = worktree;
-                r
-            }
-            None => items.at(folder, Kind::Folder),
-        };
-        place.noise = noise;
+        let place = &mut items.all[at];
         place.turns.extend(&t.turns);
         if t.file {
-            let rel = t
-                .path
-                .get(place.path.len()..)
-                .filter(|_| !place.path.is_empty());
-            let rel = rel.map_or(t.path.as_str(), |r| r.trim_start_matches('/'));
             if place.doc.kind == Kind::Repo {
+                let rel = t.path.get(place.path.len()..).unwrap_or(&t.path);
                 place.doc.text.push('\n');
-                place.doc.text.push_str(&fold(rel));
+                place.doc.text.push_str(&fold(rel.trim_start_matches('/')));
             }
-            place.files.push((t.path.clone(), t.turns.clone()));
+            place.files.push(n);
         }
     }
 }
@@ -469,21 +483,21 @@ fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
         if item.turns.is_empty() {
             continue;
         }
-        let mut best: BTreeMap<usize, f64> = BTreeMap::new();
-        let mut made: HashSet<usize> = HashSet::new();
-        for (n, how) in &item.turns {
-            if let Some(m) = said[*n] {
-                let w = best.entry(m).or_default();
-                *w = w.max(weight(*how));
-            }
-            if !matches!(how, Reach::Read | Reach::WorkedIn) {
-                made.insert(chat_of[*n]);
-            }
-        }
+        // Per message the strongest way.
+        let by_way = item.turns.iter();
+        let by_way = by_way.filter_map(|(n, how)| Some((said[*n]?, weight(*how))));
+        let mut best: Vec<(usize, f64)> = by_way.collect();
+        best.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        best.dedup_by_key(|x| x.0);
+        let made = |how: &Reach| !matches!(how, Reach::Read | Reach::WorkedIn);
+        let made = item.turns.iter().filter(|(_, how)| made(how));
+        let mut made: Vec<usize> = made.map(|(n, _)| chat_of[*n]).collect();
+        made.sort_unstable();
+        made.dedup();
         // What many messages touched is about none of them in particular.
         let many = 1.0 + 0.25 * (best.len().max(1) as f64).ln();
         item.doc.beside = best.into_iter().map(|(m, w)| (m, w / many)).collect();
-        item.doc.weak = made.into_iter().collect();
+        item.doc.weak = made;
         let newest = item.turns.iter().filter_map(|(n, _)| when(turns[*n])).max();
         if item.doc.date.is_none() {
             item.doc.date = newest.map(str::to_string);
@@ -505,7 +519,8 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
     let data = src.data;
     let mut booked = Vec::new();
     let mut items = recorded(src, data, &mut booked, src.turns.len());
-    worked_on(&mut items, src, data, disk);
+    let traces = traces(&src.turns);
+    worked_on(&mut items, &traces, &src.skip, data, disk);
     let chat_of = beside(&mut items, &src.turns);
     let typed: Vec<&str> = src
         .turns
@@ -530,6 +545,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
         src,
         asked,
         items: &items.all,
+        traces: &traces,
         docs: &docs,
         origins: Origins::of(src.work.unwrap_or(&none), &src.turns),
         checked: src.facts.map(|f| CheckedValues::new(f)),
@@ -562,6 +578,7 @@ struct Show<'s, 'a> {
     src: &'s Sources<'a>,
     asked: &'s Asked,
     items: &'s [Item<'a>],
+    traces: &'s [Trace],
     docs: &'s [Doc],
     origins: Origins<'s>,
     checked: Option<CheckedValues<'s>>,
@@ -761,7 +778,8 @@ impl Show<'_, '_> {
     /// word asked for, those of the message that matched, the documents.
     fn files(&mut self, item: &Item<'_>, m: &Match, words: &[String]) -> Vec<String> {
         let mut files: Vec<(u8, bool, &str)> = Vec::new();
-        for (path, turns) in &item.files {
+        for t in item.files.iter().filter_map(|n| self.traces.get(*n)) {
+            let (path, turns) = (&t.path, &t.turns);
             let text = fold(path.get(item.path.len()..).unwrap_or(path));
             let low = if words.iter().any(|w| text.contains(w.as_str())) {
                 0
