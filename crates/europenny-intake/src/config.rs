@@ -1249,8 +1249,8 @@ mod tests {
     #[test]
     fn nothing_is_written_before_the_names() {
         let tmp = tempfile::tempdir().unwrap();
-        let d = dir(tmp.path(), "d", &["Eingang"]);
-        std::fs::write(d.join("Eingang/doc.jpg"), "MINE").unwrap();
+        let d = dir(tmp.path(), "d", &["eingang"]);
+        std::fs::write(d.join("eingang/doc.jpg"), "MINE").unwrap();
         let before = crate::testutil::tree_digest_all(&d);
         let cfg = IntakeConfig::new(&d);
         // What stands in its place is not earlier use either.
