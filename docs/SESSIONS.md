@@ -2,6 +2,14 @@
 
 Status: built, 2026-12-18 (milestone D1). The Claude Code plugin with the hooks, the learned transcript roots and the start brief: built 2026-12-21 (`docs/SETUP.md`). The archive of typed messages and its search: built 2026-12-20 (principles 3, 4, 5 and 8). Serves principles 3, 4, 7 and 8 of `docs/VISION.md`. Code: `crates/europenny-sessions`; file formats in `docs/SCHEMA.md`, "Session files".
 
+## Codex turns (optional)
+
+A [local Codex hook](CODEX.md#save-a-decision-during-a-codex-chat) can check decisions without registering a transcript. It receives the current submission on stdin. The command returns a receipt in additional context for eligible turns. It neither opens the transcript path nor writes the message to disk. A signature binds the trimmed text, turn source and submission time. The key stays outside the data folder. The client and hook are trusted inputs, as with a local transcript.
+
+In the full profile only, `session_note` accepts this receipt for 30 minutes with exactly one decision at position 1. The text and quote must both match the entire message. The ordinary rules for areas, topics, repeated notes and later corrections apply. A Codex source has a `codex-` session ID per turn, so two decisions in one long chat can have different IDs. Its source label in the note is `Codex UserPromptSubmit`. There is no transcript to queue, sweep, archive or read back through `session_digest`. Decisions and their notes survive disconnecting the client. The receipt checks the words given to the hook. Identity and intent remain outside that check.
+
+The rest of this guide describes clients that register transcript files.
+
 ## Why
 The tool is only as good as the sessions that keep it current. Upkeep in the same turn stays the rule, but a rule that depends on every session remembering it fails some of the time, and what fails is exactly what file search cannot bring back: what the person decided. A session in which the person said "we will do it next year" and nobody recorded it leaves the next session to raise the question again.
 

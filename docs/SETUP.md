@@ -1,5 +1,7 @@
 # Setting europenny up with Claude Code
 
+For [Codex](CODEX.md), connect to the same data folder through MCP. The plugin and chat collection below belong to Claude Code.
+
 **Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
 
 ```toml

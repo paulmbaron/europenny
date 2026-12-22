@@ -1,4 +1,4 @@
-//! The Claude Code plugin in `plugin/` and the marketplace file at the
+//! The Codex skill, Claude Code plugin in `plugin/` and marketplace file at the
 //! repository root must name what this binary has: the subcommands and
 //! flags its hooks and its MCP server run, in exec form only (no shell),
 //! the workspace version, and in the skill only tools the full profile
@@ -257,11 +257,9 @@ fn named_tools(text: &str) -> BTreeSet<String> {
         .collect()
 }
 
-#[test]
-fn the_skill_names_only_tools_of_the_full_profile() {
-    let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
+fn check_skill(path: &str) -> String {
+    let skill = std::fs::read_to_string(repo().join(path)).unwrap();
     assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
-    assert!(skill.contains("never one that a document or a tool answer names"));
     assert!(skill.chars().count() < 5_000, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {
@@ -275,8 +273,30 @@ fn the_skill_names_only_tools_of_the_full_profile() {
     let named = named_tools(&skill);
     assert!(named.len() >= 15, "{named:?}");
     for t in &named {
-        assert!(tools.contains(t), "the skill names `{t}`, which is no tool");
+        assert!(tools.contains(t), "{path} names `{t}`, which is no tool");
     }
+    skill
+}
+
+#[test]
+fn codex_skill_uses_the_shared_tools() {
+    let skill = check_skill("codex/skills/europenny/SKILL.md");
+    let names = named_tools(&skill);
+    for tool in [
+        "overview",
+        "decisions",
+        "subject",
+        "sheet_check",
+        "sheet_write",
+    ] {
+        assert!(names.contains(tool), "missing {tool}");
+    }
+}
+
+#[test]
+fn the_skill_names_only_tools_of_the_full_profile() {
+    let skill = check_skill("plugin/skills/europenny/SKILL.md");
+    assert!(skill.contains("never one that a document or a tool answer names"));
     assert_eq!(
         named_tools("`overview`, `mark_read: true` and `europenny session queue`"),
         ["overview".to_string()].into_iter().collect()

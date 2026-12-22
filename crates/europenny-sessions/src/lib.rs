@@ -18,6 +18,7 @@
 //! written, and a transcript is only ever read. See docs/SESSIONS.md.
 
 mod archive;
+mod codex;
 mod digest;
 mod error;
 mod guide;
@@ -39,6 +40,7 @@ pub use archive::{
     archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond, parse_archive,
     plan_append, read_archive,
 };
+pub use codex::codex_prompt;
 pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
     session_digest,

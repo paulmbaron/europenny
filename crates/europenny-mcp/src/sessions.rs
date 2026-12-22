@@ -52,8 +52,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
             description: "Store what one read session holds: resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
             input_schema: schema(
                 json!({
-                    "session": {"type": "string", "maxLength": 100, "description": "The session read."},
-                    "stamp": {"type": "string", "maxLength": 80, "description": "The stamp line of the digest you read; a transcript changed since is refused."},
+                    "session": {"type": "string", "maxLength": 100, "description": "The registered session or the current turn's Codex hook session."},
+                    "stamp": {"type": "string", "maxLength": 80, "description": "The digest stamp, or the current Codex hook receipt for one decision at position 1 with text and quote equal to the entire prompt."},
                     "nothing": {"type": "boolean", "description": "The messages this note covers hold nothing durable."},
                     "reread": {"type": "boolean", "description": "Replace the session's whole note (full profile only): covers the transcript again from the first message, marks a record it no longer states (never removes one) and drops the earlier blocks from the area logs. Not for adding a missed decision: a normal note adds a record for an earlier message that has none."},
                     "new_projects": {"type": "array", "maxItems": 20, "items": {
@@ -80,7 +80,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "area": area,
                             "kind": {"type": "string", "enum": ["decision", "fact", "answer"]},
                             "topic": {"type": "string", "maxLength": 60, "description": "A short kebab-case key, stable per matter, for example pension-top-up."},
-                            "text": {"type": "string", "maxLength": 300, "description": "One sentence in the third person: what was decided."},
+                            "text": {"type": "string", "maxLength": 300, "description": "Summarize in the third person. For a Codex hook receipt repeat the exact quote instead."},
                             "quote": {"type": "string", "maxLength": 500, "description": "The person's exact words, from the message at position."},
                             "position": {"type": "integer", "minimum": 1, "description": "The typed message's position in the digest."},
                             "subject": {"type": "string", "maxLength": 120, "description": "For a fact: the subject key of the sheets."},

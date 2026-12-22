@@ -53,6 +53,13 @@ struct Common {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Codex UserPromptSubmit hook. Read JSON on stdin, emit a receipt
+    /// for this turn only. Never writes a prompt or opens a data folder.
+    CodexPrompt {
+        /// Private local 32-byte key shared with the Codex MCP server
+        #[arg(long)]
+        key_file: PathBuf,
+    },
     /// Fold the hooks' registrations into the queue and register transcripts
     /// in the transcript roots (configured, or learned from the hooks and
     /// then only from the time each was learned) that the queue misses or
@@ -485,6 +492,31 @@ fn within(
 
 fn exec(cli: Cli) -> Result<i32> {
     match cli.cmd {
+        Cmd::CodexPrompt { key_file } => {
+            if in_reading_run() || std::io::stdin().is_terminal() {
+                return Ok(0);
+            }
+            let mut input = Vec::new();
+            std::io::stdin()
+                .lock()
+                .take(MAX_HOOK_INPUT as u64 + 1)
+                .read_to_end(&mut input)?;
+            if input.len() <= MAX_HOOK_INPUT
+                && let Some(context) = europenny_sessions::codex_prompt(
+                    &input,
+                    &key_file,
+                    chrono::Utc::now().timestamp_millis(),
+                )?
+            {
+                println!(
+                    "{}",
+                    serde_json::json!({"hookSpecificOutput":{
+                        "hookEventName":"UserPromptSubmit", "additionalContext":context
+                    }})
+                );
+            }
+            Ok(0)
+        }
         Cmd::Sweep {
             common,
             report,

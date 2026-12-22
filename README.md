@@ -2,6 +2,8 @@
 
 europenny is the memory of a personal AI assistant: one person's papers, money and decisions, kept on their own machine, checked, and within reach of every new chat.
 
+Use [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md) or both. Decide in Claude Code what an early return of your car is worth. When the offer arrives, Codex can check it against that decision and file it in the same folder.
+
 A local MCP server and CLI in Rust, with no network access and no model inside. An assistant can remember what the person decided, and then check whether the papers and the bank still bear it out. It does four things:
 
 - **A personal record.** Contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is; bank bookings in a local SQLite store; an index of the person's other files.
@@ -179,6 +181,8 @@ The scope line is the point: a deadline list that does not say what it did not r
 
 ## Quickstart
 
+For **Codex**, install the program in step 1 and follow [Connect Codex](docs/CODEX.md) in place of step 2. If you already have europenny, go straight to that guide. Connecting Codex does not collect its chats.
+
 **What it keeps, before you install.** From the install on, what you type in every Claude Code chat, in every project, is copied into your data folder, passwords and keys included if you type them. It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in the folder for your papers before step 2, with these two lines:
 
 ```toml
@@ -198,7 +202,7 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
 ```
 
-2. The plugin, in a new terminal, with the folder for your papers (a new one is fine):
+2. The Claude Code plugin, in a new terminal, with the folder for your papers (a new one is fine):
 
 ```
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
@@ -216,7 +220,7 @@ Or paste the link of this repository into a Claude Code chat and ask it to insta
 
 `docs/SETUP.md` says what is kept in detail, how to turn the copy off later and how to take the tool out again.
 
-Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
+See [Claude Code setup and the folder layout](docs/SETUP.md) or [Codex setup](docs/CODEX.md). Every command describes itself with `europenny --help` and `europenny <command> --help`. Every reporting command takes `--json`.
 
 ## How it works
 
@@ -232,7 +236,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 - A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
 - A new sheet stays unreviewed until the person approves it.
 - Nothing here shows yet that an assistant advises better with europenny than without. One small comparison on prepared data (15 questions, three runs each) gave 45 of 45 correct answers from the files alone and 44 of 45 through the tool, with one abstention and no wrong answer; the tool used fewer tokens and less time (`docs/EVAL.md`).
-- Recording decisions works from Claude Code only, because a quote is checked against that client's transcript. Any MCP client can read the record.
+- The Claude Code plugin registers chats. The optional [Codex hook](docs/CODEX.md#save-a-decision-during-a-codex-chat) can check one complete message when a decision is made. Connecting over MCP alone does not register chats.
 - The page that distils the record into the person's current self is a design (`docs/PERSONA.md`). Of it only the start brief exists.
 - One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).
 - Reading chats relies on the Claude Code transcript format, which is internal to the client and may change. A transcript the parser cannot read is reported, never skipped silently.

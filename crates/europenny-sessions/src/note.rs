@@ -1355,9 +1355,13 @@ pub fn note_session(
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
+    // The opt-in Codex hook supplies a single checked prompt, never a
+    // transcript root. Check it before touching any queue or taking a lock.
+    let prompt = crate::codex::checked(d, by, now)?;
+    let codex = prompt.is_some();
     // A running session no hook has reported yet is found by its id and
     // registered (under the lock, which is let go again).
-    if queue_view(&data)?.find(&d.session).is_none() {
+    if !codex && queue_view(&data)?.find(&d.session).is_none() {
         register_from_roots(&data, &d.session, now)?
             .ok_or_else(|| not_registered(&d.session, true))?;
         if queue_view(&data)?.find(&d.session).is_none() {
@@ -1370,7 +1374,8 @@ pub fn note_session(
     // The note is bound to the part of the transcript the digest read: the
     // file may have grown since (a running session grows with every tool
     // call), but those bytes must be unchanged. Checked under the lock.
-    let Some((bound, hash)) = parse_stamp(&d.stamp) else {
+    let stamp = prompt.as_ref().map(|t| t.stamp());
+    let Some((bound, hash)) = parse_stamp(stamp.as_deref().unwrap_or(&d.stamp)) else {
         return Err(SessionError::refused(format!(
             "the stamp {} is not one session_digest gives (<bytes>:<hash>); read session_digest again and note from that. {GUIDE_HINT}",
             europenny_facts::one_line(&d.stamp)
@@ -1382,6 +1387,27 @@ pub fn note_session(
     let lock = JournalLock::acquire(&data)?;
     let mut l = load_locked(&lock)?;
     let entry = match l.queue.entries.iter().find(|e| e.session_id == d.session) {
+        Some(_) if codex => {
+            return Err(SessionError::refused(
+                "a registered session already has this Codex turn ID",
+            ));
+        }
+        None if codex => {
+            // A one-message source only exists for this call. Never queue
+            // it for sweeping, archive it or discover other chats from it.
+            let mut one = Vec::new();
+            register(
+                &mut one,
+                &d.session,
+                "Codex UserPromptSubmit",
+                None,
+                None,
+                now,
+                "codex",
+            );
+            one.pop()
+                .ok_or_else(|| SessionError::refused("could not prepare the Codex turn"))?
+        }
         Some(e) if e.state == State::Own => {
             return Err(SessionError::refused(
                 "this is a reading run's own session; it is never noted",
@@ -1412,8 +1438,11 @@ pub fn note_session(
             .and_then(|a| a.as_ref()?.latest()?.reach())
             .map(|(n, _)| n),
     );
-    let (t, st, from_archive, hidden) = read_or_archive(&data, &entry, &marks)?;
-    if t.read_bytes < bound || t.hash_at(bound) != Some(hash.as_str()) {
+    let (t, st, from_archive, hidden) = match prompt {
+        Some(t) => (t, None, None, crate::digest::Hidden::default()),
+        None => read_or_archive(&data, &entry, &marks)?,
+    };
+    if !codex && (t.read_bytes < bound || t.hash_at(bound) != Some(hash.as_str())) {
         return Err(SessionError::refused(format!(
             "the transcript has changed since the digest you read: its first {bound} bytes are not the ones the stamp was taken from (now {} bytes); read session_digest again and note from that",
             t.read_bytes
@@ -1488,6 +1517,16 @@ pub fn note_session(
         })?,
     };
     let mut all = read_records(&data)?;
+    if codex
+        && all.iter().any(|r| {
+            r.session == d.session
+                && (r.topic != d.resolutions[0].topic || r.area != d.resolutions[0].area)
+        })
+    {
+        return Err(SessionError::refused(
+            "this Codex turn already recorded a decision for a different area or topic",
+        ));
+    }
     // In the full profile a note may add a record for an earlier message,
     // inside the part already noted, that has none (a decision an earlier
     // note missed): checked like any other, it leaves every other record,
@@ -2257,8 +2296,10 @@ pub fn note_session(
             e.reason = Some("the reading run's own session".into());
         }
     }
-    warnings.extend(store_locked(&lock, &l).map_err(|e| fail(done, e))?);
-    written.push(QUEUE_FILE.to_string());
+    if !codex {
+        warnings.extend(store_locked(&lock, &l).map_err(|e| fail(done, e))?);
+        written.push(QUEUE_FILE.to_string());
+    }
     let count = |w: &str| cs.iter().filter(|c| c.what == w).count();
     warnings.extend(
         lock.note(
