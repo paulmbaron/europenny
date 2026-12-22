@@ -46,7 +46,7 @@
 //! | `returned_debit` | A direct debit was returned (bank label for a bounced collection); linked to the matching series when there is one | alert | 60 days after the return |
 //! | `missing_payment` | The next expected payment after the latest booking is missing (see above); payments that cannot be checked are named, never counted | alert (user or incoming), warning (creditor) | never (becomes a gap once paid again) |
 //! | `stopped_series` | Two or more payments after the latest booking are missing. User and incoming: says how many are outstanding and their total. Creditor: "has not collected ... since". Says what the absence rests on ("balance-proven" or "exported, not balance-proven") | user and incoming: alert while the last booking is within 3 intervals, then warning; creditor: warning | the later of 120 days and 3 intervals plus grace after the last paid expected date; not returned at all 365 days after that |
-//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty, whoever initiates the payment. When the allocation matched an extra booking to it, the finding is `resolved_by_evidence` naming that booking (info; a warning while current when the allocation is in doubt, see `allocation.rs`) | warning; once 60 days after payments resumed have passed: warning for user and incoming, info for creditor | paid by an extra booking: 60 days after payments resumed. Otherwise never while it is the newest unanswered such gap of its series (it says no catch-up followed); older ones 60 days after payments resumed |
+//! | `missing_payment` (gap) | A slot between the first and the latest booking is empty, whoever initiates the payment. When the allocation matched an extra booking to it, the finding is `resolved_by_evidence` naming that booking (info). When the allocation is in doubt (see `allocation.rs`) it is a warning while current and stays open in the history (info): only an answer or a booking settles it | warning; once 60 days after payments resumed have passed: warning for user and incoming, info for creditor | paid by an extra booking: 60 days after payments resumed. Otherwise never while it is the newest unanswered such gap of its series (it says no catch-up followed); older ones 60 days after payments resumed |
 //! | `duplicate_payment` | A slot holds two or more bookings with equal amounts (within 30 percent for variable series), not counting extras the allocation matched to an empty slot | warning | 60 days after the later booking |
 //! | `stale_account` | An account's data ends more than the interval plus grace of a series on it before the store's newest data, and payments of that series cannot be checked because of it. One per account: "account ...: no bookings since ...; N expected payments cannot be checked: ..." with every counterparty (the first ten, then "and N more") | warning | never; recording the account as closed ends it |
 //! | `amount_change` | A booking differs from the typical amount before it (fixed: any difference; variable: more than 30 percent). Reported once per change; a one-off that the next booking reverses is reported with that note. Two or more changes inside the 90-day window are one finding that lists every move of the amount since the first. Never for a variable series the person pays by own choice (user-initiated) | warning for a higher debit or a lower credit, else info; always info below 2.00; a list takes its highest part | 90 days after the booking |
@@ -57,7 +57,8 @@
 //! A month without a booking inside a running series (a gap) is reported
 //! the same way for transfers the person makes and for debits a creditor
 //! collects. A gap an extra booking paid (the allocation) is settled by that
-//! booking and history 60 days after payments resumed. A gap that nothing
+//! booking and history 60 days after payments resumed; in doubt it is history
+//! then too, but open. A gap that nothing
 //! paid is still open money: a skipped rent or salary may still be owed and
 //! stays a warning; a skipped loan or lease instalment is usually collected
 //! later or was returned and settled another way, so it turns info. Either
@@ -294,7 +295,8 @@ pub struct Finding {
     /// answer to another finding about the same payment said.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub changed: Option<String>,
-    /// The booking that settles it, for `resolved_by_evidence`.
+    /// The extra booking counted for it: the one that settles it, for
+    /// `resolved_by_evidence`; else the one that may.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
     /// What the absence rests on, for missing payments and gaps:
@@ -1204,7 +1206,9 @@ fn gaps(
         let mut f = if let Some(a) = allocated(p) {
             // Paid by an extra booking. That booking may as well have been
             // a double charge, so while current it stays a visible info
-            // line; past its window the evidence settles it.
+            // line; past its window the evidence settles it. An allocation in
+            // doubt is a question: time ends the reminding, not the doubt, so
+            // it goes to the history open.
             let due = if s.within_month {
                 s.slot_month(k).to_string()
             } else {
@@ -1246,7 +1250,7 @@ fn gaps(
                 message,
             )
             .finish();
-            if past_window {
+            if past_window && a.doubt.is_none() {
                 f.state = FindingState::ResolvedByEvidence;
             }
             f.evidence = Some(a.booking.clone());
@@ -2950,10 +2954,10 @@ mod tests {
         assert_eq!(gap.severity, Severity::Info);
     }
 
-    /// The person's answers apply, and past its window the finding is
-    /// settled like the info line.
+    /// The person's answers apply. Past its window time ends the reminding,
+    /// not the doubt: only an allocation without one is settled by it.
     #[test]
-    fn a_doubted_allocation_can_be_answered_and_ends_like_the_info_line() {
+    fn a_doubted_allocation_can_be_answered_and_is_not_settled_by_time() {
         let doubt = two_octobers("Miete Oktober", ON);
         let f = only_one(&rent_answered(&doubt, ON, &[]));
         let answer = |f: &Finding, st| {
@@ -2982,12 +2986,29 @@ mod tests {
         let a = rent_answered(&doubt, ON, &answer(&info, FindingState::Explained));
         assert!(only_one(&a).is_new());
         let late = "2027-04-20";
-        for purpose in ["Miete Oktober", "Miete"] {
-            let f = only_one(&rent_answered(&two_octobers(purpose, late), late, &[]));
-            assert!(f.historic);
-            assert_eq!(f.severity, Severity::Info);
-            assert_eq!(f.state, FindingState::ResolvedByEvidence);
-            assert!(f.evidence.is_some());
+        // The series goes on, or the export ends in December for good.
+        for data in [late, ON] {
+            for (purpose, state) in [
+                ("Miete Oktober", FindingState::Open),
+                ("Miete", FindingState::ResolvedByEvidence),
+            ] {
+                let txns = two_octobers(purpose, data);
+                let gap = |answers: &[Answer]| {
+                    let a = rent_answered(&txns, late, answers);
+                    a.findings.into_iter().find(|x| x.id == f.id).unwrap()
+                };
+                let g = gap(&[]);
+                assert_eq!(g.state, state, "{purpose}, data to {data}");
+                assert!(g.historic && !g.is_new() && !g.is_default_visible());
+                assert_eq!(g.severity, Severity::Info);
+                assert!(g.evidence.is_some());
+                // An answer settles the doubt, whenever it was given.
+                if state == FindingState::Open {
+                    let g = gap(&answer(&f, FindingState::Explained));
+                    assert_eq!(g.state, FindingState::Explained);
+                    assert!(g.historic);
+                }
+            }
         }
     }
 
