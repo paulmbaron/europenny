@@ -199,23 +199,33 @@ pub struct Stat {
 /// else or when it cannot be read.
 pub fn stat(path: &Path) -> Option<Stat> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    (m.is_file() && !m.file_type().is_symlink()).then(|| stat_of(&m))
+    (m.is_file() && !m.file_type().is_symlink()).then(|| stat_at(path, &m))
+}
+
+/// The stat of the transcript at `path` with its metadata read: of a packed
+/// one, what the plain file's was ([`crate::packed`]).
+pub(crate) fn stat_at(path: &Path, m: &std::fs::Metadata) -> Stat {
+    sized(m, crate::packed::content_size(path, m))
 }
 
 /// The stat of metadata already read.
 pub fn stat_of(m: &std::fs::Metadata) -> Stat {
+    sized(m, m.len())
+}
+
+fn sized(m: &std::fs::Metadata, size: u64) -> Stat {
     let t = m.modified().ok();
     let since = t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     Stat {
-        size: m.len(),
+        size,
         modified: t.map(|t| {
             chrono::DateTime::<chrono::Utc>::from(t)
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string()
         }),
         stamp: match since {
-            Some(d) => format!("{}-{}.{:09}", m.len(), d.as_secs(), d.subsec_nanos()),
-            None => format!("{}-0", m.len()),
+            Some(d) => format!("{size}-{}.{:09}", d.as_secs(), d.subsec_nanos()),
+            None => format!("{size}-0"),
         },
     }
 }
@@ -1251,6 +1261,45 @@ fn look_for_unseen(entries: &mut [QueueEntry]) {
     }
 }
 
+/// A transcript its client packed or unpacked since is at its other name.
+/// In memory, and whether one was; a sweep stores it.
+fn follow_packing(entries: &mut [QueueEntry]) -> bool {
+    let mut moved = false;
+    for e in entries {
+        if Client::of(&e.transcript) == Client::Codex
+            && transcript_path_problem(&e.transcript).is_none()
+            && std::fs::symlink_metadata(&e.transcript).is_err()
+        {
+            let other = crate::packed::other_name(&e.transcript);
+            if stat(Path::new(&other)).is_some() {
+                e.transcript = other;
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
+/// True for a chat with user messages of which none could be taken.
+fn none_typed(e: &QueueEntry) -> bool {
+    e.state == State::Unreadable
+        && e.reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::transcript::NONE_TYPED))
+}
+
+/// One line per reason why chats have user messages and none was taken.
+fn none_typed_lines(entries: &[QueueEntry]) -> Vec<String> {
+    let mut by: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for e in entries.iter().filter(|e| none_typed(e)) {
+        *by.entry(e.reason.as_deref().unwrap_or_default())
+            .or_default() += 1;
+    }
+    by.into_iter()
+        .map(|(why, n)| format!("{n} chat(s) are not read: {why}"))
+        .collect()
+}
+
 fn gone_unread(entries: &[QueueEntry]) -> usize {
     entries.iter().filter(|e| gone_before_read(e)).count()
 }
@@ -1405,6 +1454,7 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     let spool = read_spool(data_dir)?;
     let mut entries = q.entries;
     fold(&mut entries, &spool.marks);
+    follow_packing(&mut entries);
     look_for_unseen(&mut entries);
     Ok(QueueView {
         entries,
@@ -1423,6 +1473,8 @@ pub(crate) struct Locked {
     pub consumed: Vec<String>,
     pub bad_spool: Vec<String>,
     pub folded: usize,
+    /// A transcript was found at its other name ([`follow_packing`]).
+    pub packed: bool,
     pub left: usize,
     pub in_progress: usize,
 }
@@ -1436,6 +1488,7 @@ fn load(data: &Path) -> Result<Locked, SessionError> {
     let mut queue = read_queue(data)?;
     let spool = read_spool(data)?;
     let folded = fold(&mut queue.entries, &spool.marks);
+    let packed = follow_packing(&mut queue.entries);
     // A chat's boundary is fixed at the first write after it was
     // registered; one that cannot be decided yet stays open (and unread).
     let cfg = sessions_config(data).map_err(|e| e.to_string());
@@ -1447,6 +1500,7 @@ fn load(data: &Path) -> Result<Locked, SessionError> {
         consumed: spool.marks.into_iter().map(|(n, _)| n).collect(),
         bad_spool: spool.bad,
         folded,
+        packed,
         left: spool.left,
         in_progress: spool.in_progress,
     })
@@ -2015,9 +2069,7 @@ pub struct SweepReport {
     /// Threads the person did not type (a Codex subagent or script): never
     /// read.
     pub not_the_persons: usize,
-    /// Transcripts the client compressed before any sweep saw them, and
-    /// empty ones: they cannot be read.
-    pub compressed: usize,
+    /// Empty transcripts: nothing to read yet.
     pub empty: usize,
     /// Roots that could not be listed, with the reason.
     pub warnings: Vec<String>,
@@ -2089,10 +2141,6 @@ impl SweepReport {
             (
                 self.not_the_persons,
                 "threads the person did not type (a subagent or a script): not read",
-            ),
-            (
-                self.compressed,
-                "transcripts were compressed by the client before a sweep saw them: they cannot be read",
             ),
             (
                 self.empty,
@@ -2293,16 +2341,6 @@ pub fn sweep_with(
         // a chat the hooks registered is always taken.
         let listing = list_root(root, &mut rep);
         rep.skipped_names += listing.skipped_names;
-        rep.compressed += listing
-            .compressed
-            .iter()
-            .filter(|(id, st)| {
-                since
-                    .as_ref()
-                    .is_none_or(|t| after_learned(st.modified.as_deref(), t))
-                    && !l.queue.entries.iter().any(|e| e.session_id == *id)
-            })
-            .count();
         for (id, path, st) in listing.files {
             let client = Client::of(&path.to_string_lossy());
             if cfg.left_out(client) {
@@ -2322,7 +2360,7 @@ pub fn sweep_with(
             rep.listed += 1;
             seen.insert(id.clone());
             let shown = path.to_string_lossy().into_owned();
-            // Moved as it is (Codex: a chat was archived there).
+            // Moved as it is (Codex: a chat was archived there, or packed).
             if let Some(e) = l.queue.entries.iter_mut().find(|e| e.session_id == id)
                 && e.transcript != shown
                 && e.stamp.as_deref() == Some(st.stamp.as_str())
@@ -2381,6 +2419,11 @@ pub fn sweep_with(
         if not_started(e) {
             continue;
         }
+        if none_typed(e) {
+            e.state = State::New;
+            e.reason = None;
+            e.probed = None;
+        }
         let path = Path::new(&e.transcript);
         if !seen.contains(&e.session_id) {
             match std::fs::symlink_metadata(path) {
@@ -2416,7 +2459,7 @@ pub fn sweep_with(
                     continue;
                 }
                 Ok(m) => {
-                    let st = stat_of(&m);
+                    let st = stat_at(path, &m);
                     if matches!(e.state, State::Gone | State::Archived)
                         || e.stamp.as_deref() != Some(st.stamp.as_str())
                     {
@@ -2546,7 +2589,8 @@ pub fn sweep_with(
         .iter()
         .filter(|e| e.state.is_unread() && !not_started(e))
         .count();
-    rep.changed = l.queue.entries != before || !l.consumed.is_empty() || !l.bad_spool.is_empty();
+    rep.changed =
+        l.packed || l.queue.entries != before || !l.consumed.is_empty() || !l.bad_spool.is_empty();
     if let (true, Some(lock)) = (rep.changed, &lock) {
         rep.warnings.extend(store_locked(lock, &l)?);
         let entry = JournalEntry::new("session_sweep", "ok")
@@ -2593,6 +2637,12 @@ pub fn sweep_with(
         &mut rep,
         crate::archive::SWEEP_ARCHIVE_BYTES,
     )?;
+    let last = if dry_run {
+        l.queue.entries
+    } else {
+        read_queue(data_dir)?.entries
+    };
+    rep.warnings.extend(none_typed_lines(&last));
     Ok(rep)
 }
 

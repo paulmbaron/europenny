@@ -297,6 +297,19 @@ pub fn session_digest(
             t.stats.human_unknown_source
         ));
     }
+    if !t.stats.not_typed.is_empty() {
+        let by: Vec<String> = t
+            .stats
+            .not_typed
+            .iter()
+            .map(|(k, n)| format!("{n} by `{k}`"))
+            .collect();
+        notes.push(format!(
+            "user messages the person did not type, as far as {} says what started them: {}; they are not shown and cannot be quoted",
+            Client::of(&e.transcript).label(),
+            by.join(", ")
+        ));
+    }
     if t.stats.foreign_session > 0 {
         notes.push(format!(
             "{} lines belong to another session (their sessionId) and are left out",

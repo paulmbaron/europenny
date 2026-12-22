@@ -829,6 +829,10 @@ pub struct ReadStats {
     /// knows by name (Codex): counted in `skipped` too.
     #[serde(skip_serializing_if = "none")]
     pub unknown_kind: u64,
+    /// Codex: user messages of turns the person did not start, as far as
+    /// the reader knows, by what started them (the client's name for it).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub not_typed: BTreeMap<String, u64>,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
@@ -873,6 +877,14 @@ impl ReadStats {
                 before.without_origin,
             ),
             unknown_kind: f(base.unknown_kind, self.unknown_kind, before.unknown_kind),
+            not_typed: {
+                let mut all = base.not_typed.clone();
+                for (k, n) in &self.not_typed {
+                    let then = before.not_typed.get(k).copied().unwrap_or(0);
+                    *all.entry(k.clone()).or_default() += n.saturating_sub(then);
+                }
+                all
+            },
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
             unfinished_tail: self.unfinished_tail,
@@ -1583,6 +1595,9 @@ pub(crate) fn utc(ts: &str) -> Option<String> {
         })
 }
 
+/// The start of the reason of a chat whose user messages are all not taken.
+pub(crate) const NONE_TYPED: &str = "none of its user messages can be taken as typed by the person";
+
 #[derive(Debug, Default)]
 struct Builder {
     /// Whose lines these are: which reader takes them.
@@ -1997,6 +2012,26 @@ impl Builder {
                 }
             )));
         }
+        if self.client == Some(Client::Codex)
+            && whole
+            && self.candidates.is_empty()
+            && self.stats.user_lines > self.stats.foreign_session
+        {
+            let by: Vec<String> = self
+                .stats
+                .not_typed
+                .keys()
+                .map(|k| format!("`{k}`"))
+                .collect();
+            return Err(TranscriptError::Unreadable(if by.is_empty() {
+                format!("{NONE_TYPED}: their shape is not known; the format may have changed")
+            } else {
+                format!(
+                    "{NONE_TYPED}: Codex says they were started by {}, which this europenny does not know as the person",
+                    by.join(", ")
+                )
+            }));
+        }
         let format = match (&self.resume, &self.tail) {
             (Some(r), _) => r.format,
             (None, Some((f, _))) => *f,
@@ -2235,7 +2270,19 @@ pub(crate) fn read_tail(
     known: (TranscriptFormat, usize),
     deadline: std::time::Instant,
 ) -> Result<Transcript, TranscriptError> {
-    let inner = open_at(path, start)?;
+    let inner: Box<dyn std::io::Read> = if crate::packed::is_packed(path) {
+        let mut inner = Until {
+            inner: crate::packed::open(path)?,
+            deadline,
+        };
+        std::io::copy(
+            &mut std::io::Read::by_ref(&mut inner).take(start),
+            &mut std::io::sink(),
+        )?;
+        Box::new(inner)
+    } else {
+        Box::new(open_at(path, start)?)
+    };
     let from = if start == 0 {
         Begin::Start
     } else {
@@ -2416,7 +2463,7 @@ pub fn read_transcript_file_at(
     }
     read_inner(
         Client::of(&path.to_string_lossy()),
-        std::fs::File::open(path)?,
+        crate::packed::open(path)?,
         limit,
         MAX_LINE_BYTES,
         session,
@@ -2441,7 +2488,7 @@ pub fn read_transcript_file_resumed(
     }
     read_inner(
         Client::of(&path.to_string_lossy()),
-        std::fs::File::open(path)?,
+        crate::packed::open(path)?,
         limit,
         MAX_LINE_BYTES,
         session,
@@ -2476,9 +2523,14 @@ pub fn probe(path: &Path, budget: u64) -> Probe {
             "it is a link or not a regular file; links are not followed".into(),
         );
     }
-    let Ok(f) = std::fs::File::open(path) else {
-        return Probe::Unreadable("it cannot be opened".into());
+    let f = match crate::packed::open(path) {
+        Ok(f) => f,
+        Err(TranscriptError::Unreadable(why)) => return Probe::Unreadable(why),
+        Err(TranscriptError::Io(e)) => {
+            return Probe::Unreadable(format!("it cannot be opened: {e}"));
+        }
     };
+    let size = crate::packed::content_size(path, &meta);
     let mut r = BufReader::with_capacity(64 * 1024, f.take(budget));
     let mut buf = Vec::new();
     let mut b = Builder {
@@ -2504,13 +2556,14 @@ pub fn probe(path: &Path, budget: u64) -> Probe {
                 if let Some(why) = b.codex.not_the_persons.take() {
                     return Probe::NotThePersons(why);
                 }
-                if b.any_user {
+                // Codex: a user message is typed only when its turn says so.
+                if b.any_user && (b.client != Some(Client::Codex) || !b.candidates.is_empty()) {
                     return Probe::Readable;
                 }
             }
         }
     }
-    if read < meta.len().min(budget) || meta.len() > budget {
+    if read < size.min(budget) || size > budget {
         return Probe::Undecided;
     }
     match b.finish() {

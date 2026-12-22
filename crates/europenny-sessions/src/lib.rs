@@ -28,6 +28,7 @@ mod kinds;
 mod names;
 mod note;
 mod notefile;
+mod packed;
 mod pointers;
 mod project;
 mod proof;

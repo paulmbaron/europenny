@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
 use crate::names::{root_problem, session_id_problem};
-use crate::queue::{QueueEntry, SESSIONS_DIR, Stat, below_root, read_own_file, stat_of};
+use crate::queue::{QueueEntry, SESSIONS_DIR, Stat, below_root, read_own_file, stat_at, stat_of};
 
 /// A client whose transcripts europenny reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -94,9 +94,13 @@ fn is_uuid(s: &str) -> bool {
 /// The session id in the name of a Codex transcript,
 /// `rollout-<YYYY-MM-DDThh-mm-ss>-<thread>.jsonl`, or `<thread>_<rollout>`
 /// for a thread that was set back and goes on in a new file: each file is a
-/// session of its own. `None` for any other name. A pure decision.
+/// session of its own. With `.zst` behind it when the client packed it
+/// ([`crate::packed`]): the same session. `None` for any other name. A pure
+/// decision.
 pub fn codex_session(name: &str) -> Option<String> {
     let id = name
+        .strip_suffix(".zst")
+        .unwrap_or(name)
         .strip_prefix("rollout-")?
         .strip_suffix(".jsonl")?
         .split_at_checked(20)
@@ -121,9 +125,6 @@ pub(crate) struct Listing {
     pub files: Vec<(String, PathBuf, Stat)>,
     /// Files whose name is not a session id.
     pub skipped_names: usize,
-    /// Codex transcripts the client compressed (`.jsonl.zst`), by session:
-    /// they cannot be read.
-    pub compressed: Vec<(String, Stat)>,
 }
 
 /// The transcripts below `root`, each client's where it keeps them: for
@@ -160,10 +161,8 @@ pub(crate) fn list_transcripts(root: &Path) -> Option<Listing> {
             }
             if let Some(id) = codex_session(&name) {
                 if depth == 0 || dated {
-                    out.files.push((id, path, stat_of(&m)));
+                    out.files.push((id, path.clone(), stat_at(&path, &m)));
                 }
-            } else if let Some(id) = name.strip_suffix(".zst").and_then(codex_session) {
-                out.compressed.push((id, stat_of(&m)));
             } else if depth == 1
                 && path
                     .extension()
@@ -181,6 +180,14 @@ pub(crate) fn list_transcripts(root: &Path) -> Option<Listing> {
             }
         }
     }
+    // While the client packs or unpacks a file both are there: the plain one
+    // counts, as for the client.
+    let plain: std::collections::HashSet<PathBuf> =
+        out.files.iter().map(|(_, p, _)| p.clone()).collect();
+    out.files.retain(|(_, p, _)| {
+        !crate::packed::is_packed(p)
+            || !plain.contains(Path::new(&crate::packed::other_name(&p.to_string_lossy())))
+    });
     Some(out)
 }
 
@@ -372,7 +379,7 @@ mod tests {
         for other in [
             format!("{A}.jsonl"),
             format!("rollout-{A}.jsonl"),
-            format!("rollout-2026-12-20T09-00-00-{A}.jsonl.zst"),
+            format!("rollout-2026-12-20T09-00-00-{A}.zst"),
             format!("rollout-2026-12-20T09-00-00-{A}_x.jsonl"),
             "rollout-2026-12-20T09-00-0\u{e4}.jsonl".into(),
             "rollout-.jsonl".into(),
@@ -433,12 +440,13 @@ mod tests {
         put("projects/p/Not An Id.jsonl".into());
         let ids = |d: &str| {
             let l = list_transcripts(&r.join(d)).unwrap();
-            let f: Vec<String> = l.files.iter().map(|f| f.0.clone()).collect();
-            (f, l.skipped_names, l.compressed.len())
+            let mut f: Vec<String> = l.files.iter().map(|f| f.0.clone()).collect();
+            f.sort();
+            (f, l.skipped_names)
         };
-        assert_eq!(ids("sessions"), (vec![A.to_string()], 0, 1));
-        assert_eq!(ids("archived_sessions"), (vec![B.to_string()], 0, 0));
-        assert_eq!(ids("projects"), (vec!["s-1".to_string()], 1, 0));
+        assert_eq!(ids("sessions"), (vec![A.to_string(), B.to_string()], 0));
+        assert_eq!(ids("archived_sessions"), (vec![B.to_string()], 0));
+        assert_eq!(ids("projects"), (vec!["s-1".to_string()], 1));
         assert!(list_transcripts(&r.join("none")).is_none());
         let homes = ClientHomes::none().with(Client::Codex, r);
         assert_eq!(homes.present().len(), 1);

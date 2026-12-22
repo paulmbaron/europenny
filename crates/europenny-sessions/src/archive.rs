@@ -35,7 +35,7 @@ use crate::queue::{
     read_own_file, read_queue, sessions_config, stat, store_queue,
 };
 use crate::transcript::{
-    PARSER_VERSION, ReadStats, Resume, Segment, Touched, Transcript, TranscriptError,
+    NONE_TYPED, PARSER_VERSION, ReadStats, Resume, Segment, Touched, Transcript, TranscriptError,
     TranscriptFormat, TypedMessage, parse_stamp, read_transcript_file_at,
     read_transcript_file_resumed,
 };
@@ -1224,9 +1224,19 @@ pub(crate) fn archive_one(
     let t = match read {
         Ok((t, _)) => t,
         Err(err) => {
-            // Looked at: tried again when the transcript changes.
-            e.archived = Some(stamp.clone());
-            e.archived_parser = Some(PARSER_VERSION);
+            if let TranscriptError::Unreadable(r) = &err
+                && r.starts_with(NONE_TYPED)
+                && e.state == State::New
+            {
+                // Said, and looked at again by every sweep: a newer version
+                // may know what started its turns.
+                e.state = State::Unreadable;
+                e.reason = Some(r.clone());
+            } else {
+                // Looked at: tried again when the transcript changes.
+                e.archived = Some(stamp.clone());
+                e.archived_parser = Some(PARSER_VERSION);
+            }
             store_queue(&lock, &q)?;
             return Err(SessionError::Unreadable {
                 session: session.to_string(),
@@ -1326,6 +1336,8 @@ fn sweep_archive_with(
                 }
             }
             Ok(None) => {}
+            // The sweep names all of these in one line.
+            Err(SessionError::Unreadable { reason, .. }) if reason.starts_with(NONE_TYPED) => {}
             Err(e) => a
                 .warnings
                 .push(format!("session {id} was not archived: {e}")),

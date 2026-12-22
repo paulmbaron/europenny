@@ -30,15 +30,14 @@ const QUOTED_QUESTION: &str = "> Re: ";
 /// turn's lines are written anew when the thread is forked.
 const TURN_LAG_SECS: i64 = 30;
 
-/// Whose turn is being read.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+/// Who started the turn being read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 enum Turn {
     #[default]
     Person,
-    /// Copied from another thread.
-    Copied,
-    /// Started by an automation or another machine.
-    Machine,
+    /// Started by an automation, an agent or something the reader does not
+    /// know: by what, as the client names it.
+    Machine(String),
 }
 
 /// Which of the two shapes gives the messages: the first one met. A file
@@ -53,6 +52,8 @@ enum Shape {
 #[derive(Debug, Default)]
 pub(super) struct State {
     turn: Turn,
+    /// The turn was copied from another thread, whoever started it.
+    copied: bool,
     shape: Option<Shape>,
     /// Forked with the older shape, whose copied lines name no thread.
     forked: bool,
@@ -68,6 +69,10 @@ impl State {
         self.cwd = folder;
     }
 }
+
+/// The triggers of a turn the person started: typed in the terminal, put
+/// in its queue, typed in the desktop app or the editor.
+const PERSON: [&str; 3] = ["user", "queue", "composer"];
 
 /// Line types without anything read here.
 const KNOWN_LINES: [&str; 10] = [
@@ -125,6 +130,11 @@ fn text<'a>(v: &'a Value, k: &str) -> Option<&'a str> {
     v.get(k).and_then(Value::as_str)
 }
 
+/// A name the client gives, as it may be shown.
+fn label(s: &str) -> String {
+    europenny_facts::one_line(s).chars().take(40).collect()
+}
+
 /// Why a thread with this `session_meta` is not a chat of the person, or
 /// `None` when it is one: typed in the terminal, the editor or the app. A
 /// source the reader does not know is one only when the client says that a
@@ -133,12 +143,6 @@ pub(super) fn not_the_persons(meta: &Value) -> Option<String> {
     let by = text(meta, "thread_source");
     let source = meta.get("source");
     let named = source.and_then(Value::as_str);
-    let label = |s: &str| {
-        europenny_facts::one_line(s)
-            .chars()
-            .take(40)
-            .collect::<String>()
-    };
     match by {
         None | Some("user" | "tui_side_chat") => {}
         Some(other) => {
@@ -331,7 +335,7 @@ pub(super) fn line(b: &mut Builder, bytes: &[u8]) {
         "session_meta" => meta(b, p, at),
         "turn_context" => {
             b.stats.skipped += 1;
-            if b.codex.turn != Turn::Copied {
+            if !b.codex.copied {
                 let cwd = text(p, "cwd").and_then(plain_path);
                 b.codex.cwd.clone_from(&cwd);
                 here(b, at, cwd);
@@ -340,7 +344,7 @@ pub(super) fn line(b: &mut Builder, bytes: &[u8]) {
         "event_msg" => event(b, p, at),
         _ => {
             b.stats.skipped += 1;
-            if b.codex.turn != Turn::Copied {
+            if !b.codex.copied {
                 call(b, p);
             }
         }
@@ -379,25 +383,36 @@ fn here(b: &mut Builder, at: Option<&str>, cwd: Option<String>) {
     });
 }
 
-/// Whose turn starts here.
-fn turn_starts(b: &Builder, p: &Value, at: Option<&str>) -> Turn {
-    let trigger = p
-        .get("turn_attribution")
-        .and_then(|a| text(a, "turn_trigger"));
+/// True for a turn copied from the thread this one was forked from, in the
+/// older shape, where only the start of the turn tells: one that started
+/// long before its line was written, or does not say when.
+fn copied(b: &Builder, p: &Value, at: Option<&str>) -> bool {
     let started = p.get("started_at").and_then(Value::as_i64);
     let written = at
         .and_then(|t| chrono::DateTime::parse_from_rfc3339(t).ok())
         .map(|t| t.timestamp());
-    // A thread forked in the older shape: only the start of the turn tells
-    // a copied one, and one that does not say is taken for copied.
-    if b.codex.forked
+    b.codex.forked
         && !matches!((started, written), (Some(s), Some(w)) if (w - s).abs() <= TURN_LAG_SECS)
-    {
-        return Turn::Copied;
-    }
-    match trigger {
-        None | Some("user" | "queue") => Turn::Person,
-        Some(_) => Turn::Machine,
+}
+
+/// Who started the turn, by what the client says of its start. A subagent's
+/// turn carries the trigger of the turn that asked for it, so a trigger of
+/// the person's counts only without a parent turn or an agent behind it.
+/// A pure decision on the JSON.
+fn started_by(p: &Value) -> Turn {
+    let by = p.get("turn_attribution");
+    let named = by.and_then(|a| text(a, "turn_trigger"));
+    let from_a_turn = ["parent_turn_id", "initiating_agent_path"]
+        .iter()
+        .any(|k| by.and_then(|a| a.get(*k)).is_some_and(|v| !v.is_null()));
+    match named {
+        n if from_a_turn => Turn::Machine(format!(
+            "{} from another turn",
+            label(n.unwrap_or("no trigger"))
+        )),
+        None => Turn::Person,
+        Some(n) if PERSON.contains(&n) => Turn::Person,
+        Some(n) => Turn::Machine(label(n)),
     }
 }
 
@@ -410,7 +425,8 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
     if matches!(kind, "task_started" | "turn_started") {
         b.stats.skipped += 1;
         // Items name their thread, so a copied one is told by that.
-        b.codex.turn = turn_starts(b, p, at);
+        b.codex.copied = copied(b, p, at);
+        b.codex.turn = started_by(p);
         return;
     }
     if kind == "item_completed" {
@@ -428,15 +444,11 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
             .filter(|n| *n > 0)
             .and_then(chrono::DateTime::from_timestamp_millis)
             .map(|t| t.to_rfc3339());
-        let turn = match b.codex.turn {
-            _ if !ours => Turn::Copied,
-            // Told by the start of a turn alone, against the item's word.
-            Turn::Copied if p.get("thread_id").is_some() => Turn::Person,
-            t => t,
-        };
-        return finished(b, item, done.as_deref().or(at), turn);
+        // An item that names its thread knows better than the turn's start.
+        let copied = !ours || (b.codex.copied && p.get("thread_id").is_none());
+        return finished(b, item, done.as_deref().or(at), copied);
     }
-    let turn = b.codex.turn;
+    let copied = b.codex.copied;
     match kind {
         "user_message" => {
             let words = text(p, "message").map(|t| {
@@ -445,9 +457,9 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
                 s.extend((0..n("images") + n("local_images")).map(|_| Segment::Image));
                 s
             });
-            typed(b, Shape::Events, words, at, turn);
+            typed(b, Shape::Events, words, at, copied);
         }
-        _ if turn == Turn::Copied => b.stats.skipped += 1,
+        _ if copied => b.stats.skipped += 1,
         "agent_message" => said(b, text(p, "message"), at),
         "patch_apply_end" => {
             b.stats.skipped += 1;
@@ -470,15 +482,15 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
 }
 
 /// A finished item.
-fn finished(b: &mut Builder, item: &Value, at: Option<&str>, turn: Turn) {
+fn finished(b: &mut Builder, item: &Value, at: Option<&str>, copied: bool) {
     let Some(kind) = text(item, "type") else {
         b.stats.unparsable += 1;
         return;
     };
     if kind == "UserMessage" {
-        return typed(b, Shape::Items, item_message(item), at, turn);
+        return typed(b, Shape::Items, item_message(item), at, copied);
     }
-    if turn == Turn::Copied {
+    if copied {
         b.stats.skipped += 1;
         return;
     }
@@ -521,11 +533,17 @@ fn finished(b: &mut Builder, item: &Value, at: Option<&str>, turn: Turn) {
 }
 
 /// A message the client marks as user input.
-fn typed(b: &mut Builder, shape: Shape, words: Option<Vec<Segment>>, at: Option<&str>, turn: Turn) {
+fn typed(
+    b: &mut Builder,
+    shape: Shape,
+    words: Option<Vec<Segment>>,
+    at: Option<&str>,
+    copied: bool,
+) {
     b.stats.user_lines += 1;
     b.any_user = true;
     b.any_origin = true;
-    if turn == Turn::Copied {
+    if copied {
         b.stats.foreign_session += 1;
         return;
     }
@@ -533,8 +551,8 @@ fn typed(b: &mut Builder, shape: Shape, words: Option<Vec<Segment>>, at: Option<
         b.stats.without_origin += 1;
         return;
     }
-    if turn == Turn::Machine {
-        b.stats.human_unknown_source += 1;
+    if let Turn::Machine(by) = b.codex.turn.clone() {
+        *b.stats.not_typed.entry(by).or_default() += 1;
         return;
     }
     let Some(words) = words else {
@@ -875,7 +893,103 @@ pub(crate) mod tests {
         ])
         .unwrap();
         assert_eq!(words(&t), ["Stop that."]);
-        assert_eq!(t.stats.human_unknown_source, 1);
+        assert_eq!(t.stats.not_typed["automation_heartbeat_scheduled"], 1);
+    }
+
+    /// The start of a turn as the desktop app writes it.
+    pub(crate) fn desktop_turn(at: &str, trigger: &str, parent: Value, agent: Value) -> String {
+        started(
+            at,
+            json!({"turn_attribution": {"turn_id": "t", "turn_trigger": trigger,
+            "parent_turn_id": parent, "initiating_agent_path": agent, "root_turn_id": "t"}}),
+        )
+    }
+
+    pub(crate) fn desktop_head(at: &str, id: &str) -> String {
+        head(
+            at,
+            id,
+            json!({"source": "vscode", "thread_source": "user",
+            "history_mode": "paginated", "cli_version": "0.178.0"}),
+        )
+    }
+
+    pub(crate) fn desktop_user(at: &str, id: &str, words: &str) -> String {
+        item(
+            at,
+            id,
+            json!({"type": "UserMessage", "id": "u", "client_id": "c-1",
+            "content": [{"type": "text", "text": words},
+                {"type": "local_image", "path": "/w/boat/hull.png"}]}),
+        )
+    }
+
+    #[test]
+    fn the_desktop_apps_composer_is_the_person_only_without_a_parent() {
+        let chat = |turn: String| {
+            read(&[
+                desktop_head(T1, THREAD),
+                turn,
+                desktop_user(T1, THREAD, "Sell the boat."),
+            ])
+        };
+        let null = Value::Null;
+        let t = chat(desktop_turn(T1, "composer", null.clone(), null.clone())).unwrap();
+        assert_eq!(words(&t), ["Sell the boat."]);
+        assert!(t.messages[0].segments.contains(&Segment::Image));
+        assert!(t.stats.not_typed.is_empty());
+        // A subagent's turn, and a trigger not known: none taken, and said.
+        for (turn, by) in [
+            (
+                desktop_turn(T1, "composer", json!("t0"), null.clone()),
+                "composer from another turn",
+            ),
+            (
+                desktop_turn(T1, "composer", null.clone(), json!("/root")),
+                "composer from another turn",
+            ),
+            (
+                desktop_turn(T1, "voice_pad", null.clone(), null.clone()),
+                "`voice_pad`",
+            ),
+        ] {
+            let e = chat(turn).unwrap_err().to_string();
+            assert!(e.contains(NONE_TYPED) && e.contains(by), "{e}");
+        }
+        // A user message of a shape not known, alone: said as well.
+        let e = read(&[
+            desktop_head(T1, THREAD),
+            item(
+                T1,
+                THREAD,
+                json!({"type": "UserMessage", "content": [{"type": "scent"}]}),
+            ),
+        ])
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains(NONE_TYPED) && e.contains("shape"), "{e}");
+    }
+
+    #[test]
+    fn an_automation_stays_one_in_a_fork() {
+        let by = |s: &str, at: i64| json!({"started_at": at, "turn_attribution": {"turn_id": "t", "turn_trigger": s}});
+        let t = read(&[
+            head(T2, THREAD, json!({"forked_from_id": OTHER})),
+            started(T2, by("automation", 1)),
+            item(
+                T2,
+                THREAD,
+                json!({"type": "UserMessage",
+                "content": [{"type": "text", "text": "Check the mail."}]}),
+            ),
+            agent(T2, OTHER, "Old answer."),
+            started(T3, by("user", 1_797_757_320)),
+            user(T3, THREAD, "New words."),
+        ])
+        .unwrap();
+        assert_eq!(words(&t), ["New words."]);
+        assert_eq!(t.stats.not_typed["automation"], 1);
+        assert_eq!(t.messages[0].asked, None);
     }
 
     #[test]

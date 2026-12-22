@@ -5,7 +5,10 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
-use crate::transcript::codex_tests::{THREAD, agent, head, user};
+use crate::packed::tests::pack;
+use crate::transcript::codex_tests::{
+    THREAD, agent, desktop_head, desktop_turn, desktop_user, head, user,
+};
 use crate::*;
 
 const FOUND: &str = "2026-12-20T09:00:00.000Z";
@@ -43,6 +46,17 @@ impl World {
     fn sweep(&self, now: &str) -> SweepReport {
         let homes = ClientHomes::none().with(Client::Codex, &self.codex);
         sweep_with(&self.data, now, false, &homes, &mut || {}).unwrap()
+    }
+
+    /// Pack a transcript as Codex does: the same time, the plain file gone.
+    fn pack(&self, p: &Path) -> PathBuf {
+        let time = std::fs::metadata(p).unwrap().modified().unwrap();
+        let z = PathBuf::from(p.to_string_lossy().into_owned() + ".zst");
+        std::fs::write(&z, pack(&std::fs::read(p).unwrap())).unwrap();
+        let f = std::fs::File::options().write(true).open(&z).unwrap();
+        f.set_modified(time).unwrap();
+        std::fs::remove_file(p).unwrap();
+        z
     }
 
     fn settings(&self, text: &str) {
@@ -148,7 +162,7 @@ fn a_codex_chat_is_found_archived_and_read_from_when_it_was_found() {
 }
 
 #[test]
-fn a_chat_codex_moves_or_compresses_is_not_lost() {
+fn a_chat_codex_moves_or_packs_stays_the_same_chat() {
     let w = World::new();
     w.sweep(FOUND);
     let p = w.put(THREAD, &chat(THREAD));
@@ -161,18 +175,135 @@ fn a_chat_codex_moves_or_compresses_is_not_lost() {
     let rep = w.sweep(LATER);
     assert_eq!((rep.added, rep.gone), (0, 0));
     assert_eq!(w.entry(THREAD).unwrap().transcript, moved.to_string_lossy());
-    // Compressed: the plain file is gone, the archive answers.
-    std::fs::rename(&moved, away.join(World::name(THREAD) + ".zst")).unwrap();
+    // Packed: the same chat, with nothing new to do.
+    let before = w.entry(THREAD).unwrap();
+    let kept = std::fs::read(archive_path(&w.data, THREAD)).unwrap();
+    let packed = w.pack(&moved);
+    // Before the next sweep the queue names the old file.
+    let d = w.digest(THREAD).unwrap();
+    assert_eq!((d.typed, d.from_archive.is_none()), (1, true));
     let rep = w.sweep(LATER);
-    assert_eq!(rep.compressed, 0);
-    assert_eq!(w.entry(THREAD).unwrap().state, State::Archived);
-    assert_eq!(w.digest(THREAD).unwrap().typed, 1);
-    // One never seen before is said.
-    let other = "0199a1b2-0000-7000-8000-0000000000bb";
-    let z = away.join(World::name(other) + ".zst");
-    std::fs::write(&z, "x").unwrap();
-    set_time(&z, "2026-12-20T10:00:00Z");
-    assert_eq!(w.sweep(LATER).compressed, 1);
+    assert_eq!(
+        (rep.added, rep.back_to_new, rep.archive.sessions),
+        (0, 0, 0)
+    );
+    let e = w.entry(THREAD).unwrap();
+    assert_eq!(e.transcript, packed.to_string_lossy());
+    assert_eq!((&e.stamp, &e.state), (&before.stamp, &before.state));
+    assert_eq!(std::fs::read(archive_path(&w.data, THREAD)).unwrap(), kept);
+    assert_eq!(w.digest(THREAD).unwrap().stamp, d.stamp);
+    // The client unpacks it and goes on: the archive goes on too.
+    let mut more = chat(THREAD);
+    more.push(user("2026-12-20T11:00:00.000Z", THREAD, "Not under 4000."));
+    std::fs::remove_file(&packed).unwrap();
+    std::fs::write(&moved, more.join("\n") + "\n").unwrap();
+    let rep = w.sweep(LATER);
+    assert_eq!((rep.archive.messages, rep.archive.stretches), (1, 0));
+    // And packed with what was typed since the last sweep.
+    more.push(user("2026-12-20T11:30:00.000Z", THREAD, "Cash only."));
+    std::fs::write(&moved, more.join("\n") + "\n").unwrap();
+    w.pack(&moved);
+    let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
+    assert!(work.turns.iter().any(|m| m.text == "Cash only."));
+    let rep = w.sweep(LATER);
+    assert_eq!((rep.archive.messages, rep.archive.stretches), (1, 0));
+}
+
+#[test]
+fn a_chat_first_seen_packed_is_read_by_the_same_boundary() {
+    let old = "0199a1b2-0000-7000-8000-0000000000bb";
+    let put = |w: &World| {
+        for (id, t) in [
+            (THREAD, "2026-12-20T10:00:05Z"),
+            (old, "2026-12-19T10:00:00Z"),
+        ] {
+            let p = w.put(id, &chat(id));
+            set_time(&p, t);
+            w.pack(&p);
+        }
+    };
+    let w = World::new();
+    w.sweep(FOUND);
+    put(&w);
+    let rep = w.sweep(LATER);
+    assert_eq!(
+        (rep.added, rep.before_learned, rep.archive.messages),
+        (1, 1, 1)
+    );
+    let d = w.digest(THREAD).unwrap();
+    assert_eq!((d.typed, d.before_boundary), (1, 1));
+    // Its folder named: whole.
+    let w = World::new();
+    put(&w);
+    let root = w
+        .codex
+        .join("sessions")
+        .to_string_lossy()
+        .replace('\\', "/");
+    w.settings(&format!("[sessions]\nroots = [\"{root}\"]\n"));
+    assert_eq!(w.sweep(FOUND).added, 2);
+    assert_eq!(w.digest(old).unwrap().typed, 2);
+    // Both forms there: one chat, the plain file.
+    let p = w.codex.join("sessions/2026/12/20").join(World::name(old));
+    std::fs::write(&p, chat(old).join("\n") + "\n").unwrap();
+    assert_eq!(w.sweep(LATER).listed, 2);
+    assert_eq!(Path::new(&w.entry(old).unwrap().transcript), p);
+    // One that cannot be unpacked is said.
+    let bad = "0199a1b2-0000-7000-8000-0000000000cc";
+    let z = PathBuf::from(w.put(bad, &[]).to_string_lossy().into_owned() + ".zst");
+    std::fs::write(&z, "nothing packed").unwrap();
+    std::fs::remove_file(z.with_extension("")).unwrap();
+    assert_eq!(w.sweep(LATER).unreadable, 1);
+    assert!(w.entry(bad).unwrap().reason.unwrap().contains("unpacked"));
+}
+
+#[test]
+fn a_chat_of_which_nothing_is_taken_is_loud_until_it_is_understood() {
+    let w = World::new();
+    w.sweep(FOUND);
+    let lines = |trigger: &str| {
+        let at = "2026-12-20T10:00:00.000Z";
+        vec![
+            desktop_head(at, THREAD),
+            desktop_turn(at, trigger, json!(null), json!(null)),
+            desktop_user(at, THREAD, "Sell the boat."),
+        ]
+    };
+    w.put(THREAD, &lines("voice_pad"));
+    for _ in 0..2 {
+        let rep = w.sweep(LATER);
+        assert_eq!((rep.unreadable, rep.archive.sessions), (1, 0));
+        assert!(
+            rep.render_text().contains("`voice_pad`"),
+            "{}",
+            rep.render_text()
+        );
+        assert!(
+            w.entry(THREAD)
+                .unwrap()
+                .reason
+                .unwrap()
+                .contains("`voice_pad`")
+        );
+        assert!(!archive_path(&w.data, THREAD).exists());
+    }
+    let e = w.digest(THREAD).unwrap_err().to_string();
+    assert!(e.contains("`voice_pad`"), "{e}");
+    // Understood now (as by a newer version): read by the next sweep.
+    w.put(THREAD, &lines("composer"));
+    let rep = w.sweep(LATER);
+    assert_eq!((rep.unreadable, rep.archive.messages), (0, 1));
+    // One turn of several: read, and the digest names the others.
+    let mut more = lines("composer");
+    more.extend(lines("voice_pad").split_off(1));
+    w.put(THREAD, &more);
+    let d = w.digest(THREAD).unwrap();
+    assert_eq!(d.typed, 1);
+    assert!(
+        d.render_text().contains("1 by `voice_pad`"),
+        "{}",
+        d.render_text()
+    );
 }
 
 #[test]
