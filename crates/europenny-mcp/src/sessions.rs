@@ -5,8 +5,8 @@
 use std::fmt::Write as _;
 
 use europenny_sessions::{
-    By, Client, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest,
-    RecentWork, ResolutionDraft, SetAction, Skip, archived_work, confirm, coverage,
+    By, Client, DISK_TIME, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet,
+    RecentRequest, RecentWork, ResolutionDraft, SetAction, Skip, archived_work, confirm, coverage,
     decision_summary, list_decisions_cached, list_projects, normal_path, note_session,
     project_card_cached, queue_view, recent_work, session_digest, session_guide, sessions_config,
     set_project,
@@ -18,6 +18,13 @@ use crate::context::{Ctx, ToolProfile};
 use crate::text::one_line;
 use crate::tools::{Format, MAX_ARG_CHARS, ToolDef, format_of, schema, to_json};
 
+/// How long an answer waits for the disk: in tests so long that no load of
+/// the machine shows.
+const DISK: std::time::Duration = if cfg!(test) {
+    std::time::Duration::from_secs(120)
+} else {
+    DISK_TIME
+};
 /// Most sessions `session_queue` lists by default.
 const DEFAULT_QUEUE_LIMIT: usize = 30;
 /// Most sessions `session_queue` lists at all.
@@ -240,6 +247,7 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
             limit,
             by_path_only: false,
         },
+        DISK,
     );
     // Which documents a later reading into the index would start from.
     let view = crate::index::index_view(ctx);
@@ -796,7 +804,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
                     by_path_only: true,
                     ..RecentRequest::default()
                 };
-                work = recent_work(&turns, &Skip::here(&turns.client), &req);
+                work = recent_work(&turns, &Skip::here(&turns.client), &req, DISK);
                 if !work.not_covered.is_empty() {
                     missing.push(format!(
                         "what chats worked on: {}",
@@ -818,7 +826,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         missing.push("chats: not archived ([sessions] archive = false)".to_string());
     }
     if let Ok(v) = queue {
-        if !v.entries.is_empty() {
+        if work.places_total == 0 && !v.entries.is_empty() {
             missing.push("files of chats since the last sweep: ask recent_work".to_string());
         }
         let roots = sessions_config(data).map_or(0, |c| c.all_roots().len());
@@ -1043,6 +1051,7 @@ mod tests {
             r.text
         );
         assert!(r.text.contains(&format!("where: {folder}")), "{}", r.text);
+        assert!(!r.text.contains("ask recent_work"), "{}", r.text);
         let r = call(
             &s,
             "search",
