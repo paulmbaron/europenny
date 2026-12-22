@@ -779,9 +779,9 @@ fn one_deadline_is_one_line_and_a_filed_entry_falls_silent() {
     sheet(
         "wohnen",
         "2026-12-01-x-service",
-        "deadlines:\n  - {date: 2027-03-01, what: Service is due}\n",
+        "deadlines:\n  - {date: 2027-03-01, what: 'Due: service'}\n",
     );
-    let line = "2027-03-01 in 87d [lease-4711] Service is due (sheet 2026-12-01-x-service; also in auto/CAR-LEDGER.md)";
+    let line = "2027-03-01 in 87d [lease-4711] Due: service - Book the workshop (sheet 2026-12-01-x-service; also in auto/CAR-LEDGER.md)";
     for area in ["wohnen", "auto"] {
         let text = list(area);
         assert!(text.contains(line), "{area}: {text}");
@@ -798,7 +798,9 @@ fn one_deadline_is_one_line_and_a_filed_entry_falls_silent() {
     sheet(
         "auto",
         "2026-12-01-x-ledger",
-        &format!("originals:\n  - {{file: {copy}, sha256: {sha}}}\n"),
+        &format!(
+            "originals:\n  - {{file: {copy}, sha256: {sha}}}\nfacts:\n  - {{key: monthly_rate, value: 640, unit: EUR, level: user}}\n  - {{key: odometer, value: 23400, unit: km, level: user}}\ndeadlines:\n  - {{date: 2027-03-01, what: Workshop for the service}}\n"
+        ),
     );
     assert!(!list("auto").contains("CAR-LEDGER"), "{}", list("auto"));
     let text = call(&e, "subject", json!({"subject": "lease-4711"}));
@@ -836,7 +838,7 @@ fn a_key_is_answered_alone_and_whole() {
     assert_eq!(v["card"]["facts"].as_array().unwrap().len(), 1, "{v}");
     let text = ask("colour", "text");
     assert!(
-        text.contains("\nkeys on file: down_payment, end_date, "),
+        text.contains("\nkeys on file: monthly_rate, end_date, "),
         "{text}"
     );
 }
@@ -857,4 +859,253 @@ fn a_named_period_is_no_difference_another_period_is() {
             "{unit}: {text}"
         );
     }
+}
+
+/// Facts as lines of a header; a quarter have a long note.
+fn fact_lines(facts: &[(String, String, &str)]) -> String {
+    let note = "Page 3, table \\\"Vertragsdaten\\\", printed beside the address of the dealer";
+    let line = |(i, (key, value, unit)): (usize, &(String, String, &str))| {
+        let unit = if unit.is_empty() {
+            String::new()
+        } else {
+            format!(", unit: {unit}")
+        };
+        let note = if i % 4 == 0 {
+            format!(", note: \"{note}\"")
+        } else {
+            String::new()
+        };
+        format!("  - {{key: {key}, value: \"{value}\"{unit}, level: document{note}}}\n")
+            .replace(&format!("\"{value}\""), &bare(value))
+    };
+    facts.iter().enumerate().map(line).collect()
+}
+
+/// Numbers and dates without quotes, text with.
+fn bare(value: &str) -> String {
+    if value.starts_with(|c: char| c.is_ascii_digit()) && !value.contains(' ') {
+        value.to_string()
+    } else {
+        format!("\"{value}\"")
+    }
+}
+
+/// A lease as real records look, all of it synthetic: three sheets with 66
+/// facts under near names of the standard keys, six long refs, thirteen
+/// index entries with 23 facts, files nobody read, two bank series.
+fn full_lease() -> Env {
+    let e = crate::context::testutil::env_without_bank();
+    let data = e.settings.data_dir.clone();
+    std::fs::remove_dir_all(&data).unwrap();
+    std::fs::create_dir_all(data.join("auto/akten")).unwrap();
+    let own = |facts: &[(&str, &str, &'static str)], fill: usize, name: &str| {
+        let mut out: Vec<(String, String, &'static str)> = facts
+            .iter()
+            .map(|(k, v, u)| (k.to_string(), v.to_string(), *u))
+            .collect();
+        for i in 0..fill {
+            out.push((format!("{name}_{i:02}"), format!("{}.50", 20 + i), "EUR"));
+        }
+        out
+    };
+    let contract = own(
+        &[
+            ("administration_fee", "95.00", "EUR"),
+            ("delivery_place", "Beispielhalle 4, Musterstadt", ""),
+            ("extra_km_fee", "0.12", "EUR"),
+            ("final_payment_agreed", "none", ""),
+            ("finance_rate_net", "312.10", "EUR/month"),
+            ("first_debit_date", "2026-04-15", ""),
+            ("lease_end_date", "2029-03-14", ""),
+            ("lease_start_date", "2026-03-15", ""),
+            ("list_price_gross", "58200.00", "EUR"),
+            ("mileage_per_year", "15000", "km"),
+            ("missing_km_refund", "0.07", "EUR"),
+            ("monthly_rate_gross", "449.80", "EUR/month"),
+            ("monthly_rate_net", "377.98", "EUR/month"),
+            ("service_rate_net", "41.20", "EUR/month"),
+            ("term_months", "36", "months"),
+            ("tyre_rate_net", "24.68", "EUR/month"),
+            ("vehicle_model", "Q 510 Kombi", ""),
+        ],
+        11,
+        "small_print_amount",
+    );
+    let handover = own(
+        &[
+            ("handover_date", "2026-03-15", ""),
+            ("mileage_at_handover", "12", "km"),
+            ("keys_handed_over", "2", ""),
+        ],
+        17,
+        "handover_position",
+    );
+    let letter = own(
+        &[("insurance_minimum_cover", "100000000", "EUR")],
+        17,
+        "letter_position",
+    );
+    assert_eq!(contract.len() + handover.len() + letter.len(), 66);
+    let refs = "refs:\n  application_reference: ANTRAG-2026-000482-BEISPIEL\n  contract_number: LV-2026-00048213-MUSTER\n  customer_number: KD-900817264-BEISPIEL\n  dealer_order_number: BESTELLUNG-55-004711\n  mandate_reference: MANDAT-LV-2026-00048213-01\n  vehicle_identification_number: XXX0000000SYNTH01\n";
+    let full = "read: {extent: full, deadlines: checked}\n";
+    let part = "read: {extent: partial, parts: \"pages 1 to 3 of 9, not the annexes\", deadlines: not_checked}\n";
+    for (id, refs, read, facts, due) in [
+        (
+            "2026-02-10-beispiel-leasing-gesellschaft-vertrag",
+            refs,
+            part,
+            &contract,
+            "deadlines:\n  - {date: 2028-12-14, what: Tell the lessor whether the car is bought or returned, action: Write to the lessor}\n",
+        ),
+        (
+            "2026-03-15-beispiel-autohaus-uebergabeprotokoll",
+            "",
+            full,
+            &handover,
+            "deadlines:\n  - {date: 2027-03-15, what: First service due, action: Book the workshop}\n",
+        ),
+        (
+            "2026-04-02-beispiel-leasing-gesellschaft-begruessung",
+            "",
+            part,
+            &letter,
+            "",
+        ),
+    ] {
+        let text = format!(
+            "---\nid: {id}\ntitle: Lease paper\nvault: auto\ntype: letter\nsubject: lease-0815\nsubject_type: lease\ncounterparty: Beispiel Leasing Gesellschaft mbH\ndoc_date: {}\nsource: mail:synthetic\n{refs}{read}status: open\nreviewed: false\nfacts:\n{}{due}---\nSynthetic.\n",
+            &id[..10],
+            fact_lines(facts)
+        );
+        std::fs::write(data.join(format!("auto/akten/{id}.md")), text).unwrap();
+    }
+    let mut fact = 0;
+    for i in 0..13 {
+        let path = format!(
+            "auto/notizen/2026-{:02}-notiz-zum-leasing-{i:02}.md",
+            i % 9 + 1
+        );
+        std::fs::create_dir_all(data.join("auto/notizen")).unwrap();
+        std::fs::write(data.join(&path), format!("synthetic note {i}\n")).unwrap();
+        // The last two name the subject and state nothing.
+        let mut facts = String::new();
+        for _ in 0..if i < 10 { 2 } else { 3 * usize::from(i == 10) } {
+            facts.push_str(&format!(
+                "  - {{key: noted_detail_{fact:02}, value: \"as told by the dealer, version {fact}\", level: user, subject: lease-0815, where: Notes}}\n"
+            ));
+            fact += 1;
+        }
+        let facts = if facts.is_empty() {
+            String::new()
+        } else {
+            format!("facts:\n{facts}")
+        };
+        let entry = format!(
+            "---\npath: {path}\nread: {{extent: partial, parts: \"the first page\", deadlines: not_checked}}\nkind: note\ntitle: Note {i}\nsummary: A synthetic note on the lease and what the dealer said about it.\nsubjects: [lease-0815]\n{facts}---\n"
+        );
+        call(&e, "index_write", json!({"draft": stamped(&e, &entry)}));
+    }
+    assert_eq!(fact, 23);
+    for i in 0..7 {
+        std::fs::write(data.join(format!("auto/scan-{i}.txt")), format!("scan {i}")).unwrap();
+    }
+    let profile = europenny_bank::Profile::from_toml_str(
+        "name = \"beispielbank\"\ndelimiter = \";\"\ndate_format = \"yyyy-mm-dd\"\ncurrency = \"EUR\"\n[amount]\ndecimal_separator = \",\"\n[columns]\nbooking_date = \"Buchung\"\namount = \"Betrag\"\npayee = \"Name\"\npurpose = \"Zweck\"\nkind = \"Art\"\naccount_id = \"Konto\"\n[kinds]\n\"Lastschrift\" = \"direct_debit\"\n",
+    )
+    .unwrap();
+    let mut csv = String::from("Buchung;Betrag;Name;Zweck;Art;Konto\n");
+    for month in 4..=11 {
+        csv.push_str(&format!(
+            "2026-{month:02}-15;-449,80;Beispiel Leasing Gesellschaft mbH;Rate LV-2026-00048213-MUSTER;Lastschrift;DE00100000000000000022\n"
+        ));
+    }
+    let rows = europenny_bank::parse_csv(csv.as_bytes(), &profile).unwrap();
+    std::fs::create_dir_all(e.settings.db_path.parent().unwrap()).unwrap();
+    europenny_bank::Store::open(&e.settings.db_path)
+        .unwrap()
+        .import(&rows, "lease.csv", "2026-12-04T07:00:00Z")
+        .unwrap();
+    e
+}
+
+/// Whatever stands around them, the facts a person asks first are on the
+/// card.
+#[test]
+fn the_first_facts_are_certain_of_their_room() {
+    let e = full_lease();
+    let text = call(&e, "subject", json!({"subject": "lease-0815"}));
+    eprintln!("{} characters:\n{text}", text.chars().count());
+    for line in [
+        "  monthly_rate_gross = 449.80 EUR/month\n",
+        "  monthly_rate_net = 377.98 EUR/month\n",
+        "  mileage_per_year = 15000 km\n",
+        "  term_months = 36 months\n",
+        "  end_date = 2029-03-14\n",
+        "  first_instalment_date = 2026-04-15\n",
+        "  excess_km_charge = 0.12 EUR",
+        "agrees: monthly_rate_gross = booked 449.80 EUR",
+        "2027-03-15 in 101d: First service due",
+        "2028-12-14 in ",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let facts = text
+        .lines()
+        .filter(|l| l.starts_with("  ") && l.contains(" = "));
+    assert!(facts.count() >= 12, "{text}");
+    let at = |s: &str| text.find(s).unwrap();
+    assert!(at("monthly_rate_gross =") < at("monthly_rate_net ="));
+    let card = &text[..at("\nscope: ")];
+    assert!(card.chars().count() <= crate::card::CARD_BUDGET, "{text}");
+    // Two refs, few names, counts instead of file names.
+    let head = text.lines().next().unwrap();
+    assert!(
+        head.contains("contract_number=LV-2026-00048213-MUSTER"),
+        "{head}"
+    );
+    assert!(head.ends_with(" and 4 more"), "{head}");
+    for l in text.lines().filter(|l| l.contains("ask with key: ")) {
+        assert!(
+            l.split(": ").nth(1).unwrap().split(", ").count() <= 10,
+            "{l}"
+        );
+    }
+    let scope = text.lines().find(|l| l.starts_with("scope: ")).unwrap();
+    assert!(
+        !scope.contains("notiz") && !scope.contains("2026-"),
+        "{scope}"
+    );
+    assert!(scope.chars().count() < 300, "{scope}");
+}
+
+/// A key that is not on file is answered with the close ones and their
+/// values; one with none gets a few names, in the JSON answer too.
+#[test]
+fn a_near_key_is_answered_with_its_value() {
+    let e = full_lease();
+    let ask = |key: &str, format: &str| {
+        let a = json!({"subject": "lease-0815", "key": key, "format": format});
+        call(&e, "subject", a)
+    };
+    let text = ask("monthly_rate", "text");
+    assert!(
+        text.starts_with("monthly_rate: no fact of that name; close ones on file\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
+        "{text}"
+    );
+    assert!(!text.contains("not read (a source"), "{text}");
+    let v: Value = serde_json::from_str(&ask("monthly_rate", "json")).unwrap();
+    assert_eq!(v["answer"], "no_such_key");
+    assert_eq!(v["coverage"]["near"][0], "monthly_rate_gross");
+    assert!(v["card"]["facts"].as_array().unwrap().len() >= 2, "{v}");
+    let text = ask("colour", "text");
+    assert!(text.starts_with("colour: not read ("), "{text}");
+    let names = text
+        .lines()
+        .find(|l| l.starts_with("keys on file: "))
+        .unwrap();
+    assert_eq!(names.split(", ").count(), 10, "{names}");
+    assert!(names.ends_with(" and 79 more"), "{names}");
+    let v: Value = serde_json::from_str(&ask("colour", "json")).unwrap();
+    let named = v["coverage"]["keys_on_file"].as_str().unwrap();
+    assert!(named.starts_with("monthly_rate_gross, "), "{named}");
 }

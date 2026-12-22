@@ -46,7 +46,7 @@ pub use base::{
     CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
-pub use compare::{Agreement, ROUNDING, compare, within_rounding};
+pub use compare::{Agreement, ROUNDING, compare, unit_currency, within_rounding};
 pub use coverage::{
     ContentGap, Coverage, DeadlineCheck, DeadlineGap, Extent, PageClaim, READ_FIELD_HELP, ReadFrom,
     ReadRecord,

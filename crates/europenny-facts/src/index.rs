@@ -1051,40 +1051,88 @@ impl IndexBase {
         }
     }
 
-    /// The index as answers read it: an entry whose file (by SHA-256) is an
-    /// original of a sheet gives no facts and no deadlines, the sheet does.
-    /// The entry stays, with its subjects and `filed_as`. A sheet that says
-    /// it was read in part or not for deadlines takes over no more than it
-    /// read. No file is changed.
+    /// The index as answers read it: what an entry whose file (by SHA-256)
+    /// is an original of a sheet repeats of that sheet is left out. Only of
+    /// a sheet that records it was read in full (its deadlines: read for
+    /// deadlines), only for the sheet's own subject, and never what the
+    /// sheet lacks: a fact it does not give or gives otherwise, a date on
+    /// which it has fewer deadlines. The entry stays, with its subjects and
+    /// `filed_as`. No file is changed.
     pub fn with_filed(self: Arc<Self>, fb: &crate::FactBase) -> Arc<Self> {
-        let sheets: BTreeMap<&str, &crate::Sheet> = fb
-            .sheets()
-            .iter()
-            .flat_map(|s| s.originals.iter().map(move |o| (o.sha256.as_str(), s)))
-            .collect();
-        let filed: Vec<(usize, &crate::Sheet)> = self
+        let mut sheets: BTreeMap<&str, Vec<&crate::Sheet>> = BTreeMap::new();
+        for s in fb.sheets() {
+            if s.coverage().extent == Some(crate::Extent::Full) {
+                for o in &s.originals {
+                    sheets.entry(o.sha256.as_str()).or_default().push(s);
+                }
+            }
+        }
+        let filed: Vec<(usize, &Vec<&crate::Sheet>)> = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| !e.is_folder())
-            .filter_map(|(i, e)| Some((i, *sheets.get(e.sha256.as_deref()?)?)))
-            .filter(|(_, s)| s.coverage().extent != Some(crate::Extent::Partial))
+            .filter_map(|(i, e)| Some((i, sheets.get(e.sha256.as_deref()?)?)))
             .collect();
         if filed.is_empty() {
             return self;
         }
         let mut base = Self::clone(&self);
-        for (i, sheet) in filed {
-            let e = &mut base.entries[i];
-            e.subjects = e.all_subjects().into_iter().map(str::to_string).collect();
-            e.facts.clear();
-            if sheet.coverage().deadlines != Some(crate::DeadlineCheck::NotChecked) {
-                e.deadlines.clear();
-                e.filed_as = Some(sheet.id.clone());
-                base.deadline_risks.retain(|r| r.sheet != e.path);
+        for (i, held) in filed {
+            for sheet in held {
+                base.leave_to(i, sheet, fb);
             }
         }
         Arc::new(base)
+    }
+
+    /// Leave out of entry `i` what `sheet`, which holds its file, gives.
+    fn leave_to(&mut self, i: usize, sheet: &crate::Sheet, fb: &crate::FactBase) {
+        let e = &mut self.entries[i];
+        let own = Some(sheet.subject.as_str());
+        let vocab = fb.vocabulary();
+        let key = |k: &str| fb.canonical_key(&sheet.subject, k);
+        let before = (e.facts.len(), e.deadlines.len());
+        let subjects: Vec<String> = e.all_subjects().into_iter().map(str::to_string).collect();
+        e.facts.retain(|x| {
+            let k = key(&x.fact.key);
+            let gives = |f: &&crate::Fact| {
+                key(&f.key) == k
+                    && crate::compare(
+                        vocab.key(&k),
+                        &f.value,
+                        f.unit.as_deref(),
+                        &x.fact.value,
+                        x.fact.unit.as_deref(),
+                    )
+                    .same_value()
+            };
+            x.subject.as_deref() != own || !sheet.facts.iter().any(|f| gives(&f))
+        });
+        if sheet.coverage().deadlines == Some(crate::DeadlineCheck::Checked) {
+            // Two sessions word one deadline in two ways: the date and the
+            // number of deadlines on it decide.
+            let mine: Vec<NaiveDate> = e
+                .deadlines
+                .iter()
+                .filter(|d| d.subject.as_deref() == own)
+                .map(|d| d.deadline.date)
+                .collect();
+            let on = |day: NaiveDate| mine.iter().filter(|d| **d == day).count();
+            let held = |day| sheet.deadlines.iter().filter(|d| d.date == day).count();
+            e.deadlines.retain(|d| {
+                let day = d.deadline.date;
+                d.subject.as_deref() != own || held(day) < on(day)
+            });
+        }
+        if (e.facts.len(), e.deadlines.len()) != before {
+            e.subjects = subjects;
+            e.filed_as = Some(sheet.id.clone());
+            let read_for = sheet.coverage().deadlines == Some(crate::DeadlineCheck::Checked);
+            if read_for && e.deadlines.is_empty() {
+                self.deadline_risks.retain(|r| r.sheet != e.path);
+            }
+        }
     }
 
     /// The loaded entries, in the order of their entry files.

@@ -101,6 +101,45 @@ fn case3_a_cent_under_two_key_names_is_no_conflict() {
     assert!(card.facts.iter().all(|f| f.key != "leasingrate"));
 }
 
+/// The counter-case: another rate under the alias is a conflict.
+#[test]
+fn case3_another_rate_under_two_key_names_is_a_conflict() {
+    let fb = load(&Config::default());
+    let mut sheets: Vec<_> = fb
+        .sheets()
+        .iter()
+        .filter(|s| s.subject == "lease-van-2026")
+        .cloned()
+        .collect();
+    let rate = sheets
+        .iter_mut()
+        .flat_map(|s| &mut s.facts)
+        .find(|f| f.key == "leasingrate")
+        .unwrap();
+    rate.value = Value::Number("498.00".parse().unwrap());
+    let fb = FactBase::from_sheets(sheets, vec![]);
+    let found = fb.check().findings;
+    let conflicts: Vec<_> = found
+        .iter()
+        .filter(|f| f.kind == FindingKind::Conflict)
+        .collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].key.as_deref(), Some("monthly_rate"));
+    let sides = [conflicts[0].a.as_ref(), conflicts[0].b.as_ref()];
+    assert!(
+        sides
+            .iter()
+            .any(|s| s.unwrap().value.to_string() == "498.00")
+    );
+    assert!(
+        fb.card("lease-van-2026")
+            .unwrap()
+            .facts
+            .iter()
+            .any(|f| f.key == "monthly_rate" && f.disputed)
+    );
+}
+
 #[test]
 fn case3_supersedes_variant_is_silent() {
     let report = load(&Config::default()).check();

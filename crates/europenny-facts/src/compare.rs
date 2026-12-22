@@ -2,10 +2,12 @@
 //! papers: the check, the card, the index and the search. See "Comparison"
 //! in docs/SCHEMA.md.
 //!
-//! The test is what a good adviser would bother the person with. A rate of
-//! 635.10 on one paper and 635.11 on the other changes nothing, and neither
-//! does the same thing said in other words; another number, date, identifier
-//! or flag does.
+//! The test is what a good adviser would bother the person with. A cent
+//! between two rates changes nothing; another number, date, identifier or
+//! flag does. Whether two wordings mean the same is for the session to
+//! judge: they are no conflict, and every place says that they differ.
+
+use std::collections::BTreeSet;
 
 use rust_decimal::Decimal;
 
@@ -36,7 +38,8 @@ pub enum Agreement {
     Same,
     /// Two amounts of money within [`ROUNDING`].
     Rounding,
-    /// Free text in other words: never a contradiction by itself.
+    /// Texts that read differently without a sign that they contradict:
+    /// said, never raised as a conflict.
     Wording,
     Differs,
 }
@@ -45,6 +48,11 @@ impl Agreement {
     /// Anything but a difference someone has to look at.
     pub fn agrees(self) -> bool {
         self != Agreement::Differs
+    }
+
+    /// One value for every purpose: nothing to say about it.
+    pub fn same_value(self) -> bool {
+        matches!(self, Agreement::Same | Agreement::Rounding)
     }
 }
 
@@ -58,13 +66,6 @@ pub fn compare(
     b_unit: Option<&str>,
 ) -> Agreement {
     let kind = def.map(|d| d.kind);
-    if kind == Some(KeyKind::Text) {
-        return if a == b {
-            Agreement::Same
-        } else {
-            Agreement::Wording
-        };
-    }
     let units = match (a_unit, b_unit) {
         (Some(x), Some(y)) => x == y || same_money(def, x, y),
         _ => true,
@@ -86,6 +87,11 @@ pub fn compare(
             }
         }
         (Value::Text(x), Value::Text(y)) => texts(kind, x, y),
+        // `3` with the unit months against `3 months to the end of a month`.
+        (Value::Text(x), Value::Number(y)) => typed_and_text(kind, &y.to_string(), x),
+        (Value::Number(x), Value::Text(y)) => typed_and_text(kind, &x.to_string(), y),
+        (Value::Text(x), Value::Date(y)) => typed_and_text(kind, &y.to_string(), x),
+        (Value::Date(x), Value::Text(y)) => typed_and_text(kind, &x.to_string(), y),
         _ => Agreement::Differs,
     }
 }
@@ -93,12 +99,11 @@ pub fn compare(
 /// The period an amount is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Period {
-    Hour,
-    Day,
-    Week,
     Month,
     Quarter,
     Year,
+    /// Paid once: another thing than any period.
+    Once,
 }
 
 /// The currency of an amount of money and the period its unit names. `None`
@@ -120,9 +125,6 @@ fn money_unit(unit: &str) -> Option<(String, Option<Period>)> {
         .trim();
     let period = match word {
         "" => None,
-        "h" | "hour" | "std" | "stunde" => Some(Period::Hour),
-        "day" | "tag" => Some(Period::Day),
-        "week" | "woche" => Some(Period::Week),
         "month" | "monthly" | "mo" | "mon" | "monat" | "monatlich" | "mtl" => Some(Period::Month),
         "quarter" | "quarterly" | "quartal" | "vierteljahr" => Some(Period::Quarter),
         "year" | "yearly" | "annum" | "a" | "pa" | "p a" | "jahr" | "jährlich" | "jaehrlich" => {
@@ -131,6 +133,24 @@ fn money_unit(unit: &str) -> Option<(String, Option<Period>)> {
         _ => return None,
     };
     Some((currency, period))
+}
+
+/// The currency of a unit of money and how often its period comes round:
+/// `EUR/month` is `EUR`, monthly; `EUR` names no period.
+pub fn unit_currency(unit: &str) -> Option<(String, Option<Cadence>)> {
+    let (currency, period) = money_unit(unit)?;
+    let cadence = period.and_then(|p| match p {
+        Period::Month => Some(Cadence::Monthly),
+        Period::Quarter => Some(Cadence::Quarterly),
+        Period::Year => Some(Cadence::Yearly),
+        Period::Once => None,
+    });
+    Some((currency, cadence))
+}
+
+/// True when `unit` is money for a named period (`EUR/month`).
+pub(crate) fn names_period(unit: &str) -> bool {
+    money_unit(unit).is_some_and(|(_, p)| p.is_some())
 }
 
 /// True for two units of one currency whose periods do not contradict: a
@@ -143,6 +163,7 @@ fn same_money(def: Option<&KeyDef>, a: &str, b: &str) -> bool {
         Some(Cadence::Monthly) => Some(Period::Month),
         Some(Cadence::Quarterly) => Some(Period::Quarter),
         Some(Cadence::Yearly) => Some(Period::Year),
+        Some(Cadence::OneOff) => Some(Period::Once),
         _ => None,
     };
     ca == cb
@@ -152,12 +173,21 @@ fn same_money(def: Option<&KeyDef>, a: &str, b: &str) -> bool {
         }
 }
 
-/// Two texts of a key that is not free text (or not in the vocabulary).
-/// Spaces and case never tell two apart (an IBAN in groups of four). An
-/// identifier or class must be equal otherwise; elsewhere a text that only
-/// says more than a coded one (`3 months to the end of a month`) agrees.
-/// Under a key outside the vocabulary only codes, numbers and yes or no
-/// contradict: sentences are wording.
+/// A number or date on one side, text on the other: they contradict when
+/// the text has no number or another one.
+fn typed_and_text(kind: Option<KeyKind>, typed: &str, text: &str) -> Agreement {
+    if matches!(kind, Some(KeyKind::Identifier | KeyKind::Class)) || numbers(text).is_empty() {
+        return Agreement::Differs;
+    }
+    texts(kind, typed, text)
+}
+
+/// Two texts of one key. Spaces and case never tell two apart (an IBAN in
+/// groups of four). An identifier, flag or class must be equal otherwise.
+/// Elsewhere texts contradict when each has a number the other lacks (`X
+/// 430` and `X 430 Coupé` share theirs), when one number has another unit of
+/// time, or when only one of them denies or excludes something; a typed key
+/// also when a side has no number. All else is wording.
 fn texts(kind: Option<KeyKind>, a: &str, b: &str) -> Agreement {
     let squeeze = |s: &str| -> String {
         s.chars()
@@ -168,14 +198,20 @@ fn texts(kind: Option<KeyKind>, a: &str, b: &str) -> Agreement {
     if squeeze(a) == squeeze(b) {
         return Agreement::Same;
     }
-    if matches!(kind, Some(KeyKind::Identifier | KeyKind::Class)) {
-        return Agreement::Differs;
-    }
-    if says_more(a, b) || says_more(b, a) {
-        return Agreement::Wording;
-    }
-    let flag = |s: &str| matches!(squeeze(s).as_str(), "yes" | "no" | "ja" | "nein");
-    if kind.is_some() || is_code(a) || is_code(b) || (flag(a) && flag(b)) {
+    let (na, nb) = (numbers(a), numbers(b));
+    let typed = match kind {
+        Some(KeyKind::Identifier | KeyKind::Class | KeyKind::Flag) => return Agreement::Differs,
+        Some(KeyKind::Text) | None => false,
+        Some(_) => true,
+    };
+    let lacks = |x: &BTreeSet<Token>, y: &BTreeSet<Token>| {
+        x.iter().any(|t| !y.iter().any(|u| t.matches(u)))
+    };
+    if (lacks(&na, &nb) && lacks(&nb, &na))
+        || (typed && (na.is_empty() || nb.is_empty()))
+        || other_time(a, b)
+        || denies(a) != denies(b)
+    {
         Agreement::Differs
     } else {
         Agreement::Wording
@@ -197,28 +233,133 @@ fn has_digit(s: &str) -> bool {
     s.chars().any(|c| c.is_ascii_digit())
 }
 
-/// A number, date or reference rather than a sentence: a digit, and at most
-/// two words without one.
-fn is_code(s: &str) -> bool {
-    has_digit(s) && words(s).iter().filter(|w| !has_digit(w)).count() <= 2
+/// A word with a digit: a number or date in one notation, or a code.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Token {
+    text: String,
+    /// The digits with their separators, when letters stand around them
+    /// (`430d`, `kd-4711`).
+    digits: String,
+    letters: bool,
 }
 
-/// `long` holds every word of the coded text `short`, in its order, and adds
-/// words without a digit.
-fn says_more(long: &str, short: &str) -> bool {
-    if !is_code(short) {
-        return false;
-    }
-    let short = words(short);
-    let mut next = short.iter().peekable();
-    for w in words(long) {
-        if next.peek().is_some_and(|n| **n == w) {
-            next.next();
-        } else if has_digit(&w) {
-            return false;
+impl Token {
+    fn of(word: &str) -> Self {
+        let text = in_one_notation(word);
+        let digits = in_one_notation(text.trim_matches(|c: char| !c.is_ascii_digit()));
+        let letters = text.chars().any(char::is_alphabetic);
+        Token {
+            text,
+            digits,
+            letters,
         }
     }
-    next.peek().is_none()
+
+    /// The same, or one names only the number of the other (`430` and
+    /// `430d`); two codes with other letters are two.
+    fn matches(&self, o: &Token) -> bool {
+        self.text == o.text || (self.letters != o.letters && self.digits == o.digits)
+    }
+}
+
+/// `1.500,00` and `1500` as one number, `17.04.2029` as `2029-04-17`.
+fn in_one_notation(word: &str) -> String {
+    if let Ok(d) = chrono::NaiveDate::parse_from_str(word, "%d.%m.%Y") {
+        return d.to_string();
+    }
+    if word.is_empty() || !word.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)) {
+        return word.to_string();
+    }
+    // The last separator is the decimal one, unless three digits follow it
+    // alone or it repeats.
+    let decimal = word.rfind(['.', ',']).filter(|i| {
+        let sep = &word[*i..=*i];
+        word.matches(sep).count() == 1
+            && (word.len() - i - 1 != 3 || word[..*i].contains(['.', ',']))
+    });
+    let digits = |s: &str| -> String { s.chars().filter(char::is_ascii_digit).collect() };
+    let plain = match decimal {
+        Some(i) => format!("{}.{}", digits(&word[..i]), digits(&word[i..])),
+        None => digits(word),
+    };
+    plain
+        .parse::<Decimal>()
+        .map_or(plain, |d| d.normalize().to_string())
+}
+
+fn numbers(s: &str) -> BTreeSet<Token> {
+    let words = words(s);
+    let with_digit = words.iter().filter(|w| has_digit(w));
+    with_digit.map(|w| Token::of(w)).collect()
+}
+
+/// The unit of time a word names, in English or German.
+fn time_unit(word: &str) -> Option<u8> {
+    const UNITS: &[&[&str]] = &[
+        &["day", "days", "tag", "tage", "tagen"],
+        &["week", "weeks", "woche", "wochen"],
+        &["month", "months", "monat", "monate", "monaten"],
+        &["quarter", "quarters", "quartal", "quartale", "quartalen"],
+        &["year", "years", "jahr", "jahre", "jahren"],
+    ];
+    let at = UNITS.iter().position(|u| u.contains(&word))?;
+    u8::try_from(at).ok()
+}
+
+/// True when one number is followed by another unit of time in each text:
+/// `3 months` against `3 weeks`.
+fn other_time(a: &str, b: &str) -> bool {
+    let spans = |s: &str| -> BTreeSet<(Token, u8)> {
+        let w = words(s);
+        w.iter()
+            .zip(w.iter().skip(1))
+            .filter(|(n, _)| has_digit(n))
+            .filter_map(|(n, u)| Some((Token::of(n), time_unit(u)?)))
+            .collect()
+    };
+    let (x, y) = (spans(a), spans(b));
+    x.iter().any(|(n, u)| {
+        let mut same = y.iter().filter(|(m, _)| m == n).peekable();
+        same.peek().is_some() && same.all(|(_, v)| v != u)
+    })
+}
+
+/// True when the text denies or excludes something, in English or German.
+fn denies(s: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "no",
+        "not",
+        "none",
+        "never",
+        "neither",
+        "nor",
+        "without",
+        "waived",
+        "cannot",
+        "impossible",
+        "nein",
+        "nicht",
+        "nie",
+        "niemals",
+        "ohne",
+        "weder",
+        "noch",
+        "unmöglich",
+        "entfällt",
+        "entfallen",
+    ];
+    const STEMS: &[&str] = &["exclu", "kein", "ausgeschl", "ausschl", "ausgenommen"];
+    let w = words(s);
+    w.iter().enumerate().any(|(i, x)| {
+        // `Contract No. 4711` denies nothing; `noch` does only with `weder`.
+        let number_sign = x == "no" && w.get(i + 1).is_some_and(|n| has_digit(n));
+        let still = x == "noch" && !w.iter().any(|v| v == "weder");
+        !number_sign
+            && !still
+            && (WORDS.contains(&x.as_str())
+                || x.ends_with("n't")
+                || STEMS.iter().any(|t| x.starts_with(t)))
+    })
 }
 
 #[cfg(test)]
@@ -301,19 +442,101 @@ mod tests {
     }
 
     #[test]
-    fn free_text_never_contradicts() {
+    fn other_words_are_wording_and_said() {
+        for (key, a, b) in [
+            ("vehicle_model", "Q 510 Kombi (used)", "Q 510"),
+            ("vehicle_model", "Q 510d Kombi", "Q 510"),
+            (
+                "withdrawal_right",
+                "Fourteen days from signature, in writing",
+                "Within 14 days of receiving the confirmation",
+            ),
+            (
+                "notice_terms",
+                "3 months",
+                "3 months, but only after the minimum term",
+            ),
+            ("notice_terms", "up to 1.500,00 EUR", "at most 1500 EUR"),
+            ("notice_terms", "ends 17.04.2029", "until 2029-04-17"),
+            ("notice_terms", "Contract No. 4711", "contract 4711"),
+            ("notice_terms", "noch 3 Monate", "3 Monate"),
+            (
+                "notice_terms",
+                "excluded for used cars",
+                "nicht für Gebrauchtwagen",
+            ),
+        ] {
+            assert_eq!(txt(key, a, b), Agreement::Wording, "{a} / {b}");
+        }
         assert_eq!(
-            txt("vehicle_model", "Q 510 Kombi (used)", "Q 510"),
+            cmp("notice_terms", (num("3"), "months"), (text("3 months"), "")),
             Agreement::Wording
         );
-        assert_eq!(
-            txt(
+    }
+
+    #[test]
+    fn texts_that_contradict_are_conflicts() {
+        for (key, a, b) in [
+            // Another number, another unit of time, a denial on one side.
+            ("vehicle_model", "Q 510", "Q 530 Kombi"),
+            ("discount_terms", "10 % on the list price", "5 %"),
+            ("notice_terms", "3 months", "3 weeks"),
+            ("notice_terms", "3 Monate", "3 Jahre zum Monatsende"),
+            ("early_exit", "possible at any time", "excluded"),
+            ("early_exit", "jederzeit möglich", "ausgeschlossen"),
+            ("early_exit", "possible", "not possible"),
+            ("early_exit", "möglich", "Eine Kündigung ist nicht möglich"),
+            (
                 "withdrawal_right",
                 "14 days from the day the contract was signed, in text form",
-                "none for a contract signed at the dealer's premises"
+                "none for a contract signed at the dealer's premises",
             ),
-            Agreement::Wording
+            // One word of a fixed list, whatever its case.
+            ("payment_frequency", "monthly", "yearly"),
+            ("lease_type", "kilometre lease", "residual value lease"),
+            ("energy_type", "electricity", "gas"),
+        ] {
+            assert_eq!(txt(key, a, b), Agreement::Differs, "{a} / {b}");
+        }
+        assert_eq!(
+            txt("payment_frequency", "Monthly", "monthly"),
+            Agreement::Same
         );
+        // Typed values are compared as such under any key.
+        for key in ["vehicle_model", "some_term"] {
+            assert_eq!(
+                cmp(key, (num("10"), "%"), (num("5"), "%")),
+                Agreement::Differs
+            );
+            let day = |s| Value::Date(crate::parse_iso_date(s).unwrap());
+            assert_eq!(
+                cmp(key, (day("2027-01-01"), ""), (day("2027-01-02"), "")),
+                Agreement::Differs
+            );
+            assert_eq!(
+                cmp(key, (num("300.00"), "EUR"), (num("300.01"), "EUR")),
+                Agreement::Rounding
+            );
+            assert_eq!(
+                cmp(key, (num("3"), "months"), (text("6 months"), "")),
+                Agreement::Differs
+            );
+        }
+    }
+
+    #[test]
+    fn once_is_no_period() {
+        let c = |a, b| cmp("setup_fee", (num("90"), a), (num("90"), b));
+        assert_eq!(c("EUR", "EUR/month"), Agreement::Differs);
+        assert_eq!(c("EUR", "EUR/year"), Agreement::Differs);
+        assert_eq!(c("EUR", "€"), Agreement::Same);
+        assert!(names_period("EUR/month") && !names_period("EUR"));
+        assert_eq!(
+            unit_currency("€ pro Monat"),
+            Some(("EUR".into(), Some(Cadence::Monthly)))
+        );
+        assert_eq!(unit_currency("EUR"), Some(("EUR".into(), None)));
+        assert_eq!(unit_currency("EUR/km"), None);
     }
 
     #[test]

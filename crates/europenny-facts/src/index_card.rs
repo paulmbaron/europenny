@@ -30,7 +30,7 @@ use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
 
 use crate::base::SubjectCard;
-use crate::compare::compare;
+use crate::compare::{Agreement, compare};
 use crate::index::{Entry, IndexBase};
 use crate::model::{Fact, Level, Scope, Value};
 use crate::report::Side;
@@ -162,6 +162,17 @@ pub struct IndexDiffers {
     /// True when the key is true per document (an invoice total): another
     /// document's value is no disagreement. The text card leaves these out.
     pub per_document: bool,
+    /// True when it is a text in other words, no contradiction: the card
+    /// marks the fact instead of listing the value.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub wording: bool,
+}
+
+impl IndexDiffers {
+    /// A disagreement someone has to look at.
+    pub fn disagrees(&self) -> bool {
+        !self.per_document && !self.wording
+    }
 }
 
 /// An open deadline an entry states for the subject.
@@ -277,9 +288,11 @@ impl IndexBase {
                 .iter()
                 .filter(|f| f.subject.as_deref() == Some(subject))
                 .collect();
-            // The original of a sheet on this card is on the card already.
+            // The original of a sheet on this card is on the card already,
+            // unless its entry still says more than the sheet.
             let on_card = |id: &String| card.is_some_and(|c| c.sheets.iter().any(|s| s.id == *id));
-            if !e.filed_as.as_ref().is_some_and(on_card) {
+            let told = mine.is_empty() && e.deadlines.is_empty();
+            if !(told && e.filed_as.as_ref().is_some_and(on_card)) {
                 out.files.push(IndexFile {
                     path: e.path.clone(),
                     kind: e.kind.clone(),
@@ -329,8 +342,8 @@ impl IndexBase {
         };
         for (key, mut cands) in by_key {
             let def = vocab.key(&key);
-            let agree = |f: &Fact, v: &Value, unit: Option<&str>| {
-                compare(def, &f.value, f.unit.as_deref(), v, unit).agrees()
+            let compared = |f: &Fact, v: &Value, unit: Option<&str>| {
+                compare(def, &f.value, f.unit.as_deref(), v, unit)
             };
             let checked = card.and_then(|c| c.facts.iter().find(|cf| cf.key == key));
             // A sheet that says `unknown` does not hide a value an entry
@@ -342,7 +355,9 @@ impl IndexBase {
             }
             if let Some(cf) = checked.filter(|cf| !cf.value.is_unknown()) {
                 for (e, f, loc, m) in cands {
-                    if f.value.is_unknown() || agree(f, &cf.value, cf.unit.as_deref()) {
+                    let how = compared(f, &cf.value, cf.unit.as_deref());
+                    let wording = how == Agreement::Wording;
+                    if f.value.is_unknown() || (how.agrees() && !wording) {
                         continue;
                     }
                     let per_document = cf.scope == Scope::Document
@@ -357,6 +372,7 @@ impl IndexBase {
                         },
                         indexed: side(e, f, loc, m),
                         per_document,
+                        wording,
                     });
                 }
                 continue;
@@ -374,7 +390,8 @@ impl IndexBase {
                 .iter()
                 .skip(1)
                 .filter(|(_, o, _, _)| {
-                    !o.value.is_unknown() && !agree(o, &f.value, f.unit.as_deref())
+                    let how = compared(o, &f.value, f.unit.as_deref());
+                    !o.value.is_unknown() && matches!(how, Agreement::Wording | Agreement::Differs)
                 })
                 .map(|(oe, of, ol, om)| side(oe, of, *ol, *om))
                 .collect();
@@ -601,13 +618,33 @@ mod tests {
         assert!(EntryMark::Current.is_current() && !EntryMark::Stale.is_current());
     }
 
-    /// An entry of a sheet's original gives way to the sheet: by its hash,
-    /// as far as the sheet was read.
+    /// An entry of a sheet's original leaves to the sheet what the sheet
+    /// gives, by its hash, as far as the sheet was read; what the sheet
+    /// lacks stays.
     #[test]
-    fn a_filed_entry_gives_way_to_its_sheet() {
+    fn a_filed_entry_leaves_to_its_sheet_what_that_gives() {
         use std::sync::Arc;
         let hash = "ab".repeat(32);
-        let filed = |read: &str, sha: &str| {
+        let e = || entry(LEDGER, "2026-12-01T10:00:00Z");
+        let own = |s: &Option<String>| s.as_deref() == Some("lease-4711");
+        let facts: Vec<Fact> = e()
+            .facts
+            .into_iter()
+            .filter(|f| own(&f.subject))
+            .map(|f| f.fact)
+            .collect();
+        let days: Vec<crate::Deadline> = e()
+            .deadlines
+            .into_iter()
+            .filter(|d| own(&d.subject))
+            .map(|d| d.deadline)
+            .collect();
+        let others = (
+            e().facts.len() - facts.len(),
+            e().deadlines.len() - days.len(),
+        );
+        assert!(facts.len() > 1 && !days.is_empty());
+        let filed = |read: &str, sha: &str, facts: &[Fact], days: &[crate::Deadline]| {
             let text = format!(
                 "---\nid: 2026-12-01-x-ledger\ntitle: L\nvault: auto\ntype: letter\nsubject: lease-4711\ncounterparty: C\ndoc_date: 2026-12-01\nsource: x\nstatus: open\nreviewed: false\noriginals:\n  - {{file: auto/akten/2026-12-01-x-ledger.md.pdf, sha256: {hash}}}\n{read}---\n"
             );
@@ -616,38 +653,50 @@ mod tests {
                 file_stem: "2026-12-01-x-ledger",
                 rel_path: "auto/akten/2026-12-01-x-ledger.md",
             };
-            let s = parse_sheet(&text, &loc, &Config::default()).sheet.unwrap();
+            let mut s = parse_sheet(&text, &loc, &Config::default()).sheet.unwrap();
+            s.facts = facts.to_vec();
+            s.deadlines = days.to_vec();
             let fb = FactBase::from_sheets(vec![s], vec![]);
-            let mut e = entry(LEDGER, "2026-12-01T10:00:00Z");
+            let mut e = e();
             e.sha256 = Some(sha.into());
             let idx = Arc::new(IndexBase::from_entries(vec![e])).with_filed(&fb);
-            (fb, idx)
+            let left = &idx.entries()[0];
+            (
+                left.facts.len() - others.0,
+                left.deadlines.len() - others.1,
+                left.filed_as.is_some(),
+                left.names_subject("lease-4711"),
+            )
         };
         let full = "read: {extent: full, deadlines: checked}\n";
-        let (fb, idx) = filed(full, &hash);
-        let e = &idx.entries()[0];
-        assert!(e.facts.is_empty() && e.deadlines.is_empty());
-        assert_eq!(e.filed_as.as_deref(), Some("2026-12-01-x-ledger"));
-        assert!(e.names_subject("lease-4711"));
-        let card = fb.card("lease-4711").unwrap();
-        let p = idx.picture("lease-4711", Some(&card), fb.vocabulary(), mark);
-        assert!(p.is_empty() && p.facts.is_empty() && p.deadlines.is_empty());
-        // Another file, or a sheet read in part: nothing gives way.
+        let (nf, nd) = (facts.len(), days.len());
+        assert_eq!(filed(full, &hash, &facts, &days), (0, 0, true, true));
+        // A session worded the deadline in another way: still one deadline.
+        let mut worded = days.clone();
+        worded[0].what = "quite other words".into();
+        assert_eq!(filed(full, &hash, &facts, &worded).1, 0);
+        // What the sheet lacks stays: a fact, a deadline, all of them.
+        assert_eq!(filed(full, &hash, &facts[1..], &days), (1, 0, true, true));
+        assert_eq!(filed(full, &hash, &facts, &days[1..]), (0, 1, true, true));
+        assert_eq!(filed(full, &hash, &[], &[]), (nf, nd, false, true));
+        // Another value on the sheet: both are shown.
+        let mut other = facts.clone();
+        other[0].value = Value::Number("1.5".parse().unwrap());
+        assert_eq!(filed(full, &hash, &other, &days), (1, 0, true, true));
+        // Another file, a sheet read in part or without a record: all stays.
         for (read, sha) in [
             (full, "cd".repeat(32)),
             (
                 "read: {extent: partial, parts: \"page 1 of 3\", deadlines: checked}\n",
                 hash.clone(),
             ),
+            ("", hash.clone()),
         ] {
-            let (_, idx) = filed(read, &sha);
-            assert_eq!(idx.entries()[0].facts.len(), 4);
-            assert_eq!(idx.entries()[0].deadlines.len(), 2);
+            assert_eq!(filed(read, &sha, &facts, &days), (nf, nd, false, true));
         }
         // Not read for deadlines: the entry's deadlines stay.
-        let (_, idx) = filed("read: {extent: full, deadlines: not_checked}\n", &hash);
-        assert!(idx.entries()[0].facts.is_empty());
-        assert_eq!(idx.entries()[0].deadlines.len(), 2);
+        let unread = "read: {extent: full, deadlines: not_checked}\n";
+        assert_eq!(filed(unread, &hash, &facts, &days), (0, nd, true, true));
     }
 
     #[test]

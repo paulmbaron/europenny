@@ -8,9 +8,10 @@ use chrono::{Duration, NaiveDate};
 use serde::Serialize;
 
 use crate::check::{
-    Candidate, KeyNames, Supersession, group_by_key, resolve_scoped, side, subject_findings,
+    Candidate, KeyNames, Supersession, group_by_key, resolve_key, resolve_scoped, side,
+    subject_findings,
 };
-use crate::compare::Agreement;
+use crate::compare::{Agreement, names_period};
 use crate::due::{Matter, same_deadlines};
 use crate::model::{Config, Level, Scope, Sheet, Status, Value};
 use crate::parse::Parsed;
@@ -97,6 +98,10 @@ pub struct CardFact {
     /// docs/SCHEMA.md).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Side>,
+    /// One of `also` is a text in other words: whether it means the same is
+    /// for the reader to judge.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reads_differently: bool,
 }
 
 impl CardFact {
@@ -141,9 +146,6 @@ pub struct DeadlineEntry {
     pub subject: String,
     /// Status of the sheet the deadline sits on; check it for `superseded` or `closed`.
     pub sheet_status: Option<Status>,
-    /// Other sheets that state the same deadline ([`crate::same_deadlines`]).
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub also_in: Vec<String>,
     /// The sheet is of a kind that each stand for themselves (an invoice).
     #[serde(skip)]
     pub per_document: bool,
@@ -413,6 +415,18 @@ impl SubjectCard {
 }
 
 impl DeadlineEntry {
+    /// What decides whether another paper states the same deadline.
+    pub fn matter(&self) -> Matter<'_> {
+        Matter {
+            date: self.date,
+            subject: Some(&self.subject),
+            what: &self.what,
+            action: self.action.as_deref(),
+            place: &self.sheet,
+            per_document: self.per_document,
+        }
+    }
+
     /// One line of plain text without timing.
     pub fn render_line(&self, with_subject: bool) -> String {
         self.line(None, with_subject)
@@ -434,13 +448,9 @@ impl DeadlineEntry {
             Some(Status::Open) | None => String::new(),
             Some(s) => format!(" [sheet {s}]"),
         };
-        let mut places = self.sheet.clone();
-        if !self.also_in.is_empty() {
-            let _ = write!(places, "; also in {}", self.also_in.join(", "));
-        }
         one_line(&format!(
-            "{}{when} {subj}{}{action} ({places}){status}",
-            self.date, self.what
+            "{}{when} {subj}{}{action} ({}){status}",
+            self.date, self.what, self.sheet
         ))
     }
 }
@@ -722,6 +732,38 @@ impl FactBase {
         self.sheets.extend(parsed.sheet);
     }
 
+    /// The live texts of `sheet` that read differently from another live
+    /// sheet's without contradicting it: key, its own side, the other side.
+    /// Whether they mean the same is for the reader to judge.
+    pub fn reads_differently(&self, sheet: &str) -> Vec<(String, Side, Side)> {
+        let Some(own) = self.sheets.iter().find(|s| s.id == sheet) else {
+            return Vec::new();
+        };
+        let sheets: Vec<&Sheet> = self
+            .sheets
+            .iter()
+            .filter(|s| s.subject == own.subject)
+            .collect();
+        let sup = Supersession::new(&self.sheets);
+        let (_, names) = key_names(&sheets, &self.vocab);
+        let mut out = Vec::new();
+        for (key, cands) in group_by_key(&sheets, &names) {
+            let standing: Vec<Candidate<'_>> = cands
+                .into_iter()
+                .filter(|c| !names.is_document(c))
+                .collect();
+            let live = resolve_key(&standing, &sup, &names).alive_known;
+            for mine in live.iter().filter(|c| c.0.id == sheet) {
+                for o in live.iter().filter(|c| c.0.id != sheet) {
+                    if names.compare(mine.1, o.1) == Agreement::Wording {
+                        out.push((key.clone(), side(mine), side(o)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
     /// The base without the sheet at `rel_path`, its issues and its risks: to
     /// check a corrected version of it with [`FactBase::insert_parsed`].
     pub fn without_sheet(&self, rel_path: &str) -> Self {
@@ -913,7 +955,11 @@ impl FactBase {
                     subject: subject.to_string(),
                     counterparties: counterparties(&sheets),
                     sheets: sheets.len(),
-                    open_deadlines: open_entries(&sheets, &self.vocab).len(),
+                    open_deadlines: same_deadlines(
+                        open_entries(&sheets, &self.vocab),
+                        DeadlineEntry::matter,
+                    )
+                    .len(),
                     unresolved_conflicts: conflicts,
                     issues: structure
                         .iter()
@@ -962,11 +1008,33 @@ impl FactBase {
                     _ => Vec::new(),
                 };
                 let also = match scope {
-                    Scope::Subject => also_given(&cands, &names, (sheet, fact), &before),
+                    Scope::Subject => {
+                        let told = |id: &str| {
+                            before.iter().any(|b| b.sheet == id)
+                                || res.competing.iter().any(|c| c.0.id == id)
+                        };
+                        also_given(&cands, &names, (sheet, fact), told)
+                    }
                     _ => Vec::new(),
                 };
+                let reads_differently = cands.iter().any(|c| {
+                    also.iter().any(|a| a.sheet == c.0.id)
+                        && names.compare(c.1, fact) == Agreement::Wording
+                });
+                // `90000 EUR/year` says more than `90000 EUR`.
+                let period = |u: &&Option<String>| u.as_deref().is_some_and(names_period);
+                let unit = std::iter::once(&fact.unit)
+                    .chain(
+                        also.iter()
+                            .filter(|a| a.value == fact.value)
+                            .map(|a| &a.unit),
+                    )
+                    .find(period)
+                    .unwrap_or(&fact.unit)
+                    .clone();
                 Some(CardFact {
                     also,
+                    reads_differently,
                     before,
                     scope,
                     earlier: res.earlier.iter().map(side).collect(),
@@ -974,7 +1042,7 @@ impl FactBase {
                     written_as: (fact.key != key).then(|| fact.key.clone()),
                     key,
                     value: fact.value.clone(),
-                    unit: fact.unit.clone(),
+                    unit,
                     level: fact.level,
                     note: fact.note.clone(),
                     sheet: sheet.id.clone(),
@@ -1093,12 +1161,13 @@ pub(crate) fn replaced_values(
 }
 
 /// The values of `cands` that read differently from the winner's without
-/// contradicting it, newest sheet first; those `before` names are left out.
+/// contradicting it, newest sheet first; the sheets `told` elsewhere on the
+/// fact are left out.
 fn also_given(
     cands: &[Candidate<'_>],
     names: &KeyNames,
     winner: Candidate<'_>,
-    before: &[Side],
+    told: impl Fn(&str) -> bool,
 ) -> Vec<Side> {
     let mut found: Vec<&Candidate<'_>> = cands
         .iter()
@@ -1107,9 +1176,9 @@ fn also_given(
                 && !c.1.value.is_unknown()
                 && !winner.1.value.is_unknown()
                 && !names.is_document(c)
-                && c.1.value != winner.1.value
+                && (c.1.value != winner.1.value || c.1.unit != winner.1.unit)
                 && names.agree(c.1, winner.1)
-                && !before.iter().any(|b| b.sheet == c.0.id)
+                && !told(&c.0.id)
         })
         .collect();
     found.sort_by(|a, b| (b.0.doc_date, &b.0.id).cmp(&(a.0.doc_date, &a.0.id)));
@@ -1131,10 +1200,11 @@ fn merged_refs(sheets: &[&Sheet]) -> Vec<CardRef> {
         .collect()
 }
 
-/// The open deadlines of `sheets`; one several sheets state is one entry, on
-/// a sheet in force when there is one, that names the others.
+/// The open deadlines of `sheets`, each as its sheet states it. Where they
+/// are shown or counted, [`same_deadlines`] makes one of those several
+/// papers state.
 fn open_entries(sheets: &[&Sheet], vocab: &Vocabulary) -> Vec<DeadlineEntry> {
-    let mut all: Vec<DeadlineEntry> = sheets
+    sheets
         .iter()
         .flat_map(|s| {
             let per_document = vocab.per_document_type(s.doc_type.as_deref()).is_some();
@@ -1148,33 +1218,8 @@ fn open_entries(sheets: &[&Sheet], vocab: &Vocabulary) -> Vec<DeadlineEntry> {
                     sheet: s.id.clone(),
                     subject: s.subject.clone(),
                     sheet_status: s.status,
-                    also_in: Vec::new(),
                     per_document,
                 })
-        })
-        .collect();
-    all.sort_by_key(|d| matches!(d.sheet_status, Some(Status::Superseded | Status::Closed)));
-    let matters: Vec<Matter<'_>> = all
-        .iter()
-        .map(|d| Matter {
-            date: d.date,
-            subject: Some(&d.subject),
-            what: &d.what,
-            action: d.action.as_deref(),
-            place: &d.sheet,
-            per_document: d.per_document,
-        })
-        .collect();
-    same_deadlines(&matters)
-        .into_iter()
-        .map(|g| {
-            let mut first = all[g[0]].clone();
-            for i in &g[1..] {
-                first.also_in.push(all[*i].sheet.clone());
-                first.action = first.action.or_else(|| all[*i].action.clone());
-                first.per_document |= all[*i].per_document;
-            }
-            first
         })
         .collect()
 }
@@ -1315,6 +1360,56 @@ mod tests {
         );
     }
 
+    /// The unit that names the period is kept; a chain of cents is disputed
+    /// on the card as in the check; other words are marked.
+    #[test]
+    fn units_chains_and_wording_on_the_card() {
+        let one = |fact: &[&str]| {
+            let ids = ["2026-01-01-a-x", "2026-02-01-b-x", "2026-03-01-c-x"];
+            let sheets = ids.iter().zip(fact).map(|(id, f)| sheet(id, &[], &[f]));
+            let fb = FactBase::from_sheets(sheets.collect(), vec![]);
+            let conflicts = fb
+                .check()
+                .findings
+                .iter()
+                .filter(|f| f.kind == FindingKind::Conflict)
+                .count();
+            (fb.card("s").unwrap().facts[0].clone(), conflicts, fb)
+        };
+        let pay = |unit: &str| format!("{{key: pay, value: 90000, unit: {unit}, level: document}}");
+        let (f, conflicts, _) = one(&[&pay("EUR/year"), &pay("EUR")]);
+        assert_eq!((f.unit.as_deref(), conflicts), (Some("EUR/year"), 0));
+        assert_eq!(f.also.len(), 1);
+        assert_eq!(f.also[0].unit.as_deref(), Some("EUR/year"));
+        let rate =
+            |v: &str| format!("{{key: monthly_rate, value: {v}, unit: EUR, level: document}}");
+        let (f, conflicts, _) = one(&[&rate("271.30"), &rate("271.32"), &rate("271.34")]);
+        assert_eq!(conflicts, 1);
+        assert!(f.disputed && !f.competing.is_empty(), "{f:?}");
+        // The newest agrees with both, which contradict each other.
+        let (f, conflicts, _) = one(&[&rate("271.30"), &rate("271.34"), &rate("271.32")]);
+        assert_eq!((f.disputed, conflicts, f.competing.len()), (true, 1, 2));
+        assert!(f.also.is_empty(), "named once: {f:?}");
+        let (f, conflicts, _) = one(&[&rate("271.30"), &rate("271.31"), &rate("271.32")]);
+        assert_eq!((f.disputed, conflicts), (false, 0));
+        let term = |v: &str| format!("{{key: exit_terms, value: \"{v}\", level: document}}");
+        let (f, conflicts, fb) = one(&[&term("3 months"), &term("3 months, after a year")]);
+        assert_eq!(
+            (f.disputed, f.reads_differently, conflicts),
+            (false, true, 0)
+        );
+        let said = fb.reads_differently("2026-02-01-b-x");
+        assert_eq!(said.len(), 1);
+        assert_eq!(said[0].0, "exit_terms");
+        assert_eq!(said[0].2.sheet, "2026-01-01-a-x");
+        let (f, conflicts, fb) = one(&[&term("possible"), &term("not possible")]);
+        assert_eq!(
+            (f.disputed, f.reads_differently, conflicts),
+            (true, false, 1)
+        );
+        assert!(fb.reads_differently("2026-02-01-b-x").is_empty());
+    }
+
     #[test]
     fn a_base_without_a_sheet_holds_nothing_of_it() {
         let mut a = sheet("2026-01-01-a-x", &[], &[]);
@@ -1337,7 +1432,7 @@ mod tests {
     }
 
     #[test]
-    fn one_deadline_on_two_sheets_is_one_that_names_both() {
+    fn one_deadline_on_two_sheets_counts_once() {
         let on = |id: &str, what: &str, doc_type: &str, status: Status| {
             let mut s = with_deadlines(sheet(id, &[], &[]), &[("2026-12-20", false)]);
             s.deadlines[0].what = what.into();
@@ -1347,7 +1442,7 @@ mod tests {
         };
         let mut b = on(
             "2026-02-01-b-x",
-            "Last day of the minimum term",
+            "Ends: minimum term",
             "letter",
             Status::Open,
         );
@@ -1372,13 +1467,14 @@ mod tests {
             vec![],
         );
         let report = fb.deadline_report(d("2026-12-04"), 30);
-        // Two invoices of one day stay two; the sheet in force speaks.
-        assert_eq!(report.items.len(), 3, "{:?}", report.items);
+        // The lists hold what each paper states; the count, as every text,
+        // makes one of it. Two invoices of one day stay two.
+        assert_eq!(report.items.len(), 4, "{:?}", report.items);
         assert_eq!(
-            report.items[0].render_line(),
-            "2026-12-20 (in 16 days) [s] Last day of the minimum term - Cancel (2026-02-01-b-x; also in 2026-01-01-a-x)"
+            report.items[1].render_line(),
+            "2026-12-20 (in 16 days) [s] Ends: minimum term - Cancel (2026-02-01-b-x)"
         );
-        assert_eq!(fb.card("s").unwrap().open_deadlines.len(), 3);
+        assert_eq!(fb.card("s").unwrap().open_deadlines.len(), 4);
         assert_eq!(fb.subjects()[0].open_deadlines, 3);
     }
 

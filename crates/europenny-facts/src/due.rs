@@ -24,103 +24,41 @@ pub struct Matter<'a> {
     pub per_document: bool,
 }
 
-/// Groups of indices into `items` that are one deadline, in the order of
+/// `items` with those that are one deadline in one group, in the order of
 /// their first member; that member is the one to show.
-pub fn same_deadlines(items: &[Matter<'_>]) -> Vec<Vec<usize>> {
-    let mut groups: Vec<Vec<usize>> = Vec::new();
-    for (i, m) in items.iter().enumerate() {
-        match groups
-            .iter_mut()
-            .find(|g| g.iter().all(|j| same(&items[*j], m)))
-        {
-            Some(g) => g.push(i),
-            None => groups.push(vec![i]),
+pub fn same_deadlines<T>(items: Vec<T>, matter: impl Fn(&T) -> Matter<'_>) -> Vec<Vec<T>> {
+    let mut groups: Vec<Vec<T>> = Vec::new();
+    for item in items {
+        let one = |g: &Vec<T>| g.iter().all(|x| same(&matter(x), &matter(&item)));
+        match groups.iter().position(one) {
+            Some(i) => groups[i].push(item),
+            None => groups.push(vec![item]),
         }
     }
     groups
 }
 
-/// Words that say no more than that something ends or falls due.
-const END: &[&str] = &[
-    "end",
-    "ends",
-    "ending",
-    "last",
-    "latest",
-    "until",
-    "due",
-    "deadline",
-    "expires",
-    "expiry",
-    "closes",
-    "day",
-    "ende",
-    "endet",
-    "letzter",
-    "bis",
-    "spätestens",
-    "fällig",
-    "frist",
-    "tag",
-    "ablauf",
-];
-
-const FILLER: &[&str] = &[
-    "the", "a", "an", "of", "for", "to", "in", "on", "at", "by", "and", "is", "be", "your", "der",
-    "die", "das", "des", "dem", "den", "ein", "eine", "und", "für", "von", "vom", "zum", "zur",
-    "im", "am", "ist",
-];
-
-/// The words that make up a matter, without the date itself.
-fn words(text: &str, date: NaiveDate) -> BTreeSet<String> {
-    let mut t = text.to_lowercase();
-    for f in [
-        "%Y-%m-%d",
-        "%d.%m.%Y",
-        "%-d.%-m.%Y",
-        "%d.%m.",
-        "%-d %B %Y",
-        "%-d %B",
-        "%B %-d",
-    ] {
-        t = t.replace(&date.format(f).to_string().to_lowercase(), " ");
-    }
-    t.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty() && !FILLER.contains(w))
-        .map(|w| if END.contains(&w) { "" } else { w }.to_string())
+/// The words of a text, in any order and case.
+fn words(text: &str) -> BTreeSet<String> {
+    text.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
         .collect()
 }
 
-fn numbers(m: &Matter<'_>) -> BTreeSet<String> {
-    let text = format!("{} {}", m.what, m.action.unwrap_or_default());
-    let mut n = words(&text, m.date);
-    n.retain(|w| w.chars().any(|c| c.is_ascii_digit()));
-    n
-}
-
+/// The same words, and the same action or none on one side.
 fn same(a: &Matter<'_>, b: &Matter<'_>) -> bool {
-    if a.date != b.date
-        || a.subject.is_none()
-        || a.subject != b.subject
-        || a.place == b.place
-        || (a.per_document && b.per_document)
-    {
-        return false;
-    }
-    let (na, nb) = (numbers(a), numbers(b));
-    if !na.is_subset(&nb) && !nb.is_subset(&na) {
-        return false;
-    }
-    let (wa, wb) = (words(a.what, a.date), words(b.what, b.date));
-    let shared = wa.intersection(&wb).filter(|w| !w.is_empty()).count();
-    if wa == wb {
-        return shared > 0;
-    }
-    // One says more than the other: `Garage rent due` is not `Rent due`, so
-    // one common word is too little.
-    (wa.is_subset(&wb) || wb.is_subset(&wa))
-        && shared >= 2
-        && wa.len().min(wb.len()) * 2 > wa.len().max(wb.len())
+    a.date == b.date
+        && a.subject.is_some()
+        && a.subject == b.subject
+        && a.place != b.place
+        && !(a.per_document && b.per_document)
+        && words(a.what) == words(b.what)
+        && match (a.action, b.action) {
+            (Some(x), Some(y)) => words(x) == words(y),
+            _ => true,
+        }
 }
 
 #[cfg(test)]
@@ -138,28 +76,59 @@ mod tests {
         }
     }
 
+    fn groups(items: Vec<Matter<'_>>) -> Vec<Vec<String>> {
+        same_deadlines(items, |m| m.clone())
+            .into_iter()
+            .map(|g| g.iter().map(|m| m.place.to_string()).collect())
+            .collect()
+    }
+
     #[test]
-    fn one_matter_in_other_words_is_one_line() {
-        let items = [
+    fn one_matter_in_the_same_words_is_one_line() {
+        let items = vec![
             m("Minimum term ends", "sheet"),
             m("Something else", "sheet"),
-            m("Last day of the minimum term (12.08.2027)", "a.md"),
-            m("minimum contract term ends", "b.md"),
+            m("minimum term ends.", "a.md"),
+            m("Ends: minimum term", "b.md"),
         ];
-        assert_eq!(same_deadlines(&items), [vec![0, 2, 3], vec![1]]);
-        assert_eq!(same_deadlines(&[]), Vec::<Vec<usize>>::new());
+        let want = [vec!["sheet", "a.md", "b.md"], vec!["sheet"]];
+        assert_eq!(groups(items), want);
+        assert!(groups(vec![]).is_empty());
     }
 
     #[test]
     fn whatever_may_be_two_deadlines_stays_two_lines() {
-        let two = |a: Matter<'_>, b: Matter<'_>| assert_eq!(same_deadlines(&[a, b]).len(), 2);
+        let two = |a: Matter<'_>, b: Matter<'_>| assert_eq!(groups(vec![a, b]).len(), 2);
         two(m("Minimum term ends", "x"), m("Minimum term starts", "y"));
-        two(m("Trial ends", "x"), m("Contract ends", "y"));
+        two(
+            m("Minimum term ends", "x"),
+            m("Last day to cancel before the minimum term ends", "y"),
+        );
+        two(
+            m("Premium due", "x"),
+            m("Premium due, last day to object", "y"),
+        );
         two(m("Rent due", "x"), m("Garage rent due", "y"));
         two(m("Invoice 4711 due", "x"), m("Invoice 4712 due", "y"));
+        // One title, two things to do.
+        let to_do = |place, action| Matter {
+            action: Some(action),
+            ..m("Minimum term ends", place)
+        };
+        two(
+            to_do("x", "Cancel in writing"),
+            to_do("y", "Return the car"),
+        );
+        assert_eq!(
+            groups(vec![to_do("x", "Cancel"), to_do("y", "cancel")]).len(),
+            1
+        );
+        assert_eq!(
+            groups(vec![to_do("x", "Cancel"), m("Minimum term ends", "y")]).len(),
+            1
+        );
         // One paper lists both; the words alone say nothing.
         two(m("Rent due", "x"), m("Rent due", "x"));
-        two(m("Due", "x"), m("Deadline", "y"));
         let other = |f: fn(&mut Matter<'_>)| {
             let mut b = m("Rent due", "y");
             f(&mut b);
@@ -177,7 +146,7 @@ mod tests {
         };
         two(bill("x", true, None), bill("y", true, None));
         assert_eq!(
-            same_deadlines(&[bill("x", true, None), bill("y", false, None)]).len(),
+            groups(vec![bill("x", true, None), bill("y", false, None)]).len(),
             1
         );
         two(

@@ -923,16 +923,18 @@ pub fn digest(
         })
         .unwrap_or_default();
 
-    // Deadlines overdue or due within 14 days, on sheets still in force.
-    let deadlines: Vec<String> = base
-        .deadlines(opts.as_of, DEADLINE_DAYS)
+    // Deadlines overdue or due within 14 days, on sheets still in force;
+    // one that several sheets state is one line.
+    let mut due = base.deadlines(opts.as_of, DEADLINE_DAYS);
+    due.retain(|d| {
+        !matches!(
+            d.entry.sheet_status,
+            Some(Status::Superseded | Status::Closed)
+        )
+    });
+    let deadlines: Vec<String> = europenny_facts::same_deadlines(due, |d| d.entry.matter())
         .iter()
-        .filter(|d| {
-            !matches!(
-                d.entry.sheet_status,
-                Some(Status::Superseded | Status::Closed)
-            )
-        })
+        .filter_map(|same| same.first())
         .map(|d| {
             let when = if d.overdue {
                 format!("overdue {} days", -d.days_until)
@@ -1321,6 +1323,36 @@ pub(crate) mod tests {
             .unwrap_or_else(|e| panic!("{file}: {}", e.render_text()));
         }
         (data, drop, cfg)
+    }
+
+    /// A deadline two sheets state is one line; another one stays.
+    #[test]
+    fn one_deadline_on_two_sheets_is_one_line() {
+        let tmp = crate::testutil::data_copy();
+        let cfg = IntakeConfig::new(tmp.path());
+        for (id, what) in [
+            ("2026-11-01-x-a", "Notice ends"),
+            ("2026-11-02-x-b", "Ends: notice"),
+            ("2026-11-03-x-c", "Rent due"),
+        ] {
+            let text = format!(
+                "---\nid: {id}\ntitle: T\nvault: wohnen\ntype: letter\nsubject: flat-x\ncounterparty: C\ndoc_date: {}\nsource: x\nstatus: open\nreviewed: false\ndeadlines:\n  - {{date: 2026-12-08, what: \"{what}\"}}\n---\n",
+                &id[..10]
+            );
+            std::fs::write(tmp.path().join(format!("wohnen/akten/{id}.md")), text).unwrap();
+        }
+        let digest = digest(&cfg, &opts(), None).unwrap();
+        let due = digest
+            .needs_you
+            .iter()
+            .find(|s| s.title == "deadlines")
+            .unwrap();
+        let mine: Vec<&String> = due
+            .lines
+            .iter()
+            .filter(|l| l.contains("[flat-x]"))
+            .collect();
+        assert_eq!(mine.len(), 2, "{mine:?}");
     }
 
     fn opts() -> DigestOptions {

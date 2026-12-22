@@ -1518,7 +1518,10 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
             if key.is_some() {
                 for list in ["/card/facts", "/index/facts", "/index/differs"] {
                     if let Some(l) = v.pointer_mut(list).and_then(Value::as_array_mut) {
-                        l.retain(|f| f["key"] == canonical.as_str());
+                        l.retain(|f| {
+                            f["key"] == canonical.as_str()
+                                || cov.near.iter().any(|n| f["key"] == n.as_str())
+                        });
                     }
                 }
             }
@@ -1545,7 +1548,11 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
                 // One fact in full, or the names to choose from; the card
                 // is the answer without a key.
                 let held = view.render_key(&canonical);
-                if held.is_empty() {
+                if !cov.near.is_empty() {
+                    for n in &cov.near {
+                        s.push_str(&view.key_lines(n));
+                    }
+                } else if held.is_empty() {
                     let _ = writeln!(s, "keys on file: {}", view.keys());
                 } else {
                     s.push_str(&held);
@@ -1567,6 +1574,12 @@ struct CardCoverage {
     answer: Answer,
     /// The value found for `key`, with its unit.
     value: Option<String>,
+    /// When no fact has the name `key`: the close names that do.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    near: Vec<String>,
+    /// When there is no close one either: the first names on file.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    keys_on_file: Option<String>,
     behind: answer::Behind,
     not_looked_at: Vec<String>,
     line: String,
@@ -1619,6 +1632,8 @@ fn card_coverage(
             }
         }
     }
+    let mut near = Vec::new();
+    let mut keys_on_file = None;
     let (verdict, value) = match key {
         None => (Answer::Found, None),
         Some(k) => {
@@ -1649,10 +1664,17 @@ fn card_coverage(
             } else if sheet.is_some() || indexed.is_some() {
                 (Answer::Unknown, None)
             } else {
-                (
-                    answer::empty_answer(false, false, &behind, !missing.is_empty()),
-                    None,
-                )
+                near = view.near(&canonical);
+                if near.is_empty() {
+                    near = view.near(k);
+                }
+                let verdict = if near.is_empty() {
+                    keys_on_file = Some(view.keys());
+                    answer::empty_answer(false, false, &behind, !missing.is_empty())
+                } else {
+                    Answer::NoSuchKey
+                };
+                (verdict, None)
             }
         }
     };
@@ -1665,12 +1687,19 @@ fn card_coverage(
         tag: "not looked at",
         missing: &missing,
         unknown: &[],
-    }
-    .render();
+    };
+    // A card has a budget, and its file list is one call away.
+    let line = if key.is_none() {
+        line.render_counts()
+    } else {
+        line.render()
+    };
     Ok(CardCoverage {
         key: key.map(str::to_string),
         answer: verdict,
         value,
+        near,
+        keys_on_file,
         behind,
         not_looked_at: missing,
         line,
@@ -1779,9 +1808,9 @@ impl DueItem {
 /// several papers state is one item, of the first of them, naming the
 /// others ([`same_deadlines`]); a retired sheet speaks last.
 fn due_items(fb: &FactBase, report: &DeadlineReport, indexed: &IndexDues) -> Vec<DueItem> {
-    enum Due<'a> {
-        Sheet(&'a DueDeadline),
-        Entry(&'a crate::index::MarkedDue),
+    enum Due {
+        Sheet(DueDeadline),
+        Entry(crate::index::MarkedDue),
     }
     let vocab = fb.vocabulary();
     let retired = |d: &DueDeadline| {
@@ -1790,47 +1819,37 @@ fn due_items(fb: &FactBase, report: &DeadlineReport, indexed: &IndexDues) -> Vec
             Some(Status::Superseded | Status::Closed)
         )
     };
-    let mut all: Vec<Due<'_>> = report.items.iter().map(Due::Sheet).collect();
-    all.extend(indexed.items.iter().map(Due::Entry));
+    let mut all: Vec<Due> = report.items.iter().cloned().map(Due::Sheet).collect();
+    all.extend(indexed.items.iter().cloned().map(Due::Entry));
     all.sort_by_key(|d| matches!(d, Due::Sheet(d) if retired(d)));
-    let matters: Vec<Matter<'_>> = all
-        .iter()
-        .map(|d| match d {
-            Due::Sheet(d) => Matter {
-                date: d.entry.date,
-                subject: Some(&d.entry.subject),
-                what: &d.entry.what,
-                action: d.entry.action.as_deref(),
-                place: &d.entry.sheet,
-                per_document: d.entry.per_document,
-            },
-            Due::Entry(d) => Matter {
-                date: d.due.date,
-                subject: d.due.subject.as_deref(),
-                what: &d.due.what,
-                action: d.due.action.as_deref(),
-                place: &d.due.file,
-                per_document: vocab.per_document_type(Some(&d.due.kind)).is_some(),
-            },
-        })
-        .collect();
+    let groups = same_deadlines(all, |d| match d {
+        Due::Sheet(d) => d.entry.matter(),
+        Due::Entry(d) => Matter {
+            date: d.due.date,
+            subject: d.due.subject.as_deref(),
+            what: &d.due.what,
+            action: d.due.action.as_deref(),
+            place: &d.due.file,
+            per_document: vocab.per_document_type(Some(&d.due.kind)).is_some(),
+        },
+    });
     let areas: HashMap<&str, &str> = fb
         .sheets()
         .iter()
         .map(|s| (s.id.as_str(), s.area()))
         .collect();
-    let mut out: Vec<DueItem> = same_deadlines(&matters)
+    let mut out: Vec<DueItem> = groups
         .into_iter()
-        .map(|g| {
+        .filter_map(|g| {
             let mut also: Vec<String> = Vec::new();
-            for i in &g {
-                match &all[*i] {
-                    Due::Sheet(d) => {
-                        also.push(d.entry.sheet.clone());
-                        also.extend(d.entry.also_in.iter().cloned());
-                    }
-                    Due::Entry(d) => also.push(d.due.file.clone()),
-                }
+            let mut action = None;
+            for d in &g {
+                let (place, act) = match d {
+                    Due::Sheet(d) => (&d.entry.sheet, &d.entry.action),
+                    Due::Entry(d) => (&d.due.file, &d.due.action),
+                };
+                also.push(place.clone());
+                action = action.or_else(|| act.clone());
             }
             // The first is the place the line itself names.
             let mut other_areas: Vec<String> = also
@@ -1842,28 +1861,34 @@ fn due_items(fb: &FactBase, report: &DeadlineReport, indexed: &IndexDues) -> Vec
                 .collect();
             let area = other_areas.remove(0);
             also.remove(0);
-            match &all[g[0]] {
-                Due::Sheet(d) => DueItem {
-                    date: d.entry.date,
-                    area,
-                    other_areas,
-                    overdue: d.overdue,
-                    indexed: false,
-                    retired: retired(d),
-                    full: deadline_line(d, &also, true),
-                    brief: deadline_line(d, &also, false),
-                },
-                Due::Entry(d) => DueItem {
-                    date: d.due.date,
-                    area,
-                    other_areas,
-                    overdue: d.due.overdue,
-                    indexed: true,
-                    retired: false,
-                    full: crate::index::due_line(d, &also, true),
-                    brief: crate::index::due_line(d, &also, false),
-                },
-            }
+            Some(match g.into_iter().next()? {
+                Due::Sheet(mut d) => {
+                    d.entry.action = action;
+                    DueItem {
+                        date: d.entry.date,
+                        area,
+                        other_areas,
+                        overdue: d.overdue,
+                        indexed: false,
+                        retired: retired(&d),
+                        full: deadline_line(&d, &also, true),
+                        brief: deadline_line(&d, &also, false),
+                    }
+                }
+                Due::Entry(mut d) => {
+                    d.due.action = action;
+                    DueItem {
+                        date: d.due.date,
+                        area,
+                        other_areas,
+                        overdue: d.due.overdue,
+                        indexed: true,
+                        retired: false,
+                        full: crate::index::due_line(&d, &also, true),
+                        brief: crate::index::due_line(&d, &also, false),
+                    }
+                }
+            })
         })
         .collect();
     out.sort_by_key(|d| (d.date, d.indexed));

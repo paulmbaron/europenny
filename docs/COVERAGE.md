@@ -26,7 +26,7 @@ When several answers apply to an empty result, the first that applies is given, 
 4. **not covered**, when anything in scope cannot be vouched for: files not indexed yet, entries stale or whose file is gone, files the walk could not observe, an index or a coverage walk that could not be read. One function gives this list for every surface, counted per area in the scope line;
 5. **not found**, only when none of these applies.
 
-An area or subject that does not exist is none of the four: the answer is `no such area` or `no such subject`, with the closest names (JSON `closest`). Areas match in any case; an area folder that exists but holds no data is `not covered`.
+An area or subject that does not exist is none of the four: the answer is `no such area` or `no such subject`, with the closest names (JSON `closest`). Asked for a key no fact has while close ones exist, `subject` answers `no fact of that name` with those facts (JSON `no_such_key`, `coverage.near`); without a close one the answer is one of the four, with the first names on file (`coverage.keys_on_file`). Areas match in any case; an area folder that exists but holds no data is `not covered`.
 
 ## Reading coverage
 Sheets and index entries record how much of their source was read. It is a field, not a remark in a summary.
