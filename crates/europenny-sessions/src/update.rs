@@ -5,6 +5,7 @@
 
 use std::io::Write as _;
 use std::path::Path;
+use std::time::SystemTime;
 
 use crate::queue::{SESSIONS_DIR, read_own_file};
 
@@ -36,15 +37,38 @@ pub fn newer_plugin(plugin: &str, program: &str) -> Option<String> {
     (p > own).then(|| format!("{}.{}.{}", p[0], p[1], p[2]))
 }
 
-/// True when the person was told at `told` (the file's text) long enough
-/// before `now` to be reminded; never when either is no time. A pure
-/// decision.
-fn reminder_due(told: &str, now: &str) -> bool {
-    let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t.trim()).ok();
-    match (time(told), time(now)) {
+/// True when the person was told at `told` (the file's text, or when that is
+/// no time the time the file was `written`) long enough before `now` to be
+/// reminded; never when there is no time. A pure decision.
+fn reminder_due(told: &str, written: Option<SystemTime>, now: &str) -> bool {
+    let time = |t: &str| {
+        chrono::DateTime::parse_from_rfc3339(t.trim())
+            .ok()
+            .map(|t| t.to_utc())
+    };
+    match (time(told).or(written.map(Into::into)), time(now)) {
         (Some(t), Some(n)) => n - t >= chrono::Duration::days(REMIND_AFTER_DAYS),
         _ => false,
     }
+}
+
+/// Make the file `path`, which must not be there, by `write`. One that
+/// cannot be written is removed again: nobody was told.
+fn claim(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)?;
+    let written = write(&mut f);
+    drop(f);
+    if written.is_err() {
+        // This call made it just now. Left there it counts as told.
+        let _ = std::fs::remove_file(path);
+    }
+    written
 }
 
 /// What is said of a newer version at `now`: the line for the person and
@@ -60,19 +84,20 @@ pub fn tell_update(
 ) -> Option<(String, String)> {
     let new = newer_plugin(plugin, program)?;
     let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]).ok()?;
-    let claim = |prefix: &str| {
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(format!("{prefix}{new}")))
-            .and_then(|mut f| f.write_all(now.as_bytes()))
-    };
-    if claim(UPDATE_TOLD_PREFIX).is_err() {
-        let told = read_own_file(&dir.join(format!("{UPDATE_TOLD_PREFIX}{new}"))).ok()??;
-        if !reminder_due(&told, now) {
+    let file = |prefix: &str| dir.join(format!("{prefix}{new}"));
+    let first = file(UPDATE_TOLD_PREFIX);
+    if claim(&first, |f| f.write_all(now.as_bytes())).is_err() {
+        let told = read_own_file(&first).ok().flatten().unwrap_or_default();
+        let written = std::fs::symlink_metadata(&first)
+            .and_then(|m| m.modified())
+            .ok();
+        if !reminder_due(&told, written, now) {
             return None;
         }
-        claim(UPDATE_REMINDED_PREFIX).ok()?;
+        claim(&file(UPDATE_REMINDED_PREFIX), |f| {
+            f.write_all(now.as_bytes())
+        })
+        .ok()?;
     }
     Some((
         format!(
@@ -132,10 +157,26 @@ mod tests {
     #[test]
     fn a_reminder_needs_both_times() {
         let now = "2026-12-22T08:00:00Z";
-        assert!(reminder_due("2026-12-08T08:00:00Z", now));
+        assert!(reminder_due("2026-12-08T08:00:00Z", None, now));
         for told in ["", "x", "2026-12-09T08:00:00Z", "2027-01-01T08:00:00Z"] {
-            assert!(!reminder_due(told, now), "{told}");
+            assert!(!reminder_due(told, None, now), "{told}");
         }
-        assert!(!reminder_due("2026-12-01T08:00:00Z", "x"));
+        assert!(!reminder_due("2026-12-01T08:00:00Z", None, "x"));
+        // Without a time in it the file's own counts, and only then.
+        let old = Some(SystemTime::UNIX_EPOCH);
+        assert!(reminder_due("", old, now) && reminder_due("x", old, now));
+        assert!(!reminder_due("2026-12-09T08:00:00Z", old, now));
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_written_is_not_left_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("told");
+        assert!(claim(&path, |_| Err(std::io::Error::other("full"))).is_err());
+        assert!(!path.exists());
+        claim(&path, |f| f.write_all(b"first")).unwrap();
+        // One that is there stays.
+        assert!(claim(&path, |_| Err(std::io::Error::other("full"))).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "first");
     }
 }
