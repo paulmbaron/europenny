@@ -687,6 +687,29 @@ fn forge(cfg: &IntakeConfig, sources: &[(PathBuf, &[u8])]) -> PathBuf {
     st
 }
 
+/// The staged copy is the only one left and its name in the inbox is taken:
+/// it goes there under a free name, and the file in the way stays.
+#[test]
+fn a_taken_name_does_not_strand_a_pulled_file() {
+    let (data, drop, cfg) = setup();
+    let root = data.path();
+    let gone = drop.path().join("weg.pdf");
+    let st = forge(&cfg, &[(gone, b"only copy")]);
+    std::fs::write(st.join("1"), "only copy").unwrap();
+    let place = root.join("eingang/2026-11-28-forged-0.pdf");
+    std::fs::write(&place, "another file").unwrap();
+    let r = crate::recover::recover(&cfg).unwrap();
+    assert!(r.leftovers[0].done, "{r:?}");
+    assert!(
+        r.leftovers[0].detail.contains("is taken, so the file is"),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read(&place).unwrap(), b"another file");
+    let free = root.join("eingang/2026-11-28-forged-0-recovered.pdf");
+    assert_eq!(std::fs::read(free).unwrap(), b"only copy");
+    assert!(!st.exists());
+}
+
 /// Reviewer finding 6 and point A6: recovery deletes a source only where a
 /// pull would have taken it from a drop folder whose marker matches.
 #[test]

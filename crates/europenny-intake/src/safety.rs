@@ -522,6 +522,14 @@ impl InboxPath {
         Self::of(segs)
     }
 
+    /// A path as a manifest or the run log records it: always `<inbox>/...`.
+    pub(crate) fn recorded(text: &str, inbox_dir: &str) -> Result<Self, String> {
+        text.strip_prefix(inbox_dir)
+            .and_then(|t| t.strip_prefix('/'))
+            .ok_or_else(|| format!("`{text}` is not a file of the inbox"))
+            .and_then(|t| Self::of(t.split('/').map(str::to_string).collect()))
+    }
+
     /// The canonical path `file` below the canonical `inbox`; `None` when it
     /// does not lie there.
     pub(crate) fn canonical(inbox: &Path, file: &Path) -> Option<Result<Self, String>> {
@@ -541,15 +549,142 @@ impl InboxPath {
         format!("{inbox_dir}/{}", self.0.join("/"))
     }
 
-    /// The parts, the file's name last.
-    pub(crate) fn parts(&self) -> &[String] {
-        &self.0
+    /// The file's name.
+    pub(crate) fn name(&self) -> &str {
+        self.0.last().map_or("", String::as_str)
     }
+
+    /// The file below `inbox`.
+    pub(crate) fn abs(&self, inbox: &Path) -> PathBuf {
+        self.0.iter().fold(inbox.to_path_buf(), |p, s| p.join(s))
+    }
+
+    /// True when the file or a folder on its way is a link or junction.
+    pub(crate) fn linked(&self, inbox: &Path) -> bool {
+        self.abs(inbox).ancestors().take(self.0.len()).any(is_link)
+    }
+}
+
+/// Move the file `from` to `to` on the same drive, never over anything that
+/// is there (`AlreadyExists`). On any error `from` is still in its place.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+            // The second name made just now, never the file.
+            let _ = std::fs::remove_file(to);
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => move_reserved(from, to),
+    }
+}
+
+/// [`move_new`] on a drive without hard links: reserve the name, then rename
+/// onto it.
+fn move_reserved(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::fs::rename(from, to).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
+}
+
+/// Put `staged` back into the inbox: to its place `at`, whose missing
+/// folders are made again; where that place is taken or cannot be used (a
+/// file or a link where a folder was), directly into the inbox under a free
+/// name. Never over a file, never through a link. Where it is now.
+pub(crate) fn put_back(inbox: &Path, at: &InboxPath, staged: &Path) -> Result<InboxPath, String> {
+    let dest = at.abs(inbox);
+    let placed = ensure_inbox_parent(inbox, &dest)
+        .and_then(|()| move_new(staged, &dest).map_err(|e| e.to_string()));
+    let Err(why) = placed else {
+        return Ok(at.clone());
+    };
+    let name = Path::new(at.name());
+    let stem: String = name
+        .file_stem()
+        .map(|s| s.to_string_lossy().chars().take(100).collect())
+        .unwrap_or_default();
+    let ext = name
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..1000 {
+        let n = if n == 1 { String::new() } else { n.to_string() };
+        let free = InboxPath::of(vec![format!("{stem}-recovered{n}{ext}")])?;
+        let dest = free.abs(inbox);
+        ensure_inbox_parent(inbox, &dest)?;
+        match move_new(staged, &dest) {
+            Ok(()) => return Ok(free),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{why}; {e}")),
+        }
+    }
+    Err(format!("{why}; no free name in the inbox"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both ways to move never replace a file and leave nothing on an error.
+    #[test]
+    fn a_move_never_replaces() {
+        for moved in [move_new, move_reserved] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+            assert!(moved(&a, &b).is_err());
+            assert!(!b.exists());
+            std::fs::write(&a, "A").unwrap();
+            moved(&a, &b).unwrap();
+            assert!(!a.exists());
+            std::fs::write(&a, "OTHER").unwrap();
+            let e = moved(&a, &b).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&a).unwrap(), b"OTHER");
+            assert_eq!(std::fs::read(&b).unwrap(), b"A");
+        }
+    }
+
+    /// Back to its place, or under a free name; never over a file.
+    #[test]
+    fn a_staged_file_goes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let staged = tmp.path().join("staged");
+        let at = InboxPath::given("a/b/doc.jpg", "inbox").unwrap();
+        for (i, want) in ["a/b/doc.jpg", "doc-recovered.jpg", "doc-recovered2.jpg"]
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(&staged, i.to_string()).unwrap();
+            let now = put_back(&inbox, &at, &staged).unwrap();
+            assert_eq!(now.rel("inbox"), format!("inbox/{want}"));
+            assert!(!staged.exists());
+        }
+        for (i, f) in ["a/b/doc.jpg", "doc-recovered.jpg", "doc-recovered2.jpg"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                std::fs::read_to_string(inbox.join(f)).unwrap(),
+                i.to_string()
+            );
+        }
+        // Nothing to move: an error, and nothing is left behind.
+        let new = InboxPath::given("new.jpg", "inbox").unwrap();
+        assert!(put_back(&inbox, &new, &staged).is_err());
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 3);
+        assert!(!at.linked(&inbox));
+        assert!(crate::testutil::dir_link(
+            &inbox.join("l"),
+            &inbox.join("a")
+        ));
+        let through = InboxPath::given("l/b/doc.jpg", "inbox").unwrap();
+        assert!(through.linked(&inbox));
+    }
 
     /// Strings only: the inbox name in front is read once.
     #[test]
@@ -575,10 +710,34 @@ mod tests {
         ] {
             assert!(rel(bad).is_err(), "{bad}");
         }
+        for t in [
+            "a.jpg",
+            "inbox/a/b/c/d.jpg",
+            "inbox/inbox/a.jpg",
+            "inbox/a .jpg",
+        ] {
+            let p = InboxPath::recorded(t, "inbox");
+            assert_eq!(p.is_ok(), t != "a.jpg", "{t}");
+            assert!(p.is_err() || p.unwrap().rel("inbox") == t);
+        }
+        for bad in [
+            "inbox/",
+            "inbox",
+            "Inbox/a.jpg",
+            "inboxes/a.jpg",
+            "inbox/a/../b.jpg",
+            "inbox/a\\b.jpg",
+            "inbox/a//b.jpg",
+            "inbox/C:/b.jpg",
+            "inbox/a/.europenny-staging-x/1-b.jpg",
+        ] {
+            assert!(InboxPath::recorded(bad, "inbox").is_err(), "{bad}");
+        }
         let of = |f: &str| InboxPath::canonical(Path::new("/d/inbox"), Path::new(f));
         let inner = of("/d/inbox/inbox/a.jpg").unwrap().unwrap();
         assert_eq!(inner.rel("inbox"), "inbox/inbox/a.jpg");
-        assert_eq!(inner.parts(), ["inbox", "a.jpg"]);
+        assert_eq!(inner.name(), "a.jpg");
+        assert_eq!(inner.abs(Path::new("i")), Path::new("i/inbox/a.jpg"));
         assert!(of("/d/inbox").unwrap().is_err());
         assert!(of("/d/other/a.jpg").is_none());
     }

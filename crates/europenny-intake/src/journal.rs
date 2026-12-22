@@ -551,16 +551,16 @@ pub fn data_dir_of_store(db: &Path) -> Option<PathBuf> {
 /// (unattended run): the file stays where it is, the digest shows the note.
 pub fn note_inbox_file(cfg: &IntakeConfig, file: &str, text: &str) -> Result<String, IntakeError> {
     let root = cfg.require_data()?;
-    let segs = crate::safety::plain_segments(file).map_err(|e| IntakeError::Refused(vec![e]))?;
-    let rel = segs.join("/");
-    let inbox_prefix = format!("{}/", cfg.inbox_dir);
-    if !rel.starts_with(&inbox_prefix) || segs.len() > 3 {
-        return Err(IntakeError::Refused(vec![format!(
-            "`{rel}` is not a file of the inbox; give the path as the inbox listing shows it"
-        )]));
-    }
-    let abs = segs.iter().fold(root.to_path_buf(), |p, s| p.join(s));
-    if !abs.is_file() || crate::safety::is_link(&abs) {
+    let file = file.trim().replace('\\', "/");
+    let at = crate::safety::InboxPath::recorded(&file, &cfg.inbox_dir).map_err(|e| {
+        IntakeError::Refused(vec![format!(
+            "{e}; give the path as the inbox listing shows it"
+        )])
+    })?;
+    let rel = at.rel(&cfg.inbox_dir);
+    let inbox = cfg.inbox_path();
+    let abs = at.abs(&inbox);
+    if !abs.is_file() || crate::safety::is_link(&inbox) || at.linked(&inbox) {
         return Err(IntakeError::Refused(vec![format!(
             "`{rel}` is not a file in the inbox"
         )]));

@@ -49,7 +49,7 @@ use crate::recover::{
     Leftover, LeftoverState, MANIFEST, MAX_MANIFEST_BYTES, RecoveryReport, TMP_SUFFIX, file_len,
     hash_of, is_sha, listing, names_in, rel, short,
 };
-use crate::safety::{is_link, shown};
+use crate::safety::{InboxPath, is_link, shown};
 use crate::write::{checkpoint, fault};
 
 /// Where duplicates go, inside the drop folder.
@@ -1810,14 +1810,20 @@ pub(crate) fn recover_pull(
             } else if tgt_hash.is_some() && file_len(&target) == Some(0) {
                 // The reservation of the fallback without links.
                 std::fs::rename(&staged, &target).map_err(|err| err.to_string())
-            } else if tgt_hash.is_some() {
-                Err(format!("{} is taken by another file", e.target))
             } else {
-                crate::safety::ensure_inbox_parent(&inbox, &target)
-                    .and_then(|()| {
-                        std::fs::hard_link(&staged, &target).map_err(|err| err.to_string())
+                InboxPath::recorded(&e.target, &cfg.inbox_dir)
+                    .and_then(|at| {
+                        crate::safety::put_back(&inbox, &at, &staged).map(|now| (at, now))
                     })
-                    .and_then(|()| std::fs::remove_file(&staged).map_err(|err| err.to_string()))
+                    .map(|(at, now)| {
+                        if now != at {
+                            notes.push(format!(
+                                "{} is taken, so the file is {}",
+                                e.target,
+                                now.rel(&cfg.inbox_dir)
+                            ));
+                        }
+                    })
             };
             match placed {
                 Ok(()) => {
