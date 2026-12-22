@@ -312,7 +312,14 @@ fn the_powershell_installer() {
     assert!(near.join("europenny.exe").is_file());
     assert!(backup.is_file() && !left.exists());
     let added = std::fs::read_to_string(&path_file).unwrap();
-    assert_eq!(added.lines().next(), near.to_str(), "{added}");
+    // The shell may write the long form of a short name (RUNNER~1).
+    let first = Path::new(added.lines().next().unwrap());
+    assert!(first.is_absolute(), "{added}");
+    assert_eq!(
+        first.canonicalize().unwrap(),
+        near.canonicalize().unwrap(),
+        "{added}"
+    );
     let exe = dir.join("europenny.exe");
     let before = std::fs::read(&exe).unwrap();
     // A new program that does not start: the old one, and nothing else, is
