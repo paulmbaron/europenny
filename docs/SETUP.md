@@ -66,9 +66,9 @@ claude plugin marketplace update europenny
 claude plugin update europenny@europenny
 ```
 
-Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote. It says so, and changes nothing. Your folder, your settings and your records stay as they are.
+Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote. It says so, and changes nothing. If the version is still the old one after the install line, the new program is not ready for download yet: nothing is broken, try again later. Your folder, your settings and your records stay as they are.
 
-**To hear of a new version,** turn on automatic updates for the plugin once: type `/plugin` in a chat, choose Marketplaces, then europenny, and turn auto-update on. Claude Code then fetches a new plugin by itself, and the next chat tells you once that a new europenny is available. europenny itself never looks on the internet, and it updates the program only when you say so.
+**To hear of a new version,** turn on automatic updates for the plugin once: type `/plugin` in a chat, choose Marketplaces, then europenny, and turn auto-update on. Claude Code then fetches a new plugin by itself, and the next chat tells you that a new europenny is available, and once more after two weeks if you have not updated. europenny itself never looks on the internet, and it updates the program only when you say so.
 
 ## If something does not work
 - **An error at each start of a chat that `europenny` is not found:** the program is not on the PATH Claude Code sees. Run `europenny --version` in a new terminal; when that works, restart Claude Code, else repeat step 1.

@@ -32,7 +32,7 @@ Only when the person asks for it in this chat; never on your own initiative and 
 
    The first two install into `~/.local/bin` and `%LOCALAPPDATA%\Programs\europenny`. When step 1 names another folder, give them that one, so that no second copy is made: `| EUROPENNY_INSTALL_DIR="<folder>" sh`, or `$env:EUROPENNY_INSTALL_DIR = "<folder>"` before the PowerShell line.
 3. Say which version `europenny --version` names now. If step 2 failed, say so and stop here.
-4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`.
+4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`. When the install line ran and `europenny --version` is still older than the plugin's version (`claude plugin list`), say that the new version is not ready for download yet, that nothing is broken and to try again later; do not retry or look for other sources.
 5. Tell the person that every open chat needs a restart, this one too.
 
 ## Weekly check

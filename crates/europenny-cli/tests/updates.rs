@@ -165,6 +165,30 @@ fn a_newer_plugin_is_told_once_per_version() {
     assert_eq!(text(&w.start(&next).stdout), plain);
 }
 
+/// Still older two weeks later: said once more, then never again.
+#[test]
+fn a_newer_plugin_is_told_again_after_two_weeks() {
+    let w = World::used();
+    let plain = text(&w.start(&[]).stdout);
+    let new = ["--plugin-version", "99.0.0"];
+    let person = hint(&w.start(&new)).unwrap().0;
+    let told = "_europenny/sessions/update-told-99.0.0";
+    let ago = |days: i64| {
+        (chrono::Utc::now() - chrono::Duration::days(days))
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    };
+    assert_eq!(&w.read(told)[..10], &ago(0)[..10]);
+    for quiet in [ago(13), ago(-30), String::new(), "x".into()] {
+        w.write(told, &quiet);
+        assert_eq!(text(&w.start(&new).stdout), plain, "{quiet}");
+    }
+    w.write(told, &ago(15));
+    assert_eq!(hint(&w.start(&new)).unwrap().0, person);
+    assert_eq!(text(&w.start(&new).stdout), plain);
+    w.write(told, &ago(400));
+    assert_eq!(text(&w.start(&new).stdout), plain);
+}
+
 #[test]
 fn the_hint_is_silent_without_a_newer_version() {
     let w = World::used();
@@ -321,14 +345,25 @@ fn files_of_a_newer_version_are_refused_in_plain_words() {
     w.write(decisions, &format!("{good}- later: 1\n"));
     refuses(&w, &["decisions"], "", field);
     refuses(&w, &["session", "note", "-"], &draft, field);
-    // Damage that is no unknown field keeps its own message.
-    w.write(decisions, &format!("{good}later\n"));
-    let out = run(&["decisions", "--data", w.data()], "", false);
-    let err = text(&out.stderr);
-    assert!(
-        err.contains("undo the hand edit") && !err.contains(NEWER),
-        "{err}"
-    );
+    // So does a value this version does not know in a field it knows.
+    let state = "- state: \"current\"";
+    assert!(good.contains(state));
+    w.write(decisions, &good.replace(state, "- state: \"later\""));
+    refuses(&w, &["decisions"], "", "unknown variant `later`");
+    // Damage keeps its own message: broken lines, a value of a wrong type.
+    for bad in [
+        format!("{good}later\n"),
+        good.replace(state, "- state: 5"),
+        good.replace(state, "- state: later"),
+    ] {
+        w.write(decisions, &bad);
+        let out = run(&["decisions", "--data", w.data()], "", false);
+        let err = text(&out.stderr);
+        assert!(
+            err.contains("undo the hand edit") && !err.contains(NEWER),
+            "{err}"
+        );
+    }
     w.write(decisions, &good);
 
     let projects = "_europenny/projects.md";
@@ -354,6 +389,11 @@ fn files_of_a_newer_version_are_refused_in_plain_words() {
     refuses(&w, &["session", "queue"], "", field);
     refuses(&w, &["session", "sweep"], "", field);
     refuses(&w, &["session", "note", "-"], &draft, field);
+    w.write(
+        queue,
+        &lines.replacen("\"state\":\"", "\"state\":\"later-", 1),
+    );
+    refuses(&w, &["session", "sweep"], "", "unknown variant");
     w.write(queue, &lines);
     // With every file back as it was, the same note is stored.
     let out = note(&w, &draft);
@@ -364,6 +404,8 @@ fn files_of_a_newer_version_are_refused_in_plain_words() {
     w.write(archive, &raw.replacen("\"version\":1", "\"version\":2", 1));
     std::fs::remove_file(&w.chat).unwrap();
     refuses(&w, &["session", "digest", "s-1"], "", "version 2");
+    w.write(archive, &format!("{raw}{{\"kind\":\"later\"}}\n"));
+    refuses(&w, &["session", "digest", "s-1"], "", "unknown variant");
 }
 
 #[test]

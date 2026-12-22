@@ -102,7 +102,7 @@ pub use transcript::{
     read_transcript, read_transcript_at, read_transcript_file, read_transcript_file_at,
     read_transcript_file_resumed, read_transcript_resumed, segments_of, sentences,
 };
-pub use update::{UPDATE_TOLD_PREFIX, newer_plugin, tell_update_once};
+pub use update::{UPDATE_REMINDED_PREFIX, UPDATE_TOLD_PREFIX, newer_plugin, tell_update};
 
 #[cfg(test)]
 mod acceptance;

@@ -16,7 +16,7 @@ use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
     MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text, old_context,
-    start_refusal, sweep_with, tell_update_once,
+    start_refusal, sweep_with, tell_update,
 };
 use serde_json::{Map, Value, json};
 
@@ -342,7 +342,7 @@ pub fn run_mark(args: &[String]) -> i32 {
                 let update = args
                     .plugin_version
                     .filter(|_| m.registered)
-                    .and_then(|v| tell_update_once(&data, &v, env!("CARGO_PKG_VERSION")));
+                    .and_then(|v| tell_update(&data, &v, env!("CARGO_PKG_VERSION"), &now));
                 if let Some((person, model)) = update {
                     let brief = start_text(&data, m.made, &now);
                     let more: Vec<&str> =
