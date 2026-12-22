@@ -1063,6 +1063,7 @@ fn bare() -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path().join("data");
     std::fs::create_dir_all(r.join("a")).unwrap();
+    crate::testutil::used(&r);
     (tmp, r)
 }
 

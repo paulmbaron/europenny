@@ -675,7 +675,7 @@ fn inbox_hashes(cfg: &IntakeConfig) -> HashMap<String, String> {
             continue;
         }
         let p = inbox.join(&n);
-        if is_link(&p) {
+        if is_link(&p) || crate::safety::is_own_folder_name(&n) {
             continue;
         }
         if p.is_dir() {

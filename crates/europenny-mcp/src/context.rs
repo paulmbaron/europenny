@@ -29,6 +29,9 @@ pub struct Settings {
     /// Why the folder names cannot be known (a damaged settings file):
     /// every tool answers with it.
     pub folders_problem: Option<String>,
+    /// Why the set-up at the server's start failed, if it did: every tool
+    /// says so as long as the folder has no names.
+    pub set_up_problem: Option<String>,
     /// Name of the sheets folder inside each vault.
     pub sheets_dir: String,
     /// Names accepted as the `user` level.
@@ -235,6 +238,7 @@ impl Settings {
             db_path: data_dir.join("_europenny").join("europenny.db"),
             data_dir,
             folders_problem: None,
+            set_up_problem: None,
             sheets_dir: names.sheets,
             user_aliases: Vec::new(),
             inbox_dir: names.inbox,
@@ -267,8 +271,15 @@ impl Settings {
             Some(no_data_message(&self.data_dir))
         } else if self.folders_problem.is_some() {
             self.folders_problem.clone()
+        } else if let Some(why) = &self.set_up_problem
+            && europenny_intake::Folders::known(&self.data_dir).is_err()
+        {
+            Some(format!(
+                "the data folder {} could not be set up, so nothing is read or written: {why}",
+                europenny_intake::shown(&self.data_dir)
+            ))
         } else if self.profile == ToolProfile::Unattended
-            && !europenny_intake::Folders::settled(&self.data_dir)
+            && europenny_intake::Folders::known(&self.data_dir).is_err()
         {
             // Only a start with the person gives a folder its names: until
             // then nothing here is known to be europenny's.

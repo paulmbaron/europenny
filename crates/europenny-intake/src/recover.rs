@@ -45,7 +45,9 @@ use crate::error::IntakeError;
 use crate::inbox::STAGING_PREFIX;
 use crate::lock::WriteLock;
 use crate::outside::{Place, is_absolute_text, locate};
-use crate::safety::{InboxPath, check_id, check_vault, is_link, plain_segments, put_back, shown};
+use crate::safety::{
+    InboxPath, check_id, check_vault, is_link, plain_segments, put_back, same_place, shown,
+};
 
 /// Suffix of the temporary file a write copies through.
 pub(crate) const TMP_SUFFIX: &str = ".europenny-tmp";
@@ -519,12 +521,25 @@ fn run_with(
 ) -> Result<RecoveryReport, IntakeError> {
     cfg.require_data()?;
     let mut report = RecoveryReport::default();
+    // The inbox, and those of earlier names: a write cut off there is found
+    // whatever the inbox is called now. One folder is looked at once.
+    let known = cfg.everywhere();
+    let mut inboxes: Vec<&IntakeConfig> = Vec::new();
+    for c in &known {
+        let p = c.inbox_path();
+        if p.is_dir() && !is_link(&p) && !inboxes.iter().any(|o| same_place(&o.inbox_path(), &p)) {
+            inboxes.push(c);
+        }
+    }
     if running {
-        let inbox = cfg.inbox_path();
-        for name in names_in(&inbox) {
-            if crate::pull::is_staging_name(&name) {
+        for name in inboxes.iter().flat_map(|c| {
+            let p = c.inbox_path();
+            names_in(&p).into_iter().map(move |n| p.join(n))
+        }) {
+            let last = name.file_name().map(|n| n.to_string_lossy().into_owned());
+            if last.is_some_and(|n| crate::pull::is_staging_name(&n)) {
                 report.leftovers.push(Leftover {
-                    path: rel(cfg, &inbox.join(&name)),
+                    path: rel(cfg, &name),
                     state: LeftoverState::WriteRunning,
                     detail: "the staging folder of a write that is running now".into(),
                     action: "left alone: the running write or pull settles it itself; list the inbox again when it has ended"
@@ -543,13 +558,22 @@ fn run_with(
         .iter()
         .flat_map(|s| s.originals.iter().map(|o| o.file.to_lowercase()))
         .collect();
-    let inbox = cfg.inbox_path();
-    if inbox.is_dir() && !is_link(&inbox) {
+    for cfg in inboxes {
+        let inbox = cfg.inbox_path();
         for name in names_in(&inbox) {
             let path = inbox.join(&name);
             let lower = name.to_ascii_lowercase();
             if let Some(id) = name.strip_prefix(STAGING_PREFIX) {
-                staging(cfg, &path, id, act, &sheet_files, &mut report, &mut named);
+                staging(
+                    cfg,
+                    &known,
+                    &path,
+                    id,
+                    act,
+                    &sheet_files,
+                    &mut report,
+                    &mut named,
+                );
             } else if name.starts_with(crate::pull::PULL_PREFIX) {
                 crate::pull::recover_pull(cfg, &path, act, &mut report);
             } else if lower.starts_with(STAGING_PREFIX) {
@@ -636,8 +660,10 @@ fn remove(
     removed.push(rel(cfg, p));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn staging(
     cfg: &IntakeConfig,
+    known: &[IntakeConfig],
     path: &Path,
     id: &str,
     act: bool,
@@ -734,7 +760,13 @@ fn staging(
             return;
         }
     };
-    let r = match validate(cfg, &manifest, id, path) {
+    // Its sheets folder may be called as before, too.
+    let checked = known.iter().map(|k| {
+        let c = cfg.clone().with_facts(k.facts.clone());
+        validate(&c, &manifest, id, path)
+    });
+    let checked = checked.reduce(|a, b| if a.is_ok() { a } else { b.or(a) });
+    let r = match checked.unwrap_or_else(|| validate(cfg, &manifest, id, path)) {
         Ok(r) => r,
         Err(e) => {
             needs_look(
@@ -1189,6 +1221,71 @@ mod tests {
                     assert!(rec(root).is_clean(), "{at}");
                 }
             }
+        }
+    }
+
+    /// Staging folders in the inbox of earlier names are found, named and
+    /// recovered, whatever the inbox is called now.
+    #[test]
+    fn a_write_cut_off_under_the_old_names_is_recovered() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+        crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+        std::fs::create_dir(root.join("inbox")).unwrap();
+        std::fs::write(
+            root.join("_europenny/europenny.toml"),
+            "[folders]\ninbox = \"inbox\"\nsheets = \"sheets\"\n",
+        )
+        .unwrap();
+        let cfg = IntakeConfig::new(root)
+            .with_inbox_dir("inbox")
+            .with_facts(europenny_facts::Config::default().with_sheets_dir("sheets"));
+        let base = cfg.load_base().unwrap();
+        let shown = crate::list_inbox(&cfg, &base).unwrap().notes.join("\n");
+        assert!(shown.contains("eingang/.europenny-staging-"), "{shown}");
+        let r = recover(&cfg).unwrap();
+        assert_eq!(r.exit_code(), 0, "{r:?}");
+        assert_eq!(
+            std::fs::read(root.join("eingang/doc.jpg")).unwrap(),
+            b"ONLY COPY"
+        );
+        assert!(!root.join(format!("vertraege/akten/{ID}.jpg")).exists());
+        assert!(recover(&cfg).unwrap().is_clean());
+    }
+
+    /// Nothing is taken from a folder `_europenny` in the inbox, and it is
+    /// named as not read; what an earlier version took from there goes back.
+    #[test]
+    fn an_own_folder_in_the_inbox_is_left_alone() {
+        for name in ["_europenny", "_Europenny"] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            let place = format!("eingang/{name}/doc.jpg");
+            std::fs::create_dir(root.join("eingang").join(name)).unwrap();
+            std::fs::write(root.join(&place), "ONLY COPY").unwrap();
+            let e = write(root, &gym(), &[&place]).unwrap_err();
+            assert!(e.contains("own folder"), "{e}");
+            let cfg = IntakeConfig::new(root);
+            let l = crate::list_inbox(&cfg, &cfg.load_base().unwrap()).unwrap();
+            assert!(!l.files.iter().any(|f| f.path.contains(name)));
+            assert!(
+                l.notes
+                    .iter()
+                    .any(|n| n.contains(name) && n.contains("not read")),
+                "{:?}",
+                l.notes
+            );
+            // A manifest as an earlier version wrote it.
+            std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+            std::fs::remove_file(root.join(&place)).unwrap();
+            crashed_write(root, &gym(), &["eingang/doc.jpg"], "staged");
+            let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+            let m = std::fs::read_to_string(st.join(MANIFEST)).unwrap();
+            std::fs::write(st.join(MANIFEST), m.replace("eingang/doc.jpg", &place)).unwrap();
+            let r = rec(root);
+            assert_eq!(r.exit_code(), 0, "{r:?}");
+            assert_eq!(std::fs::read(root.join(&place)).unwrap(), b"ONLY COPY");
         }
     }
 

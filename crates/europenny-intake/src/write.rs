@@ -565,7 +565,8 @@ fn resolve_original(
             let (p, at) = resolve_in_inbox(cfg, root_canon, given, &at)?;
             // The file taken is the file named; checked by every plan, so
             // before hashing and again under the write lock.
-            if std::fs::canonicalize(given.trim()).ok().as_ref() != Some(&p) {
+            if !std::fs::canonicalize(given.trim()).is_ok_and(|c| crate::safety::same_place(&c, &p))
+            {
                 return Err(format!(
                     "`{given}` is not the file {} that would be filed; nothing is moved",
                     at.rel(&cfg.inbox_dir)

@@ -668,7 +668,7 @@ fn journal_lock(db: &Path) -> Result<StoreLock> {
             }
         }
         None => StoreLock {
-            lock: europenny_intake::JournalLock::acquire(&store_folder(db))?,
+            lock: europenny_intake::JournalLock::beside_store(&store_folder(db))?,
             logged: false,
         },
     })

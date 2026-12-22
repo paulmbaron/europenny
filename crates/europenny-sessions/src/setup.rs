@@ -652,9 +652,10 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
         Err(e) => return Err(io_err(data_dir)(e)),
     };
     let first = !europenny_intake::used_before(data_dir);
-    let own = europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
+    // The names first: nothing is written into a folder without them.
     let new = europenny_intake::Folders::set_up_new(data_dir)
         .map_err(|e| SessionError::refused(e.to_string()))?;
+    let own = europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
     // Of two first starts at once only one leaves the note: the one that wrote
     // the settings or, in a folder that keeps its old names and gets none,
     // the one that makes the sessions folder.
@@ -927,7 +928,7 @@ mod tests {
     fn a_hook_learns_drops_and_refuses_with_the_fix() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
-        std::fs::create_dir(&data).unwrap();
+        ensure_data_dir(&data).unwrap();
         let t1 = "2026-12-21T08:00:00.000Z";
         let first = tmp.path().join("one").join("projects");
         let second = tmp.path().join("two").join("projects");

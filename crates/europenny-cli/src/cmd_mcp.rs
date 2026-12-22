@@ -139,10 +139,13 @@ pub fn run(args: &[String]) -> i32 {
                 settings = settings.with_folders(inbox.as_deref(), sheets_dir.as_deref());
                 settings.created_now = made;
             }
-            Err(e) => eprintln!(
-                "europenny mcp: the data folder {} is not ready: {e}; serving anyway, every tool will report it",
-                settings.data_dir.display()
-            ),
+            Err(e) => {
+                eprintln!(
+                    "europenny mcp: the data folder {} is not ready: {e}; serving anyway, every tool will report it",
+                    settings.data_dir.display()
+                );
+                settings.set_up_problem = Some(e.to_string());
+            }
         }
     }
     match serve_stdio(settings) {

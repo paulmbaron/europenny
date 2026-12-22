@@ -3,15 +3,17 @@
 use std::path::{Path, PathBuf};
 
 use europenny_facts::{Config, FactBase};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::drop::{CONFIG_FILE, SystemDirs};
 use crate::error::{IntakeError, io_err};
 use crate::safety::check_vault;
+use crate::write::checkpoint;
 
 /// The names of the inbox folder and of the sheets folder inside each
-/// vault. [`Folders::of`] is the one place that decides them.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// vault. [`Names::read`] is the one place that decides them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Folders {
     pub inbox: String,
     pub sheets: String,
@@ -44,13 +46,14 @@ fn inbox_names() -> impl Iterator<Item = String> {
 
 /// The settings text `old` of a new data folder (`None`: no file yet) with
 /// its `[folders]` table; what was in it stays as it is.
-fn new_settings(old: Option<&str>, inbox: &str) -> String {
+fn new_settings(old: Option<&str>, names: &Folders) -> String {
+    let Folders { inbox, sheets } = names;
     let table = format!(
         "# The names of the folders in it: what waits, and the sheets inside each top
 # folder. Keep this table: europenny finds its sheets by it.
 [folders]
 inbox = \"{inbox}\"
-sheets = \"{NEW_SHEETS}\"
+sheets = \"{sheets}\"
 "
     );
     match old {
@@ -82,119 +85,13 @@ sheets = \"{NEW_SHEETS}\"
     }
 }
 
-/// What the top of a data folder shows about its folder names.
-#[derive(Debug, Default)]
-struct Seen {
-    /// europenny worked here before ([`used_before`]), or its settings have
-    /// a `[folders]` table.
-    used: bool,
-    /// A sheet of europenny lies in an `akten` folder: proof by itself.
-    /// Looked for only where the rest does not decide.
-    old_sheet: bool,
-    /// Folders of the old names. The person may have their own.
-    eingang: bool,
-    akten: bool,
-    /// Folders of the new names: a `sheets` in a top folder, the inboxes.
-    sheets: bool,
-    inbox: bool,
-    own_inbox: bool,
-    /// The first place that could not be read.
-    unreadable: Option<String>,
-}
-
-impl Seen {
-    /// A folder name alone proves nothing: without a trace of earlier use
-    /// the folder is new, whatever the person's own folders are called.
-    fn is_new(&self) -> bool {
-        !self.used && !self.old_sheet
-    }
-}
-
-/// Whether `p` is there; `None` when that cannot be told: only "not found"
-/// means that it is not.
-fn there(p: &Path) -> Option<bool> {
-    match std::fs::symlink_metadata(p) {
-        Ok(_) => Some(true),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(false),
-        Err(_) => None,
-    }
-}
-
-/// Look at the top of `data_dir` (`table`: its settings have a `[folders]`
-/// table); a missing folder shows nothing.
-fn look(data_dir: &Path, table: bool) -> Seen {
-    let old = Folders::default();
-    let mut seen = Seen {
-        used: table || used_before(data_dir),
-        ..Seen::default()
-    };
-    let mut has = |p: PathBuf| {
-        there(&p).unwrap_or_else(|| {
-            seen.unreadable
-                .get_or_insert_with(|| crate::safety::shown(&p));
-            false
-        })
-    };
-    let (mut akten, mut sheets) = (false, false);
-    let eingang = has(data_dir.join(&old.inbox));
-    let inbox = data_dir.join(NEW_INBOX);
-    let inbox = has(inbox.clone()) && inbox.is_dir();
-    let own_inbox = has(data_dir.join(OWN_INBOX));
-    match std::fs::read_dir(data_dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => {
-            seen.unreadable = Some(crate::safety::shown(data_dir));
-        }
-        Ok(entries) => {
-            for e in entries {
-                let Ok(e) = e else {
-                    seen.unreadable = Some(crate::safety::shown(data_dir));
-                    continue;
-                };
-                let name = e.file_name().to_string_lossy().into_owned();
-                let p = e.path();
-                // System folders at the root of a drive cannot be read.
-                if name.starts_with('.')
-                    || !p.is_dir()
-                    || e.metadata()
-                        .is_ok_and(|m| crate::index_scope::hidden_or_system(&m))
-                {
-                    continue;
-                }
-                let mut has = |p: PathBuf| {
-                    there(&p).unwrap_or_else(|| {
-                        seen.unreadable
-                            .get_or_insert_with(|| crate::safety::shown(&p));
-                        false
-                    })
-                };
-                akten |= has(p.join(&old.sheets));
-                sheets |=
-                    crate::index_scope::is_area_name(&name, NEW_INBOX) && has(p.join(NEW_SHEETS));
-            }
-        }
-    }
-    seen.eingang = eingang;
-    seen.akten = akten;
-    seen.sheets = sheets;
-    seen.inbox = inbox;
-    seen.own_inbox = own_inbox;
-    // The person's own `Akten` is no trace of europenny; a sheet in it is.
-    if akten && (!seen.used || inbox || own_inbox) {
-        match holds_sheet(data_dir) {
-            Ok(x) => seen.old_sheet = x,
-            Err(p) => {
-                seen.unreadable.get_or_insert(p);
-            }
-        }
-    }
-    seen
-}
-
 /// Whether a sheet, also a damaged one, lies in a folder of the old name, or
 /// what of it cannot be read.
 fn holds_sheet(data_dir: &Path) -> Result<bool, String> {
-    let base = europenny_facts::FactBase::load(data_dir, &Config::default())
+    if !data_dir.is_dir() {
+        return Ok(false);
+    }
+    let base = FactBase::load(data_dir, &Config::default())
         .map_err(|e| europenny_facts::one_line(&e.to_string()))?;
     if !base.sheets().is_empty() {
         return Ok(true);
@@ -220,80 +117,151 @@ fn like_a_sheet(text: &str) -> bool {
     front && has("id:") && has("subject:")
 }
 
+/// europenny's own record of the names it chose at set-up, so that they do
+/// not depend on the settings file, which the person edits.
+const RECORD: &str = "folders.json";
+
 /// True when europenny worked in `data_dir` before: `_europenny` holds
-/// something beside the settings file, or cannot be read. Settings can be
-/// written before the first start (to keep no copy of the chats, say), and a
-/// name that starts with a dot is a file another start is writing just now
-/// or the system's: neither counts.
+/// something beside the settings, which can be written before the first
+/// start, and the record, or cannot be read. A name that starts with a dot
+/// is a file being written just now or the system's.
 pub fn used_before(data_dir: &Path) -> bool {
+    has_trace(data_dir).unwrap_or(true)
+}
+
+/// [`used_before`], or why it cannot be told.
+fn has_trace(data_dir: &Path) -> std::io::Result<bool> {
     let no_trace = |name: &str| {
         name.starts_with('.')
             || name.eq_ignore_ascii_case("europenny.toml")
+            || name == RECORD
             || crate::index_scope::clutter_name(name)
     };
-    match std::fs::read_dir(data_dir.join("_europenny")) {
-        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
-        Ok(mut d) => !d.all(|e| e.is_ok_and(|e| no_trace(&e.file_name().to_string_lossy()))),
-    }
-}
-
-/// The names for a data folder without a table that is not new, or why they
-/// cannot be told: never the old ones where the folder shows the new; `None`
-/// for a new folder. A pure decision.
-fn names_from(seen: &Seen) -> Result<Option<Folders>, String> {
-    let new_names = seen.sheets && (seen.inbox || seen.own_inbox);
-    if seen.old_sheet || (seen.used && (seen.eingang || seen.akten) && !new_names) {
-        return Ok(Some(Folders::default()));
-    }
-    if let Some(p) = &seen.unreadable {
-        return Err(format!("{p} cannot be read"));
-    }
-    if seen.is_new() {
-        return Ok(None);
-    }
-    match (seen.sheets, seen.inbox, seen.own_inbox) {
-        (false, false, false) => Ok(Some(Folders::default())),
-        (false, ..) => {
-            Err("there is an inbox folder of the new names, but no table that names it".to_string())
+    let entries = match std::fs::read_dir(data_dir.join("_europenny")) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        r => r?,
+    };
+    for e in entries {
+        if !no_trace(&e?.file_name().to_string_lossy()) {
+            return Ok(true);
         }
-        (true, true, false) => Ok(Some(Folders {
-            inbox: NEW_INBOX.to_string(),
-            sheets: NEW_SHEETS.to_string(),
-        })),
-        _ => Err("there are `sheets` folders but not one clear inbox folder".to_string()),
+    }
+    Ok(false)
+}
+
+/// True when a write or pull of europenny was cut off in the `eingang` of
+/// this folder: a staging folder there holds its manifest.
+fn cut_off_in_old_inbox(data_dir: &Path) -> bool {
+    std::fs::read_dir(data_dir.join(Folders::default().inbox)).is_ok_and(|d| {
+        d.filter_map(Result::ok).any(|e| {
+            crate::pull::is_staging_name(&e.file_name().to_string_lossy())
+                && e.path().join(crate::recover::MANIFEST).is_file()
+        })
+    })
+}
+
+/// The names of the folders in a data folder and where they stand.
+struct Names {
+    /// `[folders]` of the settings file.
+    table: Option<FoldersTable>,
+    /// What set-up recorded.
+    record: Option<Folders>,
+    /// The names; `None` for a new folder, not yet set up.
+    known: Option<Folders>,
+}
+
+impl Names {
+    /// Each name from the table, else from the record, else the old one
+    /// where europenny was used before there was a record. What the person's
+    /// own folders are called decides nothing.
+    fn read(data_dir: &Path) -> Result<Names, IntakeError> {
+        let table = settings_text(data_dir)?.map_or(Ok(None), |t| folders_table(&t))?;
+        let (inbox, sheets) = match &table {
+            Some(t) => (t.inbox.clone(), t.sheets.clone()),
+            None => (None, None),
+        };
+        // Then nothing else is needed, not even a record that can be read.
+        let both = inbox.is_some() && sheets.is_some();
+        let record = match record(data_dir) {
+            Err(_) if both => None,
+            r => r?,
+        };
+        let base = match &record {
+            Some(r) => Some(r.clone()),
+            None if both
+                || has_trace(data_dir)
+                    .map_err(|e| problem(&format!("_europenny cannot be read ({e})")))?
+                || cut_off_in_old_inbox(data_dir)
+                || holds_sheet(data_dir)
+                    .map_err(|p| problem(&format!("{p} cannot be read")))? =>
+            {
+                Some(Folders::default())
+            }
+            None => None,
+        };
+        let known = base.map(|b| Folders {
+            inbox: inbox.unwrap_or(b.inbox),
+            sheets: sheets.unwrap_or(b.sheets),
+        });
+        Ok(Names {
+            table,
+            record,
+            known,
+        })
+    }
+
+    /// The names a new folder gets; `reserve` makes its inbox.
+    fn choose(&self, data_dir: &Path, reserve: bool) -> Result<Folders, IntakeError> {
+        let t = self.table.as_ref();
+        Ok(Folders {
+            inbox: match t.and_then(|t| t.inbox.clone()) {
+                Some(n) => n,
+                None => free_inbox(data_dir, reserve)?,
+            },
+            sheets: t
+                .and_then(|t| t.sheets.clone())
+                .unwrap_or_else(|| NEW_SHEETS.to_string()),
+        })
     }
 }
 
-/// True for a real folder with nothing in it.
-fn is_empty_dir(p: &Path) -> bool {
-    !crate::safety::is_link(p) && std::fs::read_dir(p).is_ok_and(|mut d| d.next().is_none())
+/// The record of set-up; `None` when there is none.
+fn record(data_dir: &Path) -> Result<Option<Folders>, IntakeError> {
+    let bad = |e: String| problem(&format!("_europenny/{RECORD} cannot be read ({e})"));
+    let text = match std::fs::read_to_string(data_dir.join("_europenny").join(RECORD)) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(bad(e.to_string())),
+    };
+    let f: Folders = serde_json::from_str(&text).map_err(|e| bad(e.to_string()))?;
+    for n in [&f.inbox, &f.sheets] {
+        check_vault(n, "").map_err(bad)?;
+    }
+    Ok(Some(f))
+}
+
+fn write_record(data_dir: &Path, names: &Folders) -> std::io::Result<()> {
+    let path = crate::safety::make_tool_dir(data_dir)?.join(RECORD);
+    let text = serde_json::to_string_pretty(names)?;
+    crate::safety::replace_with_new_file(&path, text.as_bytes(), || Ok(()))
 }
 
 /// The inbox a new data folder gets: the first of [`inbox_names`] that is
-/// not there or is empty. With `reserve` it is made, by exclusive creation,
-/// and the second value says whether this call made it. A folder with
+/// not there or is an empty real folder; `reserve` makes it. A folder with
 /// something in it is the person's own, whatever its name.
-fn free_inbox(data_dir: &Path, reserve: bool) -> Result<(String, bool), IntakeError> {
+fn free_inbox(data_dir: &Path, reserve: bool) -> Result<String, IntakeError> {
     for name in inbox_names() {
         let p = data_dir.join(&name);
-        if is_empty_dir(&p) {
-            return Ok((name, false));
-        }
-        if there(&p) != Some(false) {
-            continue;
-        }
-        if !reserve {
-            return Ok((name, false));
-        }
-        match std::fs::create_dir(&p) {
-            Ok(()) => return Ok((name, true)),
-            // Made meanwhile by another start: it is empty, or not ours.
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                if is_empty_dir(&p) {
-                    return Ok((name, false));
+        match std::fs::symlink_metadata(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if reserve {
+                    std::fs::create_dir(&p).map_err(io_err(&p))?;
                 }
+                return Ok(name);
             }
-            Err(e) => return Err(io_err(&p)(e)),
+            _ if crate::safety::is_link(&p) => {}
+            _ if std::fs::read_dir(&p).is_ok_and(|mut d| d.next().is_none()) => return Ok(name),
+            _ => {}
         }
     }
     Err(problem("there is no free name for the inbox folder"))
@@ -308,113 +276,119 @@ fn settings_text(data_dir: &Path) -> Result<Option<String>, IntakeError> {
     }
 }
 
-/// The `[folders]` table of the data folder; `None` without one.
-fn table_of(data_dir: &Path) -> Result<Option<FoldersTable>, IntakeError> {
-    settings_text(data_dir)?.map_or(Ok(None), |t| folders_table(&t))
+/// Add `[folders]` with `names` to the settings file, behind what is in it.
+fn add_table(data_dir: &Path, names: &Folders) -> Result<(), IntakeError> {
+    let path = settings_path(data_dir);
+    let old = settings_text(data_dir)?;
+    let text = new_settings(old.as_deref(), names);
+    if folders_table(&text)?.is_none() {
+        return Err(problem(&format!("{CONFIG_FILE} is damaged")));
+    }
+    crate::safety::replace_with_new_file(&path, text.as_bytes(), || {
+        // Never over what the person wrote meanwhile.
+        match settings_text(data_dir) {
+            Ok(now) if now == old => Ok(()),
+            _ => Err(std::io::Error::other("it was changed just now")),
+        }
+    })
+    .map_err(io_err(&path))
 }
 
 impl Folders {
-    /// The names for `data_dir`: a name given on the command line wins, then
-    /// `[folders]` of its settings file, then what the folder itself shows
-    /// ([`names_from`]); for a new folder the names it will get. An error
-    /// when the settings file cannot be read or its table cannot be used, or
-    /// when the names cannot be told.
+    /// The names for `data_dir`: one given on the command line wins, then
+    /// those of the folder ([`Names::read`]); for a new folder the names it
+    /// will get. An error when the settings or the record cannot be used.
     pub fn of(
         data_dir: &Path,
         inbox: Option<&str>,
         sheets: Option<&str>,
     ) -> Result<Folders, IntakeError> {
-        let own = |n: Option<&str>| n.map(str::to_string);
-        let (mut inbox, mut sheets) = (own(inbox), own(sheets));
-        let mut table = false;
-        if (inbox.is_none() || sheets.is_none())
-            && let Some(t) = table_of(data_dir)?
-        {
-            table = true;
-            inbox = inbox.or(t.inbox);
-            sheets = sheets.or(t.sheets);
-        }
-        if let (Some(inbox), Some(sheets)) = (&inbox, &sheets) {
+        if let (Some(i), Some(s)) = (inbox, sheets) {
             return Ok(Folders {
-                inbox: inbox.clone(),
-                sheets: sheets.clone(),
+                inbox: i.to_string(),
+                sheets: s.to_string(),
             });
         }
-        let base = match names_from(&look(data_dir, table)).map_err(|why| problem(&why))? {
+        let names = Names::read(data_dir)?;
+        let base = match names.known {
             Some(f) => f,
             None => {
                 check_whole(data_dir)?;
-                Folders {
-                    inbox: free_inbox(data_dir, false)?.0,
-                    sheets: NEW_SHEETS.to_string(),
-                }
+                names.choose(data_dir, false)?
             }
         };
         Ok(Folders {
-            inbox: inbox.unwrap_or(base.inbox),
-            sheets: sheets.unwrap_or(base.sheets),
+            inbox: inbox.map_or(base.inbox, str::to_string),
+            sheets: sheets.map_or(base.sheets, str::to_string),
         })
     }
 
-    /// True when the folder names of `data_dir` are settled: by its settings
-    /// or by a trace of earlier use. False for a folder that
-    /// [`Folders::set_up_new`] has yet to set up.
-    pub fn settled(data_dir: &Path) -> bool {
-        matches!(table_of(data_dir), Ok(Some(_))) || !look(data_dir, false).is_new()
+    /// The names of a data folder that has them. An error for a new one: a
+    /// file written into it before [`Folders::set_up_new`] would look like
+    /// earlier use, and the person's own `eingang` like the inbox of that
+    /// time. Every writer passes here, with the write lock or with the
+    /// folder it writes into.
+    pub fn known(data_dir: &Path) -> Result<Folders, String> {
+        let names = Names::read(data_dir).map_err(|e| match e {
+            IntakeError::Refused(why) => why.join("; "),
+            e => e.to_string(),
+        })?;
+        names.known.ok_or_else(|| {
+            format!(
+                "the data folder {} is not set up yet, so nothing in it is known to be europenny's and nothing is written; a chat with the person, or a command that files or notes something, sets it up when it starts and says so when it cannot",
+                crate::safety::shown(data_dir)
+            )
+        })
     }
 
-    /// Give a new data folder its names, once: an inbox no one else uses and
-    /// the settings file with `[folders]`, added to what the person wrote in
-    /// it before. Nothing is done, and nothing in it changes, for a folder
-    /// that shows an earlier use. True when it was new; an error when that,
-    /// or the settings, cannot be read.
+    /// Give a new data folder its names, once: an inbox no one else uses,
+    /// the record of the names, and `[folders]` in the settings file, added
+    /// to what the person wrote in it before. In this order and under the
+    /// write lock, so a start cut off after any step is finished by the
+    /// next one and starts at once agree. Nothing is ever removed. True when
+    /// this call did it; nothing changes in a folder used before, except
+    /// that the record follows the table.
     pub fn set_up_new(data_dir: &Path) -> Result<bool, IntakeError> {
-        let path = settings_path(data_dir);
-        // Again when another start wrote the settings meanwhile.
-        for _ in 0..3 {
-            let seen = look(data_dir, false);
-            if !seen.is_new() {
-                return Ok(false);
+        let to_do = || -> Result<Option<Names>, IntakeError> {
+            let n = Names::read(data_dir)?;
+            // The record follows the table, for the day the table is lost;
+            // the names stand without it.
+            if n.table.is_some()
+                && n.record != n.known
+                && let Some(f) = &n.known
+            {
+                let _ = write_record(data_dir, f);
             }
-            if table_of(data_dir)?.is_some() {
-                return Ok(false);
-            }
-            if let Some(p) = &seen.unreadable {
-                return Err(problem(&format!("{p} cannot be read")));
-            }
-            check_whole(data_dir)?;
-            let old = settings_text(data_dir)?;
-            crate::safety::tool_dir(data_dir).map_err(io_err(&path))?;
-            let (name, made) = free_inbox(data_dir, true)?;
-            let inbox = data_dir.join(&name);
-            let text = new_settings(old.as_deref(), &name);
-            let named = folders_table(&text).map(|t| t.and_then(|t| t.inbox));
-            let written = if named.is_ok_and(|n| n.as_ref() == Some(&name)) {
-                crate::safety::replace_with_new_file(&path, text.as_bytes(), || {
-                    // Never over what someone wrote meanwhile, and never a
-                    // name whose folder was filled meanwhile.
-                    let same = settings_text(data_dir).is_ok_and(|now| now == old);
-                    if same && is_empty_dir(&inbox) {
-                        Ok(())
-                    } else {
-                        Err(std::io::ErrorKind::AlreadyExists.into())
-                    }
-                })
-            } else {
-                Err(std::io::Error::other("it cannot take the [folders] table"))
-            };
-            let Err(e) = written else {
-                return Ok(true);
-            };
-            if made {
-                // Only while empty; another start may be using it by now.
-                let _ = std::fs::remove_dir(&inbox);
-            }
-            if e.kind() != std::io::ErrorKind::AlreadyExists {
-                return Err(io_err(&path)(e));
-            }
+            // New, or cut off between the record and the table.
+            let open = n.known.is_none()
+                || (n.record.is_some() && n.table.is_none() && !used_before(data_dir));
+            Ok(open.then_some(n))
+        };
+        if to_do()?.is_none() {
+            return Ok(false);
         }
-        Err(problem(&format!("{CONFIG_FILE} changes all the time")))
+        check_whole(data_dir)?;
+        let own = data_dir.join("_europenny");
+        crate::safety::make_tool_dir(data_dir).map_err(io_err(&own))?;
+        let _lock = crate::lock::WriteLock::for_set_up(data_dir).map_err(IntakeError::from_lock)?;
+        let Some(names) = to_do()? else {
+            return Ok(false);
+        };
+        let f = match &names.known {
+            Some(f) => f.clone(),
+            None => {
+                let f = names.choose(data_dir, true)?;
+                checkpoint("setup-reserved");
+                write_record(data_dir, &f).map_err(io_err(&own.join(RECORD)))?;
+                f
+            }
+        };
+        checkpoint("setup-recorded");
+        if names.table.is_none() {
+            add_table(data_dir, &f)?;
+        }
+        checkpoint("setup-settings");
+        Ok(true)
     }
 }
 
@@ -550,28 +524,39 @@ impl IntakeConfig {
     }
 
     /// Why nothing may be moved out of, into or through the inbox: it is not
-    /// the one the settings name nor, without a name there, the `eingang` of
-    /// a folder europenny used before. A folder's name is no permission: it
-    /// may be the person's own. Every write and pull asks this when it plans
-    /// and again under the write lock.
+    /// the one of this data folder ([`Folders::known`]). A folder's name is
+    /// no permission: it may be the person's own. Every write and pull asks
+    /// this when it plans and again under the write lock.
     pub(crate) fn inbox_problem(&self) -> Option<String> {
-        let table = match table_of(&self.data_dir) {
-            Ok(t) => t,
-            Err(e) => return Some(e.to_string()),
-        };
-        let inbox = &self.inbox_dir;
-        if let Some(named) = table.and_then(|t| t.inbox) {
-            return (named != *inbox).then(|| {
-                format!("{NOT_THE_INBOX}: {CONFIG_FILE} names {named}/ as the inbox, not {inbox}/; nothing is moved")
-            });
+        match Folders::known(&self.data_dir) {
+            Err(e) => Some(format!("{NOT_THE_INBOX}: {e}")),
+            Ok(f) => (f.inbox != self.inbox_dir).then(|| {
+                format!(
+                    "{NOT_THE_INBOX}: the inbox of this data folder is {}/, not {}/; nothing is moved. [folders] in {CONFIG_FILE} can name another: inbox = \"...\"",
+                    f.inbox, self.inbox_dir
+                )
+            }),
         }
-        let old = Folders::default();
-        match names_from(&look(&self.data_dir, false)) {
-            Ok(Some(f)) if f == old && *inbox == old.inbox => None,
-            _ => Some(format!(
-                "{NOT_THE_INBOX}: no settings name {inbox}/ as the inbox of this data folder, so it may be the person's own; nothing is moved. A chat with the person sets a new folder up at its start; else [folders] in {CONFIG_FILE} names it: inbox = \"...\""
-            )),
+    }
+
+    /// These settings for every inbox and sheets folder europenny may have
+    /// written into: the ones in use first, then the ones of the table, the
+    /// record and the old names. Recovery looks for cut off writes in all.
+    pub(crate) fn everywhere(&self) -> Vec<IntakeConfig> {
+        let mut all = vec![self.clone()];
+        let names = Names::read(&self.data_dir).ok();
+        let (known, record) = names.map_or((None, None), |n| (n.known, n.record));
+        for f in [known, record, Some(Folders::default())]
+            .into_iter()
+            .flatten()
+        {
+            let facts = self.facts.clone().with_sheets_dir(&f.sheets);
+            let c = self.clone().with_inbox_dir(&f.inbox).with_facts(facts);
+            if !all.contains(&c) {
+                all.push(c);
+            }
         }
+        all
     }
 
     /// Load all sheets with the real loader.
@@ -613,9 +598,10 @@ mod tests {
         for d in [mk("empty", &[]), mk("papers", &["Auto/2024", "Wohnen"])] {
             // The names it will get, before and after.
             assert_eq!(Folders::of(&d, None, None).unwrap(), new);
-            assert!(!d.join("inbox").exists() && !Folders::settled(&d));
+            assert!(!d.join("inbox").exists() && Folders::known(&d).is_err());
             assert!(Folders::set_up_new(&d).unwrap());
-            assert!(d.join("inbox").is_dir() && Folders::settled(&d));
+            assert!(d.join("inbox").is_dir());
+            assert_eq!(Folders::known(&d).unwrap(), new);
             assert_eq!(Folders::of(&d, None, None).unwrap(), new);
             assert!(!Folders::set_up_new(&d).unwrap());
             // A flag wins over the file.
@@ -628,7 +614,7 @@ mod tests {
             mk("inbox-used", &["eingang", "_europenny/index"]),
             sheets_only,
         ] {
-            assert!(Folders::settled(&d));
+            assert!(Folders::known(&d).is_ok());
             let before = crate::testutil::tree_digest_all(&d);
             assert!(!Folders::set_up_new(&d).unwrap());
             assert_eq!(crate::testutil::tree_digest_all(&d), before);
@@ -774,48 +760,49 @@ mod tests {
         assert_eq!(names(&d).unwrap().1, "akten");
     }
 
-    /// Without the table the folders on disk decide, or it is a problem.
+    /// A record that cannot be read is a problem, never a guess, unless the
+    /// table names both folders; then it is written again.
     #[test]
-    fn a_lost_table_is_never_read_as_the_old_names() {
+    fn an_unusable_record() {
         let tmp = tempfile::tempdir().unwrap();
-        let of = |n: &str, dirs: &[&str]| names(&dir(tmp.path(), n, dirs));
-        let new = ("inbox".to_string(), "sheets".to_string());
-        let old = ("eingang".to_string(), "akten".to_string());
-        let used = "_europenny/index";
-        assert_eq!(of("a", &["inbox", "home/sheets", used]).unwrap(), new);
-        assert_eq!(of("b", &["inbox", "auto/akten", used]).unwrap(), old);
-        assert_eq!(of("c", &["eingang", "music/sheets", used]).unwrap(), old);
-        // Never used: a new folder, whatever the person has in it.
-        assert_eq!(of("g", &["inbox", "home"]).unwrap(), new);
-        assert_eq!(
-            of("h", &["_europenny", "eingang", "home/sheets"]).unwrap(),
-            new
-        );
-        for (n, dirs) in [
-            ("d", &["home/sheets", used][..]),
-            ("e", &["inbox", "europenny-inbox", "home/sheets", used]),
-            ("f", &["europenny-inbox", "home/sheets", used]),
-            ("j", &["inbox", used]),
-            ("i", &[used, "europenny-inbox", "home"]),
-        ] {
-            let e = of(n, dirs).unwrap_err().to_string();
-            assert!(e.contains("[folders]"), "{e}");
+        for (i, bad) in ["", "{}", "{\"inbox\": \"../x\", \"sheets\": \"s\"}"]
+            .iter()
+            .enumerate()
+        {
+            let d = dir(tmp.path(), &format!("d{i}"), &["Eingang"]);
+            assert!(Folders::set_up_new(&d).unwrap());
+            let path = d.join("_europenny").join(RECORD);
+            std::fs::write(&path, bad).unwrap();
+            assert_eq!(names(&d).unwrap().0, "inbox");
+            let kept = std::fs::read_to_string(settings_path(&d)).unwrap();
+            std::fs::remove_file(settings_path(&d)).unwrap();
+            let e = names(&d).unwrap_err().to_string();
+            assert!(e.contains(RECORD), "{e}");
+            assert!(Folders::set_up_new(&d).is_err());
+            std::fs::write(settings_path(&d), kept).unwrap();
+            assert!(!Folders::set_up_new(&d).unwrap());
+            std::fs::remove_file(settings_path(&d)).unwrap();
+            assert_eq!(names(&d).unwrap().0, "inbox");
         }
     }
 
-    /// Only "not found" means that there is none.
+    /// The person renames in the table, before the first start or later: the
+    /// record follows it. A table with one name leaves the other as it was.
     #[test]
-    fn what_cannot_be_read_is_not_empty() {
-        let unreadable = Seen {
-            unreadable: Some("auto/akten".into()),
-            ..Seen::default()
-        };
-        assert!(names_from(&unreadable).is_err());
-        let old = Seen {
-            old_sheet: true,
-            ..unreadable
-        };
-        assert_eq!(names_from(&old).unwrap(), Some(Folders::default()));
+    fn the_record_follows_the_table() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dir(tmp.path(), "d", &["_europenny"]);
+        std::fs::write(settings_path(&d), "[folders]\nsheets = \"papers\"\n").unwrap();
+        assert!(Folders::set_up_new(&d).unwrap());
+        assert_eq!(names(&d).unwrap(), ("inbox".into(), "papers".into()));
+        assert_eq!(
+            std::fs::read_to_string(settings_path(&d)).unwrap(),
+            "[folders]\nsheets = \"papers\"\n"
+        );
+        std::fs::write(settings_path(&d), "[folders]\ninbox = \"post\"\n").unwrap();
+        assert!(!Folders::set_up_new(&d).unwrap());
+        std::fs::remove_file(settings_path(&d)).unwrap();
+        assert_eq!(names(&d).unwrap(), ("post".into(), "papers".into()));
     }
 
     /// File `given` with a small draft into a new vault, as a session would.
@@ -898,7 +885,7 @@ mod tests {
             // Once: nothing changes at the next start, no part file is left.
             assert!(!Folders::set_up_new(&d).unwrap());
             assert_eq!(std::fs::read_to_string(settings_path(&d)).unwrap(), now);
-            assert_eq!(std::fs::read_dir(d.join("_europenny")).unwrap().count(), 1);
+            assert_eq!(std::fs::read_dir(d.join("_europenny")).unwrap().count(), 2);
         }
         // Damaged settings are not added to and not passed over.
         let d = dir(tmp.path(), "damaged", &["_europenny", "Eingang"]);
@@ -996,11 +983,196 @@ mod tests {
         assert!(Folders::set_up_new(&d).unwrap());
         let f = Folders::of(&d, Some("Post"), None).unwrap();
         let e = file(&d, &f, "Post/doc.jpg").unwrap_err();
-        assert!(e.contains("names inbox/ as the inbox"), "{e}");
+        assert!(e.contains("the inbox of this data folder is inbox/"), "{e}");
         assert_eq!(std::fs::read(d.join("Post/doc.jpg")).unwrap(), b"MINE");
         let named = "[folders]\ninbox = \"Post\"\nsheets = \"sheets\"\n";
         std::fs::write(settings_path(&d), named).unwrap();
         assert!(file(&d, &f, "Post/doc.jpg").is_ok());
+    }
+
+    /// The settings lost or replaced after set-up: the record names the same
+    /// folders, moves go on, and the person's own `Eingang` is never listed.
+    #[test]
+    fn a_lost_settings_file_changes_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, now) in [None, Some("[sessions]\narchive = false\n")]
+            .into_iter()
+            .enumerate()
+        {
+            let d = dir(tmp.path(), &format!("d{i}"), &["Eingang"]);
+            std::fs::write(d.join("Eingang/doc.jpg"), "MINE").unwrap();
+            assert!(Folders::set_up_new(&d).unwrap());
+            // In use since, and as fresh as set-up left it.
+            for used in [false, true] {
+                if used {
+                    std::fs::create_dir_all(d.join("_europenny/sessions")).unwrap();
+                }
+                match now {
+                    None => std::fs::remove_file(settings_path(&d)).unwrap(),
+                    Some(t) => std::fs::write(settings_path(&d), t).unwrap(),
+                }
+                let f = Folders::of(&d, None, None).unwrap();
+                assert_eq!((f.inbox.as_str(), f.sheets.as_str()), ("inbox", "sheets"));
+                let cfg = IntakeConfig::new(&d).with_inbox_dir(&f.inbox);
+                let base = cfg.load_base().unwrap();
+                assert_eq!(crate::list_inbox(&cfg, &base).unwrap().total_files, 0);
+                assert!(file(&d, &f, "Eingang/doc.jpg").is_err());
+                assert!(file(&d, &Folders::default(), "eingang/doc.jpg").is_err());
+                Folders::set_up_new(&d).unwrap();
+                assert_eq!(Folders::of(&d, None, None).unwrap(), f);
+            }
+            let f = Folders::of(&d, None, None).unwrap();
+            std::fs::write(d.join("inbox/new.jpg"), "NEW").unwrap();
+            file(&d, &f, "inbox/new.jpg").unwrap();
+            assert_eq!(std::fs::read(d.join("Eingang/doc.jpg")).unwrap(), b"MINE");
+        }
+    }
+
+    /// Someone from before the record keeps the old names, whatever folders
+    /// of their own look like the new ones.
+    #[test]
+    fn an_old_user_keeps_the_old_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, trace) in ["journal.jsonl", "europenny.db", "decisions.md"]
+            .iter()
+            .enumerate()
+        {
+            let d = dir(
+                tmp.path(),
+                &format!("o{i}"),
+                &[
+                    "_europenny",
+                    "eingang",
+                    "inbox",
+                    "Music/sheets",
+                    "europenny-inbox",
+                ],
+            );
+            std::fs::write(d.join("_europenny").join(trace), "").unwrap();
+            std::fs::write(d.join("eingang/doc.jpg"), "DOC").unwrap();
+            std::fs::write(d.join("inbox/mine.jpg"), "MINE").unwrap();
+            assert!(!Folders::set_up_new(&d).unwrap());
+            let f = Folders::of(&d, None, None).unwrap();
+            assert_eq!(f, Folders::default());
+            let out = file(&d, &f, "eingang/doc.jpg").unwrap();
+            assert_eq!(std::fs::read(d.join(&out.originals[0].to)).unwrap(), b"DOC");
+            assert_eq!(std::fs::read(d.join("inbox/mine.jpg")).unwrap(), b"MINE");
+        }
+    }
+
+    /// Stopped after any step, the next start ends at the same names, and
+    /// says once that the folder was new.
+    #[test]
+    fn a_first_start_cut_off_anywhere_is_finished_by_the_next() {
+        for point in ["setup-reserved", "setup-recorded", "setup-settings"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let d = dir(tmp.path(), "d", &["Eingang", "_europenny"]);
+            std::fs::write(d.join("Eingang/doc.jpg"), "MINE").unwrap();
+            std::fs::write(settings_path(&d), "[sessions]\narchive = false\n").unwrap();
+            crate::write::faults::set(Some(&format!("crash:{point}")));
+            let cut = std::panic::catch_unwind(|| Folders::set_up_new(&d));
+            crate::write::faults::set(None);
+            assert!(cut.is_err(), "{point}");
+            assert_eq!(Folders::set_up_new(&d).unwrap(), point != "setup-settings");
+            assert_eq!(names(&d).unwrap(), ("inbox".into(), "sheets".into()));
+            let t = std::fs::read_to_string(settings_path(&d)).unwrap();
+            assert!(t.starts_with("[sessions]"), "{t}");
+            assert_eq!(t.matches("[folders]").count(), 1, "{t}");
+            assert!(!Folders::set_up_new(&d).unwrap());
+            let mut top: Vec<_> = std::fs::read_dir(&d)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .filter(|n| !n.starts_with('.'))
+                .collect();
+            top.sort();
+            assert_eq!(top, ["Eingang", "_europenny", "inbox"], "{point}");
+        }
+    }
+
+    /// Many first starts at once end at one inbox, which is there.
+    #[test]
+    fn first_starts_at_once_agree() {
+        let tmp = tempfile::tempdir().unwrap();
+        for i in 0..150 {
+            let own: &[&str] = if i % 2 == 0 { &[] } else { &["inbox/mine"] };
+            let d = dir(tmp.path(), &format!("r{i}"), own);
+            let gate = std::sync::Barrier::new(4);
+            let new: usize = std::thread::scope(|s| {
+                let runs: Vec<_> = (0..4)
+                    .map(|_| {
+                        s.spawn(|| {
+                            gate.wait();
+                            usize::from(Folders::set_up_new(&d).unwrap())
+                        })
+                    })
+                    .collect();
+                runs.into_iter().map(|r| r.join().unwrap()).sum()
+            });
+            assert_eq!(new, 1, "one of them says that it was new");
+            let want = if i % 2 == 0 {
+                "inbox"
+            } else {
+                "europenny-inbox"
+            };
+            assert_eq!(names(&d).unwrap().0, want);
+            assert!(d.join(want).is_dir(), "round {i}: the inbox is gone");
+            let t = std::fs::read_to_string(settings_path(&d)).unwrap();
+            assert_eq!(t.matches("[folders]").count(), 1, "{t}");
+        }
+    }
+
+    /// Before a folder has its names nothing is written into it: neither
+    /// under the lock nor beside it.
+    #[test]
+    fn nothing_is_written_before_the_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = dir(tmp.path(), "d", &["Eingang"]);
+        std::fs::write(d.join("Eingang/doc.jpg"), "MINE").unwrap();
+        let before = crate::testutil::tree_digest_all(&d);
+        let cfg = IntakeConfig::new(&d);
+        // What stands in its place is not earlier use either.
+        let odd = dir(tmp.path(), "odd", &["Eingang"]);
+        std::fs::write(odd.join("_europenny"), "a file").unwrap();
+        assert!(Folders::known(&odd).is_err());
+        assert!(Folders::set_up_new(&odd).is_err());
+        assert!(crate::JournalLock::acquire(&odd).is_err());
+        assert_eq!(std::fs::read_dir(&odd).unwrap().count(), 2);
+        let said = [
+            crate::JournalLock::acquire(&d)
+                .map(|_| ())
+                .unwrap_err()
+                .to_string(),
+            crate::tool_subdir(&d, &["sessions"]).unwrap_err(),
+            crate::recover(&cfg).unwrap_err().to_string(),
+            crate::note_inbox_file(&cfg, "eingang/doc.jpg", "x")
+                .unwrap_err()
+                .to_string(),
+        ];
+        for e in said {
+            assert!(e.contains("not set up"), "{e}");
+        }
+        assert_eq!(crate::testutil::tree_digest_all(&d), before);
+    }
+
+    /// A staging folder with europenny's manifest in `eingang` is a trace.
+    #[test]
+    fn an_interrupted_first_write_is_a_trace() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (i, (rel, old)) in [
+            (".europenny-staging-x/europenny-manifest.json", true),
+            (".europenny-pull-1/europenny-manifest.json", true),
+            (".europenny-staging-x/1-doc.jpg", false),
+            ("x/europenny-manifest.json", false),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let d = dir(tmp.path(), &format!("m{i}"), &["eingang"]);
+            let f = d.join("eingang").join(rel);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "{}").unwrap();
+            assert_eq!(names(&d).unwrap().0 == "eingang", old, "{rel}");
+        }
     }
 
     #[test]

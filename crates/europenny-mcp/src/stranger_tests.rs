@@ -249,3 +249,77 @@ fn a_strangers_first_two_chats() {
     assert!(b.contains("1 subject in 1 area (home)"), "{b}");
     assert!(call(&s, "decisions", json!({"area": "home"})).contains("keeps the contract"));
 }
+
+/// Set-up failed at the start of the chat: every tool says why, and none
+/// writes something that would look like earlier use.
+#[test]
+fn nothing_is_written_while_the_set_up_failed() {
+    let tmp = crate::context::testutil::link_free_tempdir();
+    let data = tmp.path().join("papers");
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/doc.jpg"), "MINE").unwrap();
+    let before = std::fs::read_dir(&data).unwrap().count();
+    let mut s = Settings::new(&data);
+    s.set_up_problem = Some("the disk is full".into());
+    let (cache, run) = (BankCache::new(), ServerRun::new());
+    for (name, args) in [
+        ("session_note", json!({"session": "s1", "note": {}})),
+        ("index_write", json!({"entry": "x"})),
+        ("bank_import", json!({"csv": "x.csv"})),
+        ("finding_state", json!({"finding": "x"})),
+        ("project_set", json!({"slug": "x"})),
+        ("sheet_write", json!({"draft": DRAFT, "receipt": "r2-x"})),
+        (
+            "inbox_note",
+            json!({"file": "Eingang/doc.jpg", "note": "x"}),
+        ),
+        ("intake_recover", json!({})),
+        ("inbox", json!({})),
+    ] {
+        let Value::Object(map) = args else {
+            unreachable!()
+        };
+        let out = crate::call_tool(&ctx(&s, &cache, &run), name, Some(&map));
+        assert!(
+            out.is_error && out.text.contains("could not be set up"),
+            "{name}: {}",
+            out.text
+        );
+        assert!(out.text.contains("the disk is full"), "{}", out.text);
+    }
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), before);
+    // Set up by another chat since: this one goes on.
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    call(&s, "inbox", json!({}));
+}
+
+/// The settings file lost or replaced after set-up: with the person and
+/// without, the inbox stays, and the person's own `Eingang` is not read.
+#[test]
+fn lost_settings_change_no_folder() {
+    let tmp = crate::context::testutil::link_free_tempdir();
+    let data = tmp.path().join("papers");
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/own-paper.jpg"), "MINE").unwrap();
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    std::fs::write(data.join("inbox/new.jpg"), "NEW").unwrap();
+    let toml = data.join("_europenny/europenny.toml");
+    for lost in [true, false] {
+        if lost {
+            std::fs::remove_file(&toml).unwrap();
+        } else {
+            std::fs::write(&toml, "[sessions]\narchive = false\n").unwrap();
+        }
+        for profile in [crate::ToolProfile::Unattended, crate::ToolProfile::Full] {
+            let mut s = Settings::new(&data);
+            s.profile = profile;
+            assert_eq!(s.inbox_dir, "inbox");
+            let t = call(&s, "inbox", json!({}));
+            assert!(t.contains("new.jpg") && !t.contains("own-paper"), "{t}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(data.join("Eingang/own-paper.jpg")).unwrap(),
+        b"MINE"
+    );
+}
