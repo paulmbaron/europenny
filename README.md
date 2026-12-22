@@ -101,7 +101,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 
 - A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
 - A new sheet stays unreviewed until the person approves it.
-- Nothing here shows yet that an assistant advises better with europenny than without. One small comparison on prepared data (15 questions, three runs each) gave 45 of 45 correct answers from the files alone and 44 of 45 through the tool, with one abstention and no wrong answer; the tool used fewer tokens and less time (`docs/EVAL.md`).
+- It is not shown yet that an assistant advises better with europenny than without. What was measured, and how: `docs/EVAL.md`.
 - Chats are remembered by themselves in Claude Code only. Codex can record a decision through an optional hook ([docs/CODEX.md](docs/CODEX.md)); other clients read and file, but do not record decisions.
 - The page that distils the record into the person's current self is a design (`docs/PERSONA.md`). Of it only the start brief exists.
 - Nothing tidies the record on a schedule yet. A chat reads what is new when it is asked to, or in an unattended run you set up for new papers (`docs/UNATTENDED.md`).
