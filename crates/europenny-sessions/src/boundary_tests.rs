@@ -1045,3 +1045,221 @@ fn a_question_added_since_the_boundary_is_a_change_when_read_whole() {
     .unwrap();
     assert_eq!(read_records(&w.data).unwrap().len(), 2);
 }
+
+/// The line a view shows in place of context it does not show, and the
+/// words that ask for the person's review.
+const WITHHELD_LINE: &str = "earlier context is withheld";
+const ASK: &str = "ask the person";
+
+impl Learned {
+    /// Turn the one record into one an older version wrote, with `asked` as
+    /// it stored it: current, and without the boundary it was read under.
+    fn older_record(&self, asked: &str) {
+        let mut r = self.record();
+        r.asked = Some(asked.to_string());
+        r.proposal_reason = None;
+        r.state = RecordState::Current;
+        let text: String = render_decisions(&[r])
+            .lines()
+            .filter(|l| !l.starts_with("- context_"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(self.data.join(DECISIONS_FILE), text).unwrap();
+    }
+
+    /// A chat swept and its answer "Yes." noted; its transcript.
+    fn answered(&self, lines: &[String], position: usize) -> PathBuf {
+        let p = self.transcript("p-old", "s-old", lines);
+        self.mark("s-old", &p);
+        sweep(&self.data, "2026-12-16T12:01:00.000Z", false).unwrap();
+        let d = self.digest("s-old");
+        self.note("s-old", &d.stamp, "Yes.", position).unwrap();
+        p
+    }
+
+    /// `decisions` with everything, as text and as JSON.
+    fn listed(&self) -> (String, String) {
+        let l = list_decisions(&self.data, Some("wohnen"), true).unwrap();
+        (l.render_text(), serde_json::to_string(&l).unwrap())
+    }
+
+    /// Take away every source: the transcript and the tool's own copy.
+    fn lose_sources(&self, p: &Path) {
+        std::fs::remove_file(p).unwrap();
+        forget(&self.data, "s-old", "2026-12-17T12:00:00.000Z", false).unwrap();
+    }
+
+    fn configure_root(&self) {
+        std::fs::write(
+            self.data.join("_europenny/europenny.toml"),
+            format!(
+                "[sessions]\nroots = [\"{}\"]\n",
+                self.root.to_string_lossy().replace('\\', "/")
+            ),
+        )
+        .unwrap();
+    }
+}
+
+/// Outside review, point 6: a record an older version wrote holds what the
+/// assistant asked before the boundary. No view shows it; one line says so,
+/// and the short answer that depends on it waits for the person's word.
+#[test]
+fn stored_context_from_before_the_boundary_is_shown_in_no_view() {
+    let w = Learned::new();
+    let p = w.answered(&answered_lines(false), 2);
+    for sources in [true, false] {
+        w.older_record(OLD_ASKED);
+        if !sources {
+            w.lose_sources(&p);
+        }
+        let (text, json) = w.listed();
+        for t in [&text, &json] {
+            assert!(!t.contains("Falke"), "{t}");
+            assert!(t.contains(WITHHELD_LINE) && t.contains(ASK), "{t}");
+            assert!(t.contains("Yes."), "the person's words stay: {t}");
+        }
+    }
+    // The person's yes settles the review; the context stays withheld.
+    confirm(&w.data, &w.record().id, true, "2026-12-17T13:00:00.000Z").unwrap();
+    let (text, json) = w.listed();
+    for t in [&text, &json] {
+        assert!(!t.contains("Falke") && !t.contains(ASK), "{t}");
+        assert!(t.contains(WITHHELD_LINE), "{t}");
+    }
+}
+
+/// Context that is shown to lie after the boundary is not lost: by the
+/// transcript, by the archive, by a chat that began after it, or because
+/// the record was written under the boundary.
+#[test]
+fn stored_context_since_the_boundary_is_still_shown() {
+    let both = format!("{OLD_ASKED}\n{NEW_ASKED}");
+    for gone in [false, true] {
+        let w = Learned::new();
+        let p = w.answered(&answered_lines(true), 2);
+        if gone {
+            std::fs::remove_file(&p).unwrap();
+        } else {
+            std::fs::remove_file(archive_path(&w.data, "s-old")).unwrap();
+        }
+        w.older_record(NEW_ASKED);
+        let (text, _) = w.listed();
+        assert!(text.contains(NEW_ASKED), "gone {gone}: {text}");
+        assert!(!text.contains(WITHHELD_LINE) && !text.contains(ASK));
+        // Of a text that began before it, the later part.
+        w.older_record(&both);
+        let (text, json) = w.listed();
+        assert!(!text.contains("Falke") && !json.contains("Falke"), "{text}");
+        assert!(text.contains(NEW_ASKED) && text.contains(WITHHELD_LINE));
+        assert!(!text.contains(ASK), "what it answers is there: {text}");
+    }
+    // Nothing is left of the chat, and it began after the boundary.
+    let w = Learned::new();
+    let p = w.answered(
+        &[
+            typed(NEW_WORDS, "2026-12-16T09:00:00Z"),
+            reply(NEW_ASKED, "2026-12-16T09:00:05Z", None),
+            typed("Yes.", "2026-12-16T09:01:00Z"),
+        ],
+        2,
+    );
+    w.older_record(NEW_ASKED);
+    w.lose_sources(&p);
+    let (text, _) = w.listed();
+    assert!(
+        text.contains(NEW_ASKED) && !text.contains(WITHHELD_LINE),
+        "{text}"
+    );
+    // It began before it, and the record was written under the boundary.
+    let w = Learned::new();
+    let p = w.answered(&answered_lines(true), 2);
+    w.lose_sources(&p);
+    let (text, _) = w.listed();
+    assert!(
+        text.contains(NEW_ASKED) && !text.contains(WITHHELD_LINE),
+        "{text}"
+    );
+}
+
+/// A chat of a configured root is read whole, and its context shown.
+#[test]
+fn stored_context_of_a_configured_root_is_shown() {
+    let w = Learned::new();
+    w.configure_root();
+    let p = w.answered(&answered_lines(false), 2);
+    w.lose_sources(&p);
+    let (text, _) = w.listed();
+    assert!(
+        text.contains(OLD_ASKED) && !text.contains(WITHHELD_LINE),
+        "{text}"
+    );
+}
+
+/// `session context`: a dry run names the records and never their text;
+/// asked to, it removes that text, and what the views say stays the same.
+#[test]
+fn withheld_context_is_removed_only_when_asked() {
+    let w = Learned::new();
+    let p = w.answered(&answered_lines(true), 2);
+    let file = w.data.join(DECISIONS_FILE);
+    let read = || std::fs::read_to_string(&file).unwrap();
+    let run = |remove| old_context(&w.data, "2026-12-18T10:00:00.000Z", remove).unwrap();
+    // Nothing to remove from a record written under the boundary.
+    let was = read();
+    assert!(run(true).affected.is_empty());
+    assert_eq!(read(), was);
+
+    w.older_record(&format!("{OLD_ASKED}\n{NEW_ASKED}"));
+    let id = w.record().id;
+    let was = read();
+    let rep = run(false);
+    let shown = rep.render_text() + &serde_json::to_string(&rep).unwrap();
+    assert_eq!(rep.affected, std::slice::from_ref(&id));
+    assert!(shown.contains("dry run (nothing changed)") && shown.contains(&id));
+    assert!(
+        !shown.contains("Falke") && !shown.contains("Yes."),
+        "{shown}"
+    );
+    assert_eq!(read(), was);
+    // The later part stays.
+    run(true);
+    assert!(!read().contains("Falke"), "{}", read());
+    assert_eq!(w.record().asked.as_deref(), Some(NEW_ASKED));
+    assert!(run(false).affected.is_empty());
+    assert!(!w.everything("s-old").contains("Falke"));
+
+    // Nothing of it is later: the answer still asks for the person, and the
+    // same words read again are no new version.
+    std::fs::write(&p, answered_lines(false).join("\n") + "\n").unwrap();
+    w.older_record(OLD_ASKED);
+    run(true);
+    assert_eq!(w.record().asked, None);
+    let (text, json) = w.listed();
+    assert!(text.contains(ASK) && json.contains(ASK), "{text}");
+    assert!(text.contains("earlier context was removed"), "{text}");
+    let d: NoteDraft = serde_json::from_value(json!({
+        "session": "s-old", "stamp": w.digest("s-old").stamp, "reread": true,
+        "resolutions": [{"area": "wohnen", "kind": "decision", "topic": "power-contract",
+            "text": "The person decided about the power contract.", "quote": "Yes.", "position": 2}]
+    }))
+    .unwrap();
+    let now = "2026-12-18T11:00:00.000Z";
+    note_session(&IntakeConfig::new(&w.data), &d, now, By::Full).unwrap();
+    assert!(w.listed().0.contains(ASK));
+}
+
+/// Whether context is earlier cannot be decided for a chat the queue does
+/// not know: it is withheld, and never removed.
+#[test]
+fn context_of_an_unknown_chat_is_withheld_and_kept() {
+    let w = Learned::new();
+    w.answered(&answered_lines(true), 2);
+    w.older_record(NEW_ASKED);
+    std::fs::remove_file(w.data.join(QUEUE_FILE)).unwrap();
+    assert!(w.listed().0.contains(WITHHELD_LINE));
+    let rep = old_context(&w.data, "2026-12-18T10:00:00.000Z", true).unwrap();
+    assert!(rep.affected.is_empty());
+    assert_eq!(rep.undecided, [w.record().id]);
+    assert_eq!(w.record().asked.as_deref(), Some(NEW_ASKED));
+}

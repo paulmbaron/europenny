@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
-    MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text, start_refusal,
-    sweep_with,
+    MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text, old_context,
+    start_refusal, sweep_with,
 };
 use serde_json::{Map, Value, json};
 
@@ -124,6 +124,17 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Decisions an older version stored with what the assistant wrote
+    /// before europenny began reading this client's chats: their ids, never
+    /// that text, which no view shows. Changes nothing without --remove.
+    /// Refused when EUROPENNY_SESSION_RUN is set.
+    Context {
+        #[command(flatten)]
+        common: Common,
+        /// Delete that text from the records; the quotes stay, there is no undo
+        #[arg(long)]
+        remove: bool,
+    },
 }
 
 #[derive(Parser)]
@@ -203,11 +214,11 @@ fn via_tool(c: &Common, name: &str, mut args: Map<String, Value>) -> Result<i32>
     Ok(0)
 }
 
-/// Why `session forget` is refused: only the person deletes an archive,
-/// from their own shell, never an unattended reading run. A pure decision.
+/// Why `session forget` and `session context` are refused: only the person
+/// deletes an archive or a record's context, from their own shell, never an unattended reading run. A pure decision.
 fn forget_refusal(session_run: bool) -> Option<String> {
     session_run.then(|| format!(
-        "refused: {RUN_ENV} is set, which marks an unattended reading run; only the person deletes a session's archive, from their own shell"
+        "refused: {RUN_ENV} is set, which marks an unattended reading run; only the person deletes a session's archive or a record's context, from their own shell"
     ))
 }
 
@@ -513,6 +524,18 @@ fn exec(cli: Cli) -> Result<i32> {
                 bail!("{why}");
             }
             let rep = forget(&common.data, &session, &now_text(), dry_run)?;
+            if common.json {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else {
+                print!("{}", rep.render_text());
+            }
+            Ok(0)
+        }
+        Cmd::Context { common, remove } => {
+            if let Some(why) = forget_refusal(in_reading_run()) {
+                bail!("{why}");
+            }
+            let rep = old_context(&common.data, &now_text(), remove)?;
             if common.json {
                 println!("{}", serde_json::to_string_pretty(&rep)?);
             } else {
@@ -829,6 +852,8 @@ mod tests {
         assert!(Cli::try_parse_from(["s", "digest", "abc", "--data", "d", "--page", "2"]).is_ok());
         assert!(Cli::try_parse_from(["s", "forget", "abc", "--data", "d", "--dry-run"]).is_ok());
         assert!(Cli::try_parse_from(["s", "forget", "--data", "d"]).is_err());
+        assert!(Cli::try_parse_from(["s", "context", "--data", "d"]).is_ok());
+        assert!(Cli::try_parse_from(["s", "context", "--data", "d", "--remove"]).is_ok());
         // The one-time renumbering is gone.
         assert!(Cli::try_parse_from(["s", "renumber", "--data", "d"]).is_err());
         // There is no undo.

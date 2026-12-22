@@ -108,6 +108,15 @@ pub struct Record {
     /// records written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
+    /// The chat's boundary `asked`, `before` and `after` were taken under:
+    /// nothing in them is from before it. Absent for a chat read whole, and
+    /// on records written before it was kept (`proof.rs` decides those).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_since: Option<String>,
+    /// When the person had context from before the boundary removed from the
+    /// record ([`crate::old_context`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_removed: Option<String>,
     pub session: String,
     /// Other sessions that hold the same statement (same quote, same message
     /// time): a forked or copied transcript. One statement, one record.
@@ -167,6 +176,10 @@ pub struct Record {
     pub replaces: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// That context of it is not shown, or was removed. Set for a view, like
+    /// `review`.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
     /// What to ask the person before relying on it. Set for a view
     /// ([`crate::shown_records`]) and never written: not in [`ORDER`].
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
@@ -174,7 +187,7 @@ pub struct Record {
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 30] = [
+const ORDER: [&str; 32] = [
     "area",
     "topic",
     "kind",
@@ -185,6 +198,8 @@ const ORDER: [&str; 30] = [
     "after",
     "asked",
     "words",
+    "context_since",
+    "context_removed",
     "session",
     "also_in",
     "position",
@@ -934,6 +949,8 @@ pub(crate) mod tests {
             after: None,
             asked: None,
             words: None,
+            context_since: None,
+            context_removed: None,
             session: session.into(),
             also_in: Vec::new(),
             position,
@@ -954,6 +971,7 @@ pub(crate) mod tests {
             previous: None,
             replaces: None,
             superseded_by: None,
+            withheld: None,
             review: None,
         }
     }

@@ -1728,6 +1728,8 @@ pub fn note_session(
             after: context.1,
             asked: msg.and_then(|m| m.asked.clone()),
             words: msg.map(|m| words_digest(&m.own_text())),
+            context_since: hidden.since.clone(),
+            context_removed: None,
             session: d.session.clone(),
             also_in: Vec::new(),
             position: r.position,
@@ -1748,6 +1750,7 @@ pub fn note_session(
             previous: None,
             replaces: r.replaces.as_ref().map(|x| x.trim().to_string()),
             superseded_by: None,
+            withheld: None,
             review: None,
         });
     }
@@ -2331,7 +2334,7 @@ pub fn list_decisions(
     }
     let mut records = read_records(data)?;
     records.retain(|r| area.is_none_or(|a| r.area == a));
-    let mut records = for_view(records);
+    let mut records = for_view(data, records);
     let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
     let coverage = queue_view(data)?.coverage(roots);
     // `general` first, then the areas in order.
@@ -2515,6 +2518,11 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
             "    in answer to the assistant: \"{}\"",
             europenny_facts::one_line(a)
         ));
+    }
+    if let Some(x) = &r.withheld
+        && (context || r.quote_is_short())
+    {
+        out.push(format!("    {x}"));
     }
     out.push(format!(
         "    summary by the reading session: {}",

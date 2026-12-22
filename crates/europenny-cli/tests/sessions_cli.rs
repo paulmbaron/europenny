@@ -891,3 +891,48 @@ fn now_rfc3339() -> String {
         .format("%Y-%m-%dT%H:%M:%S%.3fZ")
         .to_string()
 }
+
+/// `session context`: a dry run by default, ids only; `--remove` deletes the
+/// text; an unattended run is refused.
+#[test]
+fn withheld_context_is_listed_and_removed_from_the_command_line() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    let id = earlier(&data).remove(0);
+    let path = data.join(europenny_sessions::DECISIONS_FILE);
+    let text = std::fs::read_to_string(&path).unwrap().replacen(
+        "- session: ",
+        "- asked: \"Soll ich fuer Projekt Falke kuendigen?\"\n- session: ",
+        1,
+    );
+    std::fs::write(&path, &text).unwrap();
+    let transcript = tmp.path().join("projects/p/s-earlier-a.jsonl");
+    std::fs::create_dir_all(data.join("_europenny/sessions")).unwrap();
+    let entry = serde_json::json!({"session_id": "s-earlier-a", "transcript": transcript,
+        "first_seen": "2026-12-15T08:00:00Z", "last_marked": "2026-12-15T08:00:00Z",
+        "state": "read", "source": "hook", "read_from": {"since": "2026-12-15T08:00:00Z"}});
+    std::fs::write(
+        data.join(europenny_sessions::QUEUE_FILE),
+        format!("{entry}\n"),
+    )
+    .unwrap();
+    let d = data.to_str().unwrap();
+    let list = ["session", "context", "--data", d];
+    let out = run(&list, b"", None);
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(
+        said.contains("dry run (nothing changed): 1 record(s)") && said.contains(&id),
+        "{said}"
+    );
+    assert!(!said.contains("Falke"), "{said}");
+    let remove = ["session", "context", "--data", d, "--remove", "--json"];
+    let env = Some((europenny_sessions::RUN_ENV, "1"));
+    assert_eq!(run(&remove, b"", env).status.code(), Some(1));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    let out = run(&remove, b"", None);
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["affected"], serde_json::json!([id]));
+    let left = std::fs::read_to_string(&path).unwrap();
+    assert!(!left.contains("Falke") && left.contains("Wir ziehen aus."));
+}
