@@ -724,10 +724,11 @@ mod tests {
         assert_eq!(r.entries[0].op, "pull");
         assert_eq!(std::fs::read_to_string(&paper).unwrap(), "SYNTHETIC PAPER");
         // No temporary file is left beside the log.
-        let names: Vec<String> = std::fs::read_dir(root.join("_europenny"))
+        let mut names: Vec<String> = std::fs::read_dir(root.join("_europenny"))
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
+        names.sort();
         assert_eq!(names, ["index", "journal.jsonl"]);
         drop(j);
         // `_europenny` as a junction: nothing is written through it.
