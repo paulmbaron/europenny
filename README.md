@@ -243,7 +243,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 - `docs/DECISIONS.md`: the design decisions, the alternatives, what they cost
 - `docs/ARCHITECTURE.md`: layers, crates, acceptance cases, lessons
 - `docs/SCHEMA.md`: the fact sheet format and the integrity rules
-- `docs/SETUP.md`: installation and configuration
+- `docs/SETUP.md`: installation and configuration; to update later, say "update europenny" in a chat
 - `docs/BUILD-METHOD.md`: how it was built with coder and reviewer agents
 - `docs/README.md`: every other document, with its status
 
