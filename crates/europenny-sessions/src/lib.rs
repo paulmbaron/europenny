@@ -55,6 +55,7 @@ pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
     session_digest,
 };
+pub use disk::DISK_TIME;
 pub use error::SessionError;
 pub use guide::{SESSION_GUIDE, session_guide};
 pub use names::{

@@ -204,11 +204,6 @@ impl ChatWork {
                 self.sums.read,
                 format!("documents beyond {MAX_TURN_READ} read in one turn"),
             ),
-            (
-                self.sums.unresolved,
-                "files written by commands under a path that is not known (a variable, a pattern, a network path)"
-                    .into(),
-            ),
         ]
         .into_iter()
         .filter(|(n, _)| *n > 0)
@@ -884,9 +879,16 @@ impl<'a> Origins<'a> {
 }
 
 /// The recent work in `work`, for `req`, without the folders of `skip`
-/// (unless nothing else matches words that were asked for).
-pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentWork {
-    recent_work_on(work, skip, req, &mut Disk::new())
+/// (unless nothing else matches words that were asked for). The disk has
+/// `disk_time` ([`DISK_TIME`]) to answer; what it did not say by then is not
+/// checked, never gone.
+pub fn recent_work(
+    work: &ChatWork,
+    skip: &Skip,
+    req: &RecentRequest,
+    disk_time: Duration,
+) -> RecentWork {
+    recent_work_on(work, skip, req, &mut Disk::new(disk_time))
 }
 
 /// A path in one form, its key, and which words are in it.
@@ -1097,6 +1099,12 @@ pub(crate) fn recent_work_on(
     out.places_total = places.len() + beyond;
     places.truncate(req.limit);
     out.places = places.into_iter().map(|p| p.place).collect();
+    if out.places.is_empty() && work.sums.unresolved > 0 {
+        out.not_covered.push(format!(
+            "{} files written by commands under a path that is not known (a variable, a pattern, a network path)",
+            work.sums.unresolved
+        ));
+    }
     out
 }
 
@@ -1341,7 +1349,7 @@ impl RecentWork {
 
     pub fn render_text(&self) -> String {
         let mut s = if self.places.is_empty() {
-            "nothing found in what the chats worked on: files and links the person named, files a chat wrote or read\n".to_string()
+            "nothing found in what the chats worked on: files and links the person named, files a chat wrote or read; files a script wrote by itself are not seen\n".to_string()
         } else {
             format!(
                 "{} place{}{}{}{}\n",

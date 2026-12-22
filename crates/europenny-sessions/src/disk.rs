@@ -1,21 +1,18 @@
 //! What `recent_work` asks the disk: whether a path is there, and where the
-//! nearest `.git` is. A path may lie on a mapped drive that is off, and one
-//! question there can take a minute: a network path is never asked for, a
-//! drive is asked once, on a thread that is waited for only a moment, and
-//! all questions of one answer share a deadline. No file is opened and no
-//! link followed; what was not asked is said to be not checked.
+//! nearest `.git` is. A path may lie on a drive or a mount that is off, and
+//! one question there can take a minute: a network path is never asked for,
+//! and one thread answers all questions of an answer, waited for until one
+//! deadline. No file is opened and no link followed; what was not answered
+//! is said to be not checked.
 
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use crate::names::is_network_or_device;
 
-/// How long the root of a drive may take to answer.
-const DRIVE_TIME: Duration = Duration::from_millis(500);
 /// The most time one answer spends on the disk.
-const DISK_TIME: Duration = Duration::from_secs(1);
+pub const DISK_TIME: Duration = Duration::from_secs(1);
 
 /// How two paths are told to be one: without case where the path has a
 /// drive letter.
@@ -35,66 +32,65 @@ pub(crate) fn parent(p: &str) -> Option<&str> {
     (up.len() < p.len() && !up.ends_with("//") && up != "/").then_some(up)
 }
 
-/// True when `ask` answers with true within `limit`. One that hangs is left
-/// behind on its thread.
-fn in_time(limit: Duration, ask: impl FnOnce() -> bool + Send + 'static) -> bool {
-    let (tx, rx) = mpsc::channel();
-    let asked = std::thread::Builder::new().spawn(move || {
-        let _ = tx.send(ask());
-    });
-    asked.is_ok() && rx.recv_timeout(limit).unwrap_or(false)
-}
+/// What the disk says of a path: `None` when nothing is there, else whether
+/// it is a file.
+type Ask = fn(&str) -> Option<bool>;
 
 /// The questions of one answer, each asked once.
 pub(crate) struct Disk {
     until: Instant,
-    drives: HashMap<String, bool>,
+    /// The thread that asks: where questions go and answers come from. None
+    /// after one that took too long, which is left behind.
+    worker: Option<(mpsc::Sender<String>, mpsc::Receiver<Option<bool>>)>,
     there: HashMap<String, bool>,
     /// Per folder what its `.git` is: `Some(true)` a folder, `Some(false)` a
     /// file, as in a worktree.
     git: HashMap<String, Option<bool>>,
-    probe: fn(&str) -> bool,
 }
 
 impl Disk {
-    pub(crate) fn new() -> Disk {
+    pub(crate) fn new(time: Duration) -> Disk {
+        Disk::with(time, |p| {
+            std::fs::symlink_metadata(p).ok().map(|m| m.is_file())
+        })
+    }
+
+    /// With this much time and this for the disk.
+    pub(crate) fn with(time: Duration, ask: Ask) -> Disk {
+        let (to, questions) = mpsc::channel::<String>();
+        let (answers, from) = mpsc::channel();
+        let thread = std::thread::Builder::new().spawn(move || {
+            for p in questions {
+                if answers.send(ask(&p)).is_err() {
+                    break;
+                }
+            }
+        });
         Disk {
-            until: Instant::now() + DISK_TIME,
-            drives: HashMap::new(),
+            until: Instant::now() + time,
+            worker: thread.is_ok().then_some((to, from)),
             there: HashMap::new(),
             git: HashMap::new(),
-            probe: |root| {
-                let root = root.to_string();
-                in_time(DRIVE_TIME, move || std::fs::symlink_metadata(root).is_ok())
-            },
         }
     }
 
-    /// With another answer for the root of a drive, and no deadline.
-    #[cfg(test)]
-    pub(crate) fn with_probe(probe: fn(&str) -> bool) -> Disk {
-        Disk {
-            until: Instant::now() + Duration::from_secs(3600),
-            probe,
-            ..Disk::new()
-        }
-    }
-
-    /// Whether the disk may be asked for a normal path: only one of this
-    /// machine's own form, on a drive that answers, in time.
-    fn may_ask(&mut self, p: &str) -> bool {
+    /// What the disk says of a normal path; `None` when it was not asked, not
+    /// being of this machine's own form, or did not answer in time.
+    fn ask(&mut self, p: &str) -> Option<Option<bool>> {
         let drive = p.as_bytes().get(1) == Some(&b':');
-        if is_network_or_device(p) || drive != cfg!(windows) || Instant::now() >= self.until {
-            return false;
+        if is_network_or_device(p) || drive != cfg!(windows) {
+            return None;
         }
-        let probe = self.probe;
-        !drive
-            || p.get(..3).is_some_and(|root| {
-                *self
-                    .drives
-                    .entry(key_of(root))
-                    .or_insert_with(|| probe(root))
-            })
+        let left = self.until.saturating_duration_since(Instant::now());
+        let (to, from) = self.worker.as_ref().filter(|_| !left.is_zero())?;
+        let answer = to
+            .send(p.to_string())
+            .ok()
+            .and_then(|()| from.recv_timeout(left).ok());
+        if answer.is_none() {
+            self.worker = None;
+        }
+        answer
     }
 
     /// Whether a path is there; `None` when it was not asked.
@@ -102,9 +98,7 @@ impl Disk {
         if let Some(x) = self.there.get(&key_of(p)) {
             return Some(*x);
         }
-        let x = self
-            .may_ask(p)
-            .then(|| std::fs::symlink_metadata(p).is_ok())?;
+        let x = self.ask(p)?.is_some();
         self.there.insert(key_of(p), x);
         Some(x)
     }
@@ -118,11 +112,8 @@ impl Disk {
             let git = match self.git.get(&key_of(p)) {
                 Some(g) => *g,
                 None => {
-                    if !self.may_ask(p) {
-                        return None;
-                    }
-                    let m = std::fs::symlink_metadata(Path::new(p).join(".git"));
-                    let g = m.ok().map(|m| !m.is_file());
+                    let inside = format!("{}/.git", p.trim_end_matches('/'));
+                    let g = self.ask(&inside)?.map(|file| !file);
                     self.git.insert(key_of(p), g);
                     g
                 }
@@ -156,38 +147,36 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn a_drive_that_hangs_is_asked_once_and_not_waited_for() {
-        let start = Instant::now();
-        assert!(!in_time(Duration::from_millis(20), || {
-            std::thread::sleep(Duration::from_secs(5));
-            true
-        }));
-        assert!(start.elapsed() < Duration::from_secs(4));
-        assert!(in_time(Duration::from_secs(60), || true));
-
+    fn a_mount_that_hangs_is_asked_once_and_not_waited_for() {
         static ASKED: AtomicUsize = AtomicUsize::new(0);
-        let mut d = Disk::with_probe(|root| {
-            assert_eq!(root.to_uppercase(), "W:/");
+        let own = |p: &str| format!("{}{p}", if cfg!(windows) { "W:" } else { "" });
+        let start = Instant::now();
+        let mut d = Disk::with(Duration::from_millis(200), |p| {
             ASKED.fetch_add(1, Ordering::SeqCst);
-            false
+            if p.contains("/off/") {
+                std::thread::sleep(Duration::from_secs(20));
+            }
+            Some(true)
         });
-        for p in ["W:/a/b.md", "w:/c/d.md", "W:/a"] {
-            assert_eq!(d.exists(p), None);
-            assert_eq!(d.repo_of(p), None);
-            assert_eq!(d.standing(p), p);
-        }
-        assert_eq!(ASKED.load(Ordering::SeqCst), usize::from(cfg!(windows)));
-        // Never asked: a network path, one of another system, all of them
-        // once the time is up.
+        // Never asked: a network path, one of another system.
         let other = if cfg!(windows) { "/w/a.md" } else { "C:/a.md" };
         for p in ["//host/share/a", other] {
             assert_eq!((d.exists(p), d.repo_of(p)), (None, None), "{p}");
         }
-        let mut late = Disk::new();
-        late.until = Instant::now();
+        assert_eq!(ASKED.load(Ordering::SeqCst), 0);
+        for p in ["/off/a/b.md", "/off/c/d.md", "/on/a"] {
+            let p = own(p);
+            assert_eq!((d.exists(&p), d.repo_of(&p)), (None, None), "{p}");
+            assert_eq!(d.standing(&p), p);
+        }
+        assert!(ASKED.load(Ordering::SeqCst) <= 1);
+        assert!(start.elapsed() < Duration::from_secs(15));
         let here = std::env::temp_dir().to_string_lossy().replace('\\', "/");
-        assert_eq!(late.exists(&here), None);
-        assert_eq!(Disk::new().exists(&here), Some(true));
+        assert_eq!(Disk::new(Duration::ZERO).exists(&here), None);
+        assert_eq!(
+            Disk::new(Duration::from_secs(120)).exists(&here),
+            Some(true)
+        );
     }
 
     #[test]
@@ -202,7 +191,7 @@ mod tests {
             "gitdir: //host/share/main/.git/worktrees/tree\n",
         )
         .unwrap();
-        let mut d = Disk::new();
+        let mut d = Disk::new(Duration::from_secs(120));
         assert_eq!(d.repo_of(&at("main/src/deep")), Some((at("main"), false)));
         assert_eq!(d.repo_of(&at("tree/src")), Some((at("tree"), true)));
         assert_eq!(d.standing(&at("none/a/b")), at("none"));
