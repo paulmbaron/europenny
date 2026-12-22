@@ -58,7 +58,17 @@ claude plugin install europenny@europenny
 
 **A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat has no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
 
-After an upgrade (run the first line again), restart the chats that are open: their server is still the older one, and it refuses a `decisions.md` with fields it does not know.
+## Updating
+Say "update europenny" in a chat. The assistant installs the new program and the new plugin and shows you the result. Or do it yourself: run the install line from step 1 again (after a build with cargo, the cargo line), then
+
+```
+claude plugin marketplace update europenny
+claude plugin update europenny@europenny
+```
+
+Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote. It says so, and changes nothing. Your folder, your settings and your records stay as they are.
+
+**To hear of a new version,** turn on automatic updates for the plugin once: type `/plugin` in a chat, choose Marketplaces, then europenny, and turn auto-update on. Claude Code then fetches a new plugin by itself, and the next chat tells you once that a new europenny is available. europenny itself never looks on the internet, and it updates the program only when you say so.
 
 ## If something does not work
 - **An error at each start of a chat that `europenny` is not found:** the program is not on the PATH Claude Code sees. Run `europenny --version` in a new terminal; when that works, restart Claude Code, else repeat step 1.
@@ -142,6 +152,8 @@ and add the hooks to `~/.claude/settings.json`, with the absolute path of your d
   }
 }
 ```
+
+The plugin's own hook also names the plugin's version (`--plugin-version`), so that a chat can say when the program is older. Hooks written by hand need no version.
 
 The skill is `plugin/skills/europenny/SKILL.md` in this repository; copy its folder to `~/.claude/skills/europenny/`.
 

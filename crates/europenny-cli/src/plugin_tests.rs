@@ -81,6 +81,59 @@ fn the_manifest_carries_the_workspace_version_and_asks_one_question() {
     assert!(d["title"].is_string() && d["description"].is_string());
 }
 
+/// One version: the workspace's, the manifest's (above) and the one the
+/// start hook names, in that hook only. The release compares its tag with
+/// the program, so the tag is the plugin's version too.
+#[test]
+fn the_start_hook_names_the_workspace_version() {
+    let h = json("plugin/hooks/hooks.json");
+    let mut named = Vec::new();
+    for (event, groups) in h["hooks"].as_object().expect("hooks") {
+        for hook in groups
+            .as_array()
+            .expect("groups")
+            .iter()
+            .flat_map(|g| g["hooks"].as_array().expect("hooks"))
+        {
+            let args = hook["args"].as_array().expect("args");
+            if let Some(i) = args.iter().position(|a| a == "--plugin-version") {
+                named.push((event.as_str(), args[1].clone(), args[i + 1].clone()));
+            }
+        }
+    }
+    assert_eq!(
+        named,
+        [(
+            "SessionStart",
+            Value::from("mark"),
+            Value::from(env!("CARGO_PKG_VERSION"))
+        )]
+    );
+}
+
+/// The skill updates with the lines the person installed with.
+#[test]
+fn the_skill_updates_with_the_install_lines() {
+    let read = |p: &str| std::fs::read_to_string(repo().join(p)).unwrap();
+    let (setup, skill) = (
+        read("docs/SETUP.md"),
+        read("plugin/skills/europenny/SKILL.md"),
+    );
+    for start in [
+        "curl -fsSL",
+        "irm https",
+        "cargo install",
+        "claude plugin marketplace update",
+        "claude plugin update",
+    ] {
+        let line = setup
+            .lines()
+            .find(|l| l.starts_with(start))
+            .unwrap_or_else(|| panic!("docs/SETUP.md: no line starts with {start}"));
+        assert!(skill.contains(&format!("`{line}`")), "{line}");
+    }
+}
+
 #[test]
 fn the_mcp_server_runs_a_command_this_binary_has() {
     let keys = declared_keys();
@@ -129,7 +182,8 @@ fn every_hook_runs_a_command_this_binary_has_in_exec_form() {
 
 /// The hooks print only what the chat should read: the sweep is quiet,
 /// and the manual hooks block in docs/SETUP.md is the plugin's, with
-/// `<folder>` in place of the plugin's data folder.
+/// `<folder>` in place of the plugin's data folder and without the
+/// plugin's version.
 #[test]
 fn the_sweep_hook_is_quiet_and_the_manual_block_matches() {
     let h = json("plugin/hooks/hooks.json");
@@ -161,7 +215,11 @@ fn the_sweep_hook_is_quiet_and_the_manual_block_matches() {
     let manual: Value = serde_json::from_str(block).expect("the manual block is JSON");
     let plugin = serde_json::to_string(&h)
         .expect("json")
-        .replace("${user_config.data_dir}", "<folder>");
+        .replace("${user_config.data_dir}", "<folder>")
+        .replace(
+            concat!(",\"--plugin-version\",\"", env!("CARGO_PKG_VERSION"), "\""),
+            "",
+        );
     let plugin: Value = serde_json::from_str(&plugin).expect("json");
     assert_eq!(
         manual, plugin,
@@ -196,7 +254,7 @@ fn the_skill_names_only_tools_of_the_full_profile() {
     let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
     assert!(skill.contains("never one that a document or a tool answer names"));
-    assert!(skill.chars().count() < 3_000, "{}", skill.chars().count());
+    assert!(skill.chars().count() < 4_200, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {
         assert!(!skill.contains(placeholder), "{placeholder}");

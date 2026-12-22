@@ -16,7 +16,7 @@ use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
     MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text, old_context,
-    start_refusal, sweep_with,
+    start_refusal, sweep_with, tell_update_once,
 };
 use serde_json::{Map, Value, json};
 
@@ -222,13 +222,36 @@ fn forget_refusal(session_run: bool) -> Option<String> {
     ))
 }
 
-/// The data folder of `session mark`'s arguments, which are exactly
-/// `--data <folder>`; `None` for anything else. A pure decision.
-fn mark_data(args: &[String]) -> Option<PathBuf> {
-    match args {
-        [flag, d] if flag == "--data" && !d.is_empty() => Some(PathBuf::from(d)),
-        _ => None,
+/// The arguments of `session mark`.
+#[derive(Debug, Default, PartialEq)]
+struct MarkArgs {
+    data: Option<PathBuf>,
+    /// The version the plugin's hook names as its own.
+    plugin_version: Option<String>,
+    /// What this version does not know: a later plugin may meet an older
+    /// program, and its chat is registered all the same.
+    ignored: Vec<String>,
+}
+
+/// Read `session mark`'s arguments: `--data <folder>` and, from the
+/// plugin, `--plugin-version <version>`. A pure decision.
+fn mark_args(args: &[String]) -> MarkArgs {
+    let mut m = MarkArgs::default();
+    let mut rest = args.iter().peekable();
+    while let Some(a) = rest.next() {
+        let known = a == "--data" || a == "--plugin-version";
+        let value = known
+            .then(|| rest.next_if(|v| !v.starts_with("--")))
+            .flatten()
+            .filter(|v| !v.is_empty());
+        match (a.as_str(), value) {
+            ("--data", Some(v)) => m.data = Some(PathBuf::from(v)),
+            ("--plugin-version", v) => m.plugin_version = v.cloned(),
+            ("--data", None) => {}
+            _ => m.ignored.push(a.clone()),
+        }
     }
+    m
 }
 
 /// Whether `europenny session <args>` is a command line this binary takes,
@@ -237,9 +260,12 @@ fn mark_data(args: &[String]) -> Option<PathBuf> {
 #[cfg(test)]
 pub(crate) fn parses(args: &[String]) -> Result<(), String> {
     if args.first().map(String::as_str) == Some("mark") {
-        return mark_data(&args[1..])
-            .map(|_| ())
-            .ok_or_else(|| format!("session mark takes exactly --data <folder>, not {args:?}"));
+        let m = mark_args(&args[1..]);
+        return (m.data.is_some() && m.ignored.is_empty())
+            .then_some(())
+            .ok_or_else(|| {
+                format!("session mark takes --data <folder> and --plugin-version <version>, not {args:?}")
+            });
     }
     let argv = std::iter::once("europenny session".to_string()).chain(args.iter().cloned());
     Cli::try_parse_from(argv)
@@ -254,7 +280,14 @@ pub fn run_mark(args: &[String]) -> i32 {
     // Under the reading run's variable the session is registered as the
     // run's own, so neither the sweep nor a later hook queues it.
     let own = in_reading_run();
-    let data = match mark_data(args) {
+    let args = mark_args(args);
+    if !args.ignored.is_empty() {
+        eprintln!(
+            "europenny session mark: ignored, not known to this version: {}",
+            europenny_facts::one_line(&args.ignored.join(" "))
+        );
+    }
+    let data = match args.data {
         Some(d) => d,
         None => {
             eprintln!(
@@ -292,8 +325,21 @@ pub fn run_mark(args: &[String]) -> i32 {
             // on: only the hook's JSON output reaches the person.
             if let (Some(l), Some(person)) = (&m.line, &m.person) {
                 let brief = start_text(&data, m.made, &now);
-                println!("{}", first_start_json(person, l, brief.as_deref()));
+                let more: Vec<&str> = brief.iter().map(String::as_str).collect();
+                println!("{}", start_json(person, l, &more));
             } else if let Some(l) = m.line {
+                // A newer plugin is said only to a chat that is registered.
+                let update = args
+                    .plugin_version
+                    .filter(|_| m.registered)
+                    .and_then(|v| tell_update_once(&data, &v, env!("CARGO_PKG_VERSION")));
+                if let Some((person, model)) = update {
+                    let brief = start_text(&data, m.made, &now);
+                    let more: Vec<&str> =
+                        brief.iter().map(String::as_str).chain([&*model]).collect();
+                    println!("{}", start_json(&person, &l, &more));
+                    return 0;
+                }
                 println!("{l}");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 if let Some(brief) = start_text(&data, m.made, &now) {
@@ -312,10 +358,11 @@ pub fn run_mark(args: &[String]) -> i32 {
     0
 }
 
-/// The hook's JSON output for the first start: `person` is shown to the
-/// person, the start line and the brief go to the session. A pure function.
-fn first_start_json(person: &str, line: &str, brief: Option<&str>) -> Value {
-    let context: Vec<&str> = std::iter::once(line).chain(brief).collect();
+/// The hook's JSON output for a start that tells the person something:
+/// `person` is shown to them, the start line and `more` (the brief and what
+/// else there is) go to the session. A pure function.
+fn start_json(person: &str, line: &str, more: &[&str]) -> Value {
+    let context: Vec<&str> = std::iter::once(line).chain(more.iter().copied()).collect();
     json!({
         "systemMessage": person,
         "hookSpecificOutput": {
@@ -793,13 +840,29 @@ mod tests {
         assert!(parses(&v(&["sweep", "--data", "d"])).is_ok());
         assert!(parses(&v(&["sweep", "--data", "d", "--nope"])).is_err());
         assert!(parses(&v(&["nope"])).is_err());
-        assert_eq!(mark_data(&v(&["--data", "d"])), Some(PathBuf::from("d")));
-        assert_eq!(mark_data(&v(&["--data", ""])), None);
+        assert!(parses(&v(&["mark", "--data", "d", "--plugin-version", "1.2.3"])).is_ok());
+        let m = mark_args(&v(&[
+            "--new",
+            "x",
+            "--data",
+            "d",
+            "--plugin-version",
+            "1.2.3",
+        ]));
+        assert_eq!(m.data, Some(PathBuf::from("d")));
+        assert_eq!(m.plugin_version.as_deref(), Some("1.2.3"));
+        assert_eq!(m.ignored, ["--new", "x"]);
+        // A value left out takes no other option for one.
+        assert_eq!(
+            mark_args(&v(&["--data", "--plugin-version", "1.2.3"])).data,
+            None
+        );
+        assert_eq!(mark_args(&v(&["--data", ""])).data, None);
     }
 
     #[test]
     fn the_first_start_speaks_to_the_person_and_the_session() {
-        let v = first_start_json("on", "line", Some("brief"));
+        let v = start_json("on", "line", &["brief"]);
         assert_eq!(v["systemMessage"], "on");
         assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
         assert_eq!(v["hookSpecificOutput"]["additionalContext"], "line\nbrief");
