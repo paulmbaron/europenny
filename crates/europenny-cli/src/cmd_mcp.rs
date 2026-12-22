@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use europenny_mcp::{DEFAULT_RUN_LIMIT, Settings, ToolProfile, serve_stdio};
+use europenny_sessions::ClientHomes;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -115,6 +116,31 @@ fn set_up(s: &Settings) -> Option<Result<bool, europenny_sessions::SessionError>
     (s.profile == ToolProfile::Full).then(|| europenny_sessions::ensure_data_dir(&s.data_dir))
 }
 
+/// Whether the server sweeps at its start: only for a client without hooks
+/// (one of `homes` holds transcripts), so that a person who never opens
+/// Claude Code has their chats read too; only in the full profile and not
+/// in a reading run.
+fn sweeps_at_start(s: &Settings, homes: &ClientHomes) -> bool {
+    s.profile == ToolProfile::Full
+        && s.set_up_problem.is_none()
+        && !europenny_sessions::in_reading_run()
+        && !homes.present().is_empty()
+}
+
+/// One quiet sweep, as the hooks run it, on a thread of its own: the
+/// server answers meanwhile, and ends without waiting for it (a sweep cut
+/// off goes on at the next one).
+fn sweep_beside(s: Settings, homes: ClientHomes) {
+    let _ = std::thread::Builder::new()
+        .name("sweep".into())
+        .spawn(move || {
+            let now = europenny_sessions::now_text();
+            let _ = europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
+                let _ = crate::cmd_session::refresh_brief(&s, &now);
+            });
+        });
+}
+
 /// Entry point for `europenny mcp`; `args` are the arguments after `mcp`.
 pub fn run(args: &[String]) -> i32 {
     let argv = std::iter::once("europenny mcp".to_string()).chain(args.iter().cloned());
@@ -147,6 +173,10 @@ pub fn run(args: &[String]) -> i32 {
                 settings.set_up_problem = Some(e.to_string());
             }
         }
+    }
+    let homes = crate::cmd_session::client_homes();
+    if sweeps_at_start(&settings, &homes) {
+        sweep_beside(settings.clone(), homes);
     }
     match serve_stdio(settings) {
         Ok(()) => 0,
@@ -257,6 +287,21 @@ mod tests {
         assert!(set_up(&s).unwrap().unwrap());
         assert!(tmp.path().join("full/_europenny").is_dir());
         assert!(!set_up(&s).unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_sweep_at_the_start_needs_a_client_without_hooks_and_the_full_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = ClientHomes::none().with(europenny_sessions::Client::Codex, tmp.path());
+        let mut s = Settings::new(tmp.path().join("d"));
+        assert!(!sweeps_at_start(&s, &homes));
+        std::fs::create_dir(tmp.path().join("sessions")).unwrap();
+        assert!(sweeps_at_start(&s, &homes));
+        assert!(!sweeps_at_start(&s, &ClientHomes::none()));
+        for p in [ToolProfile::ReadOnly, ToolProfile::Unattended] {
+            s.profile = p;
+            assert!(!sweeps_at_start(&s, &homes));
+        }
     }
 
     #[test]

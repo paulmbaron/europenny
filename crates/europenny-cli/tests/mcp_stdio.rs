@@ -51,6 +51,15 @@ struct Session {
     seen: Vec<String>,
 }
 
+/// The Codex home of every other test: `.cargo/config.toml` names one that
+/// does not exist, so that no test reads the folder of whoever runs it.
+fn no_codex() -> std::path::PathBuf {
+    let home = std::env::var_os("CODEX_HOME").expect("run the tests with cargo");
+    let home = std::path::PathBuf::from(home);
+    assert!(home.ends_with("no-codex-home") && !home.exists());
+    home
+}
+
 impl Session {
     fn start(data: &Path, db: &Path) -> Session {
         Session::start_with(data, db, &[])
@@ -62,8 +71,14 @@ impl Session {
 
     /// `run`: the value of the reading run's variable, empty for none.
     fn start_env(data: &Path, db: &Path, extra: &[&str], run: &str) -> Session {
+        Session::start_beside(data, db, extra, run, &no_codex())
+    }
+
+    /// `codex`: the Codex home the server is given.
+    fn start_beside(data: &Path, db: &Path, extra: &[&str], run: &str, codex: &Path) -> Session {
         let mut child = Command::new(europenny())
             .env("EUROPENNY_SESSION_RUN", run)
+            .env("CODEX_HOME", codex)
             .args(["mcp", "serve", "--data"])
             .arg(data)
             .arg("--db")
@@ -601,4 +616,101 @@ fn the_read_only_profile_makes_no_data_folder() {
     let out = s.child.wait_with_output().expect("wait");
     assert!(out.status.success(), "{:?}", out.status);
     assert!(!data.exists());
+}
+
+/// A person who only uses Codex: no hook runs, the server's start sweeps,
+/// and the start brief comes with the instructions.
+#[test]
+fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
+    const ID: &str = "0199a1b2-0000-7000-8000-00000000000a";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("papers");
+    let db = tmp.path().join("none.db");
+    let codex = tmp.path().join("codex");
+    let day = codex.join("sessions/2026/12/20");
+    std::fs::create_dir_all(&day).unwrap();
+    let own = data.join("_europenny/sessions");
+    let wait = |p: std::path::PathBuf| {
+        let start = std::time::Instant::now();
+        while !p.exists() {
+            assert!(start.elapsed() < TIMEOUT, "{} is not there", p.display());
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    };
+    let hello = |s: &mut Session, name: &str| {
+        let r = s.request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": "0"}}),
+        );
+        s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        r["result"]["instructions"].as_str().unwrap().to_string()
+    };
+    let end = |mut s: Session| {
+        drop(s.stdin.take());
+        let _ = s.child.wait();
+    };
+    // Read-only: nothing is made or written.
+    let mut s = Session::start_beside(&data, &db, &["--read-only"], "", &codex);
+    hello(&mut s, "codex-mcp-client");
+    end(s);
+    assert!(!data.exists());
+    // The first start finds Codex.
+    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+    hello(&mut s, "codex-mcp-client");
+    wait(own.join("clients.json"));
+    wait(own.join("brief.json"));
+    end(s);
+    // A chat typed after that.
+    let at = chrono::Utc::now() + chrono::Duration::seconds(2);
+    let at = at.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string();
+    let line = |kind: &str, payload: Value| {
+        json!({"timestamp": at, "type": kind, "payload": payload}).to_string()
+    };
+    let item = |item: Value| {
+        line(
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": "t", "item": item}),
+        )
+    };
+    let chat = [
+        line(
+            "session_meta",
+            json!({"id": ID, "cwd": "/w/boat", "source": "cli"}),
+        ),
+        item(json!({"type": "UserMessage", "id": "u",
+            "content": [{"type": "text", "text": "We sell the boat in May."}]})),
+        item(
+            json!({"type": "FileChange", "id": "f", "status": "completed",
+            "changes": {"/w/boat/advert.md": {"type": "add", "content": "x"}}}),
+        ),
+    ]
+    .join("\n");
+    let file = day.join(format!("rollout-2026-12-20T09-00-00-{ID}.jsonl"));
+    std::fs::write(&file, chat + "\n").unwrap();
+    // Claude Code's hook tells the brief: its instructions stay as they are.
+    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+    let plain = hello(&mut s, "claude-code");
+    assert!(!plain.contains("Tell the person"), "{plain}");
+    wait(own.join("raw").join(format!("{ID}.jsonl")));
+    let (q, err) = s.call(2, "session_queue", json!({}));
+    assert!(!err && q.contains(&format!("{ID} (Codex)")), "{q}");
+    let (q, _) = s.call(3, "session_queue", json!({"format": "json"}));
+    assert!(q.contains("\"client\": \"codex\""), "{q}");
+    let (w, _) = s.call(4, "recent_work", json!({"query": "advert"}));
+    assert!(w.contains("Codex chat 0199"), "{w}");
+    end(s);
+    // Codex is told once what is copied, and gets the brief.
+    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+    let first = hello(&mut s, "codex-mcp-client");
+    assert!(first.starts_with(&plain), "{first}");
+    assert!(
+        first.contains("Tell the person") && first.contains("leave_out"),
+        "{first}"
+    );
+    assert!(first.contains("nothing is recorded yet"), "{first}");
+    end(s);
+    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+    assert!(!hello(&mut s, "codex-mcp-client").contains("Tell the person"));
+    end(s);
 }

@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
 use rmcp::service::RequestContext;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
-use crate::context::{BankCache, Ctx, ServerRun, Settings};
+use crate::context::{BankCache, Ctx, ServerRun, Settings, ToolProfile};
 use crate::error::McpError;
 use crate::tools::{
     INSTRUCTIONS, ToolDef, ToolOutput, call_tool, listed_tool_definitions, tool_definitions,
@@ -74,6 +74,33 @@ impl EuropennyServer {
     }
 }
 
+impl EuropennyServer {
+    /// What a chat of a client without europenny's start hook is told when
+    /// it connects: once that its chats are copied now, and the start brief
+    /// the last sweep stored (at most [`crate::brief::BRIEF_CHARS`]).
+    /// Nothing for Claude Code, whose hook says it, and only in the full
+    /// profile: the note that the person is to be told is used up here.
+    fn start_words(&self, client: &str) -> Option<String> {
+        if self.settings.profile != ToolProfile::Full
+            || client.starts_with("claude-code")
+            || europenny_sessions::in_reading_run()
+        {
+            return None;
+        }
+        let data = &self.settings.data_dir;
+        let mut parts = Vec::new();
+        parts.extend(
+            europenny_sessions::tell_client_once(data)
+                .map(|t| format!("Tell the person this in your first answer: {t}")),
+        );
+        parts.extend(crate::brief::read_stored_brief(data).map(|b| {
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            crate::brief::stored_brief_text(&b, &now, None)
+        }));
+        (!parts.is_empty()).then(|| parts.join("\n"))
+    }
+}
+
 fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
     defs.into_iter()
         .map(|d| {
@@ -118,6 +145,21 @@ impl ServerHandler for EuropennyServer {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("europenny", env!("CARGO_PKG_VERSION")))
             .with_instructions(INSTRUCTIONS)
+    }
+
+    /// The answer to a client that connects; one that has no start hook gets
+    /// the start brief in it ([`EuropennyServer::start_words`]).
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        if let Some(w) = self.start_words(&request.client_info.name) {
+            info.instructions = Some(format!("{INSTRUCTIONS}\n\n{w}"));
+        }
+        Ok(info)
     }
 
     async fn list_tools(
