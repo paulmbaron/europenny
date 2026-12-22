@@ -607,8 +607,8 @@ mod tests {
         assert_eq!(order(&["ski"], &docs, &typed).len(), 30);
         docs.push(doc(
             Kind::File,
-            "project_ski_upgrade.md",
-            "project_ski_upgrade.md",
+            "holiday_ski_rental.md",
+            "holiday_ski_rental.md",
         ));
         assert_eq!(order(&["ski"], &docs, &typed), [(30, true)]);
         // A longer one is, after the whole.

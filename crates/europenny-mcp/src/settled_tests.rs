@@ -119,7 +119,7 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     assert!(before.contains("4 overdue"), "{before}");
     // One sentence, two invoices; the third has the same payee, date and
     // words and stays open.
-    let quote = "card is payed off, practice payed";
+    let quote = "the card is settled, practice settled";
     let bills = json!([
         "bill-1",
         format!("bill-2 | {DUE}"),
@@ -135,7 +135,7 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     // The ledger's line fits all three: it stays, its named one is closed.
     assert_eq!(state(&text, "gesundheit/ledger.md"), (1, 1), "{text}");
     assert!(
-        text.contains("closed: bill-1 | 2026-12-01 | Invoice due - the person: \"card is payed off, practice payed\" (2026-12-10, chat chat-1, d-"),
+        text.contains("closed: bill-1 | 2026-12-01 | Invoice due - the person: \"the card is settled, practice settled\" (2026-12-10, chat chat-1, d-"),
         "{text}"
     );
     // A search marks them, on the sheet and in the index.
