@@ -1018,7 +1018,7 @@ fn recent_lists_what_a_chat_was_given() {
     let out = String::from_utf8_lossy(&o.stdout);
     assert!(o.status.success(), "{o:?}");
     assert!(
-        out.contains("link https://example.org/parking/terms [given by the person]"),
+        out.contains("page https://example.org/parking/terms [given by the person]"),
         "{out}"
     );
     let o = run(
@@ -1027,7 +1027,7 @@ fn recent_lists_what_a_chat_was_given() {
         None,
     );
     let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
-    assert_eq!(v["places"][0]["kind"], "link");
+    assert_eq!(v["hits"][0]["kind"], "page");
     let o = run(
         &["session", "recent", "--data", d, "--days", "0"],
         b"",

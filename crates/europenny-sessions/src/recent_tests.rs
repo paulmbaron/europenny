@@ -16,9 +16,10 @@ use crate::{State, mark_start, queue_view, read_archive, read_queue, sweep};
 
 const NOW: &str = "2026-12-20T12:00:00.000Z";
 
-/// With so much time for the disk that no load of the machine shows.
-fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentWork {
-    crate::recent::recent_work(work, skip, req, Duration::from_secs(120))
+/// The view of what `ask` names: only paths and titles that hold each of
+/// its words, on a disk that has all the time it needs.
+fn recent_work(work: &ChatWork, skip: &Skip, ask: &Ask) -> RecentWork {
+    crate::recent::recent_work(&ask.only(work), skip, &ask.req(), Duration::from_secs(120))
 }
 
 fn typed(text: &str, ts: &str, cwd: &str) -> String {
@@ -110,11 +111,49 @@ impl World {
     }
 }
 
-fn ask(words: &str) -> RecentRequest {
-    RecentRequest {
-        words: words.split_whitespace().map(str::to_string).collect(),
+#[derive(Clone)]
+struct Ask {
+    words: Vec<String>,
+    since: Option<String>,
+    limit: usize,
+}
+
+fn ask(words: &str) -> Ask {
+    Ask {
+        words: words.split_whitespace().map(str::to_lowercase).collect(),
+        since: None,
         limit: 10,
-        ..RecentRequest::default()
+    }
+}
+
+impl Ask {
+    fn req(&self) -> RecentRequest {
+        RecentRequest {
+            since: self.since.clone(),
+            limit: self.limit,
+        }
+    }
+    fn only(&self, work: &ChatWork) -> ChatWork {
+        let holds = |p: &str| {
+            let p = p.replace('\\', "/").to_lowercase();
+            self.words.iter().all(|w| p.contains(w.as_str()))
+        };
+        let mut work = work.clone();
+        for t in &mut work.turns {
+            for l in [
+                &mut t.files,
+                &mut t.named,
+                &mut t.given,
+                &mut t.read,
+                &mut t.folders,
+            ] {
+                l.retain(|p| holds(p));
+            }
+            let title = |p: &crate::kinds::Page| p.title.clone().unwrap_or_default();
+            t.pages
+                .retain(|p| holds(&format!("{} {}", p.url, title(p))));
+        }
+        work
     }
 }
 
@@ -240,7 +279,10 @@ fn files_from_commands_and_subagents_and_no_git() {
         assert_eq!(paths(&r), [agent.as_str()]);
         assert_eq!(r.places[0].last.position, Some(2));
         let r = w.find("gone.csv");
-        assert_eq!(r.places[0].files[0].exists, Some(false));
+        let gone = &r.places[0];
+        let files = (gone.files.len(), gone.files_total, gone.files_gone);
+        assert_eq!(files, (0, 1, 1));
+        assert!(r.render_text().contains("  + 1 no longer there\n"));
         sweep(&w.data(), NOW, false).unwrap();
         let raw = std::fs::read_to_string(crate::archive_path(&w.data(), "a")).unwrap();
         assert!(
@@ -363,7 +405,12 @@ fn what_the_disk_did_not_say_in_time_is_not_gone() {
     let work = w.work();
     for words in ["", "plan"] {
         let r = recent_work(&work, &Skip::default(), &ask(words));
-        let late = crate::recent::recent_work(&work, &Skip::default(), &ask(words), Duration::ZERO);
+        let late = crate::recent::recent_work(
+            &ask(words).only(&work),
+            &Skip::default(),
+            &ask(words).req(),
+            Duration::ZERO,
+        );
         assert_eq!(paths(&r).len(), 3);
         assert_eq!(paths(&late), paths(&r));
         assert!(r.places.iter().all(|p| p.exists == Some(true)));
@@ -501,20 +548,13 @@ fn the_view_orders_filters_and_leaves_noise_out() {
         text.contains("none [no longer there], ") && text.contains("  app/a.rs\n"),
         "{text}"
     );
-    // Words of the turn, folded; the path separator either way.
-    let r = recent_work(&work, &skip, &ask("groesse"));
-    assert_eq!(r.places[0].last.session, "a");
-    assert_eq!(recent_work(&work, &skip, &ask("none\\app")).places_total, 1);
-    // Nothing else matches: what was left out is shown, and said.
-    let r = recent_work(&work, &skip, &ask("p.md"));
-    assert!(r.only_left_out && r.places.len() == 1);
-    let since = RecentRequest {
+    let since = Ask {
         since: Some("2026-12-09T00:00:00".into()),
-        ..ask("again")
+        ..ask("a.rs")
     };
     assert_eq!(recent_work(&work, &skip, &since).places_total, 1);
-    let since = RecentRequest {
-        words: vec!["groesse".into()],
+    let since = Ask {
+        since: Some("2026-12-11T00:00:00".into()),
         ..since
     };
     assert!(recent_work(&work, &skip, &since).places.is_empty());
@@ -550,7 +590,12 @@ fn paths_in_one_form() {
         ..ChatWork::default()
     };
     let mut disk = Disk::with(std::time::Duration::ZERO, |_| None);
-    let r = recent_work_on(&work, &Skip::default(), &ask("a.md"), &mut disk);
+    let r = recent_work_on(
+        &ask("a.md").only(&work),
+        &Skip::default(),
+        &ask("a.md").req(),
+        &mut disk,
+    );
     let mut found = paths(&r);
     found.sort();
     assert_eq!(found, ["/w/a.md", "Q:/p/a.md"]);
@@ -611,7 +656,7 @@ fn timing_on_80_mb() {
 }
 
 #[test]
-fn what_came_in_ranks_over_what_was_made_and_read() {
+fn what_came_in_is_before_what_was_made_and_read() {
     let w = World::new();
     std::fs::create_dir_all(w.tmp.path().join("work/repo/.git")).unwrap();
     let cwd = w.path("work/repo");
@@ -665,10 +710,10 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
             order,
             [
                 ("folder", Reach::Given),
-                ("link", Reach::Given),
+                ("page", Reach::Given),
                 ("folder", Reach::Written),
                 ("repo", Reach::Written),
-                ("link", Reach::Written),
+                ("page", Reach::Written),
                 ("folder", Reach::Read),
                 ("folder", Reach::Written),
                 ("folder", Reach::Written),
@@ -689,15 +734,6 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
         let r = recent_work(&w.work(), &skip, &ask("lease"));
         assert_eq!((r.left_out, r.left_out_images), (0, 1));
         assert!(r.render_text().contains("0 paths and 1 images in"));
-        // The paste: by the words typed beside it, never by itself.
-        assert!(w.find("lease").pastes.is_empty());
-        let r = w.find("compare");
-        assert_eq!((r.pastes_total, r.pastes[0].chars), (1, 800));
-        let text = r.render_text();
-        assert!(text.contains("pasted text, 800 characters, at position 2, "));
-        let r = w.find("");
-        assert!(r.pastes.is_empty() && r.pastes_total == 1);
-        assert!(r.render_text().contains("pasted text in 1 more message"));
         sweep(&w.data(), NOW, false).unwrap();
         let raw = std::fs::read_to_string(crate::archive_path(&w.data(), "a")).unwrap();
         assert_eq!(raw.matches("PRIVATE PRIVATE").count(), 50, "kept once");
@@ -788,6 +824,10 @@ fn an_earlier_archive_gains_what_the_chat_worked_on() {
         crate::By::Full,
     )
     .unwrap();
+    for f in ["first-old", "second-old", "first-mid", "second-mid"] {
+        w.file(&format!("work/{f}.csv"));
+    }
+    w.file("work/gone.md");
     w.as_before_pointers();
     std::fs::remove_file(w.transcript("gone")).unwrap();
     let state = || {
@@ -906,7 +946,7 @@ fn timing_of_the_second_read_of_80_chats() {
 }
 
 #[test]
-fn worktrees_are_places_of_their_own_after_the_main_checkout() {
+fn worktrees_are_places_of_their_own() {
     let w = World::new();
     w.file("tool/.git/HEAD");
     for t in ["one", "two"] {
@@ -945,24 +985,14 @@ fn worktrees_are_places_of_their_own_after_the_main_checkout() {
     let [main_at, one, two] = ["tool", "wt/one", "wt/two"].map(|p| w.path(p));
     assert_eq!(
         shown,
-        [(main_at.as_str(), false), (&one, true), (&two, true)]
+        [(one.as_str(), true), (&two, true), (&main_at, false)]
     );
-    assert_eq!((r.places[0].files.len(), r.places[0].files_total), (4, 9));
+    assert_eq!((r.places[2].files.len(), r.places[2].files_total), (4, 9));
     let text = r.render_text();
     let want = format!(
-        "3 places\nrepo {main_at}, 2026-12-03 09:00 UTC, chat aaaaaaaa: \"Go on.\"\n  tool-2.md, tool-3.md, tool-4.md, tool-5.md\n  + 5 more files\nrepo {one}, 2026-12-04",
+        "repo {main_at}, 2026-12-03 09:00 UTC, chat aaaaaaaa\n  tool-2.md, tool-3.md, tool-4.md, tool-5.md\n  + 5 more files\n",
     );
-    assert!(text.starts_with(&want), "{text}\n{want}");
-    // Without words the newest is first, and the main checkout is among the
-    // few that are listed.
-    let r = recent_work(&work, &Skip::default(), &ask(""));
-    assert_eq!(r.places[0].path, one);
-    let few = RecentRequest {
-        limit: 2,
-        ..ask("tool")
-    };
-    let r = recent_work(&work, &Skip::default(), &few);
-    assert_eq!((r.places[0].path.as_str(), r.places_total), (&*main_at, 3));
+    assert!(text.contains(&want), "{text}\n{want}");
     let r = recent_work(&work, &Skip::default(), &ask("tool-1.md"));
     assert!(r.render_text().contains("chat bbbbbbbb: \"Then these.\""));
     // Two chats that start alike keep their whole ids.
@@ -980,64 +1010,83 @@ fn what_lies_beyond_the_listed_places_is_counted_and_not_asked_for() {
         turns: vec![turn("a", "2026-12-01T09:00:00Z", "x", &files, &["Q:/d1"])],
         ..ChatWork::default()
     };
-    let few = RecentRequest {
+    let few = Ask {
         limit: 3,
         ..ask("x.md")
     };
     let mut disk = Disk::with(std::time::Duration::ZERO, |_| None);
-    let r = recent_work_on(&work, &Skip::default(), &few, &mut disk);
+    let r = recent_work_on(&few.only(&work), &Skip::default(), &few.req(), &mut disk);
     assert_eq!((r.places.len(), r.places_total), (3, 50));
-    assert!(r.render_text().starts_with("50 places, showing 3\n"));
+    assert!(
+        r.render_text()
+            .starts_with("50 places, newest first, showing 3\n")
+    );
 }
 
-/// "make a heating calculator", then "go on" writes the file: earlier words
-/// of the chat count, after what matches better, and only for what the chat
-/// made. Words that match nothing together are named when they match alone.
+/// Files that are gone make room and are counted; the files of a place are
+/// those of its recent chats; a folder in which the recent chat touched none
+/// is no place.
 #[test]
-fn earlier_words_of_the_chat_match_and_single_words_are_named() {
-    let work = ChatWork {
+fn a_place_shows_what_is_there_and_recent() {
+    let w = World::new();
+    let old = w.file("home/old.md");
+    let new = w.file("plans/new.md");
+    let before = w.file("plans/before.md");
+    let gone: Vec<String> = (0..12).map(|i| w.path(&format!("plans/a{i}.md"))).collect();
+    let mut last: Vec<&str> = gone.iter().map(String::as_str).collect();
+    last.push(&new);
+    let mut work = ChatWork {
         turns: vec![
             turn(
                 "a",
-                "2026-12-01T09:00:00Z",
-                "Make a heating calculator.",
-                &[],
+                "2026-04-02T09:00:00Z",
+                "Note it.",
+                &[&old, &before],
                 &[],
             ),
-            ChatMessage {
-                read: vec!["/r/manual.pdf".into()],
-                position: 2,
-                ..turn(
-                    "a",
-                    "2026-12-01T10:00:00Z",
-                    "Go on.",
-                    &["/r/calc.xlsx"],
-                    &["/r"],
-                )
-            },
-            turn("b", "2026-12-02T09:00:00Z", "Go on.", &["/s/other.md"], &[]),
+            turn("b", "2026-12-18T09:00:00Z", "Write the plan.", &last, &[]),
             turn(
                 "c",
-                "2026-11-01T09:00:00Z",
-                "The heating.",
-                &["/t/calc.md"],
+                "2026-12-20T09:00:00Z",
+                "What is a yard?",
                 &[],
+                &[&w.path("home")],
             ),
         ],
         ..ChatWork::default()
     };
-    let r = recent_work(&work, &Skip::default(), &ask("heating calc"));
-    assert_eq!(paths(&r), ["/t/calc.md", "/r/calc.xlsx"]);
-    let r = recent_work(&work, &Skip::default(), &ask("heating calculator"));
-    assert_eq!(paths(&r), ["/r/calc.xlsx"]);
-    let r = recent_work(&work, &Skip::default(), &ask("heating pump other"));
-    assert!(r.places.is_empty());
+    let r = recent_work(&work, &Skip::default(), &ask(""));
+    let text = r.render_text();
+    assert_eq!((r.places.len(), r.places_total), (1, 1), "{text}");
+    assert_eq!(paths(&r), [new.as_str()]);
     assert!(
-        r.render_text()
-            .contains("each of these words matches alone: heating, other\n"),
-        "{}",
-        r.render_text()
+        text.contains("  new.md\n  + 1 more files, 12 no longer there\n"),
+        "{text}"
     );
+    // With a file of a recent chat the folder is one again.
+    let made = w.file("home/yard.md");
+    work.turns[2].files = vec![made.clone()];
+    let r = recent_work(&work, &Skip::default(), &ask(""));
+    assert_eq!(paths(&r), [made, new]);
+    assert!(!r.render_text().contains("old.md"));
+}
+
+/// A cut falls between characters, never inside one of two parts; a
+/// replacement character shown was in the message.
+#[test]
+fn a_cut_quote_keeps_its_characters_whole() {
+    let w = World::new();
+    let file = w.file("work/a.md");
+    let cwd = w.path("work");
+    for n in 86..94 {
+        let text = "x".repeat(n) + &"\u{1f600}".repeat(9);
+        let at = "2026-12-20T09:00:00Z";
+        let w = World::new();
+        w.chat("a", &[typed(&text, at, &cwd), write(&file, at, &cwd)]);
+        sweep(&w.data(), NOW, false).unwrap();
+        let text = w.find("").render_text();
+        assert!(text.contains("xxx") && !text.contains('\u{fffd}'), "{text}");
+    }
 }
 
 #[test]
@@ -1170,6 +1219,7 @@ fn a_digest_leaves_the_subagents_to_the_sweep() {
     );
     let a = sweep(&w.data(), NOW, false).unwrap().archive;
     assert_eq!((a.reread, a.reread_left), (1, 0));
+    w.file("work/by-agent.md");
     assert_eq!(paths(&w.find("by-agent")), [format!("{cwd}/by-agent.md")]);
     let a = sweep(&w.data(), NOW, false).unwrap().archive;
     assert_eq!((a.reread, a.reread_left), (0, 0));
@@ -1231,15 +1281,21 @@ fn search_finds_by_path_what_is_archived() {
     sweep(&w.data(), NOW, false).unwrap();
     let archive = crate::archived_chats(&w.data()).unwrap();
     let view = queue_view(&w.data()).unwrap();
-    let req = RecentRequest {
-        by_path_only: true,
-        ..ask("Pump plan")
+    // Search has the turns from the archive, the rest from here.
+    let found = ChatWork {
+        turns: archive.messages().cloned().collect(),
+        ..crate::archived_work(&archive, &view)
     };
-    let found = crate::archived_work(&archive, &view, &req.words);
-    let r = recent_work(&found, &Skip::default(), &req);
+    let r = recent_work(&found, &Skip::default(), &ask("Pump plan"));
     assert_eq!(paths(&r), [f.as_str()]);
     assert_eq!(r.places[0].last.asked, "Draw the plan.");
-    assert_eq!(r, recent_work(&w.work(), &Skip::default(), &req));
-    let none = crate::archived_work(&archive, &view, &["draw".to_string()]);
-    assert!(none.turns.is_empty());
+    let now = recent_work(&w.work(), &Skip::default(), &ask("Pump plan"));
+    assert_eq!(r.places, now.places);
+    // Every path once, with each turn that touched it.
+    let turns: Vec<&ChatMessage> = found.turns.iter().collect();
+    let t = crate::traces(&turns);
+    let plan = t.iter().find(|t| t.path == f).unwrap();
+    assert!(plan.file && plan.how == Reach::Written);
+    assert_eq!(plan.turns, [(1, Reach::Written)]);
+    assert!(t.iter().any(|t| !t.file && t.path == cwd));
 }

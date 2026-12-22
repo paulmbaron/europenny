@@ -803,6 +803,10 @@ mod tests {
             if !def.read_only || required {
                 continue;
             }
+            let mut args = args.clone();
+            if def.name == "search" {
+                args.insert("queries".into(), serde_json::json!(["rent", "Miete"]));
+            }
             let out = crate::call_tool(&ctx, def.name, Some(&args));
             eprintln!("--- {}\n{}", def.name, out.text);
             assert!(!out.is_error, "{}: {}", def.name, out.text);

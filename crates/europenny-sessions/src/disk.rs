@@ -5,7 +5,7 @@
 //! deadline. No file is opened and no link followed; what was not answered
 //! is said to be not checked.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ pub const DISK_TIME: Duration = Duration::from_secs(1);
 
 /// How two paths are told to be one: without case where the path has a
 /// drive letter.
-pub(crate) fn key_of(p: &str) -> String {
+pub fn key_of(p: &str) -> String {
     if p.as_bytes().get(1) == Some(&b':') {
         p.to_lowercase()
     } else {
@@ -25,11 +25,17 @@ pub(crate) fn key_of(p: &str) -> String {
 }
 
 /// The folder of a normal path.
-pub(crate) fn parent(p: &str) -> Option<&str> {
+pub fn parent(p: &str) -> Option<&str> {
     let i = p.rfind('/')?;
     let root = i == 0 || (i == 2 && p.as_bytes()[1] == b':');
     let up = if root { &p[..=i] } else { &p[..i] };
     (up.len() < p.len() && !up.ends_with("//") && up != "/").then_some(up)
+}
+
+/// A path of this machine's own form, and not on the network.
+fn own_form(p: &str) -> bool {
+    let drive = p.as_bytes().get(1) == Some(&b':');
+    !is_network_or_device(p) && drive == cfg!(windows)
 }
 
 /// What the disk says of a path: `None` when nothing is there, else whether
@@ -37,7 +43,7 @@ pub(crate) fn parent(p: &str) -> Option<&str> {
 type Ask = fn(&str) -> Option<bool>;
 
 /// The questions of one answer, each asked once.
-pub(crate) struct Disk {
+pub struct Disk {
     until: Instant,
     /// The thread that asks: where questions go and answers come from. None
     /// after one that took too long, which is left behind.
@@ -49,7 +55,7 @@ pub(crate) struct Disk {
 }
 
 impl Disk {
-    pub(crate) fn new(time: Duration) -> Disk {
+    pub fn new(time: Duration) -> Disk {
         Disk::with(time, |p| {
             std::fs::symlink_metadata(p).ok().map(|m| m.is_file())
         })
@@ -77,8 +83,7 @@ impl Disk {
     /// What the disk says of a normal path; `None` when it was not asked, not
     /// being of this machine's own form, or did not answer in time.
     fn ask(&mut self, p: &str) -> Option<Option<bool>> {
-        let drive = p.as_bytes().get(1) == Some(&b':');
-        if is_network_or_device(p) || drive != cfg!(windows) {
+        if !own_form(p) {
             return None;
         }
         let left = self.until.saturating_duration_since(Instant::now());
@@ -93,8 +98,41 @@ impl Disk {
         answer
     }
 
+    /// Asks for the `.git` of all `folders` and of those above them in one
+    /// go, for [`Disk::repo_of`]: waiting for each answer by itself takes
+    /// longer than the disk does.
+    pub fn look_for_repos<'a>(&mut self, folders: impl Iterator<Item = &'a str>) {
+        let mut asked: Vec<String> = Vec::new();
+        let mut known: HashSet<&str> = HashSet::new();
+        for f in folders.filter(|f| own_form(f)) {
+            let mut at = Some(f);
+            while let Some(p) = at.filter(|p| known.insert(p)) {
+                let key = key_of(p);
+                let git = format!("{}/.git", p.trim_end_matches('/'));
+                let new = !self.git.contains_key(&key);
+                if let Some((to, _)) = self.worker.as_ref().filter(|_| new)
+                    && to.send(git).is_ok()
+                {
+                    asked.push(key);
+                }
+                at = parent(p);
+            }
+        }
+        for key in asked {
+            let left = self.until.saturating_duration_since(Instant::now());
+            let from = self.worker.as_ref().map(|w| &w.1);
+            match from.and_then(|f| f.recv_timeout(left).ok()) {
+                Some(git) => self.git.insert(key, git.map(|file| !file)),
+                None => {
+                    self.worker = None;
+                    return;
+                }
+            };
+        }
+    }
+
     /// Whether a path is there; `None` when it was not asked.
-    pub(crate) fn exists(&mut self, p: &str) -> Option<bool> {
+    pub fn exists(&mut self, p: &str) -> Option<bool> {
         if let Some(x) = self.there.get(&key_of(p)) {
             return Some(*x);
         }
@@ -106,7 +144,7 @@ impl Disk {
     /// The nearest folder from `path` up that holds `.git`, and whether that
     /// is a file: a worktree of a repository elsewhere. The file is not
     /// read, so where it points is never asked.
-    pub(crate) fn repo_of(&mut self, path: &str) -> Option<(String, bool)> {
+    pub fn repo_of(&mut self, path: &str) -> Option<(String, bool)> {
         let mut at = Some(path);
         while let Some(p) = at {
             let git = match self.git.get(&key_of(p)) {
@@ -170,6 +208,8 @@ mod tests {
             assert_eq!(d.standing(&p), p);
         }
         assert!(ASKED.load(Ordering::SeqCst) <= 1);
+        d.look_for_repos([own("/off/x"), own("/off/y")].iter().map(String::as_str));
+        assert!(ASKED.load(Ordering::SeqCst) <= 1);
         assert!(start.elapsed() < Duration::from_secs(15));
         let here = std::env::temp_dir().to_string_lossy().replace('\\', "/");
         assert_eq!(Disk::new(Duration::ZERO).exists(&here), None);
@@ -192,6 +232,14 @@ mod tests {
         )
         .unwrap();
         let mut d = Disk::new(Duration::from_secs(120));
+        let [deep, tree] = [at("main/src/deep"), at("tree/src")];
+        d.look_for_repos([&*deep, &*tree, "//host/share/a"].into_iter());
+        assert_eq!(d.git.get(&key_of(&deep)), Some(&None));
+        // What is asked for in one go is answered as one by one.
+        assert_eq!(
+            Disk::new(Duration::from_secs(120)).repo_of(&deep),
+            d.repo_of(&deep)
+        );
         assert_eq!(d.repo_of(&at("main/src/deep")), Some((at("main"), false)));
         assert_eq!(d.repo_of(&at("tree/src")), Some((at("tree"), true)));
         assert_eq!(d.standing(&at("none/a/b")), at("none"));

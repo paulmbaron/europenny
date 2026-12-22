@@ -1365,6 +1365,10 @@ pub struct IndexTodo {
     pub scope: IndexScope,
     pub root: Option<String>,
     pub total: Counts,
+    /// The files no entry of their own describes: those under a folder
+    /// entry and those without any. Not in JSON: `total` counts them.
+    #[serde(skip)]
+    pub by_name_only: Vec<String>,
     pub per_root: Vec<RootCounts>,
     pub next: Vec<TodoGroup>,
     /// Stale or unindexed files beyond the limit.
@@ -1546,8 +1550,19 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
             root: r,
         })
         .collect();
+    let own_name = |f: &&FileStatus| {
+        let below = f.state == IndexState::Stale && f.entry.as_deref() != Some(f.path.as_str());
+        below || matches!(f.state, IndexState::Covered | IndexState::Unindexed)
+    };
     Ok(IndexTodo {
         total: cov.counts(&scope, opts.root),
+        by_name_only: cov
+            .files
+            .iter()
+            .filter(own_name)
+            .filter(|f| in_root(&f.path))
+            .map(|f| f.path.clone())
+            .collect(),
         per_root,
         next,
         more,
@@ -1654,8 +1669,9 @@ pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
 const LISTED: usize = 10;
 
 impl IndexTodo {
-    /// The coverage line, as `overview` shows it: covered of observed
-    /// files, stale (and how many of them only by size or time, unread),
+    /// The coverage line, as `overview` shows it: how many of the
+    /// observed files have an entry of their own and how many only a folder
+    /// entry, stale (and how many of them only by size or time, unread),
     /// "stale" counts the stale files and the stale folder entries that no
     /// file shows as stale;
     /// orphans, then what could not be observed, by reason, and entries
@@ -1665,9 +1681,15 @@ impl IndexTodo {
             0 => String::new(),
             n => format!(" ({n} changed by size or time, not read)"),
         };
+        // What only a folder entry stands for is known by its name.
+        let below = self.by_name_only.len().saturating_sub(self.total.unindexed);
+        let below = match below {
+            0 => String::new(),
+            n => format!(", {n} by folder only"),
+        };
         let mut s = format!(
-            "index: {} of {} files covered, {} stale{by_stamp}, {} orphans",
-            self.total.with_entry(),
+            "index: {} of {} files described{below}, {} stale{by_stamp}, {} orphans",
+            self.total.files.saturating_sub(self.by_name_only.len()),
             self.total.files,
             self.total.stale + self.stale_entries_without_files.len(),
             self.orphans.len()

@@ -786,10 +786,10 @@ pub(crate) fn bank_input(ctx: &Ctx<'_>) -> BankInput {
 /// entries name gets a card too. An unknown subject is an error naming the
 /// closest keys; the bank is read only once the subject is known.
 pub(crate) fn build(ctx: &Ctx<'_>, subject: &str, as_of: NaiveDate) -> Result<CardView, String> {
-    let fb = ctx.facts()?;
     // An index that cannot be read leaves the card to the sheets, and the
     // card says so.
     let view = crate::index::index_view(ctx);
+    let fb = view.facts.clone()?;
     let index_subjects: Vec<String> = view
         .index
         .subjects()

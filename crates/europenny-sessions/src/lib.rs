@@ -55,9 +55,10 @@ pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
     session_digest,
 };
-pub use disk::DISK_TIME;
+pub use disk::{DISK_TIME, Disk, key_of, parent};
 pub use error::SessionError;
 pub use guide::{SESSION_GUIDE, session_guide};
+pub use kinds::{FileKind, kind_of};
 pub use names::{
     MAX_SESSION_CHARS, MAX_TOPIC_CHARS, areas, is_network_or_device, root_problem,
     session_id_problem, topic_problem, transcript_path_problem,
@@ -97,8 +98,9 @@ pub use queue::{
     sweep_with, tmp_is_young, visible,
 };
 pub use recent::{
-    ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Reach, RecentRequest, RecentWork, Skip,
-    WorkFile, WorkPlace, WorkTouch, archived_work, chat_work, normal_path, recent_work,
+    ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Origins, Reach, RecentRequest, RecentWork,
+    Skip, Trace, WorkFile, WorkPlace, WorkTouch, archived_work, chat_work, normal_path,
+    recent_work, traces,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,

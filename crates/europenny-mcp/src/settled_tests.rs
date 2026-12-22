@@ -138,6 +138,19 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
         text.contains("closed: bill-1 | 2026-12-01 | Invoice due - the person: \"card is payed off, practice payed\" (2026-12-10, chat chat-1, d-"),
         "{text}"
     );
+    // A search marks them, on the sheet and in the index.
+    let found = call(&e, "search", json!({"query": "invoice due"})).unwrap();
+    let line = |id: &str| found.lines().find(|l| l.contains(id)).unwrap();
+    assert!(
+        line(" bill-1:").ends_with("Invoice due [settled]"),
+        "{found}"
+    );
+    assert!(!line(" bill-3:").contains("settled"), "{found}");
+    let found = call(&e, "search", json!({"query": "card bill due"})).unwrap();
+    assert!(
+        found.contains("ledger.md [praxis]: 2026-12-01 Card bill due [settled]"),
+        "{found}"
+    );
     // Unasked, one line counts them.
     let text = call(&e, "deadlines", json!({})).unwrap();
     assert!(text.contains("closed by the person's words: 3"), "{text}");
@@ -179,6 +192,45 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     assert_eq!(state(&text, "bill-1"), (0, 1), "{text}");
     assert_eq!(state(&text, "bill-2"), (1, 0), "{text}");
     assert!(text.contains("no, the second one is still open"), "{text}");
+}
+
+/// A folder whose names were not all read comes first among what an empty
+/// answer did not look at, and nobody says all was.
+#[test]
+fn a_folder_cut_short_is_named_first() {
+    let e = practice();
+    let data = &e.settings.data_dir;
+    std::fs::remove_dir_all(data.join("_europenny/index")).unwrap();
+    std::fs::remove_file(data.join("gesundheit/ledger.md")).unwrap();
+    let many = chats(&e).parent().unwrap().join("many");
+    std::fs::create_dir_all(&many).unwrap();
+    let line = json!({"type": "user", "timestamp": "2026-12-10T09:00:00Z", "cwd": many,
+        "isSidechain": false, "origin": {"kind": "human", "promptSource": "typed"},
+        "message": {"role": "user", "content": "Sort these."}});
+    let t = chats(&e).join("chat-m.jsonl");
+    std::fs::write(&t, format!("{line}\n")).unwrap();
+    let hook = json!({"session_id": "chat-m", "transcript_path": t}).to_string();
+    let now = "2026-12-12T09:00:00.000Z";
+    europenny_sessions::mark(data, hook.as_bytes(), now, false).unwrap();
+    europenny_sessions::sweep(data, now, false).unwrap();
+    let ask = || call(&e, "search", json!({"query": "zyxw"})).unwrap();
+    assert!(
+        ask().starts_with("0 hits for \"zyxw\": not found"),
+        "{}",
+        ask()
+    );
+    for i in 0..51 {
+        std::fs::write(many.join(format!("{i}.png")), "x").unwrap();
+    }
+    let text = ask();
+    assert!(
+        text.starts_with("0 hits for \"zyxw\": not covered"),
+        "{text}"
+    );
+    assert!(
+        text.contains("not complete: names in 1 folders of chats"),
+        "{text}"
+    );
 }
 
 #[test]

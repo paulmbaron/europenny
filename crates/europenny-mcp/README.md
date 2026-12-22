@@ -22,7 +22,7 @@ europenny mcp serve --data <data-dir> [--profile full|read-only|unattended]
 | The server instructions every client receives | `INSTRUCTIONS` in `src/tools.rs` |
 | The subject card and the bank cross-check (`agrees`, `MISMATCH`, `differs`, `not compared`) | module docs of `src/card.rs` |
 | The four answers (not found, not covered, not read, unknown) and the scope line | `src/answer.rs`, `docs/COVERAGE.md` |
-| Search and its BM25 ranking | `src/search.rs`, `src/rank.rs` |
+| Search: what can be found, the ranking, the lines shown | `src/items.rs`, `src/rank.rs`, `src/search.rs` |
 | Index tools | `docs/INDEX.md` |
 | Bank import, profiles, statements | `docs/MONEY.md`, `docs/STATEMENTS.md` |
 | Session and project tools | `docs/SESSIONS.md` |

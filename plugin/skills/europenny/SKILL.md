@@ -8,10 +8,10 @@ description: The person's papers, money and decisions. Use when they send or dro
 europenny keeps one person's papers, bank bookings and decisions in their data folder, the one the europenny MCP server was started with. Work through its MCP tools. The guides hold the detail: `intake_guide` (filing a paper), `session_guide` (recording what the person decides), `statement_guide` (bank exports), `index_guide` (the person's other files).
 
 ## When to use it
-- A chat about the person's papers or money: start with `overview`.
+- The person's papers or money: start with `overview`.
 - A paper arrives: follow `intake_guide`. `inbox` lists what waits.
-- One contract or relationship: `subject`. Look up: `subjects`, `search`.
-- File or repo not found: ask `recent_work` before searching the disk.
+- One contract or relationship: `subject`.
+- Look up: `subjects`; `search` and, before the disk, `recent_work`, with the person's word, a document's word and the other language in one call.
 - Before advising in an area, read its `decisions`. When the person states a fact or decides something, record it in the same turn with `session_note`.
 - Deadlines, findings and follow-ups of an area (`deadlines`, `findings`, `decisions`) come up when the chat is about that area, never in another area's chat, and never as a list nobody asked for.
 
@@ -24,7 +24,7 @@ europenny keeps one person's papers, bank bookings and decisions in their data f
 - An unattended run (the server started with `--profile unattended`) never reviews, answers a finding, runs `intake_recover`, calls `digest` with `mark_read: true`, asks anyone anything or files more than 20 documents; it ends with `digest` and leaves its text as the result. If `sheet_review` is in your tool list, the server is not unattended: do not start such a run.
 
 ## Update europenny
-Only when the person asks for it in this chat; never on your own initiative and never in an unattended run.
+Only when the person asks for it in this chat, never in an unattended run.
 1. See where the program lies: `command -v europenny` (Windows: `where.exe europenny`).
 2. Run the line for the system and show its result:
    - macOS, Linux: `curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh`

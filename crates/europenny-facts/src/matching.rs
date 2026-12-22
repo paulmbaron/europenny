@@ -80,6 +80,9 @@ pub fn ref_in_text(text: &str, needle: &[String]) -> bool {
 
 /// Lowercase with umlauts and sharp s spelled out: `ä` and `ae` compare equal.
 pub fn fold(s: &str) -> String {
+    if s.is_ascii() {
+        return s.to_ascii_lowercase();
+    }
     let mut out = String::with_capacity(s.len());
     for c in s.chars().flat_map(char::to_lowercase) {
         match c {

@@ -48,7 +48,7 @@ impl Answer {
             Answer::Found => "found",
             Answer::NotFound => "not found (all in scope was looked at)",
             Answer::NotCovered => "not covered (no data: not indexed or not observable)",
-            Answer::NotRead => "not read (a source in scope was not read for it)",
+            Answer::NotRead => "not read (some papers were not read in full yet)",
             Answer::Unknown => "unknown (stored as unknown: looked at, could not tell)",
             Answer::NoSuchArea => "no such area (not a folder of the data folder)",
             Answer::NoSuchSubject => "no such subject (no sheet and no index entry names it)",
@@ -410,9 +410,44 @@ pub(crate) struct ScopeLine<'a> {
     pub unknown: &'a [String],
 }
 
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 impl ScopeLine<'_> {
     pub(crate) fn render(&self) -> String {
         self.render_with(true)
+    }
+
+    /// One short sentence: what was searched and the first gaps of `gaps`; the
+    /// rest is counted and stands whole in the JSON answer.
+    pub(crate) fn render_short(&self, gaps: &[String]) -> String {
+        let head = one_line(&self.searched());
+        let mut all = gaps.to_vec();
+        let read = [
+            (&self.behind.read_in_part, "read in part"),
+            (&self.behind.pointers, "indexed as pointers only"),
+            (&self.behind.not_recorded, "with no reading record"),
+        ];
+        for (list, what) in read.iter().filter(|(l, _)| !l.is_empty()) {
+            all.push(format!("{} sources {what}", list.len()));
+        }
+        if self.behind.folder_files > 0 {
+            all.push(format!(
+                "{} files known only through their folder",
+                self.behind.folder_files
+            ));
+        }
+        let shown: Vec<String> = all.iter().take(2).map(|g| short(g, 90)).collect();
+        match all.len() {
+            0 => head,
+            n if n > shown.len() => format!(
+                "{head}; not complete: {}, {} more (format json)",
+                shown.join(", "),
+                n - shown.len()
+            ),
+            _ => format!("{head}; not complete: {}", shown.join(", ")),
+        }
     }
 
     /// The same line with counts only, no source names: for a page with a
@@ -421,17 +456,20 @@ impl ScopeLine<'_> {
         self.render_with(false)
     }
 
-    fn render_with(&self, names: bool) -> String {
-        let b = self.behind;
-        let plural =
-            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let mut s = format!(
+    /// How much was searched.
+    fn searched(&self) -> String {
+        format!(
             "scope: {}{}, {}{}",
             self.label,
-            plural(b.sheets, "sheet", "sheets"),
-            plural(b.entries, "index entry", "index entries"),
+            plural(self.behind.sheets, "sheet", "sheets"),
+            plural(self.behind.entries, "index entry", "index entries"),
             self.extra
-        );
+        )
+    }
+
+    fn render_with(&self, names: bool) -> String {
+        let b = self.behind;
+        let mut s = self.searched();
         if !self.missing.is_empty() {
             s.push_str(&format!("; {}: {}", self.tag, self.missing.join("; ")));
         }

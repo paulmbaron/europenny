@@ -255,10 +255,13 @@ fn files_and_the_report_only_todo_serve_a_read_only_server() {
     let text = call(&e, "files", json!({"folder": "auto"}));
     assert!(text.starts_with("2 index entries match"), "{text}");
     let text = call(&e, "index_todo", json!({}));
-    assert!(text.starts_with("index: 3 of 5 files covered"), "{text}");
+    assert!(
+        text.starts_with("index: 1 of 5 files described, 2 by folder only"),
+        "{text}"
+    );
     let text = call(&e, "overview", json!({}));
     assert!(
-        text.contains("\nindex: 3 of 5 files covered, 0 stale, 1 orphans\n"),
+        text.contains("\nindex: 1 of 5 files described, 2 by folder only, 0 stale, 1 orphans\n"),
         "{text}"
     );
     assert_eq!(snapshot(&e.settings.data_dir), before);
@@ -268,11 +271,11 @@ fn files_and_the_report_only_todo_serve_a_read_only_server() {
 fn search_finds_entries_and_names_their_origin() {
     let e = indexed("640.00", "lease-4711");
     let text = call(&e, "search", json!({"query": "odometer"}));
-    // The hits, group by group (sheets, bank, index), then the scope line
-    // that ends every search.
+    // One list, the best first: the entry holds the word as a fact, the
+    // sheet in a deadline. Then the scope line that ends every search.
     assert!(
         text.starts_with(
-            "2 hits for \"odometer\"\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nscope: "
+            "2 hits for \"odometer\"\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nscope: "
         ),
         "{text}"
     );
@@ -291,8 +294,7 @@ fn search_finds_entries_and_names_their_origin() {
         json!({"query": "640", "format": "json"}),
     ))
     .unwrap();
-    assert_eq!(v["hits"][0]["origin"], "index");
-    assert_eq!(v["hits"][0]["kind"], "file");
+    assert_eq!(v["hits"][0]["kind"], "index");
     assert_eq!(v["hits"][0]["current"], false);
     // The same value as the sheet ranks below the sheet hits on a tie and
     // says so; sheet and bank hits name their origin.
@@ -304,7 +306,7 @@ fn search_finds_entries_and_names_their_origin() {
     ))
     .unwrap();
     let hits = v["hits"].as_array().unwrap();
-    let index_hit = hits.iter().find(|h| h["origin"] == "index").unwrap();
+    let index_hit = hits.iter().find(|h| h["kind"] == "index").unwrap();
     assert!(
         index_hit["snippet"]
             .as_str()
@@ -312,7 +314,7 @@ fn search_finds_entries_and_names_their_origin() {
             .ends_with("(same value as 2026-03-20-beispiel-leasing-bestaetigung)"),
         "{index_hit}"
     );
-    assert!(hits.iter().any(|h| h["origin"] == "sheet"));
+    assert!(hits.iter().any(|h| h["kind"] == "sheet"));
     let v: Value = serde_json::from_str(&call(
         &same,
         "search",
@@ -324,7 +326,7 @@ fn search_finds_entries_and_names_their_origin() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|h| h["origin"] == "bank")
+            .any(|h| h["kind"] == "payee")
     );
     // A stale entry is not current and says so.
     edit_ledger(&e);
@@ -367,7 +369,7 @@ fn deadlines_and_overview_include_the_index() {
         "{text}"
     );
     assert!(
-        text.contains("\nindex: 3 of 5 files covered, 0 stale, 1 orphans\n"),
+        text.contains("\nindex: 1 of 5 files described, 2 by folder only, 0 stale, 1 orphans\n"),
         "{text}"
     );
     // A stale entry's deadline is listed, marked stale; a gone one is counted.
@@ -703,16 +705,16 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
     // searched and the sources read in part (a fixture sheet saw page 1 of 2).
     assert!(
         text.starts_with(
-            "0 hits for \"zyxwvut\": not read (a source in scope was not read for it)\nscope: "
+            "0 hits for \"zyxwvut\": not read (some papers were not read in full yet)\nscope: "
         ),
         "{text}"
     );
+    // In short; the JSON has all of it.
     assert!(
-        text.contains(
-            "; not searched or behind: 5 files not indexed yet; 1 index entries whose file is gone; bank data ends 2026-11-30; "
-        ),
+        text.ends_with("; not complete: 5 files not indexed yet, 1 index entries whose file is gone, 3 more (format json)\n"),
         "{text}"
     );
+    assert!(text.len() < 300, "{text}");
     let v: Value = serde_json::from_str(&call(
         &e,
         "search",
@@ -720,6 +722,12 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
     ))
     .unwrap();
     assert_eq!(v["not_looked_at"][0], "5 files not indexed yet");
+    assert!(
+        v["scope"].as_str().unwrap().contains(
+            "; not searched or behind: 5 files not indexed yet; 1 index entries whose file is gone; bank data ends 2026-11-30; "
+        ),
+        "{v}"
+    );
     assert_eq!(v["answer"], "not_read");
     // A search with hits ends with the same scope line: silence would
     // claim the unindexed files were searched.
@@ -729,7 +737,7 @@ fn a_search_without_hits_says_what_it_did_not_look_at() {
         text.lines()
             .last()
             .unwrap()
-            .contains("not searched or behind: 5 files not indexed yet"),
+            .contains("not complete: 5 files not indexed yet"),
         "{text}"
     );
 }
@@ -1091,7 +1099,7 @@ fn a_near_key_is_answered_with_its_value() {
     };
     let text = ask("monthly_rate", "text");
     assert!(
-        text.starts_with("monthly_rate: no fact of that name; close ones on file; not read (a source in scope was not read for it)\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
+        text.starts_with("monthly_rate: no fact of that name; close ones on file; not read (some papers were not read in full yet)\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
         "{text}"
     );
     let v: Value = serde_json::from_str(&ask("monthly_rate", "json")).unwrap();

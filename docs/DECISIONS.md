@@ -49,8 +49,8 @@ The decisions that shape europenny, each with the alternative that was on the ta
 
 ## Keyword search with in-house ranking, no embedding index
 **Instead of:** an embedding index or a vector database.
-**Why:** embeddings would put a model into the tool, and nothing so far needed one. Search is keyword search over sheets, index entries, bookings, decisions and archived chat words, ranked by BM25 written in the crate (`crates/europenny-mcp/src/rank.rs`): deterministic, umlauts folded, and a query word of five or more letters matches the start of a German compound.
-**Cost:** synonyms and other languages are missed ("Umzug" does not find "relocation"). The session has to try the words a document would use.
+**Why:** embeddings would put a model into the tool, and nothing so far needed one. Search is keyword search over sheets, index entries, bookings, decisions and archived chat words, ranked together by one function in the crate (`crates/europenny-mcp/src/rank.rs`, as BM25, with the name and the words typed beside an item counting more than its text): deterministic, umlauts folded, and a word is found inside a German compound.
+**Cost:** the tool knows no synonym and no other language ("Umzug" does not find "relocation"). The session does: it gives up to four wordings in one call (the person's word, a document's word, the other language), and what holds only a part of the words is named as nearest, never as an answer.
 
 ## Bank formats as data, outside the core
 **Instead of:** a parser per bank compiled into the tool, which is how it started: one bank's CSV layout was built in.

@@ -33,7 +33,11 @@ mod index;
 #[cfg(test)]
 mod index_reading_tests;
 mod intake;
+mod items;
+mod on_disk;
 mod payment_hint;
+#[cfg(test)]
+mod question_tests;
 mod rank;
 mod search;
 mod server;
@@ -58,7 +62,7 @@ pub use brief::{
     stored_brief_problem, stored_brief_text, unsafe_char,
 };
 pub use context::{
-    BankCache, Ctx, DEFAULT_RUN_LIMIT, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
+    BankCache, Ctx, DEFAULT_RUN_LIMIT, Facts, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
     ToolProfile,
 };
 pub use error::McpError;

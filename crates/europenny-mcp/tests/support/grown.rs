@@ -222,12 +222,12 @@ pub fn build(root: &Path) {
     }
 }
 
-pub const CHATS: usize = 60;
-/// Typed messages of one chat: 8,800 in all.
-const TURNS: usize = 147;
+pub const CHATS: usize = 80;
+/// Typed messages of one chat: 9,040 in all.
+const TURNS: usize = 113;
 const NOW: &str = "2026-12-04T12:00:00.000Z";
 
-/// 60 synthetic chats with 8,800 typed messages below `root`, each turn with
+/// 80 synthetic chats with 9,040 typed messages below `root`, each turn with
 /// files written and a command, registered for `data` as the hooks do it and,
 /// with `archived`, taken in by sweeps.
 pub fn chats(data: &Path, root: &Path, archived: bool) {

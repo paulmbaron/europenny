@@ -237,7 +237,7 @@ fn with_ctx<T>(c: &Common, today: NaiveDate, f: impl FnOnce(&europenny_mcp::Ctx<
 
 /// The sheets as every tool reads them: a deadline that the person's words
 /// settle is closed.
-fn load_settled(c: &Common) -> Result<FactBase> {
+fn load_settled(c: &Common) -> Result<std::sync::Arc<europenny_mcp::Facts>> {
     load(c)?;
     with_ctx(c, chrono::Local::now().date_naive(), |ctx| ctx.facts()).map_err(anyhow::Error::msg)
 }
