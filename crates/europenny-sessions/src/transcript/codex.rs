@@ -586,7 +586,8 @@ fn typed(
         return;
     };
     let time = b.time(at);
-    b.candidate(words, time, true, false, false);
+    // Codex marks no paste.
+    b.candidate(words, Vec::new(), time, true, false, false);
     if let Some(u) = b.codex.users.last_mut() {
         *u = b.candidates.len().checked_sub(1);
     }

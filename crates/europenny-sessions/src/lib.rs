@@ -113,11 +113,12 @@ pub use setup::{
 };
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,
-    MAX_MESSAGE_CHARS, MAX_REPLY_CHARS, PARSER_VERSION, Probe, QuoteCheck, ReadStats, Resume,
-    SHORT_QUOTE_CHARS, STAMP_HASH_HEX, Segment, Transcript, TranscriptError, TranscriptFormat,
-    TypedMessage, WHOLE_MESSAGE_CHARS, boundary, collapse, ends_with_mark, parse_stamp, probe,
-    read_transcript, read_transcript_at, read_transcript_file, read_transcript_file_at,
-    read_transcript_file_resumed, read_transcript_resumed, segments_of, sentences,
+    MAX_MESSAGE_CHARS, MAX_PASTE_BYTES, MAX_REPLY_CHARS, PARSER_VERSION, Paste, Probe, QuoteCheck,
+    ReadStats, Resume, SHORT_QUOTE_CHARS, STAMP_HASH_HEX, Segment, Transcript, TranscriptError,
+    TranscriptFormat, TypedMessage, WHOLE_MESSAGE_CHARS, boundary, collapse, ends_with_mark,
+    parse_stamp, probe, read_transcript, read_transcript_at, read_transcript_file,
+    read_transcript_file_at, read_transcript_file_resumed, read_transcript_resumed, segments_of,
+    sentences,
 };
 pub use update::{UPDATE_REMINDED_PREFIX, UPDATE_TOLD_PREFIX, newer_plugin, tell_update};
 

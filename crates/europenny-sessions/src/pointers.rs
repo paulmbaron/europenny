@@ -1,11 +1,13 @@
-//! What earlier chats worked on, for archives from before it was kept.
+//! What earlier chats worked on and what was pasted into them, for archives
+//! from before it was kept.
 //!
-//! Such an archive has only the files the client's file tools wrote. The
-//! sweep reads each such transcript once more, newest chat first, exactly as
-//! far as it is archived and only when it still hashes the same, and
-//! appends what the turns worked on to a `read` line. The messages, their
-//! positions, the points read and the stamps stay as they are, no stretch
-//! starts, and a chat whose transcript is gone keeps what it has.
+//! Such an archive has only the files the client's file tools wrote, or of a
+//! paste only the length. The sweep reads each such transcript once more,
+//! newest chat first, exactly as far as it is archived and only when it
+//! still hashes the same, and appends what the turns lack to a `read` line.
+//! The messages, their positions, the points read and the stamps stay as
+//! they are, no stretch starts, and a chat whose transcript is gone keeps
+//! what it has.
 //!
 //! That a chat was read for this stands in the last `read` line of its
 //! archive (`work`), not in the queue: a version that does not know a field
@@ -21,19 +23,21 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{AGENT_BYTES, add_agents};
 use crate::archive::{
-    ArchiveLine, ArchivedMessage, RAW_FOLDER, archive_path, archiving, by_newer, known_hash,
-    latest_by_newer, read_archive_print, write_lines,
+    ArchiveLine, ArchivedMessage, RAW_FOLDER, Stretch, archive_path, archiving, by_newer,
+    known_hash, latest_by_newer, read_archive_print, write_lines,
 };
 use crate::error::SessionError;
 use crate::kinds::Page;
 use crate::names::transcript_path_problem;
 use crate::queue::{QueueEntry, SessionsConfig, State, SweepReport, newest, read_queue};
 use crate::transcript::{
-    Touched, Transcript, TranscriptError, TypedMessage, is_zero, read_transcript_file_at,
+    Paste, Segment, Touched, Transcript, TranscriptError, TypedMessage, is_zero,
+    read_transcript_file_at,
 };
 
-/// The version of what the archive keeps of a turn's work.
-pub(crate) const POINTER_VERSION: u32 = 1;
+/// The version of what the archive keeps of a turn beside its words: 1 what
+/// it worked on, 2 also what was pasted.
+pub(crate) const POINTER_VERSION: u32 = 2;
 
 /// What one archived turn worked on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -59,6 +63,9 @@ pub struct TurnPointers {
     pub folders: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub until: Option<String>,
+    /// What was pasted into the message, when its line lacks it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pastes: Vec<Paste>,
 }
 
 impl TurnPointers {
@@ -75,6 +82,7 @@ impl TurnPointers {
             pages: m.pages,
             folders: m.folders,
             until: m.until,
+            pastes: m.pastes,
         }
     }
 
@@ -89,6 +97,9 @@ impl TurnPointers {
         m.pages = self.pages;
         m.folders = self.folders;
         m.until = self.until;
+        if !self.pastes.is_empty() {
+            m.pastes = self.pastes;
+        }
     }
 }
 
@@ -110,8 +121,8 @@ pub(crate) fn at_hand(e: &QueueEntry) -> bool {
 /// The most bytes of a `read` line without pointers.
 const LAST_LINE: u64 = 8 * 1024;
 
-/// True when the archive's last line says that the chat was read for what
-/// it worked on. Reads the end of the file only.
+/// True when the archive's last line says that the chat was read for all
+/// this version keeps of it. Reads the end of the file only.
 fn marked(data: &Path, session: &str) -> bool {
     let end = || -> std::io::Result<Vec<u8>> {
         let mut f = std::fs::File::open(archive_path(data, session))?;
@@ -125,7 +136,7 @@ fn marked(data: &Path, session: &str) -> bool {
     let line = end.trim_ascii_end().rsplit(|b| *b == b'\n').next();
     matches!(
         line.map(serde_json::from_slice::<ArchiveLine>),
-        Some(Ok(ArchiveLine::Read { work: Some(_), .. }))
+        Some(Ok(ArchiveLine::Read { work: Some(w), .. })) if w >= POINTER_VERSION
     )
 }
 
@@ -156,10 +167,28 @@ fn gained(messages: &[ArchivedMessage], t: &Transcript) -> Vec<TurnPointers> {
                 folders: m.folders.clone(),
                 until: m.until.clone(),
             });
-            let a = ArchivedMessage::of(&k);
-            (a != *l).then(|| TurnPointers::of(a))
+            if k.pastes.is_empty() {
+                k.pastes.clone_from(&m.pastes);
+            }
+            let mut a = ArchivedMessage::of(&k);
+            (a != *l).then(|| {
+                if !l.pastes.is_empty() {
+                    a.pastes.clear();
+                }
+                TurnPointers::of(a)
+            })
         })
         .collect()
+}
+
+/// True when the archive has all a second read could give: its work was read
+/// already, and no paste is known by its length only.
+fn complete(s: &Stretch) -> bool {
+    s.work.is_some()
+        && s.messages.iter().all(|m| {
+            let pasted = |x: &&Segment| matches!(x, Segment::Pasted(_));
+            m.pastes.len() == m.segments.iter().filter(pasted).count()
+        })
 }
 
 /// Read one chat again. The transcript bytes read; `None` when it was left
@@ -178,12 +207,15 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
     let Some((s, (n, h))) = stretch.and_then(|s| Some((s, s.reach()?))) else {
         return Ok(None);
     };
-    let (pointers, read) = match read_transcript_file_at(&path, n, Some(session), &[]) {
-        Ok(mut t) if known_hash(&t, n) == Some(h) => {
+    let again = || read_transcript_file_at(&path, n, Some(session), &[]);
+    let (pointers, read) = match (!complete(s)).then(again) {
+        // Only the mark is missing: the transcript is not needed.
+        None => (Vec::new(), before.as_ref().map_or(0, |(_, p)| p.0)),
+        Some(Ok(mut t)) if known_hash(&t, n) == Some(h) => {
             let agents = add_agents(&mut t, &path, session, None, AGENT_BYTES, None);
             (gained(&s.messages, &t), n + agents)
         }
-        Err(TranscriptError::Io(_)) => return Ok(None),
+        Some(Err(TranscriptError::Io(_))) => return Ok(None),
         // Rewritten or unreadable since: a changed transcript is taken in
         // anew by the archive step, with what its turns worked on.
         _ => (Vec::new(), n),

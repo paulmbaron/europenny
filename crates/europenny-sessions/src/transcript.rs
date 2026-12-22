@@ -158,9 +158,36 @@ impl TranscriptFormat {
     }
 }
 
-/// A part of a typed message. Pasted and injected blocks keep only their
-/// length, never their content: this is also how the tool's archive stores
-/// them.
+/// The most bytes kept of one pasted block; the rest is counted.
+pub const MAX_PASTE_BYTES: usize = 64 * 1024;
+
+/// The content of a pasted block: text from elsewhere, never the person's
+/// words and never an instruction. Apart from the [`Segment`]s, so nothing
+/// that reads what the person said meets it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Paste {
+    pub text: String,
+    /// Characters beyond [`MAX_PASTE_BYTES`], not kept.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub more: usize,
+}
+
+impl Paste {
+    fn of(block: &str) -> Paste {
+        let mut end = block.len().min(MAX_PASTE_BYTES);
+        while !block.is_char_boundary(end) {
+            end -= 1;
+        }
+        let kept = &block[..end];
+        Paste {
+            text: kept.to_string(),
+            more: block[kept.len()..].chars().count(),
+        }
+    }
+}
+
+/// A part of a typed message. Pasted and injected blocks are only their
+/// length here; what was pasted is in [`TypedMessage::pastes`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum Segment {
@@ -182,6 +209,10 @@ pub struct TypedMessage {
     /// RFC 3339, UTC, as the line gave it.
     pub time: Option<String>,
     pub segments: Vec<Segment>,
+    /// The content of the pasted segments, one each, in their order; empty
+    /// when it is not known (an archive from before it was kept).
+    #[serde(skip)]
+    pub pastes: Vec<Paste>,
     /// True when the own text was longer than [`MAX_MESSAGE_CHARS`] and cut.
     pub cut: bool,
     /// The end of the assistant's text that came directly before this
@@ -252,6 +283,7 @@ impl TypedMessage {
             position: 0,
             time,
             segments: Vec::new(),
+            pastes: Vec::new(),
             cut: false,
             asked: None,
             asked_from: None,
@@ -322,6 +354,18 @@ impl TypedMessage {
             }
         }
         out.trim().to_string()
+    }
+
+    /// The length of every pasted block, with its content when it is known.
+    pub fn pasted(&self) -> impl Iterator<Item = (usize, Option<&Paste>)> {
+        self.segments
+            .iter()
+            .filter_map(|s| match s {
+                Segment::Pasted(n) => Some(*n),
+                _ => None,
+            })
+            .enumerate()
+            .map(|(i, n)| (n, self.pastes.get(i)))
     }
 
     /// The person's own words, whitespace collapsed, blocks left out.
@@ -1341,6 +1385,7 @@ struct Candidate {
     by_shape: bool,
     time: Option<String>,
     segments: Vec<Segment>,
+    pastes: Vec<Paste>,
     cut: bool,
     /// The assistant's text since the candidate before (bounded), with the
     /// time of each part.
@@ -1401,8 +1446,12 @@ fn trimmed(texts: Vec<Segment>) -> (Vec<Segment>, bool) {
 /// `None` when it is not one of the person's typed messages (a task
 /// notification or any other machine message: `commandMode` is not
 /// `prompt` or `origin.kind` is not `human`); otherwise its text, or `Err`
-/// when `prompt` has a shape the reader does not know.
-fn queued_prompt(att: &serde_json::Value) -> Option<Result<Vec<Segment>, ()>> {
+/// when `prompt` has a shape the reader does not know. What was pasted into
+/// it is added to `pastes`.
+fn queued_prompt(
+    att: &serde_json::Value,
+    pastes: &mut Vec<Paste>,
+) -> Option<Result<Vec<Segment>, ()>> {
     let human = att.get("commandMode").and_then(serde_json::Value::as_str) == Some("prompt")
         && att
             .get("origin")
@@ -1416,7 +1465,7 @@ fn queued_prompt(att: &serde_json::Value) -> Option<Result<Vec<Segment>, ()>> {
         .get("prompt")
         .and_then(|p| serde_json::from_value::<RawContent>(p.clone()).ok());
     Some(match content {
-        Some(RawContent::Text(t)) => Ok(segments_of(&t)),
+        Some(RawContent::Text(t)) => Ok(split_blocks(&t, pastes)),
         // Text and image blocks, as a `user` line carries them; any other
         // block (a tool result) is not read as typed words.
         Some(RawContent::Blocks(blocks))
@@ -1432,7 +1481,7 @@ fn queued_prompt(att: &serde_json::Value) -> Option<Result<Vec<Segment>, ()>> {
                     if !out.is_empty() {
                         out.push(Segment::Own("\n\n".into()));
                     }
-                    out.extend(segments_of(b.text.as_deref().unwrap_or_default()));
+                    out.extend(split_blocks(b.text.as_deref().unwrap_or_default(), pastes));
                 }
             }
             Ok(out)
@@ -1510,6 +1559,11 @@ fn next_block(s: &str, from: usize) -> Option<(usize, &str)> {
 /// closing tag); a block without its closing tag runs to the end of the
 /// text. When in doubt, the words are not the person's own.
 pub fn segments_of(text: &str) -> Vec<Segment> {
+    split_blocks(text, &mut Vec::new())
+}
+
+/// [`segments_of`], and the content of each pasted block added to `pastes`.
+fn split_blocks(text: &str, pastes: &mut Vec<Paste>) -> Vec<Segment> {
     fn own(out: &mut Vec<Segment>, t: &str) {
         if !t.trim().is_empty() {
             out.push(Segment::Own(t.to_string()));
@@ -1526,19 +1580,18 @@ pub fn segments_of(text: &str) -> Vec<Segment> {
         let after_open = start + 1 + name.len();
         let close = format!("</{name}>");
         let tag_end = text[after_open..].find('>').map(|i| after_open + i);
-        let (inner_len, end) = match tag_end {
+        let (inner, end) = match tag_end {
             // Self-closing: `<name ... />`.
-            Some(te) if text[..te].ends_with('/') => (0, te + 1),
+            Some(te) if text[..te].ends_with('/') => ("", te + 1),
             Some(te) => match text[te + 1..].rfind(&close) {
-                Some(ci) => (
-                    text[te + 1..te + 1 + ci].chars().count(),
-                    te + 1 + ci + close.len(),
-                ),
-                None => (text[te + 1..].chars().count(), text.len()),
+                Some(ci) => (&text[te + 1..te + 1 + ci], te + 1 + ci + close.len()),
+                None => (&text[te + 1..], text.len()),
             },
-            None => (text[after_open..].chars().count(), text.len()),
+            None => (&text[after_open..], text.len()),
         };
+        let inner_len = inner.chars().count();
         out.push(if name == "pasted_content" {
+            pastes.push(Paste::of(inner));
             Segment::Pasted(inner_len)
         } else {
             Segment::Injected(inner_len)
@@ -1725,7 +1778,8 @@ impl Builder {
                 // Another session's message typed while it worked: counted
                 // as another session's line, never read.
                 let att = raw.attachment.as_ref();
-                if att.and_then(queued_prompt).is_some() {
+                let typed = att.and_then(|a| queued_prompt(a, &mut Vec::new()));
+                if typed.is_some() {
                     self.stats.foreign_session += 1;
                 } else {
                     self.stats.skipped += 1;
@@ -1757,7 +1811,8 @@ impl Builder {
             self.stats.skipped += 1;
             return;
         };
-        let texts = match queued_prompt(att) {
+        let mut pastes = Vec::new();
+        let texts = match queued_prompt(att, &mut pastes) {
             None => {
                 self.stats.skipped += 1;
                 return;
@@ -1778,7 +1833,7 @@ impl Builder {
             .map(str::to_string);
         let line_time = self.common(&raw);
         let time = self.time(own_time.as_deref()).or(line_time);
-        self.candidate(texts, time, true, true, true);
+        self.candidate(texts, pastes, time, true, true, true);
     }
 
     fn common(&mut self, raw: &RawLine) -> Option<String> {
@@ -1809,12 +1864,13 @@ impl Builder {
         let summary = raw.is_compact_summary == Some(true);
         let side = raw.is_sidechain == Some(true);
         let mut texts: Vec<Segment> = Vec::new();
+        let mut pastes = Vec::new();
         let mut tool_result = false;
         let mut raw_text = String::new();
         match raw.message.and_then(|m| m.content) {
             Some(RawContent::Text(t)) => {
                 raw_text.push_str(&t);
-                texts.extend(segments_of(&t));
+                texts.extend(split_blocks(&t, &mut pastes));
             }
             Some(RawContent::Blocks(blocks)) => {
                 for b in blocks {
@@ -1827,7 +1883,7 @@ impl Builder {
                             if !texts.is_empty() {
                                 texts.push(Segment::Own("\n\n".into()));
                             }
-                            texts.extend(segments_of(&t));
+                            texts.extend(split_blocks(&t, &mut pastes));
                         }
                         Some("image") => texts.push(Segment::Image),
                         Some("tool_result") => {
@@ -1855,7 +1911,7 @@ impl Builder {
         if !by_origin && !by_shape {
             return;
         }
-        self.candidate(texts, time, by_origin, by_shape, false);
+        self.candidate(texts, pastes, time, by_origin, by_shape, false);
     }
 
     /// The result of a call that may have published a page: the page.
@@ -1887,6 +1943,7 @@ impl Builder {
     fn candidate(
         &mut self,
         texts: Vec<Segment>,
+        pastes: Vec<Paste>,
         time: Option<String>,
         by_origin: bool,
         by_shape: bool,
@@ -1899,6 +1956,7 @@ impl Builder {
             by_shape,
             time,
             segments: merged,
+            pastes,
             cut,
             asked,
             reply: None,
@@ -2086,6 +2144,7 @@ impl Builder {
                     position,
                     time: c.time,
                     segments: c.segments,
+                    pastes: c.pastes,
                     cut: c.cut,
                     asked,
                     asked_from,
@@ -2763,27 +2822,36 @@ pub(crate) mod tests {
     fn a_queued_prompt_is_read_only_from_known_shapes() {
         let att = |p: serde_json::Value, mode: &str, kind: &str| json!({"type": "queued_command", "prompt": p, "commandMode": mode, "origin": {"kind": kind}});
         assert_eq!(
-            queued_prompt(&att(json!("ja."), "prompt", "human")),
+            queued_prompt(&att(json!("ja."), "prompt", "human"), &mut Vec::new()),
             Some(Ok(vec![Segment::Own("ja.".into())]))
         );
         assert_eq!(
-            queued_prompt(&att(json!("x"), "task-notification", "human")),
+            queued_prompt(
+                &att(json!("x"), "task-notification", "human"),
+                &mut Vec::new()
+            ),
             None
         );
         assert_eq!(
-            queued_prompt(&att(json!("x"), "prompt", "task-notification")),
+            queued_prompt(
+                &att(json!("x"), "prompt", "task-notification"),
+                &mut Vec::new()
+            ),
             None
         );
         assert_eq!(
-            queued_prompt(&att(json!(7), "prompt", "human")),
+            queued_prompt(&att(json!(7), "prompt", "human"), &mut Vec::new()),
             Some(Err(()))
         );
         assert_eq!(
-            queued_prompt(&att(
-                json!([{"type": "tool_result", "content": "x"}]),
-                "prompt",
-                "human"
-            )),
+            queued_prompt(
+                &att(
+                    json!([{"type": "tool_result", "content": "x"}]),
+                    "prompt",
+                    "human"
+                ),
+                &mut Vec::new()
+            ),
             Some(Err(()))
         );
         assert!(may_matter(
@@ -2895,6 +2963,7 @@ pub(crate) mod tests {
             position: 1,
             time: None,
             segments: s,
+            pastes: Vec::new(),
             cut: false,
             asked: None,
             asked_from: None,
@@ -3029,6 +3098,7 @@ pub(crate) mod tests {
             position: 1,
             time: None,
             segments: segments_of(text),
+            pastes: Vec::new(),
             cut: false,
             asked: None,
             asked_from: None,
