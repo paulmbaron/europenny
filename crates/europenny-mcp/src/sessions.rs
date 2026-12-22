@@ -607,7 +607,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
     let data = &ctx.settings.data_dir;
     let words = crate::search::query_words(query);
     let mut missing = Vec::new();
-    let decisions = match europenny_sessions::read_records(data) {
+    let decisions = match europenny_sessions::shown_records(data) {
         Ok(r) => crate::search::decision_hits(&r, &words),
         Err(e) => {
             missing.push(format!(

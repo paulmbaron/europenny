@@ -948,6 +948,9 @@ pub(crate) struct DecisionHit {
     pub text: String,
     pub session: String,
     pub position: usize,
+    /// What to ask the person before relying on it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
     #[serde(serialize_with = "score3")]
     pub score: f64,
 }
@@ -957,7 +960,7 @@ impl DecisionHit {
     /// proposal marked. The id is what a project is set up from.
     pub(crate) fn render_line(&self) -> String {
         format!(
-            "decision {} [{}] {}, {}: \"{}\" (session {}, message {}){}",
+            "decision {} [{}] {}, {}: \"{}\" (session {}, message {}){}{}",
             one_line(&self.id),
             one_line(&self.area),
             one_line(&self.topic),
@@ -969,7 +972,10 @@ impl DecisionHit {
                 " [proposal, waiting for the person]"
             } else {
                 ""
-            }
+            },
+            self.review
+                .as_ref()
+                .map_or(String::new(), |r| format!(" [{r}]"))
         )
     }
 }
@@ -1012,6 +1018,7 @@ pub(crate) fn decision_hits(
             text: r.text.clone(),
             session: r.session.clone(),
             position: r.position,
+            review: r.review.clone(),
             score: corpus.score(i),
         })
         .collect();
@@ -1349,6 +1356,13 @@ mod tests {
                 .render_line()
                 .ends_with("[proposal, waiting for the person]")
         );
+        // What the person is to be asked first is in the line and in JSON.
+        let mut lost = rs[0].clone();
+        lost.review = Some(europenny_sessions::MESSAGE_GONE.into());
+        let hits = decision_hits(&[lost], &query_words("verlaengern"));
+        assert!(hits[0].render_line().contains("ask the person"));
+        let json = serde_json::to_string(&hits).unwrap();
+        assert!(json.contains("ask the person"), "{json}");
         // A word inside a compound is found, as in every group.
         let ids: Vec<String> = decision_hits(&rs, &query_words("vertrag"))
             .into_iter()

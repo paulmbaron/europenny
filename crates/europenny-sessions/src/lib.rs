@@ -25,6 +25,7 @@ mod names;
 mod note;
 mod notefile;
 mod project;
+mod proof;
 mod queue;
 mod record;
 mod setup;
@@ -66,6 +67,7 @@ pub use project::{
     parse_projects, project_card, read_projects, render_projects, resembling, set_project,
     slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
 };
+pub use proof::{MESSAGE_GONE, shown_records};
 pub use queue::{
     Beyond, Coverage, Left, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile,
     QueueView, REWRITTEN, RUN_ENV, ReadFrom, Registered, SESSIONS_DIR, SPOOL_BAD_DIR,

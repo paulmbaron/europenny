@@ -1960,7 +1960,7 @@ pub fn project_card(data: &Path, slug: &str) -> Result<ProjectCard, SessionError
     let came_up_before = if project.evidence.is_empty() {
         Vec::new()
     } else {
-        crate::note::read_records(data)?
+        crate::proof::shown_records(data)?
             .into_iter()
             .filter(|r| project.evidence.contains(&r.id))
             .collect()
@@ -1992,6 +1992,13 @@ pub fn unknown_project(slug: &str, ps: &[Project]) -> String {
                 .join(", ")
         }
     )
+}
+
+/// What to ask the person before relying on `r`, under its line.
+fn review_line(s: &mut String, r: &Record) {
+    if let Some(x) = &r.review {
+        let _ = writeln!(s, "    {x}");
+    }
 }
 
 impl ProjectCard {
@@ -2067,6 +2074,7 @@ impl ProjectCard {
                 europenny_facts::one_line(&r.quote),
                 r.session
             );
+            review_line(&mut s, r);
         }
         if self.current.is_empty() {
             s.push_str("decisions: none current\n");
@@ -2087,6 +2095,7 @@ impl ProjectCard {
                 r.stated.as_deref().map_or("no time", day),
                 r.session
             );
+            review_line(&mut s, r);
         }
         if !self.proposed.is_empty() {
             let _ = writeln!(
@@ -2102,6 +2111,7 @@ impl ProjectCard {
                     r.topic,
                     europenny_facts::one_line(&r.quote)
                 );
+                review_line(&mut s, r);
             }
         }
         if self.log.is_empty() {

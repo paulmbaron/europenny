@@ -32,6 +32,7 @@ use crate::project::{
     Applied, GENERAL_AREA, NewProject, PROJECT_AREA_PREFIX, Project, ProjectSet, Registry,
     all_areas, apply_set, journal_applied, log_file_name, tell_line, unknown_project,
 };
+use crate::proof::{archived_messages, chat_holds, for_view, message_of};
 use crate::queue::{
     Beyond, Coverage, QUEUE_FILE, REWRITTEN, SESSIONS_DIR, State, beyond_noted, load_locked,
     noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
@@ -135,7 +136,8 @@ pub struct NoteDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     /// `recorded`, `superseded`, `superseded_on_arrival`, `proposed`,
-    /// `current_again`, `not_in_latest_note`, `confirmed`, `rejected`.
+    /// `current_again`, `not_in_latest_note`, `message_gone`, `confirmed`,
+    /// `rejected`.
     pub what: String,
     pub id: String,
     pub area: String,
@@ -250,7 +252,7 @@ impl NoteOutcome {
                     count("recorded"),
                     count("superseded") + count("superseded_on_arrival"),
                     count("proposed"),
-                    count("not_in_latest_note")
+                    count("not_in_latest_note") + count("message_gone")
                 )
             }
         );
@@ -540,7 +542,14 @@ fn changes(
             if o.confirmed.is_none() && r.confirmed.is_some() && !whats.contains(&"confirmed") {
                 whats.push("confirmed");
             }
-            if !o.not_in_latest_note && r.not_in_latest_note {
+            // One line for both marks; on a superseded record the second
+            // is kept without one.
+            if o.message_gone.is_none()
+                && r.message_gone.is_some()
+                && matches!(r.state, RecordState::Current | RecordState::Proposed)
+            {
+                whats.push("message_gone");
+            } else if !o.not_in_latest_note && r.not_in_latest_note {
                 whats.push("not_in_latest_note");
             }
         }
@@ -580,6 +589,11 @@ fn changes(
                     "not_in_latest_note" => {
                         Some("the latest note of its session no longer states it; it stays".into())
                     }
+                    "message_gone" => Some(crate::proof::MESSAGE_GONE.into()),
+                    "current_again" => r
+                        .message_gone
+                        .as_ref()
+                        .map(|_| crate::proof::MESSAGE_GONE.into()),
                     _ => None,
                 },
                 writer: writer.as_str().into(),
@@ -1725,6 +1739,7 @@ pub fn note_session(
             confirmed: None,
             rejected: None,
             not_in_latest_note: false,
+            message_gone: None,
             from: from_archive.as_ref().map(|_| "archive".to_string()),
             subject: r.subject.clone(),
             key: r.key.clone(),
@@ -1733,6 +1748,7 @@ pub fn note_session(
             previous: None,
             replaces: r.replaces.as_ref().map(|x| x.trim().to_string()),
             superseded_by: None,
+            review: None,
         });
     }
     // Its place among the versions of its message and topic: a rewritten
@@ -1820,6 +1836,8 @@ pub fn note_session(
         if let Some(i) = same_elsewhere(&all, &r) {
             let dropped = dropped_replaces(&all, &all[i], &r).unwrap_or_default();
             let x = &mut all[i];
+            // This chat holds the message, whatever its own has lost.
+            x.message_gone = None;
             if !x.also_in.contains(&r.session) {
                 x.also_in.push(r.session.clone());
             }
@@ -1841,15 +1859,39 @@ pub fn note_session(
         }
     }
     // A note never removes or changes a record of messages it does not
-    // cover. A re-read covers them again: a record it no longer states is
-    // marked, one it states again loses the mark.
-    for r in all.iter_mut().filter(|r| {
-        r.session == d.session
-            && r.position > after
-            && r.position <= to
-            && r.state != RecordState::Rejected
-    }) {
-        r.not_in_latest_note = d.reread && !stated_now.contains(&r.id);
+    // cover. A re-read covers them again, by their message and not by the
+    // position it had: a record it no longer states is marked, also one
+    // whose message a rewritten transcript lost, and one it states again
+    // loses the mark. A record whose message nothing holds is marked for the
+    // person, unless they confirmed it.
+    let archived = archive
+        .as_ref()
+        .map_or_else(|_| Vec::new(), |a| archived_messages(a.as_ref()));
+    for r in all.iter_mut().filter(|r| r.state != RecordState::Rejected) {
+        let own = r.session == d.session;
+        if stated_now.contains(&r.id) {
+            r.not_in_latest_note = false;
+            r.message_gone = None;
+        } else if d.reread && (own || r.also_in.contains(&d.session)) {
+            let here = message_of(&t.messages, r);
+            if own && here.is_none_or(|m| m.end <= bound) {
+                r.not_in_latest_note = true;
+            }
+            // Typed before the chat's boundary: not looked at, so not known.
+            let unseen = hidden.since.as_deref().is_some_and(|s| {
+                r.stated.is_some() && !crate::queue::typed_after(r.stated.as_deref(), s)
+            });
+            let held = here.is_some()
+                || message_of(&archived, r).is_some()
+                || std::iter::once(&r.session)
+                    .chain(&r.also_in)
+                    .any(|s| *s != d.session && chat_holds(&data, s, r));
+            if held || r.confirmed.is_some() {
+                r.message_gone = None;
+            } else if !unseen && r.message_gone.is_none() {
+                r.message_gone = Some(now.to_string());
+            }
+        }
     }
     settle(&mut all);
     if by == By::Unattended {
@@ -2236,6 +2278,7 @@ pub fn confirm(
     let before: BTreeMap<String, Record> = all.iter().map(|r| (r.id.clone(), r.clone())).collect();
     if yes {
         all[i].confirmed = Some(now.to_string());
+        all[i].message_gone = None;
         all[i].rejected = None;
     } else {
         all[i].rejected = Some(now.to_string());
@@ -2286,24 +2329,22 @@ pub fn list_decisions(
     if !data.is_dir() {
         return Err(SessionError::DataNotFound(europenny_intake::shown(data)));
     }
-    let records = read_records(data)?;
+    let mut records = read_records(data)?;
+    records.retain(|r| area.is_none_or(|a| r.area == a));
+    let mut records = for_view(records);
     let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
     let coverage = queue_view(data)?.coverage(roots);
-    let mine = |r: &&Record| area.is_none_or(|a| r.area == a);
     // `general` first, then the areas in order.
-    let mut records = records;
     records.sort_by_key(|r| r.area != GENERAL_AREA);
     let pick = |s: &[RecordState]| -> Vec<Record> {
         records
             .iter()
-            .filter(mine)
             .filter(|r| s.contains(&r.state))
             .cloned()
             .collect()
     };
     let rejected: Vec<&Record> = records
         .iter()
-        .filter(mine)
         .filter(|r| r.state == RecordState::Rejected)
         .collect();
     Ok(DecisionList {
@@ -2450,6 +2491,9 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
         let _ = write!(head, " [{}]", marks.join("; "));
     }
     let mut out = vec![head];
+    if let Some(x) = &r.review {
+        out.push(format!("    {x}"));
+    }
     if context && let Some(x) = &r.before {
         out.push(format!(
             "    the sentence before it: \"{}\"",

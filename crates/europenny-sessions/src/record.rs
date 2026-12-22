@@ -137,6 +137,11 @@ pub struct Record {
     /// The latest note of its session no longer contains it. It stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_in_latest_note: bool,
+    /// Since when nothing holds the typed message it comes from any more: a
+    /// re-read of its chat found it neither in the transcript nor in the
+    /// tool's archive. The person's yes ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_gone: Option<String>,
     /// `archive`: noted from the tool's archive, the transcript gone or
     /// unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,10 +167,14 @@ pub struct Record {
     pub replaces: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// What to ask the person before relying on it. Set for a view
+    /// ([`crate::shown_records`]) and never written: not in [`ORDER`].
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 29] = [
+const ORDER: [&str; 30] = [
     "area",
     "topic",
     "kind",
@@ -187,6 +196,7 @@ const ORDER: [&str; 29] = [
     "confirmed",
     "rejected",
     "not_in_latest_note",
+    "message_gone",
     "from",
     "subject",
     "key",
@@ -935,6 +945,7 @@ pub(crate) mod tests {
             confirmed: None,
             rejected: None,
             not_in_latest_note: false,
+            message_gone: None,
             from: None,
             subject: None,
             key: None,
@@ -943,6 +954,7 @@ pub(crate) mod tests {
             previous: None,
             replaces: None,
             superseded_by: None,
+            review: None,
         }
     }
 

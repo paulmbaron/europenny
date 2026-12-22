@@ -3477,3 +3477,181 @@ fn a_refused_transcript_is_named_at_its_start() {
         "{kept}"
     );
 }
+
+// ------------------------------------- a transcript that lost its messages
+
+const HELLO: &str = "Wie beantworte ich eine Mail zur Wohnung?";
+const STAYS: &str = "Wir bleiben noch ein Jahr in der Wohnung.";
+/// The words every view gives a record whose message nothing holds.
+const ASK: &str = "ask the person";
+
+impl World {
+    /// Turn the tool's own copy of typed messages off.
+    fn without_archive(&self) {
+        let p = self.data.join("_europenny/europenny.toml");
+        let t = std::fs::read_to_string(&p).unwrap();
+        std::fs::write(&p, t + "archive = false\n").unwrap();
+    }
+
+    /// A chat whose second message is a recorded decision; its transcript.
+    fn stays(&self, id: &str) -> PathBuf {
+        let p = self.transcript(id, &[typed(HELLO, &day(10, 9)), typed(STAYS, &day(10, 10))]);
+        self.mark(id, &p);
+        self.decide(id, "stay-or-move", STAYS, 2).unwrap();
+        p
+    }
+
+    fn nothing_again(&self, id: &str) -> NoteOutcome {
+        self.note(json!({"session": id, "stamp": self.stamp(id), "reread": true, "nothing": true}))
+            .unwrap()
+    }
+
+    /// `decisions` of the area as text and as JSON.
+    fn shown(&self) -> (String, String) {
+        let l = list_decisions(&self.data, Some("wohnen"), true).unwrap();
+        (l.render_text(), serde_json::to_string(&l).unwrap())
+    }
+
+    fn asks(&self) -> bool {
+        let (text, json) = self.shown();
+        assert_eq!(text.contains(ASK), json.contains(ASK), "{text}\n{json}");
+        text.contains(ASK)
+    }
+}
+
+/// Outside review, point 4: a transcript rewritten to its first message and
+/// read again leaves a decision from the message it lost current, and says
+/// that nothing holds its words any more. The person's yes settles it.
+#[test]
+fn a_shortened_transcript_marks_the_decision_it_lost() {
+    let w = World::new();
+    w.without_archive();
+    let p = w.stays("s-cut");
+    assert!(!w.asks());
+    w.transcript("s-cut", &[typed(HELLO, &day(10, 9))]);
+    // Before the re-read, decisions says that a chat was rewritten.
+    sweep(&w.data, NOW, false).unwrap();
+    assert!(w.shown().0.contains("1 rewritten since they were noted"));
+    let out = w.nothing_again("s-cut");
+    assert_eq!(out.changes.len(), 1, "{out:#?}");
+    assert!(out.render_text().contains(ASK), "{}", out.render_text());
+    let r = w.records().remove(0);
+    assert_eq!(r.state, RecordState::Current, "history and state are kept");
+    assert!(w.asks());
+    assert!(digest_now(&w).render_text().contains(ASK));
+    // It survives other notes of the session: a new message in its place.
+    w.transcript(
+        "s-cut",
+        &[
+            typed(HELLO, &day(10, 9)),
+            typed("Danke, das reicht mir so fuer heute.", &day(11, 9)),
+        ],
+    );
+    w.note(json!({"session": "s-cut", "stamp": w.stamp("s-cut"), "nothing": true}))
+        .unwrap();
+    assert!(w.asks());
+    // The person's yes settles it, also for the next re-read.
+    confirm(&w.data, &r.id, true, NOW).unwrap();
+    assert!(!w.asks());
+    w.transcript("s-cut", &[typed(HELLO, &day(10, 9))]);
+    let out = w.nothing_again("s-cut");
+    assert!(!out.render_text().contains(ASK), "{}", out.render_text());
+    assert!(!w.asks());
+    assert!(p.is_file());
+}
+
+/// Another message at its position is not its message; the message back in
+/// the transcript, at whatever position, is, and so is a copy of the chat.
+#[test]
+fn a_message_is_looked_for_by_its_words_not_its_position() {
+    let w = World::new();
+    w.without_archive();
+    w.stays("s-pos");
+    w.transcript(
+        "s-pos",
+        &[
+            typed(HELLO, &day(10, 9)),
+            typed("Koennen wir das morgen klaeren, bitte?", &day(10, 10)),
+        ],
+    );
+    w.nothing_again("s-pos");
+    assert!(w.asks());
+    w.transcript(
+        "s-pos",
+        &[
+            typed(HELLO, &day(10, 9)),
+            typed("Moment.", &day(10, 9)),
+            typed(STAYS, &day(10, 10)),
+        ],
+    );
+    w.nothing_again("s-pos");
+    assert!(!w.asks(), "{}", w.shown().0);
+
+    // A forked chat holds the same statement.
+    let w = World::new();
+    w.without_archive();
+    let p = w.stays("s-orig");
+    let copy = w.transcript(
+        "s-fork",
+        &[typed(HELLO, &day(10, 9)), typed(STAYS, &day(10, 10))],
+    );
+    w.mark("s-fork", &copy);
+    w.decide("s-fork", "stay-or-move", STAYS, 2).unwrap();
+    std::fs::write(&p, typed(HELLO, &day(10, 9)) + "\n").unwrap();
+    w.nothing_again("s-orig");
+    assert!(!w.asks(), "{}", w.shown().0);
+    std::fs::write(&copy, typed(HELLO, &day(10, 9)) + "\n").unwrap();
+    w.nothing_again("s-fork");
+    assert!(w.asks(), "neither holds it now");
+}
+
+/// The tool's own copy still holds the message: its words are proven, and
+/// nobody is asked. The listing says that the latest note does not state it.
+#[test]
+fn a_decision_the_archive_still_holds_needs_no_question() {
+    let w = World::new();
+    w.stays("s-kept");
+    w.transcript("s-kept", &[typed(HELLO, &day(10, 9))]);
+    w.nothing_again("s-kept");
+    assert!(!w.asks());
+    assert!(
+        w.shown()
+            .0
+            .contains("not in the latest note of its session")
+    );
+    // Without that copy the next re-read asks.
+    forget(&w.data, "s-kept", NOW, false).unwrap();
+    w.nothing_again("s-kept");
+    assert!(w.asks());
+}
+
+/// A project's card shows the mark on its decisions and on the records it
+/// was set up from.
+#[test]
+fn the_project_card_shows_a_lost_message() {
+    let w = World::new();
+    w.without_archive();
+    let area = "projects/umzug";
+    set(
+        &w,
+        json!({"action": "create", "slug": "umzug", "title": "Umzug", "goal": "Move out by summer."}),
+    )
+    .unwrap();
+    let p = w.transcript(
+        "s-card",
+        &[typed(HELLO, &day(10, 9)), typed(STAYS, &day(10, 10))],
+    );
+    w.mark("s-card", &p);
+    w.note(json!({"session": "s-card", "stamp": w.stamp("s-card"), "resolutions": [
+        {"area": area, "kind": "decision", "topic": "stay", "text": "Stays.", "quote": STAYS, "position": 2}]}))
+        .unwrap();
+    let card = |w: &World| {
+        let c = project_card(&w.data, "umzug").unwrap();
+        (c.render_text(), serde_json::to_string(&c).unwrap())
+    };
+    assert!(!card(&w).0.contains(ASK));
+    w.transcript("s-card", &[typed(HELLO, &day(10, 9))]);
+    w.nothing_again("s-card");
+    let (text, json) = card(&w);
+    assert!(text.contains(ASK) && json.contains(ASK), "{text}");
+}
