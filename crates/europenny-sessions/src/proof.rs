@@ -36,6 +36,10 @@ use crate::transcript::{Transcript, TypedMessage, collapse};
 /// Said of a record whose message nothing holds any more.
 pub const MESSAGE_GONE: &str = "its chat no longer holds this message, and no copy of it is kept: ask the person whether it still holds before relying on it (decision_confirm records their answer)";
 
+/// Said of a record whose message was not found where not everything could be
+/// read.
+const MESSAGE_UNCHECKED: &str = "not everything that may hold this message could be read, and it was not found in the rest: check with the person before relying on it (decision_confirm records their answer)";
+
 /// Said of a record whose chat was rewritten and not read again since.
 const CHAT_CHANGED: &str = "the chat was changed since this was noted: check with the person, or read the chat again, before relying on it";
 
@@ -59,13 +63,40 @@ pub(crate) fn message_of<'a>(messages: &'a [TypedMessage], r: &Record) -> Option
     })
 }
 
+/// Why a message that was not found may still be there.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Problem {
+    pub why: String,
+    /// The file was read and only some of its lines are damaged: that stays
+    /// so until the file changes. Anything else may be over at any moment.
+    pub damaged_lines: bool,
+}
+
+impl Problem {
+    fn unread(why: impl Into<String>) -> Problem {
+        Problem {
+            why: why.into(),
+            damaged_lines: false,
+        }
+    }
+
+    /// The one of two that counts: one that may be over before one that
+    /// stays, else the first. A pure decision.
+    fn of(a: Option<Problem>, b: Option<Problem>) -> Option<Problem> {
+        match (a, b) {
+            (Some(a), Some(b)) if a.damaged_lines && !b.damaged_lines => Some(b),
+            (a, b) => a.or(b),
+        }
+    }
+}
+
 /// What looking in one place for a chat's typed messages gave.
 #[derive(Debug, Default)]
 pub(crate) struct Source {
     pub messages: Vec<TypedMessage>,
     /// Why a message not among them may still be there: the place could not
     /// be read, or not all of it. `None` when it was read whole, or is gone.
-    pub problem: Option<String>,
+    pub problem: Option<Problem>,
 }
 
 /// The tool's archive of the chat `e` as `read` gave it, every stretch of
@@ -80,12 +111,17 @@ pub(crate) fn archive_source(
     match read {
         // Deleted at the person's word.
         _ if e.forgotten.is_some() => {}
-        Err(err) => out.problem = Some(format!("the tool's archive cannot be read: {err}")),
+        Err(err) => {
+            out.problem = Some(Problem::unread(format!(
+                "the tool's archive cannot be read: {err}"
+            )))
+        }
         Ok(None) => {
             let dir = crate::archive::archive_path(data, &e.session_id);
             if e.archived_position.is_some_and(|p| p > 0) && !folder_there(&dir) {
-                out.problem =
-                    Some("the folder of the tool's archive is not there to be read".into());
+                out.problem = Some(Problem::unread(
+                    "the folder of the tool's archive is not there to be read",
+                ));
             }
         }
         Ok(Some(a)) => {
@@ -97,10 +133,10 @@ pub(crate) fn archive_source(
                 out.messages.append(&mut t.messages);
             }
             if a.skipped > 0 {
-                out.problem = Some(format!(
-                    "{} lines of the tool's archive cannot be read",
-                    a.skipped
-                ));
+                out.problem = Some(Problem {
+                    why: format!("{} lines of the tool's archive cannot be read", a.skipped),
+                    damaged_lines: true,
+                });
             }
         }
     }
@@ -122,13 +158,17 @@ pub(crate) fn transcript_source(e: &QueueEntry, since: Option<&str>) -> Source {
     if missing {
         return Source {
             messages: Vec::new(),
-            problem: Some("the folder of its transcript is not there to be read".into()),
+            problem: Some(Problem::unread(
+                "the folder of its transcript is not there to be read",
+            )),
         };
     }
     match read_queued_at(&e.session_id, &e.transcript, &[]) {
         Err(err) => Source {
             messages: Vec::new(),
-            problem: Some(format!("its transcript cannot be read: {err}")),
+            problem: Some(Problem::unread(format!(
+                "its transcript cannot be read: {err}"
+            ))),
         },
         Ok((mut t, _)) => {
             if let Some(since) = since {
@@ -144,9 +184,12 @@ pub(crate) fn transcript_source(e: &QueueEntry, since: Option<&str>) -> Source {
 
 /// That lines of a transcript could not be read, when some could not. A pure
 /// decision.
-pub(crate) fn damaged(t: &Transcript) -> Option<String> {
+pub(crate) fn damaged(t: &Transcript) -> Option<Problem> {
     let n = t.stats.unparsable + t.stats.too_long;
-    (n > 0).then(|| format!("{n} lines of its transcript cannot be read"))
+    (n > 0).then(|| Problem {
+        why: format!("{n} lines of its transcript cannot be read"),
+        damaged_lines: true,
+    })
 }
 
 fn folder_there(file: &Path) -> bool {
@@ -165,7 +208,7 @@ enum Context {
     /// when `sentences`.
     Withheld { sentences: bool },
     /// As `Withheld`, but not known to be earlier: why it cannot be decided.
-    Undecided { sentences: bool, why: String },
+    Undecided { sentences: bool, why: Problem },
 }
 
 impl Context {
@@ -258,7 +301,7 @@ impl<'a> ContextReader<'a> {
             let s = match self.entry(session) {
                 Err(why) => Source {
                     messages: Vec::new(),
-                    problem: Some(why),
+                    problem: Some(Problem::unread(why)),
                 },
                 Ok(e) if archive => {
                     let a = crate::archive::read_archive(self.data, session);
@@ -273,12 +316,17 @@ impl<'a> ContextReader<'a> {
 
     /// Whether the chat `session` holds the message of `r`, in its archive
     /// or its transcript as they are now; `Err` when that cannot be told.
-    pub(crate) fn holds(&mut self, session: &str, r: &Record) -> Result<bool, String> {
+    pub(crate) fn holds(&mut self, session: &str, r: &Record) -> Result<bool, Problem> {
         let cfg = self.cfg.as_ref().map_err(String::as_str);
-        let since = entry_read_from(self.entry(session)?, cfg)?;
+        let since = self
+            .entry(session)
+            .and_then(|e| entry_read_from(e, cfg))
+            .map_err(Problem::unread)?;
         let since = since.since();
         if since.is_some_and(|s| !typed_after(r.stated.as_deref(), s)) {
-            return Err("it was typed before that chat is read from".into());
+            return Err(Problem::unread(
+                "it was typed before that chat is read from",
+            ));
         }
         let mut problem = None;
         for archive in [true, false] {
@@ -286,7 +334,7 @@ impl<'a> ContextReader<'a> {
             if message_of(&s.messages, r).is_some() {
                 return Ok(true);
             }
-            problem = problem.or_else(|| s.problem.clone());
+            problem = Problem::of(problem, s.problem.clone());
         }
         problem.map_or(Ok(false), Err)
     }
@@ -341,7 +389,7 @@ impl<'a> ContextReader<'a> {
             Err(why) => {
                 return Context::Undecided {
                     sentences: false,
-                    why,
+                    why: Problem::unread(why),
                 };
             }
         };
@@ -374,8 +422,9 @@ impl<'a> ContextReader<'a> {
         }
         let c = self.prove(r, &since, sentences);
         // A file that could not be read may be readable the next time.
+        let again = matches!(&c, Context::Undecided { why, .. } if !why.damaged_lines);
         if let Some(cache) = &mut self.cache
-            && !matches!(c, Context::Undecided { .. })
+            && !again
         {
             cache
                 .verdicts
@@ -389,14 +438,14 @@ impl<'a> ContextReader<'a> {
         let mut problem = match self.began_after(r, since) {
             Ok(true) => return Context::Shown,
             Ok(false) => None,
-            Err(why) => Some(why),
+            Err(why) => Some(Problem::unread(why)),
         };
         let asked = collapse(r.asked.as_deref().unwrap_or(""));
         // The transcript, which costs more to read, only when the archive
         // does not say.
         for archive in [true, false] {
             let s = self.source(&r.session, archive, Some(since));
-            problem = problem.or_else(|| s.problem.clone());
+            problem = Problem::of(problem, s.problem.clone());
             let Some(m) = message_of(&s.messages, r) else {
                 continue;
             };
@@ -451,6 +500,7 @@ pub fn records_for_view(
             // Nobody relies on these.
             RecordState::Superseded | RecordState::Rejected => None,
             _ if r.message_gone.is_some() => Some(MESSAGE_GONE),
+            _ if r.message_unchecked.is_some() => Some(MESSAGE_UNCHECKED),
             _ if open && r.withheld.is_some() && r.asked.is_none() && r.quote_is_short() => {
                 Some(ANSWER_ALONE)
             }
@@ -507,6 +557,10 @@ pub struct ContextReport {
     pub warnings: Vec<String>,
 }
 
+/// A root the person had configured and took out again leaves its chats to
+/// the learned root's time.
+const NAMED_BEFORE: &str = "If the person once named a transcripts folder in [sessions] roots of _europenny/europenny.toml and took it out, naming that folder there again (before --remove) keeps the context of the chats below it and shows it\n";
+
 /// The run log is only ever added to.
 const RUN_LOG_STAYS: &str =
     "Lines already in the run log, which can hold the sentences around a quote, are not changed";
@@ -539,6 +593,9 @@ impl ContextReport {
                 ));
             }
         }
+        if n + self.undecided.len() > 0 {
+            s.push_str(NAMED_BEFORE);
+        }
         for w in &self.warnings {
             s.push_str(&format!("warning: {}\n", europenny_facts::one_line(w)));
         }
@@ -570,7 +627,7 @@ pub fn old_context(data: &Path, now: &str, remove: bool) -> Result<ContextReport
             Context::Undecided { why, .. } => {
                 rep.undecided.push(Undecided {
                     id: r.id.clone(),
-                    reason: why,
+                    reason: why.why,
                 });
                 continue;
             }

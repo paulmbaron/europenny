@@ -151,6 +151,12 @@ pub struct Record {
     /// tool's archive. The person's yes ends it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_gone: Option<String>,
+    /// Since when it is not known whether anything still holds that message:
+    /// a re-read did not find it, and not everything that may hold it could
+    /// be read. Ended when a re-read finds the message or finds it gone, and
+    /// by the person's yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_unchecked: Option<String>,
     /// `archive`: noted from the tool's archive, the transcript gone or
     /// unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -187,7 +193,7 @@ pub struct Record {
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 32] = [
+const ORDER: [&str; 33] = [
     "area",
     "topic",
     "kind",
@@ -212,6 +218,7 @@ const ORDER: [&str; 32] = [
     "rejected",
     "not_in_latest_note",
     "message_gone",
+    "message_unchecked",
     "from",
     "subject",
     "key",
@@ -963,6 +970,7 @@ pub(crate) mod tests {
             rejected: None,
             not_in_latest_note: false,
             message_gone: None,
+            message_unchecked: None,
             from: None,
             subject: None,
             key: None,

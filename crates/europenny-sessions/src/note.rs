@@ -33,7 +33,7 @@ use crate::project::{
     all_areas, apply_set, journal_applied, log_file_name, tell_line, unknown_project,
 };
 use crate::proof::{
-    ContextReader, ViewCache, archive_source, damaged, hide_in_changes, message_of,
+    ContextReader, Problem, ViewCache, archive_source, damaged, hide_in_changes, message_of,
     records_for_view, transcript_source,
 };
 use crate::queue::{
@@ -1790,6 +1790,7 @@ pub fn note_session(
             rejected: None,
             not_in_latest_note: false,
             message_gone: None,
+            message_unchecked: None,
             from: from_archive.as_ref().map(|_| "archive".to_string()),
             subject: r.subject.clone(),
             key: r.key.clone(),
@@ -1889,6 +1890,7 @@ pub fn note_session(
             let x = &mut all[i];
             // This chat holds the message, whatever its own has lost.
             x.message_gone = None;
+            x.message_unchecked = None;
             if !x.also_in.contains(&r.session) {
                 x.also_in.push(r.session.clone());
             }
@@ -1915,7 +1917,7 @@ pub fn note_session(
     // whose message a rewritten transcript lost, and one it states again
     // loses the mark. A record whose message nothing holds is marked for the
     // person, unless they confirmed it; one that may be held where nothing
-    // could be read is left as it is, and that is said.
+    // could be read is marked as that instead.
     let mut not_checked: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let mut reader = ContextReader::new(&data, None);
     let mut own_problem = None;
@@ -1936,6 +1938,7 @@ pub fn note_session(
         if stated_now.contains(&r.id) {
             r.not_in_latest_note = false;
             r.message_gone = None;
+            r.message_unchecked = None;
         } else if d.reread && (own || r.also_in.contains(&d.session)) {
             let here = message_of(&t.messages, r);
             if own && here.is_none_or(|m| m.end <= bound) {
@@ -1954,16 +1957,26 @@ pub fn note_session(
                     .any(|s| match reader.holds(s, r) {
                         Ok(held) => held,
                         Err(why) => {
-                            problem.get_or_insert(format!("session {s}: {why}"));
+                            problem.get_or_insert(Problem {
+                                why: format!("session {s}: {}", why.why),
+                                ..why
+                            });
                             false
                         }
                     });
             if held || r.confirmed.is_some() {
                 r.message_gone = None;
+                r.message_unchecked = None;
             } else if !unseen && r.message_gone.is_none() {
                 match problem {
-                    Some(why) => not_checked.entry(why).or_default().push(r.id.clone()),
-                    None => r.message_gone = Some(now.to_string()),
+                    Some(why) => {
+                        r.message_unchecked.get_or_insert(now.to_string());
+                        not_checked.entry(why.why).or_default().push(r.id.clone());
+                    }
+                    None => {
+                        r.message_gone = Some(now.to_string());
+                        r.message_unchecked = None;
+                    }
                 }
             }
         }
@@ -2363,6 +2376,7 @@ pub fn confirm(
     if yes {
         all[i].confirmed = Some(now.to_string());
         all[i].message_gone = None;
+        all[i].message_unchecked = None;
         all[i].rejected = None;
     } else {
         all[i].rejected = Some(now.to_string());

@@ -3659,14 +3659,22 @@ fn the_project_card_shows_a_lost_message() {
     assert!(text.contains(ASK) && json.contains(ASK), "{text}");
 }
 
+/// The words of a record whose message a re-read could not look for.
+const UNCHECKED: &str = "not everything that may hold this message could be read";
 /// The words of a record whose chat was rewritten and not read again.
 const CHANGED: &str = "the chat was changed since this was noted";
 
 /// Review, item 3: what cannot be read is not said to be gone. The tool's
-/// copy is damaged, or a chat that holds a copy cannot be read: no mark, and
-/// the note's answer says what could not be checked.
+/// copy is damaged, or a chat that holds a copy cannot be read: it is not
+/// marked as gone, the note's answer says what could not be checked, and the
+/// views say so until the message is found or the person says yes.
 #[test]
 fn a_read_error_marks_no_message_as_gone() {
+    let doubted = |w: &World| {
+        let (text, json) = w.shown();
+        assert_eq!(text.contains(UNCHECKED), json.contains(UNCHECKED), "{text}");
+        text.contains(UNCHECKED)
+    };
     let w = World::new();
     w.stays("s-dam");
     std::fs::write(archive_path(&w.data, "s-dam"), "nothing of it\n").unwrap();
@@ -3674,10 +3682,32 @@ fn a_read_error_marks_no_message_as_gone() {
     let out = w.nothing_again("s-dam");
     assert!(!w.asks(), "{}", w.shown().0);
     assert!(out.render_text().contains("could not be checked"));
+    assert!(doubted(&w), "{}", w.shown().0);
     // Its archive deleted by the person: now nothing holds it.
     forget(&w.data, "s-dam", NOW, false).unwrap();
     w.nothing_again("s-dam");
-    assert!(w.asks());
+    assert!(w.asks() && !doubted(&w));
+
+    // One broken line in the transcript, no archive: found again by a later
+    // re-read, or settled by the person.
+    for found in [true, false] {
+        let w = World::new();
+        w.without_archive();
+        w.stays("s-line");
+        let hello = typed(HELLO, &day(10, 9));
+        w.transcript("s-line", &[hello.clone(), "{broken".into()]);
+        w.nothing_again("s-line");
+        assert!(doubted(&w) && !w.asks(), "{}", w.shown().0);
+        assert_eq!(w.records()[0].message_gone, None);
+        if found {
+            w.transcript("s-line", &[hello, typed(STAYS, &day(10, 10))]);
+            w.nothing_again("s-line");
+        } else {
+            confirm(&w.data, &w.records()[0].id, true, NOW).unwrap();
+            w.nothing_again("s-line");
+        }
+        assert!(!doubted(&w) && !w.asks(), "found {found}: {}", w.shown().0);
+    }
 
     let w = World::new();
     w.without_archive();

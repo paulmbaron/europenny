@@ -1471,8 +1471,16 @@ fn an_unreadable_source_removes_nothing() {
     let p = w.answered(&answered_lines(true), 2);
     w.older_record(NEW_ASKED);
     w.lose_sources(&p);
+    const NAMED_BEFORE: &str = "naming that folder there again";
+    let dry = old_context(&w.data, REMOVE_AT, false).unwrap();
+    assert!(
+        dry.render_text().contains(NAMED_BEFORE),
+        "{}",
+        dry.render_text()
+    );
     let rep = old_context(&w.data, REMOVE_AT, true).unwrap();
     assert_eq!(rep.affected, [w.record().id]);
+    assert!(rep.render_text().contains(NAMED_BEFORE));
     assert!(
         rep.render_text().contains("run log"),
         "{}",
@@ -1509,4 +1517,14 @@ fn a_verdict_is_kept_until_a_file_changes() {
     assert!(!shown());
     write(&good, later(5));
     assert!(shown(), "a read error is not kept");
+    // Lines damaged in a file that was read stay so until it changes.
+    let mut broken = typed("Vorher.", "2026-12-10T09:00:00Z") + "\n{broken";
+    broken.push_str(&" ".repeat(good.len() - broken.len() - 1));
+    broken.push('\n');
+    write(broken.as_bytes(), later(10));
+    assert!(!shown());
+    write(&good, later(10));
+    assert!(!shown(), "the same size and time: not read again");
+    write(&good, later(15));
+    assert!(shown());
 }
