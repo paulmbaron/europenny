@@ -25,6 +25,7 @@ use europenny_intake::{JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{AGENT_BYTES, add_agents, stamp_time};
+use crate::client::Client;
 use crate::error::SessionError;
 use crate::kinds::{Page, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
@@ -726,7 +727,10 @@ pub(crate) fn write_lines(
 /// True when the session is archived at all: archiving is on and the person
 /// did not delete its archive.
 pub(crate) fn archiving(cfg: &SessionsConfig, e: &QueueEntry) -> bool {
-    cfg.archive_on() && e.forgotten.is_none() && !matches!(e.state, State::Own | State::Refused)
+    cfg.archive_on()
+        && !cfg.left_out(Client::of(&e.transcript))
+        && e.forgotten.is_none()
+        && !matches!(e.state, State::Own | State::Refused)
 }
 
 /// Take `t`, the entry's transcript as read now (`stamp`: its stat stamp
@@ -968,6 +972,7 @@ fn read_for_archive(
                 .map(|m| (m.position, m.time.clone()))
                 .collect(),
             counts_from: n,
+            folder: last.folders.first().cloned(),
         };
         // Every byte is read: the part before is hashed, the rest parsed.
         match read_transcript_file_resumed(path, size, Some(session), &m, &resume) {
@@ -1289,7 +1294,9 @@ fn sweep_archive_with(
         a.off = true;
         return Ok(());
     }
-    let order = archive_order(&read_queue(data)?.entries);
+    let mut entries = read_queue(data)?.entries;
+    entries.retain(|e| archiving(cfg, e));
+    let order = archive_order(&entries);
     if dry_run {
         a.remaining = order.len();
         return Ok(());

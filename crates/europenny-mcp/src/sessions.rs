@@ -5,10 +5,10 @@
 use std::fmt::Write as _;
 
 use europenny_sessions::{
-    By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest, RecentWork,
-    ResolutionDraft, SetAction, Skip, confirm, coverage, decision_summary, list_decisions_cached,
-    list_projects, normal_path, note_session, project_card_cached, queue_view, recent_work,
-    session_digest, session_guide, sessions_config, set_project,
+    By, Client, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest,
+    RecentWork, ResolutionDraft, SetAction, Skip, confirm, coverage, decision_summary,
+    list_decisions_cached, list_projects, normal_path, note_session, project_card_cached,
+    queue_view, recent_work, session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -341,7 +341,7 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
     let format = format_of(a.format.as_deref())?;
     let data = &ctx.settings.data_dir;
     let v = queue_view(data).map_err(|e| e.to_string())?;
-    let roots = sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = sessions_config(data).map_or(0, |c| c.all_roots().len());
     let cov = v.coverage(roots);
     let limit = a.limit.unwrap_or(DEFAULT_QUEUE_LIMIT).min(MAX_QUEUE_LIMIT);
     let unread = v.unread();
@@ -349,7 +349,7 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
     let refused = v.refused();
     if format == Format::Json {
         return to_json(&json!({
-            "unread": unread.iter().take(limit).collect::<Vec<_>>(),
+            "unread": unread.iter().take(limit).map(|e| with_client(e)).collect::<Vec<_>>(),
             "unread_total": unread.len(),
             "partly_read": cov.partly_read,
             "rewritten": cov.rewritten,
@@ -380,8 +380,9 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         let when = when(e);
         let _ = write!(
             s,
-            "  {when}  {}  {}  {}",
+            "  {when}  {}{}  {}  {}",
             e.session_id,
+            client_tag(e),
             size(e.size),
             e.state.as_str()
         );
@@ -458,6 +459,22 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         s.push_str("read one with session_digest, newest first; then session_note\n");
     }
     Ok(s)
+}
+
+/// ` (Codex)` behind the id of a chat typed in another client than Claude
+/// Code.
+fn client_tag(e: &europenny_sessions::QueueEntry) -> String {
+    match Client::of(&e.transcript) {
+        Client::ClaudeCode => String::new(),
+        c => format!(" ({})", c.label()),
+    }
+}
+
+/// A queue entry as JSON with the client the chat was typed in.
+fn with_client(e: &europenny_sessions::QueueEntry) -> serde_json::Value {
+    let mut v = json!(e);
+    v["client"] = json!(Client::of(&e.transcript));
+    v
 }
 
 fn when(e: &europenny_sessions::QueueEntry) -> String {
@@ -744,7 +761,8 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
             Vec::new()
         }
     };
-    let archive_on = sessions_config(data).map_or(true, |c| c.archive_on());
+    let cfg = sessions_config(data).unwrap_or_default();
+    let archive_on = cfg.archive_on();
     let chats = match ctx.run.archived_chats(data) {
         Ok(c) => {
             if !c.unreadable.is_empty() {
@@ -786,7 +804,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         missing.push("chats: not archived ([sessions] archive = false)".to_string());
     }
     if let Ok(v) = queue_view(data) {
-        let roots = sessions_config(data).map_or(0, |c| c.roots.len());
+        let roots = sessions_config(data).map_or(0, |c| c.all_roots().len());
         let cov = v.coverage(roots);
         if cov.unread + cov.partly_read > 0 {
             missing.push(format!(
@@ -808,7 +826,9 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         }
         // What the next sweep would take (the sweep's own decision, path
         // check included).
-        let not_archived = europenny_sessions::archive_order(&v.entries).len();
+        let mut due = v.entries.clone();
+        due.retain(|e| !cfg.left_out(Client::of(&e.transcript)));
+        let not_archived = europenny_sessions::archive_order(&due).len();
         if archive_on && not_archived > 0 {
             missing.push(format!(
                 "chats: {not_archived} sessions not archived yet (the next session sweep takes them)"

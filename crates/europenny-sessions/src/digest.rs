@@ -8,6 +8,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
+use crate::client::Client;
 use crate::error::SessionError;
 use crate::names::transcript_path_problem;
 use crate::queue::{
@@ -53,6 +54,8 @@ pub struct DigestTurn {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct SessionDigest {
     pub session: String,
+    /// The client the chat was typed in.
+    pub client: Client,
     pub state: State,
     pub transcript: String,
     /// What a note must give back: size and time of the transcript read.
@@ -227,9 +230,7 @@ pub fn session_digest(
         None => return Err(not_registered(session, false)),
     };
     if e.state == State::Own {
-        return Err(SessionError::refused(
-            "this is a reading run's own session; it is never read",
-        ));
+        return Err(never_read(e));
     }
     if e.state == State::Refused {
         return Err(SessionError::refused(format!(
@@ -313,6 +314,13 @@ pub fn session_digest(
             "{} lines could not be read ({} too long); a message in them is not shown",
             t.stats.unparsable + t.stats.too_long,
             t.stats.too_long
+        ));
+    }
+    if t.stats.unknown_kind > 0 {
+        notes.push(format!(
+            "{} lines are of a kind this europenny does not know: the format of {} may have changed, and something may be missing here",
+            t.stats.unknown_kind,
+            Client::of(&e.transcript).label()
         ));
     }
     // A hint, never an assignment: the working folder lies in a project's
@@ -404,6 +412,7 @@ pub fn session_digest(
     }
     Ok(SessionDigest {
         session: e.session_id.clone(),
+        client: Client::of(&e.transcript),
         state: e.state,
         transcript: e.transcript.clone(),
         stamp,
@@ -422,6 +431,14 @@ pub fn session_digest(
         turns,
         notes,
         from_archive: from_archive.map(|f| f.why),
+    })
+}
+
+/// The refusal for a session that is not a chat of the person.
+pub(crate) fn never_read(e: &QueueEntry) -> SessionError {
+    SessionError::refused(match (Client::of(&e.transcript), &e.reason) {
+        (Client::Codex, Some(r)) => format!("this session is never read or noted: {r}"),
+        _ => "this is a reading run's own session; it is never read or noted".to_string(),
     })
 }
 
@@ -472,7 +489,9 @@ pub(crate) fn read_or_archive(
     let cfg = crate::queue::sessions_config(data).map_err(|err| err.to_string());
     let cfg = cfg.as_ref().map_err(String::as_str);
     crate::queue::entry_read_from(e, cfg).map_err(SessionError::refused)?;
-    let (mut t, st, from) = read_whole_or_archive(data, e, marks)?;
+    let client = Client::of(&e.transcript);
+    let left_out = cfg.is_ok_and(|c| c.left_out(client));
+    let (mut t, st, from) = read_whole_or_archive(data, e, marks, left_out)?;
     let (left, since) = crate::queue::hide_entry(e, cfg, &mut t).map_err(SessionError::refused)?;
     let hidden = Hidden {
         count: left.before,
@@ -482,11 +501,14 @@ pub(crate) fn read_or_archive(
     Ok((t, st, from, hidden))
 }
 
-/// [`read_or_archive`] before the boundary is applied.
+/// [`read_or_archive`] before the boundary is applied. The transcript of a
+/// client the person leaves out is not opened: only what was copied before
+/// answers.
 fn read_whole_or_archive(
     data: &Path,
     e: &QueueEntry,
     marks: &[u64],
+    left_out: bool,
 ) -> Result<
     (
         Transcript,
@@ -495,7 +517,18 @@ fn read_whole_or_archive(
     ),
     SessionError,
 > {
-    match read_queued_at(&e.session_id, &e.transcript, marks) {
+    let read = if left_out {
+        Err(SessionError::Unreadable {
+            session: e.session_id.clone(),
+            reason: format!(
+                "[sessions] leave_out names {}",
+                Client::of(&e.transcript).as_str()
+            ),
+        })
+    } else {
+        read_queued_at(&e.session_id, &e.transcript, marks)
+    };
+    match read {
         Ok((mut t, st)) => {
             let path = Path::new(&e.transcript);
             crate::agents::add_agents(
@@ -563,8 +596,9 @@ impl SessionDigest {
                 .unwrap_or_else(|| "unknown".into())
         };
         let mut s = format!(
-            "session {} ({}), {} to {} UTC\n",
+            "session {} ({}, {}), {} to {} UTC\n",
             self.session,
+            self.client.label(),
             self.state.as_str(),
             day(&self.first_time),
             day(&self.last_time)

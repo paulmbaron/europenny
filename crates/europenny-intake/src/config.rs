@@ -75,7 +75,7 @@ sheets = \"{sheets}\"
             "# Settings of this europenny data folder.
 
 {table}
-# To keep no copy of what you type in Claude Code chats, remove the # from the
+# To keep no copy of what you type in your chats, remove the # from the
 # next two lines.
 # [sessions]
 # archive = false

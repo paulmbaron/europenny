@@ -145,8 +145,23 @@ pub(crate) fn archive_source(
 
 /// The transcript of the chat `e` as it is now, from the boundary `since`.
 /// It is gone only when the folder it was in is there without it: a drive
-/// that is not mounted takes the folder along.
-pub(crate) fn transcript_source(e: &QueueEntry, since: Option<&str>) -> Source {
+/// that is not mounted takes the folder along. Not opened when the person
+/// leaves its client out (`cfg`).
+pub(crate) fn transcript_source(
+    e: &QueueEntry,
+    since: Option<&str>,
+    cfg: Option<&SessionsConfig>,
+) -> Source {
+    let client = crate::client::Client::of(&e.transcript);
+    if cfg.is_some_and(|c| c.left_out(client)) {
+        return Source {
+            messages: Vec::new(),
+            problem: Some(Problem::unread(format!(
+                "its transcript is not read: [sessions] leave_out names {}",
+                client.as_str()
+            ))),
+        };
+    }
     let path = Path::new(&e.transcript);
     let missing = matches!(
         std::fs::symlink_metadata(path),
@@ -307,7 +322,7 @@ impl<'a> ContextReader<'a> {
                     let a = crate::archive::read_archive(self.data, session);
                     archive_source(self.data, e, &a, since)
                 }
-                Ok(e) => transcript_source(e, since),
+                Ok(e) => transcript_source(e, since, self.cfg.as_ref().ok()),
             };
             self.read.insert(key.clone(), s);
         }

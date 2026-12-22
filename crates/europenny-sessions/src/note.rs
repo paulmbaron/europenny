@@ -1383,9 +1383,7 @@ pub fn note_session(
     let mut l = load_locked(&lock)?;
     let entry = match l.queue.entries.iter().find(|e| e.session_id == d.session) {
         Some(e) if e.state == State::Own => {
-            return Err(SessionError::refused(
-                "this is a reading run's own session; it is never noted",
-            ));
+            return Err(crate::digest::never_read(e));
         }
         Some(e) if e.state == State::Refused => {
             return Err(SessionError::refused(format!(
@@ -1937,7 +1935,10 @@ pub fn note_session(
         let a = archive_source(&data, &entry, &archive, hidden.since.as_deref());
         own_problem = match &from_archive {
             // Read from the archive: is the transcript gone, or not readable?
-            Some(_) => transcript_source(&entry, None).problem,
+            Some(_) => {
+                let cfg = crate::queue::sessions_config(&data).ok();
+                transcript_source(&entry, None, cfg.as_ref()).problem
+            }
             None => damaged(&t),
         }
         .or(a.problem);
@@ -2465,7 +2466,7 @@ pub fn list_decisions_cached(
     // Only what is listed is decided on.
     records.retain(|r| all || matches!(r.state, RecordState::Current | RecordState::Proposed));
     let mut records = records_for_view(data, records, cache);
-    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.all_roots().len());
     let coverage = queue_view(data)?.coverage(roots);
     // `general` first, then the areas in order.
     records.sort_by_key(|r| r.area != GENERAL_AREA);
@@ -2514,7 +2515,7 @@ pub fn decision_summary(data: &Path) -> Result<DecisionSummary, SessionError> {
         return Err(SessionError::DataNotFound(europenny_intake::shown(data)));
     }
     let records = read_records(data)?;
-    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.all_roots().len());
     let coverage = queue_view(data)?.coverage(roots);
     let mut by: BTreeMap<(bool, String), AreaSummary> = BTreeMap::new();
     for r in &records {

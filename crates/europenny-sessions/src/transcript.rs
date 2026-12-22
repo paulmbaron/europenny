@@ -19,6 +19,11 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
+mod codex;
+#[cfg(test)]
+pub(crate) use codex::tests as codex_tests;
+
+use crate::client::Client;
 use crate::kinds::{FileKind, Page, kind_of, page_of, publishes};
 use serde::{Deserialize, Serialize};
 
@@ -820,11 +825,19 @@ pub struct ReadStats {
     pub without_origin: u64,
     /// The most bytes the line buffer held at once.
     pub buffer_peak: usize,
+    /// Lines of a kind the reader does not know, in a format whose kinds it
+    /// knows by name (Codex): counted in `skipped` too.
+    #[serde(skip_serializing_if = "none")]
+    pub unknown_kind: u64,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
     /// out.
     pub unfinished_tail: bool,
+}
+
+fn none(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ReadStats {
@@ -859,6 +872,7 @@ impl ReadStats {
                 self.without_origin,
                 before.without_origin,
             ),
+            unknown_kind: f(base.unknown_kind, self.unknown_kind, before.unknown_kind),
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
             unfinished_tail: self.unfinished_tail,
@@ -1571,6 +1585,9 @@ pub(crate) fn utc(ts: &str) -> Option<String> {
 
 #[derive(Debug, Default)]
 struct Builder {
+    /// Whose lines these are: which reader takes them.
+    client: Option<Client>,
+    codex: codex::State,
     candidates: Vec<Candidate>,
     /// The byte offset just after the line being read.
     at: u64,
@@ -1627,6 +1644,9 @@ impl Builder {
     fn line(&mut self, bytes: &[u8]) {
         if bytes.iter().all(u8::is_ascii_whitespace) {
             return;
+        }
+        if self.client == Some(Client::Codex) {
+            return codex::line(self, bytes);
         }
         if !may_matter(bytes) {
             // Bookkeeping. The first few are parsed to learn their types
@@ -1897,27 +1917,26 @@ impl Builder {
         if side {
             return;
         }
-        for b in &blocks {
-            if b.kind.as_deref() == Some("text") {
-                let t = b.text.as_deref().unwrap_or_default();
-                if !t.trim().is_empty() {
-                    self.pending_text.push(time.clone(), t.trim());
-                }
-            }
-        }
-        let Some(c) = self.candidates.last_mut() else {
-            return;
-        };
         for b in blocks {
             if b.kind.as_deref() == Some("text") {
-                let t = b.text.unwrap_or_default();
-                if !t.trim().is_empty() {
-                    let (s, n) = cut_chars(t.trim(), MAX_REPLY_CHARS);
-                    c.reply = Some(s);
-                    c.reply_time.clone_from(&time);
-                    c.reply_chars = n;
-                }
+                self.said(time.as_ref(), b.text.as_deref().unwrap_or_default());
             }
+        }
+    }
+
+    /// A text of the assistant: what the next message may answer, and so
+    /// far the last one of its turn.
+    fn said(&mut self, time: Option<&String>, text: &str) {
+        let t = text.trim();
+        if t.is_empty() {
+            return;
+        }
+        self.pending_text.push(time.cloned(), t);
+        if let Some(c) = self.candidates.last_mut() {
+            let (s, n) = cut_chars(t, MAX_REPLY_CHARS);
+            c.reply = Some(s);
+            c.reply_time = time.cloned();
+            c.reply_chars = n;
         }
     }
 
@@ -1937,6 +1956,9 @@ impl Builder {
                 ));
             }
         }
+        if let Some(why) = self.codex.not_the_persons {
+            return Err(TranscriptError::Unreadable(why));
+        }
         if !self.any_parsed && self.tail.is_none() {
             return Err(TranscriptError::Unreadable(if self.stats.lines == 0 {
                 "the file is empty".into()
@@ -1947,6 +1969,13 @@ impl Builder {
                 )
             }));
         }
+        let whole = self.resume.is_none() && self.tail.is_none();
+        if self.client == Some(Client::Codex) && whole && self.session_id.is_none() {
+            // Without it nothing says who started the thread.
+            return Err(TranscriptError::Unreadable(
+                "no `session_meta` line names this thread; the format may have changed".into(),
+            ));
+        }
         if !self.any_user && self.tail.is_none() {
             let types: Vec<String> = self
                 .unknown_types
@@ -1954,8 +1983,12 @@ impl Builder {
                 .take(8)
                 .map(|(k, n)| format!("{k} {n}"))
                 .collect();
+            let what = match self.client {
+                Some(Client::Codex) => "message marked as typed",
+                _ => "`user` line",
+            };
             return Err(TranscriptError::Unreadable(format!(
-                "no `user` line in {} lines (types seen: {}); the format may have changed",
+                "no {what} in {} lines (types seen: {}); the format may have changed",
                 self.stats.lines,
                 if types.is_empty() {
                     "none".into()
@@ -2094,7 +2127,8 @@ pub fn read_transcript_at<R: std::io::Read>(
     session: Option<&str>,
     marks: &[u64],
 ) -> Result<Transcript, TranscriptError> {
-    read_inner(reader, limit, max_line, session, marks, Begin::Start)
+    let c = Client::ClaudeCode;
+    read_inner(c, reader, limit, max_line, session, marks, Begin::Start)
 }
 
 /// Where a read starts again: at the line of the last archived typed
@@ -2118,6 +2152,9 @@ pub struct Resume {
     /// ([`Transcript::stats_before`]), so that the archive adds only the
     /// counts of lines it has not seen.
     pub counts_from: u64,
+    /// The folder that message was typed in, as archived: Codex names it
+    /// on a line before the message.
+    pub folder: Option<String>,
 }
 
 /// [`read_transcript_at`] from the line `resume` names on: the bytes before
@@ -2135,6 +2172,7 @@ pub fn read_transcript_resumed<R: std::io::Read>(
     resume: &Resume,
 ) -> Result<Transcript, TranscriptError> {
     read_inner(
+        Client::ClaudeCode,
         reader,
         limit,
         max_line,
@@ -2204,6 +2242,7 @@ pub(crate) fn read_tail(
         Begin::Middle(start, known.0, known.1)
     };
     read_inner(
+        Client::of(&path.to_string_lossy()),
         Until { inner, deadline },
         size.saturating_sub(start),
         MAX_LINE_BYTES,
@@ -2245,7 +2284,9 @@ thread_local! {
     pub(crate) static PASSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_inner<R: std::io::Read>(
+    client: Client,
     reader: R,
     limit: u64,
     max_line: usize,
@@ -2266,11 +2307,13 @@ fn read_inner<R: std::io::Read>(
     );
     let mut buf: Vec<u8> = Vec::new();
     let mut b = Builder {
+        client: Some(client),
         expected: session.map(str::to_string),
         resume: resume.cloned(),
         tail: middle.map(|(_, f, n)| (f, n)),
         ..Builder::default()
     };
+    b.codex.begin_in(resume.and_then(|r| r.folder.clone()));
     if let Some((at, _, _)) = middle {
         r.count = at;
     }
@@ -2371,12 +2414,14 @@ pub fn read_transcript_file_at(
             "it is a link or not a regular file; links are not followed".into(),
         ));
     }
-    read_transcript_at(
+    read_inner(
+        Client::of(&path.to_string_lossy()),
         std::fs::File::open(path)?,
         limit,
         MAX_LINE_BYTES,
         session,
         marks,
+        Begin::Start,
     )
 }
 
@@ -2394,13 +2439,14 @@ pub fn read_transcript_file_resumed(
             "it is a link or not a regular file; links are not followed".into(),
         ));
     }
-    read_transcript_resumed(
+    read_inner(
+        Client::of(&path.to_string_lossy()),
         std::fs::File::open(path)?,
         limit,
         MAX_LINE_BYTES,
         session,
         marks,
-        resume,
+        Begin::Message(resume),
     )
 }
 
@@ -2411,6 +2457,9 @@ pub enum Probe {
     Readable,
     /// The whole file was read and it is not a transcript: the reason.
     Unreadable(String),
+    /// A whole thread the person did not type (Codex: started by a subagent
+    /// or a script): the reason. It is never read.
+    NotThePersons(String),
     /// The look ended at its bound before deciding.
     Undecided,
 }
@@ -2432,7 +2481,13 @@ pub fn probe(path: &Path, budget: u64) -> Probe {
     };
     let mut r = BufReader::with_capacity(64 * 1024, f.take(budget));
     let mut buf = Vec::new();
-    let mut b = Builder::default();
+    let mut b = Builder {
+        client: Some(Client::of(&path.to_string_lossy())),
+        expected: path
+            .file_name()
+            .and_then(|n| crate::client::codex_session(&n.to_string_lossy())),
+        ..Builder::default()
+    };
     let mut read = 0u64;
     loop {
         match read_line_bounded(&mut r, &mut buf, MAX_LINE_BYTES) {
@@ -2446,6 +2501,9 @@ pub fn probe(path: &Path, budget: u64) -> Probe {
                 b.stats.lines += 1;
                 read += buf.len() as u64 + 1;
                 b.line(&buf);
+                if let Some(why) = b.codex.not_the_persons.take() {
+                    return Probe::NotThePersons(why);
+                }
                 if b.any_user {
                     return Probe::Readable;
                 }

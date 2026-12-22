@@ -8,7 +8,7 @@
 //! and the person's own words only, never what a file holds; the disk is
 //! asked only whether a path exists and where the nearest `.git` is.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
@@ -18,6 +18,7 @@ use serde::Serialize;
 
 use crate::agents::{add_agents, newest_agent};
 use crate::archive::{ArchiveEnd, ChatArchive, ChatCache, ChatMessage, archived_chats_cached};
+use crate::client::Client;
 use crate::error::SessionError;
 use crate::kinds::{FileKind, is_link, kind_of};
 use crate::names::{is_network_or_device, transcript_path_problem};
@@ -63,6 +64,9 @@ pub struct ChatWork {
     pub turns: Vec<ChatMessage>,
     /// Chats with at least one turn.
     pub chats: usize,
+    /// The chats of clients other than Claude Code, by session.
+    #[serde(skip)]
+    pub clients: BTreeMap<String, Client>,
     /// Chats of which only the newest part was read.
     pub partly: usize,
     /// Changed chats the bound left out.
@@ -166,6 +170,7 @@ pub(crate) fn chat_work_within(
     let mut entries = queue_view(data)?.entries;
     entries.retain(|e| {
         !matches!(e.state, State::Own | State::Refused)
+            && !cfg.is_ok_and(|c| c.left_out(Client::of(&e.transcript)))
             && transcript_path_problem(&e.transcript).is_none()
     });
     let mut out = ChatWork {
@@ -180,6 +185,10 @@ pub(crate) fn chat_work_within(
         ..ChatWork::default()
     };
     for e in &entries {
+        let client = Client::of(&e.transcript);
+        if client != Client::ClaudeCode {
+            out.clients.insert(e.session_id.clone(), client);
+        }
         if let Some(c) = client_folder(&e.transcript)
             && !out.client.contains(&c)
         {
@@ -354,6 +363,13 @@ fn parent(p: &str) -> Option<&str> {
 /// (`<client>/projects/<project>/<session>.jsonl`).
 fn client_folder(transcript: &str) -> Option<String> {
     let p = normal_path(transcript, cfg!(windows))?;
+    if Client::of(transcript) == Client::Codex {
+        let mut at = parent(&p)?;
+        while !at.ends_with("/sessions") && !at.ends_with("/archived_sessions") {
+            at = parent(at)?;
+        }
+        return parent(at).map(key_of);
+    }
     let root = parent(parent(&p)?)?;
     root.ends_with("/projects")
         .then(|| parent(root).map(key_of))
@@ -437,6 +453,9 @@ pub struct WorkTouch {
     /// The id as text shows it: its start where no other chat has the same.
     #[serde(skip)]
     pub short: String,
+    /// The client the chat was typed in, when not Claude Code.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client: Option<Client>,
     /// The typed message; absent when its number is not known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub position: Option<usize>,
@@ -610,12 +629,15 @@ fn start_of(text: &str) -> String {
 
 /// What the origin of a file is told from: the chats' own words in order,
 /// and their short ids.
-struct Origins<'a>(HashMap<&'a str, (String, Vec<&'a ChatMessage>)>);
+struct Origins<'a> {
+    chats: HashMap<&'a str, (String, Vec<&'a ChatMessage>)>,
+    clients: &'a BTreeMap<String, Client>,
+}
 
 impl<'a> Origins<'a> {
-    fn of(turns: &'a [ChatMessage]) -> Origins<'a> {
+    fn of(work: &'a ChatWork) -> Origins<'a> {
         let mut chats: HashMap<&str, (String, Vec<&ChatMessage>)> = HashMap::new();
-        for m in turns {
+        for m in &work.turns {
             let c = chats.entry(m.session.as_str()).or_default();
             if !m.text.is_empty() {
                 c.1.push(m);
@@ -635,11 +657,14 @@ impl<'a> Origins<'a> {
             };
             c.1.sort_by(|a, b| a.time.cmp(&b.time));
         }
-        Origins(chats)
+        Origins {
+            chats,
+            clients: &work.clients,
+        }
     }
 
     fn touch(&self, m: &ChatMessage) -> WorkTouch {
-        let chat = self.0.get(m.session.as_str());
+        let chat = self.chats.get(m.session.as_str());
         let earlier = chat
             .filter(|_| m.text.is_empty())
             .and_then(|(_, said)| said.iter().rev().find(|x| x.time.as_deref() <= when(m)));
@@ -647,6 +672,7 @@ impl<'a> Origins<'a> {
         WorkTouch {
             time: when(m).map(str::to_string),
             session: m.session.clone(),
+            client: self.clients.get(&m.session).copied(),
             short: chat.map_or_else(|| m.session.clone(), |c| c.0.clone()),
             position: (said.position > 0).then_some(said.position),
             asked: start_of(&said.text),
@@ -736,7 +762,7 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
         .iter()
         .map(|w| fold(w).replace('\\', "/"))
         .collect();
-    let origins = Origins::of(&work.turns);
+    let origins = Origins::of(work);
     let touch = |m: &ChatMessage| origins.touch(m);
     let mut turns: Vec<&ChatMessage> = work
         .turns
@@ -1040,7 +1066,13 @@ impl WorkTouch {
     /// `<time>, chat <short id>: "<asked>"`, the words left out when `said`
     /// has this message already.
     fn render(&self, said: &mut HashSet<(String, Option<usize>)>) -> String {
-        let origin = format!("{}, chat {}", minute(self.time.as_deref()), self.short);
+        let origin = format!(
+            "{}, {}chat {}",
+            minute(self.time.as_deref()),
+            self.client
+                .map_or(String::new(), |c| format!("{} ", c.label())),
+            self.short
+        );
         if !said.insert((self.session.clone(), self.position)) {
             return origin;
         }

@@ -19,6 +19,7 @@
 
 mod agents;
 mod archive;
+mod client;
 mod commands;
 mod digest;
 mod error;
@@ -43,6 +44,10 @@ pub use archive::{
     FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, archive_order, archive_path,
     archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond, parse_archive,
     plan_append, read_archive,
+};
+pub use client::{
+    CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,
+    parse_clients,
 };
 pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
@@ -99,9 +104,9 @@ pub use record::{
 };
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
-    TELL_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook,
-    learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
-    root_of_transcript, salvage_roots, set_aside_name,
+    TELL_CLIENT_FILE, TELL_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir,
+    learn_from_hook, learned_roots, next_learned_roots, parse_learned_roots, person_line,
+    read_learned_roots, root_of_transcript, salvage_roots, set_aside_name, tell_client_once,
 };
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,
@@ -119,6 +124,8 @@ mod acceptance;
 mod archive_tests;
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod client_tests;
 #[cfg(test)]
 mod recent_tests;
 #[cfg(test)]

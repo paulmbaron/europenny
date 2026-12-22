@@ -15,8 +15,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
-    MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text, old_context,
-    start_refusal, sweep_with, tell_update,
+    ClientHomes, MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text,
+    old_context, start_refusal, sweep_with, tell_update,
 };
 use serde_json::{Map, Value, json};
 
@@ -412,11 +412,17 @@ fn start_text(data: &std::path::Path, made: bool, now: &str) -> Option<String> {
     }
 }
 
+/// The folders of the clients without hooks, by this process's environment.
+/// The one place the program looks them up.
+pub(crate) fn client_homes() -> ClientHomes {
+    ClientHomes::from_env(|k| std::env::var_os(k))
+}
+
 /// Gather the start brief's facts with the sweep's settings and store
 /// them for the next chats ([`europenny_mcp::STORED_BRIEF_FILE`]): the
 /// sweep's part, with the time it has. Why they could not be gathered or
 /// stored, if so.
-fn refresh_brief(settings: &Settings, now: &str) -> Result<(), String> {
+pub(crate) fn refresh_brief(settings: &Settings, now: &str) -> Result<(), String> {
     let cache = BankCache::new();
     let run = ServerRun::new();
     let ctx = Ctx {
@@ -515,7 +521,7 @@ fn exec(cli: Cli) -> Result<i32> {
             // never fails the sweep. The settings are read after the sweep has set the
             // data folder up: a new one gets its folder names there.
             let mut stored: Option<Result<(), String>> = None;
-            let rep = sweep_with(&common.data, &now, dry_run, &mut || {
+            let rep = sweep_with(&common.data, &now, dry_run, &client_homes(), &mut || {
                 if !dry_run {
                     stored = Some(refresh_brief(&settings(&common), &now));
                 }
