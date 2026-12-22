@@ -195,6 +195,21 @@ impl Entry {
     }
 }
 
+/// The one file in an own folder of europenny that is indexed: the open
+/// items of this data folder.
+pub const OPEN_ITEMS: &str = "_europenny/OPEN-ITEMS.md";
+
+/// True for a path in an own folder of a europenny (`_europenny`, in any
+/// case, at any depth: a data folder may hold another one), where chats are
+/// archived and stores lie. Nothing in one is indexed or shown, except
+/// [`OPEN_ITEMS`] at the top. A pure decision on the text.
+pub fn in_own_folder(path: &str) -> bool {
+    path != OPEN_ITEMS
+        && path
+            .split('/')
+            .any(|s| s.eq_ignore_ascii_case("_europenny"))
+}
+
 /// The entry file of `path` (relative to the data folder, forward slashes, a
 /// folder ending with `/`), relative to the data folder. `None` for a path
 /// that is not a plain relative path, and for a file named `_folder`, whose
@@ -859,6 +874,27 @@ fn finding_at(location: &str, path: &str, severity: Severity, message: String) -
     Finding::structure(severity, path, location, None, None, message)
 }
 
+/// What is said of an entry for a path in an own folder of a europenny.
+const TO_REMOVE: &str = "describes a file in the own folder of a europenny (_europenny), which is never indexed; the entry is not shown in any answer - remove this entry file by hand";
+
+/// The entry files below the index that describe a path in an own folder of
+/// a europenny ([`in_own_folder`]), relative to the data folder: they are
+/// never shown and the person removes them. Only names are read.
+pub fn entries_to_remove(data_dir: &Path) -> Vec<String> {
+    let root = INDEX_DIR
+        .split('/')
+        .fold(data_dir.to_path_buf(), |p, s| p.join(s));
+    let (mut files, mut notes, mut leftovers) = (Vec::new(), Vec::new(), Vec::new());
+    if index_root_problem(data_dir).is_none() {
+        walk_index(&root, INDEX_DIR, 0, &mut files, &mut notes, &mut leftovers);
+    }
+    files
+        .into_iter()
+        .map(|(location, _)| location)
+        .filter(|l| entry_target(l).is_some_and(|t| in_own_folder(&t)))
+        .collect()
+}
+
 impl IndexBase {
     /// Read every entry below `<data>/_europenny/index/`. A missing index
     /// is empty. Hidden names (starting with `.`, such as a temporary file
@@ -899,6 +935,20 @@ impl IndexBase {
                 ));
                 continue;
             };
+            if in_own_folder(&target) {
+                base.issues.push(finding_at(
+                    &location,
+                    &target,
+                    Severity::Warning,
+                    TO_REMOVE.into(),
+                ));
+                base.files.push(EntryFile {
+                    location,
+                    path: target,
+                    loaded: false,
+                });
+                continue;
+            }
             let text = match std::fs::read(&abs) {
                 Ok(bytes) => match String::from_utf8(bytes) {
                     Ok(t) => t,
@@ -1249,6 +1299,24 @@ mod tests {
 
     fn parse(text: &str, location: Option<&str>) -> ParsedEntry {
         parse_entry(text, location, &Config::default())
+    }
+
+    #[test]
+    fn own_folders_of_any_europenny_are_told_apart() {
+        for yes in [
+            "_europenny/journal.jsonl",
+            "_europenny/open-items.md",
+            "Documents/_europenny/sessions/raw/old.jsonl",
+            "a/b/_EUROPENNY/",
+            "a/_europenny/OPEN-ITEMS.md",
+        ] {
+            assert!(in_own_folder(yes), "{yes}");
+        }
+        for no in [OPEN_ITEMS, "a/_europenny.md", "a/my_europenny/x", "a/b"] {
+            assert!(!in_own_folder(no), "{no}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(entries_to_remove(tmp.path()).is_empty());
     }
 
     #[test]

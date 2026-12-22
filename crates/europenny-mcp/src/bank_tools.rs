@@ -294,6 +294,11 @@ fn resolve_file(ctx: &Ctx<'_>, given: &str) -> Result<(PathBuf, String), String>
         .map(|c| c.as_os_str().to_string_lossy().into_owned())
         .collect::<Vec<_>>()
         .join("/");
+    if europenny_facts::in_own_folder(&rel) {
+        return Err(format!(
+            "{rel} is in the own folder of a europenny (_europenny); nothing in one is read here"
+        ));
+    }
     Ok((canon, rel))
 }
 
@@ -1542,6 +1547,12 @@ mod tests {
         ] {
             assert_eq!(resolve_file(&e.ctx(), given).unwrap().1, want, "{given}");
         }
+        // The own folder of another europenny, below the data folder.
+        let raw = e.settings.data_dir.join("old/_Europenny/sessions/raw");
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::write(raw.join("s.csv"), "x").unwrap();
+        let why = resolve_file(&e.ctx(), "old/_Europenny/sessions/raw/s.csv").unwrap_err();
+        assert!(why.contains("own folder of a europenny"), "{why}");
     }
 
     #[test]

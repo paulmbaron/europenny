@@ -598,6 +598,12 @@ fn statement_source(data: &Path, source: &str) -> std::result::Result<(String, S
     if let Some(p) = reserved_path_problem(&segs) {
         return Err(p);
     }
+    let rel = segs.join("/");
+    if europenny_facts::in_own_folder(&rel) {
+        return Err(format!(
+            "{rel} is in the own folder of a europenny (_europenny); nothing in one is read here"
+        ));
+    }
     let root = std::fs::canonicalize(data).map_err(|e| format!("{}: {e}", data.display()))?;
     let path = segs.iter().fold(data.to_path_buf(), |p, s| p.join(s));
     if !path.is_file() {
@@ -605,7 +611,7 @@ fn statement_source(data: &Path, source: &str) -> std::result::Result<(String, S
     }
     let canon = europenny_intake::canonical_inside(&root, &path)?;
     let bytes = std::fs::read(&canon).map_err(|e| format!("{source}: {e}"))?;
-    Ok((segs.join("/"), europenny_facts::sha256_hex(&bytes)))
+    Ok((rel, europenny_facts::sha256_hex(&bytes)))
 }
 
 /// The inbox folder's name for the data folder `data`.
