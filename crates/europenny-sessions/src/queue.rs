@@ -375,6 +375,9 @@ pub struct MarkStart {
     pub line: Option<String>,
     /// True when the data folder was made by this call.
     pub made: bool,
+    /// What the person is told, at the first registered start of a chat on
+    /// this data folder and never again.
+    pub person: Option<String>,
 }
 
 /// [`mark`], with the line a starting session is told and whether the
@@ -437,9 +440,17 @@ pub fn mark_start(
         .map_err(SessionError::refused)?;
     let bytes = serde_json::to_vec(&m).map_err(|e| SessionError::refused(e.to_string()))?;
     let spool = write_new(&dir, &m.session_id, &bytes)?;
+    let line = start_line(&m, own, note.as_deref());
+    let person = (line.is_some() && m.refused.is_none())
+        .then(|| {
+            let copies = configured_sessions(data_dir).map_or(true, |c| c.archive_on());
+            crate::setup::tell_person_once(data_dir, made, copies)
+        })
+        .flatten();
     Ok(MarkStart {
         spool,
-        line: start_line(&m, own, note.as_deref()),
+        line,
+        person,
         made,
     })
 }

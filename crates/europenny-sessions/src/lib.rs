@@ -84,9 +84,9 @@ pub use record::{
 };
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
-    TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook, learned_roots,
-    next_learned_roots, parse_learned_roots, read_learned_roots, root_of_transcript, salvage_roots,
-    set_aside_name,
+    TOLD_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook,
+    learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
+    root_of_transcript, salvage_roots, set_aside_name,
 };
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,

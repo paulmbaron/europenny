@@ -281,7 +281,12 @@ pub fn run_mark(args: &[String]) -> i32 {
             // brief: the one the last sweep stored (one small file, no
             // store opened), else built now within its deadline. The line
             // stands whatever the brief does.
-            if let Some(l) = m.line {
+            // At the first start ever the person is told that europenny is
+            // on: only the hook's JSON output reaches the person.
+            if let (Some(l), Some(person)) = (&m.line, &m.person) {
+                let brief = start_text(&data, m.made, &now);
+                println!("{}", first_start_json(person, l, brief.as_deref()));
+            } else if let Some(l) = m.line {
                 println!("{l}");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
                 if let Some(brief) = start_text(&data, m.made, &now) {
@@ -298,6 +303,19 @@ pub fn run_mark(args: &[String]) -> i32 {
         }
     }
     0
+}
+
+/// The hook's JSON output for the first start: `person` is shown to the
+/// person, the start line and the brief go to the session. A pure function.
+fn first_start_json(person: &str, line: &str, brief: Option<&str>) -> Value {
+    let context: Vec<&str> = std::iter::once(line).chain(brief).collect();
+    json!({
+        "systemMessage": person,
+        "hookSpecificOutput": {
+            "hookEventName": "SessionStart",
+            "additionalContext": context.join("\n"),
+        },
+    })
 }
 
 /// The brief a starting chat is told at `now`: made from the stored facts
@@ -758,6 +776,14 @@ mod tests {
         assert!(parses(&v(&["nope"])).is_err());
         assert_eq!(mark_data(&v(&["--data", "d"])), Some(PathBuf::from("d")));
         assert_eq!(mark_data(&v(&["--data", ""])), None);
+    }
+
+    #[test]
+    fn the_first_start_speaks_to_the_person_and_the_session() {
+        let v = first_start_json("on", "line", Some("brief"));
+        assert_eq!(v["systemMessage"], "on");
+        assert_eq!(v["hookSpecificOutput"]["hookEventName"], "SessionStart");
+        assert_eq!(v["hookSpecificOutput"]["additionalContext"], "line\nbrief");
     }
 
     #[test]

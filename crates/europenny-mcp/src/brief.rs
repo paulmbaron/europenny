@@ -30,7 +30,7 @@ const NAMES_CHARS: usize = 130;
 pub const BRIEF_RULE: &str = "Deadlines, findings and follow-ups of an area: ask deadlines, findings, decisions or subject when the chat is about that area; do not raise them unasked.";
 
 /// The line for a data folder that holds nothing yet.
-pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet; when the person sends or drops a paper, the session starts with intake_guide.";
+pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. If the person brings a paper, a contract or a bank matter, offer once, in one sentence, what europenny can do with it (intake_guide); otherwise do not mention europenny.";
 
 /// The line for a record a part of which could not be read: no error
 /// text and no path, only where the whole answer is.
@@ -48,11 +48,14 @@ pub struct Holdings {
     pub entries: usize,
     /// Active projects.
     pub projects: usize,
+    /// Noted decisions and follow-ups.
+    #[serde(default)]
+    pub records: usize,
     /// True when the bank store exists.
     pub bank_store: bool,
     /// True when a part could not be read: the store would not open, the
-    /// sheets were found but none loaded, the index or the projects could
-    /// not be read.
+    /// sheets were found but none loaded, the index, the projects or the
+    /// decisions could not be read.
     pub incomplete: bool,
 }
 
@@ -63,6 +66,7 @@ impl Holdings {
             && self.sheets == 0
             && self.entries == 0
             && self.projects == 0
+            && self.records == 0
             && !self.bank_store
     }
 }
@@ -247,6 +251,8 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         }
         held.push('.');
         lines.push(held);
+    } else if f.held.records > 0 {
+        lines.push("europenny holds: noted decisions, no papers yet.".to_string());
     }
     let mut behind = Vec::new();
     if f.unread_chats > 0 {
@@ -271,7 +277,8 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
     if let Some(end) = &f.bank_ends {
         behind.push(format!("bank data ends {end}"));
     }
-    if !behind.is_empty() {
+    // Unread chats of a person who records nothing are no matter.
+    if !behind.is_empty() && !f.is_empty() {
         lines.push(format!("Behind: {}.", behind.join("; ")));
     }
     if !f.is_empty() {
@@ -319,6 +326,10 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         }
     };
     held.projects = projects.len();
+    match europenny_sessions::read_records(data) {
+        Ok(r) => held.records = r.len(),
+        Err(_) => held.incomplete = true,
+    }
     let (unread_chats, unread_since, refused_chats) = match europenny_sessions::coverage(data) {
         Ok(c) => (c.unread + c.partly_read, c.unread_since, c.refused),
         Err(_) => {
@@ -669,8 +680,20 @@ mod tests {
             unread_chats: 1,
             ..BriefFacts::default()
         };
-        assert!(render_brief(&chats_only).starts_with(NOTHING_RECORDED));
-        assert!(!render_brief(&chats_only).contains(BRIEF_RULE));
+        // Unread chats alone are not raised: nothing was ever recorded.
+        assert_eq!(render_brief(&chats_only), NOTHING_RECORDED);
+        let decided = BriefFacts {
+            held: Holdings {
+                records: 1,
+                ..Holdings::default()
+            },
+            ..chats_only.clone()
+        };
+        let t = render_brief(&decided);
+        assert!(
+            t.contains("noted decisions") && t.contains("1 chat not yet read"),
+            "{t}"
+        );
         // A part that could not be read is never "nothing recorded".
         let unread = BriefFacts {
             held: Holdings {

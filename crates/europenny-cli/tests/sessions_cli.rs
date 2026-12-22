@@ -143,12 +143,28 @@ fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
     assert!(took < std::time::Duration::from_secs(10), "{took:?}");
     assert_eq!(spool_count(&w.data), 1);
     // At a session's start: registered, and exactly one line for the
-    // session on stdout; nothing under the reading run's variable.
+    // session on stdout; nothing under the reading run's variable. The
+    // very first start answers in JSON, with a message for the person.
     let mut start: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
     start["hook_event_name"] = serde_json::json!("SessionStart");
     let start = start.to_string();
     let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
     let id = start_id(&start);
+    let first: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let person = first["systemMessage"].as_str().unwrap();
+    assert!(
+        person.starts_with("europenny is on.") && person.contains("archive = false"),
+        "{person}"
+    );
+    let context = first["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.contains(&id) && context.ends_with(europenny_mcp::NOTHING_RECORDED),
+        "{context}"
+    );
+    assert_eq!(first["hookSpecificOutput"]["hookEventName"], "SessionStart");
+    let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
     assert_eq!(
         String::from_utf8_lossy(&out.stdout),
         format!(
@@ -156,7 +172,7 @@ fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
             europenny_mcp::NOTHING_RECORDED
         )
     );
-    assert_eq!(spool_count(&w.data), 2);
+    assert_eq!(spool_count(&w.data), 3);
     let out = run(
         &["session", "mark", "--data", d],
         start.as_bytes(),
@@ -541,6 +557,20 @@ fn copy_tree(from: &Path, to: &Path) {
 /// transcript root is learned from the hook, the chat learns its id and
 /// the start brief (counts and names only), quickly; at its end the hook
 /// prints nothing; the sweep then finds the chats without configuration.
+/// What the session reads of a start: plain text, or at the first start
+/// ever the context in the hook's JSON.
+fn session_text(stdout: &[u8]) -> String {
+    match serde_json::from_slice::<serde_json::Value>(stdout) {
+        Ok(v) => format!(
+            "{}\n",
+            v["hookSpecificOutput"]["additionalContext"]
+                .as_str()
+                .unwrap()
+        ),
+        Err(_) => String::from_utf8_lossy(stdout).into_owned(),
+    }
+}
+
 #[test]
 fn the_first_chat_sets_the_folder_up_and_starts_with_a_brief() {
     let tmp = tempfile::tempdir().unwrap();
@@ -577,7 +607,7 @@ fn the_first_chat_sets_the_folder_up_and_starts_with_a_brief() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let text = session_text(&out.stdout);
     eprintln!("{text}");
     let mut lines = text.lines();
     assert!(
@@ -743,7 +773,7 @@ fn the_start_hook_prints_the_brief_the_sweep_stored() {
     let fresh = europenny_mcp::stored_brief_file(&stored.facts, &now_rfc3339()).unwrap();
     std::fs::write(&file, fresh).unwrap();
     let out = run(&["session", "mark", "--data", d], input.as_bytes(), None);
-    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    let text = session_text(&out.stdout);
     eprintln!("{text}");
     assert!(
         out.stderr.is_empty(),

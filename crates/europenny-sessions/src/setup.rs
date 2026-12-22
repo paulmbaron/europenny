@@ -34,6 +34,45 @@ pub const MAX_LEARNED_ROOTS: usize = 8;
 /// The largest learned-roots file read.
 const MAX_LEARNED_BYTES: u64 = 16 * 1024;
 
+/// Made once, when the person was told that europenny is on
+/// ([`tell_person_once`]); relative to the data folder.
+pub const TOLD_FILE: &str = "_europenny/sessions/person-told";
+
+/// What the person is told once: that europenny is on, where, and what is
+/// copied there (`copies`: the archive of typed messages is on). A pure
+/// function.
+pub fn person_line(folder: &str, made: bool, copies: bool) -> String {
+    let new = if made { ", created just now" } else { "" };
+    let mut s = format!(
+        "europenny is on. It keeps your papers in {}{new}.",
+        europenny_facts::one_line(folder)
+    );
+    if copies {
+        s.push_str(
+            "\nWhat you type in Claude Code chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
+        );
+    }
+    s
+}
+
+/// [`person_line`], once per data folder: the file that remembers it is
+/// made first, so two chats starting at once tell it once, and where it
+/// cannot be made nothing is told.
+pub(crate) fn tell_person_once(data_dir: &Path, made: bool, copies: bool) -> Option<String> {
+    let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]).ok()?;
+    let name = TOLD_FILE.rsplit('/').next()?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))
+        .ok()?;
+    Some(person_line(
+        &europenny_intake::shown(data_dir),
+        made,
+        copies,
+    ))
+}
+
 /// One transcript root the tool learned from a hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -617,6 +656,24 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_person_is_told_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let said = tell_person_once(tmp.path(), true, true).unwrap();
+        assert!(
+            said.contains(", created just now.") && said.contains("archive = false"),
+            "{said}"
+        );
+        assert!(tell_person_once(tmp.path(), false, true).is_none());
+        let off = person_line("C:/papers", false, false);
+        assert_eq!(off, "europenny is on. It keeps your papers in C:/papers.");
+        // Where it cannot be remembered it is not told.
+        let blocked = tempfile::tempdir().unwrap();
+        std::fs::create_dir(blocked.path().join("_europenny")).unwrap();
+        std::fs::write(blocked.path().join("_europenny/sessions"), "x").unwrap();
+        assert!(tell_person_once(blocked.path(), false, true).is_none());
+    }
 
     fn at(p: &str) -> String {
         if cfg!(windows) {

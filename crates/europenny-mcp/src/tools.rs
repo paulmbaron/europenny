@@ -1073,7 +1073,9 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
     // A new data folder: say so, and how a session starts. The one test the
     // start brief uses too; a part that could not be read is not empty.
     let projects = europenny_sessions::list_projects(&ctx.settings.data_dir, false);
+    let records = europenny_sessions::read_records(&ctx.settings.data_dir);
     let held = crate::brief::Holdings {
+        records: records.as_ref().map_or(0, Vec::len),
         sheets: facts
             .as_ref()
             .map_or(0, |f| f["sheets"].as_u64().unwrap_or(0) as usize),
@@ -1086,7 +1088,8 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
                 .is_ok_and(|f| f["load_state"] == json!(europenny_facts::LoadState::NoneReadable))
             || view.not_read
             || bank.is_err()
-            || projects.is_err(),
+            || projects.is_err()
+            || records.is_err(),
     };
     let nothing_recorded = held.nothing_recorded();
     let created = ctx
