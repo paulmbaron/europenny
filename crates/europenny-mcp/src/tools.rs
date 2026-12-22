@@ -15,6 +15,7 @@ use europenny_facts::{
     Closed, DeadlineRef, DeadlineReport, DueDeadline, FactBase, LoadState, Matter, Status,
     same_deadlines,
 };
+use europenny_sessions::Disk;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
@@ -23,8 +24,9 @@ use crate::answer::{self, Answer};
 use crate::card::{self, SeriesView};
 use crate::context::{Bank, BankState, Ctx, NO_BANK, ToolProfile, bank_date, display, parse_date};
 use crate::index::IndexDues;
-use crate::search::{IndexInput, fuse, query_words, search_groups, take_in_turn, wordings};
-use crate::sessions::{ChatSearch, WORK_HITS};
+use crate::items::{Shown, Sources};
+use crate::rank::{Asked, Kind};
+use crate::sessions::DISK;
 use crate::text::{money, one_line, short, timing};
 
 /// The `instructions` field of the initialize result.
@@ -2734,97 +2736,9 @@ fn counterparty(ctx: &Ctx<'_>, a: CounterpartyArgs) -> Result<String, String> {
 
 // ---------------------------------------------------------------- search
 
-/// Everything one wording found, group by group.
-struct Groups {
-    papers: [Vec<crate::search::Hit>; 3],
-    chats: crate::sessions::ChatSearch,
-}
-
-impl Groups {
-    fn total(&self) -> usize {
-        let c = &self.chats;
-        self.papers.iter().map(Vec::len).sum::<usize>()
-            + c.projects.len()
-            + c.work.len()
-            + c.decisions.len()
-            + c.chats.len()
-    }
-
-    /// The first line of each hit, the best of every group first.
-    fn lines(&self) -> Vec<String> {
-        let c = &self.chats;
-        let papers = self
-            .papers
-            .iter()
-            .map(|g| g.iter().map(|h| h.render_line()).collect());
-        let rest = [
-            c.projects.iter().map(|p| p.render_line()).collect(),
-            c.work.iter().map(|p| p.line()).collect(),
-            c.decisions.iter().map(|d| d.render_line()).collect(),
-            c.chats.iter().map(|c| c.render_line()).collect(),
-        ];
-        fuse(
-            papers.chain(rest).collect::<Vec<Vec<String>>>(),
-            String::clone,
-        )
-    }
-
-    /// The groups of several wordings as one.
-    fn fused(all: Vec<Groups>) -> Groups {
-        let mut papers: [Vec<Vec<crate::search::Hit>>; 3] = Default::default();
-        let (mut projects, mut work, mut decisions, mut chats) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for g in all {
-            for (to, from) in papers.iter_mut().zip(g.papers) {
-                to.push(from);
-            }
-            projects.push(g.chats.projects);
-            work.push(g.chats.work);
-            decisions.push(g.chats.decisions);
-            chats.push(g.chats.chats);
-        }
-        Groups {
-            papers: papers.map(|g| fuse(g, |h| format!("{:?} {}", h.sheet, h.name))),
-            chats: crate::sessions::ChatSearch {
-                projects: fuse(projects, |p| p.slug.clone()),
-                work: fuse(work, |w| w.path.clone()),
-                decisions: fuse(decisions, |d| d.id.clone()),
-                chats: fuse(chats, |c| format!("{} {}", c.session, c.position)),
-            },
-        }
-    }
-}
-
-/// Most items named as nearest.
-const NEAREST: usize = 5;
-
-/// What holds some of the words, by the most words first: a line and the
-/// words it holds. `one` finds the lines for one word.
-fn nearest(asked: &[String], one: impl Fn(&str) -> Vec<String>) -> Vec<(String, Vec<String>)> {
-    let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let words: BTreeSet<String> = asked.iter().flat_map(|q| query_words(q)).collect();
-    // A shorter word stands inside too many others.
-    for w in words.iter().filter(|w| w.chars().count() >= 3) {
-        // The same item may show another line for another word.
-        let head = |l: &str| l.split(": ").next().unwrap_or(l).to_string();
-        for l in one(w).into_iter().take(4 * NEAREST) {
-            match out.iter_mut().find(|(x, _)| head(x) == head(&l)) {
-                Some((_, held)) => held.push(w.clone()),
-                None => out.push((l, vec![w.clone()])),
-            }
-        }
-    }
-    out.sort_by_key(|(_, held)| std::cmp::Reverse(held.len()));
-    out.truncate(NEAREST);
-    out
-}
-
 fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
-    let asked = wordings(&a.query, &a.queries)?;
-    if asked.is_empty() {
-        return Err("query is empty".to_string());
-    }
+    let asked = Asked::of(Some(&a.query), &a.queries)?.ok_or("query is empty")?;
     let limit = a.limit.unwrap_or(8);
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(format!("limit must be 1 to {MAX_LIMIT}, got {limit}"));
@@ -2840,27 +2754,14 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let txns = bank.as_ref().map_or(&[][..], |b| b.txns());
     // An unreadable index leaves the search to sheets and bookings, and says so.
     let index_note = view.not_read.then(|| view.notes.join("; "));
-    let mark = |e: &europenny_facts::Entry| view.mark(e);
-    let index = (!view.not_read).then_some(IndexInput {
-        index: &view.index,
-        mark: &mark,
-    });
     let chats = crate::sessions::ChatData::load(ctx);
-    let find = |q: &str| Groups {
-        papers: search_groups(&fb, fb.states(), txns, index.as_ref(), &query_words(q)),
-        chats: chats.find(ctx, q),
+    let src = Sources {
+        facts: Some(&fb),
+        index: (!view.not_read).then_some(&view),
+        txns,
+        ..chats.sources(ctx)
     };
-    let found = Groups::fused(asked.iter().map(|q| find(q)).collect());
-    let total = found.total();
-    let one_word = asked.iter().all(|q| query_words(q).len() == 1);
-    let near = if total >= NEAREST || one_word {
-        Vec::new()
-    } else {
-        let mut near = nearest(&asked, |w| find(w).lines());
-        let known = found.lines();
-        near.retain(|(l, _)| !known.contains(l));
-        near
-    };
+    let found = crate::items::answer(&src, &asked, limit, &mut Disk::new(DISK));
     // Every search says what it did not look at, and where the bank data ends.
     let mut not_looked_at = crate::index::not_looked_at(ctx, &view, None);
     let uncovered = !not_looked_at.is_empty();
@@ -2888,25 +2789,18 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     // What the chats could not cover does not change which of the four
     // answers an empty search gives.
     not_looked_at.extend(chats.missing.iter().cloned());
-    if found.chats.work.is_empty() {
+    let worked_on = |h: &Shown| matches!(h.kind, Kind::File | Kind::Repo | Kind::Folder);
+    if !found.hits.iter().any(worked_on) {
         not_looked_at.splice(0..0, chats.not_swept());
     }
-    let papers = found.papers.iter().map(Vec::len).sum::<usize>();
-    let hits = take_in_turn(found.papers, limit);
-    let ChatSearch {
-        decisions,
-        chats: messages,
-        projects,
-        work,
-    } = found.chats;
-    let verdict = if total == 0 {
+    let verdict = if found.total == 0 {
         answer::empty_answer(
             behind.sheets + behind.entries == 0 && txns.is_empty(),
             false,
             &behind,
             uncovered,
         )
-    } else if papers == total && hits.iter().all(|h| h.unknown) {
+    } else if found.hits.iter().all(Shown::unknown) {
         Answer::Unknown
     } else {
         Answer::Found
@@ -2921,24 +2815,12 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
         unknown: &[],
     };
     if format == Format::Json {
-        let near: Vec<Value> = near
-            .iter()
-            .map(|(l, held)| json!({"item": l, "holds": held}))
-            .collect();
         return to_json(&json!({
-            "queries": asked,
+            "queries": asked.given,
             "answer": verdict,
-            "total": total,
-            "hits": hits,
-            "projects": projects.iter().take(limit).collect::<Vec<_>>(),
-            "projects_total": projects.len(),
-            "work": work.iter().take(WORK_HITS).collect::<Vec<_>>(),
-            "work_total": work.len(),
-            "decisions": decisions.iter().take(limit).collect::<Vec<_>>(),
-            "decisions_total": decisions.len(),
-            "chats": messages.iter().take(limit.min(CHAT_HITS)).collect::<Vec<_>>(),
-            "chats_total": messages.len(),
-            "nearest": near,
+            "total": found.total,
+            "hits": found.hits,
+            "nearest": found.nearest,
             "bank": bank_note,
             "index": index_note,
             "not_looked_at": not_looked_at,
@@ -2946,17 +2828,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             "scope": scope.render(),
         }));
     }
-    let shown_chats = messages.len().min(limit.min(CHAT_HITS));
-    let shown = hits.len()
-        + decisions.len().min(limit)
-        + shown_chats
-        + projects.len().min(limit)
-        + work.len().min(WORK_HITS);
-    let quoted: Vec<String> = asked.iter().map(|q| format!("{q:?}")).collect();
-    let mut s = format!("{} for {}", plural(total, "hit", "hits"), quoted.join(", "));
-    if total > shown {
-        let _ = write!(s, ", showing {shown}");
-    }
+    let mut s = found.head(&asked);
     if verdict != Answer::Found {
         let _ = write!(s, ": {}", verdict.explained());
     }
@@ -2967,68 +2839,10 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
         let _ = write!(s, " (index not searched: {})", short(&n, 200));
     }
     s.push('\n');
-    for h in &hits {
-        let _ = writeln!(s, "{}", h.render_line());
-    }
-    for p in projects.iter().take(limit) {
-        let _ = writeln!(s, "{}", p.render_line());
-    }
-    if !work.is_empty() {
-        let _ = writeln!(
-            s,
-            "worked on in chats ({}{}):",
-            plural(work.len(), "place", "places"),
-            if work.len() > WORK_HITS {
-                "; recent_work lists them all"
-            } else {
-                ""
-            }
-        );
-        let shown = &work[..work.len().min(WORK_HITS)];
-        s.push_str(&europenny_sessions::render_places(shown));
-    }
-    if !decisions.is_empty() {
-        let _ = writeln!(
-            s,
-            "recorded decisions ({}; current, proposals marked):",
-            plural(decisions.len(), "match", "matches")
-        );
-        for d in decisions.iter().take(limit) {
-            let _ = writeln!(s, "{}", d.render_line());
-        }
-        if decisions.len() > limit {
-            let _ = writeln!(s, "  ... {} more; raise limit", decisions.len() - limit);
-        }
-    }
-    if !messages.is_empty() {
-        let _ = writeln!(
-            s,
-            "from chats, the person's own words, not a checked fact ({}):",
-            plural(messages.len(), "message", "messages")
-        );
-        for c in messages.iter().take(shown_chats) {
-            let _ = writeln!(s, "{}", c.render_line());
-        }
-        if messages.len() > shown_chats {
-            let _ = writeln!(
-                s,
-                "  ... {} more; narrow with a longer query, or read one with session_digest",
-                messages.len() - shown_chats
-            );
-        }
-    }
-    if !near.is_empty() {
-        let _ = writeln!(s, "nearest, holding only some of the words:");
-        for (l, held) in &near {
-            let _ = writeln!(s, "{l} (holds: {})", held.join(", "));
-        }
-    }
+    s.push_str(&found.render());
     let _ = writeln!(s, "{}", scope.render_short(&not_looked_at));
     Ok(s)
 }
-
-/// Most chat messages a search shows.
-const CHAT_HITS: usize = 5;
 
 // ---------------------------------------------------------------- finding_state
 

@@ -16,7 +16,7 @@ pub const DISK_TIME: Duration = Duration::from_secs(1);
 
 /// How two paths are told to be one: without case where the path has a
 /// drive letter.
-pub(crate) fn key_of(p: &str) -> String {
+pub fn key_of(p: &str) -> String {
     if p.as_bytes().get(1) == Some(&b':') {
         p.to_lowercase()
     } else {
@@ -25,7 +25,7 @@ pub(crate) fn key_of(p: &str) -> String {
 }
 
 /// The folder of a normal path.
-pub(crate) fn parent(p: &str) -> Option<&str> {
+pub fn parent(p: &str) -> Option<&str> {
     let i = p.rfind('/')?;
     let root = i == 0 || (i == 2 && p.as_bytes()[1] == b':');
     let up = if root { &p[..=i] } else { &p[..i] };
@@ -37,7 +37,7 @@ pub(crate) fn parent(p: &str) -> Option<&str> {
 type Ask = fn(&str) -> Option<bool>;
 
 /// The questions of one answer, each asked once.
-pub(crate) struct Disk {
+pub struct Disk {
     until: Instant,
     /// The thread that asks: where questions go and answers come from. None
     /// after one that took too long, which is left behind.
@@ -49,7 +49,7 @@ pub(crate) struct Disk {
 }
 
 impl Disk {
-    pub(crate) fn new(time: Duration) -> Disk {
+    pub fn new(time: Duration) -> Disk {
         Disk::with(time, |p| {
             std::fs::symlink_metadata(p).ok().map(|m| m.is_file())
         })
@@ -94,7 +94,7 @@ impl Disk {
     }
 
     /// Whether a path is there; `None` when it was not asked.
-    pub(crate) fn exists(&mut self, p: &str) -> Option<bool> {
+    pub fn exists(&mut self, p: &str) -> Option<bool> {
         if let Some(x) = self.there.get(&key_of(p)) {
             return Some(*x);
         }
@@ -106,7 +106,7 @@ impl Disk {
     /// The nearest folder from `path` up that holds `.git`, and whether that
     /// is a file: a worktree of a repository elsewhere. The file is not
     /// read, so where it points is never asked.
-    pub(crate) fn repo_of(&mut self, path: &str) -> Option<(String, bool)> {
+    pub fn repo_of(&mut self, path: &str) -> Option<(String, bool)> {
         let mut at = Some(path);
         while let Some(p) = at {
             let git = match self.git.get(&key_of(p)) {

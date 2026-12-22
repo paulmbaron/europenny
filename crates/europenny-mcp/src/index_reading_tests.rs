@@ -268,11 +268,11 @@ fn files_and_the_report_only_todo_serve_a_read_only_server() {
 fn search_finds_entries_and_names_their_origin() {
     let e = indexed("640.00", "lease-4711");
     let text = call(&e, "search", json!({"query": "odometer"}));
-    // The hits, group by group (sheets, bank, index), then the scope line
-    // that ends every search.
+    // One list, the best first: the entry holds the word as a fact, the
+    // sheet in a deadline. Then the scope line that ends every search.
     assert!(
         text.starts_with(
-            "2 hits for \"odometer\"\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nscope: "
+            "2 hits for \"odometer\"\nindex auto/CAR-LEDGER.md [lease-4711]: odometer = 23400 km [user] (where: Mileage)\nsheet [lease-4711] 2026-03-20-beispiel-leasing-bestaetigung: 2026-12-18 Mileage declaration due - Send odometer photo\nscope: "
         ),
         "{text}"
     );
@@ -291,8 +291,7 @@ fn search_finds_entries_and_names_their_origin() {
         json!({"query": "640", "format": "json"}),
     ))
     .unwrap();
-    assert_eq!(v["hits"][0]["origin"], "index");
-    assert_eq!(v["hits"][0]["kind"], "file");
+    assert_eq!(v["hits"][0]["kind"], "index");
     assert_eq!(v["hits"][0]["current"], false);
     // The same value as the sheet ranks below the sheet hits on a tie and
     // says so; sheet and bank hits name their origin.
@@ -304,7 +303,7 @@ fn search_finds_entries_and_names_their_origin() {
     ))
     .unwrap();
     let hits = v["hits"].as_array().unwrap();
-    let index_hit = hits.iter().find(|h| h["origin"] == "index").unwrap();
+    let index_hit = hits.iter().find(|h| h["kind"] == "index").unwrap();
     assert!(
         index_hit["snippet"]
             .as_str()
@@ -312,7 +311,7 @@ fn search_finds_entries_and_names_their_origin() {
             .ends_with("(same value as 2026-03-20-beispiel-leasing-bestaetigung)"),
         "{index_hit}"
     );
-    assert!(hits.iter().any(|h| h["origin"] == "sheet"));
+    assert!(hits.iter().any(|h| h["kind"] == "sheet"));
     let v: Value = serde_json::from_str(&call(
         &same,
         "search",
@@ -324,7 +323,7 @@ fn search_finds_entries_and_names_their_origin() {
             .as_array()
             .unwrap()
             .iter()
-            .any(|h| h["origin"] == "bank")
+            .any(|h| h["kind"] == "payee")
     );
     // A stale entry is not current and says so.
     edit_ledger(&e);

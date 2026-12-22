@@ -587,7 +587,10 @@ impl Household {
             "pointer",
         );
         h.file(
-            "data/vertraege/akten/2025-09-20-beispiel-studio.md",
+            &format!(
+                "data/vertraege/{}/2025-09-20-beispiel-studio.md",
+                h.settings.sheets_dir
+            ),
             "---\nid: 2025-09-20-beispiel-studio\ntitle: Gym membership\nvault: vertraege\ntype: contract\nsubject: gym-beispiel\ncounterparty: Beispiel Studio GmbH\ndoc_date: 2025-09-20\nsource: mail:synthetic\nread: {extent: full, deadlines: checked}\nstatus: open\nreviewed: true\nfacts:\n  - {key: monthly_fee, value: 49.90, unit: EUR, level: document}\n---\nMitgliedschaft mit Kurszugang.\n",
         );
         for r in [
@@ -867,7 +870,7 @@ fn the_right_item_comes_first_or_among_the_first_five() {
     eprintln!("{report}");
     // A floor, a little under what was measured: 33 and 39 of 52.
     let five = |name: &str| score[name].1;
-    assert!(five("search, first query") >= 31, "{report}");
-    assert!(five("search, two wordings") >= 37, "{report}");
+    assert!(five("search, first query") >= 37, "{report}");
+    assert!(five("search, two wordings") >= 41, "{report}");
     assert!(score.values().all(|s| s.2 == 0), "{report}");
 }

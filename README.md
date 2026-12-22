@@ -6,7 +6,7 @@ A local MCP server and CLI in Rust, with no network access and no model inside. 
 
 - **A personal record.** Contracts and letters as plain markdown fact sheets, each fact with its source and how firm it is; bank bookings in a local SQLite store; an index of the person's other files.
 - **Memory across chats.** Every Claude Code chat registers itself. What the person decides is recorded with their own sentence as proof, a later statement replaces the earlier one, and each new chat starts with a brief of what the record holds.
-- **A way to dig deeper.** A card per contract, an area's decisions with their history, and one search over sheets, bookings, decisions and the person's own typed words.
+- **A way to dig deeper.** A card per contract, an area's decisions with their history, and one search over sheets, bookings, decisions, projects, the files the chats worked on and the person's own typed words: each thing once, in one ranking.
 - **Checks.** A draft is checked against the person's other documents and the bank, bound to the hashed originals and filed all or nothing. The tool answers "not covered" instead of "nothing found" when it cannot see.
 
 Not built yet: the page that distils the record into the person's current self, goals and history (`docs/PERSONA.md`). What has been shown and what has not: "What it does not prove" below.

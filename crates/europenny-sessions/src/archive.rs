@@ -1542,6 +1542,9 @@ pub struct ChatMessage {
     /// The person's own words, whitespace collapsed; empty when the message
     /// held none (an image, a paste).
     pub text: String,
+    /// `text` folded, to look words up in.
+    #[serde(skip)]
+    pub folded: String,
     /// When its turn ended, as far as read.
     pub until: Option<String>,
     pub files: Vec<String>,
@@ -1608,10 +1611,12 @@ impl ChatMessage {
                 _ => {}
             }
         }
+        let text = m.own_text();
         ChatMessage {
             session: session.to_string(),
             position: m.position,
-            text: m.own_text(),
+            folded: folded(&text),
+            text,
             time: m.time,
             until: m.until,
             files: m.files,
@@ -1673,35 +1678,16 @@ pub(crate) struct ArchivedChat {
     pub session: String,
     pub messages: Vec<ChatMessage>,
     pub end: Option<ArchiveEnd>,
-    /// Each path and link the turns name as it is kept, and folded with the
-    /// titles it was published under, to look words up in.
-    pub paths: Vec<(String, String)>,
     pub sums: Sums,
 }
 
 impl ArchivedChat {
     fn new(session: &str, messages: Vec<ChatMessage>, end: Option<ArchiveEnd>) -> ArchivedChat {
-        let mut seen = HashSet::new();
-        let mut paths = Vec::new();
-        for (p, title, _) in messages.iter().flat_map(ChatMessage::touched) {
-            if seen.insert((p, title)) {
-                let mut text = folded(p);
-                if text.contains('\\') {
-                    text = text.replace('\\', "/");
-                }
-                if let Some(t) = title {
-                    text.push(' ');
-                    text.push_str(&folded(t));
-                }
-                paths.push((p.to_string(), text));
-            }
-        }
         ArchivedChat {
             session: session.to_string(),
             sums: Sums::of(&messages),
             messages,
             end,
-            paths,
         }
     }
 }

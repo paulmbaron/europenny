@@ -124,6 +124,7 @@ impl IndexCache {
 pub struct Facts {
     base: FactBase,
     states: OnceLock<crate::search::FactStates>,
+    texts: OnceLock<Vec<String>>,
 }
 
 /// The sheets as read, and with the deadlines closed that were settled when
@@ -139,9 +140,20 @@ struct KeptFacts {
 type Settled = Vec<(europenny_facts::DeadlineRef, String)>;
 
 impl Facts {
-    fn of(base: FactBase) -> Arc<Facts> {
-        let states = OnceLock::new();
-        Arc::new(Facts { base, states })
+    pub(crate) fn of(base: FactBase) -> Arc<Facts> {
+        Arc::new(Facts {
+            base,
+            states: OnceLock::new(),
+            texts: OnceLock::new(),
+        })
+    }
+
+    /// Everything searched of each sheet, folded.
+    pub(crate) fn texts(&self) -> &[String] {
+        self.texts.get_or_init(|| {
+            let text = |s| crate::search::sheet_text(s, self.states());
+            self.base.sheets().iter().map(text).collect()
+        })
     }
 
     /// Which values are current, and why the others are not.

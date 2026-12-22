@@ -15,7 +15,7 @@ Every tool that can come back empty distinguishes:
 | not read | The source exists, and its record says the relevant part was not read |
 | unknown | Stored as `unknown`: someone looked and could not tell |
 
-A list or search result ends with a scope line: what was searched, what was out of scope, how much more exists. An empty result is never bare. `search` also names there what its chat groups could not cover: chats not archived, sessions unread or with unread parts, sessions gone before read, sessions not archived yet. These lines do not change which of the four answers an empty search gives: the papers and the bank decide it.
+A list or search result ends with a scope line: what was searched, what was out of scope, how much more exists. An empty result is never bare. `search` also names there what it could not cover of the chats: chats not archived, sessions unread or with unread parts, sessions gone before read, sessions not archived yet. These lines do not change which of the four answers an empty search gives: the papers and the bank decide it.
 
 ### Precedence
 When several answers apply to an empty result, the first that applies is given, on every surface (`search`, `deadlines`, the subject card, the overview, the digest):
