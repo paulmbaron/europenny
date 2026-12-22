@@ -516,6 +516,52 @@ fn the_coverage_fingerprint_is_cheap_and_moves_with_the_files() {
     assert_ne!(coverage_fingerprint(&cfg).unwrap(), b);
 }
 
+/// The fingerprint looks where the walk looks, and nowhere else: not into
+/// hidden or excluded folders, nor into a folder in no root, except its
+/// sheets, which name filed originals.
+#[test]
+fn the_coverage_fingerprint_skips_what_the_index_never_enters() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let put = |rel: &str| {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, rel).unwrap();
+    };
+    put("_europenny/europenny.toml");
+    std::fs::write(
+        root.join("_europenny/europenny.toml"),
+        "[index]\nroots = [\"auto\"]\nexclude = [\"auto/build\"]\n",
+    )
+    .unwrap();
+    for rel in [
+        ".git/objects/a",
+        "auto/.cache/a",
+        "auto/build/x/a",
+        "elsewhere/x/a",
+        "elsewhere/akten/a.md",
+        "auto/papers/a",
+    ] {
+        put(rel);
+    }
+    let cfg = cfg(root);
+    let mut last = coverage_fingerprint(&cfg).unwrap();
+    for (rel, seen) in [
+        (".git/objects/b", false),
+        ("auto/.cache/b", false),
+        ("auto/build/x/b", false),
+        ("elsewhere/x/b", false),
+        ("elsewhere/akten/b.md", true),
+        ("auto/papers/b", true),
+        ("top.pdf", true),
+    ] {
+        put(rel);
+        let now = coverage_fingerprint(&cfg).unwrap();
+        assert_eq!(now != last, seen, "{rel}");
+        last = now;
+    }
+}
+
 /// Every refused draft leaves the folder exactly as it was.
 #[test]
 fn refusals_change_nothing() {

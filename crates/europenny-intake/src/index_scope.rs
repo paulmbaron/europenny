@@ -1585,10 +1585,13 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
 
 /// A cheap fingerprint of what a report-only `index todo` looks at: the
 /// index (its own fingerprint), the index settings, the open items file,
-/// and every name below the other top-level folders of the data folder
-/// with its size and modification time. No file is read and no link is
-/// followed, so it costs one listing of the folders. Equal fingerprints
-/// mean the report-only coverage has not changed.
+/// every name at the top, and every name the walk of the roots can reach,
+/// with its size and modification time; of a folder in no root only the
+/// sheets folder, whose sheets name the filed originals. What the walk
+/// never enters (names starting with `.`, excluded folders) is not listed:
+/// a `.git` can hold more files than all roots. No file is read and no link
+/// is followed. Equal fingerprints mean the report-only coverage has not
+/// changed.
 pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
     fn stamp(p: &Path, rel: &str, out: &mut String) -> Option<std::fs::Metadata> {
         let m = std::fs::symlink_metadata(p).ok()?;
@@ -1605,7 +1608,7 @@ pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
         );
         Some(m)
     }
-    fn walk(dir: &Path, rel: &str, depth: usize, out: &mut String) {
+    fn walk(scope: &IndexScope, dir: &Path, rel: &str, depth: usize, out: &mut String) {
         let Ok(read) = std::fs::read_dir(dir) else {
             let _ = writeln!(out, "{rel}\tunreadable");
             return;
@@ -1616,16 +1619,24 @@ pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
             .collect();
         items.sort();
         for (name, path) in items {
-            if depth == 0 && name == "_europenny" {
+            if name.starts_with('.') || (depth == 0 && name == "_europenny") {
                 continue;
             }
             let r = format!("{rel}/{name}");
-            if let Some(m) = stamp(&path, &r, out)
-                && m.is_dir()
-                && !m.file_type().is_symlink()
-                && depth <= MAX_FOLDER_DEPTH
-            {
-                walk(&path, &r, depth + 1, out);
+            let Some(m) = stamp(&path, &r, out) else {
+                continue;
+            };
+            if !m.is_dir() || m.file_type().is_symlink() || depth > MAX_FOLDER_DEPTH {
+                continue;
+            }
+            let here = &r[1..];
+            if depth == 0 && !scope.roots.iter().any(|x| x.eq_ignore_ascii_case(&name)) {
+                let sheets = path.join(&scope.sheets_dir);
+                if sheets.is_dir() && !crate::safety::is_link(&sheets) {
+                    walk(scope, &sheets, &format!("{r}/{}", scope.sheets_dir), 2, out);
+                }
+            } else if !in_own_folder(here) && scope.excluded_by(here).is_none() {
+                walk(scope, &path, &r, depth + 1, out);
             }
         }
     }
@@ -1635,7 +1646,7 @@ pub fn coverage_fingerprint(cfg: &IntakeConfig) -> Result<String, IntakeError> {
     for rel in [CONFIG_FILE, OPEN_ITEMS] {
         stamp(&abs_of(root, rel), rel, &mut out);
     }
-    walk(root, "", 0, &mut out);
+    walk(&IndexScope::load(cfg)?, root, "", 0, &mut out);
     Ok(sha256_hex(out.as_bytes()))
 }
 
