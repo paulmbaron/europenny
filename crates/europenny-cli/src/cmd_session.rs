@@ -15,7 +15,8 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
-    MAX_HOOK_INPUT, RUN_ENV, forget, mark_start, now_text, start_refusal, sweep_with,
+    MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text, start_refusal,
+    sweep_with,
 };
 use serde_json::{Map, Value, json};
 
@@ -208,11 +209,6 @@ fn forget_refusal(session_run: bool) -> Option<String> {
     session_run.then(|| format!(
         "refused: {RUN_ENV} is set, which marks an unattended reading run; only the person deletes a session's archive, from their own shell"
     ))
-}
-
-/// True when a reading run set [`RUN_ENV`].
-fn in_reading_run() -> bool {
-    std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
 }
 
 /// The data folder of `session mark`'s arguments, which are exactly
@@ -434,18 +430,18 @@ fn exec(cli: Cli) -> Result<i32> {
             // Every sweep that writes also stores the start brief for the
             // next chats, before it archives: a sweep cut off by the hook's
             // timeout while archiving has refreshed it. A failure there
-            // never fails the sweep.
-            let brief_settings = settings(&common);
+            // never fails the sweep. The settings are read after the sweep has set the
+            // data folder up: a new one gets its folder names there.
             let mut stored: Option<Result<(), String>> = None;
             let rep = sweep_with(&common.data, &now, dry_run, &mut || {
                 if !dry_run {
-                    stored = Some(refresh_brief(&brief_settings, &now));
+                    stored = Some(refresh_brief(&settings(&common), &now));
                 }
             });
             let stored = match stored {
                 Some(s) => s,
                 None if dry_run => Ok(()),
-                None => refresh_brief(&brief_settings, &now),
+                None => refresh_brief(&settings(&common), &now),
             };
             if quiet {
                 return Ok(0);

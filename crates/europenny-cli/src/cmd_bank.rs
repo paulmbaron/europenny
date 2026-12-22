@@ -23,7 +23,7 @@ use europenny_mcp::{
     in_inbox, render_accepted, render_booking, render_dry_run, render_probe,
     render_statement_dry_run, render_status, render_written, reserved_path_problem,
 };
-use europenny_sessions::RUN_ENV;
+use europenny_sessions::{RUN_ENV, in_reading_run};
 use serde_json::{Value, json};
 
 /// Characters of a finding id shown in text output.
@@ -563,10 +563,6 @@ fn person_only_refusal(cmd: &Command, session_run: bool) -> Option<String> {
     ))
 }
 
-fn in_session_run() -> bool {
-    std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
-}
-
 /// A profile installed in `data` (by its name) or a TOML file.
 fn load_profile(spec: &str, data: Option<&Path>) -> Result<Profile> {
     if profile_name_problem(spec).is_none()
@@ -904,7 +900,7 @@ fn execute(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<
 }
 
 fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Result<i32> {
-    if let Some(r) = person_only_refusal(&cmd, in_session_run()) {
+    if let Some(r) = person_only_refusal(&cmd, in_reading_run()) {
         bail!(r);
     }
     match cmd {

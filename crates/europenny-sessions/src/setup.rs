@@ -34,17 +34,18 @@ pub const MAX_LEARNED_ROOTS: usize = 8;
 /// The largest learned-roots file read.
 const MAX_LEARNED_BYTES: u64 = 16 * 1024;
 
-/// Made once, when the person was told that europenny is on
-/// ([`tell_person_once`]); relative to the data folder.
-pub const TOLD_FILE: &str = "_europenny/sessions/person-told";
+/// There from the moment a new data folder was set up until the person was
+/// told that europenny is on ([`tell_person_once`]); relative to the data
+/// folder. A folder used before never has it.
+pub const TELL_FILE: &str = "_europenny/sessions/tell-person";
 
-/// What the person is told once: that europenny is on, where, and what is
-/// copied there (`copies`: the archive of typed messages is on). A pure
-/// function.
-pub fn person_line(folder: &str, made: bool, copies: bool) -> String {
+/// What the person is told once: that europenny is on, where, which folder
+/// is the inbox, and what is copied there (`copies`: the archive of typed
+/// messages is on). A pure function.
+pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> String {
     let new = if made { ", created just now" } else { "" };
     let mut s = format!(
-        "europenny is on. It keeps your papers in {}{new}.",
+        "europenny is on. It keeps your papers in {}{new}; what waits to be filed goes into its folder {inbox}.",
         europenny_facts::one_line(folder)
     );
     if copies {
@@ -55,19 +56,21 @@ pub fn person_line(folder: &str, made: bool, copies: bool) -> String {
     s
 }
 
-/// [`person_line`], once per data folder: the file that remembers it is
-/// made first, so two chats starting at once tell it once, and where it
-/// cannot be made nothing is told.
-pub(crate) fn tell_person_once(data_dir: &Path, made: bool, copies: bool) -> Option<String> {
+/// The path of [`TELL_FILE`], its folder checked.
+fn tell_path(data_dir: &Path) -> Option<std::path::PathBuf> {
     let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]).ok()?;
-    let name = TOLD_FILE.rsplit('/').next()?;
-    std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(dir.join(name))
-        .ok()?;
+    Some(dir.join(TELL_FILE.rsplit('/').next()?))
+}
+
+/// [`person_line`], once per data folder: whoever removes [`TELL_FILE`]
+/// tells it, so two chats starting at once tell it once, and where it
+/// cannot be removed nothing is told.
+pub(crate) fn tell_person_once(data_dir: &Path, made: bool, copies: bool) -> Option<String> {
+    let names = europenny_intake::Folders::of(data_dir, None, None).ok()?;
+    std::fs::remove_file(tell_path(data_dir)?).ok()?;
     Some(person_line(
         &europenny_intake::shown(data_dir),
+        &names.inbox,
         made,
         copies,
     ))
@@ -648,8 +651,15 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
         Err(e) => return Err(io_err(data_dir)(e)),
     };
     europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
-    europenny_intake::Folders::set_up_new(data_dir)
+    let new = europenny_intake::Folders::set_up_new(data_dir)
         .map_err(|e| SessionError::refused(e.to_string()))?;
+    if new && let Some(p) = tell_path(data_dir) {
+        // Without it the person is not told; nothing else depends on it.
+        let _ = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(p);
+    }
     Ok(made)
 }
 
@@ -657,22 +667,67 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
 mod tests {
     use super::*;
 
+    /// Told at the first registered start on a folder set up as new, also
+    /// when the sweep came first; never on a folder used before.
+    #[test]
+    fn who_is_told_and_who_is_not() {
+        let tmp = tempfile::tempdir().unwrap();
+        let chat = tmp.path().join("projects/p/s1.jsonl");
+        std::fs::create_dir_all(chat.parent().unwrap()).unwrap();
+        std::fs::write(&chat, "x").unwrap();
+        let now = "2026-12-22T08:00:00.000Z";
+        let start = |data: &Path| {
+            let input = serde_json::json!({"session_id": "s1", "transcript_path": chat, "hook_event_name": "SessionStart"});
+            crate::queue::mark_start(data, input.to_string().as_bytes(), now, false)
+                .unwrap()
+                .person
+        };
+        let folder = |n: &str, file: &str| {
+            let d = tmp.path().join(n);
+            let f = d.join(file);
+            std::fs::create_dir_all(f.parent().unwrap()).unwrap();
+            std::fs::write(f, "").unwrap();
+            d
+        };
+        for (n, used) in [
+            ("queue", "_europenny/sessions/queue.jsonl"),
+            ("decisions", "_europenny/decisions.md"),
+            ("sheets", "auto/akten/a.md"),
+        ] {
+            assert_eq!(start(&folder(n, used)), None, "{n}");
+        }
+        let fresh = tmp.path().join("fresh");
+        let said = start(&fresh).unwrap();
+        assert!(said.contains("its folder inbox"), "{said}");
+        assert_eq!(start(&fresh), None);
+        // The person's own inbox is left alone, and the name in use said.
+        let own = folder("own", "inbox/todo.txt");
+        let said = start(&own).unwrap();
+        assert!(said.contains("its folder europenny-inbox"), "{said}");
+        // The sweep that runs beside the first start may come first.
+        let swept = tmp.path().join("swept");
+        crate::queue::sweep(&swept, now, false).unwrap();
+        assert!(start(&swept).is_some());
+    }
+
     #[test]
     fn the_person_is_told_once() {
         let tmp = tempfile::tempdir().unwrap();
+        let used = tempfile::tempdir().unwrap();
+        assert!(tell_person_once(used.path(), true, true).is_none());
+        ensure_data_dir(tmp.path()).unwrap();
         let said = tell_person_once(tmp.path(), true, true).unwrap();
         assert!(
-            said.contains(", created just now.") && said.contains("archive = false"),
+            said.contains(", created just now;") && said.contains("archive = false"),
             "{said}"
         );
+        ensure_data_dir(tmp.path()).unwrap();
         assert!(tell_person_once(tmp.path(), false, true).is_none());
-        let off = person_line("C:/papers", false, false);
-        assert_eq!(off, "europenny is on. It keeps your papers in C:/papers.");
-        // Where it cannot be remembered it is not told.
-        let blocked = tempfile::tempdir().unwrap();
-        std::fs::create_dir(blocked.path().join("_europenny")).unwrap();
-        std::fs::write(blocked.path().join("_europenny/sessions"), "x").unwrap();
-        assert!(tell_person_once(blocked.path(), false, true).is_none());
+        let off = person_line("C:/papers", "inbox", false, false);
+        assert_eq!(
+            off,
+            "europenny is on. It keeps your papers in C:/papers; what waits to be filed goes into its folder inbox."
+        );
     }
 
     fn at(p: &str) -> String {

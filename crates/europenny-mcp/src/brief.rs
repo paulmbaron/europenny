@@ -255,7 +255,8 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         lines.push("europenny holds: noted decisions, no papers yet.".to_string());
     }
     let mut behind = Vec::new();
-    if f.unread_chats > 0 {
+    // Unread chats of a person who records nothing are no matter.
+    if f.unread_chats > 0 && !f.is_empty() {
         let since = f
             .unread_since
             .as_deref()
@@ -277,8 +278,7 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
     if let Some(end) = &f.bank_ends {
         behind.push(format!("bank data ends {end}"));
     }
-    // Unread chats of a person who records nothing are no matter.
-    if !behind.is_empty() && !f.is_empty() {
+    if !behind.is_empty() {
         lines.push(format!("Behind: {}.", behind.join("; ")));
     }
     if !f.is_empty() {
@@ -682,6 +682,15 @@ mod tests {
         };
         // Unread chats alone are not raised: nothing was ever recorded.
         assert_eq!(render_brief(&chats_only), NOTHING_RECORDED);
+        // A chat that could not be registered is said all the same.
+        let refused = BriefFacts {
+            refused_chats: 1,
+            ..chats_only.clone()
+        };
+        assert_eq!(
+            render_brief(&refused),
+            format!("{NOTHING_RECORDED}\nBehind: 1 chat not registered (session_queue).")
+        );
         let decided = BriefFacts {
             held: Holdings {
                 records: 1,

@@ -27,6 +27,11 @@ const SPOOL_DIR: &str = "spool";
 /// The environment variable a reading run sets: `session mark` and
 /// `session sweep` then do nothing.
 pub const RUN_ENV: &str = "EUROPENNY_SESSION_RUN";
+
+/// True when a reading run set [`RUN_ENV`]: nobody is there to ask.
+pub fn in_reading_run() -> bool {
+    std::env::var_os(RUN_ENV).is_some_and(|v| !v.is_empty())
+}
 /// The most bytes of hook input `mark` reads.
 pub const MAX_HOOK_INPUT: usize = 64 * 1024;
 /// The most bytes the sweep reads of one new transcript to decide whether
@@ -376,7 +381,7 @@ pub struct MarkStart {
     /// True when the data folder was made by this call.
     pub made: bool,
     /// What the person is told, at the first registered start of a chat on
-    /// this data folder and never again.
+    /// a data folder set up as new and never again.
     pub person: Option<String>,
 }
 
