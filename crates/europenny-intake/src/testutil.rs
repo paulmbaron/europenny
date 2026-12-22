@@ -59,6 +59,12 @@ pub fn tempdir() -> tempfile::TempDir {
     tempfile::tempdir_in(base).unwrap()
 }
 
+/// Mark `root` as a data folder europenny is in use in: only such a one is
+/// written into.
+pub fn used(root: &Path) {
+    std::fs::create_dir_all(root.join("_europenny/index")).unwrap();
+}
+
 /// A temp copy of `fixtures/data` with `fixtures/intake/eingang` as its inbox.
 pub fn data_copy() -> tempfile::TempDir {
     let tmp = tempdir();

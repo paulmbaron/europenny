@@ -423,7 +423,12 @@ pub fn list_inbox(cfg: &IntakeConfig, base: &FactBase) -> Result<InboxListing, I
             continue;
         }
         let ft = e.file_type().map_err(io_err(&path))?;
-        if ft.is_symlink() {
+        if crate::safety::is_own_folder_name(&name) {
+            listing.notes.push(format!(
+                "{} is not read: it is the own folder of a europenny",
+                rel(&[&name])
+            ));
+        } else if ft.is_symlink() {
             listing
                 .notes
                 .push(format!("{} is a link and is not read", rel(&[&name])));

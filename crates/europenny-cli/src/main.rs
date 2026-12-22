@@ -10,6 +10,17 @@ mod cmd_session;
 #[cfg(test)]
 mod plugin_tests;
 
+/// Before a command writes into the data folder: a new one gets its folder
+/// names first, as at the start of a chat. Otherwise what the command writes
+/// would look like earlier use, and the person's own `Eingang` like the
+/// inbox of that time. The first chat still tells the person.
+fn set_up(data: &std::path::Path) -> anyhow::Result<()> {
+    if data.is_dir() {
+        europenny_sessions::ensure_data_dir(data)?;
+    }
+    Ok(())
+}
+
 /// A command: its name, its line from the command's own help (the
 /// top-level help) and what runs it.
 type Command = (&'static str, &'static str, fn(&[String]) -> i32);

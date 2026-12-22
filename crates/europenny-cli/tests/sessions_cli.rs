@@ -52,7 +52,8 @@ fn world() -> World {
         typed("Wir behalten den Stellplatz.", "2026-12-10T09:00:00Z"),
     )
     .unwrap();
-    std::fs::create_dir_all(data.join("_europenny")).unwrap();
+    // A folder europenny is in use in: settings alone are no earlier use.
+    std::fs::create_dir_all(data.join("_europenny/index")).unwrap();
     std::fs::write(
         data.join("_europenny/europenny.toml"),
         format!(
@@ -935,4 +936,57 @@ fn withheld_context_is_listed_and_removed_from_the_command_line() {
     assert_eq!(v["affected"], serde_json::json!([id]));
     let left = std::fs::read_to_string(&path).unwrap();
     assert!(!left.contains("Falke") && left.contains("Wir ziehen aus."));
+}
+
+/// A new folder that cannot be set up (its settings are damaged): the hook
+/// says it in its first line and does not fail, every writing command
+/// refuses with the reason, and nothing is written.
+#[test]
+fn nothing_is_written_into_a_folder_that_cannot_be_set_up() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(data.join("_europenny")).unwrap();
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/doc.jpg"), "MINE").unwrap();
+    std::fs::write(data.join("_europenny/europenny.toml"), "[sessions\n").unwrap();
+    let d = data.to_str().unwrap();
+    let transcript = tmp.path().join("projects/p/s1.jsonl");
+    std::fs::create_dir_all(transcript.parent().unwrap()).unwrap();
+    std::fs::write(&transcript, typed("Hallo.", "2026-12-10T09:00:00Z")).unwrap();
+    for event in ["SessionStart", "SessionEnd"] {
+        let hook = serde_json::json!({"session_id": "s1", "hook_event_name": event,
+            "source": "startup", "transcript_path": transcript, "cwd": d});
+        let o = run(
+            &["session", "mark", "--data", d],
+            hook.to_string().as_bytes(),
+            None,
+        );
+        assert_eq!(o.status.code(), Some(0));
+        let said = if event == "SessionStart" {
+            o.stdout
+        } else {
+            o.stderr
+        };
+        let said = String::from_utf8_lossy(&said).into_owned();
+        let first = said.lines().next().unwrap_or_default();
+        assert!(
+            first.contains("europenny.toml is damaged"),
+            "{event}: {said}"
+        );
+    }
+    for args in [
+        vec!["intake", "recover", "--data", d],
+        vec!["intake", "note", "Eingang/doc.jpg", "x", "--data", d],
+        vec!["session", "sweep", "--data", d],
+    ] {
+        let o = run(&args, b"", None);
+        let e = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_ne!(o.status.code(), Some(0), "{args:?}: {e}");
+        assert!(e.contains("europenny.toml is damaged"), "{args:?}: {e}");
+    }
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), 2);
+    assert_eq!(
+        std::fs::read_dir(data.join("_europenny")).unwrap().count(),
+        1
+    );
 }

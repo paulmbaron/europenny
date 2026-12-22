@@ -24,7 +24,7 @@ use crate::drop::{
 };
 use crate::inbox::FileKind;
 use crate::index_scope::{hidden_or_system, not_local};
-use crate::safety::{file_name_rules, is_link, shown};
+use crate::safety::{InboxPath, file_name_rules, is_link, same_place, shown, spelled_below};
 
 /// The next step for a place that is off limits.
 const ASK: &str = "ask the person to save it to Downloads or the Desktop and say where";
@@ -153,8 +153,8 @@ fn in_data_refusal(rel: &str) -> Option<String> {
 /// Where an absolute path leads.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Place {
-    /// Into the inbox: its path relative to the inbox, `/` between parts.
-    Inbox(String),
+    /// Into the inbox.
+    Inbox(InboxPath),
     /// Anywhere else, allowed: the canonical path.
     Outside(PathBuf),
 }
@@ -187,19 +187,27 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
     let canon = std::fs::canonicalize(path).map_err(gone)?;
     let data = std::fs::canonicalize(&cfg.data_dir)
         .map_err(|e| format!("the data folder {}: {e}", shown(&cfg.data_dir)))?;
-    let in_data = match (segments(&shown(&canon)), segments(&shown(&data))) {
-        (Some(c), Some(d)) => within(&c, &d),
-        _ => false,
-    } || within_by_identity(&canon, &data);
+    let spelled = spelled_below(&data, &canon);
+    let in_data = spelled.is_some();
+    let canon = spelled.unwrap_or(canon);
+    let at_data =
+        |a: &Path| in_data && std::fs::canonicalize(a).is_ok_and(|c| same_place(&c, &data));
+    let linked = || path.ancestors().take_while(|a| !at_data(a)).any(is_link);
+    let through_link = || refuse(format!("passes through a link or junction; {ASK}"));
     let mut dirs = cfg.system_dirs.clone();
     if in_data {
         let inbox = cfg.inbox_path();
         let below = std::fs::canonicalize(&inbox)
             .ok()
-            .filter(|_| !is_link(&inbox))
-            .and_then(|i| canon.strip_prefix(i).ok().map(shown));
-        if let Some(rel) = below.filter(|r| !r.is_empty()) {
-            return Ok(Place::Inbox(rel));
+            .filter(|i| !is_link(&inbox) && *i != canon)
+            .and_then(|i| InboxPath::canonical(&i, &spelled_below(&i, &canon)?));
+        if let Some(at) = below {
+            // What moves is the file named, not one a link leads to.
+            return match at {
+                Ok(_) if linked() => Err(through_link()),
+                Ok(at) => Ok(Place::Inbox(at)),
+                Err(why) => Err(format!("`{given}` cannot be filed: {why}")),
+            };
         }
         // Where the person keeps the data folder is their choice; the rules
         // count from there on.
@@ -232,9 +240,8 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
             return Err(refuse(format!("lies in a system folder; {ASK}")));
         }
     }
-    let at_data = |a: &Path| in_data && std::fs::canonicalize(a).is_ok_and(|c| c == data);
-    if path.ancestors().take_while(|a| !at_data(a)).any(is_link) {
-        return Err(refuse(format!("passes through a link or junction; {ASK}")));
+    if linked() {
+        return Err(through_link());
     }
     // Another europenny data folder, up to the own one.
     let holds = |a: &Path| match std::fs::symlink_metadata(a.join("_europenny")) {

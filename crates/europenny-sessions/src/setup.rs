@@ -663,9 +663,10 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
         Err(e) => return Err(io_err(data_dir)(e)),
     };
     let first = !europenny_intake::used_before(data_dir);
-    let own = europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
+    // The names first: nothing is written into a folder without them.
     let new = europenny_intake::Folders::set_up_new(data_dir)
         .map_err(|e| SessionError::refused(e.to_string()))?;
+    let own = europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
     // Of two first starts at once only one leaves the note: the one that wrote
     // the settings or, in a folder that keeps its old names and gets none,
     // the one that makes the sessions folder.
@@ -713,7 +714,6 @@ mod tests {
         for (n, used) in [
             ("queue", "_europenny/sessions/queue.jsonl"),
             ("decisions", "_europenny/decisions.md"),
-            ("settings", "_europenny/europenny.toml"),
         ] {
             assert_eq!(start(&folder(n, used)), None, "{n}");
         }
@@ -725,12 +725,23 @@ mod tests {
         let own = folder("own", "inbox/todo.txt");
         let said = start(&own).unwrap();
         assert!(said.contains("its folder europenny-inbox"), "{said}");
+        // Settings written before the first start are kept and no earlier use.
+        let archive_off = "[sessions]\narchive = false\n";
+        let set = folder_with("settings", "_europenny/europenny.toml", archive_off);
+        let said = start(&set).unwrap();
+        assert!(
+            said.contains("its folder inbox.") && !said.contains("is copied there"),
+            "{said}"
+        );
+        assert_eq!(start(&set), None);
+        let text = std::fs::read_to_string(set.join("_europenny/europenny.toml")).unwrap();
+        assert!(text.starts_with(archive_off), "{text}");
         // Whatever its folders are called: europenny was never on here.
         let sheet = "---\nid: a\nsubject: car\n---\n";
         for (n, file, text, inbox) in [
             ("akten", "Auto/Akten/Vertrag.pdf", "x", "inbox"),
             ("sheet", "auto/akten/a.md", sheet, "eingang"),
-            ("eingang", "eingang/a.pdf", "x", "eingang"),
+            ("eingang", "eingang/a.pdf", "x", "inbox"),
         ] {
             let d = folder_with(n, file, text);
             let said = start(&d).unwrap_or_default();
@@ -928,7 +939,7 @@ mod tests {
     fn a_hook_learns_drops_and_refuses_with_the_fix() {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
-        std::fs::create_dir(&data).unwrap();
+        ensure_data_dir(&data).unwrap();
         let t1 = "2026-12-21T08:00:00.000Z";
         let first = tmp.path().join("one").join("projects");
         let second = tmp.path().join("two").join("projects");

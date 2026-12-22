@@ -366,6 +366,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 return Ok(2);
             }
             let text = read_draft(&draft)?;
+            crate::set_up(&common.data)?;
             let cfg = settings(&common)?.intake();
             let req = WriteRequest {
                 draft: &text,
@@ -389,6 +390,7 @@ fn exec(cli: Cli) -> Result<i32> {
             }
         }
         Cmd::Recover(c) => {
+            crate::set_up(&c.data)?;
             let report = recover(&settings(&c)?.intake())?;
             if c.json {
                 print_json(&report)?;
@@ -405,6 +407,7 @@ fn exec(cli: Cli) -> Result<i32> {
             all_clean,
             until,
         } => {
+            crate::set_up(&common.data)?;
             let cfg = settings(&common)?.intake();
             if all_clean {
                 let Some(until) = until.filter(|u| !u.trim().is_empty()) else {
@@ -443,6 +446,7 @@ fn exec(cli: Cli) -> Result<i32> {
             what,
             undo,
         } => {
+            crate::set_up(&common.data)?;
             let cfg = settings(&common)?.intake();
             let out = mark_deadline_done(&cfg, &id, date, &what, !undo)?;
             if common.json {
@@ -459,6 +463,7 @@ fn exec(cli: Cli) -> Result<i32> {
             create,
             adopt_existing,
         } => {
+            crate::set_up(&common.data)?;
             let out = drop_init(
                 &intake_cfg(&common)?,
                 &folder,
@@ -482,6 +487,9 @@ fn exec(cli: Cli) -> Result<i32> {
             dry_run,
             max_files,
         } => {
+            if !dry_run {
+                crate::set_up(&common.data)?;
+            }
             // `--from` obeys the same rule as the configuration: the folder
             // must have been set up with drop-init.
             let reports = pull_configured(
@@ -503,6 +511,7 @@ fn exec(cli: Cli) -> Result<i32> {
             Ok(reports.iter().map(PullReport::exit_code).max().unwrap_or(0))
         }
         Cmd::Note { common, file, text } => {
+            crate::set_up(&common.data)?;
             let cfg = settings(&common)?.intake();
             let rel = note_inbox_file(&cfg, &file, &text)?;
             if common.json {
@@ -562,6 +571,10 @@ pub fn run_digest(args: &[String]) -> i32 {
             return 2;
         };
         args.insert("until".into(), json!(until));
+        if let Err(e) = crate::set_up(&cli.common.data) {
+            eprintln!("europenny digest: {e:#}");
+            return 2;
+        }
     }
     match via_tool(&cli.common, as_of, "digest", args) {
         Ok(()) => 0,

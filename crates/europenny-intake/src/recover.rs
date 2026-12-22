@@ -13,14 +13,16 @@
 //!   staged file whose hash equals the manifest's and whose filed copy
 //!   has that hash too is deleted ("already filed, safe to clear").
 //! - **No sheet**: each staged file goes back to exactly the inbox path the
-//!   manifest records (a subfolder included). A listed target or temporary
+//!   manifest records, its folders at any depth made again when they are
+//!   gone; where that path is taken or cannot be used, into the inbox under a
+//!   free name. Never over a file. A listed target or temporary
 //!   file is removed only when it is empty or when the source with the
 //!   listed hash is back in the inbox, so it is never the only copy ("not
 //!   filed, will be moved back").
 //! - A source outside the data folder was copied, not staged: it is only
 //!   read, to compare its hash, before a copy of it is removed.
 //! - Anything else (a file in the staging folder the manifest does not
-//!   list, a source path taken again, a target with other content) is left
+//!   list, a target with other content) is left
 //!   untouched and reported ("needs a look"); so is a staging folder
 //!   without a readable manifest, apart from one that is empty or holds only
 //!   the manifest's own temporary file (the write stopped before it moved
@@ -43,7 +45,9 @@ use crate::error::IntakeError;
 use crate::inbox::STAGING_PREFIX;
 use crate::lock::WriteLock;
 use crate::outside::{Place, is_absolute_text, locate};
-use crate::safety::{check_id, check_vault, ensure_inbox_parent, is_link, plain_segments, shown};
+use crate::safety::{
+    InboxPath, check_id, check_vault, is_link, plain_segments, put_back, same_place, shown,
+};
 
 /// Suffix of the temporary file a write copies through.
 pub(crate) const TMP_SUFFIX: &str = ".europenny-tmp";
@@ -376,7 +380,7 @@ struct ResolvedOriginal {
 }
 
 struct InboxSource {
-    source: PathBuf,
+    source: InboxPath,
     staged: PathBuf,
 }
 
@@ -464,18 +468,9 @@ fn validate(
             });
             continue;
         }
-        let (source, segs) =
-            resolve(cfg, &o.source).ok_or_else(|| format!("`{}` is not a plain path", o.source))?;
-        if !(2..=3).contains(&segs.len())
-            || segs[0] != cfg.inbox_dir
-            || segs[1..]
-                .iter()
-                .any(|s| s.to_ascii_lowercase().starts_with(STAGING_PREFIX))
-        {
-            return Err(format!("`{}` is not a file of the inbox", o.source));
-        }
-        let file = segs.last().cloned().unwrap_or_default();
-        if o.staged != format!("{}-{file}", k + 1) {
+        // The rule the plan went by, at any depth.
+        let source = InboxPath::recorded(&o.source, &cfg.inbox_dir)?;
+        if o.staged != format!("{}-{}", k + 1, source.name()) {
             return Err(format!(
                 "`{}` is not the staged name of `{}`",
                 o.staged, o.source
@@ -495,6 +490,30 @@ fn validate(
         sheet_tmp,
         originals,
     })
+}
+
+/// A manifest's path in the inbox, spelled for the inbox `cfg` its staging
+/// folder lies in: the manifest may name that folder in another case, or by
+/// an earlier name the folder no longer has. Any other text stays as it is.
+pub(crate) fn respelled(cfg: &IntakeConfig, known: &[IntakeConfig], text: &str) -> String {
+    let Some((name, rest)) = text.split_once('/') else {
+        return text.to_string();
+    };
+    if name == cfg.inbox_dir || check_vault(name, "").is_err() {
+        return text.to_string();
+    }
+    let named = cfg.data_dir.join(name);
+    let same = match std::fs::symlink_metadata(&named) {
+        Ok(_) => !is_link(&named) && same_place(&named, &cfg.inbox_path()),
+        Err(e) => {
+            e.kind() == std::io::ErrorKind::NotFound && known.iter().any(|k| k.inbox_dir == name)
+        }
+    };
+    if same {
+        format!("{}/{rest}", cfg.inbox_dir)
+    } else {
+        text.to_string()
+    }
 }
 
 /// Assess (`act` false) or recover (`act` true) every leftover. The caller
@@ -526,12 +545,25 @@ fn run_with(
 ) -> Result<RecoveryReport, IntakeError> {
     cfg.require_data()?;
     let mut report = RecoveryReport::default();
+    // The inbox, and those of earlier names: a write cut off there is found
+    // whatever the inbox is called now. One folder is looked at once.
+    let known = cfg.everywhere();
+    let mut inboxes: Vec<&IntakeConfig> = Vec::new();
+    for c in &known {
+        let p = c.inbox_path();
+        if p.is_dir() && !is_link(&p) && !inboxes.iter().any(|o| same_place(&o.inbox_path(), &p)) {
+            inboxes.push(c);
+        }
+    }
     if running {
-        let inbox = cfg.inbox_path();
-        for name in names_in(&inbox) {
-            if crate::pull::is_staging_name(&name) {
+        for name in inboxes.iter().flat_map(|c| {
+            let p = c.inbox_path();
+            names_in(&p).into_iter().map(move |n| p.join(n))
+        }) {
+            let last = name.file_name().map(|n| n.to_string_lossy().into_owned());
+            if last.is_some_and(|n| crate::pull::is_staging_name(&n)) {
                 report.leftovers.push(Leftover {
-                    path: rel(cfg, &inbox.join(&name)),
+                    path: rel(cfg, &name),
                     state: LeftoverState::WriteRunning,
                     detail: "the staging folder of a write that is running now".into(),
                     action: "left alone: the running write or pull settles it itself; list the inbox again when it has ended"
@@ -550,15 +582,24 @@ fn run_with(
         .iter()
         .flat_map(|s| s.originals.iter().map(|o| o.file.to_lowercase()))
         .collect();
-    let inbox = cfg.inbox_path();
-    if inbox.is_dir() && !is_link(&inbox) {
+    for cfg in inboxes {
+        let inbox = cfg.inbox_path();
         for name in names_in(&inbox) {
             let path = inbox.join(&name);
             let lower = name.to_ascii_lowercase();
             if let Some(id) = name.strip_prefix(STAGING_PREFIX) {
-                staging(cfg, &path, id, act, &sheet_files, &mut report, &mut named);
+                staging(
+                    cfg,
+                    &known,
+                    &path,
+                    id,
+                    act,
+                    &sheet_files,
+                    &mut report,
+                    &mut named,
+                );
             } else if name.starts_with(crate::pull::PULL_PREFIX) {
-                crate::pull::recover_pull(cfg, &path, act, &mut report);
+                crate::pull::recover_pull(cfg, &known, &path, act, &mut report);
             } else if lower.starts_with(STAGING_PREFIX) {
                 odd_staging(
                     cfg,
@@ -643,8 +684,10 @@ fn remove(
     removed.push(rel(cfg, p));
 }
 
+#[allow(clippy::too_many_arguments)]
 fn staging(
     cfg: &IntakeConfig,
+    known: &[IntakeConfig],
     path: &Path,
     id: &str,
     act: bool,
@@ -728,7 +771,7 @@ fn staging(
         }
         return;
     };
-    let manifest: Manifest = match serde_json::from_str(&text) {
+    let mut manifest: Manifest = match serde_json::from_str(&text) {
         Ok(m) => m,
         Err(e) => {
             needs_look(
@@ -741,7 +784,16 @@ fn staging(
             return;
         }
     };
-    let r = match validate(cfg, &manifest, id, path) {
+    for o in manifest.originals.iter_mut().filter(|o| !o.outside) {
+        o.source = respelled(cfg, known, &o.source);
+    }
+    // Its sheets folder may be called as before, too.
+    let checked = known.iter().map(|k| {
+        let c = cfg.clone().with_facts(k.facts.clone());
+        validate(&c, &manifest, id, path)
+    });
+    let checked = checked.reduce(|a, b| if a.is_ok() { a } else { b.or(a) });
+    let r = match checked.unwrap_or_else(|| validate(cfg, &manifest, id, path)) {
         Ok(r) => r,
         Err(e) => {
             needs_look(
@@ -817,10 +869,12 @@ fn staging(
         }
         sheet_tmp(cfg, &manifest, &r, act, report, &mut removed, &mut kept);
     } else {
+        let inbox = cfg.inbox_path();
         for (o, p) in manifest.originals.iter().zip(&r.originals) {
             // The source with the listed hash is in its place after this step.
             let mut source_safe = match &p.inbox {
-                Some(i) => hash_of(&i.source),
+                Some(i) if i.source.linked(&inbox) => None,
+                Some(i) => hash_of(&i.source.abs(&inbox)),
                 // Opened only where a write would open it today.
                 None => match locate(cfg, &o.source) {
                     Ok(Place::Outside(s)) => hash_of(&s),
@@ -832,26 +886,28 @@ fn staging(
             if let Some(InboxSource { source, staged }) = &p.inbox
                 && file_len(staged).is_some()
             {
-                if std::fs::symlink_metadata(source).is_ok() {
-                    kept.push(format!(
-                        "{}: {} exists in the inbox again; not touched",
-                        o.staged, o.source
-                    ));
+                let same = hash_of(staged).as_deref() == Some(o.sha256.as_str());
+                if source_safe && same {
+                    // The same file is in its place again.
+                    remove(cfg, staged, act, report, &mut removed, &mut kept);
                 } else {
-                    let staged_hash = hash_of(staged);
-                    // Never into or through a link: the folder must be a
-                    // real one inside the inbox.
-                    let res = if act {
-                        ensure_inbox_parent(&cfg.inbox_path(), source).and_then(|()| {
-                            std::fs::rename(staged, source).map_err(|e| e.to_string())
-                        })
+                    let back = if act {
+                        put_back(&inbox, source, staged)
                     } else {
-                        Ok(())
+                        Ok(source.clone())
                     };
-                    match res {
-                        Ok(()) => {
-                            moved.push(o.source.clone());
-                            source_safe = staged_hash.as_deref() == Some(o.sha256.as_str());
+                    match back {
+                        Ok(now) => {
+                            moved.push(if now == *source {
+                                o.source.clone()
+                            } else {
+                                format!(
+                                    "{} ({} is taken or cannot be used)",
+                                    now.rel(&cfg.inbox_dir),
+                                    o.source
+                                )
+                            });
+                            source_safe |= same;
                         }
                         Err(e) => kept.push(format!("{}: could not move it back ({e})", o.staged)),
                     }
@@ -1126,6 +1182,365 @@ mod tests {
                 assert_eq!(tree_digest(root), after, "{point}");
             }
         }
+    }
+
+    /// Every folder depth at every point where a write can be cut off: after
+    /// recovery the bytes are where they were, or filed, and nowhere else.
+    #[test]
+    fn every_depth_recovers_at_every_crash_point() {
+        let bytes = [&b"ONLY COPY 1"[..], b"ONLY COPY 2"];
+        let points = [
+            ("locked", false),
+            ("staging", false),
+            ("reserved:manifest", false),
+            ("manifest", false),
+            ("staged", false),
+            ("reserved:0", false),
+            ("copied:0", false),
+            ("reserved:1", false),
+            ("copied:1", false),
+            ("reserved:sheet", false),
+            ("written", true),
+            ("committed:0", true),
+            ("committed:1", true),
+        ];
+        let after_move = |p: &str| {
+            let at = |x: &str| points.iter().position(|(n, _)| *n == x);
+            at(p) >= at("staged")
+        };
+        for depth in [1, 2, 3, 5] {
+            let folder = ["eingang", "a", "eingang", "c", "d"][..depth].join("/");
+            let places = [format!("{folder}/doc.jpg"), format!("{folder}/doc2.jpg")];
+            let filed_at = [1, 2].map(|n| format!("vertraege/akten/{ID}-{n}.jpg"));
+            for (point, filed) in points {
+                for folder_gone in [false, true] {
+                    // Only a write that has moved the files leaves a folder
+                    // that can be missed.
+                    if folder_gone && (depth == 1 || filed || !after_move(point)) {
+                        continue;
+                    }
+                    let tmp = data_copy();
+                    let root = tmp.path();
+                    std::fs::create_dir_all(root.join(&folder)).unwrap();
+                    for (p, b) in places.iter().zip(bytes) {
+                        std::fs::write(root.join(p), b).unwrap();
+                    }
+                    let before = tree_digest(root);
+                    crashed_write(root, &gym(), &[&places[0], &places[1]], point);
+                    if folder_gone {
+                        std::fs::remove_dir_all(root.join("eingang/a")).unwrap();
+                    }
+                    let r = rec(root);
+                    let at = format!("{folder} {point} {folder_gone}: {r:?}");
+                    assert_eq!(r.exit_code(), 0, "{at}");
+                    let now = tree_digest(root);
+                    for (k, b) in bytes.iter().enumerate() {
+                        let h = europenny_facts::sha256_hex(b);
+                        let copies: Vec<&str> = now
+                            .iter()
+                            .filter(|(_, x)| *x == &h)
+                            .map(|(p, _)| p.as_str())
+                            .collect();
+                        let want = if filed { &filed_at[k] } else { &places[k] };
+                        assert_eq!(copies, [want.as_str()], "{at}");
+                    }
+                    assert!(filed || now == before, "{at}");
+                    assert!(rec(root).is_clean(), "{at}");
+                }
+            }
+        }
+    }
+
+    /// Staging folders in the inbox of earlier names are found, named and
+    /// recovered, whatever the inbox is called now.
+    #[test]
+    fn a_write_cut_off_under_the_old_names_is_recovered() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+        crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+        std::fs::create_dir(root.join("inbox")).unwrap();
+        std::fs::write(
+            root.join("_europenny/europenny.toml"),
+            "[folders]\ninbox = \"inbox\"\nsheets = \"sheets\"\n",
+        )
+        .unwrap();
+        let cfg = IntakeConfig::new(root)
+            .with_inbox_dir("inbox")
+            .with_facts(europenny_facts::Config::default().with_sheets_dir("sheets"));
+        let base = cfg.load_base().unwrap();
+        let shown = crate::list_inbox(&cfg, &base).unwrap().notes.join("\n");
+        assert!(shown.contains("eingang/.europenny-staging-"), "{shown}");
+        let r = recover(&cfg).unwrap();
+        assert_eq!(r.exit_code(), 0, "{r:?}");
+        assert_eq!(
+            std::fs::read(root.join("eingang/doc.jpg")).unwrap(),
+            b"ONLY COPY"
+        );
+        assert!(!root.join(format!("vertraege/akten/{ID}.jpg")).exists());
+        assert!(recover(&cfg).unwrap().is_clean());
+    }
+
+    /// The settings for the names `root` has now, after `inbox` was put into
+    /// the table; `None` keeps the table.
+    fn renamed(root: &Path, inbox: Option<&str>) -> IntakeConfig {
+        if let Some(n) = inbox {
+            let t = format!("[folders]\ninbox = \"{n}\"\n");
+            std::fs::write(root.join("_europenny/europenny.toml"), t).unwrap();
+        }
+        let f = crate::Folders::of(root, None, None).unwrap();
+        IntakeConfig::new(root)
+            .with_inbox_dir(&f.inbox)
+            .with_facts(europenny_facts::Config::default().with_sheets_dir(&f.sheets))
+    }
+
+    /// File `given` with the settings `cfg`.
+    fn file(cfg: &IntakeConfig, given: &str) -> Result<crate::WriteOutcome, String> {
+        let req = crate::WriteRequest {
+            draft: &gym(),
+            vault: None,
+            originals: &[given.to_string()],
+            create_vault: true,
+        };
+        let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 28).unwrap();
+        crate::write_sheet(cfg, &req, day).map_err(|e| e.to_string())
+    }
+
+    /// A write that stops with its original staged in the inbox of now.
+    fn cut_off(cfg: &IntakeConfig) {
+        let doc = cfg.inbox_path().join("doc.jpg");
+        std::fs::create_dir_all(cfg.inbox_path()).unwrap();
+        std::fs::write(&doc, "ONLY COPY").unwrap();
+        faults::set(Some("crash:copied:0"));
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            file(cfg, &format!("{}/doc.jpg", cfg.inbox_dir))
+        }));
+        faults::set(None);
+        assert!(r.is_err() && !doc.exists());
+    }
+
+    /// Another inbox in the table, once and twice, with a start or only a
+    /// write in between: a write cut off in an earlier inbox is still
+    /// listed and recovered there, and nothing else is taken from it.
+    #[test]
+    fn a_write_cut_off_in_an_earlier_inbox_is_recovered() {
+        for (later, start) in [
+            (&["post"][..], true),
+            (&["post", "mail"][..], true),
+            (&["post", "mail"][..], false),
+            (&["post", "inbox", "mail"][..], true),
+        ] {
+            for cut_at in 0..later.len() {
+                let tmp = tempfile::tempdir().unwrap();
+                let root = tmp.path();
+                assert!(crate::Folders::set_up_new(root).unwrap());
+                let mut cfg = renamed(root, None);
+                for (i, name) in later.iter().enumerate() {
+                    if i == cut_at {
+                        cut_off(&cfg);
+                    }
+                    cfg = renamed(root, Some(name));
+                    if start {
+                        assert!(!crate::Folders::set_up_new(root).unwrap());
+                    }
+                }
+                let at = ["inbox"].iter().chain(later).nth(cut_at).unwrap();
+                let base = cfg.load_base().unwrap();
+                let shown = crate::list_inbox(&cfg, &base).unwrap().notes.join("\n");
+                assert!(
+                    shown.contains(&format!("{at}/.europenny-staging-")),
+                    "{later:?} {cut_at}: {shown}"
+                );
+                let r = recover(&cfg).unwrap();
+                assert_eq!((r.exit_code(), r.leftovers.len()), (0, 1), "{r:?}");
+                let doc = root.join(at).join("doc.jpg");
+                assert_eq!(std::fs::read(&doc).unwrap(), b"ONLY COPY");
+                // Recovery is all: the earlier inbox is no inbox.
+                for given in [format!("{at}/doc.jpg"), shown_path(&doc)] {
+                    let e = file(&cfg, &given).unwrap_err();
+                    eprintln!("{given}: {e}");
+                    assert!(e.contains("inbox"), "{given}: {e}");
+                }
+                assert_eq!(std::fs::read(&doc).unwrap(), b"ONLY COPY");
+            }
+        }
+    }
+
+    fn shown_path(p: &Path) -> String {
+        crate::safety::shown(&std::fs::canonicalize(p).unwrap())
+    }
+
+    /// The inbox renamed on disk and in the table, in its case only or
+    /// altogether: the manifest's old name is the folder it lies in.
+    #[test]
+    fn a_renamed_inbox_is_recovered() {
+        for name in ["Eingang", "post"] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+            crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+            std::fs::rename(root.join("eingang"), root.join(name)).unwrap();
+            let cfg = renamed(root, Some(name));
+            let r = recover(&cfg).unwrap();
+            assert_eq!((r.exit_code(), r.leftovers.len()), (0, 1), "{name}: {r:?}");
+            assert_eq!(
+                std::fs::read(root.join(name).join("doc.jpg")).unwrap(),
+                b"ONLY COPY"
+            );
+            assert!(
+                r.render_text().contains(&format!("{name}/doc.jpg")),
+                "{r:?}"
+            );
+        }
+        // The case in the table only, where that is the same folder.
+        let tmp = data_copy();
+        let root = tmp.path();
+        if !root.join("EINGANG").is_dir() {
+            return;
+        }
+        std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+        crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+        let r = recover(&renamed(root, Some("Eingang"))).unwrap();
+        assert_eq!((r.exit_code(), r.leftovers.len()), (0, 1), "{r:?}");
+        assert_eq!(
+            std::fs::read(root.join("eingang/doc.jpg")).unwrap(),
+            b"ONLY COPY"
+        );
+    }
+
+    /// The manifest's inbox is another folder than the one it lies in: a
+    /// person looks, nothing is moved.
+    #[test]
+    fn a_manifest_of_another_inbox_needs_a_look() {
+        let tmp = data_copy();
+        let root = tmp.path();
+        std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+        crashed_write(root, &gym(), &["eingang/doc.jpg"], "copied:0");
+        let st = format!("{STAGING_PREFIX}{ID}");
+        std::fs::create_dir(root.join("post")).unwrap();
+        std::fs::rename(root.join("eingang").join(&st), root.join("post").join(&st)).unwrap();
+        let r = recover(&renamed(root, Some("post"))).unwrap();
+        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook, "{r:?}");
+        assert!(root.join("post").join(&st).join("1-doc.jpg").is_file());
+    }
+
+    /// Nothing is taken from a folder `_europenny` in the inbox, and it is
+    /// named as not read; what an earlier version took from there goes back.
+    #[test]
+    fn an_own_folder_in_the_inbox_is_left_alone() {
+        for name in ["_europenny", "_Europenny"] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            let place = format!("eingang/{name}/doc.jpg");
+            std::fs::create_dir(root.join("eingang").join(name)).unwrap();
+            std::fs::write(root.join(&place), "ONLY COPY").unwrap();
+            let e = write(root, &gym(), &[&place]).unwrap_err();
+            assert!(e.contains("own folder"), "{e}");
+            let cfg = IntakeConfig::new(root);
+            let l = crate::list_inbox(&cfg, &cfg.load_base().unwrap()).unwrap();
+            assert!(!l.files.iter().any(|f| f.path.contains(name)));
+            assert!(
+                l.notes
+                    .iter()
+                    .any(|n| n.contains(name) && n.contains("not read")),
+                "{:?}",
+                l.notes
+            );
+            // A manifest as an earlier version wrote it.
+            std::fs::write(root.join("eingang/doc.jpg"), "ONLY COPY").unwrap();
+            std::fs::remove_file(root.join(&place)).unwrap();
+            crashed_write(root, &gym(), &["eingang/doc.jpg"], "staged");
+            let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
+            let m = std::fs::read_to_string(st.join(MANIFEST)).unwrap();
+            std::fs::write(st.join(MANIFEST), m.replace("eingang/doc.jpg", &place)).unwrap();
+            let r = rec(root);
+            assert_eq!(r.exit_code(), 0, "{r:?}");
+            assert_eq!(std::fs::read(root.join(&place)).unwrap(), b"ONLY COPY");
+        }
+    }
+
+    /// A staged file whose place is taken, or whose folder is a file or a
+    /// link now, goes into the inbox under a free name; nothing is
+    /// overwritten and nothing stays in the staging folder.
+    #[test]
+    fn a_taken_place_gives_a_free_name() {
+        let place = "eingang/a/b/doc.jpg";
+        for case in ["taken", "same", "file", "link"] {
+            let tmp = data_copy();
+            let root = tmp.path();
+            let elsewhere = tempfile::tempdir().unwrap();
+            let folder = root.join("eingang/a/b");
+            std::fs::create_dir_all(&folder).unwrap();
+            std::fs::write(root.join(place), "ONLY COPY").unwrap();
+            std::fs::write(root.join("eingang/doc-recovered.jpg"), "OTHER").unwrap();
+            crashed_write(root, &gym(), &[place], "copied:0");
+            match case {
+                "taken" => std::fs::write(root.join(place), "NEW").unwrap(),
+                "same" => std::fs::write(root.join(place), "ONLY COPY").unwrap(),
+                "file" => {
+                    std::fs::remove_dir(&folder).unwrap();
+                    std::fs::write(&folder, "NOW A FILE").unwrap();
+                }
+                _ => {
+                    std::fs::remove_dir(&folder).unwrap();
+                    assert!(crate::testutil::dir_link(&folder, elsewhere.path()));
+                }
+            }
+            let r = rec(root);
+            assert_eq!(r.exit_code(), 0, "{case}: {r:?}");
+            let free = root.join("eingang/doc-recovered2.jpg");
+            if case == "same" {
+                assert!(!free.exists());
+                assert_eq!(std::fs::read(root.join(place)).unwrap(), b"ONLY COPY");
+            } else {
+                assert_eq!(std::fs::read(&free).unwrap(), b"ONLY COPY", "{case}");
+                assert!(
+                    r.leftovers[0].action.contains("eingang/doc-recovered2.jpg"),
+                    "{r:?}"
+                );
+            }
+            match case {
+                "taken" => assert_eq!(std::fs::read(root.join(place)).unwrap(), b"NEW"),
+                "file" => assert_eq!(std::fs::read(&folder).unwrap(), b"NOW A FILE"),
+                _ => {}
+            }
+            assert_eq!(std::fs::read_dir(elsewhere.path()).unwrap().count(), 0);
+            assert_eq!(
+                std::fs::read(root.join("eingang/doc-recovered.jpg")).unwrap(),
+                b"OTHER"
+            );
+            let copy = root.join(format!("vertraege/akten/{ID}.jpg"));
+            assert!(!copy.exists(), "{case}");
+            assert!(rec(root).is_clean(), "{case}");
+        }
+    }
+
+    /// A write that fails and undoes itself keeps to the same rule: a file
+    /// put into the original's place meanwhile is not overwritten.
+    #[test]
+    fn an_undo_never_overwrites() {
+        let tmp = data_copy();
+        let root = tmp.path().to_path_buf();
+        std::fs::create_dir(root.join("eingang/a")).unwrap();
+        std::fs::write(root.join("eingang/a/doc.jpg"), "ONLY COPY").unwrap();
+        let place = root.join("eingang/a/doc.jpg");
+        let (p, target) = (
+            place.clone(),
+            root.join(format!("vertraege/akten/{ID}.jpg")),
+        );
+        faults::hook("staged", move || {
+            std::fs::write(&p, "NEW").unwrap();
+            std::fs::write(&target, "IN THE WAY").unwrap();
+        });
+        let e = write(&root, &gym(), &["eingang/a/doc.jpg"]).unwrap_err();
+        faults::clear_hook();
+        assert_eq!(std::fs::read(&place).unwrap(), b"NEW", "{e}");
+        assert_eq!(
+            std::fs::read(root.join("eingang/doc-recovered.jpg")).unwrap(),
+            b"ONLY COPY"
+        );
+        assert!(e.contains("eingang/doc-recovered.jpg"), "{e}");
+        assert!(rec(&root).is_clean());
     }
 
     #[test]
@@ -1428,23 +1843,10 @@ mod tests {
         std::fs::remove_dir(root.join("eingang/scan")).unwrap();
         crate::testutil::junction(&root.join("eingang/scan"), outside.path());
         let r = rec(root);
-        assert_eq!(r.leftovers[0].state, LeftoverState::NeedsLook, "{r:?}");
-        assert!(
-            r.leftovers[0]
-                .detail
-                .contains("is a link or a file; nothing is moved there"),
-            "{r:?}"
-        );
+        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
+        assert!(root.join("eingang/seite-recovered.jpg").exists());
         assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
         let st = root.join("eingang").join(format!("{STAGING_PREFIX}{ID}"));
-        assert!(st.join("1-seite.jpg").exists());
-        // Deeper sources are not in any manifest europenny accepts (one
-        // subfolder level, as the inbox listing). Once the junction is gone,
-        // recovery finishes.
-        std::fs::remove_dir(root.join("eingang/scan")).unwrap();
-        let r = rec(root);
-        assert_eq!(r.leftovers[0].state, LeftoverState::NotFiled, "{r:?}");
-        assert!(root.join("eingang/scan/seite.jpg").exists());
         assert!(!st.exists());
     }
 
