@@ -5,6 +5,7 @@
 //! arguments, applies the unattended profile's limit on index writes and
 //! renders text or JSON. See docs/INDEX.md.
 
+use std::cell::OnceCell;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use europenny_intake::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::context::{Ctx, INDEX_RUN_LIMIT, ToolProfile};
+use crate::context::{Ctx, Facts, INDEX_RUN_LIMIT, ToolProfile};
 use crate::intake::MAX_DRAFT_CHARS;
 use crate::text::{one_line, short, timing};
 use crate::tools::{Format, ToolDef, format_of, schema, to_json};
@@ -42,6 +43,9 @@ pub(crate) struct IndexView {
     pub notes: Vec<String>,
     /// True when the index itself could not be read.
     pub not_read: bool,
+    /// The sheets this view was compared with.
+    pub facts: Result<Arc<Facts>, String>,
+    coverage: OnceCell<Result<Arc<IndexTodo>, String>>,
 }
 
 impl IndexView {
@@ -49,12 +53,19 @@ impl IndexView {
     pub(crate) fn mark(&self, e: &Entry) -> EntryMark {
         entry_mark(self.checker.as_ref(), &self.index, e)
     }
+
+    /// [`coverage_report`], asked once per call.
+    pub(crate) fn coverage(&self, ctx: &Ctx<'_>) -> Result<&IndexTodo, &str> {
+        let c = self.coverage.get_or_init(|| coverage_report(ctx));
+        c.as_deref().map_err(String::as_str)
+    }
 }
 
 /// Read the index for one call; never fails, says what it could not read.
 pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
     let mut notes = Vec::new();
     let mut not_read = false;
+    let facts = ctx.facts();
     let index = match ctx.index() {
         Ok(i) => i,
         Err(e) => {
@@ -85,8 +96,8 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
         None
     } else {
         let cfg = ctx.settings.intake();
-        let made = match ctx.facts() {
-            Ok(fb) => EntryChecker::with_base(&cfg, &fb),
+        let made = match &facts {
+            Ok(fb) => EntryChecker::with_base(&cfg, fb),
             Err(_) => EntryChecker::new(&cfg),
         };
         match made {
@@ -101,8 +112,8 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
         }
     };
     // An entry whose file has been filed gives way to its sheet.
-    let index = match ctx.facts() {
-        Ok(fb) => index.with_filed(&fb),
+    let index = match &facts {
+        Ok(fb) => index.with_filed(fb),
         Err(_) => index,
     };
     IndexView {
@@ -110,6 +121,8 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
         checker,
         notes,
         not_read,
+        facts,
+        coverage: OnceCell::new(),
     }
 }
 
@@ -168,7 +181,7 @@ pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView, area: Option<&str>)
         return parts;
     }
     let in_area = |p: &str| area.is_none_or(|a| p.split('/').next() == Some(a));
-    match coverage_report(ctx) {
+    match view.coverage(ctx) {
         Ok(todo) => {
             let mut t = todo.total;
             if let Some(a) = area {
@@ -203,7 +216,7 @@ pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView, area: Option<&str>)
                 ));
             }
         }
-        Err(e) => parts.push(format!("index coverage unknown: {}", short(&e, 120))),
+        Err(e) => parts.push(format!("index coverage unknown: {}", short(e, 120))),
     }
     parts
 }

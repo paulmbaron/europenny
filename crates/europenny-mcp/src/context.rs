@@ -119,6 +119,67 @@ impl IndexCache {
     }
 }
 
+/// The loaded sheets with what a search asks of them, worked out once.
+#[derive(Debug)]
+pub(crate) struct Facts {
+    base: FactBase,
+    states: OnceLock<crate::search::FactStates>,
+}
+
+impl Facts {
+    /// Which values are current, and why the others are not.
+    pub(crate) fn states(&self) -> &crate::search::FactStates {
+        self.states
+            .get_or_init(|| crate::search::fact_states(&self.base))
+    }
+}
+
+impl std::ops::Deref for Facts {
+    type Target = FactBase;
+
+    fn deref(&self) -> &FactBase {
+        &self.base
+    }
+}
+
+/// What the loaded sheets depend on: the settings, the vocabulary, and every
+/// name below a sheets folder with its size and time. Reads metadata only.
+fn facts_fingerprint(data: &Path, cfg: &Config) -> String {
+    fn stamp(p: &Path, out: &mut String) -> bool {
+        // As the loader sees it: through a link.
+        let m = std::fs::metadata(p).ok();
+        let time = m.as_ref().and_then(|m| m.modified().ok());
+        let len = m.as_ref().map(std::fs::Metadata::len);
+        out.push_str(&format!("{}\t{len:?}\t{time:?}\n", p.display()));
+        m.is_some_and(|m| m.is_dir())
+    }
+    fn names(dir: &Path) -> Vec<PathBuf> {
+        let read = std::fs::read_dir(dir).into_iter().flatten();
+        let mut v: Vec<PathBuf> = read.filter_map(|e| Some(e.ok()?.path())).collect();
+        v.sort();
+        v
+    }
+    fn walk(dir: &Path, depth: usize, out: &mut String) {
+        for p in names(dir) {
+            if stamp(&p, out) && depth < 16 {
+                walk(&p, depth + 1, out);
+            }
+        }
+    }
+    let mut out = format!("{cfg:?}\n");
+    stamp(
+        &data.join(europenny_facts::vocab::USER_VOCAB_FILE),
+        &mut out,
+    );
+    for vault in names(data) {
+        let sheets = vault.join(cfg.sheets_dir());
+        if stamp(&sheets, &mut out) {
+            walk(&sheets, 0, &mut out);
+        }
+    }
+    out
+}
+
 /// What lasts for one server run: the sheets written in it, against the
 /// unattended profile's run limit, and the index entries written, against
 /// [`INDEX_RUN_LIMIT`].
@@ -127,6 +188,8 @@ pub struct ServerRun {
     sheet_writes: AtomicUsize,
     index_writes: AtomicUsize,
     index: IndexCache,
+    /// The sheets, keyed on [`facts_fingerprint`].
+    facts: Mutex<Option<(String, Arc<Facts>)>>,
     /// The report-only coverage, keyed on `coverage_fingerprint`.
     coverage: Mutex<Option<(String, Arc<IndexTodo>)>>,
     /// Archive files read for search, kept for the run.
@@ -629,9 +692,22 @@ impl Ctx<'_> {
             .get_or_load(&self.settings.data_dir, &self.settings.config())
     }
 
-    pub(crate) fn facts(&self) -> Result<FactBase, String> {
-        FactBase::load(&self.settings.data_dir, &self.settings.config())
-            .map_err(|e| format!("cannot read the fact sheets: {e}"))
+    /// The sheets, from the run's cache while no sheet changed.
+    pub(crate) fn facts(&self) -> Result<Arc<Facts>, String> {
+        let (data, cfg) = (&self.settings.data_dir, self.settings.config());
+        let key = facts_fingerprint(data, &cfg);
+        let mut slot = lock(&self.run.facts);
+        if let Some((k, facts)) = slot.as_ref()
+            && *k == key
+        {
+            return Ok(Arc::clone(facts));
+        }
+        let base =
+            FactBase::load(data, &cfg).map_err(|e| format!("cannot read the fact sheets: {e}"))?;
+        let states = OnceLock::new();
+        let facts = Arc::new(Facts { base, states });
+        *slot = Some((key, Arc::clone(&facts)));
+        Ok(facts)
     }
 
     /// Open the bank store for reading, with its bookings from the cache
@@ -1126,6 +1202,45 @@ mod tests {
             run: &crate::context::ServerRun::new(),
         };
         assert!(ctx.facts().err().unwrap().contains("data folder not found"));
+    }
+
+    /// The sheets are read once, and again after a sheet, the vocabulary or
+    /// the settings changed.
+    #[test]
+    fn facts_are_kept_until_something_they_depend_on_changes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path();
+        let settings = Settings::new(data);
+        let sheet = format!("wohnen/{}/2026/a.md", settings.sheets_dir);
+        std::fs::create_dir_all(data.join(&sheet).parent().unwrap()).unwrap();
+        std::fs::create_dir_all(data.join("_europenny")).unwrap();
+        let cache = BankCache::new();
+        let run = ServerRun::new();
+        let ctx = Ctx {
+            settings: &settings,
+            today: d("2026-12-04"),
+            now: String::new(),
+            cache: &cache,
+            run: &run,
+        };
+        let mut last = ctx.facts().unwrap();
+        for (file, text) in [
+            (sheet.as_str(), "---\nid: a\n---\n"),
+            (sheet.as_str(), "---\nid: a\ntitle: A\n---\n"),
+            ("_europenny/vocab.toml", "# mine\n"),
+            (
+                "_europenny/europenny.toml",
+                "[person]\nalias = [\"anna\"]\n",
+            ),
+        ] {
+            assert!(Arc::ptr_eq(&last, &ctx.facts().unwrap()));
+            std::fs::write(data.join(file), text).unwrap();
+            let now = ctx.facts().unwrap();
+            assert!(!Arc::ptr_eq(&last, &now), "{file}");
+            last = now;
+        }
+        let base = FactBase::load(data, &settings.config()).unwrap();
+        assert_eq!(last.load_issues().len(), base.load_issues().len());
     }
 
     #[test]

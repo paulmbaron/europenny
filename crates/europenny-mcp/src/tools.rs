@@ -1068,17 +1068,17 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
     // One read of the index for the whole call.
     let view = crate::index::index_view(ctx);
     let indexed = crate::index::index_dues(&view, as_of, 30);
-    let facts = ctx.facts().map(|fb| {
+    let facts = view.facts.clone().map(|fb| {
         // The data folder exists: the coverage walk may run.
         let todo = if view.not_read {
             None
         } else {
-            crate::index::coverage_report(ctx).ok()
+            view.coverage(ctx).ok()
         };
         let uncovered = view.not_read || !crate::index::not_looked_at(ctx, &view, None).is_empty();
         let basis = DeadlineBasis {
             index: &view.index,
-            todo: todo.as_deref(),
+            todo: todo,
             uncovered,
         };
         facts_summary(&fb, as_of, &indexed, &basis)
@@ -1612,19 +1612,19 @@ fn card_coverage(
     view: &card::CardView,
     key: Option<&str>,
 ) -> Result<CardCoverage, String> {
-    let fb = ctx.facts()?;
     let iv = crate::index::index_view(ctx);
+    let fb = iv.facts.clone()?;
     let todo = if iv.not_read {
         None
     } else {
-        crate::index::coverage_report(ctx).ok()
+        iv.coverage(ctx).ok()
     };
     let subject = view.card.subject.as_str();
     let scope = answer::Scope {
         area: None,
         subject: Some(subject),
     };
-    let behind = answer::behind(Some(&fb), &iv.index, todo.as_deref(), scope, false);
+    let behind = answer::behind(Some(&fb), &iv.index, todo, scope, false);
     // The areas the subject's sources lie in, and what of them is not indexed.
     let mut areas: BTreeSet<&str> = fb
         .sheets()
@@ -1737,8 +1737,8 @@ fn not_covered_card(
     message: &str,
     format: Format,
 ) -> Result<String, String> {
-    let fb = ctx.facts()?;
     let iv = crate::index::index_view(ctx);
+    let fb = iv.facts.clone()?;
     let line = format!(
         "scope: no sheet and no index entry names it; {} and {} in all",
         plural(fb.sheets().len(), "sheet", "sheets"),
@@ -2065,16 +2065,16 @@ pub(crate) fn deadline_list(
     within: i64,
     area: Option<&str>,
 ) -> Result<Result<DeadlineList, Vec<String>>, String> {
-    let fb = ctx.facts()?;
-    let report = fb.deadline_report(as_of, within);
     let view = crate::index::index_view(ctx);
+    let fb = view.facts.clone()?;
+    let report = fb.deadline_report(as_of, within);
     let indexed = crate::index::index_dues(&view, as_of, within);
     let todo = if view.not_read {
         None
     } else {
-        crate::index::coverage_report(ctx).ok()
+        view.coverage(ctx).ok()
     };
-    let areas = known_areas(&fb, &view.index, todo.as_deref());
+    let areas = known_areas(&fb, &view.index, todo);
     let area = match area {
         None => None,
         Some(asked) => match resolve_area(&areas, &top_folders(&ctx.settings.data_dir), asked) {
@@ -2087,7 +2087,7 @@ pub(crate) fn deadline_list(
         area: area.as_deref(),
         subject: None,
     };
-    let behind = answer::behind(Some(&fb), &view.index, todo.as_deref(), scope, true);
+    let behind = answer::behind(Some(&fb), &view.index, todo, scope, true);
     let unknown = answer::unknown_dates(Some(&fb), &view.index, scope);
     let all_missing = crate::index::not_looked_at(ctx, &view, area.as_deref());
     let empty = !items.iter().any(|d| d.in_area(area.as_deref()));
@@ -2786,7 +2786,8 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     if !(1..=MAX_LIMIT).contains(&limit) {
         return Err(format!("limit must be 1 to {MAX_LIMIT}, got {limit}"));
     }
-    let fb = ctx.facts()?;
+    let view = crate::index::index_view(ctx);
+    let fb = view.facts.clone()?;
     // A missing store means no payees; an unreadable one is reported.
     let (bank, bank_note) = match ctx.bank() {
         Ok(BankState::Open(b)) => (Some(b), None),
@@ -2795,17 +2796,15 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     };
     let txns = bank.as_ref().map_or(&[][..], |b| b.txns());
     // An unreadable index leaves the search to sheets and bookings, and says so.
-    let view = crate::index::index_view(ctx);
     let index_note = view.not_read.then(|| view.notes.join("; "));
     let mark = |e: &europenny_facts::Entry| view.mark(e);
     let index = (!view.not_read).then_some(IndexInput {
         index: &view.index,
         mark: &mark,
     });
-    let states = crate::search::fact_states(&fb);
     let chats = crate::sessions::ChatData::load(ctx);
     let find = |q: &str| Groups {
-        papers: search_groups(&fb, &states, txns, index.as_ref(), &query_words(q)),
+        papers: search_groups(&fb, fb.states(), txns, index.as_ref(), &query_words(q)),
         chats: chats.find(ctx, q),
     };
     let found = Groups::fused(asked.iter().map(|q| find(q)).collect());
@@ -2834,12 +2833,12 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let todo = if view.not_read {
         None
     } else {
-        crate::index::coverage_report(ctx).ok()
+        view.coverage(ctx).ok()
     };
     let behind = answer::behind(
         Some(&fb),
         &view.index,
-        todo.as_deref(),
+        todo,
         answer::Scope::default(),
         false,
     );

@@ -1201,7 +1201,7 @@ mod tests {
     use crate::context::BankState;
     use crate::context::testutil::*;
 
-    fn data() -> (FactBase, Vec<Transaction>) {
+    fn data() -> (std::sync::Arc<crate::context::Facts>, Vec<Transaction>) {
         let env = env();
         let ctx = env.ctx();
         let fb = ctx.facts().unwrap();
