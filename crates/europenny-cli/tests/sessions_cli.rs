@@ -990,3 +990,43 @@ fn nothing_is_written_into_a_folder_that_cannot_be_set_up() {
         1
     );
 }
+
+#[test]
+fn recent_lists_what_a_chat_was_given() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    std::fs::write(
+        &w.transcript,
+        typed(
+            "Read https://example.org/parking/terms first.",
+            "2026-12-10T09:00:00Z",
+        ) + "\n",
+    )
+    .unwrap();
+    let o = run(&["session", "sweep", "--data", d], b"", None);
+    assert!(o.status.success());
+    let o = run(
+        &["session", "recent", "--data", d, "parking", "--limit", "3"],
+        b"",
+        None,
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        out.contains("link https://example.org/parking/terms [given by the person]"),
+        "{out}"
+    );
+    let o = run(
+        &["session", "recent", "--data", d, "--json", "parking"],
+        b"",
+        None,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["places"][0]["kind"], "link");
+    let o = run(
+        &["session", "recent", "--data", d, "--days", "0"],
+        b"",
+        None,
+    );
+    assert!(!o.status.success());
+}

@@ -234,7 +234,7 @@ fn name(p: &str) -> &str {
 
 /// True when the last part ends in a file extension: up to 8 letters and
 /// digits with a letter among them, after a name.
-fn has_extension(p: &str) -> bool {
+pub(crate) fn has_extension(p: &str) -> bool {
     name(p).rsplit_once('.').is_some_and(|(stem, x)| {
         !stem.is_empty()
             && (1..=8).contains(&x.len())
@@ -248,6 +248,18 @@ fn mention(w: &str, base: Option<&str>) -> Option<String> {
     (has_extension(w) && w.contains(['/', '\\']))
         .then(|| plain(w, base))
         .flatten()
+}
+
+/// A path in typed words: a file as [`mention`] sees one, or a whole path
+/// of a folder at least two levels deep.
+pub(crate) fn typed_path(w: &str, base: Option<&str>) -> Option<String> {
+    let w = w.trim_end_matches(['/', '\\']);
+    let deep = w.matches(['/', '\\']).count() > 1;
+    if absolute(w) && (deep || has_extension(w)) {
+        plain(w, None)
+    } else {
+        mention(w, base)
+    }
 }
 
 fn add(list: &mut Vec<String>, p: Option<String>) {
@@ -386,10 +398,10 @@ fn statement(
             add(&mut n.targets, plain(v, here));
         }
     }
-    if program == "git" {
-        if let Some(i) = args.iter().position(|a| a == "-C") {
-            add(&mut n.folders, args.get(i + 1).and_then(|w| plain(w, here)));
-        }
+    if program == "git"
+        && let Some(i) = args.iter().position(|a| a == "-C")
+    {
+        add(&mut n.folders, args.get(i + 1).and_then(|w| plain(w, here)));
     }
     if TO_LAST.contains(&program) && values.len() > 1 {
         let to = values[values.len() - 1];

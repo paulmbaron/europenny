@@ -19,6 +19,7 @@ use std::fmt::Write as _;
 use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
+use crate::kinds::{FileKind, Page, kind_of, page_of, publishes};
 use serde::{Deserialize, Serialize};
 
 /// The longest line read; a longer one is skipped and counted.
@@ -41,6 +42,10 @@ pub const MAX_TURN_FILES: usize = 200;
 /// ([`TypedMessage::named_more`]).
 pub const MAX_TURN_NAMED: usize = 100;
 
+/// The most documents kept per turn that the assistant only read; the rest
+/// is counted ([`TypedMessage::read_more`]).
+pub const MAX_TURN_READ: usize = 100;
+
 /// What the assistant touched: the files its file tools wrote, the folders
 /// it worked in, and until when. Paths as the client gave them, each once.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -50,6 +55,10 @@ pub(crate) struct Touched {
     /// ([`crate::commands`]).
     pub targets: Vec<String>,
     pub mentions: Vec<String>,
+    /// Documents its file tool read.
+    pub read: Vec<String>,
+    /// Pages it published.
+    pub pages: Vec<Page>,
     pub folders: Vec<String>,
     /// The time of the last line (UTC, RFC 3339).
     pub until: Option<String>,
@@ -73,6 +82,15 @@ impl Touched {
         for f in &o.mentions {
             Self::add(&mut self.mentions, f);
         }
+        for f in &o.read {
+            Self::add(&mut self.read, f);
+        }
+        for p in o.pages {
+            match self.pages.iter_mut().find(|x| x.url == p.url) {
+                Some(x) => x.title = p.title.or(x.title.take()),
+                None => self.pages.push(p),
+            }
+        }
         for f in &o.folders {
             Self::add(&mut self.folders, f);
         }
@@ -92,6 +110,13 @@ impl Touched {
                 Some("Write" | "Edit" | "MultiEdit" | "NotebookEdit") => {
                     if let Some(p) = input.file_path.as_ref().or(input.notebook_path.as_ref()) {
                         Self::add(&mut self.files, p);
+                    }
+                }
+                Some("Read") => {
+                    if let Some(p) = &input.file_path
+                        && kind_of(p) == FileKind::Document
+                    {
+                        Self::add(&mut self.read, p);
                     }
                 }
                 Some(shell @ ("Bash" | "PowerShell")) => {
@@ -182,6 +207,15 @@ pub struct TypedMessage {
     pub named: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub named_more: usize,
+    /// Documents the assistant read in this turn, at most
+    /// [`MAX_TURN_READ`].
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub read_more: usize,
+    /// Pages it published in this turn.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<Page>,
     /// The folders the turn worked in.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
@@ -222,6 +256,9 @@ impl TypedMessage {
             files_more: 0,
             named: Vec::new(),
             named_more: 0,
+            read: Vec::new(),
+            read_more: 0,
+            pages: Vec::new(),
             folders: Vec::new(),
             until: None,
             queued: false,
@@ -237,6 +274,8 @@ impl TypedMessage {
             files: std::mem::take(&mut self.files),
             targets: std::mem::take(&mut self.named),
             mentions: Vec::new(),
+            read: std::mem::take(&mut self.read),
+            pages: std::mem::take(&mut self.pages),
             folders: std::mem::take(&mut self.folders),
             until: self.until.take(),
         };
@@ -260,6 +299,12 @@ impl TypedMessage {
             .max(named.len().saturating_sub(MAX_TURN_NAMED));
         named.truncate(MAX_TURN_NAMED);
         self.named = named;
+        let mut read = all.read;
+        read.retain(|f| !all.files.contains(f));
+        self.read_more = self.read_more.max(read.len().saturating_sub(MAX_TURN_READ));
+        read.truncate(MAX_TURN_READ);
+        self.read = read;
+        self.pages = all.pages;
         self.files = all.files;
         self.folders = all.folders;
         self.until = all.until.filter(|u| Some(u) > self.time.as_ref());
@@ -1190,6 +1235,22 @@ struct RawInput {
     file_path: Option<String>,
     notebook_path: Option<String>,
     command: Option<Lenient>,
+    title: Option<Lenient>,
+}
+
+/// The text of a tool's result: read only for a call that may have
+/// published a page, and never kept.
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum ToolText {
+    Text(String),
+    Parts(Vec<ToolPart>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolPart {
+    text: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1199,6 +1260,10 @@ struct RawBlock {
     text: Option<String>,
     name: Option<String>,
     input: Option<RawInput>,
+    id: Option<String>,
+    tool_use_id: Option<String>,
+    is_error: Option<bool>,
+    content: Option<ToolText>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1531,6 +1596,9 @@ struct Builder {
     pending_text: AssistantText,
     /// What was touched before the first candidate.
     before_first: Touched,
+    /// Calls that may publish a page and have no result yet, with the
+    /// title they give it.
+    publishing: std::collections::HashMap<String, Option<String>>,
     /// A read that starts in the middle: the format known from elsewhere
     /// and the typed messages before it.
     tail: Option<(TranscriptFormat, usize)>,
@@ -1724,7 +1792,10 @@ impl Builder {
                             texts.extend(segments_of(&t));
                         }
                         Some("image") => texts.push(Segment::Image),
-                        Some("tool_result") => tool_result = true,
+                        Some("tool_result") => {
+                            tool_result = true;
+                            self.result(b);
+                        }
                         _ => {}
                     }
                 }
@@ -1747,6 +1818,30 @@ impl Builder {
             return;
         }
         self.candidate(texts, time, by_origin, by_shape, false);
+    }
+
+    /// The result of a call that may have published a page: the page.
+    fn result(&mut self, b: RawBlock) {
+        let Some(title) = b.tool_use_id.and_then(|id| self.publishing.remove(&id)) else {
+            return;
+        };
+        let text = match b.content {
+            Some(ToolText::Text(t)) => t,
+            Some(ToolText::Parts(p)) => p
+                .into_iter()
+                .filter_map(|p| p.text)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            _ => return,
+        };
+        if b.is_error != Some(true)
+            && let Some(page) = page_of(&text, title)
+        {
+            self.turn().merge(Touched {
+                pages: vec![page],
+                ..Touched::default()
+            });
+        }
     }
 
     /// A line that may be a typed message: its own words kept up to the
@@ -1786,6 +1881,17 @@ impl Builder {
         let Some(RawContent::Blocks(blocks)) = raw.message.and_then(|m| m.content) else {
             return;
         };
+        for b in &blocks {
+            let title = match b.input.as_ref().and_then(|i| i.title.as_ref()) {
+                Some(Lenient::Text(t)) => Some(t.clone()),
+                _ => None,
+            };
+            if let (Some("tool_use"), Some(id), Some(name)) = (b.kind.as_deref(), &b.id, &b.name)
+                && publishes(name, title.as_deref())
+            {
+                self.publishing.insert(id.clone(), title);
+            }
+        }
         // A subagent's lines give what it touched, never its text.
         self.turn().blocks(&blocks, cwd.as_deref());
         if side {
@@ -1918,6 +2024,9 @@ impl Builder {
                     files_more: 0,
                     named: Vec::new(),
                     named_more: 0,
+                    read: Vec::new(),
+                    read_more: 0,
+                    pages: Vec::new(),
                     folders: Vec::new(),
                     until: None,
                     queued: c.queued,
@@ -2679,6 +2788,9 @@ pub(crate) mod tests {
             files_more: 0,
             named: vec![],
             named_more: 0,
+            read: Vec::new(),
+            read_more: 0,
+            pages: Vec::new(),
             folders: vec![],
             until: None,
             queued: false,
@@ -2809,6 +2921,9 @@ pub(crate) mod tests {
             files_more: 0,
             named: vec![],
             named_more: 0,
+            read: Vec::new(),
+            read_more: 0,
+            pages: Vec::new(),
             folders: vec![],
             until: None,
             queued: false,

@@ -81,6 +81,7 @@ The yardstick while building: would this have helped the first user? Each case b
 6. A cancellation deadline was missed. `europenny facts deadlines` must list what is due within a window and what is overdue.
 7. A set of everyday questions was answered once with the tools and once with plain file search, and file search won on coverage: a handful of sheets against hundreds of files, and only a fraction of the deadlines the files held. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
 8. A session told the person that a paper was not on file and advised from memory, while the paper lay in a folder outside the data folder. Starting from the role it belongs to, the paper is expected: the hunt finds it, or the person is asked once and the answer is recorded. Details in `docs/PERSONA.md`.
+9. A session could not find a file or repository that another session had worked on a few hours before, and searched the disk. `recent_work`, and `search`, must name its path, the chat and what was asked there, also while that chat is still running. Details in `docs/SESSIONS.md`.
 
 Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (a token amount several times, then the full price), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
 

@@ -218,6 +218,11 @@ pub fn render_brief(f: &BriefFacts) -> String {
             return out;
         }
     }
+    // Then the pointer to recent_work, which the server instructions hold too.
+    out = out.replacen(&format!("{WORK_RULE}\n"), "", 1);
+    if out.chars().count() <= BRIEF_CHARS {
+        return out;
+    }
     out.chars().take(BRIEF_CHARS - 3).collect::<String>() + "..."
 }
 

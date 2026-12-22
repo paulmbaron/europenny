@@ -7,8 +7,8 @@ use std::fmt::Write as _;
 use europenny_sessions::{
     By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest, RecentWork,
     ResolutionDraft, SetAction, Skip, confirm, coverage, decision_summary, list_decisions_cached,
-    list_projects, note_session, project_card_cached, queue_view, recent_work, session_digest,
-    session_guide, sessions_config, set_project,
+    list_projects, normal_path, note_session, project_card_cached, queue_view, recent_work,
+    session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -235,6 +235,32 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
             by_path_only: false,
         },
     )?;
+    // Which documents a later reading into the index would start from.
+    let mut r = r;
+    let view = crate::index::index_view(ctx);
+    if !view.not_read {
+        let data = normal_path(&ctx.settings.data_dir.to_string_lossy(), cfg!(windows));
+        let entries: std::collections::HashSet<String> = view
+            .index
+            .entries()
+            .iter()
+            .map(|e| e.path.to_lowercase())
+            .collect();
+        r.mark_indexed(|p| {
+            data.as_deref()
+                .and_then(|d| {
+                    let head = p.get(..d.len())?;
+                    let rel = p[d.len()..].strip_prefix('/')?.to_lowercase();
+                    head.eq_ignore_ascii_case(d).then_some(rel)
+                })
+                .is_some_and(|rel| {
+                    entries.contains(&rel)
+                        || rel
+                            .match_indices('/')
+                            .any(|(i, _)| entries.contains(&rel[..=i]))
+                })
+        });
+    }
     match format {
         Format::Json => to_json(&r),
         Format::Text => Ok(r.render_text()),
@@ -913,6 +939,92 @@ mod tests {
             _ => Map::new(),
         };
         call_tool(&ctx, name, Some(&map))
+    }
+
+    #[test]
+    fn a_file_of_one_chat_is_found_by_recent_work_and_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        for d in [
+            "data/_europenny",
+            "data/wohnen",
+            "root/p",
+            "code/pump-tool/.git",
+        ] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let whole = |p: &str| tmp.path().join(p).to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            data.join("_europenny/europenny.toml"),
+            format!("[sessions]\nroots = [\"{}\"]\n", whole("root")),
+        )
+        .unwrap();
+        let mut s = Settings::new(&data);
+        s.db_path = tmp.path().join("missing.db");
+        let plan = whole("code/pump-tool/docs/plan.md");
+        let write = json!({"type": "assistant", "timestamp": "2026-12-18T09:01:00Z",
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Write",
+                "input": {"file_path": plan, "content": "x"}}]}})
+        .to_string();
+        let t = tmp.path().join("root/p/s1.jsonl");
+        let text = typed("Plan the depth check.", "2026-12-18T09:00:00Z") + "\n" + &write + "\n";
+        std::fs::write(&t, text).unwrap();
+        // Registered minutes ago, never swept.
+        let input = json!({"session_id": "s1", "transcript_path": t}).to_string();
+        europenny_sessions::mark(&data, input.as_bytes(), "2026-12-18T09:02:00.000Z", false)
+            .unwrap();
+        let r = call(&s, "recent_work", json!({"query": "pump plan", "days": 2}));
+        assert!(!r.is_error, "{}", r.text);
+        for part in [
+            format!("repo {}", whole("code/pump-tool")),
+            "chat s1: \"Plan the depth check.\"".into(),
+            "docs/plan.md [no longer there]".into(),
+            "no index entry: 1 of the 1 documents".into(),
+        ] {
+            assert!(r.text.contains(&part), "{part}: {}", r.text);
+        }
+        let r = call(
+            &s,
+            "recent_work",
+            json!({"query": "pump", "format": "json"}),
+        );
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(v["places"][0]["how"], "written");
+        assert_eq!(v["places"][0]["files"][0]["indexed"], false);
+        for bad in [
+            json!({"limit": 0}),
+            json!({"days": 0}),
+            json!({"format": "x"}),
+        ] {
+            assert!(call(&s, "recent_work", bad).is_error);
+        }
+        // A session that only searches finds it too, and the project's folder.
+        let folder = whole("code/pump-tool");
+        let p = call(
+            &s,
+            "project_set",
+            json!({"action": "create", "slug": "pump-tool", "title": "Pump tool",
+                "goal": "Check the depth.", "where": [folder],
+                "session": "s1", "quote": "Plan the depth check.", "position": 1}),
+        );
+        assert!(!p.is_error, "{}", p.text);
+        let r = call(&s, "search", json!({"query": "pump-tool"}));
+        assert!(
+            r.text.contains("worked on in chats (1 place)"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains(&format!("where: {folder}")), "{}", r.text);
+        let r = call(
+            &s,
+            "search",
+            json!({"query": "pump-tool", "format": "json"}),
+        );
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(
+            (&v["work_total"], &v["projects_total"]),
+            (&json!(1), &json!(1))
+        );
     }
 
     #[test]

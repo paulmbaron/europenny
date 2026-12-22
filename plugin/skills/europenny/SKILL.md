@@ -1,6 +1,6 @@
 ---
 name: europenny
-description: The person's papers, money and decisions. Use when they send or drop a document (photo, PDF, mail) about finances, contracts, insurance, car, tax or household; ask about a contract, a payment, a deadline or what is open; state a decision about such a matter; ask for the weekly check; or ask to update europenny.
+description: The person's papers, money and decisions. Use when they send or drop a document (photo, PDF, mail) about finances, contracts, insurance, car, tax or household; ask about a contract, a payment, a deadline or what is open; state a decision about such a matter; ask for the weekly check; find a file of another chat; or ask to update europenny.
 ---
 
 # europenny
@@ -10,7 +10,8 @@ europenny keeps one person's papers, bank bookings and decisions in their data f
 ## When to use it
 - A chat about the person's papers or money: start with `overview`.
 - A paper arrives: follow `intake_guide`. `inbox` lists what waits.
-- One contract or relationship: `subject`. To look something up: `subjects`, `search`.
+- One contract or relationship: `subject`. Look up: `subjects`, `search`.
+- File or repo not found: ask `recent_work` before searching the disk.
 - Before advising in an area, read its `decisions`. When the person states a fact or decides something, record it in the same turn with `session_note`.
 - Deadlines, findings and follow-ups of an area (`deadlines`, `findings`, `decisions`) come up when the chat is about that area, never in another area's chat, and never as a list nobody asked for.
 

@@ -26,6 +26,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::{AGENT_BYTES, add_agents, stamp_time};
 use crate::error::SessionError;
+use crate::kinds::{Page, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
 use crate::queue::{
     QueueEntry, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest, noted_part,
@@ -93,6 +94,14 @@ pub struct ArchivedMessage {
     pub named: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
     pub named_more: usize,
+    /// Documents it read, and how many more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+    #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
+    pub read_more: usize,
+    /// Pages it published.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pages: Vec<Page>,
     /// The folders the turn worked in.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub folders: Vec<String>,
@@ -123,6 +132,9 @@ impl ArchivedMessage {
             files_more: m.files_more,
             named: m.named.clone(),
             named_more: m.named_more,
+            read: m.read.clone(),
+            read_more: m.read_more,
+            pages: m.pages.clone(),
             folders: m.folders.clone(),
             until: m.until.clone(),
             queued: m.queued,
@@ -146,6 +158,9 @@ impl ArchivedMessage {
             files_more: self.files_more,
             named: self.named.clone(),
             named_more: self.named_more,
+            read: self.read.clone(),
+            read_more: self.read_more,
+            pages: self.pages.clone(),
             folders: self.folders.clone(),
             until: self.until.clone(),
             queued: self.queued,
@@ -605,12 +620,17 @@ pub fn plan_append(
                         k.folders.clone_from(&l.folders);
                         k.until.clone_from(&l.until);
                         k.named.clone_from(&l.named);
+                        k.read.clone_from(&l.read);
+                        k.pages.clone_from(&l.pages);
+                        k.read_more = k.read_more.max(l.read_more);
                         k.files_more = k.files_more.max(l.files_more);
                         k.named_more = k.named_more.max(l.named_more);
                         k.touch(Touched {
                             files: m.files.clone(),
                             targets: m.named.clone(),
                             mentions: Vec::new(),
+                            read: m.read.clone(),
+                            pages: m.pages.clone(),
                             folders: m.folders.clone(),
                             until: m.until.clone(),
                         });
@@ -1455,10 +1475,40 @@ pub struct ChatMessage {
     /// Files its shell commands name.
     pub named: Vec<String>,
     pub named_more: usize,
+    /// Links and paths the person names in the message.
+    pub given: Vec<String>,
+    /// Documents the assistant read.
+    pub read: Vec<String>,
+    pub read_more: usize,
+    /// Pages it published.
+    pub pages: Vec<Page>,
+    /// Characters of text pasted into the message, blocks shorter than
+    /// [`PASTE_CHARS`] left out. The content is not kept anywhere.
+    pub pasted: usize,
     pub folders: Vec<String>,
 }
 
+/// A pasted block shorter than this is not worth a pointer: a word, a
+/// path, a short error. It says nothing about the worth of longer ones.
+pub const PASTE_CHARS: usize = 500;
+
 impl ChatMessage {
+    /// Take in what the words of `m` name, relative paths below the first
+    /// folder of the turn.
+    fn with_given(mut self, m: &TypedMessage) -> ChatMessage {
+        self.given.clear();
+        for s in &m.segments {
+            if let Segment::Own(t) = s {
+                for g in given_in(t, self.folders.first().map(String::as_str)) {
+                    if !self.given.contains(&g) {
+                        self.given.push(g);
+                    }
+                }
+            }
+        }
+        self
+    }
+
     pub(crate) fn of(session: &str, m: &TypedMessage) -> ChatMessage {
         ChatMessage {
             session: session.to_string(),
@@ -1470,8 +1520,21 @@ impl ChatMessage {
             files_more: m.files_more,
             named: m.named.clone(),
             named_more: m.named_more,
+            given: Vec::new(),
+            read: m.read.clone(),
+            read_more: m.read_more,
+            pages: m.pages.clone(),
+            pasted: m
+                .segments
+                .iter()
+                .map(|s| match s {
+                    Segment::Pasted(n) if *n >= PASTE_CHARS => *n,
+                    _ => 0,
+                })
+                .sum(),
             folders: m.folders.clone(),
         }
+        .with_given(m)
     }
 }
 
@@ -1694,11 +1757,13 @@ fn chat_messages(
                 }
                 continue;
             }
-            let mut c = ChatMessage::of(id, &m.typed());
+            let typed = m.typed();
+            let mut c = ChatMessage::of(id, &typed);
             // An archive line from before folders were kept: the folder
             // the chat started in.
             if c.folders.is_empty() {
                 c.folders.extend(a.cwd.clone());
+                c = c.with_given(&typed);
             }
             if c.text.is_empty() && c.files.is_empty() && c.folders.is_empty() {
                 continue;

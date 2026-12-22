@@ -23,6 +23,7 @@ mod commands;
 mod digest;
 mod error;
 mod guide;
+mod kinds;
 mod names;
 mod note;
 mod notefile;
@@ -87,8 +88,8 @@ pub use queue::{
     sweep_with, tmp_is_young, visible,
 };
 pub use recent::{
-    ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, RecentRequest, RecentWork, Skip, WorkFile,
-    WorkPlace, WorkTouch, chat_work, normal_path, recent_work,
+    ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Reach, RecentRequest, RecentWork, Skip,
+    WorkFile, WorkPlace, WorkTouch, chat_work, normal_path, recent_work,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,

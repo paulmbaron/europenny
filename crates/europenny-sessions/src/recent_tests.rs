@@ -7,7 +7,7 @@ use serde_json::json;
 
 use crate::archive::{ChatCache, ChatMessage, archived_chats_cached};
 use crate::recent::{
-    ChatWork, LIVE_BYTES, RecentRequest, RecentWork, Skip, chat_work_within, normal_path,
+    ChatWork, LIVE_BYTES, Reach, RecentRequest, RecentWork, Skip, chat_work_within, normal_path,
     recent_work,
 };
 use crate::transcript::{MAX_TURN_FILES, MAX_TURN_NAMED, read_transcript};
@@ -95,8 +95,8 @@ impl World {
         let end = Instant::now() + Duration::from_secs(120);
         chat_work_within(&self.data(), &mut c, a, LIVE_BYTES, end).unwrap()
     }
-    /// The world lies in the temporary folder, which `Skip` always holds on
-    /// Windows: with words asked for, the places are found all the same.
+    /// The world lies in the temporary folder, so only the client's folder
+    /// is left out here.
     fn find(&self, words: &str) -> RecentWork {
         let w = self.work();
         let skip = Skip::of(w.client.iter().map(String::as_str));
@@ -142,8 +142,11 @@ fn a_file_one_chat_wrote_is_found_by_the_next_archived_or_not() {
         assert_eq!((p.last.session.as_str(), p.last.position), ("a", Some(1)));
         assert_eq!(p.last.asked, "Fix the depth table.");
         assert_eq!(p.last.time.as_deref(), Some("2026-12-20T09:05:00.000Z"));
-        assert_eq!(p.files[0].path, f);
-        assert!(!p.files[0].only_named);
+        // Inside a repository the repository stands for a source file.
+        assert_eq!(
+            (p.files.len(), p.source_files, p.how),
+            (0, 1, Reach::Written)
+        );
         assert!(!r.render_text().contains("SECRET"));
     };
     // Registered, not archived: the sweep did not come to it.
@@ -220,7 +223,7 @@ fn files_from_commands_and_subagents_and_no_git() {
         let r = w.find("table");
         assert_eq!(paths(&r)[0], made, "{r:?}");
         let f = &r.places[0].files[0];
-        assert!(f.only_named && f.exists == Some(true));
+        assert!(f.how == Reach::NamedInCommand && f.exists == Some(true));
         assert_eq!(r.places[0].kind, "folder");
         assert!(
             r.render_text().contains("table.csv [named in a command]"),
@@ -228,7 +231,7 @@ fn files_from_commands_and_subagents_and_no_git() {
             r.render_text()
         );
         let r = w.find("agent.rs");
-        assert_eq!(paths(&r), [agent.clone()]);
+        assert_eq!(paths(&r), [agent.as_str()]);
         assert_eq!(r.places[0].last.position, Some(2));
         let r = w.find("gone.csv");
         assert_eq!(r.places[0].files[0].exists, Some(false));
@@ -257,7 +260,7 @@ fn a_huge_transcript_stays_within_the_bound_and_its_end_is_read() {
     w.chat("a", &lines);
     sweep_registers(&w, "a");
     let r = w.find("late.rs");
-    assert_eq!(paths(&r), [f.clone()]);
+    assert_eq!(paths(&r), [f.as_str()]);
     assert_eq!(r.places[0].last.position, None);
     assert!(r.render_text().contains("was not read"));
     assert!(
@@ -492,4 +495,97 @@ fn timing_on_80_mb() {
     timed("archived, grown", &mut || {
         assert_eq!(w.find("new.rs").places.len(), 1);
     });
+}
+
+#[test]
+fn what_came_in_ranks_over_what_was_made_and_read() {
+    let w = World::new();
+    std::fs::create_dir_all(w.tmp.path().join("work/repo/.git")).unwrap();
+    let cwd = w.path("work/repo");
+    let given = w.file("papers/lease offer.pdf");
+    let made = w.file("notes/lease.md");
+    let read = w.file("old/lease.docx");
+    let doc = w.file("work/repo/docs/lease.md");
+    let script = w.file("bin/lease.py");
+    let shot = w.file("shots/lease.png");
+    let src = w.file("work/repo/src/lease.rs");
+    let paste = format!(
+        "Compare it with this.\n<pasted_content>{}</pasted_content>",
+        "PRIVATE ".repeat(100)
+    );
+    let at = |m: u32| format!("2026-12-20T09:{m:02}:00Z");
+    let call = json!({"type": "assistant", "timestamp": at(6), "isSidechain": false, "cwd": cwd,
+        "message": {"role": "assistant", "content": [{"type": "tool_use", "id": "t1",
+            "name": "mcp__pages__create", "input": {"title": "Lease summary"}}]}})
+    .to_string();
+    let result = json!({"type": "user", "timestamp": at(7), "isSidechain": false, "cwd": cwd,
+        "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1",
+            "content": [{"type": "text", "text": "OUTPUT at https://example.org/p/7 done"}]}]}})
+    .to_string();
+    w.chat(
+        "a",
+        &[
+            typed(
+                &format!("Read \"{given}\" and https://example.org/lease/terms please."),
+                &at(1),
+                &cwd,
+            ),
+            write(&made, &at(2), &cwd),
+            write(&doc, &at(3), &cwd),
+            write(&src, &at(3), &cwd),
+            write(&script, &at(3), &cwd),
+            write(&shot, &at(3), &cwd),
+            tool("Read", json!({"file_path": read}), &at(4), &cwd, false),
+            tool("Read", json!({"file_path": src}), &at(4), &cwd, false),
+            call,
+            result,
+            typed(&paste, &at(8), &cwd),
+        ],
+    );
+    sweep_registers(&w, "a");
+    for _ in 0..2 {
+        let r = w.find("lease");
+        let order: Vec<(&str, Reach)> = r.places.iter().map(|p| (p.kind, p.how)).collect();
+        // One turn, so equal strength is ordered by path. The script is last.
+        assert_eq!(
+            order,
+            [
+                ("folder", Reach::Given),
+                ("link", Reach::Given),
+                ("folder", Reach::Written),
+                ("repo", Reach::Written),
+                ("link", Reach::Written),
+                ("folder", Reach::Read),
+                ("folder", Reach::Written),
+            ],
+            "{r:#?}"
+        );
+        assert_eq!(
+            paths(&r),
+            [&given, &made, &doc, &read, &script].map(String::clone)
+        );
+        assert_eq!(r.places[4].title.as_deref(), Some("Lease summary"));
+        assert_eq!(r.places[4].path, "https://example.org/p/7");
+        assert_eq!(r.places[3].source_files, 1);
+        assert_eq!(r.left_out, 1, "the image");
+        // The paste: by the words typed beside it, never by itself.
+        assert!(r.pastes.is_empty());
+        let r = w.find("compare");
+        assert_eq!((r.pastes_total, r.pastes[0].chars), (1, 800));
+        let text = r.render_text();
+        assert!(text.contains("pasted text, 800 characters, content not kept"));
+        let r = w.find("");
+        assert!(r.pastes.is_empty() && r.pastes_total == 1);
+        assert!(r.render_text().contains("pasted text in 1 more message"));
+        sweep(&w.data(), NOW, false).unwrap();
+        let raw = std::fs::read_to_string(crate::archive_path(&w.data(), "a")).unwrap();
+        assert!(!raw.contains("PRIVATE") && !raw.contains("OUTPUT"), "{raw}");
+    }
+    let mut r = w.find("lease");
+    r.mark_indexed(|p| p == given);
+    assert_eq!(r.places[0].files[0].indexed, Some(true));
+    assert!(
+        r.render_text()
+            .contains("no index entry: 3 of the 4 documents")
+    );
 }
