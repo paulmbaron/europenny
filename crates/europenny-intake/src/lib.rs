@@ -34,7 +34,7 @@ mod write;
 #[cfg(test)]
 mod testutil;
 
-pub use config::{DEFAULT_MAX_ORIGINAL_MB, Folders, IntakeConfig};
+pub use config::{DEFAULT_MAX_ORIGINAL_MB, Folders, IntakeConfig, used_before};
 pub use digest::{
     DEADLINE_DAYS, DIGEST_TARGET_CHARS, Digest, DigestOptions, EVENT_LIST_CAP, Event, FiledLine,
     MARKER_FILE, MarkRead, Section, Since, digest, digest_read_until, digest_unseen, events_of,

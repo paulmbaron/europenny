@@ -33,6 +33,9 @@ function Install-Europenny {
     $base = if ($env:EUROPENNY_BASE_URL) { $env:EUROPENNY_BASE_URL } else { "$repo/releases/latest/download" }
     $dir = if ($env:EUROPENNY_INSTALL_DIR) { $env:EUROPENNY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\europenny' }
 
+    # A relative one counts from where the shell is; .NET would take another.
+    $dir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($dir)
+
     $build = "Build it instead (needs Rust and a C compiler): cargo install --locked --git $repo europenny-cli"
 
     # A 32-bit PowerShell names the real processor in the second variable.

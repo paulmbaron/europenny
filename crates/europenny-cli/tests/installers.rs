@@ -286,6 +286,25 @@ fn the_powershell_installer() {
     }
     let added = std::fs::read_to_string(&path_file).unwrap();
     assert_eq!(added.lines().next(), dir.to_str(), "{added}");
+    // A folder named from where the shell is, which is not where .NET is.
+    std::fs::remove_file(&path_file).unwrap();
+    for _ in 0..2 {
+        let o = powershell(
+            "function Add-EuropennyUserPath([string]$Dir) { Add-Content -LiteralPath $env:T_PATH -Value $Dir }; Set-Location -LiteralPath $env:T_AT; Get-Content -Raw -LiteralPath $env:T_SCRIPT | Invoke-Expression",
+            &[
+                ("EUROPENNY_BASE_URL", &release),
+                ("EUROPENNY_INSTALL_DIR", Path::new("near")),
+                ("T_AT", tmp.path()),
+                ("T_PATH", &path_file),
+                ("T_SCRIPT", &script),
+            ],
+        );
+        assert!(o.status.success(), "{}", said(&o));
+    }
+    let near = tmp.path().join("near");
+    assert!(near.join("europenny.exe").is_file());
+    let added = std::fs::read_to_string(&path_file).unwrap();
+    assert_eq!(added.lines().next(), near.to_str(), "{added}");
     let exe = dir.join("europenny.exe");
     let before = std::fs::read(&exe).unwrap();
     // A new program that does not start: the old one, and nothing else, is

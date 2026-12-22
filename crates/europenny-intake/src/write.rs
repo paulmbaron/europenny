@@ -50,6 +50,7 @@ use europenny_facts::{FactBase, Location, Reviewed, parse_sheet, sha256_copy, sh
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
+use crate::config::{NEW_INBOX, OWN_INBOX};
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, filed_hashes, human_size};
@@ -565,6 +566,41 @@ fn resolve_original(
     }
 }
 
+/// True for the person's own `inbox`, which europenny left alone and which
+/// is no vault to offer.
+fn own_inbox(cfg: &IntakeConfig, name: &str) -> bool {
+    cfg.inbox_dir == OWN_INBOX && name.eq_ignore_ascii_case(NEW_INBOX)
+}
+
+/// The id of the sheet the file `abs` belongs to: one that lists it under
+/// `originals`, or one beside it in a sheets folder that names it by its own
+/// name (`<id>.pdf`, `<id>-2.pdf`), readable or not.
+fn sheet_of(cfg: &IntakeConfig, base: &FactBase, root: &Path, abs: &Path) -> Option<String> {
+    let rel = shown(abs.strip_prefix(root).ok()?);
+    let lower = rel.to_lowercase();
+    if let Some(s) = base
+        .sheets()
+        .iter()
+        .find(|s| s.originals.iter().any(|o| o.file.to_lowercase() == lower))
+    {
+        return Some(s.id.clone());
+    }
+    let segs: Vec<&str> = rel.split('/').collect();
+    if segs.len() < 3 || !segs[1].eq_ignore_ascii_case(cfg.facts.sheets_dir()) {
+        return None;
+    }
+    let stem = abs.file_stem()?.to_str()?;
+    let page = stem
+        .rsplit_once('-')
+        .filter(|(_, n)| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        .map(|(s, _)| s);
+    [Some(stem), page]
+        .into_iter()
+        .flatten()
+        .find(|s| std::fs::symlink_metadata(abs.with_file_name(format!("{s}.md"))).is_ok())
+        .map(str::to_string)
+}
+
 /// Resolve an original inside the inbox: a regular file (after following
 /// links), not a link itself.
 fn resolve_in_inbox(
@@ -774,6 +810,12 @@ pub fn plan_write(
                     continue;
                 }
             };
+            if outside && let Some(sheet) = sheet_of(cfg, base, &root_canon, &abs) {
+                refusals.push(format!(
+                    "`{given}` belongs to the sheet {sheet}, so it is filed already; look it up with search"
+                ));
+                continue;
+            }
             // The inbox listing says so for a file in it; nothing else would
             // say it for one outside.
             if outside && let Some(ids) = filed.get(&sha256) {
@@ -890,12 +932,13 @@ pub fn plan_write(
         match std::fs::symlink_metadata(&vault_dir) {
             Err(_) if req.create_vault => {}
             Err(_) => match default_roots(root, &cfg.inbox_dir) {
-                Ok(known) if known.is_empty() => {
+                Ok(known) if known.iter().all(|n| own_inbox(cfg, n)) => {
                     // The first one needs no permission, so no warning.
                     plan.check.problems.retain(|p| p.code != "new_vault");
                     plan.first_vault = Some(v.clone());
                 }
-                Ok(known) => {
+                Ok(mut known) => {
+                    known.retain(|n| !own_inbox(cfg, n));
                     let more = known.len().saturating_sub(MAX_SECTION);
                     let more = if more > 0 {
                         format!(" and {more} more")
@@ -2585,6 +2628,23 @@ mod vault_tests {
     use super::*;
     use crate::testutil::draft;
 
+    fn offered(cfg: &IntakeConfig) -> String {
+        let t = draft("gym-price-letter.md")
+            .replace("title:", "source: \"mail:m1\"\ntitle:")
+            .replace("vault: vertraege", "vault: home");
+        let req = WriteRequest {
+            draft: &t,
+            vault: None,
+            originals: &[],
+            create_vault: false,
+        };
+        let day = europenny_facts::parse_iso_date("2026-12-04").unwrap();
+        plan_write(cfg, &cfg.load_base().unwrap(), &req, day)
+            .unwrap()
+            .refusals
+            .join("\n")
+    }
+
     /// Folders the person already has are named, not joined by another.
     #[test]
     fn the_first_vault_is_asked_for_beside_other_folders() {
@@ -2611,6 +2671,14 @@ mod vault_tests {
         let e = plan.refusals.join("\n");
         assert!(e.contains("Auto, Wohnen") && !e.contains("eingang"), "{e}");
         assert!(of("Wohnen").can_write());
+        // The person's own inbox is no vault to offer.
+        std::fs::create_dir(tmp.path().join("Inbox")).unwrap();
+        let cfg = cfg.clone().with_inbox_dir("europenny-inbox");
+        let e = offered(&cfg);
+        assert!(
+            e.contains("Wohnen") && !e.to_lowercase().contains("inbox,"),
+            "{e}"
+        );
     }
 
     #[test]
@@ -2811,7 +2879,7 @@ mod outside_tests {
             std::fs::write(&p, "x").unwrap();
             p.to_string_lossy().into_owned()
         };
-        let sheet = "vertraege/akten/filed.pdf";
+        let sheet = "vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.pdf";
         std::fs::write(data.path().join(sheet), "x").unwrap();
         for (given, why) in [
             (mk(".claude/notes.txt"), "hidden folder"),
@@ -2824,7 +2892,7 @@ mod outside_tests {
             (dl.path().to_string_lossy().into_owned(), "not an image"),
             (
                 data.path().join(sheet).to_string_lossy().into_owned(),
-                "sheets folder",
+                "belongs to the sheet",
             ),
             ("//server/share/x.pdf".to_string(), "network"),
             (mk("notes.md"), "not an image"),
@@ -2871,8 +2939,6 @@ mod outside_tests {
         };
         for (rel, why) in [
             ("_europenny/scan.pdf", "belongs to europenny"),
-            ("vertraege/akten/scan.pdf", "sheets folder"),
-            ("vertraege/AKTEN/scan.pdf", "sheets folder"),
             ("vertraege/.keys/scan.pdf", "hidden"),
             ("vertraege/notes.txt", "not an image"),
             // A second stream of a file, not a paper.
@@ -2886,6 +2952,33 @@ mod outside_tests {
             &data.path().join("linked"),
             &data.path().join("vertraege")
         ));
+        // In a sheets folder: what belongs to a sheet is refused, also when
+        // it was changed since or the sheet does not list it.
+        let sheet = "vertraege/akten/2020-01-01-x-one";
+        let listed = format!(
+            "---\nid: 2020-01-01-x-one\nsubject: x\noriginals:\n  - {{file: vertraege/akten/Listed.pdf, sha256: {}}}\n---\n",
+            "0".repeat(64)
+        );
+        std::fs::write(data.path().join(format!("{sheet}.md")), listed).unwrap();
+        for rel in [
+            "vertraege/akten/Listed.pdf".to_string(),
+            format!("{sheet}.pdf"),
+            format!("{sheet}-2.pdf"),
+        ] {
+            let e = refused(&c, &[put(&rel)]);
+            assert!(e.contains("belongs to the sheet"), "{rel}: {e}");
+            std::fs::remove_file(data.path().join(rel)).unwrap();
+        }
+        let own = put("vertraege/akten/Vertrag.pdf");
+        let plan = plan_write(
+            &c,
+            &c.load_base().unwrap(),
+            &req(&text(), std::slice::from_ref(&own)),
+            today(),
+        )
+        .unwrap();
+        assert!(plan.can_write(), "{:?}", plan.refusals);
+        std::fs::remove_file(&own).unwrap();
         let given = put("vertraege/2026/Letter.pdf");
         let e = refused(&c, &[put("linked/2026/Letter.pdf")]);
         assert!(e.contains("through a link"), "{e}");

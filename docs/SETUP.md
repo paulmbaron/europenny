@@ -75,7 +75,7 @@ archive = false
 Nothing is written outside the data folder, and nothing goes over the network.
 
 ## The names of the folders
-A new data folder gets `inbox` for what waits (`europenny-inbox` when you have an `inbox` with something in it) and a folder `sheets` inside each top folder. The names stand in `_europenny/europenny.toml` and can be others; a data folder used before this setting, without the table, keeps `eingang` and `akten`. When the names cannot be told, because the file is damaged or gone, every tool says so and how to correct it:
+A new data folder gets `inbox` for what waits (`europenny-inbox` when you have an `inbox` with something in it) and a folder `sheets` inside each top folder. The names stand in `_europenny/europenny.toml` and can be others; a data folder used before this setting, without the table, keeps `eingang` and `akten` (an `Akten` folder of your own without a europenny sheet in it does not count). When the names cannot be told, because the file is damaged or gone, every tool says so and how to correct it:
 
 ```toml
 [folders]

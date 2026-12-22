@@ -30,9 +30,9 @@ impl Default for Folders {
 
 /// The names of a new data folder; the inbox is [`OWN_INBOX`] when the
 /// person has an `inbox` with something in it already.
-const NEW_INBOX: &str = "inbox";
+pub(crate) const NEW_INBOX: &str = "inbox";
 const NEW_SHEETS: &str = "sheets";
-const OWN_INBOX: &str = "europenny-inbox";
+pub(crate) const OWN_INBOX: &str = "europenny-inbox";
 
 /// The settings file a new data folder starts with.
 fn new_settings(inbox: &str) -> String {
@@ -56,8 +56,11 @@ sheets = \"{NEW_SHEETS}\"
 /// What the top of a data folder shows about its folder names.
 #[derive(Debug, Default)]
 struct Seen {
-    /// `eingang`, or an `akten` in a top folder.
+    /// `eingang`, or an `akten` in a top folder that is europenny's: it
+    /// holds a sheet, or `_europenny` was used before.
     old: bool,
+    /// `_europenny`, used or not.
+    tool: bool,
     /// A `sheets` in a top folder.
     sheets: bool,
     inbox: bool,
@@ -126,11 +129,48 @@ fn look(data_dir: &Path) -> Seen {
             }
         }
     }
+    // The person's own `Akten` is no trace of europenny.
+    if akten && !used_before(data_dir) {
+        match holds_sheet(data_dir) {
+            Ok(x) => akten = x,
+            Err(p) => {
+                akten = false;
+                seen.unreadable.get_or_insert(p);
+            }
+        }
+    }
+    seen.tool = there(&data_dir.join("_europenny")) != Some(false);
     seen.old = eingang || akten;
     seen.sheets = sheets;
     seen.inbox = inbox;
     seen.own_inbox = own_inbox;
     seen
+}
+
+/// Whether a sheet lies in a folder of the old name, or what of it cannot be
+/// read.
+fn holds_sheet(data_dir: &Path) -> Result<bool, String> {
+    let base = europenny_facts::FactBase::load(data_dir, &Config::default())
+        .map_err(|e| europenny_facts::one_line(&e.to_string()))?;
+    if !base.sheets().is_empty() {
+        return Ok(true);
+    }
+    let shut = base
+        .load_issues()
+        .iter()
+        .filter_map(|f| f.path.as_deref())
+        .find(|p| std::fs::File::open(data_dir.join(p)).is_err());
+    shut.map_or(Ok(false), |p| Err(p.to_string()))
+}
+
+/// True when europenny worked in `data_dir` before: `_europenny` holds
+/// something, or cannot be read. A file another start is writing just now
+/// (its name starts with a dot) does not count.
+pub fn used_before(data_dir: &Path) -> bool {
+    match std::fs::read_dir(data_dir.join("_europenny")) {
+        Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        Ok(mut d) => !d.all(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with('.'))),
+    }
 }
 
 /// The names for a data folder without a table, or why they cannot be
@@ -143,6 +183,9 @@ fn names_from(seen: &Seen) -> Result<Folders, String> {
         return Err(format!("{p} cannot be read"));
     }
     match (seen.sheets, seen.inbox, seen.own_inbox) {
+        (false, inbox, own) if seen.tool && (inbox || own) => {
+            Err("there is an inbox folder of the new names, but no table that names it".to_string())
+        }
         (false, ..) => Ok(Folders::default()),
         (true, true, false) => Ok(Folders {
             inbox: NEW_INBOX.to_string(),
@@ -278,19 +321,11 @@ fn settings_path(data_dir: &Path) -> PathBuf {
     data_dir.join("_europenny").join("europenny.toml")
 }
 
-/// True when nothing in `data_dir` shows an earlier europenny: no old
-/// folder names, and nothing in `_europenny` but a file another start is
-/// writing just now (its name starts with a dot). What cannot be read is
-/// not new.
+/// True when nothing in `data_dir` shows an earlier europenny: neither
+/// `_europenny` nor the folders. What cannot be read is not new.
 fn is_new(data_dir: &Path) -> bool {
     let seen = look(data_dir);
-    if seen.old || seen.unreadable.is_some() {
-        return false;
-    }
-    match std::fs::read_dir(data_dir.join("_europenny")) {
-        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
-        Ok(mut d) => d.all(|e| e.is_ok_and(|e| e.file_name().to_string_lossy().starts_with('.'))),
-    }
+    !(seen.old || seen.unreadable.is_some() || used_before(data_dir))
 }
 
 /// Settings of the intake: the data folder, the inbox folder name inside it and
@@ -413,7 +448,11 @@ mod tests {
         std::fs::write(settings_path(&configured), "[sessions]\n").unwrap();
         for d in [
             mk("inbox-only", &["eingang"]),
-            mk("sheets-only", &["auto/akten"]),
+            {
+                let d = mk("sheets-only", &["auto/akten"]);
+                std::fs::write(d.join("auto/akten/a.md"), SHEET).unwrap();
+                d
+            },
             configured,
         ] {
             let before = crate::testutil::tree_digest_all(&d);
@@ -421,6 +460,34 @@ mod tests {
             assert_eq!(crate::testutil::tree_digest_all(&d), before);
             assert_eq!(Folders::of(&d, None, None).unwrap(), Folders::default());
         }
+    }
+
+    const SHEET: &str = "---\nid: a\nsubject: car\n---\n";
+
+    /// The person's own `Akten` is no trace of europenny; a sheet in one,
+    /// or an `_europenny` in use beside it, is.
+    #[test]
+    fn an_own_akten_folder_is_not_an_old_europenny() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mk = |n: &str, note: &str| {
+            let d = dir(tmp.path(), n, &["Auto/akten"]);
+            std::fs::write(d.join("Auto/akten/Vertrag.pdf"), "x").unwrap();
+            std::fs::write(d.join("Auto/akten/note.md"), note).unwrap();
+            d
+        };
+        let own = mk("own", "# Call them\n");
+        assert!(Folders::set_up_new(&own).unwrap());
+        assert_eq!(names(&own).unwrap(), ("inbox".into(), "sheets".into()));
+        let old = ("eingang".to_string(), "akten".to_string());
+        let sheet = mk("sheet", SHEET);
+        assert!(!Folders::set_up_new(&sheet).unwrap());
+        assert_eq!(names(&sheet).unwrap(), old);
+        let used = mk("used", "");
+        std::fs::create_dir(used.join("_europenny")).unwrap();
+        std::fs::write(used.join("_europenny/europenny.db"), "x").unwrap();
+        std::fs::create_dir(used.join("inbox")).unwrap();
+        assert!(!Folders::set_up_new(&used).unwrap());
+        assert_eq!(names(&used).unwrap(), old);
     }
 
     fn dir(tmp: &Path, n: &str, dirs: &[&str]) -> PathBuf {
@@ -454,12 +521,16 @@ mod tests {
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
             std::fs::write(&f, "x").unwrap();
             let before = crate::testutil::tree_digest_all(&d);
+            assert!(used_before(&d), "{rel}");
             assert!(!Folders::set_up_new(&d).unwrap(), "{rel}");
             assert_eq!(crate::testutil::tree_digest_all(&d), before);
             assert_eq!(names(&d).unwrap(), ("eingang".into(), "akten".into()));
         }
         // The empty folder an interrupted first start left is no use.
         let d = dir(tmp.path(), "begun", &["_europenny"]);
+        assert!(!used_before(&d) && !used_before(&d.join("missing")));
+        std::fs::write(d.join("_europenny/.part"), "x").unwrap();
+        assert!(!used_before(&d));
         assert!(Folders::set_up_new(&d).unwrap());
     }
 
@@ -515,14 +586,22 @@ mod tests {
         let old = ("eingang".to_string(), "akten".to_string());
         assert_eq!(of("a", &["inbox", "home/sheets"]).unwrap(), new);
         assert_eq!(
-            of("b", &["inbox", "home/sheets", "auto/akten"]).unwrap(),
+            of(
+                "b",
+                &["inbox", "home/sheets", "auto/akten", "_europenny/index"]
+            )
+            .unwrap(),
             old
         );
+        // An inbox of the new names beside europenny's own folder.
+        assert_eq!(of("g", &["inbox", "home"]).unwrap(), old);
         assert_eq!(of("c", &["eingang", "music/sheets"]).unwrap(), old);
         for (n, dirs) in [
             ("d", &["home/sheets"][..]),
             ("e", &["inbox", "europenny-inbox", "home/sheets"]),
             ("f", &["europenny-inbox", "home/sheets"]),
+            ("h", &["_europenny", "inbox"]),
+            ("i", &["_europenny/index", "europenny-inbox", "home"]),
         ] {
             let e = of(n, dirs).unwrap_err().to_string();
             assert!(e.contains("[folders]"), "{e}");

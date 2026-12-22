@@ -34,9 +34,10 @@ pub const MAX_LEARNED_ROOTS: usize = 8;
 /// The largest learned-roots file read.
 const MAX_LEARNED_BYTES: u64 = 16 * 1024;
 
-/// There from the moment a new data folder was set up until the person was
-/// told that europenny is on ([`tell_person_once`]); relative to the data
-/// folder. A folder used before never has it.
+/// There from the first start on a data folder, whatever its folders are
+/// called, until the person was told that europenny is on
+/// ([`tell_person_once`]); relative to the data folder. One whose
+/// `_europenny` held something before never has it.
 pub const TELL_FILE: &str = "_europenny/sessions/tell-person";
 
 /// What the person is told once: that europenny is on, where, which folder
@@ -650,10 +651,18 @@ pub fn ensure_data_dir(data_dir: &Path) -> Result<bool, SessionError> {
         }
         Err(e) => return Err(io_err(data_dir)(e)),
     };
-    europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
+    let first = !europenny_intake::used_before(data_dir);
+    let own = europenny_intake::tool_subdir(data_dir, &[]).map_err(SessionError::refused)?;
     let new = europenny_intake::Folders::set_up_new(data_dir)
         .map_err(|e| SessionError::refused(e.to_string()))?;
-    if new && let Some(p) = tell_path(data_dir) {
+    // Of two first starts at once only one leaves the note: the one that wrote
+    // the settings or, in a folder that keeps its old names and gets none,
+    // the one that makes the sessions folder.
+    let due = first
+        && (new
+            || (!own.join("europenny.toml").exists()
+                && std::fs::create_dir(own.join(SESSIONS_DIR)).is_ok()));
+    if due && let Some(p) = tell_path(data_dir) {
         // Without it the person is not told; nothing else depends on it.
         let _ = std::fs::OpenOptions::new()
             .write(true)
@@ -682,17 +691,18 @@ mod tests {
                 .unwrap()
                 .person
         };
-        let folder = |n: &str, file: &str| {
+        let folder_with = |n: &str, file: &str, text: &str| {
             let d = tmp.path().join(n);
             let f = d.join(file);
             std::fs::create_dir_all(f.parent().unwrap()).unwrap();
-            std::fs::write(f, "").unwrap();
+            std::fs::write(f, text).unwrap();
             d
         };
+        let folder = |n: &str, file: &str| folder_with(n, file, "");
         for (n, used) in [
             ("queue", "_europenny/sessions/queue.jsonl"),
             ("decisions", "_europenny/decisions.md"),
-            ("sheets", "auto/akten/a.md"),
+            ("settings", "_europenny/europenny.toml"),
         ] {
             assert_eq!(start(&folder(n, used)), None, "{n}");
         }
@@ -704,6 +714,21 @@ mod tests {
         let own = folder("own", "inbox/todo.txt");
         let said = start(&own).unwrap();
         assert!(said.contains("its folder europenny-inbox"), "{said}");
+        // Whatever its folders are called: europenny was never on here.
+        let sheet = "---\nid: a\nsubject: car\n---\n";
+        for (n, file, text, inbox) in [
+            ("akten", "Auto/Akten/Vertrag.pdf", "x", "inbox"),
+            ("sheet", "auto/akten/a.md", sheet, "eingang"),
+            ("eingang", "eingang/a.pdf", "x", "eingang"),
+        ] {
+            let d = folder_with(n, file, text);
+            let said = start(&d).unwrap_or_default();
+            assert!(
+                said.contains(&format!("its folder {inbox}.")),
+                "{n}: {said}"
+            );
+            assert_eq!(start(&d), None, "{n}");
+        }
         // The sweep that runs beside the first start may come first.
         let swept = tmp.path().join("swept");
         crate::queue::sweep(&swept, now, false).unwrap();

@@ -381,7 +381,7 @@ pub struct MarkStart {
     /// True when the data folder was made by this call.
     pub made: bool,
     /// What the person is told, at the first registered start of a chat on
-    /// a data folder set up as new and never again.
+    /// a data folder europenny was never on before, and never again.
     pub person: Option<String>,
 }
 

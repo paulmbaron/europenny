@@ -9,8 +9,8 @@
 //! folder or one whose name starts with a dot (keys, credentials, the
 //! client's own configuration), other people's homes, another europenny data
 //! folder, links and junctions on the way, and cloud files that are not on
-//! this machine. In the data folder itself, europenny's own folder and the
-//! sheets folders are refused.
+//! this machine. In the data folder itself, europenny's own folder is
+//! refused, and by the write what is filed already or belongs to a sheet.
 //!
 //! Every refusal ends with a next step for the session that asks the
 //! person and never says how to get round the rule.
@@ -135,7 +135,7 @@ pub(crate) fn other_home_refusal(path: &str, dirs: &SystemDirs) -> Option<String
 
 /// Why the file at `rel` (relative to the data folder, `/` between parts)
 /// is not filed from there. A pure decision.
-fn in_data_refusal(rel: &str, sheets: &str) -> Option<String> {
+fn in_data_refusal(rel: &str) -> Option<String> {
     let seg: Vec<String> = rel.split('/').map(str::to_string).collect();
     if seg[0].eq_ignore_ascii_case("_europenny") {
         return Some(
@@ -146,11 +146,6 @@ fn in_data_refusal(rel: &str, sheets: &str) -> Option<String> {
         && let Some(why) = seg.iter().find_map(|s| file_name_rules(s))
     {
         return Some(format!("is not a plain path: {why}; {ASK}"));
-    }
-    if seg.len() > 2 && seg[1].eq_ignore_ascii_case(sheets) {
-        return Some(
-            "lies in a sheets folder, where the filed papers are; look it up with search".into(),
-        );
     }
     dot_refusal(&seg).or_else(|| kind_refusal(seg.last().map_or("", String::as_str)))
 }
@@ -209,9 +204,7 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
         // Where the person keeps the data folder is their choice; the rules
         // count from there on.
         let why = match canon.strip_prefix(&data) {
-            Ok(rel) if !rel.as_os_str().is_empty() => {
-                in_data_refusal(&shown(rel), cfg.facts.sheets_dir())
-            }
+            Ok(rel) if !rel.as_os_str().is_empty() => in_data_refusal(&shown(rel)),
             _ => Some("is the data folder; ask the person which file they mean".into()),
         };
         if let Some(why) = why {
