@@ -111,6 +111,9 @@ mod tests {
     #[test]
     fn a_version_is_told_twice_at_most() {
         let tmp = tempfile::tempdir().unwrap();
+        // A folder that is not set up is never written to.
+        assert!(tell_update(tmp.path(), "0.2.0", "0.1.0", "x").is_none());
+        crate::setup::ensure_data_dir(tmp.path()).unwrap();
         let tell = |p, now| tell_update(tmp.path(), p, "0.1.0", now);
         let first = "2026-12-01T08:00:00.000Z";
         assert!(tell("0.1.0", first).is_none());
