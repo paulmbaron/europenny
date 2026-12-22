@@ -420,6 +420,12 @@ pub fn tool_subdir(data_dir: &Path, segs: &[&str]) -> Result<PathBuf, String> {
     Ok(cur)
 }
 
+/// Why `name` is no plain Windows file name: the rules of ids and vault
+/// names, at the length a file system allows.
+pub(crate) fn file_name_rules(name: &str) -> Option<String> {
+    plain_name_problem("the name", name, 255)
+}
+
 /// Why `name` is not a plain file name for a file of europenny's own: the
 /// rules of ids and vault names, at most [`MAX_ID_CHARS`] characters.
 pub(crate) fn file_name_problem(name: &str) -> Option<String> {

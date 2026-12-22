@@ -21,6 +21,9 @@ pub struct IntakeConfig {
     /// System folders a drop folder may not be or lie in; from the
     /// environment by default.
     pub system_dirs: SystemDirs,
+    /// True when a write may copy originals from outside the inbox, named by
+    /// absolute path: only with the person present (the full profile).
+    pub outside_originals: bool,
 }
 
 /// The default size limit per original, in megabytes (1024 * 1024 bytes).
@@ -36,6 +39,7 @@ impl IntakeConfig {
             facts: Config::default(),
             max_original_bytes: DEFAULT_MAX_ORIGINAL_MB * 1024 * 1024,
             system_dirs: SystemDirs::from_env(),
+            outside_originals: false,
         }
     }
 
@@ -54,6 +58,12 @@ impl IntakeConfig {
     /// [`SystemDirs::none`], their temporary folders lie in AppData).
     pub fn with_system_dirs(mut self, dirs: SystemDirs) -> Self {
         self.system_dirs = dirs;
+        self
+    }
+
+    /// Allow originals from outside the inbox.
+    pub fn with_outside_originals(mut self, on: bool) -> Self {
+        self.outside_originals = on;
         self
     }
 

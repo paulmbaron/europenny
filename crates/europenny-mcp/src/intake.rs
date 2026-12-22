@@ -25,6 +25,8 @@ use crate::tools::{Format, ToolDef, format_of, schema, to_json};
 pub(crate) const MAX_DRAFT_CHARS: usize = 20_000;
 /// Most entries of a list argument.
 pub(crate) const MAX_LIST_ITEMS: usize = europenny_intake::MAX_ORIGINALS;
+/// Longest path in `originals`: a full path on the person's disk.
+pub(crate) const MAX_PATH_CHARS: usize = 1024;
 /// Longest string argument (as in the other tools).
 const MAX_ARG: usize = 256;
 
@@ -35,7 +37,7 @@ const UNTIL_MISSING: &str = "until is missing: give the read_until cut-off of th
 pub(crate) fn definitions() -> Vec<ToolDef> {
     let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted sheet: markdown with YAML frontmatter (see intake_guide)."});
     let vault = json!({"type": "string", "maxLength": MAX_ARG, "description": "Vault folder; default the draft's `vault`."});
-    let originals = json!({"type": "array", "maxItems": MAX_LIST_ITEMS, "items": {"type": "string", "maxLength": MAX_ARG}, "description": "Inbox files of this document in page order, as inbox lists them. Empty for a mail with source mail:<id>."});
+    let originals = json!({"type": "array", "maxItems": MAX_LIST_ITEMS, "items": {"type": "string", "maxLength": MAX_PATH_CHARS}, "description": "The document's files in page order: the full path of a file anywhere on this machine (Downloads, Desktop, a saved attachment; it is copied and stays where it is), or an inbox file as inbox lists it (it is moved). Empty for a mail with source mail:<id>."});
     let new_vault = json!({"type": "boolean", "description": "Create the vault folder if it does not exist; only after the person agreed."});
     vec![
         ToolDef {
@@ -85,7 +87,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_write",
-            description: "File a checked sheet with the receipt sheet_check gave for the same draft and originals; refused when the draft or an original changed since. Changes files: moves the given inbox files to <vault>/akten/<id>.<ext> (copied, SHA-256 verified, never overwriting), writes <vault>/akten/<id>.md with reviewed: false, originals and source filled, then deletes the inbox copies. All or nothing; refused on any error, conflicts do not block. Then report to the person.",
+            description: "File a checked sheet with the receipt sheet_check gave for the same draft and originals; refused when the draft or an original changed since. Changes files: copies the originals into the vault's sheets folder as <id>.<ext> (SHA-256 verified, never overwriting), writes the sheet <id>.md beside them with reviewed: false, originals and source filled, then deletes the inbox copies; a file named by its full path stays where it is, unchanged. All or nothing; refused on any error, conflicts do not block. Then report to the person.",
             input_schema: schema(
                 json!({
                     "draft": draft,
@@ -175,10 +177,10 @@ pub(crate) fn guide_text(user_level: &str, subject_types: &str) -> String {
         "europenny intake: you read the document; the tool checks and files it.
 
 Procedure
-1. inbox: the waiting files. A page group is a guess; check it.
+1. Take the file from where the person has it, by its full path; it is copied, never moved. Or list the waiting files with inbox (a page group is a guess; check it).
 2. Read every page. A value you cannot read is unknown, never a guess.
 3. subject_suggest with sender and refs. Reuse an existing subject key for the same matter.
-4. Draft the sheet. sheet_check it with its inbox files in page order as originals; fix every error, check again.
+4. Draft the sheet. sheet_check it with its files in page order as originals; fix every error, check again.
 5. sheet_write the same draft and originals with its receipt: files them, sets reviewed, originals and source.
 6. Tell the person the facts, conflicts, warnings and deadlines.
 7. sheet_review only after the person's explicit ok.
@@ -193,7 +195,7 @@ subject_type: kind of matter (optional), see Vocabulary
 counterparty: issuer as printed
 doc_date: document date
 received: date it arrived (optional)
-source: mail:<id> for a mail; europenny sets it for inbox files
+source: mail:<id> for a mail; europenny sets it for files
 read: {{extent: full or partial (a sheet is never a pointer), parts: pages read, e.g. \"1-3 of 5\" (required for partial), deadlines: checked or not_checked}}; full: you read every page
 refs: reference numbers
 status: open, closed or superseded
@@ -1026,8 +1028,7 @@ mod tests {
             json!({"draft": draft("gym-price-letter.md")}),
         );
         assert!(
-            out.text
-                .contains("name the document's inbox files as originals"),
+            out.text.contains("name the document's files as originals"),
             "{}",
             out.text
         );

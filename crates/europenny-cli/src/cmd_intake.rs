@@ -81,7 +81,8 @@ enum Cmd {
         common: Common,
         /// The draft file, or - for stdin
         draft: String,
-        /// An inbox file of this document, in page order (repeatable)
+        /// A file of this document, in page order (repeatable): an inbox file, or the full
+        /// path of a file elsewhere, which is copied and stays where it is
         #[arg(long = "original", value_name = "FILE")]
         originals: Vec<String>,
         /// Vault; default the draft's `vault`
@@ -94,14 +95,15 @@ enum Cmd {
         #[arg(long)]
         as_of: Option<NaiveDate>,
     },
-    /// File a draft with its inbox originals, all or nothing (exit 0 written, 1 written with
+    /// File a draft with its originals, all or nothing (exit 0 written, 1 written with
     /// conflicts or warnings to put to the person, 2 refused or failed).
     Write {
         #[command(flatten)]
         common: Common,
         /// The draft file, or - for stdin
         draft: String,
-        /// An inbox file of this document, in page order (repeatable)
+        /// A file of this document, in page order (repeatable): an inbox file, or the full
+        /// path of a file elsewhere, which is copied and stays where it is
         #[arg(long = "original", value_name = "FILE")]
         originals: Vec<String>,
         /// Vault; default the draft's `vault`

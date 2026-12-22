@@ -17,6 +17,8 @@
 //!   file is removed only when it is empty or when the source with the
 //!   listed hash is back in the inbox, so it is never the only copy ("not
 //!   filed, will be moved back").
+//! - A source outside the data folder was copied, not staged: it is only
+//!   read, to compare its hash, before a copy of it is removed.
 //! - Anything else (a file in the staging folder the manifest does not
 //!   list, a source path taken again, a target with other content) is left
 //!   untouched and reported ("needs a look"); so is a staging folder
@@ -40,6 +42,7 @@ use crate::config::IntakeConfig;
 use crate::error::IntakeError;
 use crate::inbox::STAGING_PREFIX;
 use crate::lock::WriteLock;
+use crate::outside::{Place, is_absolute_text, locate};
 use crate::safety::{check_id, check_vault, ensure_inbox_parent, is_link, plain_segments, shown};
 
 /// Suffix of the temporary file a write copies through.
@@ -71,11 +74,17 @@ pub(crate) struct Manifest {
 #[serde(deny_unknown_fields)]
 pub(crate) struct ManifestOriginal {
     pub source: String,
+    /// The name inside the staging folder; empty with `outside`.
     pub staged: String,
     pub sha256: String,
     pub size: u64,
     pub target: String,
     pub tmp: String,
+    /// The source is a file outside the data folder (`source` is its
+    /// absolute path): it was copied, never staged. Recovery only reads it,
+    /// to know that the copy is not the only one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
 }
 
 impl Manifest {
@@ -360,10 +369,15 @@ struct Resolved {
 }
 
 struct ResolvedOriginal {
-    source: PathBuf,
-    staged: PathBuf,
+    /// `None` for a source outside the data folder.
+    inbox: Option<InboxSource>,
     target: PathBuf,
     tmp: PathBuf,
+}
+
+struct InboxSource {
+    source: PathBuf,
+    staged: PathBuf,
 }
 
 fn validate(
@@ -436,6 +450,20 @@ fn validate(
             ));
         }
         let (tmp, _) = in_sheets(&o.tmp, &format!(".{name}{TMP_SUFFIX}"))?;
+        if !is_sha(&o.sha256) {
+            return Err(format!("the SHA-256 of `{}` is malformed", o.source));
+        }
+        if o.outside {
+            if !is_absolute_text(&o.source) || !o.staged.is_empty() {
+                return Err(format!("`{}` is not a file outside the inbox", o.source));
+            }
+            originals.push(ResolvedOriginal {
+                inbox: None,
+                target,
+                tmp,
+            });
+            continue;
+        }
         let (source, segs) =
             resolve(cfg, &o.source).ok_or_else(|| format!("`{}` is not a plain path", o.source))?;
         if !(2..=3).contains(&segs.len())
@@ -453,12 +481,11 @@ fn validate(
                 o.staged, o.source
             ));
         }
-        if !is_sha(&o.sha256) {
-            return Err(format!("the SHA-256 of `{}` is malformed", o.source));
-        }
         originals.push(ResolvedOriginal {
-            source,
-            staged: staging.join(&o.staged),
+            inbox: Some(InboxSource {
+                source,
+                staged: staging.join(&o.staged),
+            }),
             target,
             tmp,
         });
@@ -752,15 +779,19 @@ fn staging(
     let filed = sheet_len.is_some_and(|l| l > 0 || manifest.sheet_sha256 == empty_sha);
     if filed {
         for (o, p) in manifest.originals.iter().zip(&r.originals) {
-            if file_len(&p.staged).is_none() {
+            // A source outside was never staged and is never touched.
+            let Some(InboxSource { staged, .. }) = &p.inbox else {
+                continue;
+            };
+            if file_len(staged).is_none() {
                 continue;
             }
-            let staged_hash = hash_of(&p.staged);
+            let staged_hash = hash_of(staged);
             let target_hash = hash_of(&p.target);
             if staged_hash.as_deref() == Some(o.sha256.as_str())
                 && target_hash.as_deref() == Some(o.sha256.as_str())
             {
-                remove(cfg, &p.staged, act, report, &mut removed, &mut kept);
+                remove(cfg, staged, act, report, &mut removed, &mut kept);
             } else {
                 kept.push(format!(
                     "{} (sha256 {}): its filed copy {} is {}; not touched",
@@ -787,21 +818,32 @@ fn staging(
         sheet_tmp(cfg, &manifest, &r, act, report, &mut removed, &mut kept);
     } else {
         for (o, p) in manifest.originals.iter().zip(&r.originals) {
-            // The source with the listed hash in the inbox after this step.
-            let mut source_safe = hash_of(&p.source).as_deref() == Some(o.sha256.as_str());
-            if file_len(&p.staged).is_some() {
-                if std::fs::symlink_metadata(&p.source).is_ok() {
+            // The source with the listed hash is in its place after this step.
+            let mut source_safe = match &p.inbox {
+                Some(i) => hash_of(&i.source),
+                // Opened only where a write would open it today.
+                None => match locate(cfg, &o.source) {
+                    Ok(Place::Outside(s)) => hash_of(&s),
+                    _ => None,
+                },
+            }
+            .as_deref()
+                == Some(o.sha256.as_str());
+            if let Some(InboxSource { source, staged }) = &p.inbox
+                && file_len(staged).is_some()
+            {
+                if std::fs::symlink_metadata(source).is_ok() {
                     kept.push(format!(
                         "{}: {} exists in the inbox again; not touched",
                         o.staged, o.source
                     ));
                 } else {
-                    let staged_hash = hash_of(&p.staged);
+                    let staged_hash = hash_of(staged);
                     // Never into or through a link: the folder must be a
                     // real one inside the inbox.
                     let res = if act {
-                        ensure_inbox_parent(&cfg.inbox_path(), &p.source).and_then(|()| {
-                            std::fs::rename(&p.staged, &p.source).map_err(|e| e.to_string())
+                        ensure_inbox_parent(&cfg.inbox_path(), source).and_then(|()| {
+                            std::fs::rename(staged, source).map_err(|e| e.to_string())
                         })
                     } else {
                         Ok(())
@@ -834,7 +876,8 @@ fn staging(
                     remove(cfg, t, act, report, &mut removed, &mut kept);
                 } else {
                     kept.push(format!(
-                        "{what} ({len} bytes): not a copy of a source that is safe in the inbox; not touched"
+                        "{what} ({len} bytes): not a copy of a source that is safe in {}; not touched",
+                        if o.outside { "its place" } else { "the inbox" }
                     ));
                 }
             }
@@ -1147,6 +1190,8 @@ mod tests {
                 sha256: europenny_facts::sha256_hex(&bytes),
                 size: bytes.len() as u64,
                 tmp: tmp_of(&target),
+
+                outside: false,
                 target,
             });
         }
@@ -1259,6 +1304,8 @@ mod tests {
             size: 1,
             target: format!("vertraege/akten/{ID}.jpg"),
             tmp: tmp_of(&format!("vertraege/akten/{ID}.jpg")),
+
+            outside: false,
         });
         std::fs::write(st.join(MANIFEST), m.to_json()).unwrap();
         let before = tree_digest(root);

@@ -21,6 +21,7 @@ mod index_tests;
 mod index_write;
 mod journal;
 mod lock;
+mod outside;
 mod pdf;
 mod pull;
 mod read_check;
@@ -61,6 +62,7 @@ pub use journal::{
     JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,
     note_inbox_file, read_journal, read_journal_since,
 };
+pub use outside::outside_path_refusal;
 pub use pdf::{MAX_PDF_BYTES, PageCount, count_pages, is_pdf_name, pdf_page_count};
 pub use pull::{
     DUPLICATES_DIR, PullOptions, PullReport, PullRun, PullSkip, PulledDuplicate, PulledFile,

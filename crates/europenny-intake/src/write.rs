@@ -1,5 +1,10 @@
-//! File a checked sheet: move its originals out of the inbox and write the
-//! sheet, all or nothing.
+//! File a checked sheet: move its originals out of the inbox, or copy them
+//! from where they lie, and write the sheet, all or nothing.
+//!
+//! An original named by an absolute path outside the inbox (see
+//! `outside.rs`) is only read: it skips the staging steps 3 and 6 and is
+//! copied to its target by step 4, bound to the hash the plan recorded. It
+//! is never moved, changed or deleted.
 //!
 //! # Order of steps
 //! 0. Take the OS-held write lock of the data folder (one write at a time;
@@ -47,9 +52,10 @@ use serde::Serialize;
 use crate::config::IntakeConfig;
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
-use crate::inbox::{STAGING_PREFIX, human_size};
+use crate::inbox::{STAGING_PREFIX, filed_hashes, human_size};
 use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
+use crate::outside::{Place, is_absolute_text, locate};
 use crate::recover::{
     LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
 };
@@ -68,8 +74,9 @@ pub struct WriteRequest<'a> {
     pub draft: &'a str,
     /// The vault; default the draft's `vault`.
     pub vault: Option<&'a str>,
-    /// Inbox files that are the document's originals, in page order, as the
-    /// inbox listing names them (`eingang/brief.jpg`) or relative to the inbox.
+    /// The document's originals in page order: inbox files as the inbox
+    /// listing names them (`eingang/brief.jpg`) or relative to the inbox, or
+    /// files anywhere else by absolute path (copied, never moved).
     pub originals: &'a [String],
     /// Allow creating a vault folder that does not exist yet.
     pub create_vault: bool,
@@ -78,8 +85,13 @@ pub struct WriteRequest<'a> {
 /// One original as planned and, after a write, as filed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PlannedOriginal {
-    /// Inbox path relative to the data folder.
+    /// Inbox path relative to the data folder; the absolute path with
+    /// `outside`.
     pub from: String,
+    /// True when the file lies outside the data folder: it is copied and
+    /// stays where it is.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     /// Target relative to the data folder.
     pub to: String,
     pub sha256: String,
@@ -245,7 +257,12 @@ impl WritePlan {
                 "settings",
             );
             for o in &self.originals {
-                let line = format!("original: {} -> {}", o.from, o.to);
+                let stays = if o.outside {
+                    " (a copy; the original stays where it is)"
+                } else {
+                    ""
+                };
+                let line = format!("original: {} -> {}{stays}", o.from, o.to);
                 let _ = writeln!(s, "{}", europenny_facts::one_line(&line));
             }
         }
@@ -288,10 +305,16 @@ impl WriteOutcome {
         s.push('\n');
         for o in &self.originals {
             let line = format!(
-                "original filed: {} -> {} (sha256 {})",
+                "original {}: {} -> {} (sha256 {}){}",
+                if o.outside { "copied" } else { "filed" },
                 o.from,
                 o.to,
-                o.sha256.get(..12).unwrap_or(&o.sha256)
+                o.sha256.get(..12).unwrap_or(&o.sha256),
+                if o.outside {
+                    "; the original stayed where it is, unchanged"
+                } else {
+                    ""
+                }
             );
             let _ = writeln!(s, "{}", one(&line));
         }
@@ -496,13 +519,55 @@ fn target_ext(name: &str) -> String {
     }
 }
 
-/// Resolve one original the session named: it must be a regular file inside
-/// the inbox (after following links), not a link itself.
+/// Resolve one original the session named: a regular file in the inbox, or,
+/// named by its absolute path, one outside the data folder where the rules
+/// of `outside.rs` and the settings allow it. The canonical path, the path
+/// as recorded and whether it lies outside.
 fn resolve_original(
     cfg: &IntakeConfig,
-    inbox_canon: &Path,
+    root_canon: &Path,
+    given: &str,
+) -> Result<(PathBuf, String, bool), String> {
+    if !is_absolute_text(given) {
+        return resolve_in_inbox(cfg, root_canon, given).map(|(p, rel)| (p, rel, false));
+    }
+    if !cfg.outside_originals {
+        return Err(format!(
+            "`{given}` is not named inside the inbox {}/: this server runs without the person (read-only or unattended profile), and only the full profile files a document from where it lies",
+            cfg.inbox_dir
+        ));
+    }
+    match locate(cfg, given)? {
+        Place::Inbox(rel) => {
+            resolve_in_inbox(cfg, root_canon, &rel).map(|(p, rel)| (p, rel, false))
+        }
+        Place::Outside(p) => {
+            let from = shown(&p);
+            Ok((p, from, true))
+        }
+    }
+}
+
+/// Resolve an original inside the inbox: a regular file (after following
+/// links), not a link itself.
+fn resolve_in_inbox(
+    cfg: &IntakeConfig,
+    root_canon: &Path,
     given: &str,
 ) -> Result<(PathBuf, String), String> {
+    let inbox = cfg.inbox_path();
+    if is_link(&inbox) {
+        return Err(format!(
+            "the inbox {}/ is a link; it must be a folder",
+            cfg.inbox_dir
+        ));
+    }
+    let inbox_canon = &canonical_inside(root_canon, &inbox).map_err(|_| {
+        format!(
+            "there is no inbox folder {}/ in the data folder, so `{given}` is not in it; name a file elsewhere by its full path",
+            cfg.inbox_dir
+        )
+    })?;
     let mut segs = plain_segments(given)?;
     if segs.len() > 1 && segs[0].eq_ignore_ascii_case(&cfg.inbox_dir) {
         segs.remove(0);
@@ -514,7 +579,7 @@ fn resolve_original(
         .join("/");
     let meta = std::fs::symlink_metadata(&abs).map_err(|_| {
         format!(
-            "`{given}` is not in the inbox {}/ (call inbox for the names)",
+            "`{given}` is not in the inbox {}/ (call inbox for the names; a file elsewhere is named by its full path)",
             cfg.inbox_dir
         )
     })?;
@@ -653,33 +718,15 @@ pub fn plan_write(
             req.originals.len()
         ));
     } else if !req.originals.is_empty() {
-        let inbox_canon = if is_link(&inbox) {
-            refusals.push(format!(
-                "the inbox {}/ is a link; it must be a folder",
-                cfg.inbox_dir
-            ));
-            None
-        } else {
-            match canonical_inside(&root_canon, &inbox) {
-                Ok(c) => Some(c),
-                Err(_) => {
-                    refusals.push(format!(
-                        "there is no inbox folder {}/ in the data folder",
-                        cfg.inbox_dir
-                    ));
-                    None
-                }
-            }
-        };
+        let filed = filed_hashes(base);
         let n = req.originals.len();
         for (k, given) in req.originals.iter().enumerate() {
-            let Some(inbox_canon) = &inbox_canon else {
-                break;
-            };
-            let (abs, rel) = match resolve_original(cfg, inbox_canon, given) {
+            let (abs, rel, outside) = match resolve_original(cfg, &root_canon, given) {
                 Ok(x) => x,
                 Err(e) => {
-                    refusals.push(e);
+                    if !refusals.contains(&e) {
+                        refusals.push(e);
+                    }
                     continue;
                 }
             };
@@ -710,6 +757,15 @@ pub fn plan_write(
                     continue;
                 }
             };
+            // The inbox listing says so for a file in it; nothing else would
+            // say it for one outside.
+            if outside && let Some(ids) = filed.get(&sha256) {
+                refusals.push(format!(
+                    "`{given}` is filed already: it is the same file as an original of {}; for a corrected sheet write no originals and name the filed copy as source",
+                    ids.join(", ")
+                ));
+                continue;
+            }
             let (to, to_abs) = match (&id, &vault, id_ok && vault_ok && sheets_ok) {
                 (Some(i), Some(v), true) => {
                     let name = if n == 1 {
@@ -733,6 +789,7 @@ pub fn plan_write(
             }
             planned.push(PlannedOriginal {
                 from: rel,
+                outside,
                 to,
                 sha256,
                 size,
@@ -780,7 +837,7 @@ pub fn plan_write(
         }
         let b = if planned.is_empty() && no_source {
             format!(
-                "{b}: name the document's inbox files as originals (europenny then sets source), or write source: mail:<id> for a mail"
+                "{b}: name the document's files as originals (europenny then sets source), or write source: mail:<id> for a mail"
             )
         } else {
             b
@@ -892,7 +949,12 @@ pub fn plan_write(
             let file = o.from.rsplit('/').next().unwrap_or_default();
             manifest.originals.push(ManifestOriginal {
                 source: o.from.clone(),
-                staged: format!("{}-{file}", k + 1),
+                staged: if o.outside {
+                    String::new()
+                } else {
+                    format!("{}-{file}", k + 1)
+                },
+                outside: o.outside,
                 sha256: o.sha256.clone(),
                 size: o.size,
                 target: o.to.clone(),
@@ -1152,8 +1214,13 @@ fn execute(
     }
     // Move the inbox files aside: from here on nobody can change what is
     // filed, and a locked file fails while everything can be undone.
-    let mut staged: Vec<PathBuf> = Vec::new();
+    // An original from outside is only read, by the copy below.
+    let mut staged: Vec<Option<PathBuf>> = Vec::new();
     for (k, (o, m)) in plan.originals.iter().zip(&manifest.originals).enumerate() {
+        if o.outside {
+            staged.push(None);
+            continue;
+        }
         let target = staging.join(&m.staged);
         if let Err(e) =
             fault(&format!("stage:{k}")).and_then(|()| std::fs::rename(&o.from_abs, &target))
@@ -1168,10 +1235,10 @@ fn execute(
             staged: target.clone(),
             back: o.from_abs.clone(),
         });
-        staged.push(target);
+        staged.push(Some(target));
     }
     checkpoint("staged");
-    // Originals from the staging folder, then the sheet.
+    // Originals from the staging folder or from outside, then the sheet.
     for (k, (o, from)) in plan.originals.iter().zip(&staged).enumerate() {
         let changed = format!(
             "{} changed after it was read (its SHA-256 is no longer {}); nothing was filed - check the file and write again",
@@ -1179,7 +1246,7 @@ fn execute(
             o.sha256.get(..12).unwrap_or(&o.sha256)
         );
         if let Err(e) = place_file(
-            Source::File(from),
+            Source::File(from.as_deref().unwrap_or(&o.from_abs)),
             &o.sha256,
             &o.to_abs,
             &k.to_string(),
@@ -1210,6 +1277,9 @@ fn execute(
     // when it still has the hash of its filed copy.
     let mut warnings = Vec::new();
     for (k, (o, p)) in plan.originals.iter().zip(&staged).enumerate() {
+        let Some(p) = p else {
+            continue;
+        };
         let shown_p = shown(p.strip_prefix(&cfg.data_dir).unwrap_or(p));
         let now = fault("rehash").and_then(|()| sha256_file(p));
         match now {
@@ -2461,5 +2531,262 @@ mod tests {
         let shown = plan.render_text();
         assert!(shown.contains("page count not determined"), "{shown}");
         assert!(plan.can_write(), "{shown}");
+    }
+}
+
+/// Originals filed from where they lie, outside the data folder.
+#[cfg(test)]
+mod outside_tests {
+    use super::*;
+    use crate::drop::SystemDirs;
+    use crate::testutil::{data_copy, draft, tree_digest, tree_digest_all};
+
+    const SHEET: &str = "vertraege/akten/2026-11-28-beispiel-fitness-beitrag.md";
+    const COPY: &str = "vertraege/akten/2026-11-28-beispiel-fitness-beitrag.pdf";
+
+    fn today() -> NaiveDate {
+        europenny_facts::parse_iso_date("2026-12-04").unwrap()
+    }
+
+    /// A folder like Downloads (no dot in its name, no link on its path).
+    fn downloads() -> tempfile::TempDir {
+        let base = if cfg!(windows) {
+            std::env::temp_dir()
+        } else {
+            std::fs::canonicalize(std::env::temp_dir()).unwrap()
+        };
+        tempfile::Builder::new()
+            .prefix("europenny-test-downloads-")
+            .tempdir_in(base)
+            .unwrap()
+    }
+
+    fn cfg(root: &Path) -> IntakeConfig {
+        IntakeConfig::new(root)
+            .with_system_dirs(SystemDirs::none())
+            .with_outside_originals(true)
+    }
+
+    fn paper(dir: &Path) -> String {
+        let p = dir.join("Rechnung 1.pdf");
+        std::fs::write(&p, b"%PDF-1.4 synthetic letter").unwrap();
+        p.to_string_lossy().into_owned()
+    }
+
+    fn text() -> String {
+        draft("gym-price-letter.md")
+    }
+
+    fn req<'a>(draft: &'a str, o: &'a [String]) -> WriteRequest<'a> {
+        WriteRequest {
+            draft,
+            vault: None,
+            originals: o,
+            create_vault: false,
+        }
+    }
+
+    fn refused(cfg: &IntakeConfig, o: &[String]) -> String {
+        let before = tree_digest(&cfg.data_dir);
+        let e = write_sheet(cfg, &req(&text(), o), today()).expect_err("must not write");
+        assert_eq!(tree_digest(&cfg.data_dir), before);
+        assert!(matches!(e, WriteError::Refused { .. }), "{e}");
+        e.render_text()
+    }
+
+    #[test]
+    fn a_file_outside_is_copied_and_stays() {
+        let data = data_copy();
+        // No inbox folder at all: none is needed.
+        std::fs::remove_dir_all(data.path().join("eingang")).unwrap();
+        let dl = downloads();
+        let o = vec![paper(dl.path())];
+        let before = tree_digest_all(dl.path());
+        let c = cfg(data.path());
+        let t = text();
+        let plan = plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today()).unwrap();
+        assert!(plan.can_write(), "{:?}", plan.refusals);
+        assert!(
+            plan.render_text()
+                .contains("the original stays where it is")
+        );
+        let r = plan.receipt(&t);
+        let out = write_sheet_checked(&c, &req(&t, &o), today(), Some(&r)).unwrap();
+        assert!(out.originals[0].outside);
+        let said = out.render_text();
+        assert!(
+            said.contains(&format!("-> {COPY}")) && said.contains("stayed where it is, unchanged"),
+            "{said}"
+        );
+        assert_eq!(tree_digest_all(dl.path()), before);
+        assert_eq!(
+            std::fs::read(data.path().join(COPY)).unwrap(),
+            std::fs::read(&o[0]).unwrap()
+        );
+        let sheet = std::fs::read_to_string(data.path().join(SHEET)).unwrap();
+        assert!(sheet.contains(COPY), "{sheet}");
+        // The same paper again, under another name: said, not filed twice.
+        let again = dl.path().join("copy.pdf");
+        std::fs::copy(&o[0], &again).unwrap();
+        let e = refused(&c, &[again.to_string_lossy().into_owned()]);
+        assert!(
+            e.contains("filed already") && e.contains("2026-11-28-beispiel-fitness-beitrag"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn the_receipt_binds_the_file_outside() {
+        let data = data_copy();
+        let dl = downloads();
+        let o = vec![paper(dl.path())];
+        let c = cfg(data.path());
+        let t = text();
+        let r = plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today())
+            .unwrap()
+            .receipt(&t);
+        std::fs::write(&o[0], b"%PDF-1.4 another letter").unwrap();
+        let before = tree_digest(data.path());
+        let e = write_sheet_checked(&c, &req(&t, &o), today(), Some(&r)).unwrap_err();
+        assert!(e.render_text().contains("changed since sheet_check"), "{e}");
+        assert_eq!(tree_digest(data.path()), before);
+        // Changed between the lock and the copy: undone, the file untouched.
+        let r = plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today())
+            .unwrap()
+            .receipt(&t);
+        let p = o[0].clone();
+        faults::hook("staged", move || {
+            std::fs::write(&p, b"%PDF-1.4 swapped").unwrap();
+        });
+        let e = write_sheet_checked(&c, &req(&t, &o), today(), Some(&r)).unwrap_err();
+        faults::clear_hook();
+        assert!(e.to_string().contains("changed after it was read"), "{e}");
+        assert_eq!(tree_digest(data.path()), before);
+        assert_eq!(std::fs::read(&o[0]).unwrap(), b"%PDF-1.4 swapped");
+    }
+
+    #[test]
+    fn what_is_refused_from_outside() {
+        let data = data_copy();
+        let dl = downloads();
+        let file = paper(dl.path());
+        let c = cfg(data.path());
+        // Without the person: by the name of the rule.
+        let e = refused(
+            &c.clone().with_outside_originals(false),
+            std::slice::from_ref(&file),
+        );
+        assert!(e.contains("only the full profile"), "{e}");
+        let mk = |rel: &str| {
+            let p = dl.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, "x").unwrap();
+            p.to_string_lossy().into_owned()
+        };
+        let sheet = "vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md";
+        for (given, why) in [
+            (mk(".claude/notes.txt"), "hidden folder"),
+            (mk(".secret.txt"), "hidden"),
+            (mk("keys.kdbx"), "not an image"),
+            (
+                dl.path().join("gone.pdf").to_string_lossy().into_owned(),
+                "not there",
+            ),
+            (dl.path().to_string_lossy().into_owned(), "not an image"),
+            (
+                data.path().join(sheet).to_string_lossy().into_owned(),
+                "not in its inbox",
+            ),
+            ("//server/share/x.pdf".to_string(), "network"),
+        ] {
+            let e = refused(&c, std::slice::from_ref(&given));
+            assert!(e.contains(why), "{given}: {e}");
+        }
+        // A folder named like a paper, and a link on the way.
+        std::fs::create_dir(dl.path().join("folder.pdf")).unwrap();
+        let e = refused(
+            &c,
+            &[dl.path().join("folder.pdf").to_string_lossy().into_owned()],
+        );
+        assert!(e.contains("is not a file"), "{e}");
+        let real = dl.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        paper(&real);
+        assert!(crate::testutil::dir_link(&dl.path().join("linked"), &real));
+        let e = refused(
+            &c,
+            &[dl.path()
+                .join("linked/Rechnung 1.pdf")
+                .to_string_lossy()
+                .into_owned()],
+        );
+        assert!(e.contains("passes through a link"), "{e}");
+        let big = c.clone().with_max_original_mb(0);
+        assert!(refused(&big, &[file]).contains("above the limit"));
+    }
+
+    /// The full path of an inbox file is that inbox file: moved as ever.
+    #[test]
+    fn a_full_path_into_the_inbox_is_the_inbox_file() {
+        let data = data_copy();
+        let p = data.path().join("eingang/brief.pdf");
+        std::fs::write(&p, b"%PDF-1.4 inbox letter").unwrap();
+        let out = write_sheet(
+            &cfg(data.path()),
+            &req(&text(), &[p.to_string_lossy().into_owned()]),
+            today(),
+        )
+        .unwrap();
+        assert_eq!(out.originals[0].from, "eingang/brief.pdf");
+        assert!(!out.originals[0].outside && !p.exists());
+    }
+
+    /// A write killed at any point: recovery leaves the file outside alone
+    /// and removes a copy only while the original is still there.
+    #[test]
+    fn an_interrupted_copy_is_recovered() {
+        for point in ["manifest", "staged", "reserved:0", "copied:0", "written"] {
+            let data = data_copy();
+            let dl = downloads();
+            let o = vec![paper(dl.path())];
+            let outside = tree_digest_all(dl.path());
+            let before = tree_digest(data.path());
+            let c = cfg(data.path());
+            let crash = |c: &IntakeConfig| {
+                faults::set(Some(&format!("crash:{point}")));
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = write_sheet(c, &req(&text(), &o), today());
+                }));
+                faults::set(None);
+                assert!(r.is_err(), "{point}");
+            };
+            crash(&c);
+            let rep = crate::recover::recover(&c).unwrap();
+            assert!(
+                rep.needs_look().is_empty(),
+                "{point}: {}",
+                rep.render_text()
+            );
+            assert_eq!(tree_digest_all(dl.path()), outside, "{point}");
+            if point == "written" {
+                assert!(data.path().join(SHEET).exists() && data.path().join(COPY).exists());
+            } else {
+                assert_eq!(tree_digest(data.path()), before, "{point}");
+            }
+        }
+        // The original went away meanwhile: the copy is the only one, kept.
+        let data = data_copy();
+        let dl = downloads();
+        let o = vec![paper(dl.path())];
+        let c = cfg(data.path());
+        faults::set(Some("crash:copied:0"));
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = write_sheet(&c, &req(&text(), &o), today());
+        }));
+        faults::set(None);
+        std::fs::remove_file(&o[0]).unwrap();
+        let rep = crate::recover::recover(&c).unwrap();
+        assert_eq!(rep.needs_look().len(), 1, "{}", rep.render_text());
+        assert!(data.path().join(COPY).exists());
     }
 }

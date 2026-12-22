@@ -242,7 +242,9 @@ impl Settings {
         let c = europenny_intake::IntakeConfig::new(&self.data_dir)
             .with_inbox_dir(&self.inbox_dir)
             .with_facts(self.config())
-            .with_max_original_mb(self.max_original_mb);
+            .with_max_original_mb(self.max_original_mb)
+            // Without the person, documents come from the inbox only.
+            .with_outside_originals(self.profile == ToolProfile::Full);
         // Tests put their drop folders in temporary folders, which lie in
         // AppData; a build for use always applies every system folder.
         #[cfg(test)]

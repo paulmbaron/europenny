@@ -607,7 +607,8 @@ struct AccountClosedArgs {
 }
 
 /// Refuse over-long string arguments without echoing them: 256 characters,
-/// 500 for `note` and `words`, 20,000 for `draft`; lists of at most 20 strings of 256.
+/// 500 for `note` and `words`, 20,000 for `draft`; lists of at most 20 strings
+/// of 256, the paths in `originals` of 1024.
 fn check_lengths(tool: &str, args: Option<&Map<String, Value>>) -> Result<(), String> {
     for (k, v) in args.into_iter().flatten() {
         let name: String = k.chars().take(40).collect();
@@ -615,6 +616,7 @@ fn check_lengths(tool: &str, args: Option<&Map<String, Value>>) -> Result<(), St
             "note" | "words" => MAX_NOTE_CHARS,
             "draft" => crate::intake::MAX_DRAFT_CHARS,
             "profile_toml" => crate::bank_tools::MAX_PROFILE_CHARS,
+            "originals" => crate::intake::MAX_PATH_CHARS,
             _ => MAX_ARG_CHARS,
         };
         let strings: Vec<&String> = match v {

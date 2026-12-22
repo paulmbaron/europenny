@@ -65,6 +65,9 @@ pub struct SystemDirs {
     /// folders are refused wherever it lies, and the folder holding it when
     /// it is not in a standard `Users` (or `home`) folder.
     pub profile: Option<PathBuf>,
+    /// Refuse an original below a folder with the hidden or system attribute
+    /// (Windows); the names starting with a dot are refused always.
+    pub hidden_folders: bool,
     /// Environment variables that were not set, so the checks that need
     /// them could not be applied; a pull warns about them.
     pub unset: Vec<String>,
@@ -137,6 +140,7 @@ impl SystemDirs {
         let path = |k: &str| var(k).map(PathBuf::from).filter(|p| p.is_absolute());
         let mut s = SystemDirs {
             every_appdata: true,
+            hidden_folders: true,
             ..SystemDirs::default()
         };
         let need = |k: &str, s: &mut SystemDirs| {
@@ -146,6 +150,9 @@ impl SystemDirs {
             }
             p
         };
+        // The client's own configuration (keys, transcripts) when it does not
+        // lie in the usual hidden folder.
+        s.trees.extend(path("CLAUDE_CONFIG_DIR"));
         if cfg!(windows) {
             for k in [
                 "SystemRoot",
@@ -213,7 +220,7 @@ impl SystemDirs {
 }
 
 /// `\\?\C:\x` as `C:\x`; `None` for a verbatim UNC or device path.
-fn strip_verbatim(p: &str) -> Option<&str> {
+pub(crate) fn strip_verbatim(p: &str) -> Option<&str> {
     match p.strip_prefix(r"\\?\") {
         Some(rest) => {
             let b = rest.as_bytes();
@@ -223,7 +230,7 @@ fn strip_verbatim(p: &str) -> Option<&str> {
     }
 }
 
-fn is_network_or_device(p: &str) -> bool {
+pub(crate) fn is_network_or_device(p: &str) -> bool {
     p.starts_with(r"\\") || p.starts_with("//") || p.starts_with(r"\/") || p.starts_with(r"/\")
 }
 
@@ -235,7 +242,7 @@ pub(crate) fn is_remote_text(p: &str) -> bool {
 
 /// The segments of a path, for comparisons: separators `/` and `\`, empty
 /// and `.` segments dropped; lowercase on Windows. `None` with a `..`.
-fn segments(p: &str) -> Option<Vec<String>> {
+pub(crate) fn segments(p: &str) -> Option<Vec<String>> {
     let mut out = Vec::new();
     for s in p.split(['/', '\\']) {
         match s {
@@ -249,7 +256,7 @@ fn segments(p: &str) -> Option<Vec<String>> {
 }
 
 /// True when `inner` is `outer` or lies below it (by segments).
-fn within(inner: &[String], outer: &[String]) -> bool {
+pub(crate) fn within(inner: &[String], outer: &[String]) -> bool {
     !outer.is_empty() && inner.len() >= outer.len() && inner[..outer.len()] == *outer
 }
 
@@ -261,6 +268,36 @@ fn standard_profiles(drive: bool, first_lower: &str) -> bool {
     } else {
         first_lower == "home" || first_lower == "users"
     }
+}
+
+/// Why a path of these segments lies in a system folder: the system
+/// folders by name on any drive, every user's AppData, the trees of
+/// `dirs`. Shared by the drop folders and the originals filed from where
+/// they are. A pure decision.
+pub(crate) fn system_refusal(seg: &[String], dirs: &SystemDirs) -> Option<String> {
+    let drive = seg.first().is_some_and(|s| is_drive(s));
+    let rest = if drive { &seg[1..] } else { seg };
+    let first = rest.first()?.to_lowercase();
+    if drive && SYSTEM_TOP.contains(&first.as_str()) {
+        return Some(format!("lies in the system folder `{}`", rest[0]));
+    }
+    if dirs.every_appdata
+        && standard_profiles(drive, &first)
+        && rest
+            .get(2)
+            .is_some_and(|s| s.eq_ignore_ascii_case("appdata"))
+    {
+        return Some("lies in a user's AppData".into());
+    }
+    dirs.trees
+        .iter()
+        .find(|t| segments(&shown(t)).is_some_and(|ts| within(seg, &ts)))
+        .map(|t| format!("lies in the system folder {}", shown(t)))
+}
+
+/// `c:` and the like.
+pub(crate) fn is_drive(s: &str) -> bool {
+    s.len() == 2 && s.ends_with(':') && s.as_bytes()[0].is_ascii_alphabetic()
 }
 
 /// Why `given` (as configured or typed) with its canonical form may not be
@@ -294,17 +331,15 @@ pub fn drop_path_refusal(
         let Some(seg) = segments(p) else {
             return Some("contains `..`".into());
         };
-        let drive = seg.first().is_some_and(|s| {
-            s.len() == 2 && s.ends_with(':') && s.as_bytes()[0].is_ascii_alphabetic()
-        });
+        let drive = seg.first().is_some_and(|s| is_drive(s));
         let rest: &[String] = if drive { &seg[1..] } else { &seg };
         if rest.is_empty() {
             return Some("is a drive root".into());
         }
-        let first = rest[0].to_lowercase();
-        if drive && SYSTEM_TOP.contains(&first.as_str()) {
-            return Some(format!("lies in the system folder `{}`", rest[0]));
+        if let Some(why) = system_refusal(&seg, dirs) {
+            return Some(why);
         }
+        let first = rest[0].to_lowercase();
         let profiles = standard_profiles(drive, &first);
         if profiles && rest.len() == 1 {
             return Some("is the folder of all user profiles".into());
@@ -317,13 +352,6 @@ pub fn drop_path_refusal(
             && let Some(why) = well_known_refusal(&rest[2])
         {
             return Some(why);
-        }
-        if profiles
-            && dirs.every_appdata
-            && rest.len() >= 3
-            && rest[2].eq_ignore_ascii_case("appdata")
-        {
-            return Some("lies in a user's AppData".into());
         }
         // The person's own profile, wherever it lies.
         if let Some(pr) = dirs.profile.as_ref().and_then(|p| segments(&shown(p))) {
@@ -342,13 +370,6 @@ pub fn drop_path_refusal(
                     "holds the user profile {}, which is not in a standard Users folder",
                     dirs.profile.as_deref().map(shown).unwrap_or_default()
                 ));
-            }
-        }
-        for t in &dirs.trees {
-            if let Some(ts) = segments(&shown(t))
-                && within(&seg, &ts)
-            {
-                return Some(format!("lies in the system folder {}", shown(t)));
             }
         }
         for e in &dirs.exact {
@@ -449,7 +470,7 @@ pub(crate) fn identity_of_file(f: &std::fs::File) -> Option<(u64, u64)> {
 }
 
 /// True when `inner` or one of its parents has the identity of `outer`.
-fn within_by_identity(inner: &Path, outer: &Path) -> bool {
+pub(crate) fn within_by_identity(inner: &Path, outer: &Path) -> bool {
     let Some(o) = identity(outer) else {
         return false;
     };
@@ -1108,6 +1129,7 @@ pub(crate) mod tests {
             ],
             exact: vec![PathBuf::from(r"E:\Home\anna")],
             every_appdata: true,
+            hidden_folders: true,
             profile: Some(PathBuf::from(r"E:\Home\anna")),
             unset: Vec::new(),
         }
@@ -1311,6 +1333,7 @@ pub(crate) mod tests {
             trees: vec![PathBuf::from("/etc")],
             exact: vec![],
             every_appdata: true,
+            hidden_folders: true,
             profile: Some(PathBuf::from("/var/lib/anna")),
             unset: Vec::new(),
         };
