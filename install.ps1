@@ -74,7 +74,8 @@ function Install-Europenny {
         Write-Host "Getting $name.zip"
         $zip = Join-Path $tmp 'archive.zip'
         Get-ReleaseFile "$name.zip" $zip
-        # Not Get-FileHash: Windows PowerShell started from PowerShell 7 can miss it.
+        # .NET here and for the archive: in Windows PowerShell started from
+        # PowerShell 7, Get-FileHash and Expand-Archive can be missing or broken.
         $sha = [Security.Cryptography.SHA256]::Create()
         $stream = [IO.File]::OpenRead($zip)
         try { $got = [BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-' } finally { $stream.Close(); $sha.Dispose() }
@@ -82,7 +83,8 @@ function Install-Europenny {
             throw "europenny install: $name.zip does not have the checksum SHA256SUMS names; nothing was installed"
         }
         $out = Join-Path $tmp 'out'
-        Expand-Archive -LiteralPath $zip -DestinationPath $out
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $out)
         $program = Join-Path $out "$name\europenny.exe"
         if (-not (Test-Path -LiteralPath $program -PathType Leaf)) {
             throw "europenny install: $name.zip does not hold the program"
