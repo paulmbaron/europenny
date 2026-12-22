@@ -752,7 +752,7 @@ pub(crate) fn overview_lines(ctx: &Ctx<'_>) -> Vec<String> {
 fn skipped(client: &[String]) -> Skip {
     // Tests put their folders in the temporary folder.
     if cfg!(test) {
-        Skip::of(client.iter().map(String::as_str))
+        Skip::default().with_client(client)
     } else {
         Skip::here(client)
     }

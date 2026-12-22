@@ -43,7 +43,7 @@ pub const LIVE_BYTES: u64 = 64 * 1024 * 1024;
 /// The most time one call spends on it.
 pub const LIVE_TIME: Duration = Duration::from_secs(2);
 /// The most characters shown of what the person asked.
-const ASKED_CHARS: usize = 90;
+const ASKED_CHARS: usize = 160;
 /// Files listed per place; more words find the others.
 const PLACE_FILES: usize = 4;
 /// Files the disk is asked for to find that many: what is gone makes room.
@@ -530,17 +530,20 @@ fn client_folder(transcript: &str) -> Option<String> {
         .flatten()
 }
 
-/// The folders whose files are nobody's work: the systems' temporary
-/// folders and the client's own.
+/// The folders whose files are nobody's work: the systems' temporary folders
+/// and, in a client's own folder, what is named after a session (its
+/// transcript, tool results, scratch files). The rest there is lasting: notes
+/// a chat keeps for later ones, plans, settings.
 #[derive(Debug, Clone, Default)]
 pub struct Skip {
     folders: Vec<String>,
+    client: Vec<String>,
     /// Also the temporary folder of any Windows user.
     windows_temp: bool,
 }
 
 impl Skip {
-    /// The temporary folders of this machine and `client`'s folders.
+    /// The temporary folders of this machine and the sessions' in `client`.
     pub fn here(client: &[String]) -> Skip {
         let temp = std::env::temp_dir().to_string_lossy().into_owned();
         let fixed = [
@@ -550,13 +553,17 @@ impl Skip {
             "/var/folders",
             "/private/var/folders",
         ];
-        let all = std::iter::once(temp.as_str())
-            .chain(fixed)
-            .chain(client.iter().map(String::as_str));
+        let all = std::iter::once(temp.as_str()).chain(fixed);
         Skip {
             windows_temp: true,
-            ..Skip::of(all)
+            ..Skip::of(all).with_client(client)
         }
+    }
+
+    /// Also what is named after a session in these folders of a client.
+    pub fn with_client(self, client: &[String]) -> Skip {
+        let client = Skip::of(client.iter().map(String::as_str)).folders;
+        Skip { client, ..self }
     }
 
     /// These folders.
@@ -566,6 +573,7 @@ impl Skip {
                 .filter_map(|f| normal_path(f, ""))
                 .map(|f| key_of(&f))
                 .collect(),
+            client: Vec::new(),
             windows_temp: false,
         }
     }
@@ -574,12 +582,25 @@ impl Skip {
     pub fn holds(&self, path: &str) -> bool {
         let k = key_of(path);
         let temp = k.contains("/appdata/local/temp/") || k.ends_with("/appdata/local/temp");
+        let below = |f: &String| {
+            let rest = k.strip_prefix(f.as_str())?;
+            (rest.is_empty() || rest.starts_with('/')).then_some(rest)
+        };
         (self.windows_temp && temp)
-            || self.folders.iter().any(|f| {
-                k.strip_prefix(f.as_str())
-                    .is_some_and(|r| r.is_empty() || r.starts_with('/'))
-            })
+            || self.folders.iter().any(|f| below(f).is_some())
+            || self.client.iter().filter_map(below).any(names_a_session)
     }
+}
+
+/// Whether a path holds a session's id: hex digits in groups of 8, 4, 4, 4
+/// and 12.
+fn names_a_session(path: &str) -> bool {
+    path.as_bytes().windows(36).any(|w| {
+        w.iter().enumerate().all(|(i, c)| match i {
+            8 | 13 | 18 | 23 => *c == b'-',
+            _ => c.is_ascii_hexdigit(),
+        })
+    })
 }
 
 // ------------------------------------------------------------------- view
@@ -707,7 +728,7 @@ pub struct RecentWork {
     /// The disk is asked only about the first ones: what lies beyond is
     /// counted by folder, not by repository.
     pub places_total: usize,
-    /// Paths in temporary folders or the client's own, images
+    /// Paths in temporary folders or a session's own, images
     /// (screenshots) apart.
     pub left_out: usize,
     pub left_out_images: usize,
@@ -1249,7 +1270,7 @@ impl RecentWork {
         if self.left_out + self.left_out_images > 0 {
             let _ = writeln!(
                 s,
-                "left out: {} paths and {} images in temporary folders or the client's own folder",
+                "left out: {} paths and {} images in temporary folders or a session's own",
                 self.left_out, self.left_out_images
             );
         }

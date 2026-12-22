@@ -106,7 +106,7 @@ impl World {
     /// is left out here.
     fn find(&self, words: &str) -> RecentWork {
         let w = self.work();
-        let skip = Skip::of(w.client.iter().map(String::as_str));
+        let skip = Skip::default().with_client(&w.client);
         recent_work(&w, &skip, &ask(words))
     }
 }
@@ -526,13 +526,15 @@ fn the_view_orders_filters_and_leaves_noise_out() {
                 "c",
                 "2026-12-11T09:00:00Z",
                 "plan",
-                &["/home/m/.claude/plans/p.md"],
+                &[
+                    "/home/m/.claude/projects/p/0a1b2c3d-1111-4222-8333-444455556666/tool-results/p.md",
+                ],
                 &[],
             ),
         ],
         ..ChatWork::default()
     };
-    let skip = Skip::of(["/scratch", "/home/m/.claude"].into_iter());
+    let skip = Skip::of(std::iter::once("/scratch")).with_client(&["/home/m/.claude".into()]);
     let r = recent_work(&work, &skip, &ask(""));
     // One file under two spellings, its newest chat first; the folder that
     // went with it is the place; both noise out.
@@ -607,6 +609,25 @@ fn paths_in_one_form() {
     let t = std::env::temp_dir().join("x");
     assert!(s.holds(&normal_path(&t.to_string_lossy(), "").unwrap()));
     assert!(!Skip::of(["/tmp"].into_iter()).holds("/tmpfile/x"));
+    // In the client's folder only what is a session's own.
+    let s = Skip::here(&["C:/Users/eva/.claude".to_string()]);
+    let id = "0a1b2c3d-1111-4222-8333-444455556666";
+    for (path, want) in [
+        ("projects/x/memory/project_ski.md".to_string(), false),
+        ("projects/x/memory".into(), false),
+        ("CLAUDE.md".into(), false),
+        ("plans/roof.md".into(), false),
+        (format!("projects/x/{id}.jsonl"), true),
+        (format!("projects/x/{id}/scratchpad/a.md"), true),
+        (format!("file-history/{id}/a@v1"), true),
+    ] {
+        assert_eq!(
+            s.holds(&format!("C:/Users/eva/.claude/{path}")),
+            want,
+            "{path}"
+        );
+    }
+    assert!(!s.holds(&format!("C:/Users/eva/work/{id}/a.md")));
 }
 
 /// Timing on an 80 MB transcript; run with `--release --ignored`.
@@ -1078,7 +1099,7 @@ fn a_cut_quote_keeps_its_characters_whole() {
     let w = World::new();
     let file = w.file("work/a.md");
     let cwd = w.path("work");
-    for n in 86..94 {
+    for n in 156..164 {
         let text = "x".repeat(n) + &"\u{1f600}".repeat(9);
         let at = "2026-12-20T09:00:00Z";
         let w = World::new();

@@ -23,7 +23,7 @@ use serde_json::{Value, json};
 
 use crate::context::{Facts, ServerRun};
 use crate::index::IndexView;
-use crate::rank::{Asked, Doc, Kind, Match, rank, shown_score};
+use crate::rank::{Asked, Doc, Kind, Match, fold_name, rank, short, shown_score, stands};
 use crate::search::{
     CheckedValues, Hit, around, decision_hit, entry_hit, entry_text, payee_hit, sheet_hit,
 };
@@ -39,7 +39,7 @@ pub(crate) const NEAREST: usize = 5;
 const FILES: usize = 3;
 const FILES_ASKED: usize = 40;
 /// How much less counts what is not current, what is gone, what lies in a
-/// temporary folder or the client's own.
+/// temporary folder or a session's own.
 const NOT_CURRENT: f64 = 0.4;
 const GONE: f64 = 0.5;
 const NOISE: f64 = 0.02;
@@ -259,8 +259,8 @@ impl<'a> Items<'a> {
 fn doc(kind: Kind, name: &str, text: &str) -> Doc {
     Doc {
         kind,
-        name: fold(name),
-        text: fold(text),
+        name: fold_name(name),
+        text: fold_name(text),
         factor: 1.0,
         ..Doc::default()
     }
@@ -416,7 +416,7 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
         if t.path.contains("://") {
             let i = items.at(&t.path, &t.key, Kind::Page);
             let page = &mut items.all[i];
-            page.doc.name = fold(&format!("{} {}", t.title.as_deref().unwrap_or(""), t.path));
+            page.doc.name = fold_name(&format!("{} {}", t.title.as_deref().unwrap_or(""), t.path));
             page.title.clone_from(&t.title);
             page.turns.extend(&t.turns);
             continue;
@@ -460,7 +460,10 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
             if let Some(root) = in_repo {
                 let rel = t.path.get(root..).unwrap_or(&t.path);
                 place.doc.text.push('\n');
-                place.doc.text.push_str(&fold(rel.trim_start_matches('/')));
+                place
+                    .doc
+                    .text
+                    .push_str(&fold_name(rel.trim_start_matches('/')));
             }
             place.files.push(n);
         }
@@ -813,7 +816,12 @@ impl Show<'_, '_> {
                 if let Some(t) = turn {
                     let more = doc.beside.iter().filter(|(n, _)| {
                         let text = &self.src.turns[*n].folded;
-                        Some(*n) != m.beside && words.iter().all(|w| text.contains(w.as_str()))
+                        // A short word as it stands in the one shown.
+                        let like = |w: &str| {
+                            text.contains(w)
+                                && (!short(w) || stands(text, w).best >= stands(&t.folded, w).best)
+                        };
+                        Some(*n) != m.beside && words.iter().all(|w| like(w))
                     });
                     let more = more.count();
                     let snippet = around(&t.text, &words);

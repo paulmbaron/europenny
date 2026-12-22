@@ -243,30 +243,98 @@ pub(crate) struct Match {
     pub score: f64,
 }
 
-/// How well `word` stands in `text`: the best occurrence (a whole word 1,
-/// the start of one 0.8, inside one 0.5, a short word inside one 0.1) and
-/// their sum over the first few.
-fn stands(text: &str, word: &str) -> (f64, f64) {
-    let (mut best, mut sum) = (0.0f64, 0.0);
-    for (i, _) in text.match_indices(word).take(12) {
-        let before = text[..i]
-            .chars()
-            .next_back()
-            .is_some_and(char::is_alphanumeric);
-        let after = text[i + word.len()..]
-            .chars()
-            .next()
-            .is_some_and(char::is_alphanumeric);
+/// How well a word stands in a text.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub(crate) struct Stand {
+    /// The best occurrence: a whole word 1, the start of one 0.5, inside one
+    /// 0.35, a short word inside one 0.1.
+    pub best: f64,
+    /// All of the first few added up, and the whole ones among them.
+    sum: f64,
+    wholes: f64,
+}
+
+impl Stand {
+    fn whole(self) -> bool {
+        self.best >= 1.0
+    }
+
+    /// Without what is only a part of a word.
+    fn only_whole(self) -> Stand {
+        Stand {
+            best: if self.whole() { 1.0 } else { 0.0 },
+            sum: self.wholes,
+            wholes: self.wholes,
+        }
+    }
+}
+
+/// How `word` stands in `text`, both folded. A word ends at any other sign,
+/// and where letters and digits meet.
+pub(crate) fn stands(text: &str, word: &str) -> Stand {
+    let joined = |a: Option<char>, b: Option<char>| {
+        let both = |of: fn(char) -> bool| a.is_some_and(of) && b.is_some_and(of);
+        both(char::is_alphabetic) || both(char::is_numeric)
+    };
+    let mut s = Stand::default();
+    for (n, (i, _)) in text.match_indices(word).enumerate() {
+        // Beyond the first few only a whole word is of interest.
+        let few = n < 12;
+        if !few && s.whole() {
+            break;
+        }
+        let before = joined(text[..i].chars().next_back(), word.chars().next());
+        let after = joined(
+            word.chars().next_back(),
+            text[i + word.len()..].chars().next(),
+        );
         let q = match (before, after) {
             (false, false) => 1.0,
-            (false, true) => 0.8,
-            _ if word.len() >= 4 => 0.5,
+            (false, true) => 0.5,
+            _ if !short(word) => 0.35,
             _ => 0.1,
         };
-        best = best.max(q);
-        sum += q;
+        s.best = s.best.max(q);
+        if few || q >= 1.0 {
+            s.sum += q;
+        }
+        if q >= 1.0 {
+            s.wholes += q;
+        }
     }
-    (best, sum)
+    s
+}
+
+/// Whether a word is found inside others by chance.
+pub(crate) fn short(word: &str) -> bool {
+    word.chars().count() < SHORT
+}
+
+/// `text` folded for matching; words that only a change of case parts
+/// (`SkiUpgrade`, `HTMLPage`) follow once more, apart.
+pub(crate) fn fold_name(text: &str) -> String {
+    let mut out = fold(text);
+    for w in text.split(|c: char| !c.is_alphanumeric()) {
+        let chars: Vec<char> = w.chars().collect();
+        let mut parts = String::new();
+        for (i, c) in chars.iter().enumerate() {
+            let before = i.checked_sub(1).and_then(|b| chars.get(b));
+            let next = chars.get(i + 1);
+            let starts = c.is_uppercase()
+                && before.is_some_and(|b| {
+                    b.is_lowercase() || (b.is_uppercase() && next.is_some_and(|n| n.is_lowercase()))
+                });
+            if starts {
+                parts.push(' ');
+            }
+            parts.push(*c);
+        }
+        if parts.contains(' ') {
+            out.push(' ');
+            out.push_str(&fold(&parts));
+        }
+    }
+    out
 }
 
 /// Where the words of the question stand in one item.
@@ -282,35 +350,14 @@ struct Seen {
 /// every word of a wording, then the nearest; in both the best first.
 /// `messages` are the folded typed messages `Doc::beside` counts.
 pub(crate) fn rank(asked: &Asked, docs: &[Doc], messages: &[&str]) -> Vec<Match> {
-    // How the words stand in every message; a long one says less.
-    let typed: Vec<Vec<f64>> = asked
-        .words
-        .iter()
-        .map(|w| {
-            messages
-                .iter()
-                .map(|m| stands(m, w).0 / (1.0 + m.len() as f64 / 1500.0))
-                .collect()
-        })
-        .collect();
-    let at = |w: usize, m: usize| typed[w].get(m).copied().unwrap_or(0.0);
-    let texts = docs.iter().filter(|d| !d.text.is_empty()).count().max(1);
-    let mean = docs.iter().map(|d| d.text.len()).sum::<usize>() as f64 / texts as f64;
-    let seen: Vec<Vec<Seen>> = docs
-        .iter()
-        .map(|d| {
-            let long = 0.25 + 0.75 * d.text.len() as f64 / mean.max(1.0);
-            let one = |w: &String| {
-                let (name, (best, sum)) = (stands(&d.name, w).0, stands(&d.text, w));
-                Seen {
-                    name,
-                    text: sum / (sum + 1.2 * long),
-                    whole: name.max(best) >= 1.0,
-                }
-            };
-            asked.words.iter().map(one).collect()
-        })
-        .collect();
+    let words = |texts: &mut dyn Iterator<Item = &str>| -> Vec<Vec<Stand>> {
+        texts
+            .map(|t| asked.words.iter().map(|w| stands(t, w)).collect())
+            .collect()
+    };
+    let mut names = words(&mut docs.iter().map(|d| d.name.as_str()));
+    let mut texts = words(&mut docs.iter().map(|d| d.text.as_str()));
+    let mut typed = words(&mut messages.iter().copied());
     // Pasted text comes after everything else and does not say how rare a
     // word is there.
     let pasted = |d: &Doc| d.kind == Kind::Pasted;
@@ -320,6 +367,40 @@ pub(crate) fn rank(asked: &Asked, docs: &[Doc], messages: &[&str]) -> Vec<Match>
         .iter()
         .filter(own)
         .flat_map(|d| d.beside.iter().map(|(m, _)| *m))
+        .collect();
+    // A short word that stands alone somewhere is not looked for in others.
+    for k in (0..asked.words.len()).filter(|k| short(&asked.words[*k])) {
+        let alone = |of: &[Vec<Stand>], i: usize| of.get(i).is_some_and(|s| s[k].whole());
+        let some = (0..docs.len())
+            .filter(|i| !pasted(&docs[*i]))
+            .any(|i| alone(&names, i) || alone(&texts, i))
+            || said.iter().any(|m| alone(&typed, *m));
+        if some {
+            for s in names.iter_mut().chain(&mut texts).chain(&mut typed) {
+                s[k] = s[k].only_whole();
+            }
+        }
+    }
+    // How the words stand in a message; a long one says less.
+    let at = |w: usize, m: usize| {
+        let long = messages.get(m).map_or(0, |m| m.len()) as f64 / 1500.0;
+        typed.get(m).map_or(0.0, |s| s[w].best) / (1.0 + long)
+    };
+    let with_text = docs.iter().filter(|d| !d.text.is_empty()).count().max(1);
+    let mean = docs.iter().map(|d| d.text.len()).sum::<usize>() as f64 / with_text as f64;
+    let seen: Vec<Vec<Seen>> = docs
+        .iter()
+        .zip(names.iter().zip(&texts))
+        .map(|(d, (name, text))| {
+            let long = 0.25 + 0.75 * d.text.len() as f64 / mean.max(1.0);
+            let one = |(name, text): (&Stand, &Stand)| Seen {
+                name: name.best,
+                // Many beginnings of other words do not make a whole one.
+                text: text.best * text.sum / (text.sum + 1.2 * long),
+                whole: name.whole() || text.whole(),
+            };
+            name.iter().zip(text).map(one).collect()
+        })
         .collect();
     let n = (docs.iter().filter(own).count() + said.len()) as f64;
     let n = n.max(ITEMS);
@@ -333,14 +414,9 @@ pub(crate) fn rank(asked: &Asked, docs: &[Doc], messages: &[&str]) -> Vec<Match>
         })
         .collect();
     // A short word counts for the nearest only when it stands alone.
-    let long: Vec<bool> = asked
-        .words
-        .iter()
-        .map(|w| w.chars().count() >= SHORT)
-        .collect();
     let alone = |w: usize, m: Option<usize>| {
-        let at = m.and_then(|m| messages.get(m));
-        long[w] || at.is_some_and(|m| stands(m, &asked.words[w]).0 >= 1.0)
+        let at = m.and_then(|m| typed.get(m));
+        !short(&asked.words[w]) || at.is_some_and(|s| s[w].whole())
     };
     let mut out: Vec<Match> = Vec::new();
     for (i, (d, s)) in docs.iter().zip(&seen).enumerate() {
@@ -423,7 +499,7 @@ fn fits(
     let (mut score, mut share, mut clear) = (0.0, 0.0, false);
     for k in &found {
         let (s, typed) = (&seen[*k], typed(*k));
-        clear |= s.name >= 0.5 || s.text >= 0.1 || typed >= 0.3;
+        clear |= s.name >= 0.35 || s.text >= 0.05 || typed >= 0.2;
         share += rare[*k];
         score += rare[*k] * (NAME * s.name + TEXT * s.text + BESIDE * typed);
     }
@@ -492,12 +568,59 @@ mod tests {
 
     #[test]
     fn a_whole_word_counts_more_than_a_part_of_one() {
-        assert_eq!(stands("die rate", "rate").0, 1.0);
-        assert_eq!(stands("ratenzahlung", "rate").0, 0.8);
-        assert_eq!(stands("separate", "rate").0, 0.5);
-        assert_eq!(stands("scvs", "cv").0, 0.1);
-        assert_eq!(stands("rate rate", "rate").1, 2.0);
-        assert_eq!(stands("nichts", "rate"), (0.0, 0.0));
+        let best = |text: &str, word: &str| stands(&fold_name(text), word).best;
+        assert_eq!(best("die rate", "rate"), 1.0);
+        assert_eq!(best("ratenzahlung", "rate"), 0.5);
+        assert_eq!(best("separate", "rate"), 0.35);
+        assert_eq!(best("scvs", "cv"), 0.1);
+        assert_eq!(stands("rate rate", "rate").sum, 2.0);
+        assert_eq!(stands("nichts", "rate"), Stand::default());
+        // A word ends at a sign, a digit and a change of case.
+        for name in [
+            "my_ski_plan.md",
+            "ski-2",
+            "Ski2026",
+            "2026ski",
+            "MySkiPlan",
+            "SKIPlan",
+        ] {
+            assert_eq!(best(name, "ski"), 1.0, "{name}");
+        }
+        assert_eq!(best("SkiPlan", "skiplan"), 1.0);
+        assert_eq!(best("bmw430d", "430"), 1.0);
+        assert_eq!(best("12025", "2025"), 0.35);
+        // Behind many beginnings the whole word is still seen.
+        let skills = "skills ".repeat(30) + "ski";
+        assert_eq!(stands(&skills, "ski").best, 1.0);
+    }
+
+    /// A whole word in a name comes before beginnings everywhere; a short
+    /// word is not looked for in others once it stands alone somewhere.
+    #[test]
+    fn a_beginning_is_no_whole_word() {
+        let typed = ["update the skill, the skin and the skills"];
+        let beside = |name: &str| Doc {
+            beside: vec![(0, 1.0)],
+            ..doc(Kind::File, name, "skills, skin, skipping skills")
+        };
+        let mut docs: Vec<Doc> = (0..30).map(|i| beside(&format!("SKILL-{i}.md"))).collect();
+        assert_eq!(order(&["ski"], &docs, &typed).len(), 30);
+        docs.push(doc(
+            Kind::File,
+            "project_ski_upgrade.md",
+            "project_ski_upgrade.md",
+        ));
+        assert_eq!(order(&["ski"], &docs, &typed), [(30, true)]);
+        // A longer one is, after the whole.
+        let docs = [
+            Doc {
+                beside: vec![(0, 1.0)],
+                ..doc(Kind::File, "Rates.md", "rates and rates and rates")
+            },
+            doc(Kind::File, "my_rate_plan.md", "x"),
+        ];
+        let found = order(&["rate"], &docs, &["the rates"]);
+        assert_eq!(found, [(1, true), (0, true)]);
     }
 
     /// All words first; a part of them is named as such, by any wording.

@@ -26,6 +26,7 @@ use europenny_facts::{
 use serde::Serialize;
 
 use crate::card::{level_note_tag, value_with_unit};
+use crate::rank::stands;
 use crate::text::{fold, money, one_line, short};
 
 /// Longest snippet.
@@ -222,16 +223,18 @@ impl Line {
         self
     }
 
-    /// The one of `lines` that holds the most of `words`; a current one, then
-    /// the earliest, on a tie.
+    /// The one of `lines` that holds the most of `words`; a current one, the
+    /// one that holds them whole, then the earliest, on a tie.
     fn best(lines: Vec<Line>, words: &[String]) -> Option<Line> {
         let holds = |l: &Line| {
             let text = fold(&l.searched);
-            words.iter().filter(|w| text.contains(w.as_str())).count()
+            let best = words.iter().map(|w| stands(&text, w).best);
+            let count = |least: f64| best.clone().filter(|q| *q >= least).count();
+            (count(0.1), l.current, count(1.0))
         };
         // Of equal ones `max_by_key` takes the last.
         let from_last = lines.into_iter().rev();
-        from_last.max_by_key(|l| (holds(l), l.current))
+        from_last.max_by_key(holds)
     }
 }
 
@@ -724,13 +727,14 @@ pub(crate) fn decision_hit(r: &europenny_sessions::Record) -> DecisionHit {
 /// query word, shortened.
 pub(crate) fn around(text: &str, query: &[String]) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let first = words
-        .iter()
-        .position(|w| {
+    // The first whole one, else the first part.
+    let at = |least: f64| {
+        words.iter().position(|w| {
             let f = fold(w);
-            query.iter().any(|q| f.contains(q.as_str()))
+            query.iter().any(|q| stands(&f, q).best >= least)
         })
-        .unwrap_or(0);
+    };
+    let first = at(1.0).or_else(|| at(0.1)).unwrap_or(0);
     let from = first.saturating_sub(6);
     let body = words[from..].join(" ");
     let s = short(&body, CHAT_CHARS);
