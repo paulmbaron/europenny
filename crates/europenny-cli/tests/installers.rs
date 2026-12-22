@@ -287,6 +287,14 @@ fn the_powershell_installer() {
     let added = std::fs::read_to_string(&path_file).unwrap();
     assert_eq!(added.lines().next(), dir.to_str(), "{added}");
     // A folder named from where the shell is, which is not where .NET is.
+    // Of the files there, only an old program this script left is removed.
+    let near = tmp.path().join("near");
+    let backup = near.join("europenny.old-manual-backup.exe");
+    let left = near.join(format!("europenny.old-{}.exe", "0a".repeat(16)));
+    std::fs::create_dir(&near).unwrap();
+    for p in [&backup, &left] {
+        std::fs::write(p, "old").unwrap();
+    }
     std::fs::remove_file(&path_file).unwrap();
     for _ in 0..2 {
         let o = powershell(
@@ -301,8 +309,8 @@ fn the_powershell_installer() {
         );
         assert!(o.status.success(), "{}", said(&o));
     }
-    let near = tmp.path().join("near");
     assert!(near.join("europenny.exe").is_file());
+    assert!(backup.is_file() && !left.exists());
     let added = std::fs::read_to_string(&path_file).unwrap();
     assert_eq!(added.lines().next(), near.to_str(), "{added}");
     let exe = dir.join("europenny.exe");

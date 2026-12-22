@@ -107,8 +107,9 @@ function Install-Europenny {
         if (-not $version -or $LASTEXITCODE -ne 0) {
             throw "europenny install: the program does not start here; what was installed before is unchanged. It may need the Microsoft Visual C++ Redistributable (x64): https://aka.ms/vs/17/release/vc_redist.x64.exe - or: $build"
         }
-        # What an earlier upgrade could not remove while it ran.
-        Get-ChildItem -LiteralPath $dir -Filter 'europenny.old-*.exe' | Remove-Item -Force -ErrorAction SilentlyContinue
+        # What an earlier upgrade could not remove while it ran: only names this
+        # script makes, never a backup somebody put here.
+        Get-ChildItem -LiteralPath $dir -File | Where-Object { $_.Name -cmatch '^europenny\.old-[0-9a-f]{32}\.exe$' } | Remove-Item -Force -ErrorAction SilentlyContinue
         $old = Join-Path $dir ('europenny.old-' + [Guid]::NewGuid().ToString('N') + '.exe')
         try {
             if (Test-Path -LiteralPath $exe) {

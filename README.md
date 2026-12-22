@@ -13,25 +13,27 @@ Not built yet: the page that distils the record into the person's current self, 
 
 ## Try it
 
-Everything below runs on the synthetic data in `fixtures/` (invented people, banks, amounts and chats). From the repository root, with `europenny` on PATH:
+Everything below runs on the synthetic data in `fixtures/` (invented people, banks, amounts and chats), in a new temporary folder; nothing is deleted. In bash or zsh (on Windows Git Bash), from the repository root, with `europenny` on PATH:
 
 ```
-demo=$(mktemp -d)
-cp -r fixtures/. "$demo" && cd "$demo"
-rm -r data/defekt       # sheets broken on purpose for the tests
-europenny bank import bank/musterbank-west-2025-10-to-2026-08.csv --profile bank/profiles/musterbank-west.toml --data data
+demo=$(mktemp -d) && mkdir "$demo/data" &&
+cp -r fixtures/bank fixtures/chats "$demo" &&
+cp -r fixtures/data/{_europenny,auto,versicherung,vertraege,wohnen} "$demo/data" &&
+cd "$demo" &&
+europenny bank import bank/musterbank-west-2025-10-to-2026-08.csv --profile bank/profiles/musterbank-west.toml --data data &&
 europenny bank import bank/musterbank-west-2026-07-to-2026-11.csv --profile bank/profiles/musterbank-west.toml --data data
 ```
 
-Each import prints one report: rows read and refused, the overlap with what is stored (the second file repeats two months of the first; 38 rows are recognised as already stored) and how firm the coverage is.
+Each import prints one report: rows read and refused, the overlap with what is stored (the second file repeats two months of the first; 38 rows are recognised as already stored) and how firm the coverage is. The commands below run in the same terminal; those that write go to `$demo` first and stop when it is not set.
 
 ## What it remembers
 
 Two invented chats lie in `fixtures/chats`. With the plugin installed, hooks register every chat and the assistant reads and notes it through the MCP tools `session_digest` and `session_note`. Here the same steps by hand:
 
 ```
-printf '[sessions]\nroots = ["%s/chats/projects"]\n' "$(pwd -W 2>/dev/null || pwd)" > data/_europenny/europenny.toml
-europenny session sweep --data data
+cd "${demo:?}" &&
+printf '[sessions]\nroots = ["%s/chats/projects"]\n' "$(pwd -W 2>/dev/null || pwd)" > data/_europenny/europenny.toml &&
+europenny session sweep --data data &&
 europenny session digest --data data demo-chat-1
 ```
 
@@ -45,8 +47,9 @@ The digest shows what the person typed, newest first, and a stamp that ties a no
 **A decision is recorded only with the person's own words.** The note names the message and quotes it:
 
 ```
-stamp=$(europenny session digest --data data demo-chat-1 | sed -n 's/^stamp: \([^ ]*\).*/\1/p')
-cat > note1.toml <<EOF
+cd "${demo:?}" &&
+stamp=$(europenny session digest --data data demo-chat-1 | sed -n 's/^stamp: \([^ ]*\).*/\1/p') &&
+cat > note1.toml <<EOF &&
 session = "demo-chat-1"
 stamp = "$stamp"
 
@@ -144,14 +147,15 @@ bank (bookings to 2026-11-30):
 scope: subject gym-beispiel-fitness: 1 sheet, 0 index entries; 1 source with no reading record ...
 ```
 
-**And the claim is withdrawn when the evidence no longer carries it.** File a second contract with the same gym, a partner's membership at 39.90 a month:
+**And the claim is withdrawn when the evidence no longer carries it.** In a copy of the folder, file a second contract with the same gym, a partner's membership at 39.90 a month:
 
 ```
-f=data/vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md
-sed -e 's/gym-beispiel-fitness/&-partner/; s/44\.90/39.90/g; s/2025-09-20-beispiel-fitness-mitgliedschaft/2025-10-05-beispiel-fitness-partner/' $f > data/vertraege/akten/2025-10-05-beispiel-fitness-partner.md
+cd "${demo:?}" && cp -r data partner &&
+f=vertraege/akten/2025-09-20-beispiel-fitness-mitgliedschaft.md &&
+sed -e 's/gym-beispiel-fitness/&-partner/; s/44\.90/39.90/g; s/2025-09-20-beispiel-fitness-mitgliedschaft/2025-10-05-beispiel-fitness-partner/' data/$f > partner/vertraege/akten/2025-10-05-beispiel-fitness-partner.md
 ```
 
-Nothing changed at the bank or in the first contract, but the same request now answers:
+Nothing changed at the bank or in the first contract, but the same request with `--data partner` answers:
 
 ```
   Beispiel Fitness GmbH: monthly -49.90 EUR, collected by the payee, last 2026-11-02, next 2026-12-01
@@ -159,7 +163,7 @@ Nothing changed at the bank or in the first contract, but the same request now a
   facts not compared: monthly_fee (2 subjects at this payee)
 ```
 
-The 49.90 may belong to either contract, so the tool says what it cannot compare instead of repeating `MISMATCH`. (`rm data/vertraege/akten/2025-10-05-beispiel-fitness-partner.md` before going on.)
+The 49.90 may belong to either contract, so the tool says what it cannot compare instead of repeating `MISMATCH`.
 
 **Deadlines, and what stands behind the answer.**
 
@@ -174,6 +178,13 @@ scope: all areas: 9 sheets, 0 index entries; not looked at: 5 files not indexed 
 The scope line is the point: a deadline list that does not say what it did not read looks complete.
 
 ## Quickstart
+
+**What it keeps, before you install.** From the install on, what you type in every Claude Code chat, in every project, is copied into your data folder, passwords and keys included if you type them. It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in the folder for your papers before step 2, with these two lines:
+
+```toml
+[sessions]
+archive = false
+```
 
 1. The program. macOS and Linux, in a terminal:
 
@@ -203,7 +214,7 @@ cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
 
 Or paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
 
-europenny keeps a copy of what you type in Claude Code chats from then on, inside your data folder; `docs/SETUP.md` says how to turn that off and how to take the tool out again.
+`docs/SETUP.md` says what is kept in detail, how to turn the copy off later and how to take the tool out again.
 
 Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
 
@@ -220,7 +231,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 
 - A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
 - A new sheet stays unreviewed until the person approves it.
-- Nothing here shows yet that an assistant advises better with europenny than without. One small comparison on prepared data was a tie on accuracy, with fewer tokens and less time through the tool (`docs/EVAL.md`).
+- Nothing here shows yet that an assistant advises better with europenny than without. One small comparison on prepared data (15 questions, three runs each) gave 45 of 45 correct answers from the files alone and 44 of 45 through the tool, with one abstention and no wrong answer; the tool used fewer tokens and less time (`docs/EVAL.md`).
 - Recording decisions works from Claude Code only, because a quote is checked against that client's transcript. Any MCP client can read the record.
 - The page that distils the record into the person's current self is a design (`docs/PERSONA.md`). Of it only the start brief exists.
 - One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).

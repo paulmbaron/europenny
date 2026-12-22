@@ -1,5 +1,14 @@
 # Setting europenny up with Claude Code
 
+**Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
+
+```toml
+[sessions]
+archive = false
+```
+
+An assistant that installs europenny for someone tells them this first and asks which they want.
+
 **1. The program.** One line. macOS and Linux, in a terminal:
 
 ```
@@ -23,8 +32,6 @@ claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir
 Then just start a chat and drop a paper in.
 
 If you prefer, paste `https://github.com/pmb0ss/europenny` into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
-
-What you type in Claude Code chats is copied into that folder from then on; "What is kept" below says what is kept and how to turn it off.
 
 ## More about the two lines
 
