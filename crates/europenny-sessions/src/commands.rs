@@ -324,6 +324,35 @@ const TO_LAST: [&str; 9] = [
     "copy-item",
     "move-item",
 ];
+/// Their long options without a value of their own.
+const TO_LAST_SWITCHES: [&str; 26] = [
+    "--",
+    "--archive",
+    "--backup",
+    "--checksum",
+    "--compress",
+    "--delete",
+    "--dereference",
+    "--dry-run",
+    "--force",
+    "--interactive",
+    "--no-clobber",
+    "--no-dereference",
+    "--no-target-directory",
+    "--parents",
+    "--partial",
+    "--preserve",
+    "--progress",
+    "--quiet",
+    "--recursive",
+    "--relative",
+    "--symbolic",
+    "--update",
+    "--verbose",
+    "-container",
+    "-recurse",
+    "-verbose",
+];
 /// Programs whose arguments are all written.
 const TO_ALL: [&str; 2] = ["tee", "touch"];
 /// Cmdlets that write one path: the value of a path parameter, or the first
@@ -509,6 +538,68 @@ impl Reader {
         true
     }
 
+    /// The target of `cp` and its like. The last value is it only when every
+    /// option is known to take none: it may be the value of one, a key.
+    fn copied(&mut self, program: &str, args: &[&str], values: &[&str]) {
+        let own_t = matches!(program, "cp" | "mv" | "ln" | "install");
+        let mut into = None;
+        let mut named = None;
+        let mut unsure = false;
+        for (i, a) in args.iter().enumerate().filter(|(_, a)| a.starts_with('-')) {
+            let l = a.to_lowercase();
+            let next = args.get(i + 1).copied();
+            let short = a[1..].bytes().all(|b| b.is_ascii_alphabetic());
+            if l == "-destination" {
+                named = next;
+            } else if l == "--target-directory" || (own_t && *a == "-t") {
+                into = next;
+            } else if let Some(v) = a.strip_prefix("--target-directory=") {
+                into = Some(v);
+            } else {
+                let flags = if program == "rsync" {
+                    "abcdghiklnopqrtuvxyzACDEHIJKLNOPRSWX"
+                } else if program.ends_with("-item") {
+                    // A cmdlet's options are words.
+                    ""
+                } else {
+                    "abcdfilnprsuvxCDFHLPRTXZ"
+                };
+                let known = short && a[1..].chars().all(|c| flags.contains(c))
+                    || TO_LAST_SWITCHES.contains(&l.as_str())
+                    || SWITCHES.contains(&l.as_str())
+                    || matches!(l.as_str(), "-path" | "-literalpath")
+                    // Its value is in the same word.
+                    || a.split_once(['=', ':']).is_some_and(|(_, v)| !v.is_empty());
+                unsure |= !known;
+            }
+        }
+        let last = values
+            .last()
+            .copied()
+            .filter(|_| !unsure && values.len() > 1);
+        let Some(to) = into.or(named).or(last) else {
+            self.n.unresolved += usize::from(unsure && values.len() > 1);
+            return;
+        };
+        if unsure {
+            // Which of the values are its sources is not known either.
+            self.target(to);
+            return;
+        }
+        let from: Vec<&str> = values.iter().copied().filter(|v| *v != to).collect();
+        // Into a folder: the files keep their names.
+        let renamed = from.len() == 1
+            && !to.ends_with(['/', '\\', '.'])
+            && !has_extension(&self.expand(from[0]));
+        if into.is_none() && (has_extension(&self.expand(to)) || renamed) {
+            self.target(to);
+        } else {
+            for v in from {
+                self.target(&format!("{}/{}", to.trim_end_matches(['/', '\\']), name(v)));
+            }
+        }
+    }
+
     /// One statement: its words, and where it redirects to.
     fn statement(&mut self, words: &[String], out: &[String]) {
         for w in out {
@@ -592,24 +683,8 @@ impl Reader {
                 self.likely(v);
             }
         }
-        if TO_LAST.contains(&program) && values.len() > 1 {
-            let named = args
-                .iter()
-                .position(|a| a.eq_ignore_ascii_case("-destination"))
-                .and_then(|i| args.get(i + 1).copied());
-            let to = named.unwrap_or(values[values.len() - 1]);
-            let from: Vec<&str> = values.iter().copied().filter(|v| *v != to).collect();
-            // Into a folder: the files keep their names.
-            let renamed = from.len() == 1
-                && !to.ends_with(['/', '\\', '.'])
-                && !has_extension(&self.expand(from[0]));
-            if has_extension(&self.expand(to)) || renamed {
-                self.target(to);
-            } else {
-                for v in from {
-                    self.target(&format!("{}/{}", to.trim_end_matches(['/', '\\']), name(v)));
-                }
-            }
+        if TO_LAST.contains(&program) {
+            self.copied(program, &args, &values);
         } else if TO_ALL.contains(&program) {
             for v in values {
                 self.likely(v);
@@ -724,6 +799,10 @@ mod tests {
             ),
             ("cp a.txt \"/my out/\"", vec!["/my out/a.txt"]),
             ("mv old.rs new.rs", vec!["/w/app/new.rs"]),
+            ("cp -t /b/out a c", vec!["/b/out/a", "/b/out/c"]),
+            ("cp --target-directory=/b/out a.md", vec!["/b/out/a.md"]),
+            ("cp -rf --preserve=mode a.md /b/c.md", vec!["/b/c.md"]),
+            ("rsync -avt --delete a.md /b/", vec!["/b/a.md"]),
             ("touch x.txt ~/y.txt", vec!["/w/app/x.txt", "~/y.txt"]),
             ("sed -i 's/a/b.c/' src/x.rs", vec!["/w/app/src/x.rs"]),
             ("sed -i '' -e 's/a/b.c/' x.rs", vec!["/w/app/x.rs"]),
@@ -772,6 +851,8 @@ mod tests {
             ("echo > $(date).txt", 1),
             ("echo > //host/share/a.txt", 1),
             ("cp a.txt '\\\\host\\share\\'", 1),
+            ("cp a.txt /b/c.txt --context ab/cd.ef1", 1),
+            ("rsync -e ab/cd.ef1 a.txt /b/", 1),
             ("cd //host/share && echo > a.txt", 1),
             ("run > /dev/null 2>&1", 0),
             ("curl -s https://h/x -o -", 0),
@@ -780,6 +861,23 @@ mod tests {
         }
         assert_eq!(ps("Set-Content \\\\host\\share\\a.txt x"), (vec![], 1));
         assert_eq!(ps("run > $null"), (vec![], 0));
+        // The value of an option is no target.
+        assert_eq!(
+            ps("Copy-Item a.txt D:\\b\\c.txt -Credential ab/cd.ef1"),
+            (vec![], 1)
+        );
+        assert_eq!(
+            ps("Copy-Item a.txt D:\\b\\c.txt -Cr ab/cd.ef1"),
+            (vec![], 1)
+        );
+        assert_eq!(
+            ps("Move-Item a.txt -Credential ab/cd.ef1 -Destination D:\\b\\c.txt").0,
+            ["D:\\b\\c.txt"]
+        );
+        assert_eq!(
+            ps("Copy-Item -Path a.txt -Destination D:\\b\\c.txt -Force -Recurse").0,
+            ["D:\\b\\c.txt"]
+        );
     }
 
     #[test]
