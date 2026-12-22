@@ -3795,7 +3795,7 @@ fn what_a_statement_settles_is_kept_with_the_record() {
     say("s-paid", quote, &day(10, 9), false, json!({})).unwrap();
     assert!(settled_deadlines(&w.data).unwrap().is_empty());
     let settles = json!({"settles": [paper]});
-    say("s-paid", quote, &day(10, 9), true, settles.clone()).unwrap();
+    say("s-paid", quote, &day(10, 9), false, settles.clone()).unwrap();
     let now = settled_deadlines(&w.data).unwrap();
     assert_eq!(
         now[0].0.to_string(),
@@ -3830,4 +3830,93 @@ fn what_a_statement_settles_is_kept_with_the_record() {
         "{out:?}"
     );
     assert!(settled_deadlines(&w.data).unwrap().is_empty());
+}
+
+/// `settles` is added to one record of a noted chat by a normal note; the
+/// other records and log lines stay, and only a re-read judges them.
+#[test]
+fn a_noted_record_gets_what_it_settles_and_the_rest_is_left_alone() {
+    let w = World::new();
+    let paper = "2026-12-01-bill";
+    std::fs::write(
+        w.data.join(format!("auto/akten/{paper}.md")),
+        format!("---\nid: {paper}\ntitle: Bill\nvault: auto\ntype: invoice\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-12-01\nsource: mail:x\nstatus: open\nreviewed: 2026-12-02\nfacts:\n  - {{key: invoice_total, value: 80.00, unit: EUR, level: document}}\ndeadlines:\n  - {{date: 2026-12-10, what: Bill due}}\n---\nBill.\n"),
+    )
+    .unwrap();
+    let said = [
+        "The bill for the car is paid.",
+        "We keep the winter tyres on until April.",
+        "The garage rent stays as it is.",
+    ];
+    let lines: Vec<String> = (10..)
+        .zip(said)
+        .map(|(d, x)| typed(x, &day(d, 9)))
+        .collect();
+    w.mark("s-long", &w.transcript("s-long", &lines));
+    let res = |i: usize, topic: &str| {
+        json!({"area": "auto", "kind": "decision", "topic": topic,
+            "text": "What was said.", "quote": said[i], "position": i + 1})
+    };
+    let stamp = w.stamp("s-long");
+    let note = |resolutions: serde_json::Value, reread: bool, done: Option<&str>, by: By| {
+        let log: Vec<_> = done
+            .iter()
+            .map(|d| json!({"area": "auto", "done": d}))
+            .collect();
+        let d = json!({"session": "s-long", "stamp": stamp, "reread": reread,
+            "resolutions": resolutions, "log": log});
+        w.note_by(d, by)
+    };
+    let all = json!([res(0, "bill"), res(1, "tyres"), res(2, "garage")]);
+    note(all, false, Some("Went through the car."), By::Full).unwrap();
+    let was = w.records();
+    let queue = || std::fs::read_to_string(w.data.join("_europenny/sessions/queue.jsonl")).unwrap();
+    let read = queue().matches("\"read_position\":3").count();
+    let mut paid = res(0, "bill");
+    paid["settles"] = json!([paper]);
+    // Not by an unattended run, other words, another topic, or without
+    // anything to add; nothing is changed.
+    let e = note(json!([paid]), false, None, By::Unattended).unwrap_err();
+    assert!(e.to_string().contains("message 1 was noted before"), "{e}");
+    let mut other = paid.clone();
+    other["topic"] = json!("car-bill");
+    let e = note(json!([other]), false, None, By::Full).unwrap_err();
+    assert!(e.to_string().contains("topic bill: "), "{e}");
+    let mut words = paid.clone();
+    words["quote"] = json!("The bill is paid.");
+    assert!(note(json!([words]), false, None, By::Full).is_err());
+    assert!(note(json!([res(0, "bill")]), false, None, By::Full).is_err());
+    assert_eq!(w.records(), was);
+    // The same digest, one resolution: that record, and no other; sent
+    // again it changes nothing.
+    for (n, done) in [
+        (1, "Added the bill."),
+        (0, "Added the bill."),
+        (0, "Looked again."),
+    ] {
+        let out = note(json!([paid]), false, Some(done), By::Full).unwrap();
+        assert_eq!(out.changes.len(), n, "{out:?}");
+        assert!(out.changes.iter().all(|c| c.what == "completed"
+            && c.reason.as_deref() == Some("settles 2026-12-01-bill | 2026-12-10 | Bill due")));
+        assert_eq!(settled_deadlines(&w.data).unwrap().len(), 1);
+    }
+    let mut now = w.records();
+    for r in now.iter_mut().filter(|r| r.topic == "bill") {
+        assert!(!r.settles().is_empty());
+        (r.key, r.value) = (None, None);
+    }
+    assert_eq!(now, was);
+    assert_eq!(queue().matches("\"read_position\":3").count(), read);
+    let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/auto.md")).unwrap();
+    for line in ["Went through the car.", "Added the bill.", "Looked again."] {
+        assert_eq!(log.matches(line).count(), 1, "{log}");
+    }
+    assert_eq!(log.matches("(tyres, current").count(), 1, "{log}");
+    // A real re-read marks what it no longer states.
+    let out = note(json!([paid]), true, None, By::Full).unwrap();
+    let gone = out
+        .changes
+        .iter()
+        .filter(|c| c.what == "not_in_latest_note");
+    assert_eq!(gone.count(), 2, "{out:?}");
 }
