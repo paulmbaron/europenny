@@ -186,6 +186,11 @@ pub struct Stretch {
 }
 
 impl Stretch {
+    /// Cut by newer segment rules than this program's.
+    fn by_newer(&self) -> bool {
+        self.parser > PARSER_VERSION
+    }
+
     /// The furthest point read.
     pub fn reach(&self) -> Option<(u64, &str)> {
         self.points
@@ -507,6 +512,8 @@ fn points_of(t: &Transcript) -> Vec<(u64, String)> {
 ///   stay. So does a transcript that is shorter than the archived part now
 ///   (`size_now`, taken under the lock), and a stretch read by older
 ///   segment rules ([`PARSER_VERSION`]);
+/// - the latest stretch was read by newer segment rules: nothing, the
+///   newer version goes on with it;
 /// - the hash at that point is not known from this read (a read that
 ///   raced a writer, the file at least as long as the archived part now):
 ///   nothing.
@@ -523,6 +530,10 @@ pub fn plan_append(
     let latest = archive.and_then(Archive::latest);
     let restart: Option<&str> = match latest {
         None => Some(FIRST_READ),
+        Some(s) if s.by_newer() => {
+            step.undecided = true;
+            return (lines, step);
+        }
         Some(s) if s.parser != PARSER_VERSION => Some(NEW_RULES_STRETCH),
         Some(s) => match s.reach() {
             None => Some(NO_MARK_STRETCH),
@@ -637,7 +648,9 @@ pub(crate) fn archiving(cfg: &SessionsConfig, e: &QueueEntry) -> bool {
 /// Take `t`, the entry's transcript as read now (`stamp`: its stat stamp
 /// before the read), into the archive under the held lock, and note it in
 /// the entry. `archive` is the archive as read under this lock. `None` when
-/// the session is not archived (off, deleted by the person).
+/// the session is not archived (off, deleted by the person) or a newer
+/// version took it in: then the archive and what the entry says of it are
+/// left to that version.
 pub(crate) fn take_in(
     lock: &JournalLock,
     entry: &mut QueueEntry,
@@ -647,7 +660,7 @@ pub(crate) fn take_in(
     archive: Option<&Archive>,
 ) -> Result<Option<ArchiveStep>, SessionError> {
     let cfg = sessions_config(lock.data_dir())?;
-    if !archiving(&cfg, entry) {
+    if !archiving(&cfg, entry) || by_newer(entry) {
         return Ok(None);
     }
     // Under a learned root, nothing typed before it was learned is kept;
@@ -716,7 +729,7 @@ pub(crate) fn reach_of(data: &Path, session: &str) -> Option<u64> {
 
 /// Take `t` into the archive for the digest: under the write lock, with
 /// the queue entry updated. Nothing (and no lock) when the archive took in
-/// this stat stamp already.
+/// this stat stamp already, or a newer version did.
 pub(crate) fn take_in_locked(
     data: &Path,
     session: &str,
@@ -728,7 +741,7 @@ pub(crate) fn take_in_locked(
     let Some(e) = q.entries.iter().find(|e| e.session_id == session) else {
         return Ok(None);
     };
-    if taken_in(e, Some(stamp)) || !archiving(&sessions_config(data)?, e) {
+    if taken_in(e, Some(stamp)) || by_newer(e) || !archiving(&sessions_config(data)?, e) {
         return Ok(None);
     }
     let lock = JournalLock::acquire(data)?;
@@ -929,7 +942,8 @@ impl ArchiveSweep {
 /// its transcript at a plain path, not deleted by the person, and its stat
 /// stamp is not the one the archive last took in, or the archive took it in
 /// by an older reader (a newer one cuts typed messages by newer rules: the
-/// archive gets a stretch by them).
+/// archive gets a stretch by them). What a newer reader took in is left to
+/// it.
 fn archive_due(e: &QueueEntry) -> bool {
     !matches!(
         e.state,
@@ -938,11 +952,24 @@ fn archive_due(e: &QueueEntry) -> bool {
         && transcript_path_problem(&e.transcript).is_none()
         && e.stamp.is_some()
         && !taken_in(e, e.stamp.as_deref())
+        && !by_newer(e)
+}
+
+/// True when a newer version of this program archived the transcript.
+fn by_newer(e: &QueueEntry) -> bool {
+    e.archived_parser.is_some_and(|p| p > PARSER_VERSION)
 }
 
 /// True when the archive took in the transcript at `stamp` by this reader.
 fn taken_in(e: &QueueEntry, stamp: Option<&str>) -> bool {
     stamp.is_some() && e.archived.as_deref() == stamp && e.archived_parser == Some(PARSER_VERSION)
+}
+
+/// True when the archive's latest stretch was cut by newer rules: the
+/// transcript need not be read for it.
+fn latest_by_newer(a: Option<&PrintedArchive>) -> bool {
+    a.and_then(|(a, _)| a.latest())
+        .is_some_and(Stretch::by_newer)
 }
 
 /// The sessions the sweep would archive, oldest transcript first (the
@@ -996,6 +1023,9 @@ pub(crate) fn pre_read(
         return Ok(None);
     }
     let before = read_archive_print(data, &e.session_id)?;
+    if latest_by_newer(before.as_ref()) {
+        return Ok(None);
+    }
     let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
     let read = read_for_archive(
         path,
@@ -1046,6 +1076,9 @@ pub(crate) fn archive_one(
                 return Ok(None);
             }
             let before = read_archive_print(data, session)?;
+            if latest_by_newer(before.as_ref()) {
+                return Ok(None);
+            }
             let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
             let read = read_for_archive(
                 &path,
