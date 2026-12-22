@@ -86,6 +86,68 @@ fn only_the_full_profile_takes_a_full_path() {
     }
 }
 
+/// A run without the person on a folder nobody set up: refused, and the
+/// person's own `Eingang` is as it was, also when the run comes again.
+#[test]
+fn an_unattended_run_never_adopts_a_folder() {
+    let tmp = crate::context::testutil::link_free_tempdir();
+    let data = tmp.path().join("papers");
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/doc.jpg"), "MINE").unwrap();
+    for _ in 0..2 {
+        let mut s = Settings::new(&data);
+        s.profile = crate::ToolProfile::Unattended;
+        let (cache, run) = (BankCache::new(), ServerRun::new());
+        let ctx = ctx(&s, &cache, &run);
+        for (name, args) in [
+            ("inbox", json!({})),
+            (
+                "sheet_check",
+                json!({"draft": DRAFT, "originals": ["Eingang/doc.jpg"]}),
+            ),
+            (
+                "sheet_write",
+                json!({"draft": DRAFT, "originals": ["Eingang/doc.jpg"], "receipt": "r2-x"}),
+            ),
+            ("inbox_pull", json!({})),
+            (
+                "inbox_note",
+                json!({"file": "Eingang/doc.jpg", "note": "x"}),
+            ),
+        ] {
+            let Value::Object(map) = args else {
+                unreachable!()
+            };
+            let out = crate::call_tool(&ctx, name, Some(&map));
+            assert!(
+                out.is_error && out.text.contains("never set up"),
+                "{name}: {}",
+                out.text
+            );
+        }
+    }
+    let names: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["Eingang"]);
+    // Set up with the person: theirs stays theirs, for the run too.
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    let mut s = Settings::new(&data);
+    s.profile = crate::ToolProfile::Unattended;
+    assert_eq!(s.inbox_dir, "inbox");
+    let t = call(
+        &s,
+        "sheet_check",
+        json!({"draft": DRAFT, "originals": ["Eingang/doc.jpg"]}),
+    );
+    assert!(t.contains("is not in the inbox"), "{t}");
+    assert_eq!(
+        std::fs::read(data.join("Eingang/doc.jpg")).unwrap(),
+        b"MINE"
+    );
+}
+
 #[test]
 fn a_strangers_first_two_chats() {
     let base = if cfg!(windows) {

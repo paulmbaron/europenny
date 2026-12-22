@@ -366,6 +366,7 @@ fn exec(cli: Cli) -> Result<i32> {
                 return Ok(2);
             }
             let text = read_draft(&draft)?;
+            crate::set_up(&common.data)?;
             let cfg = settings(&common)?.intake();
             let req = WriteRequest {
                 draft: &text,
@@ -459,6 +460,7 @@ fn exec(cli: Cli) -> Result<i32> {
             create,
             adopt_existing,
         } => {
+            crate::set_up(&common.data)?;
             let out = drop_init(
                 &intake_cfg(&common)?,
                 &folder,
@@ -482,6 +484,9 @@ fn exec(cli: Cli) -> Result<i32> {
             dry_run,
             max_files,
         } => {
+            if !dry_run {
+                crate::set_up(&common.data)?;
+            }
             // `--from` obeys the same rule as the configuration: the folder
             // must have been set up with drop-init.
             let reports = pull_configured(
@@ -562,6 +567,10 @@ pub fn run_digest(args: &[String]) -> i32 {
             return 2;
         };
         args.insert("until".into(), json!(until));
+        if let Err(e) = crate::set_up(&cli.common.data) {
+            eprintln!("europenny digest: {e:#}");
+            return 2;
+        }
     }
     match via_tool(&cli.common, as_of, "digest", args) {
         Ok(()) => 0,

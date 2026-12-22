@@ -654,10 +654,13 @@ fn store_folder(db: &Path) -> PathBuf {
 /// Take the write lock for the store at `db` (see [`StoreLock`]).
 fn journal_lock(db: &Path) -> Result<StoreLock> {
     Ok(match europenny_intake::data_dir_of_store(db) {
-        Some(data) => StoreLock {
-            lock: europenny_intake::JournalLock::acquire(&data)?,
-            logged: true,
-        },
+        Some(data) => {
+            crate::set_up(&data)?;
+            StoreLock {
+                lock: europenny_intake::JournalLock::acquire(&data)?,
+                logged: true,
+            }
+        }
         None => StoreLock {
             lock: europenny_intake::JournalLock::acquire(&store_folder(db))?,
             logged: false,
@@ -1063,6 +1066,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                 bail!("the profile was not stored: {p}");
             }
             let check = dry.check;
+            crate::set_up(&data)?;
             let journal = europenny_intake::JournalLock::acquire(&data)?;
             let written = write_profile(&data, &name, &text, replace)?;
             let outcome = match written.outcome {
@@ -1198,6 +1202,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                 write!(out, "{}", render_dry_run(&dry, &parsed, &files.sample))?;
                 bail!("the profile was not installed: {p}");
             }
+            crate::set_up(&data)?;
             let journal = europenny_intake::JournalLock::acquire(&data)?;
             let written = write_profile(&data, &name, &text, replace)?;
             let outcome = match written.outcome {

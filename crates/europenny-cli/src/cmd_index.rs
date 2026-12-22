@@ -277,6 +277,7 @@ fn exec(cli: Cli) -> Result<i32> {
         }
         Cmd::Write { common, draft } => {
             let text = read_draft(&draft)?;
+            crate::set_up(&common.data)?;
             match write_entry(&intake_cfg(&common)?, &text) {
                 Ok(out) => {
                     if common.json {

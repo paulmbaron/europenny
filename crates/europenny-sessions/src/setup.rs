@@ -702,7 +702,6 @@ mod tests {
         for (n, used) in [
             ("queue", "_europenny/sessions/queue.jsonl"),
             ("decisions", "_europenny/decisions.md"),
-            ("settings", "_europenny/europenny.toml"),
         ] {
             assert_eq!(start(&folder(n, used)), None, "{n}");
         }
@@ -714,12 +713,23 @@ mod tests {
         let own = folder("own", "inbox/todo.txt");
         let said = start(&own).unwrap();
         assert!(said.contains("its folder europenny-inbox"), "{said}");
+        // Settings written before the first start are kept and no earlier use.
+        let archive_off = "[sessions]\narchive = false\n";
+        let set = folder_with("settings", "_europenny/europenny.toml", archive_off);
+        let said = start(&set).unwrap();
+        assert!(
+            said.contains("its folder inbox.") && !said.contains("is copied there"),
+            "{said}"
+        );
+        assert_eq!(start(&set), None);
+        let text = std::fs::read_to_string(set.join("_europenny/europenny.toml")).unwrap();
+        assert!(text.starts_with(archive_off), "{text}");
         // Whatever its folders are called: europenny was never on here.
         let sheet = "---\nid: a\nsubject: car\n---\n";
         for (n, file, text, inbox) in [
             ("akten", "Auto/Akten/Vertrag.pdf", "x", "inbox"),
             ("sheet", "auto/akten/a.md", sheet, "eingang"),
-            ("eingang", "eingang/a.pdf", "x", "eingang"),
+            ("eingang", "eingang/a.pdf", "x", "inbox"),
         ] {
             let d = folder_with(n, file, text);
             let said = start(&d).unwrap_or_default();

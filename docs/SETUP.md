@@ -47,7 +47,7 @@ claude plugin install europenny@europenny
 
 `claude plugin install` in a terminal does not ask for the folder: name it with `/plugin configure europenny@europenny` inside a chat. `/plugin install europenny@europenny` inside a chat asks for it.
 
-**The folder.** A new folder is fine as long as the folder it sits in exists; europenny sets it up on first use, with an `inbox` folder in it, and the first chat says that it was created just now, so a mistyped path shows at once. A folder that already holds your papers is fine too: europenny leaves them where they are and adds its own folders beside them. If it has an `inbox` folder with something in it, that one stays yours and europenny uses `europenny-inbox`; the first chat names it.
+**The folder.** A new folder is fine as long as the folder it sits in exists; europenny sets it up on first use, with an `inbox` folder in it, and the first chat says that it was created just now, so a mistyped path shows at once. A folder that already holds your papers is fine too: europenny leaves them where they are and adds its own folders beside them. If it has an `inbox` folder with something in it, that one stays yours and europenny uses `europenny-inbox` (or `europenny-inbox-2`, and so on, when that one is in use too); the first chat names it. An `Eingang` of yours stays yours as well.
 
 **A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat has no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
 
@@ -75,7 +75,7 @@ archive = false
 Nothing is written outside the data folder, and nothing goes over the network.
 
 ## The names of the folders
-A new data folder gets `inbox` for what waits (`europenny-inbox` when you have an `inbox` with something in it) and a folder `sheets` inside each top folder. The names stand in `_europenny/europenny.toml` and can be others; a data folder used before this setting, without the table, keeps `eingang` and `akten` (an `Akten` folder of your own without a europenny sheet in it does not count). When the names cannot be told, because the file is damaged or gone, every tool says so and how to correct it:
+A new data folder gets `inbox` for what waits (`europenny-inbox`, `europenny-inbox-2` and so on when you have an `inbox` with something in it) and a folder `sheets` inside each top folder. The names stand in `_europenny/europenny.toml` and can be others; settings you wrote into that file before the first start stay as they are, the table is added behind them. A data folder used before this setting, without the table, keeps `eingang` and `akten`. Used before means that `_europenny` holds more than the settings, or that a europenny sheet lies in an `akten` folder: an `Eingang` or `Akten` folder of your own does not count. Files are only ever moved out of the inbox these settings (or that earlier use) name, and a run without you does nothing in a folder that was never set up. When the names cannot be told, because the file is damaged or gone, every tool says so and how to correct it:
 
 ```toml
 [folders]

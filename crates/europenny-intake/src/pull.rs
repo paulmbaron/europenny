@@ -691,8 +691,15 @@ fn inbox_hashes(cfg: &IntakeConfig) -> HashMap<String, String> {
     out
 }
 
+/// Refuse unless the inbox is europenny's own.
+fn settled_inbox(cfg: &IntakeConfig) -> Result<(), IntakeError> {
+    cfg.inbox_problem()
+        .map_or(Ok(()), |why| Err(IntakeError::Refused(vec![why])))
+}
+
 /// Create the inbox when missing; it must be a real folder.
 fn ensure_inbox(cfg: &IntakeConfig) -> Result<PathBuf, IntakeError> {
+    settled_inbox(cfg)?;
     let inbox = cfg.inbox_path();
     if is_link(&inbox) {
         return Err(IntakeError::Refused(vec![format!(
@@ -1151,6 +1158,7 @@ pub fn pull(cfg: &IntakeConfig, opts: &PullOptions) -> Result<PullReport, Intake
     let conf = load_drop_config(root)?;
     let entry = conf.find(&opts.from)?;
     let canon = validate_drop(cfg, entry)?;
+    settled_inbox(cfg)?;
     // The folder as validated now: every delete later checks it is still it.
     let id = identity(&canon);
     let mut report = PullReport {

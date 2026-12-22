@@ -1101,6 +1101,7 @@ mod project_tests {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         std::fs::create_dir_all(data.join("auto/akten")).unwrap();
+        std::fs::create_dir_all(data.join("_europenny/index")).unwrap();
         let mut s = Settings::new(&data);
         s.db_path = tmp.path().join("missing.db");
         // No project: no overview line.

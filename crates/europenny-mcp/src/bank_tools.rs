@@ -1438,6 +1438,8 @@ mod tests {
             let data = tmp.path().join("data");
             let inbox = data.join("eingang");
             std::fs::create_dir_all(&inbox).unwrap();
+            // Used before the folder names were a setting.
+            std::fs::create_dir_all(data.join("_europenny/index")).unwrap();
             for f in [
                 "musterbank-nord-giro-2026-10.csv",
                 "harbour-current-2026-10.csv",

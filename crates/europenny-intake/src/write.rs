@@ -50,7 +50,7 @@ use europenny_facts::{FactBase, Location, Reviewed, parse_sheet, sha256_copy, sh
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
-use crate::config::{NEW_INBOX, OWN_INBOX};
+use crate::config::{Folders, NEW_INBOX, NOT_THE_INBOX, OWN_INBOX};
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, filed_hashes, human_size};
@@ -424,6 +424,7 @@ impl WriteError {
 /// where a folder belongs, an unreadable file, the lock, a leftover.
 pub(crate) fn is_path_problem(reason: &str) -> bool {
     [
+        NOT_THE_INBOX,
         "is a link",
         "a link or a file",
         "is not a folder",
@@ -575,10 +576,11 @@ fn resolve_original(
     }
 }
 
-/// True for the person's own `inbox`, which europenny left alone and which
-/// is no vault to offer.
-fn own_inbox(cfg: &IntakeConfig, name: &str) -> bool {
-    cfg.inbox_dir == OWN_INBOX && name.eq_ignore_ascii_case(NEW_INBOX)
+/// True for the person's own folder of an inbox name, which europenny left
+/// alone and which is no vault to offer.
+fn own_inbox(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name == NEW_INBOX || name == Folders::default().inbox || name.starts_with(OWN_INBOX)
 }
 
 /// The id of the sheet the file `abs` belongs to: one that lists it under
@@ -765,6 +767,8 @@ pub fn plan_write(
         .as_deref()
         .is_some_and(|v| check_vault(v, &cfg.inbox_dir).is_ok());
     let sheets_ok = refusals.is_empty();
+    // The staging folder lies in the inbox, whatever the originals are.
+    refusals.extend(cfg.inbox_problem());
 
     // The inbox and the originals in it.
     let inbox = cfg.inbox_path();
@@ -938,13 +942,13 @@ pub fn plan_write(
         match std::fs::symlink_metadata(&vault_dir) {
             Err(_) if req.create_vault => {}
             Err(_) => match default_roots(root, &cfg.inbox_dir) {
-                Ok(known) if known.iter().all(|n| own_inbox(cfg, n)) => {
+                Ok(known) if known.iter().all(|n| own_inbox(n)) => {
                     // The first one needs no permission, so no warning.
                     plan.check.problems.retain(|p| p.code != "new_vault");
                     plan.first_vault = Some(v.clone());
                 }
                 Ok(mut known) => {
-                    known.retain(|n| !own_inbox(cfg, n));
+                    known.retain(|n| !own_inbox(n));
                     let more = known.len().saturating_sub(MAX_SECTION);
                     let more = if more > 0 {
                         format!(" and {more} more")
@@ -2655,7 +2659,7 @@ mod vault_tests {
     #[test]
     fn the_first_vault_is_asked_for_beside_other_folders() {
         let tmp = tempfile::tempdir().unwrap();
-        for d in ["Wohnen", "Auto/2024", "eingang", "_europenny", ".git"] {
+        for d in ["Wohnen", "Auto/2024", "eingang", "_europenny/index", ".git"] {
             std::fs::create_dir_all(tmp.path().join(d)).unwrap();
         }
         let cfg = IntakeConfig::new(tmp.path());
@@ -2679,6 +2683,11 @@ mod vault_tests {
         assert!(of("Wohnen").can_write());
         // The person's own inbox is no vault to offer.
         std::fs::create_dir(tmp.path().join("Inbox")).unwrap();
+        std::fs::write(
+            tmp.path().join("_europenny/europenny.toml"),
+            "[folders]\ninbox = \"europenny-inbox\"\n",
+        )
+        .unwrap();
         let cfg = cfg.clone().with_inbox_dir("europenny-inbox");
         let e = offered(&cfg);
         assert!(
@@ -2690,6 +2699,8 @@ mod vault_tests {
     #[test]
     fn the_first_vault_is_created_and_a_second_is_asked_for() {
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("_europenny/index")).unwrap();
+        std::fs::create_dir(tmp.path().join("eingang")).unwrap();
         let cfg = IntakeConfig::new(tmp.path());
         let day = europenny_facts::parse_iso_date("2026-12-04").unwrap();
         let first = draft("gym-price-letter.md")

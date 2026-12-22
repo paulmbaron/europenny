@@ -52,7 +52,8 @@ fn world() -> World {
         typed("Wir behalten den Stellplatz.", "2026-12-10T09:00:00Z"),
     )
     .unwrap();
-    std::fs::create_dir_all(data.join("_europenny")).unwrap();
+    // A folder europenny is in use in: settings alone are no earlier use.
+    std::fs::create_dir_all(data.join("_europenny/index")).unwrap();
     std::fs::write(
         data.join("_europenny/europenny.toml"),
         format!(

@@ -185,7 +185,7 @@ mod tests {
         );
         assert_eq!(s.sheets_dir, "papiere");
         assert_eq!(s.user_aliases, ["Anna", "Ben"]);
-        assert_eq!(s.inbox_dir, "eingang");
+        assert_eq!(s.inbox_dir, "inbox");
         assert_eq!(s.profile, ToolProfile::Full);
         assert_eq!(s.max_original_mb, europenny_intake::DEFAULT_MAX_ORIGINAL_MB);
         let parsed =
@@ -199,14 +199,14 @@ mod tests {
             "d",
             "--read-only",
             "--inbox",
-            "inbox",
+            "post",
             "--max-original-mb",
             "600",
         ])
         .unwrap();
         let s = settings(parsed.command);
         assert_eq!(s.profile, ToolProfile::ReadOnly);
-        assert_eq!(s.inbox_dir, "inbox");
+        assert_eq!(s.inbox_dir, "post");
         assert_eq!(s.max_original_mb, 600);
     }
 
