@@ -177,23 +177,22 @@ pub(crate) fn guide_text(user_level: &str, subject_types: &str) -> String {
         "europenny intake: you read the document; the tool checks and files it.
 
 Procedure
-1. Take the file from where the person has it, by its full path; it is copied, never moved. Or list the waiting files with inbox (a page group is a guess; check it).
-2. Read every page. A value you cannot read is unknown, never a guess.
-3. subject_suggest with sender and refs. Reuse an existing subject key for the same matter.
+1. Name the file by its full path, wherever it lies: it is copied, never moved. inbox lists the files waiting there; its page groups are guesses.
+2. Read every page; a value you cannot read is unknown, never a guess.
+3. subject_suggest with sender and refs. Reuse the key of the same matter.
 4. Draft the sheet. sheet_check it with its files in page order as originals; fix every error, check again.
-5. sheet_write the same draft and originals with its receipt: files them, sets reviewed, originals and source.
+5. sheet_write the same draft and originals with its receipt.
 6. Tell the person the facts, conflicts, warnings and deadlines.
 7. sheet_review only after the person's explicit ok.
 
 Fields
 id: YYYY-MM-DD-<sender>-<what>, document date, lowercase, hyphens
 title: short human title
-vault: top folder; one that exists when it fits, else a short plain name in the person's language, e.g. contracts
+vault: top folder; an existing one if it fits, else a short plain name in the person's language
 type: contract, confirmation, invoice, settlement, notice, policy, tariff, payslip, statement, tax or letter
-subject: stable key of the matter, e.g. gym-beispiel-fitness
+subject: stable key of the matter
 subject_type: kind of matter (optional), see Vocabulary
 counterparty: issuer as printed
-doc_date: document date
 received: date it arrived (optional)
 source: mail:<id> for a mail; europenny sets it for files
 read: {{extent: full or partial (a sheet is never a pointer), parts: pages read, e.g. \"1-3 of 5\" (required for partial), deadlines: checked or not_checked}}; full: you read every page
@@ -619,6 +618,7 @@ pub(crate) fn sheet_check_coded(ctx: &Ctx<'_>, a: CheckArgs) -> Result<(String, 
             "read_as": plan.check.read_as,
             "check": plan.check,
             "corrections": plan.corrections,
+            "first_vault": plan.first_vault,
             "originals": plan.originals,
             "receipt": receipt,
             "payments": payments.map(|(_, j)| j),

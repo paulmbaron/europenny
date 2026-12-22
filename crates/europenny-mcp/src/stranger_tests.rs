@@ -1,0 +1,189 @@
+//! A stranger's first two chats, from an empty folder to a filed paper and
+//! a noted decision: what the hook says, what the tools answer, and that
+//! nobody had to name a folder, an inbox or a vault first.
+
+use serde_json::{Map, Value, json};
+
+use crate::context::{BankCache, Ctx, ServerRun, Settings};
+
+const DRAFT: &str = "---
+id: 2026-12-01-example-energy-contract
+title: Electricity contract
+vault: home
+type: contract
+subject: electricity-example-energy
+counterparty: Example Energy Ltd
+doc_date: 2026-12-01
+received: 2026-12-02
+pages_seen: page 1 of 1
+read: {extent: full, deadlines: checked}
+status: open
+reviewed: false
+facts:
+  - {key: monthly_fee, value: 80.00, unit: EUR, level: document}
+deadlines:
+  - {date: 2026-12-31, what: \"Notice period ends\", action: \"Decide whether to cancel\"}
+---
+Synthetic contract.
+";
+
+fn call(s: &Settings, name: &str, args: Value) -> String {
+    let (cache, run) = (BankCache::new(), ServerRun::new());
+    let ctx = ctx(s, &cache, &run);
+    let map = match args {
+        Value::Object(m) => m,
+        _ => Map::new(),
+    };
+    let out = crate::call_tool(&ctx, name, Some(&map));
+    eprintln!("--- {name}\n{}", out.text);
+    assert!(!out.is_error, "{name}: {}", out.text);
+    out.text
+}
+
+fn ctx<'a>(settings: &'a Settings, cache: &'a BankCache, run: &'a ServerRun) -> Ctx<'a> {
+    Ctx {
+        settings,
+        today: crate::context::testutil::d("2026-12-04"),
+        now: "2026-12-04T10:00:00Z".into(),
+        cache,
+        run,
+    }
+}
+
+fn brief(s: &Settings) -> String {
+    let (cache, run) = (BankCache::new(), ServerRun::new());
+    let b = crate::start_brief(&ctx(s, &cache, &run), false).unwrap();
+    eprintln!("--- brief\n{b}");
+    b
+}
+
+/// Without the person a full path is refused by the name of the rule,
+/// before the file is looked at; paths longer than other arguments pass
+/// the length check.
+#[test]
+fn only_the_full_profile_takes_a_full_path() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("papers");
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    let long = format!(
+        "{}/{}/x.pdf",
+        crate::text::one_line(&europenny_intake::shown(tmp.path())),
+        "folder/".repeat(60)
+    );
+    for (profile, why) in [
+        (crate::ToolProfile::ReadOnly, "only the full profile"),
+        (crate::ToolProfile::Unattended, "only the full profile"),
+        (crate::ToolProfile::Full, "is not there"),
+    ] {
+        let mut s = Settings::new(&data);
+        s.profile = profile;
+        let t = call(
+            &s,
+            "sheet_check",
+            json!({"draft": DRAFT, "originals": [long.replace("//", "/")]}),
+        );
+        assert!(t.contains(why), "{t}");
+    }
+}
+
+#[test]
+fn a_strangers_first_two_chats() {
+    let base = if cfg!(windows) {
+        std::env::temp_dir()
+    } else {
+        std::fs::canonicalize(std::env::temp_dir()).unwrap()
+    };
+    let tmp = tempfile::Builder::new()
+        .prefix("europenny-test-stranger-")
+        .tempdir_in(base)
+        .unwrap();
+    let data = tmp.path().join("papers");
+    let chats = tmp.path().join("projects/p");
+    std::fs::create_dir_all(&chats).unwrap();
+    let start = |id: &str| {
+        let t = chats.join(format!("{id}.jsonl"));
+        let said = "I want to keep this contract for another year.";
+        std::fs::write(
+            &t,
+            json!({"type": "user", "timestamp": "2026-12-04T09:30:00Z", "isSidechain": false,
+                "origin": {"kind": "human", "promptSource": "typed"},
+                "message": {"role": "user", "content": said}})
+            .to_string(),
+        )
+        .unwrap();
+        let input =
+            json!({"session_id": id, "transcript_path": t, "hook_event_name": "SessionStart"});
+        europenny_sessions::mark_start(
+            &data,
+            input.to_string().as_bytes(),
+            "2026-12-04T09:00:00.000Z",
+            false,
+        )
+        .unwrap()
+    };
+
+    // The first chat: the folder is made, the person is told once.
+    let first = start("chat-1");
+    assert!(first.made);
+    let told = first.person.unwrap();
+    eprintln!("--- person\n{told}");
+    assert!(told.contains("created just now") && told.contains("archive = false"));
+    let s = Settings::new(&data);
+    assert_eq!(
+        (s.inbox_dir.as_str(), s.sheets_dir.as_str()),
+        ("inbox", "sheets")
+    );
+    assert_eq!(brief(&s), crate::NOTHING_RECORDED);
+    assert!(call(&s, "overview", json!({})).contains("nothing is on file yet"));
+
+    // A paper from Downloads: checked, filed, still in Downloads.
+    let paper = tmp.path().join("Downloads").join("Contract (1).pdf");
+    std::fs::create_dir(paper.parent().unwrap()).unwrap();
+    std::fs::write(&paper, b"%PDF-1.4 synthetic contract").unwrap();
+    let given = json!([paper.to_string_lossy()]);
+    let checked: Value = serde_json::from_str(&call(
+        &s,
+        "sheet_check",
+        json!({"draft": DRAFT, "originals": given, "format": "json"}),
+    ))
+    .unwrap();
+    let receipt = checked["receipt"].as_str().unwrap();
+    let said = call(
+        &s,
+        "sheet_write",
+        json!({"draft": DRAFT, "originals": given, "receipt": receipt}),
+    );
+    assert!(
+        said.contains("stayed where it is") && said.contains("folder created: home/"),
+        "{said}"
+    );
+    assert!(paper.is_file());
+    assert!(
+        data.join("home/sheets/2026-12-01-example-energy-contract.pdf")
+            .is_file()
+    );
+    assert!(call(&s, "deadlines", json!({})).contains("1 due"));
+
+    // A decision in the person's words.
+    let digest: Value = serde_json::from_str(&call(
+        &s,
+        "session_digest",
+        json!({"session": "chat-1", "format": "json"}),
+    ))
+    .unwrap();
+    call(
+        &s,
+        "session_note",
+        json!({"session": "chat-1", "stamp": digest["stamp"],
+            "resolutions": [{"area": "home", "kind": "decision", "topic": "electricity",
+                "text": "The person keeps the contract.",
+                "quote": "I want to keep this contract for another year.", "position": 1}]}),
+    );
+
+    // The second chat knows it, and the person is not told again.
+    let second = start("chat-2");
+    assert!(!second.made && second.person.is_none());
+    let b = brief(&s);
+    assert!(b.contains("1 subject in 1 area (home)"), "{b}");
+    assert!(call(&s, "decisions", json!({"area": "home"})).contains("keeps the contract"));
+}

@@ -760,7 +760,7 @@ mod tests {
         let input = json!({"session_id": "s1", "transcript_path": t}).to_string();
         europenny_sessions::mark(&data, input.as_bytes(), "2026-12-10T12:00:00.000Z", false)
             .unwrap();
-        let ov = call(&s, "overview", json!({}));
+        let ov = call(&s, "overview", json!({"format": "json"}));
         assert!(
             ov.text
                 .contains("sessions: 1 registrations waiting for a sweep"),

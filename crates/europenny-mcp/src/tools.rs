@@ -18,9 +18,7 @@ use serde_json::{Map, Value, json};
 
 use crate::answer::{self, Answer};
 use crate::card::{self, SeriesView};
-use crate::context::{
-    Bank, BankState, Ctx, ToolProfile, bank_date, display, no_bank_message, parse_date,
-};
+use crate::context::{Bank, BankState, Ctx, NO_BANK, ToolProfile, bank_date, display, parse_date};
 use crate::index::IndexDues;
 use crate::search::{IndexInput, query_words, search, search_all};
 use crate::text::{money, one_line, short, timing};
@@ -1065,7 +1063,7 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
         facts_summary(&fb, as_of, &indexed, &basis)
     });
     let bank = ctx.bank().and_then(|b| match b {
-        BankState::Missing(p) => Ok(json!({"state": "no_store", "message": no_bank_message(&p)})),
+        BankState::Missing(_) => Ok(json!({"state": "no_store", "message": NO_BANK})),
         BankState::Open(bank) => bank_summary(&bank, as_of),
     });
     // The data folder must exist before the index is walked.
@@ -1109,17 +1107,30 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
             "projects": crate::sessions::projects_line(ctx, usize::MAX),
         }));
     }
+    if nothing_recorded {
+        let mut s = format!(
+            "as of {as_of}: nothing is on file yet - no papers, no bank data, no decisions. That does not mean that nothing is due.\n"
+        );
+        if created.is_some() {
+            s.push_str("The data folder was created just now; if papers should be in it already, the plugin settings name the wrong folder.\n");
+        }
+        // Files the person already has in the folder.
+        let unseen = crate::index::not_looked_at(ctx, &view, None);
+        if !unseen.is_empty() {
+            let _ = writeln!(s, "Not looked at: {} (index_todo).", unseen.join("; "));
+        }
+        let quiet = europenny_sessions::coverage(&ctx.settings.data_dir)
+            .is_ok_and(|c| c.registered + c.waiting + c.roots == 0);
+        if quiet {
+            s.push_str("No chat is registered, so decisions from chats are not being collected.\n");
+        }
+        s.push_str("The person can give this chat a paper (intake_guide) or a CSV export from their bank (statement_guide).\n");
+        return Ok(s);
+    }
     let mut out: Vec<OvLine> = vec![OvLine::keep(format!("as of {as_of}"))];
     if let Some(c) = created {
         out.push(OvLine::keep(
             c.trim_start_matches("europenny: ").to_string(),
-        ));
-    }
-    if nothing_recorded {
-        out.push(OvLine::keep(
-            crate::brief::NOTHING_RECORDED
-                .trim_start_matches("europenny: ")
-                .to_string(),
         ));
     }
     match facts {
@@ -2098,6 +2109,17 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
         }
         return to_json(&v);
     }
+    // Nothing on file at all, and nothing left unread: say only that.
+    if verdict != Answer::Found
+        && report.load_state == LoadState::NoneFound
+        && behind.sheets + behind.entries == 0
+        && missing.is_empty()
+        && indexed.notes.is_empty()
+    {
+        return Ok(format!(
+            "no deadlines are on file as of {as_of}: no paper has been filed yet. That does not mean that nothing is due.\n"
+        ));
+    }
     let mut s = String::new();
     let overdue = shown.iter().filter(|d| d.overdue).count();
     let count = shown.len();
@@ -2197,11 +2219,10 @@ pub(crate) fn open_bank(ctx: &Ctx<'_>) -> Result<Option<Bank>, String> {
     }
 }
 
-fn no_bank(ctx: &Ctx<'_>, format: Format) -> Result<String, String> {
-    let msg = no_bank_message(&ctx.settings.db_path);
+fn no_bank(format: Format) -> Result<String, String> {
     match format {
-        Format::Json => to_json(&json!({"state": "no_store", "message": msg})),
-        Format::Text => Ok(format!("{msg}\n")),
+        Format::Json => to_json(&json!({"state": "no_store", "message": NO_BANK})),
+        Format::Text => Ok(format!("{NO_BANK}\n")),
     }
 }
 
@@ -2215,7 +2236,7 @@ fn findings(ctx: &Ctx<'_>, a: FindingsArgs) -> Result<String, String> {
     };
     let history = a.include_history.unwrap_or(false);
     let Some(bank) = open_bank(ctx)? else {
-        return no_bank(ctx, format);
+        return no_bank(format);
     };
     let date = bank_date(as_of)?;
     let assessment = bank.assessment(date)?;
@@ -2312,7 +2333,7 @@ fn recurring(ctx: &Ctx<'_>, a: RecurringArgs) -> Result<String, String> {
     };
     let filter = a.filter.as_deref().map(str::trim).filter(|f| !f.is_empty());
     let Some(bank) = open_bank(ctx)? else {
-        return no_bank(ctx, format);
+        return no_bank(format);
     };
     let detection = bank.data.detection();
     let today = bank_date(ctx.today).ok();
@@ -2417,7 +2438,7 @@ fn counterparty(ctx: &Ctx<'_>, a: CounterpartyArgs) -> Result<String, String> {
         return Err(format!("limit must be 1 to {MAX_LIMIT}, got {limit}"));
     }
     let Some(bank) = open_bank(ctx)? else {
-        return no_bank(ctx, format);
+        return no_bank(format);
     };
     let query = CounterpartyQuery {
         text,
@@ -2732,7 +2753,7 @@ fn bank_for_answer(
     String,
 > {
     match europenny_bank::Store::open_read_only(&ctx.settings.db_path) {
-        Ok(None) => return Err(no_bank_message(&ctx.settings.db_path)),
+        Ok(None) => return Err(NO_BANK.to_string()),
         Ok(Some(_)) => {}
         Err(e) => {
             return Err(format!(
@@ -2746,7 +2767,7 @@ fn bank_for_answer(
     let mut warnings = Vec::new();
     let (state, migrated) = ctx.bank_for_writing()?;
     let bank = match state {
-        BankState::Missing(_) => return Err(no_bank_message(&ctx.settings.db_path)),
+        BankState::Missing(_) => return Err(NO_BANK.to_string()),
         BankState::Open(b) => b,
     };
     if let Some(entry) = migrated {
@@ -3353,7 +3374,7 @@ mod tests {
             run: &crate::context::ServerRun::new(),
         };
         let text = ok(&ctx, "overview", json!({}));
-        assert!(text.contains("facts: no sheets found"), "{text}");
+        assert!(text.contains("nothing is on file yet"), "{text}");
     }
 
     #[test]

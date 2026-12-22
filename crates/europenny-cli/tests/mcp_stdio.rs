@@ -534,7 +534,7 @@ fn a_new_data_folder_is_set_up_and_answers() {
     s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
     assert!(data.join("_europenny").is_dir());
     let (text, err) = s.call(2, "overview", json!({}));
-    assert!(!err && text.contains("nothing is recorded yet"), "{text}");
+    assert!(!err && text.contains("nothing is on file yet"), "{text}");
     // Said, so that a mistyped path is noticed.
     assert!(text.contains("was created just now"), "{text}");
     drop(s.stdin.take());

@@ -1220,7 +1220,7 @@ pub fn render_accepted(r: &HeldAccepted, warnings: &[String]) -> String {
 pub(crate) fn bank_status(ctx: &Ctx<'_>, a: StatusArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
     let Some(store) = existing_store(ctx)? else {
-        let msg = crate::context::no_bank_message(&ctx.settings.db_path);
+        let msg = crate::context::NO_BANK;
         return match format {
             Format::Json => to_json(&json!({"state": "no_store", "message": msg})),
             Format::Text => Ok(format!("{msg}\n")),

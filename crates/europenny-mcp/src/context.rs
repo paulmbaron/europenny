@@ -544,12 +544,7 @@ pub(crate) enum BankState {
 }
 
 /// The sentence for a missing store.
-pub(crate) fn no_bank_message(path: &Path) -> String {
-    format!(
-        "no bank data has been imported (no store, or an empty one, at {}); run `europenny bank import` first",
-        display(path)
-    )
-}
+pub(crate) const NO_BANK: &str = "no bank data has been imported yet, so nothing is known about payments; the person can give this chat a CSV export from their bank (statement_guide)";
 
 /// The oldest schema a reading tool answers from: version 2 has the
 /// acknowledgements; it is read without statement periods.
@@ -881,7 +876,7 @@ mod tests {
         let ctx = env.ctx();
         assert!(matches!(ctx.bank(), Ok(BankState::Missing(_))));
         assert!(!env.settings.db_path.exists());
-        assert!(no_bank_message(&env.settings.db_path).contains("no bank data has been imported"));
+        assert!(NO_BANK.contains("no bank data has been imported"));
         assert_eq!(
             no_data_message(Path::new("a\\b")),
             "data folder not found: a/b"

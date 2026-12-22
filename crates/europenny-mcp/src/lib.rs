@@ -37,6 +37,8 @@ mod rank;
 mod search;
 mod server;
 mod sessions;
+#[cfg(test)]
+mod stranger_tests;
 mod text;
 mod tools;
 

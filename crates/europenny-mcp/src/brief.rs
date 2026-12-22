@@ -790,10 +790,22 @@ mod tests {
         }
         let ov = crate::call_tool(&ctx, "overview", Some(&args)).text;
         assert!(
-            ov.contains("nothing is recorded yet") && ov.contains("intake_guide"),
+            ov.contains("nothing is on file yet") && ov.contains("intake_guide"),
             "{ov}"
         );
         assert!(!ov.contains("created just now"), "{ov}");
+        // Two or three plain lines: no path, no command to run, and never
+        // that nothing is due.
+        for tool in ["overview", "findings", "bank_status", "deadlines"] {
+            let t = crate::call_tool(&ctx, tool, Some(&args)).text;
+            assert!(t.lines().count() <= 3, "{tool}: {t}");
+            assert!(
+                !t.contains(&europenny_intake::shown(&data)) && !t.contains('`'),
+                "{tool}: {t}"
+            );
+        }
+        let due = crate::call_tool(&ctx, "deadlines", Some(&args)).text;
+        assert!(due.contains("does not mean that nothing is due"), "{due}");
         assert_eq!(start_brief(&ctx, false).unwrap(), NOTHING_RECORDED);
         // The server run that made the folder says so in the overview.
         let mut made = crate::Settings::new(&data);
@@ -849,7 +861,7 @@ mod tests {
         for path in [
             "_europenny/OPEN-ITEMS.md",
             ".notes/a.md",
-            "eingang/scan.pdf",
+            "inbox/scan.pdf",
             "wohnen/vertrag.md",
         ] {
             let entry = data.join("_europenny/index").join(format!("{path}.md"));
@@ -872,7 +884,7 @@ mod tests {
             .map(|e| e.root().to_string())
             .collect();
         assert!(roots.iter().any(|r| r == "_europenny"), "{roots:?}");
-        assert!(roots.iter().any(|r| r == "eingang"), "{roots:?}");
+        assert!(roots.iter().any(|r| r == "inbox"), "{roots:?}");
         let f = brief_facts(&ctx).unwrap();
         assert_eq!(f.areas, ["wohnen"], "{f:?}");
         let text = start_brief(&ctx, false).unwrap();
