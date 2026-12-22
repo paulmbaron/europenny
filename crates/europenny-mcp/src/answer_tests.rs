@@ -530,5 +530,27 @@ fn the_digest_asks_about_two_bookings_that_name_one_month() {
         assert_eq!(text.contains(doubt), asks, "{text}");
         let text = call(&e, "overview", json!({}));
         assert_eq!(text.contains(doubt), asks, "{text}");
+        // Months later, with the same bookings: nothing reminds of it, and
+        // only an allocation without a doubt says that a booking settled it.
+        let late = json!({"as_of": "2027-04-20"});
+        assert!(!call(&e, "digest", late.clone()).contains(doubt));
+        let text = call(&e, "findings", late.clone());
+        assert!(!text.contains(doubt), "{text}");
+        let mut full = late;
+        full["include_history"] = json!(true);
+        full["format"] = json!("json");
+        let v = json_of(&e, "findings", full);
+        let gap = v["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["kind"] == "missing_payment" && f["expected_date"] == "2026-11-01")
+            .unwrap();
+        assert_eq!(gap["historic"], true);
+        assert_eq!(gap["message"].to_string().contains(doubt), asks);
+        let state = if asks { "open" } else { "resolved_by_evidence" };
+        assert_eq!(gap["state"], state, "{gap:#}");
+        assert_eq!(v["resolved_by_evidence"], i32::from(!asks));
+        assert!(v["historic"].as_u64().unwrap() >= u64::from(asks), "{v:#}");
     }
 }

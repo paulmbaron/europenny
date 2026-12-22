@@ -108,6 +108,15 @@ pub struct Record {
     /// records written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub words: Option<String>,
+    /// The chat's boundary `asked`, `before` and `after` were taken under:
+    /// nothing in them is from before it. Absent for a chat read whole, and
+    /// on records written before it was kept (`proof.rs` decides those).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_since: Option<String>,
+    /// When the person had context from before the boundary removed from the
+    /// record ([`crate::old_context`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_removed: Option<String>,
     pub session: String,
     /// Other sessions that hold the same statement (same quote, same message
     /// time): a forked or copied transcript. One statement, one record.
@@ -137,6 +146,17 @@ pub struct Record {
     /// The latest note of its session no longer contains it. It stays.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub not_in_latest_note: bool,
+    /// Since when nothing holds the typed message it comes from any more: a
+    /// re-read of its chat found it neither in the transcript nor in the
+    /// tool's archive. The person's yes ends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_gone: Option<String>,
+    /// Since when it is not known whether anything still holds that message:
+    /// a re-read did not find it, and not everything that may hold it could
+    /// be read. Ended when a re-read finds the message or finds it gone, and
+    /// by the person's yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_unchecked: Option<String>,
     /// `archive`: noted from the tool's archive, the transcript gone or
     /// unreadable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -162,10 +182,18 @@ pub struct Record {
     pub replaces: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub superseded_by: Option<String>,
+    /// That context of it is not shown, or was removed. Set for a view, like
+    /// `review`.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub withheld: Option<String>,
+    /// What to ask the person before relying on it. Set for a view
+    /// ([`crate::records_for_view`]) and never written: not in [`ORDER`].
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub review: Option<String>,
 }
 
 /// The fields in the order they are written.
-const ORDER: [&str; 29] = [
+const ORDER: [&str; 33] = [
     "area",
     "topic",
     "kind",
@@ -176,6 +204,8 @@ const ORDER: [&str; 29] = [
     "after",
     "asked",
     "words",
+    "context_since",
+    "context_removed",
     "session",
     "also_in",
     "position",
@@ -187,6 +217,8 @@ const ORDER: [&str; 29] = [
     "confirmed",
     "rejected",
     "not_in_latest_note",
+    "message_gone",
+    "message_unchecked",
     "from",
     "subject",
     "key",
@@ -924,6 +956,8 @@ pub(crate) mod tests {
             after: None,
             asked: None,
             words: None,
+            context_since: None,
+            context_removed: None,
             session: session.into(),
             also_in: Vec::new(),
             position,
@@ -935,6 +969,8 @@ pub(crate) mod tests {
             confirmed: None,
             rejected: None,
             not_in_latest_note: false,
+            message_gone: None,
+            message_unchecked: None,
             from: None,
             subject: None,
             key: None,
@@ -943,6 +979,8 @@ pub(crate) mod tests {
             previous: None,
             replaces: None,
             superseded_by: None,
+            withheld: None,
+            review: None,
         }
     }
 

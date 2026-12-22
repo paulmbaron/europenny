@@ -793,7 +793,9 @@ fn unlogged_decisions(
             ("after", "before the sentence"),
         ] {
             let v = s(k);
-            if !v.is_empty() {
+            // Only when the record says from when on it was taken: without
+            // that it may be from before the chat's boundary.
+            if !v.is_empty() && !s("context_since").is_empty() {
                 let _ = write!(line, " {label} \"{}\"", one_line(&v));
             }
         }
@@ -1761,7 +1763,8 @@ pub(crate) mod tests {
             root.join("_europenny/decisions.md"),
             format!(
                 "# Decisions\n{}{}{}",
-                block("d-00000000aa", "full", "2999-01-01T00:00:00.000Z"),
+                block("d-00000000aa", "full", "2999-01-01T00:00:00.000Z")
+                    + "- context_since: \"2026-12-01T00:00:00.000Z\"\n",
                 block("d-00000000bb", "unattended", "2999-01-01T00:00:00.000Z"),
                 block("d-00000000cc", "full", "2000-01-01T00:00:00.000Z"),
             ),
@@ -1772,6 +1775,10 @@ pub(crate) mod tests {
         assert!(g2.decisions[0].starts_with("recorded d-00000000aa wohnen/stay: \"Wir bleiben noch ein Jahr hier.\" (2026-12-10, session s-x) after the sentence \"Lange ueberlegt.\""), "{g2:?}");
         assert!(g2.decisions[0].contains("its run log line is missing"));
         assert_eq!(g2.unattended_decisions_total, 1);
+        // A record without the boundary its context was taken under: the
+        // sentences around the quote may be from before it.
+        let other = &g2.unattended_decisions[0];
+        assert!(!other.contains("Lange ueberlegt"), "{other}");
         // With its run log line, the record is listed once, from the log.
         {
             let lock = crate::journal::JournalLock::acquire(root).unwrap();

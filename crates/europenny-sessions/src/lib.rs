@@ -25,6 +25,7 @@ mod names;
 mod note;
 mod notefile;
 mod project;
+mod proof;
 mod queue;
 mod record;
 mod setup;
@@ -51,7 +52,8 @@ pub use note::{
     AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
     LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
     NoteOutcome, QUESTION_FOLLOWS, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm,
-    decision_summary, draft_problems, list_decisions, matter_topic, note_session, read_records,
+    decision_summary, draft_problems, list_decisions, list_decisions_cached, matter_topic,
+    note_session, read_records,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
@@ -63,8 +65,11 @@ pub use project::{
     Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState, Resemblance,
     SetAction, alike, all_areas, cwd_projects, evidence_problem, likeness, list_projects,
     log_file_name, normalised, not_created_line, overview_line as projects_overview_line,
-    parse_projects, project_card, read_projects, render_projects, resembling, set_project,
-    slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
+    parse_projects, project_card, project_card_cached, read_projects, render_projects, resembling,
+    set_project, slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
+};
+pub use proof::{
+    ContextReport, MESSAGE_GONE, Undecided, ViewCache, WITHHELD, old_context, records_for_view,
 };
 pub use queue::{
     Beyond, Coverage, Left, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile,

@@ -23,9 +23,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
-use crate::note::{By, list_decisions, read_notes};
+use crate::note::{By, read_notes, read_records};
+use crate::proof::{ViewCache, records_for_view};
 use crate::queue::read_own_file;
-use crate::record::Record;
+use crate::record::{Record, RecordState};
 
 /// The registry, relative to the data folder.
 pub const PROJECTS_FILE: &str = "_europenny/projects.md";
@@ -1925,13 +1926,31 @@ pub struct ProjectCard {
 /// The card of `slug`: its fields, current decisions with quotes,
 /// proposals, the newest log blocks and their open lines.
 pub fn project_card(data: &Path, slug: &str) -> Result<ProjectCard, SessionError> {
+    project_card_cached(data, slug, &mut ViewCache::default())
+}
+
+/// [`project_card`] with what a server run keeps ([`ViewCache`]).
+pub fn project_card_cached(
+    data: &Path,
+    slug: &str,
+    cache: &mut ViewCache,
+) -> Result<ProjectCard, SessionError> {
     let slug = slug.trim().trim_start_matches(PROJECT_AREA_PREFIX);
     let ps = read_projects(data)?;
     let Some(project) = ps.iter().find(|p| p.slug == slug).cloned() else {
         return Err(SessionError::refused(unknown_project(slug, &ps)));
     };
     let area = project.area();
-    let d = list_decisions(data, Some(&area), false)?;
+    // Its own decisions and the records it was set up from, in one pass.
+    let mut records = read_records(data)?;
+    records.retain(|r| {
+        project.evidence.contains(&r.id)
+            || (r.area == area && matches!(r.state, RecordState::Current | RecordState::Proposed))
+    });
+    let records = records_for_view(data, records, cache);
+    let pick = |f: &dyn Fn(&Record) -> bool| -> Vec<Record> {
+        records.iter().filter(|r| f(r)).cloned().collect()
+    };
     let (notes, _) = read_notes(data);
     let mut mine: Vec<_> = notes
         .iter()
@@ -1957,20 +1976,12 @@ pub fn project_card(data: &Path, slug: &str) -> Result<ProjectCard, SessionError
             }
         })
         .collect();
-    let came_up_before = if project.evidence.is_empty() {
-        Vec::new()
-    } else {
-        crate::note::read_records(data)?
-            .into_iter()
-            .filter(|r| project.evidence.contains(&r.id))
-            .collect()
-    };
     Ok(ProjectCard {
-        project,
-        current: d.current,
-        proposed: d.proposed,
+        current: pick(&|r| r.area == area && r.state == RecordState::Current),
+        proposed: pick(&|r| r.area == area && r.state == RecordState::Proposed),
         log,
-        came_up_before,
+        came_up_before: pick(&|r| project.evidence.contains(&r.id)),
+        project,
     })
 }
 
@@ -1992,6 +2003,13 @@ pub fn unknown_project(slug: &str, ps: &[Project]) -> String {
                 .join(", ")
         }
     )
+}
+
+/// What to ask the person before relying on `r`, under its line.
+fn review_line(s: &mut String, r: &Record) {
+    if let Some(x) = &r.review {
+        let _ = writeln!(s, "    {x}");
+    }
 }
 
 impl ProjectCard {
@@ -2067,6 +2085,7 @@ impl ProjectCard {
                 europenny_facts::one_line(&r.quote),
                 r.session
             );
+            review_line(&mut s, r);
         }
         if self.current.is_empty() {
             s.push_str("decisions: none current\n");
@@ -2087,6 +2106,7 @@ impl ProjectCard {
                 r.stated.as_deref().map_or("no time", day),
                 r.session
             );
+            review_line(&mut s, r);
         }
         if !self.proposed.is_empty() {
             let _ = writeln!(
@@ -2102,6 +2122,7 @@ impl ProjectCard {
                     r.topic,
                     europenny_facts::one_line(&r.quote)
                 );
+                review_line(&mut s, r);
             }
         }
         if self.log.is_empty() {
