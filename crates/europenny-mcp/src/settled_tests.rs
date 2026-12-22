@@ -6,6 +6,7 @@ use std::path::PathBuf;
 
 use serde_json::{Value, json};
 
+use crate::context::ToolProfile;
 use crate::context::testutil::{Env, env_without_bank};
 use crate::tools::call_tool;
 
@@ -131,18 +132,15 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     assert_eq!(state(&text, "bill-1"), (0, 1), "{text}");
     assert_eq!(state(&text, "bill-2"), (0, 1), "{text}");
     assert_eq!(state(&text, "bill-3"), (1, 0), "{text}");
-    // The ledger's line on the first invoice went with it.
-    assert_eq!(state(&text, "gesundheit/ledger.md"), (0, 2), "{text}");
+    // The ledger's line fits all three: it stays, its named one is closed.
+    assert_eq!(state(&text, "gesundheit/ledger.md"), (1, 1), "{text}");
     assert!(
         text.contains("closed: bill-1 | 2026-12-01 | Invoice due - the person: \"card is payed off, practice payed\" (2026-12-10, chat chat-1, d-"),
         "{text}"
     );
     // Unasked, one line counts them.
     let text = call(&e, "deadlines", json!({})).unwrap();
-    assert!(
-        text.contains("closed by the person's words or a booking: 4"),
-        "{text}"
-    );
+    assert!(text.contains("closed by the person's words: 3"), "{text}");
     // Every other answer reads the same.
     let card = call(&e, "subject", json!({"subject": "praxis"})).unwrap();
     assert_eq!(card.matches("Invoice due").count(), 1, "{card}");
@@ -225,7 +223,7 @@ fn a_reference_that_fits_nothing_or_two_refuses_the_note() {
     sheet(&e, "bill-4", "invoice", "x: RE-10004", "84.00", &done);
     let text = deadlines(&e);
     assert_eq!(state(&text, "Last day to object"), (1, 0), "{text}");
-    // Other words for the one deadline of a paper are still that deadline.
+    // The same words in another order are that deadline; others are not.
     let e = practice();
     say(
         &e,
@@ -235,15 +233,84 @@ fn a_reference_that_fits_nothing_or_two_refuses_the_note() {
         json!(["bill-1"]),
     )
     .unwrap();
-    sheet(
-        &e,
-        "bill-1",
-        "invoice",
-        "x: RE-10001",
-        "81.00",
-        &due("Pay the practice"),
-    );
+    for (what, want) in [("due: invoice", (0, 1)), ("Pay the practice", (1, 0))] {
+        sheet(
+            &e,
+            "bill-1",
+            "invoice",
+            "x: RE-10001",
+            "81.00",
+            &due(&format!("\"{what}\"")),
+        );
+        assert_eq!(state(&deadlines(&e), "bill-1"), want, "{what}");
+    }
+}
+
+#[test]
+fn a_twin_closes_with_the_one_paper_it_fits() {
+    let ledger = json!([format!("gesundheit/ledger.md | {DUE} | Invoice due")]);
+    for (settles, bill) in [(json!(["bill-1"]), (0, 1)), (ledger.clone(), (0, 1))] {
+        let e = practice();
+        for id in ["bill-2", "bill-3"] {
+            let p = format!("gesundheit/akten/{id}.md");
+            std::fs::remove_file(e.settings.data_dir.join(p)).unwrap();
+        }
+        say(&e, "chat-1", "10", "the practice bill is paid", settles).unwrap();
+        let text = deadlines(&e);
+        assert_eq!(state(&text, "bill-1"), bill, "{text}");
+        // Its other line stays.
+        assert_eq!(state(&text, "gesundheit/ledger.md"), (1, 1), "{text}");
+    }
+    // Beside three invoices the line named closes alone.
+    let e = practice();
+    say(&e, "chat-1", "10", "the practice bill is paid", ledger).unwrap();
+    let text = deadlines(&e);
+    for id in ["bill-1", "bill-2", "bill-3"] {
+        assert_eq!(state(&text, id), (1, 0), "{text}");
+    }
+    assert_eq!(state(&text, "gesundheit/ledger.md"), (1, 1), "{text}");
+}
+
+#[test]
+fn an_unattended_statement_closes_nothing_until_confirmed() {
+    let mut e = practice();
+    let quote = "the first of the bills is paid";
+    e.settings.profile = ToolProfile::Unattended;
+    let said = say(&e, "chat-1", "10", quote, json!(["bill-1"])).unwrap();
+    e.settings.profile = ToolProfile::Full;
+    assert!(said.contains("1 proposed"), "{said}");
+    assert_eq!(state(&deadlines(&e), "bill-1"), (1, 0));
+    let list = call(&e, "decisions", json!({"area": "gesundheit"})).unwrap();
+    assert!(list.contains("was written unattended"), "{list}");
+    let id = list
+        .split_whitespace()
+        .find(|w| w.starts_with("d-"))
+        .unwrap();
+    call(&e, "decision_confirm", json!({"id": id, "answer": "yes"})).unwrap();
     assert_eq!(state(&deadlines(&e), "bill-1"), (0, 1));
+}
+
+#[test]
+fn records_that_cannot_be_read_are_named_in_one_line() {
+    let e = practice();
+    let quote = "the first of the bills is paid";
+    say(&e, "chat-1", "10", quote, json!(["bill-1"])).unwrap();
+    let count = |text: &str| text.matches("statements: ").count();
+    assert_eq!(count(&deadlines(&e)), 0);
+    let file = e.settings.data_dir.join("_europenny/decisions.md");
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, text.replace("- state: ", "- stat: ")).unwrap();
+    let text = deadlines(&e);
+    assert_eq!(count(&text), 1, "{text}");
+    assert_eq!(state(&text, "bill-1"), (1, 0), "{text}");
+    for (tool, a) in [
+        ("subject", json!({"subject": "praxis"})),
+        ("overview", json!({})),
+        ("digest", json!({})),
+    ] {
+        let text = call(&e, tool, a).unwrap();
+        assert_eq!(count(&text), 1, "{tool}: {text}");
+    }
 }
 
 /// Bookings (date, amount, purpose, IBAN) in the store.
@@ -266,59 +333,40 @@ fn book(e: &Env, rows: &[(&str, &str, &str, &str)]) {
 }
 
 #[test]
-fn a_booked_invoice_is_paid_and_a_doubt_is_only_a_hint() {
-    // Per case: the bookings, and what they make of bill-1 (81.00).
-    let closed = |rows: &[(&str, &str, &str, &str)]| {
+fn a_booking_that_fits_is_a_hint_and_closes_nothing() {
+    let by_ref = ("2026-11-20", "-81,00", "Rechnung RE-10001", "");
+    let hint = |rows: &[(&str, &str, &str, &str)]| {
         let e = practice();
         book(&e, rows);
         let text = deadlines(&e);
-        assert_eq!(state(&text, "bill-3"), (1, 0), "{text}");
-        let hint = text.contains("possible payment of bill-1 | ");
-        (text.contains("closed: bill-1 | "), hint, text)
+        assert_eq!(state(&text, "closed: ").1, 0, "{text}");
+        assert!(text.contains(": 4 overdue"), "{text}");
+        text.contains("bill-1: possible payment of 81.00 EUR on 2026-11-20; ask the person\n")
     };
-    let sure = [
-        ("2026-11-20", "-81,00", "Rechnung RE-10001", ""),
-        ("2026-11-20", "-81,00", "Danke", IBAN),
-    ];
-    for row in sure {
-        let (is, hint, text) = closed(&[row]);
-        assert!(is && !hint, "{text}");
-        assert!(
-            text.contains("paid 2026-11-20, booked (-81.00 EUR, Praxis Beispiel)"),
-            "{text}"
-        );
-    }
-    let open = [
+    assert!(hint(&[by_ref]));
+    assert!(hint(&[("2026-11-20", "-81,00", "Danke", IBAN)]));
+    for row in [
         // Another amount, by a cent too; the name alone; before the invoice.
         ("2026-11-20", "-81,01", "Rechnung RE-10001", IBAN),
         ("2026-11-20", "-81,00", "Danke", ""),
         ("2026-10-20", "-81,00", "Rechnung RE-10001", IBAN),
-    ];
-    for row in open {
-        let (is, hint, text) = closed(&[row]);
-        assert!(!is && !hint, "{text}");
+    ] {
+        assert!(!hint(&[row]), "{row:?}");
     }
-    // The purpose names an invoice nobody filed.
-    let (is, hint, text) = closed(&[("2026-11-20", "-81,00", "RE-77777", IBAN)]);
-    assert!(!is && hint, "{text}");
-    // Paid twice, or paid and sent back: the person is asked.
-    for amount in ["-81,00", "81,00"] {
-        let (is, hint, text) = closed(&[sure[0], ("2026-11-25", amount, "RE-10001", IBAN)]);
-        assert!(!is && hint, "{text}");
-        assert!(text.contains("one of 2 bookings that fit"), "{text}");
-    }
-    // Two invoices of one amount and one booking: whose is it?
-    let pair = |purpose: &str| {
-        let e = practice();
-        let refs = format!("invoice_number: RE-10005, iban: {IBAN}");
-        sheet(&e, "bill-5", "invoice", &refs, "81.00", &due("Invoice due"));
-        book(&e, &[("2026-11-20", "-81,00", purpose, IBAN)]);
-        let text = deadlines(&e);
-        (
-            state(&text, "closed: bill-1").1,
-            state(&text, "closed: bill-5").1,
-        )
-    };
-    assert_eq!(pair("Danke"), (0, 0));
-    assert_eq!(pair("Rechnung RE-10005"), (0, 1));
+    // Money back from that payee after it removes the hint, not before it.
+    assert!(!hint(&[by_ref, ("2026-11-25", "81,00", "Rueckgabe", "")]));
+    assert!(hint(&[by_ref, ("2026-11-15", "20,00", "Erstattung", "")]));
+    // Said to be paid: no question is left.
+    let e = practice();
+    book(&e, &[by_ref]);
+    say(
+        &e,
+        "chat-1",
+        "10",
+        "the first of the bills is paid",
+        json!(["bill-1"]),
+    )
+    .unwrap();
+    let text = deadlines(&e);
+    assert!(!text.contains("possible payment"), "{text}");
 }

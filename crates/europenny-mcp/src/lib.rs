@@ -33,11 +33,11 @@ mod index;
 #[cfg(test)]
 mod index_reading_tests;
 mod intake;
+mod payment_hint;
 mod rank;
 mod search;
 mod server;
 mod sessions;
-mod settled;
 #[cfg(test)]
 mod settled_tests;
 #[cfg(test)]

@@ -67,7 +67,7 @@ enum Cmd {
         /// Reference date, YYYY-MM-DD (default: today)
         #[arg(long)]
         as_of: Option<NaiveDate>,
-        /// Also list the ones closed by the person's words or a booking
+        /// Also list the ones closed by the person's words
         #[arg(long)]
         closed: bool,
     },
@@ -219,7 +219,6 @@ fn subject_line(s: &SubjectSummary) -> String {
     ))
 }
 
-/// The MCP `deadlines` tool over every area, as text or pretty JSON.
 /// Run `f` as a server tool on the data folder runs.
 fn with_ctx<T>(c: &Common, today: NaiveDate, f: impl FnOnce(&europenny_mcp::Ctx<'_>) -> T) -> T {
     use europenny_mcp::{BankCache, Ctx, ServerRun, Settings};
@@ -237,12 +236,13 @@ fn with_ctx<T>(c: &Common, today: NaiveDate, f: impl FnOnce(&europenny_mcp::Ctx<
 }
 
 /// The sheets as every tool reads them: a deadline that the person's words
-/// or a booking settle is closed.
+/// settle is closed.
 fn load_settled(c: &Common) -> Result<FactBase> {
     load(c)?;
     with_ctx(c, chrono::Local::now().date_naive(), |ctx| ctx.facts()).map_err(anyhow::Error::msg)
 }
 
+/// The MCP `deadlines` tool over every area, as text or pretty JSON.
 fn deadlines_via_tool(
     c: &Common,
     as_of: NaiveDate,

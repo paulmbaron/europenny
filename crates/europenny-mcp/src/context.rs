@@ -630,14 +630,13 @@ impl Ctx<'_> {
     }
 
     /// The fact sheets, with every deadline read as done that the person's
-    /// words or a booking settle. What cannot be read for that closes
-    /// nothing: the deadline stays open.
+    /// words settle. Records that cannot be read close nothing: the deadline
+    /// stays open, and the index notes say so.
     pub fn facts(&self) -> Result<FactBase, String> {
         let fb = FactBase::load(&self.settings.data_dir, &self.settings.config())
             .map_err(|e| format!("cannot read the fact sheets: {e}"))?;
-        let mut said =
+        let said =
             europenny_sessions::settled_deadlines(&self.settings.data_dir).unwrap_or_default();
-        said.extend(crate::settled::payments(self, &fb).booked);
         Ok(fb.with_settled(self.index().unwrap_or_default(), &said))
     }
 
