@@ -106,7 +106,7 @@ Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every co
 - Chats are remembered by themselves for Claude Code and for Codex on this computer, not for cloud chats ([docs/CODEX.md](docs/CODEX.md)). Other clients read and file, but do not record decisions.
 - A bill counts as paid when the person says so. The bank only hints at a possible payment.
 - The page that distils the record into the person's current self is a design (`docs/PERSONA.md`). Of it only the start brief exists.
-- Nothing tidies the record on a schedule yet. A chat reads what is new when it is asked to, or in an unattended run you set up for new papers (`docs/UNATTENDED.md`).
+- Housekeeping needs a run. europenny calls no model, so chats are read and changed files looked at again in a chat, or in a nightly run you schedule yourself (`docs/UNATTENDED.md`). It has been tried twice on one real record, not over weeks.
 - One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).
 - Reading chats relies on the transcript formats of Claude Code and Codex, which are internal to those clients and may change. A transcript the parser cannot read is reported, never skipped silently.
 

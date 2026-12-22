@@ -587,7 +587,7 @@ mod tests {
             assert_eq!(best(name, "ski"), 1.0, "{name}");
         }
         assert_eq!(best("SkiPlan", "skiplan"), 1.0);
-        assert_eq!(best("bmw430d", "430"), 1.0);
+        assert_eq!(best("modell430d", "430"), 1.0);
         assert_eq!(best("12025", "2025"), 0.35);
         // Behind many beginnings the whole word is still seen.
         let skills = "skills ".repeat(30) + "ski";
