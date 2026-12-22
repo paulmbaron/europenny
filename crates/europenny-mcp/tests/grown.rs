@@ -99,6 +99,8 @@ fn every_tool_answers_in_time_on_a_grown_folder() {
     let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path();
     grown::build(data);
+    let client = tempfile::tempdir().unwrap();
+    grown::chats(data, client.path(), true);
     let subj = grown::subject(1);
     let draft = format!(
         "---\nid: 2026-11-15-{subj}-rechnung\ntitle: Synthetic invoice\nvault: wohnen\ntype: invoice\nsubject: {subj}\nsubject_type: insurance\ncounterparty: Beispiel s01 GmbH\ndoc_date: 2026-11-15\nread: {{extent: full, deadlines: checked}}\nstatus: open\nreviewed: false\nfacts:\n  - {{key: invoice_total, value: 31.00, unit: EUR, level: document}}\n  - {{key: monthly_premium, value: 29.81, unit: EUR, level: document}}\ndeadlines:\n  - {{date: 2026-12-28, what: Pay invoice}}\n---\nSynthetic.\n"
@@ -137,6 +139,11 @@ fn every_tool_answers_in_time_on_a_grown_folder() {
         ("findings", json!({})),
         ("search", json!({"query": "beispiel"})),
         ("search", json!({"query": "grundgebuehr_x"})),
+        ("search", json!({"query": "boiler garden"})),
+        ("search", json!({"query": "module7"})),
+        ("recent_work", json!({})),
+        ("recent_work", json!({"query": "module7 boiler"})),
+        ("session_digest", json!({"session": "chat-007"})),
         (
             "subject_suggest",
             json!({"counterparty": "Beispiel s01 GmbH"}),
