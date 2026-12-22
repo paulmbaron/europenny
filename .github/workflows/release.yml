@@ -14,8 +14,12 @@ name: Release
 #    argument in plugin/hooks/hooks.json. A test fails when they differ.
 # 2. A newer plugin meets the previous program until the person updates it:
 #    its hooks and its server may use only what that program understands.
-# 3. Push the tag together with the commit that raises the version: from
-#    that commit on, plugins update themselves and announce the release.
+#    A changed file format also gets a field 0.1.0 does not know, before the
+#    changed part ("Changing a format" in docs/SCHEMA.md).
+# 3. Push the tag with the commit that raises the version, not main yet, and
+#    wait until the release is published. Then push main: from then on
+#    plugins update themselves and announce the release. (For the first
+#    release main is already there.)
 
 on:
   push:

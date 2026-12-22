@@ -1,6 +1,6 @@
 ---
 name: europenny
-description: The person's papers, money and decisions. Use when they send or drop a document (photo, PDF, mail) about finances, contracts, insurance, car, tax or household; ask about a contract, a payment, a deadline or what is open; state a decision about such a matter; or ask for the weekly check.
+description: The person's papers, money and decisions. Use when they send or drop a document (photo, PDF, mail) about finances, contracts, insurance, car, tax or household; ask about a contract, a payment, a deadline or what is open; state a decision about such a matter; ask for the weekly check; or ask to update europenny.
 ---
 
 # europenny
@@ -27,12 +27,12 @@ Only when the person asks for it in this chat; never on your own initiative and 
 1. See where the program lies: `command -v europenny` (Windows: `where.exe europenny`).
 2. Run the line for the system and show its result:
    - macOS, Linux: `curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh`
-   - Windows, in PowerShell: `irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex`
+   - Windows, in PowerShell: `irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex`; from bash, in single quotes: `powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex'`
    - when it lies in `.cargo/bin`: `cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli`
 
-   The first two install into `~/.local/bin` and `%LOCALAPPDATA%\Programs\europenny`. When step 1 names another folder, give them that one, so that no second copy is made: `| EUROPENNY_INSTALL_DIR="<folder>" sh`, or `$env:EUROPENNY_INSTALL_DIR = "<folder>"` before the PowerShell line.
+   The first two install into `~/.local/bin` and `%LOCALAPPDATA%\Programs\europenny`. When step 1 names another folder, give them that one, so that no second copy is made: `| EUROPENNY_INSTALL_DIR="<folder>" sh`; Windows, from bash: `powershell -NoProfile -ExecutionPolicy Bypass -Command '$env:EUROPENNY_INSTALL_DIR = "<folder>"; irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex'` (in PowerShell only what is between the single quotes).
 3. Say which version `europenny --version` names now. If step 2 failed, say so and stop here.
-4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`. When the install line ran and `europenny --version` is still older than the plugin's version (`claude plugin list`), say that the new version is not ready for download yet, that nothing is broken and to try again later; do not retry or look for other sources.
+4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`. When the install line ran and `europenny --version` is still older than the plugin's version (`claude plugin list`), compare its line `Installed <path>` with step 1. Another path: say that a second copy lies there and the old one is still used, and offer step 2 with the folder of step 1. The same path: say that the new version is not ready for download yet, that nothing is broken and to try again later; do not retry or look for other sources.
 5. Tell the person that every open chat needs a restart, this one too.
 
 ## Weekly check

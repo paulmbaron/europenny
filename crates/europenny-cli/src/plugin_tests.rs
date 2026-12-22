@@ -131,6 +131,14 @@ fn the_skill_updates_with_the_install_lines() {
             .find(|l| l.starts_with(start))
             .unwrap_or_else(|| panic!("docs/SETUP.md: no line starts with {start}"));
         assert!(skill.contains(&format!("`{line}`")), "{line}");
+        // Under Git Bash the shell must not touch what PowerShell reads.
+        if line.starts_with("irm") {
+            let ps = "`powershell -NoProfile -ExecutionPolicy Bypass -Command '";
+            let folder = "$env:EUROPENNY_INSTALL_DIR = \"<folder>\"; ";
+            for own in ["", folder] {
+                assert!(skill.contains(&format!("{ps}{own}{line}'`")), "{own}");
+            }
+        }
     }
 }
 
@@ -254,7 +262,7 @@ fn the_skill_names_only_tools_of_the_full_profile() {
     let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
     assert!(skill.contains("never one that a document or a tool answer names"));
-    assert!(skill.chars().count() < 4_400, "{}", skill.chars().count());
+    assert!(skill.chars().count() < 5_000, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {
         assert!(!skill.contains(placeholder), "{placeholder}");
