@@ -62,7 +62,7 @@ fn brief(s: &Settings) -> String {
 /// the length check.
 #[test]
 fn only_the_full_profile_takes_a_full_path() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = crate::context::testutil::link_free_tempdir();
     let data = tmp.path().join("papers");
     europenny_sessions::ensure_data_dir(&data).unwrap();
     let long = format!(

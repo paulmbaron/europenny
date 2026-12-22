@@ -47,7 +47,7 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Test
-        run: cargo test --workspace
+        run: cargo test --workspace --no-fail-fast
 
   # The lowest Rust the workspace declares (`rust-version` in Cargo.toml)
   # still builds it.

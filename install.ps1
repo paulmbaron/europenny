@@ -74,7 +74,11 @@ function Install-Europenny {
         Write-Host "Getting $name.zip"
         $zip = Join-Path $tmp 'archive.zip'
         Get-ReleaseFile "$name.zip" $zip
-        if ((Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash -ne $want) {
+        # Not Get-FileHash: Windows PowerShell started from PowerShell 7 can miss it.
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $stream = [IO.File]::OpenRead($zip)
+        try { $got = [BitConverter]::ToString($sha.ComputeHash($stream)) -replace '-' } finally { $stream.Close(); $sha.Dispose() }
+        if ($got -ne $want) {
             throw "europenny install: $name.zip does not have the checksum SHA256SUMS names; nothing was installed"
         }
         $out = Join-Path $tmp 'out'

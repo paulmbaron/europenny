@@ -1242,7 +1242,7 @@ pub fn mark_read(cfg: &IntakeConfig, until: &str) -> Result<MarkRead, IntakeErro
 pub(crate) mod tests {
     use super::*;
     use crate::pull::tests::{fast, init, put, test_cfg};
-    use crate::testutil::{copy_tree, fixtures};
+    use crate::testutil::{copy_tree, fixtures, tempdir};
     use crate::write::{WriteRequest, write_sheet};
 
     pub(crate) const TODAY: &str = "2026-12-04";
@@ -1273,14 +1273,14 @@ pub(crate) mod tests {
     /// sheets written (one conflicting, one with a deadline in 10 days,
     /// one clean).
     pub(crate) fn scenario() -> (tempfile::TempDir, tempfile::TempDir, IntakeConfig) {
-        let data = tempfile::tempdir().unwrap();
+        let data = tempdir();
         let root = data.path();
         copy_tree(
             &fixtures().join("data").join("vertraege"),
             &root.join("vertraege"),
         );
         std::fs::create_dir_all(root.join("eingang")).unwrap();
-        let drop = tempfile::tempdir().unwrap();
+        let drop = tempdir();
         let cfg = test_cfg(root);
         init(&cfg, drop.path());
         put(

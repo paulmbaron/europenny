@@ -705,6 +705,16 @@ pub(crate) mod testutil {
 
     use super::{BankCache, Ctx, Settings};
 
+    /// A temporary folder with no link on its path (the macOS temp folder
+    /// lies under `/var`, a link, and folders under a link are refused).
+    pub(crate) fn link_free_tempdir() -> tempfile::TempDir {
+        if cfg!(windows) {
+            return tempfile::tempdir().unwrap();
+        }
+        let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
+        tempfile::tempdir_in(base).unwrap()
+    }
+
     pub fn fixtures() -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../fixtures")
     }

@@ -1479,7 +1479,7 @@ mod tests {
     /// A drop folder set up for the data folder (as `europenny intake
     /// drop-init` does; never over MCP), with two synthetic files.
     fn with_drop(env: &IntakeEnv) -> tempfile::TempDir {
-        let drop = tempfile::tempdir().unwrap();
+        let drop = crate::context::testutil::link_free_tempdir();
         europenny_intake::drop_init(&env.settings.intake(), drop.path(), &Default::default())
             .unwrap();
         let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
@@ -1503,7 +1503,7 @@ mod tests {
         let data = &env.settings.data_dir;
         let drop = with_drop(&env);
         // A folder that is not configured is refused: nothing moves.
-        let other = tempfile::tempdir().unwrap();
+        let other = crate::context::testutil::link_free_tempdir();
         std::fs::write(other.path().join("x.pdf"), "x").unwrap();
         let out = call(
             &ctx,
