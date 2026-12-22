@@ -615,9 +615,16 @@ impl Ctx<'_> {
             .get_or_load(&self.settings.data_dir, &self.settings.config())
     }
 
-    pub(crate) fn facts(&self) -> Result<FactBase, String> {
-        FactBase::load(&self.settings.data_dir, &self.settings.config())
-            .map_err(|e| format!("cannot read the fact sheets: {e}"))
+    /// The fact sheets, with every deadline read as done that the person's
+    /// words or a booking settle. What cannot be read for that closes
+    /// nothing: the deadline stays open.
+    pub fn facts(&self) -> Result<FactBase, String> {
+        let fb = FactBase::load(&self.settings.data_dir, &self.settings.config())
+            .map_err(|e| format!("cannot read the fact sheets: {e}"))?;
+        let mut said =
+            europenny_sessions::settled_deadlines(&self.settings.data_dir).unwrap_or_default();
+        said.extend(crate::settled::payments(self, &fb).booked);
+        Ok(fb.with_settled(self.index().unwrap_or_default(), &said))
     }
 
     /// Open the bank store for reading, with its bookings from the cache

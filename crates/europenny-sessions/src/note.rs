@@ -41,8 +41,9 @@ use crate::queue::{
     noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
 };
 use crate::record::{
-    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_for, current_topics,
-    earlier_version, live_for, parse, record_id, render, settle, version_id, words_digest,
+    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, SETTLES, current_for,
+    current_topics, earlier_version, live_for, parse, record_id, render, settle, version_id,
+    words_digest,
 };
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
@@ -58,6 +59,8 @@ pub const MAX_ITEMS: usize = 20;
 pub const MAX_TEXT_CHARS: usize = 300;
 /// The longest quote.
 pub const MAX_QUOTE_CHARS: usize = 500;
+/// The longest reference in `settles`: a path, a date and the words.
+const MAX_SETTLES_CHARS: usize = 1_000;
 pub(crate) const NOTES_DIR: &str = "notes";
 pub(crate) const LOGS_DIR: &str = "logs";
 
@@ -94,6 +97,10 @@ pub struct ResolutionDraft {
     /// topic: the same decision recorded under another topic name.
     #[serde(default)]
     pub replaces: Option<String>,
+    /// The open deadlines the quote settles (paid, cancelled, done), as
+    /// [`europenny_facts::named_deadlines`] reads them.
+    #[serde(default)]
+    pub settles: Vec<String>,
 }
 
 /// One log entry of a draft.
@@ -423,6 +430,17 @@ pub fn draft_problems(d: &NoteDraft) -> Vec<String> {
                 "{at}: subject, key, value and unit belong to a fact"
             ));
         }
+        if fact_fields && !r.settles.is_empty() {
+            p.push(format!(
+                "{at}: settles goes without subject, key, value and unit; note the fact as a resolution of its own"
+            ));
+        }
+        if r.settles.len() > MAX_ITEMS {
+            p.push(format!("{at}: settles names at most {MAX_ITEMS}"));
+        }
+        for x in &r.settles {
+            p.extend(text_problem("settles", x, MAX_SETTLES_CHARS).map(|e| format!("{at}: {e}")));
+        }
         if let Some(k) = &r.key
             && !europenny_facts::valid_key(k)
         {
@@ -487,6 +505,81 @@ pub fn read_records(data: &Path) -> Result<Vec<Record>, SessionError> {
             ))
         }),
     }
+}
+
+/// The deadlines the person's current words settle, each with the words, the
+/// date, the chat and the record: derived from the records on every read, so
+/// a later statement on the same matter ends it like any other.
+pub fn settled_deadlines(
+    data: &Path,
+) -> Result<Vec<(europenny_facts::DeadlineRef, String)>, SessionError> {
+    // Most data folders have none: the records are then not parsed.
+    let mark = format!("- key: \"{SETTLES}\"");
+    if !read_own_file(&decisions_path(data))?.is_some_and(|t| t.contains(&mark)) {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for r in read_records(data)? {
+        if r.state == RecordState::Current {
+            let when = r.stated.as_deref().unwrap_or("no time");
+            let by = format!(
+                "the person: \"{}\" ({}, chat {}, {})",
+                europenny_facts::one_line(&r.quote),
+                when.get(..10).unwrap_or(when),
+                r.session,
+                r.id
+            );
+            out.extend(r.settles().into_iter().map(|d| (d, by.clone())));
+        }
+    }
+    Ok(out)
+}
+
+/// What each reference of `settles` names among the deadlines the papers
+/// state as open, one per line; a reference that does not fit is a problem.
+fn settles_value(
+    cfg: &IntakeConfig,
+    fb: Result<&FactBase, &String>,
+    given: &[String],
+) -> Result<String, Vec<String>> {
+    let read = |e: String| vec![format!("settles cannot be checked: {e}")];
+    let fb = fb.map_err(|e| read(e.clone()))?;
+    let index = europenny_facts::IndexBase::load(&cfg.data_dir, &cfg.facts)
+        .map_err(|e| read(e.to_string()))?;
+    let open = europenny_facts::open_deadlines(fb, &index);
+    let (mut named, mut problems) = (Vec::new(), Vec::new());
+    for g in given {
+        match europenny_facts::named_deadlines(&open, g) {
+            Ok(ds) => named.extend(ds.iter().map(ToString::to_string)),
+            Err(e) => problems.push(e),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    named.retain(|d| seen.insert(d.clone()));
+    if problems.is_empty() {
+        Ok(named.join("\n"))
+    } else {
+        Err(problems)
+    }
+}
+
+/// One line per record superseded now whose deadlines no current record
+/// settles: they are open again.
+fn opened_again(all: &[Record], cs: &[Change]) -> Vec<String> {
+    let still: Vec<_> = all
+        .iter()
+        .filter(|r| r.state == RecordState::Current)
+        .flat_map(Record::settles)
+        .collect();
+    let gone = |c: &Change| all.iter().find(|r| r.id == c.id && c.what == "superseded");
+    cs.iter()
+        .filter_map(gone)
+        .flat_map(|r| r.settles().into_iter().map(move |d| (d, &r.id)))
+        .filter(|(d, _)| !still.contains(d))
+        .map(|(d, id)| {
+            format!("open again: {d} (settled by {id}, now superseded); if it is still settled, send the note again with it in settles")
+        })
+        .collect()
 }
 
 pub(crate) fn note_path(data: &Path, session: &str) -> std::path::PathBuf {
@@ -1764,7 +1857,14 @@ pub fn note_session(
                 Err(e) => problems.push(format!("{at}: {e}")),
             },
         }
-        let value = r.value.as_ref().and_then(|v| scalar_text(v).ok());
+        let mut value = r.value.as_ref().and_then(|v| scalar_text(v).ok());
+        if !r.settles.is_empty() {
+            let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
+            match settles_value(cfg, fb.as_ref(), &r.settles) {
+                Ok(v) => value = Some(v),
+                Err(ps) => problems.extend(ps.into_iter().map(|e| format!("{at}: {e}"))),
+            }
+        }
         if let (Some(s), Some(k), Some(v)) = (&r.subject, &r.key, &value) {
             let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
             let why = match fb {
@@ -1805,7 +1905,11 @@ pub fn note_session(
             message_unchecked: None,
             from: from_archive.as_ref().map(|_| "archive".to_string()),
             subject: r.subject.clone(),
-            key: r.key.clone(),
+            key: if r.settles.is_empty() {
+                r.key.clone()
+            } else {
+                Some(SETTLES.to_string())
+            },
             value,
             unit: r.unit.clone(),
             previous: None,
@@ -1886,6 +1990,14 @@ pub fn note_session(
     let mut new_ids = BTreeSet::new();
     let mut not_added = Vec::new();
     for r in records {
+        if let Some(old) = all.iter_mut().find(|x| x.id == r.id)
+            && !r.settles().is_empty()
+            && (old.key.is_none() || !old.settles().is_empty())
+        {
+            // The same words, with what they settle as named now.
+            (old.key, old.value) = (r.key, r.value);
+            continue;
+        }
         if let Some(old) = before.get(&r.id) {
             not_added.extend(kept_as_is(old, &r));
             continue;
@@ -2008,6 +2120,7 @@ pub fn note_session(
     let mut cs = changes(&before, &all, &new_ids, by);
     hide_in_changes(&data, &mut cs, &all);
     let topics = topic_lines(&before, &all, &new_ids, &stated_now);
+    let opened = opened_again(&all, &cs);
     // The earlier messages this note added a record for: a record of this
     // session that it stored now, or that the block it replaces added (the
     // same note sent again). A statement found in another session's record
@@ -2129,6 +2242,7 @@ pub fn note_session(
             )
         })
         .collect();
+    warnings.extend(opened);
     // A failure names the stage in the answer and in the run log.
     let fail = |done: usize, e: SessionError| -> SessionError {
         let err = stage_err(&stages, done, e);
@@ -2582,7 +2696,11 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
         r.session.get(..8).unwrap_or(&r.session),
         when.get(..10).unwrap_or(when)
     );
-    if let (Some(k), Some(v)) = (&r.key, &r.value) {
+    let settles = r.settles();
+    if !settles.is_empty() {
+        let all: Vec<String> = settles.iter().map(ToString::to_string).collect();
+        let _ = write!(head, " settles {}", all.join("; "));
+    } else if let (Some(k), Some(v)) = (&r.key, &r.value) {
         let _ = write!(
             head,
             " {}.{k} = {v}{}",

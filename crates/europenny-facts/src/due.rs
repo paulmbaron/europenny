@@ -39,7 +39,7 @@ pub fn same_deadlines<T>(items: Vec<T>, matter: impl Fn(&T) -> Matter<'_>) -> Ve
 }
 
 /// The words of a text, in any order and case.
-fn words(text: &str) -> BTreeSet<String> {
+pub(crate) fn words(text: &str) -> BTreeSet<String> {
     text.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())

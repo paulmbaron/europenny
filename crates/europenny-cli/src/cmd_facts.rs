@@ -67,6 +67,9 @@ enum Cmd {
         /// Reference date, YYYY-MM-DD (default: today)
         #[arg(long)]
         as_of: Option<NaiveDate>,
+        /// Also list the ones closed by the person's words or a booking
+        #[arg(long)]
+        closed: bool,
     },
     /// Show the vocabulary: subject and document types, or the keys of one
     /// subject type with kind, cadence, aliases and meaning. Keys and types
@@ -217,27 +220,46 @@ fn subject_line(s: &SubjectSummary) -> String {
 }
 
 /// The MCP `deadlines` tool over every area, as text or pretty JSON.
-fn deadlines_via_tool(c: &Common, as_of: NaiveDate, within: i64) -> Result<String, String> {
-    use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, call_tool};
+/// Run `f` as a server tool on the data folder runs.
+fn with_ctx<T>(c: &Common, today: NaiveDate, f: impl FnOnce(&europenny_mcp::Ctx<'_>) -> T) -> T {
+    use europenny_mcp::{BankCache, Ctx, ServerRun, Settings};
     let mut settings = Settings::new(&c.data_dir).with_folders(None, c.sheets_dir.as_deref());
     settings.user_aliases = c.user_alias.clone();
     let cache = BankCache::new();
     let run = ServerRun::new();
-    let ctx = Ctx {
+    f(&Ctx {
         settings: &settings,
-        today: as_of,
+        today,
         now: chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
         cache: &cache,
         run: &run,
-    };
+    })
+}
+
+/// The sheets as every tool reads them: a deadline that the person's words
+/// or a booking settle is closed.
+fn load_settled(c: &Common) -> Result<FactBase> {
+    load(c)?;
+    with_ctx(c, chrono::Local::now().date_naive(), |ctx| ctx.facts()).map_err(anyhow::Error::msg)
+}
+
+fn deadlines_via_tool(
+    c: &Common,
+    as_of: NaiveDate,
+    within: i64,
+    closed: bool,
+) -> Result<String, String> {
     let mut args = serde_json::Map::new();
     args.insert("all_areas".into(), serde_json::json!(true));
     args.insert("as_of".into(), serde_json::json!(as_of.to_string()));
     args.insert("within_days".into(), serde_json::json!(within));
+    args.insert("closed".into(), serde_json::json!(closed));
     if c.json {
         args.insert("format".into(), serde_json::json!("json"));
     }
-    let out = call_tool(&ctx, "deadlines", Some(&args));
+    let out = with_ctx(c, as_of, |ctx| {
+        europenny_mcp::call_tool(ctx, "deadlines", Some(&args))
+    });
     if out.is_error {
         return Err(out.text.trim_end().to_string());
     }
@@ -272,7 +294,7 @@ fn exec(cli: Cli) -> Result<i32> {
             Ok(report.exit_code())
         }
         Cmd::Subjects(c) => {
-            let base = load(&c)?;
+            let base = load_settled(&c)?;
             let subjects = base.subjects();
             if let Some(msg) = base.load_state_message() {
                 // Nothing loaded is not "all clear": say so (stderr keeps `--json` output clean).
@@ -297,7 +319,7 @@ fn exec(cli: Cli) -> Result<i32> {
             Ok(0)
         }
         Cmd::Card { common, subject } => {
-            let card = load(&common)?.card(&subject)?;
+            let card = load_settled(&common)?.card(&subject)?;
             if common.json {
                 print_json(&card)?;
             } else {
@@ -309,14 +331,15 @@ fn exec(cli: Cli) -> Result<i32> {
             common,
             within,
             as_of,
+            closed,
         } => {
             let as_of = as_of.unwrap_or_else(|| chrono::Local::now().date_naive());
-            let report = load(&common)?.deadline_report(as_of, within);
+            let report = load_settled(&common)?.deadline_report(as_of, within);
             // The list and its scope line come from the MCP `deadlines` tool,
             // every area: the same list the server and the digest give. When
             // the tool cannot answer (no data folder to walk), the sheets'
             // report is shown with the reason.
-            match deadlines_via_tool(&common, as_of, within) {
+            match deadlines_via_tool(&common, as_of, within, closed) {
                 Ok(out) => print!("{out}"),
                 Err(e) if common.json => {
                     let mut v = serde_json::to_value(&report)?;
@@ -432,7 +455,7 @@ mod tests {
             json: false,
         };
         let as_of = NaiveDate::from_ymd_opt(2026, 12, 4).expect("date");
-        let text = deadlines_via_tool(&common, as_of, 30).expect("text");
+        let text = deadlines_via_tool(&common, as_of, 30, false).expect("text");
         assert!(text.contains("2026-12-10"), "{text}");
         assert!(
             text.contains("\nscope: all areas: 1 sheet, 0 index entries"),
@@ -442,13 +465,13 @@ mod tests {
         assert!(text.contains("1 source with no reading record"), "{text}");
         common.json = true;
         let v: serde_json::Value =
-            serde_json::from_str(&deadlines_via_tool(&common, as_of, 30).expect("json"))
+            serde_json::from_str(&deadlines_via_tool(&common, as_of, 30, false).expect("json"))
                 .expect("parse");
         assert_eq!(v["answer"], "found");
         assert!(v["items"].as_array().is_some_and(|a| a.len() == 1), "{v}");
         assert!(v["scope"]["line"].as_str().is_some(), "{v}");
         // A window the tool refuses is an error the command reports.
-        assert!(deadlines_via_tool(&common, as_of, 100_000).is_err());
+        assert!(deadlines_via_tool(&common, as_of, 100_000, false).is_err());
     }
 
     #[test]

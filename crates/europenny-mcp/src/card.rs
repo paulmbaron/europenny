@@ -1074,7 +1074,7 @@ pub(crate) fn initiator_text(i: Initiator) -> &'static str {
 
 /// A normalized IBAN when `s` looks like one: two letters, two digits, then
 /// letters and digits, 15 to 34 characters in all.
-fn iban_like(s: &str) -> Option<String> {
+pub(crate) fn iban_like(s: &str) -> Option<String> {
     let iban = normalize_iban(s)?;
     let b = iban.as_bytes();
     let ok = (15..=34).contains(&b.len())
@@ -1086,7 +1086,7 @@ fn iban_like(s: &str) -> Option<String> {
 
 /// A ref worth looking for in purpose texts: at least five letters or digits,
 /// at least one digit, and not an IBAN.
-fn purpose_ref(s: &str) -> Option<Vec<String>> {
+pub(crate) fn purpose_ref(s: &str) -> Option<Vec<String>> {
     ref_tokens(s).filter(|_| iban_like(s).is_none())
 }
 
@@ -1380,7 +1380,7 @@ fn currency_of(unit: &str) -> Option<String> {
 }
 
 /// Absolute minor units of an exact decimal with at most two non-zero decimals.
-fn to_minor(d: &Decimal) -> Option<i64> {
+pub(crate) fn to_minor(d: &Decimal) -> Option<i64> {
     let m = d.checked_mul(Decimal::from(100))?;
     if !m.fract().is_zero() {
         return None;
