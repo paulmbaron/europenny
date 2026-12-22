@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, SubsecRound, Utc};
 use europenny_facts::{
     Entry, EntryFile, Finding, INDEX_DIR, IndexBase, MAX_FOLDER_DEPTH, entry_location,
-    folder_depth, one_line, sha256_file, sha256_hex,
+    folder_depth, in_own_folder, one_line, sha256_file, sha256_hex,
 };
 use europenny_facts::{FactBase, Unchecked};
 use serde::{Deserialize, Serialize};
@@ -29,8 +29,8 @@ use crate::error::{IntakeError, io_err};
 use crate::inbox::human_size;
 use crate::safety::check_folder_setting;
 
-/// The one file of `_europenny/` that is always in scope.
-pub const OPEN_ITEMS: &str = "_europenny/OPEN-ITEMS.md";
+pub use europenny_facts::OPEN_ITEMS;
+
 /// Files `index todo` lists by default.
 pub const DEFAULT_TODO_LIMIT: usize = 40;
 /// Paths `index todo` names per gap in the text.
@@ -341,12 +341,12 @@ impl IndexScope {
                 "`{rel}` is hidden (a name starts with `.`); hidden files are not indexed"
             ));
         }
-        if segs[0] == "_europenny" {
+        if in_own_folder(trimmed) {
             if trimmed == INDEX_DIR || trimmed.starts_with(&format!("{INDEX_DIR}/")) {
                 return Some(format!("`{rel}` is part of the index itself"));
             }
             return Some(format!(
-                "`{rel}` is europenny's own folder; of it only {OPEN_ITEMS} is indexed"
+                "`{rel}` is in europenny's own folder (this or another europenny's); of it only {OPEN_ITEMS} is indexed"
             ));
         }
         if segs[0].eq_ignore_ascii_case(&self.inbox_dir) {
@@ -480,12 +480,13 @@ fn gap_short(reason: &str) -> &'static str {
         "hidden_attribute" => "hidden",
         "top_level_file" => "at the top level",
         "outside_roots" => "folders outside the roots",
+        "own_folder" => "own folders of another europenny",
         "unreached_entry" => "indexed but not reached",
         _ => "other",
     }
 }
 
-const GAP_REASONS: [(&str, &str); 7] = [
+const GAP_REASONS: [(&str, &str); 8] = [
     ("link", "links and junctions (never followed)"),
     ("unreadable", "files or folders that could not be read"),
     ("too_deep", "folders nested deeper than 32 levels"),
@@ -496,6 +497,10 @@ const GAP_REASONS: [(&str, &str); 7] = [
     (
         "top_level_file",
         "files at the top of the data folder (in no root)",
+    ),
+    (
+        "own_folder",
+        "own folders of another europenny (_europenny, never read)",
     ),
     ("outside_roots", "top-level folders outside the index roots"),
     (
@@ -545,7 +550,7 @@ pub(crate) fn walk_scope(
         for e in read.filter_map(Result::ok) {
             let name = e.file_name().to_string_lossy().into_owned();
             if name.starts_with('.')
-                || name == "_europenny"
+                || name.eq_ignore_ascii_case("_europenny")
                 || name.eq_ignore_ascii_case(&scope.inbox_dir)
             {
                 continue;
@@ -628,7 +633,9 @@ fn walk_dir(
             {
                 continue;
             }
-            if hidden_or_system(&meta) {
+            if in_own_folder(&here) {
+                w.gap("own_folder", format!("{here}/"));
+            } else if hidden_or_system(&meta) {
                 w.gap("hidden_attribute", format!("{here}/"));
             } else if folder_depth(&format!("{here}/")) > MAX_FOLDER_DEPTH {
                 // The same count as the check and the loader use.
@@ -725,7 +732,7 @@ impl Counts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Gap {
     /// `link`, `unreadable`, `too_deep`, `hidden_attribute`,
-    /// `top_level_file`, `outside_roots` or `unreached_entry`.
+    /// `top_level_file`, `own_folder`, `outside_roots` or `unreached_entry`.
     pub reason: String,
     pub count: usize,
     pub paths: Vec<String>,

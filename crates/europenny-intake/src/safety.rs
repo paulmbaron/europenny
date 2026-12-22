@@ -7,6 +7,10 @@
 
 use std::path::{Component, Path, PathBuf};
 
+use crate::config::Folders;
+use crate::drop::identity;
+use crate::write::checkpoint;
+
 /// Longest sheet id.
 pub const MAX_ID_CHARS: usize = 120;
 /// Longest vault name.
@@ -356,7 +360,14 @@ pub(crate) fn replace_with_new_file(
 /// The folder `<data>/_europenny`, made when missing, after checking that it
 /// is a plain folder and not a link or junction: the tool's small state
 /// files (run log, holder, marker, settings) are never written through one.
+/// Refused before the data folder has its names ([`Folders::known`]).
 pub(crate) fn tool_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
+    Folders::known(data_dir).map_err(std::io::Error::other)?;
+    make_tool_dir(data_dir)
+}
+
+/// [`tool_dir`] for set-up itself, which gives the names.
+pub(crate) fn make_tool_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
     let dir = data_dir.join("_europenny");
     match std::fs::symlink_metadata(&dir) {
         Ok(m) if m.is_dir() && !m.file_type().is_symlink() => Ok(dir),
@@ -365,8 +376,11 @@ pub(crate) fn tool_dir(data_dir: &Path) -> std::io::Result<PathBuf> {
             shown(&dir)
         ))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            std::fs::create_dir(&dir)?;
-            Ok(dir)
+            match std::fs::create_dir(&dir) {
+                // Made meanwhile by another start: looked at again.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => make_tool_dir(data_dir),
+                r => r.map(|()| dir),
+            }
         }
         Err(e) => Err(e),
     }
@@ -489,9 +503,360 @@ pub fn plain_segments(given: &str) -> Result<Vec<String>, String> {
     Ok(segs)
 }
 
+/// True for the name of a europenny's own folder, in any case.
+pub(crate) fn is_own_folder_name(name: &str) -> bool {
+    name.eq_ignore_ascii_case("_europenny")
+}
+
+/// `file` spelled below `folder` when it lies in it: by its text, else by
+/// the identity of a folder above it, for a volume that ignores case and
+/// keeps the spelling it was given in a canonical path (macOS).
+pub(crate) fn spelled_below(folder: &Path, file: &Path) -> Option<PathBuf> {
+    if file.starts_with(folder) {
+        return Some(file.to_path_buf());
+    }
+    let id = identity(folder)?;
+    let above = file.ancestors().find(|a| identity(a) == Some(id))?;
+    file.strip_prefix(above).ok().map(|r| folder.join(r))
+}
+
+/// True when two canonical paths lead to the same place, also in another
+/// spelling.
+pub(crate) fn same_place(a: &Path, b: &Path) -> bool {
+    a == b || identity(a).is_some_and(|i| identity(b) == Some(i))
+}
+
+/// The path of a file below the inbox, its parts without the inbox's name.
+/// The only form in which the intake carries such a path: the inbox name in
+/// front is read once, by the constructor that fits the text, so a folder
+/// in the inbox that is called like the inbox is never taken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InboxPath(Vec<String>);
+
+impl InboxPath {
+    /// The one rule for a path in the inbox, at any depth: every part a
+    /// plain name that does not start with a dot (hidden files, europenny's
+    /// staging folders) and is not a europenny's own folder. A pure decision
+    /// on strings.
+    fn of(parts: Vec<String>) -> Result<Self, String> {
+        if let Some(p) = parts.iter().find(|p| is_own_folder_name(p)) {
+            return Err(format!(
+                "`{}` is in the own folder of a europenny ({p}), from which nothing is filed",
+                parts.join("/")
+            ));
+        }
+        Self::plain(parts)
+    }
+
+    /// [`InboxPath::of`] for where a file is put back: an earlier version
+    /// took files from an own folder too.
+    fn plain(parts: Vec<String>) -> Result<Self, String> {
+        let odd = |p: &String| p.is_empty() || p.starts_with('.') || p.contains(['/', '\\', ':']);
+        match parts.iter().find(|p| odd(p)) {
+            Some(p) => Err(format!(
+                "`{}` is not a file of the inbox: `{p}` is hidden or no plain name",
+                parts.join("/")
+            )),
+            None if parts.is_empty() => Err("the inbox itself is not a file".into()),
+            None => Ok(InboxPath(parts)),
+        }
+    }
+
+    /// A relative path as a session writes it: as the listing shows it,
+    /// `<inbox>/...`, or without the inbox's name.
+    pub(crate) fn given(text: &str, inbox_dir: &str) -> Result<Self, String> {
+        let mut segs = plain_segments(text)?;
+        if segs.len() > 1 && segs[0].eq_ignore_ascii_case(inbox_dir) {
+            segs.remove(0);
+        }
+        Self::of(segs)
+    }
+
+    /// A path as the listing shows it: always `<inbox>/...`.
+    pub(crate) fn listed(text: &str, inbox_dir: &str) -> Result<Self, String> {
+        Self::recorded(text, inbox_dir).and_then(|p| Self::of(p.0))
+    }
+
+    /// A path as a manifest records it, also of an earlier version.
+    pub(crate) fn recorded(text: &str, inbox_dir: &str) -> Result<Self, String> {
+        text.strip_prefix(inbox_dir)
+            .and_then(|t| t.strip_prefix('/'))
+            .ok_or_else(|| format!("`{text}` is not a file of the inbox"))
+            .and_then(|t| Self::plain(t.split('/').map(str::to_string).collect()))
+    }
+
+    /// The canonical path `file` below the canonical `inbox`; `None` when it
+    /// does not lie there.
+    pub(crate) fn canonical(inbox: &Path, file: &Path) -> Option<Result<Self, String>> {
+        let below = file.strip_prefix(inbox).ok()?;
+        let parts: Option<Vec<String>> = below
+            .components()
+            .map(|c| c.as_os_str().to_str().map(str::to_string))
+            .collect();
+        Some(match parts {
+            Some(p) => Self::of(p),
+            None => Err(format!("`{}` is no plain name", shown(below))),
+        })
+    }
+
+    /// Relative to the data folder, as the listing shows it.
+    pub(crate) fn rel(&self, inbox_dir: &str) -> String {
+        format!("{inbox_dir}/{}", self.0.join("/"))
+    }
+
+    /// The file's name.
+    pub(crate) fn name(&self) -> &str {
+        self.0.last().map_or("", String::as_str)
+    }
+
+    /// The file below `inbox`.
+    pub(crate) fn abs(&self, inbox: &Path) -> PathBuf {
+        self.0.iter().fold(inbox.to_path_buf(), |p, s| p.join(s))
+    }
+
+    /// True when the file or a folder on its way is a link or junction.
+    pub(crate) fn linked(&self, inbox: &Path) -> bool {
+        self.abs(inbox).ancestors().take(self.0.len()).any(is_link)
+    }
+}
+
+/// Move the file `from` to `to` on the same drive, never over anything that
+/// is there (`AlreadyExists`). After an error the file still has its old
+/// name. When `from` is gone, or is another file by now, the new name is
+/// the one the file has: it stays, and what `from` is now is not touched.
+fn move_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::io::ErrorKind::{AlreadyExists, NotFound};
+    match std::fs::hard_link(from, to) {
+        Ok(()) => {}
+        Err(e) if e.kind() == AlreadyExists => return Err(e),
+        Err(_) => return move_reserved(from, to),
+    }
+    checkpoint("move-linked");
+    let same = || Some(identity(from)? == identity(to)?);
+    if same() == Some(false) {
+        return Ok(());
+    }
+    match std::fs::remove_file(from) {
+        Err(e) if e.kind() != NotFound => {
+            if same() == Some(true) {
+                let _ = std::fs::remove_file(to);
+            }
+            Err(e)
+        }
+        _ => Ok(()),
+    }
+}
+
+/// [`move_new`] on a drive without hard links: reserve the name, then rename
+/// onto it.
+fn move_reserved(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(to)?;
+    std::fs::rename(from, to).inspect_err(|_| {
+        // The empty file made just now, never one with something in it.
+        if std::fs::symlink_metadata(to).is_ok_and(|m| m.len() == 0) {
+            let _ = std::fs::remove_file(to);
+        }
+    })
+}
+
+/// Put `staged` back into the inbox: to its place `at`, whose missing
+/// folders are made again; where that place is taken or cannot be used (a
+/// file or a link where a folder was), directly into the inbox under a free
+/// name. Never over a file, never through a link. Where it is now.
+pub(crate) fn put_back(inbox: &Path, at: &InboxPath, staged: &Path) -> Result<InboxPath, String> {
+    let dest = at.abs(inbox);
+    let placed = ensure_inbox_parent(inbox, &dest)
+        .and_then(|()| move_new(staged, &dest).map_err(|e| e.to_string()));
+    let Err(why) = placed else {
+        return Ok(at.clone());
+    };
+    let name = Path::new(at.name());
+    let stem: String = name
+        .file_stem()
+        .map(|s| s.to_string_lossy().chars().take(100).collect())
+        .unwrap_or_default();
+    let ext = name
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()))
+        .unwrap_or_default();
+    for n in 1..1000 {
+        let n = if n == 1 { String::new() } else { n.to_string() };
+        let free = InboxPath::of(vec![format!("{stem}-recovered{n}{ext}")])?;
+        let dest = free.abs(inbox);
+        ensure_inbox_parent(inbox, &dest)?;
+        match move_new(staged, &dest) {
+            Ok(()) => return Ok(free),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(format!("{why}; {e}")),
+        }
+    }
+    Err(format!("{why}; no free name in the inbox"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Another case of the folder's name is the same folder where the volume
+    /// ignores case, and another folder where it does not.
+    #[test]
+    fn a_folder_is_known_in_another_case() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir_all(inbox.join("a")).unwrap();
+        std::fs::write(inbox.join("a/doc.jpg"), "x").unwrap();
+        let other = tmp.path().join("INBOX");
+        let want = other.is_dir().then(|| inbox.join("a").join("doc.jpg"));
+        assert_eq!(
+            spelled_below(&inbox, &other.join("a").join("doc.jpg")),
+            want
+        );
+        let own = inbox.join("a").join("doc.jpg");
+        assert_eq!(spelled_below(&inbox, &own), Some(own));
+        assert_eq!(spelled_below(&inbox, &tmp.path().join("b.jpg")), None);
+    }
+
+    /// Both ways to move never replace a file and leave nothing on an error.
+    #[test]
+    fn a_move_never_replaces() {
+        for moved in [move_new, move_reserved] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+            assert!(moved(&a, &b).is_err());
+            assert!(!b.exists());
+            std::fs::write(&a, "A").unwrap();
+            moved(&a, &b).unwrap();
+            assert!(!a.exists());
+            std::fs::write(&a, "OTHER").unwrap();
+            let e = moved(&a, &b).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&a).unwrap(), b"OTHER");
+            assert_eq!(std::fs::read(&b).unwrap(), b"A");
+        }
+    }
+
+    /// The old name goes away, or becomes another file, while a file is
+    /// moved: the new name is the only one left of it and stays.
+    #[test]
+    fn a_move_never_loses_the_last_name() {
+        for other in [false, true] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (a, b) = (tmp.path().join("a"), tmp.path().join("b"));
+            std::fs::write(&a, "ONLY COPY").unwrap();
+            let gone = a.clone();
+            crate::write::faults::hook("move-linked", move || {
+                std::fs::remove_file(&gone).unwrap();
+                if other {
+                    std::fs::write(&gone, "ANOTHER").unwrap();
+                }
+            });
+            let r = move_new(&a, &b);
+            crate::write::faults::clear_hook();
+            assert_eq!(std::fs::read(&b).unwrap(), b"ONLY COPY");
+            assert!(r.is_ok(), "{r:?}");
+            if other {
+                assert_eq!(std::fs::read(&a).unwrap(), b"ANOTHER");
+            }
+        }
+    }
+
+    /// Back to its place, or under a free name; never over a file.
+    #[test]
+    fn a_staged_file_goes_back() {
+        let tmp = tempfile::tempdir().unwrap();
+        let inbox = tmp.path().join("inbox");
+        std::fs::create_dir(&inbox).unwrap();
+        let staged = tmp.path().join("staged");
+        let at = InboxPath::given("a/b/doc.jpg", "inbox").unwrap();
+        for (i, want) in ["a/b/doc.jpg", "doc-recovered.jpg", "doc-recovered2.jpg"]
+            .iter()
+            .enumerate()
+        {
+            std::fs::write(&staged, i.to_string()).unwrap();
+            let now = put_back(&inbox, &at, &staged).unwrap();
+            assert_eq!(now.rel("inbox"), format!("inbox/{want}"));
+            assert!(!staged.exists());
+        }
+        for (i, f) in ["a/b/doc.jpg", "doc-recovered.jpg", "doc-recovered2.jpg"]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(
+                std::fs::read_to_string(inbox.join(f)).unwrap(),
+                i.to_string()
+            );
+        }
+        // Nothing to move: an error, and nothing is left behind.
+        let new = InboxPath::given("new.jpg", "inbox").unwrap();
+        assert!(put_back(&inbox, &new, &staged).is_err());
+        assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 3);
+        assert!(!at.linked(&inbox));
+        assert!(crate::testutil::dir_link(
+            &inbox.join("l"),
+            &inbox.join("a")
+        ));
+        let through = InboxPath::given("l/b/doc.jpg", "inbox").unwrap();
+        assert!(through.linked(&inbox));
+    }
+
+    /// Strings only: the inbox name in front is read once.
+    #[test]
+    fn a_path_in_the_inbox() {
+        let rel = |t: &str| InboxPath::given(t, "inbox").map(|p| p.rel("inbox"));
+        for (given, want) in [
+            ("inbox/a.jpg", "inbox/a.jpg"),
+            ("a.jpg", "inbox/a.jpg"),
+            ("Inbox\\a.jpg", "inbox/a.jpg"),
+            ("inbox/inbox/a.jpg", "inbox/inbox/a.jpg"),
+            ("inbox", "inbox/inbox"),
+            ("a/b/c/d/e.jpg", "inbox/a/b/c/d/e.jpg"),
+        ] {
+            assert_eq!(rel(given).unwrap(), want, "{given}");
+        }
+        for bad in [
+            "",
+            "inbox/.hidden.jpg",
+            "inbox/.europenny-staging-x/1-a.jpg",
+            "a/.git/x",
+            "../a.jpg",
+            "a//b",
+        ] {
+            assert!(rel(bad).is_err(), "{bad}");
+        }
+        for t in [
+            "a.jpg",
+            "inbox/a/b/c/d.jpg",
+            "inbox/inbox/a.jpg",
+            "inbox/a .jpg",
+        ] {
+            let p = InboxPath::recorded(t, "inbox");
+            assert_eq!(p.is_ok(), t != "a.jpg", "{t}");
+            assert!(p.is_err() || p.unwrap().rel("inbox") == t);
+        }
+        for bad in [
+            "inbox/",
+            "inbox",
+            "Inbox/a.jpg",
+            "inboxes/a.jpg",
+            "inbox/a/../b.jpg",
+            "inbox/a\\b.jpg",
+            "inbox/a//b.jpg",
+            "inbox/C:/b.jpg",
+            "inbox/a/.europenny-staging-x/1-b.jpg",
+        ] {
+            assert!(InboxPath::recorded(bad, "inbox").is_err(), "{bad}");
+        }
+        let of = |f: &str| InboxPath::canonical(Path::new("/d/inbox"), Path::new(f));
+        let inner = of("/d/inbox/inbox/a.jpg").unwrap().unwrap();
+        assert_eq!(inner.rel("inbox"), "inbox/inbox/a.jpg");
+        assert_eq!(inner.name(), "a.jpg");
+        assert_eq!(inner.abs(Path::new("i")), Path::new("i/inbox/a.jpg"));
+        assert!(of("/d/inbox").unwrap().is_err());
+        assert!(of("/d/other/a.jpg").is_none());
+    }
 
     /// Path strings only, no file system access.
     #[test]
@@ -656,6 +1021,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         std::fs::create_dir(&data).unwrap();
+        assert!(tool_dir(&data).is_err() && !data.join("_europenny").exists());
+        assert_eq!(make_tool_dir(&data).unwrap(), data.join("_europenny"));
+        crate::testutil::used(&data);
         assert_eq!(tool_dir(&data).unwrap(), data.join("_europenny"));
         assert!(data.join("_europenny").is_dir());
         let other = tempfile::tempdir().unwrap();
@@ -667,9 +1035,10 @@ mod tests {
             &data2.join("_europenny"),
             &elsewhere
         ));
+        std::fs::create_dir(elsewhere.join("index")).unwrap();
         let e = tool_dir(&data2).unwrap_err().to_string();
         assert!(e.contains("is a link"), "{e}");
-        std::fs::remove_dir(data.join("_europenny")).unwrap();
+        std::fs::remove_dir_all(data.join("_europenny")).unwrap();
         std::fs::write(data.join("_europenny"), "a file").unwrap();
         assert!(tool_dir(&data).is_err());
     }
@@ -681,6 +1050,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("data");
         std::fs::create_dir(&data).unwrap();
+        crate::testutil::used(&data);
         let d = tool_subdir(&data, &["sessions", "spool"]).unwrap();
         assert_eq!(d, data.join("_europenny").join("sessions").join("spool"));
         assert!(d.is_dir());

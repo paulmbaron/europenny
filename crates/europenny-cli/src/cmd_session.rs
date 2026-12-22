@@ -188,6 +188,16 @@ fn settings(c: &Common) -> Settings {
 
 /// Run a tool handler with `--json` as its format and print its answer.
 fn via_tool(c: &Common, name: &str, mut args: Map<String, Value>) -> Result<i32> {
+    // A reading run sets nothing up; the tool refuses a new folder.
+    let writes = [
+        "session_note",
+        "session_digest",
+        "decision_confirm",
+        "project_set",
+    ];
+    if writes.contains(&name) && !in_reading_run() {
+        crate::set_up(&c.data)?;
+    }
     let settings = settings(c);
     let cache = BankCache::new();
     let run = ServerRun::new();
@@ -782,6 +792,30 @@ mod tests {
     fn mark_with_a_bad_command_line_still_exits_zero() {
         assert_eq!(run_mark(&[]), 0);
         assert_eq!(run_mark(&["--nope".into()]), 0);
+    }
+
+    /// The first write of a command gives a new folder its names: what it
+    /// writes never makes the person's own `Eingang` look like the inbox.
+    #[test]
+    fn a_first_write_leaves_an_own_eingang_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("papers");
+        std::fs::create_dir_all(data.join("Eingang")).unwrap();
+        std::fs::write(data.join("Eingang/doc.jpg"), "MINE").unwrap();
+        let draft = tmp.path().join("p.toml");
+        std::fs::write(&draft, "action = \"none\"\n").unwrap();
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let d = data.to_string_lossy().into_owned();
+        // Reading sets nothing up.
+        assert!(run_projects(&v(&["--data", &d])) < 2);
+        assert!(!data.join("_europenny").exists());
+        run(&v(&["note", draft.to_str().unwrap(), "--data", &d]));
+        let f = europenny_intake::Folders::of(&data, None, None).unwrap();
+        assert_eq!(f.inbox, "inbox");
+        assert_eq!(
+            std::fs::read(data.join("Eingang/doc.jpg")).unwrap(),
+            b"MINE"
+        );
     }
 
     #[test]

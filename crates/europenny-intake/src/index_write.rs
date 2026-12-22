@@ -16,8 +16,8 @@ use europenny_facts::edit::append_header_lines;
 use europenny_facts::edit::{header_has, set_header_value};
 use europenny_facts::{
     Entry, EntryFile, FOLDER_ENTRY_NAME, Finding, INDEX_DIR, IndexBase, MAX_ENTRY_BYTES,
-    STAMP_BYTES, Severity, entry_location, entry_target, entry_vocab_findings, index_root_problem,
-    one_line, parse_entry, sha256_file, sha256_hex, stamp_fields_given,
+    STAMP_BYTES, Severity, entries_to_remove, entry_location, entry_target, entry_vocab_findings,
+    index_root_problem, one_line, parse_entry, sha256_file, sha256_hex, stamp_fields_given,
 };
 use serde::Serialize;
 
@@ -102,7 +102,7 @@ pub struct EntryCheck {
     pub structure: Vec<Finding>,
     /// `stamp_given`, `out_of_scope`, `missing`, `link`, `spelling`,
     /// `not_a_file`, `not_a_folder`, `fact_layer`, `location_taken`,
-    /// `described_by_sheet`.
+    /// `described_by_sheet`, `entries_to_remove`.
     pub problems: Vec<Problem>,
     /// Vocabulary notes on the facts: aliases and kind mismatches
     /// (warnings), unknown keys and kinds (information).
@@ -397,6 +397,30 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
         vocabulary: Vec::new(),
         entry: parsed.entry,
     };
+    // Written by a version that let them in; kept, never shown.
+    let old = entries_to_remove(root);
+    if !old.is_empty() {
+        check.problems.push(problem(
+            Severity::Info,
+            "entries_to_remove",
+            format!(
+                "{} existing entr{} in the index describe{} files in the own folder of a europenny and {} not shown in any answer; ask the person to remove: {}{}",
+                old.len(),
+                if old.len() == 1 { "y" } else { "ies" },
+                if old.len() == 1 { "s" } else { "" },
+                if old.len() == 1 { "is" } else { "are" },
+                old.iter()
+                    .take(MAX_SECTION)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", "),
+                match old.len().saturating_sub(MAX_SECTION) {
+                    0 => String::new(),
+                    n => format!(" and {n} more (index_todo)"),
+                }
+            ),
+        ));
+    }
     let given = stamp_fields_given(text);
     if !given.is_empty() {
         check.problems.push(problem(

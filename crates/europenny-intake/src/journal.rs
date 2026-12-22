@@ -361,6 +361,19 @@ impl JournalLock {
         })
     }
 
+    /// The write lock of a folder that is no data folder: a bank store that
+    /// lies elsewhere. Nothing is logged there.
+    pub fn beside_store(dir: &Path) -> Result<JournalLock, IntakeError> {
+        if !dir.is_dir() {
+            return Err(IntakeError::DataNotFound(dir.to_path_buf()));
+        }
+        let lock = WriteLock::for_set_up(dir).map_err(IntakeError::from_lock)?;
+        Ok(JournalLock {
+            lock,
+            data_dir: dir.to_path_buf(),
+        })
+    }
+
     /// Append one line under the held lock.
     pub fn append(&self, entry: &JournalEntry) -> Result<(), IntakeError> {
         append(&self.lock, &self.data_dir, entry)
@@ -551,16 +564,16 @@ pub fn data_dir_of_store(db: &Path) -> Option<PathBuf> {
 /// (unattended run): the file stays where it is, the digest shows the note.
 pub fn note_inbox_file(cfg: &IntakeConfig, file: &str, text: &str) -> Result<String, IntakeError> {
     let root = cfg.require_data()?;
-    let segs = crate::safety::plain_segments(file).map_err(|e| IntakeError::Refused(vec![e]))?;
-    let rel = segs.join("/");
-    let inbox_prefix = format!("{}/", cfg.inbox_dir);
-    if !rel.starts_with(&inbox_prefix) || segs.len() > 3 {
-        return Err(IntakeError::Refused(vec![format!(
-            "`{rel}` is not a file of the inbox; give the path as the inbox listing shows it"
-        )]));
-    }
-    let abs = segs.iter().fold(root.to_path_buf(), |p, s| p.join(s));
-    if !abs.is_file() || crate::safety::is_link(&abs) {
+    let file = file.trim().replace('\\', "/");
+    let at = crate::safety::InboxPath::listed(&file, &cfg.inbox_dir).map_err(|e| {
+        IntakeError::Refused(vec![format!(
+            "{e}; give the path as the inbox listing shows it"
+        )])
+    })?;
+    let rel = at.rel(&cfg.inbox_dir);
+    let inbox = cfg.inbox_path();
+    let abs = at.abs(&inbox);
+    if !abs.is_file() || crate::safety::is_link(&inbox) || at.linked(&inbox) {
         return Err(IntakeError::Refused(vec![format!(
             "`{rel}` is not a file in the inbox"
         )]));
@@ -592,6 +605,7 @@ mod tests {
     fn lines_round_trip_and_a_torn_line_is_skipped() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        crate::testutil::used(root);
         assert_eq!(read_journal(root).unwrap(), Journal::default());
         let j = JournalLock::acquire(root).unwrap();
         let e = JournalEntry::new("review", "ok")
@@ -627,6 +641,7 @@ mod tests {
     fn reading_from_a_position_and_a_failed_append_is_a_warning() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        crate::testutil::used(root);
         assert_eq!(
             read_journal_since(root, 7).unwrap(),
             (Journal::default(), 0)
@@ -663,7 +678,7 @@ mod tests {
     fn a_tool_file_is_appended_to_by_the_run_log_rule() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("data");
-        std::fs::create_dir_all(&root).unwrap();
+        crate::testutil::used(&root);
         let j = JournalLock::acquire(&root).unwrap();
         let p = j.append_tool_file(&["sub"], "a.jsonl", b"one\n").unwrap();
         assert_eq!(p, root.join("_europenny/sub/a.jsonl"));
@@ -688,7 +703,7 @@ mod tests {
     fn appending_never_writes_through_a_hard_link() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("data");
-        std::fs::create_dir_all(root.join("_europenny")).unwrap();
+        crate::testutil::used(&root);
         let paper = tmp.path().join("model-paper");
         std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
         std::fs::hard_link(&paper, root.join(JOURNAL_FILE)).unwrap();
@@ -713,7 +728,7 @@ mod tests {
             .unwrap()
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["journal.jsonl"]);
+        assert_eq!(names, ["index", "journal.jsonl"]);
         drop(j);
         // `_europenny` as a junction: nothing is written through it.
         let data2 = tmp.path().join("data2");
@@ -724,9 +739,10 @@ mod tests {
             &data2.join("_europenny"),
             &elsewhere
         ));
+        std::fs::create_dir(elsewhere.join("index")).unwrap();
         let j = JournalLock::acquire(&data2).unwrap();
         assert!(j.append(&JournalEntry::new("pull", "ok")).is_err());
-        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
     }
 
     /// Files of the tool's own folder: written as new files, removed only
@@ -736,6 +752,8 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("data");
         std::fs::create_dir(&root).unwrap();
+        crate::testutil::used(&root);
+        crate::testutil::used(&root);
         let j = JournalLock::acquire(&root).unwrap();
         assert_eq!(j.data_dir(), root.as_path());
         let p = j
@@ -790,6 +808,7 @@ mod tests {
     fn concurrent_appends_never_interleave() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
+        crate::testutil::used(&root);
         let threads: Vec<_> = (0..6)
             .map(|t| {
                 let root = root.clone();

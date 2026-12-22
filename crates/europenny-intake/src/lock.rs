@@ -131,7 +131,8 @@ pub(crate) fn write_running(data_dir: &Path) -> bool {
 impl WriteLock {
     /// Take the lock for a write of `id` (`None` for a recovery), waiting
     /// up to [`LOCK_WAIT`] for a running write. Refused with a message that
-    /// starts with [`BUSY`] when it does not finish in time.
+    /// starts with [`BUSY`] when it does not finish in time, and for a data
+    /// folder that is not set up ([`crate::config::Folders::known`]).
     pub(crate) fn acquire(data_dir: &Path, id: Option<&str>) -> Result<WriteLock, String> {
         Self::acquire_within(data_dir, id, LOCK_WAIT)
     }
@@ -142,6 +143,20 @@ impl WriteLock {
         id: Option<&str>,
         wait: Duration,
     ) -> Result<WriteLock, String> {
+        // Before anything is written, the lock file included.
+        crate::config::Folders::known(data_dir)?;
+        let lock = Self::take(data_dir, id, wait)?;
+        crate::config::follow_table(data_dir);
+        Ok(lock)
+    }
+
+    /// The lock for set-up, which gives a data folder its names, and for a
+    /// folder that is no data folder (a bank store elsewhere).
+    pub(crate) fn for_set_up(dir: &Path) -> Result<WriteLock, String> {
+        Self::take(dir, None, LOCK_WAIT)
+    }
+
+    fn take(data_dir: &Path, id: Option<&str>, wait: Duration) -> Result<WriteLock, String> {
         let path = data_dir.join(LOCK_FILE);
         let start = Instant::now();
         loop {
@@ -257,6 +272,7 @@ mod tests {
     fn one_write_at_a_time() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        crate::testutil::used(root);
         assert!(!write_running(root));
         let a = WriteLock::acquire(root, Some("2026-01-01-a")).unwrap();
         assert!(root.join(LOCK_FILE).exists());
@@ -297,7 +313,7 @@ mod tests {
     fn lock_and_holder_never_write_through_a_hard_link() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("data");
-        std::fs::create_dir(&root).unwrap();
+        crate::testutil::used(&root);
         let paper = tmp.path().join("model-paper");
         std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
         std::fs::hard_link(&paper, root.join(HOLDER_FILE)).unwrap();
@@ -311,7 +327,7 @@ mod tests {
         drop(a);
         // A lock name that holds data is never opened for writing or locked.
         let other = tmp.path().join("data2");
-        std::fs::create_dir(&other).unwrap();
+        crate::testutil::used(&other);
         let paper2 = tmp.path().join("model-paper-2");
         std::fs::write(&paper2, "SYNTHETIC PAPER").unwrap();
         std::fs::hard_link(&paper2, other.join(LOCK_FILE)).unwrap();
@@ -322,7 +338,7 @@ mod tests {
         // An empty lock name with a second name (a hard link of an empty
         // file elsewhere) is not europenny's own: refused, not locked.
         let third = tmp.path().join("data3");
-        std::fs::create_dir(&third).unwrap();
+        crate::testutil::used(&third);
         let empty = tmp.path().join("model-empty");
         std::fs::write(&empty, "").unwrap();
         std::fs::hard_link(&empty, third.join(LOCK_FILE)).unwrap();
@@ -350,6 +366,7 @@ mod tests {
     fn a_waiting_writer_gets_the_lock_when_the_first_ends() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().to_path_buf();
+        crate::testutil::used(&root);
         let a = WriteLock::acquire(&root, None).unwrap();
         let r = root.clone();
         let t = std::thread::spawn(move || WriteLock::acquire(&r, None).map(|_| ()));
@@ -362,6 +379,7 @@ mod tests {
     fn the_held_lock_file_cannot_be_removed_or_is_noticed() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        crate::testutil::used(root);
         let a = WriteLock::acquire(root, None).unwrap();
         let removed = std::fs::remove_file(root.join(LOCK_FILE));
         let renamed = std::fs::rename(root.join(LOCK_FILE), root.join("moved"));

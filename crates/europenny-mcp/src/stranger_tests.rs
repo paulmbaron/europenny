@@ -86,6 +86,68 @@ fn only_the_full_profile_takes_a_full_path() {
     }
 }
 
+/// A run without the person on a folder nobody set up: refused, and the
+/// person's own `Eingang` is as it was, also when the run comes again.
+#[test]
+fn an_unattended_run_never_adopts_a_folder() {
+    let tmp = crate::context::testutil::link_free_tempdir();
+    let data = tmp.path().join("papers");
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/doc.jpg"), "MINE").unwrap();
+    for _ in 0..2 {
+        let mut s = Settings::new(&data);
+        s.profile = crate::ToolProfile::Unattended;
+        let (cache, run) = (BankCache::new(), ServerRun::new());
+        let ctx = ctx(&s, &cache, &run);
+        for (name, args) in [
+            ("inbox", json!({})),
+            (
+                "sheet_check",
+                json!({"draft": DRAFT, "originals": ["Eingang/doc.jpg"]}),
+            ),
+            (
+                "sheet_write",
+                json!({"draft": DRAFT, "originals": ["Eingang/doc.jpg"], "receipt": "r2-x"}),
+            ),
+            ("inbox_pull", json!({})),
+            (
+                "inbox_note",
+                json!({"file": "Eingang/doc.jpg", "note": "x"}),
+            ),
+        ] {
+            let Value::Object(map) = args else {
+                unreachable!()
+            };
+            let out = crate::call_tool(&ctx, name, Some(&map));
+            assert!(
+                out.is_error && out.text.contains("never set up"),
+                "{name}: {}",
+                out.text
+            );
+        }
+    }
+    let names: Vec<_> = std::fs::read_dir(&data)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    assert_eq!(names, ["Eingang"]);
+    // Set up with the person: theirs stays theirs, for the run too.
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    let mut s = Settings::new(&data);
+    s.profile = crate::ToolProfile::Unattended;
+    assert_eq!(s.inbox_dir, "inbox");
+    let t = call(
+        &s,
+        "sheet_check",
+        json!({"draft": DRAFT, "originals": ["Eingang/doc.jpg"]}),
+    );
+    assert!(t.contains("is not in the inbox"), "{t}");
+    assert_eq!(
+        std::fs::read(data.join("Eingang/doc.jpg")).unwrap(),
+        b"MINE"
+    );
+}
+
 #[test]
 fn a_strangers_first_two_chats() {
     let base = if cfg!(windows) {
@@ -186,4 +248,78 @@ fn a_strangers_first_two_chats() {
     let b = brief(&s);
     assert!(b.contains("1 subject in 1 area (home)"), "{b}");
     assert!(call(&s, "decisions", json!({"area": "home"})).contains("keeps the contract"));
+}
+
+/// Set-up failed at the start of the chat: every tool says why, and none
+/// writes something that would look like earlier use.
+#[test]
+fn nothing_is_written_while_the_set_up_failed() {
+    let tmp = crate::context::testutil::link_free_tempdir();
+    let data = tmp.path().join("papers");
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/doc.jpg"), "MINE").unwrap();
+    let before = std::fs::read_dir(&data).unwrap().count();
+    let mut s = Settings::new(&data);
+    s.set_up_problem = Some("the disk is full".into());
+    let (cache, run) = (BankCache::new(), ServerRun::new());
+    for (name, args) in [
+        ("session_note", json!({"session": "s1", "note": {}})),
+        ("index_write", json!({"entry": "x"})),
+        ("bank_import", json!({"csv": "x.csv"})),
+        ("finding_state", json!({"finding": "x"})),
+        ("project_set", json!({"slug": "x"})),
+        ("sheet_write", json!({"draft": DRAFT, "receipt": "r2-x"})),
+        (
+            "inbox_note",
+            json!({"file": "Eingang/doc.jpg", "note": "x"}),
+        ),
+        ("intake_recover", json!({})),
+        ("inbox", json!({})),
+    ] {
+        let Value::Object(map) = args else {
+            unreachable!()
+        };
+        let out = crate::call_tool(&ctx(&s, &cache, &run), name, Some(&map));
+        assert!(
+            out.is_error && out.text.contains("could not be set up"),
+            "{name}: {}",
+            out.text
+        );
+        assert!(out.text.contains("the disk is full"), "{}", out.text);
+    }
+    assert_eq!(std::fs::read_dir(&data).unwrap().count(), before);
+    // Set up by another chat since: this one goes on.
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    call(&s, "inbox", json!({}));
+}
+
+/// The settings file lost or replaced after set-up: with the person and
+/// without, the inbox stays, and the person's own `Eingang` is not read.
+#[test]
+fn lost_settings_change_no_folder() {
+    let tmp = crate::context::testutil::link_free_tempdir();
+    let data = tmp.path().join("papers");
+    std::fs::create_dir_all(data.join("Eingang")).unwrap();
+    std::fs::write(data.join("Eingang/own-paper.jpg"), "MINE").unwrap();
+    europenny_sessions::ensure_data_dir(&data).unwrap();
+    std::fs::write(data.join("inbox/new.jpg"), "NEW").unwrap();
+    let toml = data.join("_europenny/europenny.toml");
+    for lost in [true, false] {
+        if lost {
+            std::fs::remove_file(&toml).unwrap();
+        } else {
+            std::fs::write(&toml, "[sessions]\narchive = false\n").unwrap();
+        }
+        for profile in [crate::ToolProfile::Unattended, crate::ToolProfile::Full] {
+            let mut s = Settings::new(&data);
+            s.profile = profile;
+            assert_eq!(s.inbox_dir, "inbox");
+            let t = call(&s, "inbox", json!({}));
+            assert!(t.contains("new.jpg") && !t.contains("own-paper"), "{t}");
+        }
+    }
+    assert_eq!(
+        std::fs::read(data.join("Eingang/own-paper.jpg")).unwrap(),
+        b"MINE"
+    );
 }

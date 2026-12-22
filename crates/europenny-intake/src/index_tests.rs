@@ -1063,6 +1063,7 @@ fn bare() -> (tempfile::TempDir, std::path::PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let r = tmp.path().join("data");
     std::fs::create_dir_all(r.join("a")).unwrap();
+    crate::testutil::used(&r);
     (tmp, r)
 }
 
@@ -1578,4 +1579,83 @@ fn entries_without_a_reading_record_are_listed_not_rewritten() {
         "{shown}"
     );
     assert_eq!(std::fs::read_to_string(&old).unwrap(), text);
+}
+
+/// Another europenny's own folder below a root: not listed, not stamped, not
+/// written, and an entry an earlier version wrote for it is not loaded, is
+/// named by todo and by every check, and stays on disk.
+#[test]
+fn the_own_folder_of_another_store_is_never_indexed() {
+    for name in ["_europenny", "_Europenny"] {
+        let tmp = data_copy();
+        let root = tmp.path();
+        let raw = format!("auto/papers/{name}/sessions/raw");
+        std::fs::create_dir_all(root.join(&raw)).unwrap();
+        std::fs::write(root.join(&raw).join("old.jsonl"), "SECRET").unwrap();
+        std::fs::write(root.join("auto/papers/plan.md"), "plan").unwrap();
+        let open = format!("auto/papers/{name}/OPEN-ITEMS.md");
+        std::fs::write(root.join(&open), "x").unwrap();
+        let c = cfg(root);
+        let secret = format!("{raw}/old.jsonl");
+        let opts = TodoOptions {
+            limit: 500,
+            ..TodoOptions::default()
+        };
+        let todo = index_todo(&c, &opts).unwrap();
+        let listed = format!("{:?}", todo.next);
+        assert!(listed.contains("plan.md"), "{listed}");
+        assert!(
+            !listed.contains("old.jsonl") && !listed.contains("papers/_"),
+            "{listed}"
+        );
+        assert!(
+            todo.not_covered
+                .iter()
+                .any(|g| g.reason == "own_folder" && g.paths == [format!("auto/papers/{name}/")]),
+            "{:?}",
+            todo.not_covered
+        );
+        // A folder above it is stamped without what lies in it.
+        assert_eq!(index_stat(&c, "auto/papers/").unwrap().files, Some(1));
+        let entry = |p: &str| {
+            format!(
+                "---\npath: {p}\nsource_sha256: {}\nread: {{extent: full, deadlines: checked}}\nkind: note\ntitle: t\nsummary: SECRET words\n---\n",
+                europenny_facts::sha256_hex(b"SECRET")
+            )
+        };
+        for p in [secret.clone(), open, format!("auto/papers/{name}/")] {
+            assert!(index_stat(&c, &p).is_err(), "{p}");
+            let check = check_entry(&c, &entry(&p)).unwrap();
+            assert!(!check.can_write(), "{p}");
+            assert!(write_entry(&c, &entry(&p)).is_err(), "{p}");
+        }
+        assert!(index_stat(&c, "_europenny/OPEN-ITEMS.md").is_ok());
+
+        let old = format!("_europenny/index/{secret}.md");
+        std::fs::create_dir_all(root.join(&old).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&old), entry(&secret)).unwrap();
+        let idx = index(&c);
+        assert!(idx.get(&secret).is_none());
+        assert!(!idx.entries().iter().any(|e| e.summary.contains("SECRET")));
+        let todo = index_todo(&c, &opts).unwrap();
+        assert!(
+            todo.problems
+                .iter()
+                .any(|f| f.path.as_deref() == Some(old.as_str()) && f.message.contains("remove")),
+            "{:?}",
+            todo.problems
+        );
+        let check = check_now(
+            &c,
+            "---\npath: auto/papers/plan.md\nkind: note\ntitle: t\nsummary: s\n---\n",
+        )
+        .unwrap();
+        assert!(check.can_write(), "{:?}", check.blocking());
+        assert!(
+            check.render_text().contains(&old),
+            "{}",
+            check.render_text()
+        );
+        assert!(root.join(&old).is_file());
+    }
 }

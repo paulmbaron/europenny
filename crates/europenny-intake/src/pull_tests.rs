@@ -570,6 +570,48 @@ const POINTS: [&str; 7] = [
 ];
 
 #[test]
+fn a_pull_cut_off_under_the_old_names_is_recovered() {
+    let (data, drop, cfg) = setup();
+    let root = data.path();
+    put(&drop.path().join("eins.pdf"), b"first document");
+    faults::set(Some(&format!("crash:{}", POINTS[POINTS.len() - 1])));
+    let crashed = catch_unwind(AssertUnwindSafe(|| pull(&cfg, &fast(drop.path()))));
+    faults::set(None);
+    assert!(crashed.is_err());
+    std::fs::create_dir(root.join("inbox")).unwrap();
+    let cfg = cfg.with_inbox_dir("inbox");
+    let r = crate::recover::recover(&cfg).unwrap();
+    assert!(
+        r.leftovers.len() == 1
+            && r.leftovers[0].state == LeftoverState::Pull
+            && r.leftovers[0].done,
+        "{r:?}"
+    );
+    let (dr, inb, st) = copies(root, drop.path(), &sha(b"first document"));
+    assert_eq!((dr + inb, st), (1, 0));
+}
+
+/// The inbox renamed in its case after a pull was cut off.
+#[test]
+fn a_pull_cut_off_in_a_renamed_inbox_is_recovered() {
+    let (data, drop, cfg) = setup();
+    let root = data.path();
+    put(&drop.path().join("eins.pdf"), b"first document");
+    faults::set(Some(&format!("crash:{}", POINTS[POINTS.len() - 1])));
+    let crashed = catch_unwind(AssertUnwindSafe(|| pull(&cfg, &fast(drop.path()))));
+    faults::set(None);
+    assert!(crashed.is_err());
+    std::fs::rename(root.join("eingang"), root.join("Eingang")).unwrap();
+    let r = crate::recover::recover(&cfg.with_inbox_dir("Eingang")).unwrap();
+    assert!(
+        r.leftovers.len() == 1
+            && r.leftovers[0].state == LeftoverState::Pull
+            && r.leftovers[0].done,
+        "{r:?}"
+    );
+}
+
+#[test]
 fn an_interrupted_pull_loses_nothing_and_recover_settles_it() {
     let files: [(&str, &[u8]); 3] = [
         ("eins.pdf", b"first document"),
@@ -685,6 +727,29 @@ fn forge(cfg: &IntakeConfig, sources: &[(PathBuf, &[u8])]) -> PathBuf {
     };
     std::fs::write(st.join(MANIFEST), serde_json::to_string(&m).unwrap()).unwrap();
     st
+}
+
+/// The staged copy is the only one left and its name in the inbox is taken:
+/// it goes there under a free name, and the file in the way stays.
+#[test]
+fn a_taken_name_does_not_strand_a_pulled_file() {
+    let (data, drop, cfg) = setup();
+    let root = data.path();
+    let gone = drop.path().join("weg.pdf");
+    let st = forge(&cfg, &[(gone, b"only copy")]);
+    std::fs::write(st.join("1"), "only copy").unwrap();
+    let place = root.join("eingang/2026-11-28-forged-0.pdf");
+    std::fs::write(&place, "another file").unwrap();
+    let r = crate::recover::recover(&cfg).unwrap();
+    assert!(r.leftovers[0].done, "{r:?}");
+    assert!(
+        r.leftovers[0].detail.contains("is taken, so the file is"),
+        "{r:?}"
+    );
+    assert_eq!(std::fs::read(&place).unwrap(), b"another file");
+    let free = root.join("eingang/2026-11-28-forged-0-recovered.pdf");
+    assert_eq!(std::fs::read(free).unwrap(), b"only copy");
+    assert!(!st.exists());
 }
 
 /// Reviewer finding 6 and point A6: recovery deletes a source only where a
@@ -1369,6 +1434,7 @@ fn drop_init_wants_an_empty_dedicated_folder() {
 fn a_held_back_pull_creates_no_inbox_and_no_lock() {
     let data = crate::testutil::tempdir();
     let root = data.path();
+    crate::testutil::used(root);
     let cfg = test_cfg(root);
     let drop = crate::testutil::tempdir();
     init(&cfg, drop.path());

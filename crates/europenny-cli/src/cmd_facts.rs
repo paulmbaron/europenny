@@ -492,6 +492,7 @@ mod tests {
         assert_eq!(dl(&p), 0);
         // A sheet that did not load is a risk.
         let tmp = folder("no frontmatter");
+        std::fs::create_dir_all(tmp.path().join("_europenny/index")).expect("used");
         let p = tmp.path().to_string_lossy().into_owned();
         assert_eq!(dl(&p), 2);
     }
@@ -509,6 +510,7 @@ mod tests {
     #[test]
     fn nothing_readable_is_not_all_clear() {
         let tmp = folder("no frontmatter");
+        std::fs::create_dir_all(tmp.path().join("_europenny/index")).expect("used");
         let p = tmp.path().to_string_lossy().into_owned();
         assert_eq!(run(&args(&["subjects", &p])), 2);
         assert_eq!(run(&args(&["check", &p])), 2);

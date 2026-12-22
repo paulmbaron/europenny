@@ -29,6 +29,9 @@ pub struct Settings {
     /// Why the folder names cannot be known (a damaged settings file):
     /// every tool answers with it.
     pub folders_problem: Option<String>,
+    /// Why the set-up at the server's start failed, if it did: every tool
+    /// says so as long as the folder has no names.
+    pub set_up_problem: Option<String>,
     /// Name of the sheets folder inside each vault.
     pub sheets_dir: String,
     /// Names accepted as the `user` level.
@@ -246,6 +249,7 @@ impl Settings {
             db_path: data_dir.join("_europenny").join("europenny.db"),
             data_dir,
             folders_problem: None,
+            set_up_problem: None,
             sheets_dir: names.sheets,
             user_aliases: Vec::new(),
             inbox_dir: names.inbox,
@@ -274,10 +278,28 @@ impl Settings {
 
     /// Why no tool can answer from this data folder, if so.
     pub(crate) fn unusable(&self) -> Option<String> {
-        if self.data_dir.is_dir() {
-            self.folders_problem.clone()
-        } else {
+        if !self.data_dir.is_dir() {
             Some(no_data_message(&self.data_dir))
+        } else if self.folders_problem.is_some() {
+            self.folders_problem.clone()
+        } else if let Some(why) = &self.set_up_problem
+            && europenny_intake::Folders::known(&self.data_dir).is_err()
+        {
+            Some(format!(
+                "the data folder {} could not be set up, so nothing is read or written: {why}",
+                europenny_intake::shown(&self.data_dir)
+            ))
+        } else if self.profile == ToolProfile::Unattended
+            && europenny_intake::Folders::known(&self.data_dir).is_err()
+        {
+            // Only a start with the person gives a folder its names: until
+            // then nothing here is known to be europenny's.
+            Some(format!(
+                "the data folder {} was never set up: nothing in it is known to be europenny's, so a run without the person reads and changes nothing; it is set up when a chat with the person starts on it",
+                europenny_intake::shown(&self.data_dir)
+            ))
+        } else {
+            None
         }
     }
 
@@ -880,18 +902,18 @@ mod tests {
             s.db_path,
             Path::new("data").join("_europenny").join("europenny.db")
         );
-        assert_eq!(s.sheets_dir, "akten");
+        assert_eq!(s.sheets_dir, "sheets");
         s.user_aliases.push("Anna".into());
         s.sheets_dir = "papiere".into();
         let cfg = s.config();
         assert_eq!(cfg.sheets_dir(), "papiere");
         assert_eq!(cfg.user_aliases(), ["Anna".to_string()]);
-        assert_eq!(s.inbox_dir, "eingang");
+        assert_eq!(s.inbox_dir, "inbox");
         assert_eq!(s.profile, ToolProfile::Full);
         assert_eq!(s.run_limit, DEFAULT_RUN_LIMIT);
-        s.inbox_dir = "inbox".into();
+        s.inbox_dir = "post".into();
         let ic = s.intake();
-        assert_eq!(ic.inbox_path(), Path::new("data").join("inbox"));
+        assert_eq!(ic.inbox_path(), Path::new("data").join("post"));
         assert_eq!(ic.facts.sheets_dir(), "papiere");
     }
 

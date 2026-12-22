@@ -51,9 +51,10 @@ pub use hash::{sha256_copy, sha256_file, sha256_hex};
 pub use index::{
     Entry, EntryDeadline, EntryFact, EntryFile, FOLDER_ENTRY_NAME, INDEX_DIR, IndexBase,
     MAX_ENTRY_BYTES, MAX_ENTRY_DEADLINES, MAX_ENTRY_FACTS, MAX_FOLDER_DEPTH, MAX_SUMMARY_CHARS,
-    ParsedEntry, STAMP_BYTES, STAMP_FIELDS, STANDARD_KINDS, TMP_SUFFIX, entry_location,
-    entry_target, entry_vocab_findings, folder_depth, index_dir_in_place, index_fingerprint,
-    index_root_problem, parse_entry, stamp_fields_given,
+    OPEN_ITEMS, ParsedEntry, STAMP_BYTES, STAMP_FIELDS, STANDARD_KINDS, TMP_SUFFIX,
+    entries_to_remove, entry_location, entry_target, entry_vocab_findings, folder_depth,
+    in_own_folder, index_dir_in_place, index_fingerprint, index_root_problem, parse_entry,
+    stamp_fields_given,
 };
 pub use index_card::{
     EntryMark, IndexDeadline, IndexDiffers, IndexDue, IndexFile, IndexPicture, IndexedFact,

@@ -50,7 +50,7 @@ use europenny_facts::{FactBase, Location, Reviewed, parse_sheet, sha256_copy, sh
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
-use crate::config::{NEW_INBOX, OWN_INBOX};
+use crate::config::{Folders, NEW_INBOX, NOT_THE_INBOX, OWN_INBOX};
 use crate::draft::{DraftCheck, MAX_SECTION, check_text, draft_id_vault, section};
 use crate::error::IntakeError;
 use crate::inbox::{STAGING_PREFIX, filed_hashes, human_size};
@@ -62,8 +62,8 @@ use crate::recover::{
     LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
 };
 use crate::safety::{
-    canonical_inside, check_folder_setting, check_id, check_vault, is_link, plain_segments, shown,
-    spelling_on_disk,
+    InboxPath, canonical_inside, check_folder_setting, check_id, check_vault, is_link, put_back,
+    shown, spelling_on_disk,
 };
 
 /// The most originals one sheet files, for the CLI and the MCP tools alike.
@@ -99,6 +99,9 @@ pub struct PlannedOriginal {
     pub to: String,
     pub sha256: String,
     pub size: u64,
+    /// Its path in the inbox; `None` with `outside`.
+    #[serde(skip)]
+    at: Option<InboxPath>,
     #[serde(skip)]
     from_abs: PathBuf,
     #[serde(skip)]
@@ -424,6 +427,7 @@ impl WriteError {
 /// where a folder belongs, an unreadable file, the lock, a leftover.
 pub(crate) fn is_path_problem(reason: &str) -> bool {
     [
+        NOT_THE_INBOX,
         "is a link",
         "a link or a file",
         "is not a folder",
@@ -539,15 +543,16 @@ fn target_ext(name: &str) -> String {
 
 /// Resolve one original the session named: a regular file in the inbox, or,
 /// named by its absolute path, one anywhere else where the rules of
-/// `outside.rs` and the settings allow it. The canonical path, the path
-/// as recorded and whether it lies outside.
+/// `outside.rs` and the settings allow it. The canonical path, and the path
+/// in the inbox, `None` for a file outside it.
 fn resolve_original(
     cfg: &IntakeConfig,
     root_canon: &Path,
     given: &str,
-) -> Result<(PathBuf, String, bool), String> {
+) -> Result<(PathBuf, Option<InboxPath>), String> {
     if !is_absolute_text(given) {
-        return resolve_in_inbox(cfg, root_canon, given).map(|(p, rel)| (p, rel, false));
+        let at = InboxPath::given(given, &cfg.inbox_dir)?;
+        return resolve_in_inbox(cfg, root_canon, given, &at).map(|(p, at)| (p, Some(at)));
     }
     if !cfg.outside_originals {
         return Err(format!(
@@ -556,20 +561,28 @@ fn resolve_original(
         ));
     }
     match locate(cfg, given)? {
-        Place::Inbox(rel) => {
-            resolve_in_inbox(cfg, root_canon, &rel).map(|(p, rel)| (p, rel, false))
+        Place::Inbox(at) => {
+            let (p, at) = resolve_in_inbox(cfg, root_canon, given, &at)?;
+            // The file taken is the file named; checked by every plan, so
+            // before hashing and again under the write lock.
+            if !std::fs::canonicalize(given.trim()).is_ok_and(|c| crate::safety::same_place(&c, &p))
+            {
+                return Err(format!(
+                    "`{given}` is not the file {} that would be filed; nothing is moved",
+                    at.rel(&cfg.inbox_dir)
+                ));
+            }
+            Ok((p, Some(at)))
         }
-        Place::Outside(p) => {
-            let from = shown(&p);
-            Ok((p, from, true))
-        }
+        Place::Outside(p) => Ok((p, None)),
     }
 }
 
-/// True for the person's own `inbox`, which europenny left alone and which
-/// is no vault to offer.
-fn own_inbox(cfg: &IntakeConfig, name: &str) -> bool {
-    cfg.inbox_dir == OWN_INBOX && name.eq_ignore_ascii_case(NEW_INBOX)
+/// True for the person's own folder of an inbox name, which europenny left
+/// alone and which is no vault to offer.
+fn own_inbox(name: &str) -> bool {
+    let name = name.to_lowercase();
+    name == NEW_INBOX || name == Folders::default().inbox || name.starts_with(OWN_INBOX)
 }
 
 /// The id of the sheet the file `abs` belongs to: one that lists it under
@@ -601,13 +614,14 @@ fn sheet_of(cfg: &IntakeConfig, base: &FactBase, root: &Path, abs: &Path) -> Opt
         .map(str::to_string)
 }
 
-/// Resolve an original inside the inbox: a regular file (after following
-/// links), not a link itself.
+/// The regular file `at` in the inbox (named `given`): no part of the path
+/// a link. Its canonical path, and its path in the inbox, spelled as on disk.
 fn resolve_in_inbox(
     cfg: &IntakeConfig,
     root_canon: &Path,
     given: &str,
-) -> Result<(PathBuf, String), String> {
+    at: &InboxPath,
+) -> Result<(PathBuf, InboxPath), String> {
     let inbox = cfg.inbox_path();
     if is_link(&inbox) {
         return Err(format!(
@@ -621,32 +635,25 @@ fn resolve_in_inbox(
             cfg.inbox_dir
         )
     })?;
-    let mut segs = plain_segments(given)?;
-    if segs.len() > 1 && segs[0].eq_ignore_ascii_case(&cfg.inbox_dir) {
-        segs.remove(0);
+    if at.linked(&inbox) {
+        return Err(format!(
+            "`{given}` is a link or lies behind one; put the file itself into the inbox"
+        ));
     }
-    let abs = segs.iter().fold(cfg.inbox_path(), |p, s| p.join(s));
-    let rel = std::iter::once(cfg.inbox_dir.clone())
-        .chain(segs.iter().cloned())
-        .collect::<Vec<_>>()
-        .join("/");
+    let abs = at.abs(&inbox);
     let meta = std::fs::symlink_metadata(&abs).map_err(|_| {
         format!(
             "`{given}` is not in the inbox {}/; call inbox for the names, or ask the person where the file is",
             cfg.inbox_dir
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "`{given}` is a link; put the file itself into the inbox"
-        ));
-    }
     if !meta.is_file() {
         return Err(format!("`{given}` is not a file"));
     }
     let canon = canonical_inside(inbox_canon, &abs)
         .map_err(|_| format!("`{given}` lies outside the inbox; only inbox files can be filed"))?;
-    Ok((canon, rel))
+    let at = InboxPath::canonical(inbox_canon, &canon).unwrap_or_else(|| Ok(at.clone()))?;
+    Ok((canon, at))
 }
 
 /// Prepare the sheet text: `reviewed: false`, `source` when empty, the
@@ -759,6 +766,8 @@ pub fn plan_write(
         .as_deref()
         .is_some_and(|v| check_vault(v, &cfg.inbox_dir).is_ok());
     let sheets_ok = refusals.is_empty();
+    // The staging folder lies in the inbox, whatever the originals are.
+    refusals.extend(cfg.inbox_problem());
 
     // The inbox and the originals in it.
     let inbox = cfg.inbox_path();
@@ -774,7 +783,7 @@ pub fn plan_write(
         let filed = filed_hashes(base);
         let n = req.originals.len();
         for (k, given) in req.originals.iter().enumerate() {
-            let (abs, rel, outside) = match resolve_original(cfg, &root_canon, given) {
+            let (abs, at) = match resolve_original(cfg, &root_canon, given) {
                 Ok(x) => x,
                 Err(e) => {
                     if !refusals.contains(&e) {
@@ -783,6 +792,10 @@ pub fn plan_write(
                     continue;
                 }
             };
+            let outside = at.is_none();
+            let rel = at
+                .as_ref()
+                .map_or_else(|| shown(&abs), |a| a.rel(&cfg.inbox_dir));
             if planned.iter().any(|p| p.from_abs == abs) {
                 refusals.push(format!("`{given}` is listed twice"));
                 continue;
@@ -852,6 +865,7 @@ pub fn plan_write(
                 to,
                 sha256,
                 size,
+                at,
                 from_abs: abs,
                 to_abs,
             });
@@ -932,13 +946,13 @@ pub fn plan_write(
         match std::fs::symlink_metadata(&vault_dir) {
             Err(_) if req.create_vault => {}
             Err(_) => match default_roots(root, &cfg.inbox_dir) {
-                Ok(known) if known.iter().all(|n| own_inbox(cfg, n)) => {
+                Ok(known) if known.iter().all(|n| own_inbox(n)) => {
                     // The first one needs no permission, so no warning.
                     plan.check.problems.retain(|p| p.code != "new_vault");
                     plan.first_vault = Some(v.clone());
                 }
                 Ok(mut known) => {
-                    known.retain(|n| !own_inbox(cfg, n));
+                    known.retain(|n| !own_inbox(n));
                     let more = known.len().saturating_sub(MAX_SECTION);
                     let more = if more > 0 {
                         format!(" and {more} more")
@@ -1072,42 +1086,45 @@ pub fn plan_write(
 enum Undo {
     RemoveFile(PathBuf),
     RemoveDir(PathBuf),
-    Unstage { staged: PathBuf, back: PathBuf },
+    /// The manifest and the staging folder: they stay while a file is in it,
+    /// so recovery knows where the file belongs.
+    Staging(PathBuf),
+    Unstage {
+        staged: PathBuf,
+        back: InboxPath,
+    },
 }
 
-fn run_undo(journal: Vec<Undo>) -> Vec<String> {
+fn run_undo(cfg: &IntakeConfig, journal: Vec<Undo>) -> Vec<String> {
     let mut problems = Vec::new();
+    let mut stuck = false;
     for u in journal.into_iter().rev() {
-        let r = match &u {
-            Undo::RemoveFile(p) => std::fs::remove_file(p).map_err(|e| (p.clone(), e)),
-            Undo::RemoveDir(p) => std::fs::remove_dir(p).map_err(|e| (p.clone(), e)),
+        let (p, r) = match u {
+            Undo::Staging(_) if stuck => continue,
+            Undo::Staging(p) if p.is_dir() => (p.clone(), std::fs::remove_dir(&p)),
+            Undo::RemoveDir(p) => (p.clone(), std::fs::remove_dir(&p)),
+            Undo::RemoveFile(p) | Undo::Staging(p) => (p.clone(), std::fs::remove_file(&p)),
             Undo::Unstage { staged, back } => {
-                // `back` is canonical from the plan: its folder must still
-                // be that real folder, not a link put in its place.
-                let same = back
-                    .parent()
-                    .and_then(|p| std::fs::canonicalize(p).ok().map(|c| c == p))
-                    .unwrap_or(false);
-                if same {
-                    std::fs::rename(staged, back).map_err(|e| (staged.clone(), e))
-                } else {
-                    Err((
-                        staged.clone(),
-                        std::io::Error::other(
-                            "its inbox folder is gone or was replaced by a link; it stays in the staging folder, intake_recover reports it",
-                        ),
-                    ))
+                let place = back.rel(&cfg.inbox_dir);
+                match put_back(&cfg.inbox_path(), &back, &staged) {
+                    Ok(now) if now == back => {}
+                    Ok(now) => problems.push(format!(
+                        "{place} is now {}, as its place is taken or cannot be used",
+                        now.rel(&cfg.inbox_dir)
+                    )),
+                    Err(e) => {
+                        stuck = true;
+                        problems.push(format!(
+                            "could not move {} back to {place}: {e}; it stays in the staging folder until intake_recover puts it back",
+                            shown(&staged)
+                        ));
+                    }
                 }
+                continue;
             }
         };
-        if let Err((p, e)) = r {
-            let what = match u {
-                Undo::Unstage { back, .. } => {
-                    format!("could not move {} back to {}: {e}", shown(&p), shown(&back))
-                }
-                _ => format!("could not remove {}: {e}", shown(&p)),
-            };
-            problems.push(what);
+        if let Err(e) = r {
+            problems.push(format!("could not remove {}: {e}", shown(&p)));
         }
     }
     problems
@@ -1244,7 +1261,7 @@ fn execute(
     let fail = |journal: Vec<Undo>, step: &str, error: String| WriteError::Failed {
         step: step.to_string(),
         error,
-        undo_problems: run_undo(journal),
+        undo_problems: run_undo(cfg, journal),
     };
     // The staging folder and its manifest come before anything else is
     // created or moved: recovery acts only on what the manifest lists.
@@ -1270,7 +1287,7 @@ fn execute(
         };
         return Err(fail(journal, "preparing the inbox", msg));
     }
-    journal.push(Undo::RemoveDir(staging.clone()));
+    journal.push(Undo::Staging(staging.clone()));
     checkpoint("staging");
     let manifest_abs = staging.join(MANIFEST);
     let json = manifest.to_json();
@@ -1283,7 +1300,7 @@ fn execute(
     ) {
         return Err(fail(journal, "writing the manifest", e));
     }
-    journal.push(Undo::RemoveFile(manifest_abs.clone()));
+    journal.push(Undo::Staging(manifest_abs.clone()));
     checkpoint("manifest");
     // Folders.
     for dir in [vault_dir, sheets_dir] {
@@ -1304,10 +1321,10 @@ fn execute(
     // An original from outside is only read, by the copy below.
     let mut staged: Vec<Option<PathBuf>> = Vec::new();
     for (k, (o, m)) in plan.originals.iter().zip(&manifest.originals).enumerate() {
-        if o.outside {
+        let Some(at) = &o.at else {
             staged.push(None);
             continue;
-        }
+        };
         let target = staging.join(&m.staged);
         if let Err(e) =
             fault(&format!("stage:{k}")).and_then(|()| std::fs::rename(&o.from_abs, &target))
@@ -1320,7 +1337,7 @@ fn execute(
         }
         journal.push(Undo::Unstage {
             staged: target.clone(),
-            back: o.from_abs.clone(),
+            back: at.clone(),
         });
         staged.push(Some(target));
     }
@@ -2414,11 +2431,11 @@ mod tests {
         let t = good.replace("vault: vertraege", "vault: neu");
         let e = refused_untouched(root, &req(&t, &o));
         assert!(e.to_string().contains("link or a file"), "{e}");
-        // An inbox subfolder is a junction: its file resolves outside the inbox.
+        // An inbox subfolder is a junction: nothing is taken through it.
         junction(&root.join("eingang").join("sub"), outside.path());
         let o = originals(&["eingang/sub/secret.jpg"]);
         let e = refused_untouched(root, &req(&good, &o));
-        assert!(e.to_string().contains("outside the inbox"), "{e}");
+        assert!(e.to_string().contains("lies behind one"), "{e}");
         assert!(outside.path().join("secret.jpg").exists());
         assert_eq!(
             std::fs::read_dir(outside.path().join("akten"))
@@ -2649,7 +2666,7 @@ mod vault_tests {
     #[test]
     fn the_first_vault_is_asked_for_beside_other_folders() {
         let tmp = tempfile::tempdir().unwrap();
-        for d in ["Wohnen", "Auto/2024", "eingang", "_europenny", ".git"] {
+        for d in ["Wohnen", "Auto/2024", "eingang", "_europenny/index", ".git"] {
             std::fs::create_dir_all(tmp.path().join(d)).unwrap();
         }
         let cfg = IntakeConfig::new(tmp.path());
@@ -2673,6 +2690,11 @@ mod vault_tests {
         assert!(of("Wohnen").can_write());
         // The person's own inbox is no vault to offer.
         std::fs::create_dir(tmp.path().join("Inbox")).unwrap();
+        std::fs::write(
+            tmp.path().join("_europenny/europenny.toml"),
+            "[folders]\ninbox = \"europenny-inbox\"\n",
+        )
+        .unwrap();
         let cfg = cfg.clone().with_inbox_dir("europenny-inbox");
         let e = offered(&cfg);
         assert!(
@@ -2684,6 +2706,8 @@ mod vault_tests {
     #[test]
     fn the_first_vault_is_created_and_a_second_is_asked_for() {
         let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("_europenny/index")).unwrap();
+        std::fs::create_dir(tmp.path().join("eingang")).unwrap();
         let cfg = IntakeConfig::new(tmp.path());
         let day = europenny_facts::parse_iso_date("2026-12-04").unwrap();
         let first = draft("gym-price-letter.md")
@@ -3001,6 +3025,110 @@ mod outside_tests {
         .unwrap();
         assert_eq!(out.originals[0].from, "eingang/brief.pdf");
         assert!(!out.originals[0].outside && !p.exists());
+    }
+
+    /// A folder in the inbox that is called like the inbox: every spelling
+    /// of the inner file binds the inner bytes, whether or not a file of the
+    /// same name lies one level up, and that one is never touched.
+    #[test]
+    fn a_folder_named_like_the_inbox_is_not_the_inbox() {
+        for inbox in ["inbox", "eingang", "Post 2026"] {
+            for outer in [true, false] {
+                let data = data_copy();
+                let root = data.path();
+                if inbox != "eingang" {
+                    std::fs::remove_dir_all(root.join("eingang")).unwrap();
+                }
+                std::fs::create_dir_all(root.join("_europenny")).unwrap();
+                std::fs::write(
+                    root.join("_europenny/europenny.toml"),
+                    format!("[folders]\ninbox = \"{inbox}\"\nsheets = \"akten\"\n"),
+                )
+                .unwrap();
+                let (up, inner) = (
+                    root.join(inbox).join("doc.jpg"),
+                    root.join(inbox).join(inbox).join("doc.jpg"),
+                );
+                std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+                std::fs::write(&inner, "CHOSEN").unwrap();
+                if outer {
+                    std::fs::write(&up, "UNRELATED").unwrap();
+                }
+                let c = cfg(root).with_inbox_dir(inbox);
+                let t = text();
+                let named = format!("{inbox}/{inbox}/doc.jpg");
+                let mut receipts = Vec::new();
+                for given in [
+                    inner.to_string_lossy().into_owned(),
+                    crate::safety::shown(&inner),
+                    named.clone(),
+                    named.replace('/', "\\"),
+                ] {
+                    let o = vec![given.clone()];
+                    let plan =
+                        plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today()).unwrap();
+                    assert!(plan.can_write(), "{given}: {:?}", plan.refusals);
+                    assert_eq!(plan.originals[0].from, named, "{given}");
+                    assert_eq!(
+                        plan.originals[0].sha256,
+                        europenny_facts::sha256_hex(b"CHOSEN"),
+                        "{given}"
+                    );
+                    receipts.push((o, plan.receipt(&t)));
+                }
+                // Checked by one spelling, written by the other.
+                let out = write_sheet_checked(
+                    &c,
+                    &req(&t, &receipts[0].0),
+                    today(),
+                    Some(&receipts[2].1),
+                )
+                .unwrap();
+                assert_eq!(out.originals[0].from, named);
+                assert!(!inner.exists());
+                let filed = root.join(&out.originals[0].to);
+                assert_eq!(std::fs::read(filed).unwrap(), b"CHOSEN");
+                if outer {
+                    assert_eq!(std::fs::read(&up).unwrap(), b"UNRELATED");
+                }
+                // One level up is still named by its own name.
+                if !outer {
+                    let o = vec![format!("{inbox}/doc.jpg")];
+                    let plan =
+                        plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today()).unwrap();
+                    assert!(plan.originals.is_empty() && !plan.can_write());
+                }
+            }
+        }
+    }
+
+    /// An absolute path that reaches the inbox through a link is refused, as
+    /// a link in the inbox is.
+    #[test]
+    fn a_full_path_through_a_link_into_the_inbox_is_refused() {
+        let data = data_copy();
+        let dl = downloads();
+        let real = data.path().join("eingang/scan");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("doc.jpg"), "x").unwrap();
+        assert!(crate::testutil::dir_link(&dl.path().join("l"), &real));
+        assert!(crate::testutil::dir_link(
+            &data.path().join("eingang/l"),
+            &real
+        ));
+        let c = cfg(data.path());
+        for given in [
+            dl.path().join("l/doc.jpg").to_string_lossy().into_owned(),
+            data.path()
+                .join("eingang/l/doc.jpg")
+                .to_string_lossy()
+                .into_owned(),
+            "eingang/l/doc.jpg".to_string(),
+        ] {
+            let e = refused(&c, std::slice::from_ref(&given));
+            assert!(e.contains("link"), "{given}: {e}");
+        }
+        assert!(real.join("doc.jpg").is_file());
     }
 
     /// A write killed at any point: recovery leaves the file outside alone
