@@ -35,13 +35,13 @@ mod index_reading_tests;
 mod intake;
 mod items;
 mod on_disk;
+mod payment_hint;
 #[cfg(test)]
 mod question_tests;
 mod rank;
 mod search;
 mod server;
 mod sessions;
-mod settled;
 #[cfg(test)]
 mod settled_tests;
 #[cfg(test)]

@@ -721,9 +721,9 @@ impl Ctx<'_> {
     }
 
     /// The fact sheets, with every deadline read as done that the person's
-    /// words or a booking settle. What cannot be read for that closes
-    /// nothing: the deadline stays open. The sheets are read again only when
-    /// one changed; what is settled is asked at each call.
+    /// words settle. Records that cannot be read close nothing: the deadline
+    /// stays open, and the index notes say so. The sheets are read again only
+    /// when one changed; what is settled is asked at each call.
     pub fn facts(&self) -> Result<Arc<Facts>, String> {
         let (data, cfg) = (&self.settings.data_dir, self.settings.config());
         let key = facts_fingerprint(data, &cfg);
@@ -740,8 +740,7 @@ impl Ctx<'_> {
             },
         };
         let kept = slot.insert(kept);
-        let mut said = europenny_sessions::settled_deadlines(data).unwrap_or_default();
-        said.extend(crate::settled::payments(self, &kept.read).booked);
+        let said = europenny_sessions::settled_deadlines(data).unwrap_or_default();
         if said.is_empty() {
             return Ok(Arc::clone(&kept.read));
         }

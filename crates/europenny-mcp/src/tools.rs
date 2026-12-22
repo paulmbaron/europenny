@@ -232,13 +232,13 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "deadlines",
-            description: "Open deadlines that are overdue or due within the window. Without area: counts per area only; with area (or all_areas): the items with subject and sheet. One the person says is paid, cancelled or done is closed by session_note (settles), at once and in every chat; a booked invoice closes by itself. Answers found, not found, not covered, not read or unknown, and ends with what was not read for deadlines. Warns when sheets may be missing deadlines.",
+            description: "Open deadlines that are overdue or due within the window. Without area: counts per area only; with area (or all_areas): the items with subject and sheet. One the person says is paid, cancelled or done is closed by session_note (settles), at once and in every chat. Answers found, not found, not covered, not read or unknown, and ends with what was not read for deadlines. Warns when sheets may be missing deadlines.",
             input_schema: schema(
                 json!({
                     "within_days": {"type": "integer", "minimum": 0, "maximum": MAX_WINDOW_DAYS, "description": "Window in days; default 30."},
                     "area": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Top-level folder (vertraege, auto, ...): its deadline items."},
                     "all_areas": {"type": "boolean", "description": "The items of every area."},
-                    "closed": {"type": "boolean", "description": "Also the deadlines closed by the person's words or a booking, each with the quote, date and chat."},
+                    "closed": {"type": "boolean", "description": "Also the deadlines closed by the person's words, each with the quote, date and chat."},
                     "as_of": as_of_prop(),
                 }),
                 &[],
@@ -2028,8 +2028,8 @@ pub(crate) struct DeadlineList {
     pub indexed: IndexDues,
     /// Every due item, all areas, by date.
     items: Vec<DueItem>,
-    /// In the area and the window: what the person's words or a booking
-    /// closed, and what the bank may show as paid.
+    /// In the area and the window: what the person's words closed, and a
+    /// line where a booking may be the payment.
     closed: Vec<Closed>,
     possible: Vec<(DeadlineRef, String)>,
     /// The area asked for, as named in the data folder.
@@ -2102,7 +2102,7 @@ pub(crate) fn deadline_list(
     let mut closed = fb.closed().to_vec();
     closed.retain(|c| in_scope(&c.deadline));
     closed.sort_by_key(|c| c.deadline.date);
-    let mut possible = crate::settled::payments(ctx, &fb).possible;
+    let mut possible = crate::payment_hint::payment_hints(ctx, &fb);
     possible.retain(|(d, _)| in_scope(d));
     let scope = answer::Scope {
         area: area.as_deref(),
@@ -2342,8 +2342,8 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
         for d in &shown {
             let _ = writeln!(s, "{}", d.full);
         }
-        for (d, booking) in possible {
-            let _ = writeln!(s, "possible payment of {d}: {booking}; ask the person");
+        for (d, hint) in possible {
+            let _ = writeln!(s, "{}: {hint}", d.place);
         }
     } else {
         if !by_area.is_empty() {
@@ -2360,7 +2360,7 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
     } else if !closed.is_empty() {
         let _ = writeln!(
             s,
-            "closed by the person's words or a booking: {} (closed: true lists them)",
+            "closed by the person's words: {} (closed: true lists them)",
             closed.len()
         );
     }

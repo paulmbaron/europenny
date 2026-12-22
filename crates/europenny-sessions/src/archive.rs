@@ -6,8 +6,9 @@
 //! decided there with it. So the tool keeps, per registered session, the
 //! person's typed messages exactly as the digest shows them (same rules,
 //! same positions) with the context a note needs later (`asked`, the turn's
-//! last assistant text shortened, the files written), and for pasted and
-//! injected blocks only their length, never their content.
+//! last assistant text shortened, the files written), what was pasted into
+//! them apart from the person's words, and of injected blocks only the
+//! length.
 //!
 //! The file is append-only: a header line, then one stretch per reading of
 //! the transcript as one continuous text (a rewritten transcript starts a
@@ -37,8 +38,8 @@ use crate::queue::{
 };
 use crate::recent::Reach;
 use crate::transcript::{
-    NONE_TYPED, PARSER_VERSION, ReadStats, Resume, Segment, Touched, Transcript, TranscriptError,
-    TranscriptFormat, TypedMessage, parse_stamp, read_transcript_file_at,
+    NONE_TYPED, PARSER_VERSION, Paste, ReadStats, Resume, Segment, Touched, Transcript,
+    TranscriptError, TranscriptFormat, TypedMessage, parse_stamp, read_transcript_file_at,
     read_transcript_file_resumed,
 };
 
@@ -74,6 +75,11 @@ pub struct ArchivedMessage {
     /// The person's own words in full; pasted and injected blocks as their
     /// length only.
     pub segments: Vec<Segment>,
+    /// What the pasted segments hold, one each, in their order. Absent on a
+    /// line of a version that did not keep it, and on the line of a turn
+    /// that went on, when the line before has it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pastes: Vec<Paste>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cut: bool,
     /// The assistant's text before it, as the note stores it.
@@ -130,6 +136,7 @@ impl ArchivedMessage {
             position: m.position,
             time: m.time.clone(),
             segments: m.segments.clone(),
+            pastes: m.pastes.clone(),
             cut: m.cut,
             asked: m.asked.clone(),
             asked_from: m.asked_from.clone(),
@@ -161,6 +168,7 @@ impl ArchivedMessage {
             position: self.position,
             time: self.time,
             segments: self.segments,
+            pastes: self.pastes,
             cut: self.cut,
             asked: self.asked,
             asked_from: self.asked_from,
@@ -392,7 +400,7 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                     work: None,
                 });
             }
-            ArchiveLine::Message(m) => {
+            ArchiveLine::Message(mut m) => {
                 let Some(s) = stretches.last_mut() else {
                     skipped += 1;
                     continue;
@@ -406,6 +414,9 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                     Some(p) if m.position < p.position => skipped += 1,
                     Some(p) if m.position == p.position => {
                         if p.segments == m.segments && p.time == m.time {
+                            if m.pastes.is_empty() {
+                                m.pastes = std::mem::take(&mut p.pastes);
+                            }
                             *p = m;
                         } else {
                             skipped += 1;
@@ -641,11 +652,15 @@ pub fn plan_append(
         _ => t.stats.clone(),
     };
     // A stretch written whole with the subagents' files holds every turn's
-    // work; a chat that only went on keeps what it had. An unmarked one is
-    // read again ([`crate::pointers`]).
-    let whole = t.agents_read && (restart.is_some() || latest.is_some_and(|s| s.work.is_some()));
+    // work; a chat that only went on keeps the mark it had. One without the
+    // mark of this version is read again ([`crate::pointers`]).
+    let work = match (restart, latest.and_then(|s| s.work)) {
+        _ if !t.agents_read => None,
+        (Some(_), _) => Some(POINTER_VERSION),
+        (None, had) => had.map(|w| w.min(POINTER_VERSION)),
+    };
     let read = |(bytes, hash): (u64, String)| ArchiveLine::Read {
-        work: whole.then_some(POINTER_VERSION),
+        work,
         stats: (bytes == t.read_bytes).then(|| counts.clone()),
         bytes,
         hash,
@@ -681,8 +696,15 @@ pub fn plan_append(
                             folders: m.folders.clone(),
                             until: m.until.clone(),
                         });
-                        let a = ArchivedMessage::of(&k);
+                        let mut a = ArchivedMessage::of(&k);
+                        if !l.pastes.is_empty() {
+                            a.pastes.clone_from(&l.pastes);
+                        }
                         if a != *l && a.segments == l.segments && a.time == l.time {
+                            // Not once more for every reply that grows.
+                            if !l.pastes.is_empty() {
+                                a.pastes.clear();
+                            }
                             lines.push(ArchiveLine::Message(a));
                         }
                     }
@@ -1062,7 +1084,7 @@ impl ArchiveSweep {
         }
         if self.reread > 0 || self.reread_left > 0 {
             s.push_str(&format!(
-                "  archive: {} earlier chats read again for the files they worked on; {} wait for the next sweep\n",
+                "  archive: {} earlier chats read again for what they worked on and what was pasted; {} wait for the next sweep\n",
                 self.reread, self.reread_left
             ));
         }
@@ -1563,8 +1585,11 @@ pub struct ChatMessage {
     /// Pages it published.
     pub pages: Vec<Page>,
     /// Characters of text pasted into the message, blocks shorter than
-    /// [`PASTE_CHARS`] left out. The content is not kept anywhere.
+    /// [`PASTE_CHARS`] left out.
     pub pasted: usize,
+    /// What was pasted, as far as it is kept ([`ChatArchive::pastes`]).
+    #[serde(skip)]
+    pub pastes: Arc<[Paste]>,
     pub folders: Vec<String>,
 }
 
@@ -1629,6 +1654,7 @@ impl ChatMessage {
             read_more: m.read_more,
             pages: m.pages,
             pasted,
+            pastes: m.pastes.into(),
             folders: m.folders,
         }
     }
@@ -1658,6 +1684,14 @@ impl ChatArchive {
     /// The messages, chat by chat.
     pub fn messages(&self) -> impl Iterator<Item = &ChatMessage> {
         self.chats.iter().flat_map(|c| &c.messages)
+    }
+
+    /// Every pasted block kept, with the message it was pasted into, chat by
+    /// chat: text from elsewhere, not the person's words (those are in
+    /// [`ChatMessage::text`]).
+    pub fn pastes(&self) -> impl Iterator<Item = (&ChatMessage, &Paste)> {
+        self.messages()
+            .flat_map(|m| m.pastes.iter().map(move |p| (m, p)))
     }
 }
 

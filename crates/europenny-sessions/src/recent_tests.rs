@@ -733,7 +733,8 @@ fn what_came_in_is_before_what_was_made_and_read() {
         assert!(r.render_text().contains("0 paths and 1 images in"));
         sweep(&w.data(), NOW, false).unwrap();
         let raw = std::fs::read_to_string(crate::archive_path(&w.data(), "a")).unwrap();
-        assert!(!raw.contains("PRIVATE") && !raw.contains("OUTPUT"), "{raw}");
+        assert_eq!(raw.matches("PRIVATE PRIVATE").count(), 50, "kept once");
+        assert!(!raw.contains("OUTPUT"), "{raw}");
     }
     let mut r = w.find("lease");
     r.mark_indexed(|p| p == given);
@@ -768,6 +769,7 @@ impl World {
             "pages",
             "folders",
             "until",
+            "pastes",
             "pointers",
             "unresolved",
             "work",
@@ -1123,7 +1125,7 @@ fn a_digest_leaves_the_subagents_to_the_sweep() {
     let cwd = w.path("work");
     w.chat("a", &[typed("Plan it.", "2026-12-20T08:00:00Z", &cwd)]);
     sweep(&w.data(), NOW, false).unwrap();
-    assert!(w.raw("a").contains("\"work\":1"));
+    assert!(w.raw("a").contains("\"work\":2"));
     w.more("a", &typed("Make it.", "2026-12-20T09:00:00Z", &cwd));
     let sub = w.tmp.path().join("client/projects/p/a/subagents");
     std::fs::create_dir_all(&sub).unwrap();
