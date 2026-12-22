@@ -62,7 +62,7 @@ use crate::recover::{
     LeftoverState, MANIFEST, Manifest, ManifestOriginal, RecoveryReport, TMP_SUFFIX, tmp_of,
 };
 use crate::safety::{
-    canonical_inside, check_folder_setting, check_id, check_vault, is_link, plain_segments, shown,
+    InboxPath, canonical_inside, check_folder_setting, check_id, check_vault, is_link, shown,
     spelling_on_disk,
 };
 
@@ -547,7 +547,8 @@ fn resolve_original(
     given: &str,
 ) -> Result<(PathBuf, String, bool), String> {
     if !is_absolute_text(given) {
-        return resolve_in_inbox(cfg, root_canon, given).map(|(p, rel)| (p, rel, false));
+        let at = InboxPath::given(given, &cfg.inbox_dir)?;
+        return resolve_in_inbox(cfg, root_canon, given, &at).map(|(p, rel)| (p, rel, false));
     }
     if !cfg.outside_originals {
         return Err(format!(
@@ -556,8 +557,16 @@ fn resolve_original(
         ));
     }
     match locate(cfg, given)? {
-        Place::Inbox(rel) => {
-            resolve_in_inbox(cfg, root_canon, &rel).map(|(p, rel)| (p, rel, false))
+        Place::Inbox(at) => {
+            let (p, rel) = resolve_in_inbox(cfg, root_canon, given, &at)?;
+            // The file taken is the file named; checked by every plan, so
+            // before hashing and again under the write lock.
+            if std::fs::canonicalize(given.trim()).ok().as_ref() != Some(&p) {
+                return Err(format!(
+                    "`{given}` is not the file {rel} that would be filed; nothing is moved"
+                ));
+            }
+            Ok((p, rel, false))
         }
         Place::Outside(p) => {
             let from = shown(&p);
@@ -601,12 +610,13 @@ fn sheet_of(cfg: &IntakeConfig, base: &FactBase, root: &Path, abs: &Path) -> Opt
         .map(str::to_string)
 }
 
-/// Resolve an original inside the inbox: a regular file (after following
-/// links), not a link itself.
+/// The regular file `at` in the inbox (named `given`): no part of the path
+/// a link. Its canonical path, and its path as recorded, spelled as on disk.
 fn resolve_in_inbox(
     cfg: &IntakeConfig,
     root_canon: &Path,
     given: &str,
+    at: &InboxPath,
 ) -> Result<(PathBuf, String), String> {
     let inbox = cfg.inbox_path();
     if is_link(&inbox) {
@@ -621,32 +631,28 @@ fn resolve_in_inbox(
             cfg.inbox_dir
         )
     })?;
-    let mut segs = plain_segments(given)?;
-    if segs.len() > 1 && segs[0].eq_ignore_ascii_case(&cfg.inbox_dir) {
-        segs.remove(0);
+    let mut abs = inbox;
+    for part in at.parts() {
+        abs.push(part);
+        if is_link(&abs) {
+            return Err(format!(
+                "`{given}` is a link or lies behind one; put the file itself into the inbox"
+            ));
+        }
     }
-    let abs = segs.iter().fold(cfg.inbox_path(), |p, s| p.join(s));
-    let rel = std::iter::once(cfg.inbox_dir.clone())
-        .chain(segs.iter().cloned())
-        .collect::<Vec<_>>()
-        .join("/");
     let meta = std::fs::symlink_metadata(&abs).map_err(|_| {
         format!(
             "`{given}` is not in the inbox {}/; call inbox for the names, or ask the person where the file is",
             cfg.inbox_dir
         )
     })?;
-    if meta.file_type().is_symlink() {
-        return Err(format!(
-            "`{given}` is a link; put the file itself into the inbox"
-        ));
-    }
     if !meta.is_file() {
         return Err(format!("`{given}` is not a file"));
     }
     let canon = canonical_inside(inbox_canon, &abs)
         .map_err(|_| format!("`{given}` lies outside the inbox; only inbox files can be filed"))?;
-    Ok((canon, rel))
+    let at = InboxPath::canonical(inbox_canon, &canon).unwrap_or_else(|| Ok(at.clone()))?;
+    Ok((canon, at.rel(&cfg.inbox_dir)))
 }
 
 /// Prepare the sheet text: `reviewed: false`, `source` when empty, the
@@ -2414,11 +2420,11 @@ mod tests {
         let t = good.replace("vault: vertraege", "vault: neu");
         let e = refused_untouched(root, &req(&t, &o));
         assert!(e.to_string().contains("link or a file"), "{e}");
-        // An inbox subfolder is a junction: its file resolves outside the inbox.
+        // An inbox subfolder is a junction: nothing is taken through it.
         junction(&root.join("eingang").join("sub"), outside.path());
         let o = originals(&["eingang/sub/secret.jpg"]);
         let e = refused_untouched(root, &req(&good, &o));
-        assert!(e.to_string().contains("outside the inbox"), "{e}");
+        assert!(e.to_string().contains("lies behind one"), "{e}");
         assert!(outside.path().join("secret.jpg").exists());
         assert_eq!(
             std::fs::read_dir(outside.path().join("akten"))
@@ -3001,6 +3007,110 @@ mod outside_tests {
         .unwrap();
         assert_eq!(out.originals[0].from, "eingang/brief.pdf");
         assert!(!out.originals[0].outside && !p.exists());
+    }
+
+    /// A folder in the inbox that is called like the inbox: every spelling
+    /// of the inner file binds the inner bytes, whether or not a file of the
+    /// same name lies one level up, and that one is never touched.
+    #[test]
+    fn a_folder_named_like_the_inbox_is_not_the_inbox() {
+        for inbox in ["inbox", "eingang", "Post 2026"] {
+            for outer in [true, false] {
+                let data = data_copy();
+                let root = data.path();
+                if inbox != "eingang" {
+                    std::fs::remove_dir_all(root.join("eingang")).unwrap();
+                }
+                std::fs::create_dir_all(root.join("_europenny")).unwrap();
+                std::fs::write(
+                    root.join("_europenny/europenny.toml"),
+                    format!("[folders]\ninbox = \"{inbox}\"\nsheets = \"akten\"\n"),
+                )
+                .unwrap();
+                let (up, inner) = (
+                    root.join(inbox).join("doc.jpg"),
+                    root.join(inbox).join(inbox).join("doc.jpg"),
+                );
+                std::fs::create_dir_all(inner.parent().unwrap()).unwrap();
+                std::fs::write(&inner, "CHOSEN").unwrap();
+                if outer {
+                    std::fs::write(&up, "UNRELATED").unwrap();
+                }
+                let c = cfg(root).with_inbox_dir(inbox);
+                let t = text();
+                let named = format!("{inbox}/{inbox}/doc.jpg");
+                let mut receipts = Vec::new();
+                for given in [
+                    inner.to_string_lossy().into_owned(),
+                    crate::safety::shown(&inner),
+                    named.clone(),
+                    named.replace('/', "\\"),
+                ] {
+                    let o = vec![given.clone()];
+                    let plan =
+                        plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today()).unwrap();
+                    assert!(plan.can_write(), "{given}: {:?}", plan.refusals);
+                    assert_eq!(plan.originals[0].from, named, "{given}");
+                    assert_eq!(
+                        plan.originals[0].sha256,
+                        europenny_facts::sha256_hex(b"CHOSEN"),
+                        "{given}"
+                    );
+                    receipts.push((o, plan.receipt(&t)));
+                }
+                // Checked by one spelling, written by the other.
+                let out = write_sheet_checked(
+                    &c,
+                    &req(&t, &receipts[0].0),
+                    today(),
+                    Some(&receipts[2].1),
+                )
+                .unwrap();
+                assert_eq!(out.originals[0].from, named);
+                assert!(!inner.exists());
+                let filed = root.join(&out.originals[0].to);
+                assert_eq!(std::fs::read(filed).unwrap(), b"CHOSEN");
+                if outer {
+                    assert_eq!(std::fs::read(&up).unwrap(), b"UNRELATED");
+                }
+                // One level up is still named by its own name.
+                if !outer {
+                    let o = vec![format!("{inbox}/doc.jpg")];
+                    let plan =
+                        plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today()).unwrap();
+                    assert!(plan.originals.is_empty() && !plan.can_write());
+                }
+            }
+        }
+    }
+
+    /// An absolute path that reaches the inbox through a link is refused, as
+    /// a link in the inbox is.
+    #[test]
+    fn a_full_path_through_a_link_into_the_inbox_is_refused() {
+        let data = data_copy();
+        let dl = downloads();
+        let real = data.path().join("eingang/scan");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("doc.jpg"), "x").unwrap();
+        assert!(crate::testutil::dir_link(&dl.path().join("l"), &real));
+        assert!(crate::testutil::dir_link(
+            &data.path().join("eingang/l"),
+            &real
+        ));
+        let c = cfg(data.path());
+        for given in [
+            dl.path().join("l/doc.jpg").to_string_lossy().into_owned(),
+            data.path()
+                .join("eingang/l/doc.jpg")
+                .to_string_lossy()
+                .into_owned(),
+            "eingang/l/doc.jpg".to_string(),
+        ] {
+            let e = refused(&c, std::slice::from_ref(&given));
+            assert!(e.contains("link"), "{given}: {e}");
+        }
+        assert!(real.join("doc.jpg").is_file());
     }
 
     /// A write killed at any point: recovery leaves the file outside alone

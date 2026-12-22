@@ -273,10 +273,13 @@ fn resolve_file(ctx: &Ctx<'_>, given: &str) -> Result<(PathBuf, String), String>
     let root =
         std::fs::canonicalize(data).map_err(|e| format!("data folder {}: {e}", display(data)))?;
     let rel: PathBuf = segs.iter().collect();
-    let candidates = [
-        data.join(&ctx.settings.inbox_dir).join(&rel),
-        data.join(&rel),
-    ];
+    let inbox = &ctx.settings.inbox_dir;
+    let mut candidates = [data.join(inbox).join(&rel), data.join(&rel)];
+    // A path as the listing shows it is that file, not one in a folder of
+    // the inbox that is called like the inbox.
+    if in_inbox(given, inbox) {
+        candidates.reverse();
+    }
     let Some(found) = candidates.iter().find(|p| p.is_file()) else {
         return Err(format!(
             "no file {:?} in the inbox or the data folder",
@@ -1518,6 +1521,25 @@ mod tests {
 
     fn statement(name: &str) -> String {
         std::fs::read_to_string(fixtures().join("statements").join(name)).unwrap()
+    }
+
+    /// A folder in the inbox that is called like the inbox: each name is
+    /// its own file.
+    #[test]
+    fn a_listed_name_is_that_file() {
+        let e = Env::new();
+        let inbox = e.settings.data_dir.join("eingang");
+        std::fs::create_dir(inbox.join("eingang")).unwrap();
+        for f in ["a.csv", "eingang/a.csv", "eingang/b.csv"] {
+            std::fs::write(inbox.join(f), f).unwrap();
+        }
+        for (given, want) in [
+            ("eingang/a.csv", "eingang/a.csv"),
+            ("a.csv", "eingang/a.csv"),
+            ("eingang/eingang/a.csv", "eingang/eingang/a.csv"),
+        ] {
+            assert_eq!(resolve_file(&e.ctx(), given).unwrap().1, want, "{given}");
+        }
     }
 
     #[test]

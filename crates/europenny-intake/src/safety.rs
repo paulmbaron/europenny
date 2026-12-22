@@ -489,9 +489,99 @@ pub fn plain_segments(given: &str) -> Result<Vec<String>, String> {
     Ok(segs)
 }
 
+/// The path of a file below the inbox, its parts without the inbox's name.
+/// The only form in which the intake carries such a path: the inbox name in
+/// front is read once, by the constructor that fits the text, so a folder
+/// in the inbox that is called like the inbox is never taken for it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InboxPath(Vec<String>);
+
+impl InboxPath {
+    /// The one rule for a path in the inbox, at any depth: every part a
+    /// plain name that does not start with a dot (hidden files, europenny's
+    /// staging folders). A pure decision on strings.
+    fn of(parts: Vec<String>) -> Result<Self, String> {
+        let odd = |p: &String| p.is_empty() || p.starts_with('.') || p.contains(['/', '\\', ':']);
+        match parts.iter().find(|p| odd(p)) {
+            Some(p) => Err(format!(
+                "`{}` is not a file of the inbox: `{p}` is hidden or no plain name",
+                parts.join("/")
+            )),
+            None if parts.is_empty() => Err("the inbox itself is not a file".into()),
+            None => Ok(InboxPath(parts)),
+        }
+    }
+
+    /// A relative path as a session writes it: as the listing shows it,
+    /// `<inbox>/...`, or without the inbox's name.
+    pub(crate) fn given(text: &str, inbox_dir: &str) -> Result<Self, String> {
+        let mut segs = plain_segments(text)?;
+        if segs.len() > 1 && segs[0].eq_ignore_ascii_case(inbox_dir) {
+            segs.remove(0);
+        }
+        Self::of(segs)
+    }
+
+    /// The canonical path `file` below the canonical `inbox`; `None` when it
+    /// does not lie there.
+    pub(crate) fn canonical(inbox: &Path, file: &Path) -> Option<Result<Self, String>> {
+        let below = file.strip_prefix(inbox).ok()?;
+        let parts: Option<Vec<String>> = below
+            .components()
+            .map(|c| c.as_os_str().to_str().map(str::to_string))
+            .collect();
+        Some(match parts {
+            Some(p) => Self::of(p),
+            None => Err(format!("`{}` is no plain name", shown(below))),
+        })
+    }
+
+    /// Relative to the data folder, as the listing shows it.
+    pub(crate) fn rel(&self, inbox_dir: &str) -> String {
+        format!("{inbox_dir}/{}", self.0.join("/"))
+    }
+
+    /// The parts, the file's name last.
+    pub(crate) fn parts(&self) -> &[String] {
+        &self.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Strings only: the inbox name in front is read once.
+    #[test]
+    fn a_path_in_the_inbox() {
+        let rel = |t: &str| InboxPath::given(t, "inbox").map(|p| p.rel("inbox"));
+        for (given, want) in [
+            ("inbox/a.jpg", "inbox/a.jpg"),
+            ("a.jpg", "inbox/a.jpg"),
+            ("Inbox\\a.jpg", "inbox/a.jpg"),
+            ("inbox/inbox/a.jpg", "inbox/inbox/a.jpg"),
+            ("inbox", "inbox/inbox"),
+            ("a/b/c/d/e.jpg", "inbox/a/b/c/d/e.jpg"),
+        ] {
+            assert_eq!(rel(given).unwrap(), want, "{given}");
+        }
+        for bad in [
+            "",
+            "inbox/.hidden.jpg",
+            "inbox/.europenny-staging-x/1-a.jpg",
+            "a/.git/x",
+            "../a.jpg",
+            "a//b",
+        ] {
+            assert!(rel(bad).is_err(), "{bad}");
+        }
+        let of = |f: &str| InboxPath::canonical(Path::new("/d/inbox"), Path::new(f));
+        let inner = of("/d/inbox/inbox/a.jpg").unwrap().unwrap();
+        assert_eq!(inner.rel("inbox"), "inbox/inbox/a.jpg");
+        assert_eq!(inner.parts(), ["inbox", "a.jpg"]);
+        assert!(of("/d/inbox").unwrap().is_err());
+        assert!(of("/d/other/a.jpg").is_none());
+    }
 
     /// Path strings only, no file system access.
     #[test]
