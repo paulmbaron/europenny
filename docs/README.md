@@ -9,6 +9,7 @@ Status as checked against the code at the time of writing: built, built in part,
 | `VISION.md` | What the tool is for, what it must never become, the twelve review questions | Draft by the maintainer; the yardstick for every change |
 | `ARCHITECTURE.md` | Layers, crates, the acceptance cases, lessons from each milestone | Built, except the rows marked not built (mail, persona, packs beyond vocabulary) |
 | `SCHEMA.md` | The fact sheet format, integrity rules, vocabulary, index entry, bank store, booking list, session files | Built |
+| `CODEX.md` | Using europenny with Codex: connecting, what is copied, what carries over | Codex guide |
 | `SETUP.md` | Installing the binary and the plugin, the data folder, configuration | Installation and update guide |
 | `BUILD-METHOD.md` | How it was built with coder and reviewer agents, what the method caught and where it failed | Draft account |
 | `DECISIONS.md` | The design decisions, the alternatives, what they cost | Describes the code as built |

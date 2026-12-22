@@ -25,6 +25,11 @@ fn run(args: &[&str], stdin: &str, reading_run: bool) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_europenny"));
     c.args(args)
         .env_remove("EUROPENNY_SESSION_RUN")
+        // Never the chats of whoever runs the tests.
+        .env(
+            "CODEX_HOME",
+            std::env::temp_dir().join("europenny-no-codex"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

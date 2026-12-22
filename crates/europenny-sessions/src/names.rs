@@ -63,7 +63,7 @@ pub fn is_network_or_device(p: &str) -> bool {
 }
 
 /// Why `p` is not usable as a transcript path, if it is not: it must be
-/// absolute, end with `.jsonl`, be no network or device path and hold no
+/// absolute, end with `.jsonl` (Codex: also `.jsonl.zst`), be no network or device path and hold no
 /// control characters. A pure decision on the text.
 pub fn transcript_path_problem(p: &str) -> Option<String> {
     let shown: String = europenny_facts::one_line(p).chars().take(120).collect();
@@ -85,7 +85,8 @@ pub fn transcript_path_problem(p: &str) -> Option<String> {
     }
     let jsonl = Path::new(p)
         .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
+        .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"))
+        || crate::client::Client::of(p) == crate::client::Client::Codex;
     (!jsonl).then(|| format!("the transcript path `{shown}` does not end with .jsonl"))
 }
 

@@ -5,16 +5,18 @@
 use std::fmt::Write as _;
 
 use europenny_sessions::{
-    By, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, ResolutionDraft, SetAction,
-    confirm, coverage, decision_summary, list_decisions_cached, list_projects, note_session,
-    project_card_cached, queue_view, session_digest, session_guide, sessions_config, set_project,
+    By, Client, DigestRequest, LogDraft, NewProject, NoteDraft, ProjectSet, RecentRequest,
+    RecentWork, ResolutionDraft, SetAction, Skip, archived_work, confirm, coverage,
+    decision_summary, list_decisions_cached, list_projects, normal_path, note_session,
+    project_card_cached, queue_view, recent_work, session_digest, session_guide, sessions_config,
+    set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::context::{Ctx, ToolProfile};
 use crate::text::one_line;
-use crate::tools::{Format, ToolDef, format_of, schema, to_json};
+use crate::tools::{Format, MAX_ARG_CHARS, ToolDef, format_of, schema, to_json};
 
 /// Most sessions `session_queue` lists by default.
 const DEFAULT_QUEUE_LIMIT: usize = 30;
@@ -24,6 +26,19 @@ const MAX_QUEUE_LIMIT: usize = 200;
 pub(crate) fn definitions() -> Vec<ToolDef> {
     let area = json!({"type": "string", "maxLength": 80, "description": "An area: a role (a top-level folder: a vault or an index root), projects/<slug> for a project, or general for what belongs to neither."});
     vec![
+        ToolDef {
+            name: "recent_work",
+            description: "Which files, folders and git repositories the person's chats worked on, newest first: when, in which chat, the start of what the person asked there, and whether the path still exists. Ask it before saying that a file or repo cannot be found and before searching the disk widely; a chat that is still running is covered. Files come from the chats' file tools and, marked, from what their shell commands write to. Paths, times and the person's own words only, never file contents. Reads only.",
+            input_schema: schema(
+                json!({
+                    "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One or two distinctive words of the name or the task; every word must be in the path or in what the person typed in the chat. Without it: the newest work."},
+                    "days": {"type": "integer", "minimum": 1, "maximum": 3660, "description": "Only the last so many days."},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "Most places listed; default 10."},
+                }),
+                &[],
+            ),
+            read_only: true,
+        },
         ToolDef {
             name: "session_queue",
             description: "Chat sessions registered and not yet read, newest first, with date, size and state (new, unreadable with the reason, gone). Each may hold decisions the record does not have yet. Reads only.",
@@ -38,7 +53,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
             description: "The compact text of one queued session's transcript, from the end backwards in pages: the person's typed messages in full with their position, the assistant's last text of each turn shortened, the files written; no tool output, no thinking. Pasted and injected text shows as a note and is never the person's words. Gives the stamp session_note needs. A running session not yet registered is found in the transcript roots by its id and registered (not in the read-only profile).",
             input_schema: schema(
                 json!({
-                    "session": {"type": "string", "maxLength": 100, "description": "The session id, as session_queue lists it."},
+                    "session": {"type": "string", "maxLength": 100, "description": "The session id, as session_queue lists it, or its start as recent_work shows it."},
                     "page": {"type": "integer", "minimum": 1, "description": "Page 1 is the newest; default 1."},
                     "position": {"type": "integer", "minimum": 1, "description": "One typed message in full instead of a page."},
                     "offset": {"type": "integer", "minimum": 0, "description": "With position: characters to skip, as the digest says."},
@@ -185,6 +200,80 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct RecentArgs {
+    #[serde(default)]
+    query: String,
+    days: Option<i64>,
+    limit: Option<usize>,
+    format: Option<String>,
+}
+
+pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, String> {
+    let format = format_of(a.format.as_deref())?;
+    let limit = a.limit.unwrap_or(10);
+    if !(1..=100).contains(&limit) {
+        return Err(format!("limit must be 1 to 100, got {limit}"));
+    }
+    let since = match a.days {
+        None => None,
+        Some(d) if (1..=3660).contains(&d) => Some(
+            chrono::DateTime::parse_from_rfc3339(&ctx.now)
+                .map_err(|e| format!("the time of the call is not a time: {e}"))?
+                .with_timezone(&chrono::Utc)
+                .checked_sub_signed(chrono::Duration::days(d))
+                .ok_or("days reaches too far back")?
+                .format("%Y-%m-%dT%H:%M:%S")
+                .to_string(),
+        ),
+        Some(d) => return Err(format!("days must be 1 to 3660, got {d}")),
+    };
+    let work = ctx
+        .run
+        .chat_work(&ctx.settings.data_dir)
+        .map_err(|e| e.to_string())?;
+    let mut r = recent_work(
+        &work,
+        &Skip::here(&work.client),
+        &RecentRequest {
+            words: a.query.split_whitespace().map(str::to_string).collect(),
+            since,
+            limit,
+            by_path_only: false,
+        },
+    );
+    // Which documents a later reading into the index would start from.
+    let view = crate::index::index_view(ctx);
+    if !view.not_read {
+        let data = normal_path(&ctx.settings.data_dir.to_string_lossy(), "");
+        let entries: std::collections::HashSet<String> = view
+            .index
+            .entries()
+            .iter()
+            .map(|e| e.path.to_lowercase())
+            .collect();
+        r.mark_indexed(|p| {
+            data.as_deref()
+                .and_then(|d| {
+                    let head = p.get(..d.len())?;
+                    let rel = p[d.len()..].strip_prefix('/')?.to_lowercase();
+                    head.eq_ignore_ascii_case(d).then_some(rel)
+                })
+                .is_some_and(|rel| {
+                    entries.contains(&rel)
+                        || rel
+                            .match_indices('/')
+                            .any(|(i, _)| entries.contains(&rel[..=i]))
+                })
+        });
+    }
+    match format {
+        Format::Json => to_json(&r),
+        Format::Text => Ok(r.render_text()),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct QueueArgs {
     limit: Option<usize>,
     format: Option<String>,
@@ -248,7 +337,7 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
     let format = format_of(a.format.as_deref())?;
     let data = &ctx.settings.data_dir;
     let v = queue_view(data).map_err(|e| e.to_string())?;
-    let roots = sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = sessions_config(data).map_or(0, |c| c.all_roots().len());
     let cov = v.coverage(roots);
     let limit = a.limit.unwrap_or(DEFAULT_QUEUE_LIMIT).min(MAX_QUEUE_LIMIT);
     let unread = v.unread();
@@ -256,12 +345,13 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
     let refused = v.refused();
     if format == Format::Json {
         return to_json(&json!({
-            "unread": unread.iter().take(limit).collect::<Vec<_>>(),
+            "unread": unread.iter().take(limit).map(|e| with_client(e)).collect::<Vec<_>>(),
             "unread_total": unread.len(),
             "partly_read": cov.partly_read,
             "rewritten": cov.rewritten,
             "gone": gone.iter().take(limit).collect::<Vec<_>>(),
             "gone_before_read": cov.gone_unread,
+            "not_started": v.not_started(),
             "refused": refused.iter().take(limit).collect::<Vec<_>>(),
             "read": v.read_count(),
             "registered": v.entries.len(),
@@ -286,8 +376,9 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         let when = when(e);
         let _ = write!(
             s,
-            "  {when}  {}  {}  {}",
+            "  {when}  {}{}  {}  {}",
             e.session_id,
+            client_tag(e),
             size(e.size),
             e.state.as_str()
         );
@@ -305,6 +396,13 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
     }
     if unread.len() > limit {
         let _ = writeln!(s, "  ... {} more; raise limit", unread.len() - limit);
+    }
+    if v.not_started() > 0 {
+        let _ = writeln!(
+            s,
+            "  {} registered without a transcript yet: just started, or closed before anything was typed",
+            v.not_started()
+        );
     }
     for e in gone.iter().take(5) {
         let _ = writeln!(
@@ -357,6 +455,22 @@ pub(crate) fn session_queue(ctx: &Ctx<'_>, a: QueueArgs) -> Result<String, Strin
         s.push_str("read one with session_digest, newest first; then session_note\n");
     }
     Ok(s)
+}
+
+/// ` (Codex)` behind the id of a chat typed in another client than Claude
+/// Code.
+fn client_tag(e: &europenny_sessions::QueueEntry) -> String {
+    match Client::of(&e.transcript) {
+        Client::ClaudeCode => String::new(),
+        c => format!(" ({})", c.label()),
+    }
+}
+
+/// A queue entry as JSON with the client the chat was typed in.
+fn with_client(e: &europenny_sessions::QueueEntry) -> serde_json::Value {
+    let mut v = json!(e);
+    v["client"] = json!(Client::of(&e.transcript));
+    v
 }
 
 fn when(e: &europenny_sessions::QueueEntry) -> String {
@@ -601,8 +715,13 @@ pub(crate) fn overview_lines(ctx: &Ctx<'_>) -> Vec<String> {
 /// and the person's typed messages in the tool's archive, ranked, and what
 /// the scope line has to say about them.
 pub(crate) struct ChatSearch {
+    // One field per group, in the order search shows them.
     pub decisions: Vec<crate::search::DecisionHit>,
     pub chats: Vec<crate::search::ChatHit>,
+    /// Projects whose name, goal or folder holds every word.
+    pub projects: Vec<ProjectHit>,
+    /// Places the chats worked on whose path holds every word.
+    pub work: RecentWork,
     /// For the scope line: what could not be searched or may be missing.
     pub missing: Vec<String>,
 }
@@ -639,6 +758,8 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         }
     };
     let archive_on = sessions_config(data).map_or(true, |c| c.archive_on());
+    let queue = queue_view(data);
+    let mut work = RecentWork::default();
     let chats = match ctx.run.archived_chats(data) {
         Ok(c) => {
             if !c.unreadable.is_empty() {
@@ -666,7 +787,24 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
                     c.hidden
                 ));
             }
-            crate::search::chat_hits(&c.messages, &words)
+            if let Ok(v) = &queue {
+                let found: Vec<String> = query.split_whitespace().map(str::to_string).collect();
+                let turns = archived_work(&c, v, &found);
+                let req = RecentRequest {
+                    words: found,
+                    limit: WORK_HITS,
+                    by_path_only: true,
+                    ..RecentRequest::default()
+                };
+                work = recent_work(&turns, &Skip::here(&turns.client), &req);
+                if !work.not_covered.is_empty() {
+                    missing.push(format!(
+                        "what chats worked on: {}",
+                        work.not_covered.join(", ")
+                    ));
+                }
+            }
+            crate::search::chat_hits(c.messages(), &words)
         }
         Err(e) => {
             missing.push(format!(
@@ -679,8 +817,11 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
     if !archive_on {
         missing.push("chats: not archived ([sessions] archive = false)".to_string());
     }
-    if let Ok(v) = queue_view(data) {
-        let roots = sessions_config(data).map_or(0, |c| c.roots.len());
+    if let Ok(v) = queue {
+        if !v.entries.is_empty() {
+            missing.push("files of chats since the last sweep: ask recent_work".to_string());
+        }
+        let roots = sessions_config(data).map_or(0, |c| c.all_roots().len());
         let cov = v.coverage(roots);
         if cov.unread + cov.partly_read > 0 {
             missing.push(format!(
@@ -709,11 +850,83 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
             ));
         }
     }
+    let projects = match europenny_sessions::read_projects(data) {
+        Ok(ps) => project_hits(ps, &words, data),
+        Err(e) => {
+            missing.push(format!(
+                "projects not read ({})",
+                crate::text::short(&e.to_string(), 240)
+            ));
+            Vec::new()
+        }
+    };
     ChatSearch {
         decisions,
         chats,
+        projects,
+        work,
         missing,
     }
+}
+
+/// Most places a search shows; `recent_work` has them all.
+pub(crate) const WORK_HITS: usize = 3;
+
+/// A project a search found, and where its files are.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct ProjectHit {
+    pub group: &'static str,
+    pub slug: String,
+    pub title: String,
+    pub state: &'static str,
+    /// Whole paths.
+    #[serde(rename = "where")]
+    pub where_: Vec<String>,
+}
+
+impl ProjectHit {
+    pub(crate) fn render_line(&self) -> String {
+        format!(
+            "project {} ({}) [{}], where: {}",
+            self.slug,
+            one_line(&self.title),
+            self.state,
+            if self.where_.is_empty() {
+                "not recorded; recent_work may know its folder".to_string()
+            } else {
+                one_line(&self.where_.join(", "))
+            }
+        )
+    }
+}
+
+/// The projects that hold every word, active ones first. A `where` inside
+/// the data folder is shown whole.
+fn project_hits(
+    projects: Vec<europenny_sessions::Project>,
+    words: &[String],
+    data: &std::path::Path,
+) -> Vec<ProjectHit> {
+    let mut out: Vec<ProjectHit> = projects
+        .into_iter()
+        .filter(|p| {
+            let text = format!("{} {} {} {}", p.slug, p.title, p.goal, p.where_.join(" "));
+            crate::search::holds_all(&crate::text::fold(&text), words)
+        })
+        .map(|p| ProjectHit {
+            group: "projects",
+            state: p.state.as_str(),
+            where_: p
+                .where_
+                .iter()
+                .map(|w| data.join(w).to_string_lossy().replace('\\', "/"))
+                .collect(),
+            slug: p.slug,
+            title: p.title,
+        })
+        .collect();
+    out.sort_by_key(|p| p.state != "active");
+    out
 }
 
 #[cfg(test)]
@@ -745,6 +958,101 @@ mod tests {
             _ => Map::new(),
         };
         call_tool(&ctx, name, Some(&map))
+    }
+
+    #[test]
+    fn a_file_of_one_chat_is_found_by_recent_work_and_search() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data");
+        for d in [
+            "data/_europenny",
+            "data/wohnen",
+            "root/p",
+            "code/pump-tool/.git",
+        ] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let whole = |p: &str| tmp.path().join(p).to_string_lossy().replace('\\', "/");
+        std::fs::write(
+            data.join("_europenny/europenny.toml"),
+            format!("[sessions]\nroots = [\"{}\"]\n", whole("root")),
+        )
+        .unwrap();
+        let mut s = Settings::new(&data);
+        s.db_path = tmp.path().join("missing.db");
+        let plan = whole("code/pump-tool/docs/plan.md");
+        let write = json!({"type": "assistant", "timestamp": "2026-12-18T09:01:00Z",
+            "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Write",
+                "input": {"file_path": plan, "content": "x"}}]}})
+        .to_string();
+        let t = tmp.path().join("root/p/s1.jsonl");
+        let text = typed("Plan the depth check.", "2026-12-18T09:00:00Z") + "\n" + &write + "\n";
+        std::fs::write(&t, text).unwrap();
+        // Registered minutes ago, never swept.
+        let input = json!({"session_id": "s1", "transcript_path": t}).to_string();
+        europenny_sessions::mark(&data, input.as_bytes(), "2026-12-18T09:02:00.000Z", false)
+            .unwrap();
+        let r = call(&s, "recent_work", json!({"query": "pump plan", "days": 2}));
+        assert!(!r.is_error, "{}", r.text);
+        for part in [
+            format!("repo {}", whole("code/pump-tool")),
+            "chat s1: \"Plan the depth check.\"".into(),
+            "docs/plan.md [no longer there]".into(),
+            "scope: 1 chats".into(),
+        ] {
+            assert!(r.text.contains(&part), "{part}: {}", r.text);
+        }
+        let r = call(
+            &s,
+            "recent_work",
+            json!({"query": "pump", "format": "json"}),
+        );
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(v["places"][0]["how"], "written");
+        assert_eq!(v["places"][0]["files"][0]["indexed"], false);
+        for bad in [
+            json!({"limit": 0}),
+            json!({"days": 0}),
+            json!({"format": "x"}),
+        ] {
+            assert!(call(&s, "recent_work", bad).is_error);
+        }
+        // A session that only searches finds it once it is archived, and the
+        // project's folder; before, it is told where to ask.
+        let r = call(&s, "search", json!({"query": "pump-tool"}));
+        assert!(
+            r.text.contains("since the last sweep: ask recent_work"),
+            "{}",
+            r.text
+        );
+        assert!(!r.text.contains("worked on in chats"), "{}", r.text);
+        europenny_sessions::sweep(&data, "2026-12-18T09:03:00.000Z", false).unwrap();
+        let folder = whole("code/pump-tool");
+        let p = call(
+            &s,
+            "project_set",
+            json!({"action": "create", "slug": "pump-tool", "title": "Pump tool",
+                "goal": "Check the depth.", "where": [folder],
+                "session": "s1", "quote": "Plan the depth check.", "position": 1}),
+        );
+        assert!(!p.is_error, "{}", p.text);
+        let r = call(&s, "search", json!({"query": "pump-tool"}));
+        assert!(
+            r.text.contains("worked on in chats (1 place)"),
+            "{}",
+            r.text
+        );
+        assert!(r.text.contains(&format!("where: {folder}")), "{}", r.text);
+        let r = call(
+            &s,
+            "search",
+            json!({"query": "pump-tool", "format": "json"}),
+        );
+        let v: Value = serde_json::from_str(&r.text).unwrap();
+        assert_eq!(
+            (&v["work_total"], &v["projects_total"]),
+            (&json!(1), &json!(1))
+        );
     }
 
     #[test]
@@ -1450,8 +1758,8 @@ mod project_tests {
             ov.text
         );
         // Tool counts per profile.
-        assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), 41);
-        assert_eq!(listed_tool_definitions(ToolProfile::ReadOnly).len(), 25);
-        assert_eq!(listed_tool_definitions(ToolProfile::Unattended).len(), 35);
+        assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), 42);
+        assert_eq!(listed_tool_definitions(ToolProfile::ReadOnly).len(), 26);
+        assert_eq!(listed_tool_definitions(ToolProfile::Unattended).len(), 36);
     }
 }

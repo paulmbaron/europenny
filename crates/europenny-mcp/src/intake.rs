@@ -1440,6 +1440,7 @@ mod tests {
             "profile_check",
             "bank_import",
             "bank_status",
+            "recent_work",
             "session_queue",
             "session_digest",
             "session_note",

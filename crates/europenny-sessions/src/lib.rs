@@ -17,16 +17,24 @@
 //! messages in `sessions/raw/`). No file of the person is
 //! written, and a transcript is only ever read. See docs/SESSIONS.md.
 
+mod agents;
 mod archive;
+mod client;
+mod commands;
 mod digest;
+mod disk;
 mod error;
 mod guide;
+mod kinds;
 mod names;
 mod note;
 mod notefile;
+mod packed;
+mod pointers;
 mod project;
 mod proof;
 mod queue;
+mod recent;
 mod record;
 mod setup;
 mod transcript;
@@ -35,9 +43,13 @@ mod update;
 pub use archive::{
     ARCHIVE_VERSION, ARCHIVED_FROM, Archive, ArchiveLine, ArchiveStep, ArchiveSweep,
     ArchivedMessage, CHAT_READ_BOUND, ChatArchive, ChatCache, ChatMessage, ForgetReport,
-    FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, archive_order, archive_path,
-    archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond, parse_archive,
-    plan_append, read_archive,
+    FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, Sums, archive_order,
+    archive_path, archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond,
+    parse_archive, plan_append, read_archive,
+};
+pub use client::{
+    CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,
+    parse_clients,
 };
 pub use digest::{
     DigestRequest, DigestTurn, MESSAGE_CHARS, PAGE_CHARS, REPLY_CHARS, SessionDigest,
@@ -50,11 +62,10 @@ pub use names::{
     session_id_problem, topic_problem, transcript_path_problem,
 };
 pub use note::{
-    AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
-    LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
-    NoteOutcome, QUESTION_FOLLOWS, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm,
-    decision_summary, draft_problems, list_decisions, list_decisions_cached, matter_topic,
-    note_session, read_records,
+    AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT, LogDraft,
+    MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, QUESTION_FOLLOWS,
+    ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary, draft_problems,
+    list_decisions, list_decisions_cached, matter_topic, note_session, read_records,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
@@ -76,12 +87,16 @@ pub use queue::{
     Beyond, Coverage, Left, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile,
     QueueView, REWRITTEN, RUN_ENV, ReadFrom, Registered, SESSIONS_DIR, SPOOL_BAD_DIR,
     SPOOL_TMP_PREFIX, Seen, SessionsConfig, Spool, SpoolMark, Stat, State, SweepReport,
-    after_learned, below_root, beyond_noted, boundary_for_new, content_boundary, coverage,
+    after_learned, below_root, beyond_noted, boundary_for_new, closed, content_boundary, coverage,
     entry_read_from, find_in_roots, gone_before_read, hide_before, in_reading_run, link_on_the_way,
-    mark, mark_start, newest, noted_part, now_text, parse_hook_input, partly_read, queue_view,
-    read_queue, read_spool, register, register_from_roots, sessions_config, settle_beyond,
-    spool_waiting, stamp_read_from, start_line, start_refusal, stat, stat_of, sweep, sweep_with,
-    tmp_is_young, visible,
+    mark, mark_start, newest, not_started, noted_part, now_text, parse_hook_input, partly_read,
+    queue_view, read_queue, read_spool, register, register_from_roots, sessions_config,
+    settle_beyond, spool_waiting, stamp_read_from, start_line, start_refusal, stat, stat_of, sweep,
+    sweep_with, tmp_is_young, visible,
+};
+pub use recent::{
+    ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Reach, RecentRequest, RecentWork, Skip,
+    WorkFile, WorkPlace, WorkTouch, archived_work, chat_work, normal_path, recent_work,
 };
 pub use record::{
     DECISIONS_FILE, Kind, Record, RecordState, current_topics, other_topics_line,
@@ -110,5 +125,9 @@ mod acceptance;
 mod archive_tests;
 #[cfg(test)]
 mod boundary_tests;
+#[cfg(test)]
+mod client_tests;
+#[cfg(test)]
+mod recent_tests;
 #[cfg(test)]
 mod replace_tests;

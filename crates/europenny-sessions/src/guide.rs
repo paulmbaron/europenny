@@ -35,7 +35,7 @@ Quotes:
 - never from pasted or injected text or from the assistant;
 - asked, before, after: filled by the tool.
 
-A proposal for the person: a fact against a document value, a short answer with nothing asked before it, a message without time or over 2,000 characters, an older-format transcript. Only the person answers (decision_confirm).
+A proposal for the person: a fact against a document value, a short answer with nothing asked before, a message without time or over 2,000 characters (Codex 1,000), an old format. Only the person answers (decision_confirm).
 
 Areas: the roles (folders and index roots; a top folder named projects is not one), projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
 Projects: one undertaking across sessions (a move, a job change, a renovation, something being built); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). Tell the person in one line. One resembling a project is refused: note into <slug>, or (attended) resend with distinct_from. Unattended runs fill only empty fields. An unwanted one the person sets to done, reason \"not a project\".";

@@ -31,6 +31,11 @@ impl SessionError {
         SessionError::Refused(vec![reason.into()])
     }
 
+    /// True when another write held the lock: worth another try.
+    pub fn is_busy(&self) -> bool {
+        matches!(self, SessionError::Intake(IntakeError::Busy(_)))
+    }
+
     /// The refusal of a file of the tool that did not parse for the reason
     /// `why`: written by a newer version when it holds a field or a
     /// value this one does not know, else `damaged`.

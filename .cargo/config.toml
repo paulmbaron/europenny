@@ -1,0 +1,5 @@
+# Development only: no test and no `cargo run` ever looks into the Codex
+# folder of whoever builds this. The folder named here does not exist, and
+# CODEX_HOME wins over ~/.codex.
+[env]
+CODEX_HOME = { value = "target/no-codex-home", relative = true, force = true }

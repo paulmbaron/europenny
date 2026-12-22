@@ -21,6 +21,7 @@ use europenny_facts::{FactBase, Level, Value};
 use europenny_intake::{IntakeConfig, JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
+use crate::client::Client;
 use crate::digest::{not_registered, read_or_archive};
 use crate::error::SessionError;
 use crate::names::{session_id_problem, topic_problem};
@@ -664,10 +665,6 @@ impl By {
     }
 }
 
-/// A typed message with more own characters than this yields proposals:
-/// a paste the client did not mark cannot be told from typing.
-pub const LONG_MESSAGE_CHARS: usize = 2_000;
-
 /// Why a quote whose next sentence is a question waits for the person.
 pub const QUESTION_FOLLOWS: &str = "a question follows it";
 
@@ -679,6 +676,7 @@ type Context = (Option<String>, Option<String>);
 /// pure decision on the message.
 fn quote_problem(
     m: &crate::transcript::TypedMessage,
+    client: Client,
     quote: &str,
     reasons: &mut Vec<String>,
 ) -> Result<Context, String> {
@@ -733,9 +731,10 @@ fn quote_problem(
         ));
     }
     let own = m.own_chars();
-    if own > LONG_MESSAGE_CHARS {
+    let most = client.plain_chars();
+    if own > most {
         reasons.push(format!(
-                    "message {position} has {own} characters of the person's words (more than {LONG_MESSAGE_CHARS}); a paste the client did not mark cannot be told from typing"
+                    "message {position} has {own} characters of the person's words (more than {most}); a paste the client did not mark cannot be told from typing"
                 ));
     }
     Ok(context)
@@ -763,6 +762,7 @@ pub fn matter_topic(slug: &str, topic: &str) -> String {
 /// decision a proposal. A pure decision on the message.
 pub(crate) fn statement_holds(
     m: Option<&crate::transcript::TypedMessage>,
+    client: Client,
     position: usize,
     quote: &str,
 ) -> Result<(), String> {
@@ -772,7 +772,7 @@ pub(crate) fn statement_holds(
         ));
     };
     let mut reasons = Vec::new();
-    quote_problem(m, quote, &mut reasons)?;
+    quote_problem(m, client, quote, &mut reasons)?;
     match reasons.is_empty() {
         true => Ok(()),
         false => Err(reasons.join("; ")),
@@ -797,7 +797,12 @@ pub(crate) fn check_statement(
         .cloned()
         .ok_or_else(|| format!("session {session} is not registered"))?;
     let (t, _, _, _) = read_or_archive(data, &entry, &[]).map_err(|e| e.to_string())?;
-    statement_holds(t.message(position), position, quote)
+    statement_holds(
+        t.message(position),
+        Client::of(&entry.transcript),
+        position,
+        quote,
+    )
 }
 
 /// The message a resolution quotes as this read has it, and what bears on
@@ -1355,9 +1360,24 @@ pub fn note_session(
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
-    // A running session no hook has reported yet is found by its id and
-    // registered (under the lock, which is let go again).
-    if queue_view(&data)?.find(&d.session).is_none() {
+    // The start of an id that names one session stands for it, as in the
+    // digest. A running session no hook has reported yet is found by its id
+    // and registered (under the lock, which is let go again).
+    let known = queue_view(&data)?
+        .find(&d.session)
+        .map(|e| e.session_id.clone());
+    let whole;
+    let d = match &known {
+        Some(id) if *id != d.session => {
+            whole = NoteDraft {
+                session: id.clone(),
+                ..d.clone()
+            };
+            &whole
+        }
+        _ => d,
+    };
+    if known.is_none() {
         register_from_roots(&data, &d.session, now)?
             .ok_or_else(|| not_registered(&d.session, true))?;
         if queue_view(&data)?.find(&d.session).is_none() {
@@ -1383,9 +1403,7 @@ pub fn note_session(
     let mut l = load_locked(&lock)?;
     let entry = match l.queue.entries.iter().find(|e| e.session_id == d.session) {
         Some(e) if e.state == State::Own => {
-            return Err(SessionError::refused(
-                "this is a reading run's own session; it is never noted",
-            ));
+            return Err(crate::digest::never_read(e));
         }
         Some(e) if e.state == State::Refused => {
             return Err(SessionError::refused(format!(
@@ -1398,6 +1416,7 @@ pub fn note_session(
         Some(e) => e.clone(),
         None => return Err(not_registered(&d.session, true)),
     };
+    let client = Client::of(&entry.transcript);
     let part = noted_part(&entry);
     let mut marks = vec![bound];
     marks.extend(part.as_ref().map(|(n, _)| *n));
@@ -1576,6 +1595,7 @@ pub fn note_session(
                         || (by == By::Full && in_the_way(r.position, None).is_none()))
                     && statement_holds(
                         t.message(r.position).filter(|m| m.end <= bound),
+                        client,
                         r.position,
                         &r.quote,
                     )
@@ -1592,6 +1612,7 @@ pub fn note_session(
         if let (Some(q), Some(pos)) = (&np.quote, np.position) {
             set.checked.quote = Some(statement_holds(
                 t.message(pos).filter(|m| m.end <= bound),
+                client,
                 pos,
                 q,
             ));
@@ -1758,7 +1779,7 @@ pub fn note_session(
                 r.position,
                 t.messages.len()
             )),
-            Some(m) => match quote_problem(m, &r.quote, &mut reasons) {
+            Some(m) => match quote_problem(m, client, &r.quote, &mut reasons) {
                 Ok(c) if later.is_none_or(|x| x.is_some()) => context = c,
                 Ok(_) => {}
                 Err(e) => problems.push(format!("{at}: {e}")),
@@ -2465,7 +2486,7 @@ pub fn list_decisions_cached(
     // Only what is listed is decided on.
     records.retain(|r| all || matches!(r.state, RecordState::Current | RecordState::Proposed));
     let mut records = records_for_view(data, records, cache);
-    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.all_roots().len());
     let coverage = queue_view(data)?.coverage(roots);
     // `general` first, then the areas in order.
     records.sort_by_key(|r| r.area != GENERAL_AREA);
@@ -2514,7 +2535,7 @@ pub fn decision_summary(data: &Path) -> Result<DecisionSummary, SessionError> {
         return Err(SessionError::DataNotFound(europenny_intake::shown(data)));
     }
     let records = read_records(data)?;
-    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.all_roots().len());
     let coverage = queue_view(data)?.coverage(roots);
     let mut by: BTreeMap<(bool, String), AreaSummary> = BTreeMap::new();
     for r in &records {
