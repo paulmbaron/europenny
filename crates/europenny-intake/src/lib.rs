@@ -10,6 +10,7 @@
 //! folder, and every refusal says what to do instead.
 
 mod config;
+mod correct;
 mod digest;
 mod draft;
 mod drop;

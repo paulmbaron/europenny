@@ -71,6 +71,8 @@ read: {extent: partial, parts: "pages 1-3 of 5", deadlines: not_checked}
 | `action` | no | What the person should do |
 | `done` | no | Boolean, default `false` |
 
+One deadline that several papers state is one line that names the others (`also in <sheet or file>`), on a sheet in force when there is one. The rule is conservative, because a deadline merged away is a deadline missed: same subject, same date, the same words in any order, and the same action or none on one side. Never merged: two entries of one paper, two papers that each stand for themselves (invoices, payslips, statements, settlements), a deadline without a subject. One function decides (`same_deadlines` in `crates/europenny-facts/src/due.rs`), where a list is shown or counted; the JSON lists each paper's own.
+
 ### Original
 | Field | Required | Meaning |
 |---|---|---|
@@ -81,15 +83,18 @@ An original is an inbox file, which is moved, or, with the person present, an im
 
 `europenny intake write` fills this list when it files the originals; a draft that already carries `originals` is refused. A filed original keeps its extension in lowercase, except that a `.md` original is filed as `.md.txt` (every `.md` in a sheets folder is read as a sheet) and a missing or unusual extension becomes `.bin`. A bad entry is a structure error. `europenny facts check` warns when a listed original is missing. Comparing the content with `sha256` reads every original, so it runs only with `europenny facts check --verify-originals`; a mismatch is the warning "original changed after filing".
 
-**The receipt.** `sheet_check` (and `europenny intake check`) ends with a receipt for the draft, the vault it is filed into and its originals in order: `r2-`, 8 hex digits of the SHA-256 of the draft, of the vault name and of each original, and 12 of one SHA-256 over all of them. `sheet_write` needs it, in every profile that offers it, and refuses under the write lock, right before filing, when the draft or any original no longer matches, naming which file changed and saying to read it again, or when it is written into another vault than the one checked; `europenny intake write` takes it as `--receipt`, or writes knowingly unchecked with `--unchecked`. The receipt proves that what is filed is what was checked. It does not prove that the session read the file it checked: a file replaced between the session reading it and `sheet_check` hashing it is filed as checked. That gap stays.
+**The receipt.** `sheet_check` (and `europenny intake check`) ends with a receipt for the draft, the vault it is filed into and its originals in order: `r2-`, 8 hex digits of the SHA-256 of the draft, of the vault name and of each original, and 12 of one SHA-256 over all of them. `sheet_write` needs it, in every profile that offers it, and refuses under the write lock, right before filing, when the draft or any original no longer matches, naming which file changed and saying to read it again, or when it is written into another vault than the one checked; `europenny intake write` takes it as `--receipt`, or writes knowingly unchecked with `--unchecked`. For a write that corrects a sheet the receipt holds the SHA-256 of that sheet instead of originals, so an edit made by hand after the check is not overwritten. The receipt proves that what is filed is what was checked. It does not prove that the session read the file it checked: a file replaced between the session reading it and `sheet_check` hashing it is filed as checked. That gap stays.
+
+### Correcting a sheet
+A sheet that is still `reviewed: false` is corrected by checking and writing it again: the whole sheet, the same `id` and `vault`, no originals and no `source` (or the same). The source and `originals` are carried over, the paper is not touched, the earlier version is kept as `_europenny/replaced/<id>-<hash>.md` and named in the run log, and the sheet counts as filed anew for the digest. `sheet_check` says beforehand that the write corrects and lists old and new of every field, fact and deadline that changes; the write says it again. The run log gets a line before the sheet is replaced, so the digest shows the change even when the run dies in between. Another subject is refused: that is another paper. Only in a chat with the person, not on the unattended or read-only server and not on the command line. A sheet that is or ever was reviewed, by the run log, is never overwritten, nor is one in a folder below the sheets folder: write a new one with `supersedes`.
 
 ## Integrity rules
 The check compares facts across all sheets that share a `subject`.
 
-1. **Conflict:** two sheets hold the same `key` (after reading aliases, see Vocabulary) with different values and neither sheet supersedes the other (directly or through a chain).
+1. **Conflict:** two sheets hold the same `key` (after reading aliases, see Vocabulary) with values that differ under rule 4 and neither sheet supersedes the other (directly or through a chain).
 2. **Level ranking:** `document` beats `user` beats `estimate`. A conflict between different levels is reported as resolved in favour of the higher level, as a warning. A conflict between equal levels is an error that needs a decision.
 3. **Supersession:** if sheet B lists sheet A in `supersedes`, B's value wins silently for every shared key.
-4. **Comparison:** numbers are compared exactly as decimals, built from the text in the file and never through floats; `512.4` equals `512.40`, and a quoted `"512.40"` equals the unquoted number. Strings are compared after trimming. Text with a leading zero, hex or exponent form, and everything under `refs`, stays text. Equal values with different units conflict; a unit on one side only is a warning.
+4. **Comparison:** see "Comparison" below. Numbers are decimals built from the text in the file, never floats; `512.4` equals `512.40`, and a quoted `"512.40"` equals the unquoted number. Text with a leading zero, hex or exponent form, and everything under `refs`, stays text. A unit on one side only is a warning.
 5. **Unknown values:** a fact whose value is the string `unknown` never conflicts.
 6. **Structure errors:** missing required field, `id` not matching the file name, `vault` not matching the folder, a `supersedes` entry that does not exist, a supersession loop, a duplicate `key` within a sheet, a duplicate YAML key at any level, content after the first YAML document, an empty value, an unquoted value that looks like a date but is not one, a missing or unknown `level`, an `estimate` without a `note`, an `originals` entry with an unsafe path or a malformed hash.
 7. **Unreviewed sheets** count in the check and are listed separately.
@@ -102,6 +107,23 @@ The check compares facts across all sheets that share a `subject`.
 
 Matching is forgiving where it is safe: `type`, `subject_type`, `status` and `level` are case-insensitive, `.md` in any case is accepted, and sub-folders of the sheets folder are read. `subject` and fact keys allow lowercase Unicode letters.
 
+## Comparison
+The test is what a good adviser would bother the person with. A difference that changes nothing they do is settled quietly and stays traceable; one that matters is a conflict. One function decides for the check, the card, the index and the search (`compare` in `crates/europenny-facts/src/compare.rs`).
+
+| Two values of one key | Result |
+|---|---|
+| Amounts of money in one currency, at most 0.02 apart (`ROUNDING`), both from 5.00 on | agree (rounding) |
+| The same amount, one side naming a period the other leaves out (`EUR/year` and `EUR`) | agree. A key with a cadence says the period itself: `monthly_rate` in `EUR` against `EUR/year` differs |
+| The same amount per month and per year, or in two currencies | differ |
+| Something paid once against something paid per period | differ |
+| Dates, counts, percentages, prices per unit (ct/kWh, EUR/km), amounts below 5.00, under any key | differ unless equal |
+| Identifiers, flags, classes (`steuerklasse`, `sf_klasse`) | differ unless equal; spaces and case never count |
+| Text of any other key, against text or a typed value | agree, and are said to read differently |
+
+Whether two texts mean the same is for the session to judge, so words are never a conflict and never silent: `sheet_check` lists them (`reads differently from <sheet>: ... - same meaning?`), the card shows the other text beside the value (`(also: "..." in <sheet>)`), and `subject` with `key` shows both texts.
+
+Two cents is what adding net, VAT and gross in another order gives; below 5.00 a cent can be a price per kilometre written in plain `EUR`. Of values that agree the newest sheet's is shown. The others are in the fact's `also` (JSON, `facts card`, and `subject` with `key`); the short card shows only other wording. Of several values a cent apart each, any two at the level of the shown one that differ by more than 0.02 make the fact disputed. When a paper names the period, the card shows that unit (`EUR/year`). The bank cross-check uses the same 0.02 (docs/MONEY.md).
+
 ## Vocabulary
 The vocabulary is a default, never a fence. It names the usual subject types, document types and fact keys so that two sheets of one subject use the same key for the same thing; anything outside it is allowed and never blocks a check or a write.
 
@@ -109,7 +131,7 @@ It comes from two packs built into europenny, `packs/core.toml` (types and gener
 
 Naming: English `lowercase_snake` keys, cadence first (`monthly_rate`, `yearly_cost`), `_net` and `_gross` suffixes where VAT matters, German names for German instruments.
 
-Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, `flag`, `identifier`), an optional `cadence` (`monthly`, `quarterly`, `yearly`, `one_off`; only for amounts that are paid, so a tax-year amount or a withheld tax has none), a `scope` (`subject`, the default, or `document`; see Integrity rule 13), a one-line `meaning`, the subject `types` it belongs to (none: every type, a generic key) and `aliases`. An alias belongs to the types of its key, so one word may mean different keys in different types: `monatsbeitrag` is `monthly_premium` for `insurance` and `monthly_fee` for `membership`.
+Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, `flag`, `identifier`, `class`: one of a fixed set, such as a tax class), an optional `cadence` (`monthly`, `quarterly`, `yearly`, `one_off`; only for amounts that are paid, so a tax-year amount or a withheld tax has none), a `scope` (`subject`, the default, or `document`; see Integrity rule 13), a one-line `meaning`, the subject `types` it belongs to (none: every type, a generic key) and `aliases`. An alias belongs to the types of its key, so one word may mean different keys in different types: `monatsbeitrag` is `monthly_premium` for `insurance` and `monthly_fee` for `membership`.
 
 **The alias rule.** An alias silently changes which facts are compared, so a wrong alias produces false conflicts and false overrides. An alias must mean exactly its key in every ordinary use within that subject type. It must not add anything the word itself does not carry: no cadence, no net or gross, no advance versus total, no component versus whole. A cadence may be implied only where German household usage is practically uniform (Leasingrate, Kaltmiete, Warmmiete, Abschlag and Grundgebuehr are monthly). So `beitrag`, `gehalt`, `salary` and `rate` are not aliases (a Beitrag is often yearly, a salary offer often quotes a year), `nebenkosten` is not `nebenkosten_vorauszahlung` (the advance, not the total), and `finanzrate` is `finance_rate_net`, the financing component of a lease rate, not `monthly_rate`. No single generic word is an alias of a fact key unless it is an established abbreviation used as a key in practice (`fin`, `malo`, `kest`, `hu`). When in doubt the alias is left out: an unknown key costs one information line, a wrong alias corrupts the comparison. A pack test enforces the single-word part. The same rule applies to aliases in `_europenny/vocab.toml`.
 
@@ -121,7 +143,7 @@ Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, 
 
 | Finding | Severity | When |
 |---|---|---|
-| `alias` | warning | A fact uses an alias: "`leasingrate` is read as `monthly_rate`; write `monthly_rate`". Also when one sheet gives a key under two names with the same value; with different values that is a `conflict` error |
+| `alias` | warning, only in the check of a new draft | A fact uses an alias: "`leasingrate` is read as `monthly_rate`; write `monthly_rate`". Also when one sheet gives a key under two names with the same value; with different values that is a `conflict` error |
 | `kind_mismatch` | warning | A `money` key with a number but no currency unit (`EUR`, `ct`, `EUR/kWh`), or with a date or true/false; a `date` key whose value is not a date. `none`, `n/a`, `open`, `unbefristet`, `unknown` and an empty value pass for a date key (an open-ended contract has no end date); text such as `none` passes for a money key |
 | `subject_type` | warning | Sheets of one subject give different standard subject types (or, with no standard type, different freeform ones). With freeform types only, it says that no type-specific aliases are applied, only the generic keys |
 | `unknown_key` | info | Once per sheet: the keys outside the vocabulary, each with the nearest standard keys |
@@ -152,7 +174,7 @@ An entry for an existing name replaces only the fields it gives; its aliases are
 - `subjects` and `deadlines`: 1 when no sheets were found, 2 when sheets were found but none could be read.
 
 ## Subject card
-The card names the subject type when one is given. For each key (the vocabulary key when the fact uses an alias, with `written_as` naming the alias) the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values. Each fact carries its `scope`; a document-scoped key shows the newest document's value, flagged `latest of N documents` in text, with the older values under `earlier` in JSON only. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
+The card names the subject type when one is given. For each key (the vocabulary key when the fact uses an alias, with `written_as` naming the alias) the card shows the winning fact with value, unit, level, source sheet, document date, the sheet's review state and status, and its note. A fact with an unresolved equal-level conflict carries `disputed` and the competing values; values that agree but read differently are under `also`. Each fact carries its `scope`; a document-scoped key shows the newest document's value, flagged `latest of N documents` in text, with the older values under `earlier` in JSON only. The card also lists the subject's `refs`, open deadlines, sheets and load issues. In JSON, numbers are decimal strings with a kind tag (`number`, `text`, `date`, `bool`).
 
 ## Index entry
 An index entry describes one file or folder of the data folder that is not a fact sheet; why and how it is used is in `docs/INDEX.md`. It is one markdown file with YAML frontmatter, read with the same YAML reader as a sheet: `_europenny/index/<path>.md` for a file (`auto/CAR-LEDGER.md` gives `_europenny/index/auto/CAR-LEDGER.md.md`), `_europenny/index/<folder>/_folder.md` for a folder. The location decides which path an entry describes; a `path` field that names another file is an error, one that differs from the location only in case a warning (a folder renamed in case; writing the entry again updates it). A file named `_folder` cannot have an entry.

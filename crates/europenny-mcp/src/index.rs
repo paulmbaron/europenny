@@ -100,6 +100,11 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
             }
         }
     };
+    // An entry whose file has been filed gives way to its sheet.
+    let index = match ctx.facts() {
+        Ok(fb) => index.with_filed(&fb),
+        Err(_) => index,
+    };
     IndexView {
         index,
         checker,
@@ -261,8 +266,8 @@ pub(crate) fn index_dues(view: &IndexView, as_of: NaiveDate, within_days: i64) -
 }
 
 /// One line of an entry deadline: `<date> <timing> [<subject>] <what>`, the
-/// action when `full`, and `(indexed: <file>, stale)`.
-pub(crate) fn due_line(d: &MarkedDue, full: bool) -> String {
+/// action when `full`, and `(indexed: <file>, stale; also in <place>)`.
+pub(crate) fn due_line(d: &MarkedDue, also_in: &[String], full: bool) -> String {
     let e = &d.due;
     let mut s = format!(
         "{} {} [{}] {}",
@@ -279,7 +284,8 @@ pub(crate) fn due_line(d: &MarkedDue, full: bool) -> String {
     } else {
         format!(", {}", d.mark.as_str())
     };
-    let _ = write!(s, " (indexed: {}{mark})", e.file);
+    let also = crate::tools::also_text(if full { also_in } else { &[] });
+    let _ = write!(s, " (indexed: {}{mark}{also})", e.file);
     one_line(&s)
 }
 

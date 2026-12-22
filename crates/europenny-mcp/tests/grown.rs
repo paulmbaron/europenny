@@ -79,14 +79,18 @@ fn outputs_stay_identical() {
     // as not read, gone entries are not looked at, an unknown subject is no
     // such subject; publishing: the fixture amounts were invented anew; round 4
     // of the plugin: a fact line names the values earlier sheets on its
-    // chain stated, each with its sheet, `(before: ...)`); a change here
+    // chain stated, each with its sheet, `(before: ...)`; quiet: rounding and
+    // wording are no conflict, one deadline is one line, a full card names
+    // the facts it leaves out; quiet review: the scope line of a card counts
+    // sources, the first facts have their room on a full card; no alias
+    // note on filed sheets); a change here
     // means an output changed.
     assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
     assert_eq!(gr, GROWN_DIGEST, "grown folder");
 }
 
-const FIXTURES_DIGEST: &str = "992b944145280b7c105638b5493b36653b74276dcc84ed94f3be8e44e5940dbe";
-const GROWN_DIGEST: &str = "f97f02fb10e8e010b33b56f7120a3cd6f8d64fc359df2fb026e4e5eed7dca506";
+const FIXTURES_DIGEST: &str = "acdc44cc8277d89f27bb80d84cb1465a336060a63595b0f71617b36d0c58b024";
+const GROWN_DIGEST: &str = "affcbea201eabe7c9d396e8593f30849e1df1d378946c618b42a0da293ab2100";
 
 fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {
     let start = Instant::now();

@@ -5,7 +5,7 @@
 //!
 //! An index hit (`index <path> [subjects]: snippet`) whose best line is a
 //! fact reads it against the subject's checked card: `(same value as
-//! <sheet>)`, or `(differs from the checked <value> in <sheet>)`, which is
+//! <sheet>)`, `(other words than in <sheet>)` or `(differs from the checked <value> in <sheet>)`, which is
 //! not current. A stale, gone or out-of-scope entry says so and is not
 //! current. On a full tie index hits rank after sheets and payees.
 //!
@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, HashMap};
 use europenny_bank::Transaction;
 use europenny_facts::{
     CardFact, Entry, EntryMark, FactBase, FindingKind, IndexBase, Sheet, Status, SubjectCard,
-    values_agree,
+    compare,
 };
 use serde::Serialize;
 
@@ -592,6 +592,7 @@ impl CheckedValues<'_> {
 fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> Vec<Line> {
     let fresh = mark == EntryMark::Current;
     let mut lines = Vec::new();
+    let vocab = checked.fb.vocabulary();
     for f in &e.facts {
         let fact = &f.fact;
         let unit = fact
@@ -608,23 +609,26 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
         let mut current = fresh;
         let tag = match f.subject.as_deref().and_then(|s| checked.get(s, &fact.key)) {
             Some(c) if fact.value.is_unknown() || c.value.is_unknown() => String::new(),
-            Some(c)
-                if values_agree(
+            Some(c) => {
+                let how = compare(
+                    vocab.key(&c.key),
                     &fact.value,
                     fact.unit.as_deref(),
                     &c.value,
                     c.unit.as_deref(),
-                ) =>
-            {
-                format!(" (same value as {})", c.sheet)
-            }
-            Some(c) => {
-                current = false;
-                format!(
-                    " (differs from the checked {} in {})",
-                    value_with_unit(&c.value, c.unit.as_deref()),
-                    c.sheet
-                )
+                );
+                if how.same_value() {
+                    format!(" (same value as {})", c.sheet)
+                } else if how.agrees() {
+                    format!(" (other words than in {})", c.sheet)
+                } else {
+                    current = false;
+                    format!(
+                        " (differs from the checked {} in {})",
+                        value_with_unit(&c.value, c.unit.as_deref()),
+                        c.sheet
+                    )
+                }
             }
             None => String::new(),
         };
@@ -1811,7 +1815,7 @@ mod tests {
         let mark = |_: &Entry| EntryMark::Unchecked(europenny_facts::Unchecked::BehindLink);
         let hit = entry_hit(&e, &mark, &mut checked, &query_words("monthly_rate")).unwrap();
         assert!(
-            hit.snippet.contains("(differs from the checked ")
+            hit.snippet.contains("(other words than in ")
                 && hit.snippet.ends_with(") [unchecked (behind a link)]"),
             "{}",
             hit.snippet

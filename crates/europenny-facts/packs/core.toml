@@ -13,7 +13,7 @@
 # information line, a wrong alias silently corrupts the comparison.
 #
 # A key entry: kind (money, date, duration, count, percent, text, flag,
-# identifier), optional cadence (monthly, quarterly, yearly, one_off; only for
+# identifier, class), optional cadence (monthly, quarterly, yearly, one_off; only for
 # amounts that recur or happen once as payments), meaning (one short line),
 # optional types (the subject types it belongs to; none means every type) and
 # aliases (other names read as this key). Keys and aliases are lowercase_snake.
@@ -52,7 +52,7 @@ letter = { meaning = "Any other letter or mail", aliases = ["mail", "email", "co
 [keys]
 # Generic: every subject type.
 start_date = { kind = "date", meaning = "First day the contract or service runs", aliases = ["begin_date", "contract_start"] }
-end_date = { kind = "date", meaning = "Last day the contract runs as agreed", aliases = ["contract_end", "expiry_date"] }
+end_date = { kind = "date", meaning = "Last day the contract runs as agreed", aliases = ["contract_end", "expiry_date", "lease_end", "lease_end_date"] }
 signing_date = { kind = "date", meaning = "Day the contract was signed or concluded", aliases = ["signed_on", "concluded_on"] }
 effective_date = { kind = "date", scope = "document", meaning = "Day a change on this document takes effect", aliases = ["valid_from", "effective_from"] }
 price_change_date = { kind = "date", scope = "document", meaning = "Day a new price or fee applies", aliases = ["price_change_from", "fee_change_from", "new_price_from"] }
@@ -102,7 +102,7 @@ maintenance_rate_net = { kind = "money", cadence = "monthly", types = ["lease"],
 rate_insurance = { kind = "money", cadence = "monthly", types = ["lease"], meaning = "Lease rate insurance per month" }
 residual_value = { kind = "money", cadence = "one_off", types = ["lease"], meaning = "Agreed value of the vehicle at the end", aliases = ["calculated_residual_value"] }
 mileage_per_year = { kind = "count", cadence = "yearly", types = ["lease", "vehicle", "insurance"], meaning = "Kilometres per year, unit km", aliases = ["annual_mileage", "yearly_mileage", "km_per_year"] }
-excess_km_charge = { kind = "money", types = ["lease"], meaning = "Price per kilometre above the allowance", aliases = ["excess_mileage_charge", "extra_km_rate"] }
+excess_km_charge = { kind = "money", types = ["lease"], meaning = "Price per kilometre above the allowance", aliases = ["excess_mileage_charge", "extra_km_rate", "extra_km_fee", "excess_km_fee", "fee_per_extra_km"] }
 under_km_credit = { kind = "money", types = ["lease"], meaning = "Credit per kilometre below the allowance", aliases = ["unused_km_credit", "low_mileage_credit"] }
 km_tolerance = { kind = "count", types = ["lease"], meaning = "Kilometres free of charge around the allowance", aliases = ["mileage_tolerance"] }
 transfer_fee = { kind = "money", cadence = "one_off", types = ["lease", "vehicle"], meaning = "Cost of delivering the vehicle", aliases = ["delivery_fee", "delivery_cost"] }
@@ -205,7 +205,7 @@ effective_rate = { kind = "percent", types = ["loan"], meaning = "Effective annu
 remaining_balance = { kind = "money", scope = "document", cadence = "one_off", types = ["loan"], meaning = "Debt left on the document date", aliases = ["outstanding_balance", "remaining_debt"] }
 final_instalment = { kind = "money", cadence = "one_off", types = ["loan"], meaning = "Final (balloon) instalment", aliases = ["balloon_payment"] }
 fixed_rate_until = { kind = "date", types = ["loan"], meaning = "End of the fixed interest period", aliases = ["rate_fixed_until", "fixed_interest_until"] }
-first_instalment_date = { kind = "date", types = ["loan"], meaning = "Day of the first instalment", aliases = ["first_payment_date"] }
+first_instalment_date = { kind = "date", types = ["lease", "loan"], meaning = "Day of the first instalment", aliases = ["first_payment_date", "first_debit_date"] }
 last_instalment_date = { kind = "date", types = ["loan"], meaning = "Day of the last instalment", aliases = ["last_payment_date"] }
 initial_repayment_rate = { kind = "percent", types = ["loan"], meaning = "Initial repayment per year, in percent", aliases = ["initial_repayment_percent"] }
 

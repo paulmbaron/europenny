@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use chrono::{DateTime, NaiveDate, Utc};
 use serde::Serialize;
@@ -144,6 +145,10 @@ pub struct Entry {
     pub entry_path: String,
     /// The most severe finding of this entry while loading, if any.
     pub issue: Option<Severity>,
+    /// The sheet that holds this file as its original; derived when reading
+    /// ([`IndexBase::with_filed`]), never written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filed_as: Option<String>,
 }
 
 impl Entry {
@@ -529,6 +534,7 @@ fn parse_inner(
     }
 
     Some(Entry {
+        filed_as: None,
         path,
         kind,
         title,
@@ -1042,6 +1048,96 @@ impl IndexBase {
             }
             self.by_path.insert(e.path.clone(), self.entries.len());
             self.entries.push(e);
+        }
+    }
+
+    /// The index as answers read it: what an entry whose file (by SHA-256)
+    /// is an original of a sheet repeats of that sheet is left out. Only of
+    /// a sheet that records it was read in full (its deadlines: read for
+    /// deadlines), only for the sheet's own subject, and never what the
+    /// sheet lacks: a fact it does not give or gives otherwise, a deadline
+    /// it does not state in the same words. The entry stays, with its subjects and
+    /// `filed_as`. No file is changed.
+    pub fn with_filed(self: Arc<Self>, fb: &crate::FactBase) -> Arc<Self> {
+        let mut sheets: BTreeMap<&str, Vec<&crate::Sheet>> = BTreeMap::new();
+        for s in fb.sheets() {
+            if s.coverage().extent == Some(crate::Extent::Full) {
+                for o in &s.originals {
+                    sheets.entry(o.sha256.as_str()).or_default().push(s);
+                }
+            }
+        }
+        let filed: Vec<(usize, &Vec<&crate::Sheet>)> = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| !e.is_folder())
+            .filter_map(|(i, e)| Some((i, sheets.get(e.sha256.as_deref()?)?)))
+            .collect();
+        if filed.is_empty() {
+            return self;
+        }
+        let mut base = Self::clone(&self);
+        for (i, held) in filed {
+            for sheet in held {
+                base.leave_to(i, sheet, fb);
+            }
+        }
+        Arc::new(base)
+    }
+
+    /// Leave out of entry `i` what `sheet`, which holds its file, gives.
+    fn leave_to(&mut self, i: usize, sheet: &crate::Sheet, fb: &crate::FactBase) {
+        let e = &mut self.entries[i];
+        let own = Some(sheet.subject.as_str());
+        let vocab = fb.vocabulary();
+        let key = |k: &str| fb.canonical_key(&sheet.subject, k);
+        let before = (e.facts.len(), e.deadlines.len());
+        let subjects: Vec<String> = e.all_subjects().into_iter().map(str::to_string).collect();
+        e.facts.retain(|x| {
+            let k = key(&x.fact.key);
+            let gives = |f: &&crate::Fact| {
+                key(&f.key) == k
+                    && crate::compare(
+                        vocab.key(&k),
+                        &f.value,
+                        f.unit.as_deref(),
+                        &x.fact.value,
+                        x.fact.unit.as_deref(),
+                    )
+                    .same_value()
+            };
+            x.subject.as_deref() != own || !sheet.facts.iter().any(|f| gives(&f))
+        });
+        if sheet.coverage().deadlines == Some(crate::DeadlineCheck::Checked) {
+            // One paper read twice: per document or not decides nothing.
+            fn matter<'a>(
+                d: &'a Deadline,
+                own: Option<&'a str>,
+                place: &'a str,
+            ) -> crate::Matter<'a> {
+                crate::Matter {
+                    date: d.date,
+                    subject: own,
+                    what: &d.what,
+                    action: d.action.as_deref(),
+                    place,
+                    per_document: false,
+                }
+            }
+            e.deadlines.retain(|x| {
+                let mine = matter(&x.deadline, own, "entry");
+                let given = |d| crate::due::same(&matter(d, own, "sheet"), &mine);
+                x.subject.as_deref() != own || !sheet.deadlines.iter().any(given)
+            });
+        }
+        if (e.facts.len(), e.deadlines.len()) != before {
+            e.subjects = subjects;
+            e.filed_as = Some(sheet.id.clone());
+            let read_for = sheet.coverage().deadlines == Some(crate::DeadlineCheck::Checked);
+            if read_for && e.deadlines.is_empty() {
+                self.deadline_risks.retain(|r| r.sheet != e.path);
+            }
         }
     }
 

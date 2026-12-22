@@ -374,6 +374,12 @@ fn one_entry(
     if let Some(d) = e.doc_date {
         let _ = writeln!(s, "date: {d}");
     }
+    if let Some(sheet) = &e.filed_as {
+        let _ = writeln!(
+            s,
+            "filed as sheet {sheet}: what the sheet gives is read from there, the entry shows what is left"
+        );
+    }
     let subjects: Vec<&str> = e.all_subjects().into_iter().collect();
     if !subjects.is_empty() {
         let _ = writeln!(s, "subjects: {}", subjects.join(", "));

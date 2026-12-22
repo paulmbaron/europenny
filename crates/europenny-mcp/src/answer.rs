@@ -37,6 +37,8 @@ pub(crate) enum Answer {
     NoSuchArea,
     /// No sheet and no index entry names the subject asked for.
     NoSuchSubject,
+    /// The subject has no fact of the name asked for, but close ones.
+    NoSuchKey,
 }
 
 impl Answer {
@@ -50,6 +52,7 @@ impl Answer {
             Answer::Unknown => "unknown (stored as unknown: looked at, could not tell)",
             Answer::NoSuchArea => "no such area (not a folder of the data folder)",
             Answer::NoSuchSubject => "no such subject (no sheet and no index entry names it)",
+            Answer::NoSuchKey => "no fact of that name; close ones on file",
         }
     }
 }
@@ -61,8 +64,8 @@ impl Answer {
 /// the tool cannot vouch for (`uncovered`: files not indexed, stale or
 /// gone, not observable, an index or a coverage walk that could not be
 /// read; [`crate::index::not_looked_at`]) is `not covered`; else `not
-/// found`. `no such area` and `no such subject` come before all four: they
-/// are no statement about coverage.
+/// found`. `no such area`, `no such subject` and `no fact of that name`
+/// come before all four: they are no statement about coverage.
 pub(crate) fn empty_answer(
     no_data: bool,
     unknown: bool,
@@ -155,6 +158,10 @@ impl Behind {
     /// `folder_files`, from the coverage walk).
     pub(crate) fn add_entry(&mut self, e: &Entry, deadlines: bool, folder_files_counted: bool) {
         self.entries += 1;
+        if e.filed_as.is_some() {
+            // The sheet that holds the file says how much was read.
+            return;
+        }
         let c = e.coverage();
         let name = named(&e.path, c.parts.as_deref());
         if e.is_folder() {
@@ -409,7 +416,7 @@ impl ScopeLine<'_> {
     }
 
     /// The same line with counts only, no source names: for a page with a
-    /// length budget (the digest).
+    /// length budget (the digest, a card).
     pub(crate) fn render_counts(&self) -> String {
         self.render_with(false)
     }

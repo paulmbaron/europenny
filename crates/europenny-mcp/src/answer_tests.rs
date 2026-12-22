@@ -270,7 +270,7 @@ fn an_old_sheet_read_in_part_answers_not_read() {
         json!({"subject": "miete-beispiel", "key": "deposit"}),
     );
     assert!(text.starts_with("deposit: not read"), "{text}");
-    assert!(text.contains("monthly_rent = 900.00 EUR"), "{text}");
+    assert!(text.contains("keys on file: monthly_rent\n"), "{text}");
     let text = call(&e, "search", json!({"query": "kaution"}));
     assert!(
         text.starts_with("0 hits for \"kaution\": not read"),

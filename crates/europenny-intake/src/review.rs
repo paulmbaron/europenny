@@ -804,7 +804,7 @@ mod tests {
         assert_eq!(out.exit_code(), 1);
         assert!(
             out.render_text()
-                .contains("monthly_rate: disagrees with 512.41"),
+                .contains("monthly_rate: disagrees with 498.00"),
             "{}",
             out.render_text()
         );
