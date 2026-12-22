@@ -1123,9 +1123,11 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
         if !unseen.is_empty() {
             let _ = writeln!(s, "Not looked at: {} (index_todo).", unseen.join("; "));
         }
-        let quiet = europenny_sessions::coverage(&ctx.settings.data_dir)
-            .is_ok_and(|c| c.registered + c.waiting + c.roots == 0);
-        if quiet {
+        let cov = europenny_sessions::coverage(&ctx.settings.data_dir).unwrap_or_default();
+        for l in &cov.notes {
+            let _ = writeln!(s, "{}", short(l, LONG_LINE));
+        }
+        if cov.registered + cov.waiting + cov.roots == 0 {
             s.push_str("No chat is registered, so decisions from chats are not being collected.\n");
         }
         s.push_str("The person can give this chat a paper (intake_guide) or a CSV export from their bank (statement_guide).\n");

@@ -11,7 +11,7 @@ use rmcp::model::{
     InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
     ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
@@ -28,6 +28,14 @@ pub struct EuropennyServer {
     settings: Arc<Settings>,
     cache: Arc<BankCache>,
     run: Arc<ServerRun>,
+    /// Called once a client without europenny's hooks is connected.
+    connected: fn(&Settings),
+}
+
+/// True for the client whose hooks sweep and tell the brief. A decision on
+/// the name the client gives.
+fn has_hooks(client: &str) -> bool {
+    client.starts_with("claude-code")
 }
 
 impl EuropennyServer {
@@ -37,7 +45,15 @@ impl EuropennyServer {
             settings: Arc::new(settings),
             cache: Arc::new(BankCache::new()),
             run: Arc::new(ServerRun::new()),
+            connected: |_| {},
         }
+    }
+
+    /// `f` runs, on the server's own thread, once a client without
+    /// europenny's hooks is connected: it returns at once.
+    pub fn on_connected(mut self, f: fn(&Settings)) -> Self {
+        self.connected = f;
+        self
     }
 
     /// All tools in rmcp's model, with read-only, destructive and
@@ -75,29 +91,19 @@ impl EuropennyServer {
 }
 
 impl EuropennyServer {
-    /// What a chat of a client without europenny's start hook is told when
-    /// it connects: once that its chats are copied now, and the start brief
-    /// the last sweep stored (at most [`crate::brief::BRIEF_CHARS`]).
-    /// Nothing for Claude Code, whose hook says it, and only in the full
-    /// profile: the note that the person is to be told is used up here.
-    fn start_words(&self, client: &str) -> Option<String> {
+    /// The start brief the last sweep stored (at most
+    /// [`crate::brief::BRIEF_CHARS`]), for a client without europenny's start
+    /// hook, in the full profile.
+    fn start_brief(&self, client: &str) -> Option<String> {
         if self.settings.profile != ToolProfile::Full
-            || client.starts_with("claude-code")
+            || has_hooks(client)
             || europenny_sessions::in_reading_run()
         {
             return None;
         }
-        let data = &self.settings.data_dir;
-        let mut parts = Vec::new();
-        parts.extend(
-            europenny_sessions::tell_client_once(data)
-                .map(|t| format!("Tell the person this in your first answer: {t}")),
-        );
-        parts.extend(crate::brief::read_stored_brief(data).map(|b| {
-            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-            crate::brief::stored_brief_text(&b, &now, None)
-        }));
-        (!parts.is_empty()).then(|| parts.join("\n"))
+        let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Some(crate::brief::stored_brief_text(&b, &now, None))
     }
 }
 
@@ -148,7 +154,7 @@ impl ServerHandler for EuropennyServer {
     }
 
     /// The answer to a client that connects; one that has no start hook gets
-    /// the start brief in it ([`EuropennyServer::start_words`]).
+    /// the start brief in it.
     async fn initialize(
         &self,
         request: InitializeRequestParams,
@@ -156,10 +162,17 @@ impl ServerHandler for EuropennyServer {
     ) -> Result<InitializeResult, ErrorData> {
         context.peer.set_peer_info(request.clone());
         let mut info = self.negotiate_initialize(&request)?;
-        if let Some(w) = self.start_words(&request.client_info.name) {
-            info.instructions = Some(format!("{INSTRUCTIONS}\n\n{w}"));
+        if let Some(b) = self.start_brief(&request.client_info.name) {
+            info.instructions = Some(format!("{INSTRUCTIONS}\n\n{b}"));
         }
         Ok(info)
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        let named = context.peer.peer_info();
+        if named.is_some_and(|p| !has_hooks(&p.client_info.name)) {
+            (self.connected)(&self.settings);
+        }
     }
 
     async fn list_tools(
@@ -194,13 +207,15 @@ impl ServerHandler for EuropennyServer {
 /// Serve MCP over stdin and stdout until the client closes the connection.
 /// Only protocol messages go to stdout. A missing data folder does not stop
 /// the server: every tool reports it, so the session can tell the person.
-pub fn serve_stdio(settings: Settings) -> Result<(), McpError> {
+/// `connected`: see [`EuropennyServer::on_connected`].
+pub fn serve_stdio(settings: Settings, connected: fn(&Settings)) -> Result<(), McpError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(McpError::Runtime)?;
     runtime.block_on(async move {
         let service = EuropennyServer::new(settings)
+            .on_connected(connected)
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|e| McpError::Session(e.to_string()))?;

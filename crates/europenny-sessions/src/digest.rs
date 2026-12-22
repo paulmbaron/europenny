@@ -219,6 +219,9 @@ pub fn session_digest(
     req: DigestRequest,
 ) -> Result<SessionDigest, SessionError> {
     let view = queue_view(data_dir)?;
+    if let Some(why) = view.closed_why(session) {
+        return Err(SessionError::refused(why));
+    }
     let found;
     let e = match view.find(session) {
         Some(e) => e,
@@ -308,6 +311,12 @@ pub fn session_digest(
             "user messages the person did not type, as far as {} says what started them: {}; they are not shown and cannot be quoted",
             Client::of(&e.transcript).label(),
             by.join(", ")
+        ));
+    }
+    if t.stats.taken_back > 0 {
+        notes.push(format!(
+            "{} messages were taken back by the person (the chat was set back before them): their words are not shown and cannot be quoted",
+            t.stats.taken_back
         ));
     }
     if t.stats.foreign_session > 0 {
@@ -449,8 +458,8 @@ pub fn session_digest(
 
 /// The refusal for a session that is not a chat of the person.
 pub(crate) fn never_read(e: &QueueEntry) -> SessionError {
-    SessionError::refused(match (Client::of(&e.transcript), &e.reason) {
-        (Client::Codex, Some(r)) => format!("this session is never read or noted: {r}"),
+    SessionError::refused(match (Client::of(&e.transcript).has_hooks(), &e.reason) {
+        (false, Some(r)) => format!("this session is never read or noted: {r}"),
         _ => "this is a reading run's own session; it is never read or noted".to_string(),
     })
 }
@@ -501,10 +510,11 @@ pub(crate) fn read_or_archive(
     // read at all (fail closed). A stamped entry needs no configuration.
     let cfg = crate::queue::sessions_config(data).map_err(|err| err.to_string());
     let cfg = cfg.as_ref().map_err(String::as_str);
+    if let Some(why) = crate::queue::closed(cfg, &e.transcript) {
+        return Err(SessionError::refused(why));
+    }
     crate::queue::entry_read_from(e, cfg).map_err(SessionError::refused)?;
-    let client = Client::of(&e.transcript);
-    let left_out = cfg.is_ok_and(|c| c.left_out(client));
-    let (mut t, st, from) = read_whole_or_archive(data, e, marks, left_out)?;
+    let (mut t, st, from) = read_whole_or_archive(data, e, marks)?;
     let (left, since) = crate::queue::hide_entry(e, cfg, &mut t).map_err(SessionError::refused)?;
     let hidden = Hidden {
         count: left.before,
@@ -514,14 +524,11 @@ pub(crate) fn read_or_archive(
     Ok((t, st, from, hidden))
 }
 
-/// [`read_or_archive`] before the boundary is applied. The transcript of a
-/// client the person leaves out is not opened: only what was copied before
-/// answers.
+/// [`read_or_archive`] before the boundary is applied.
 fn read_whole_or_archive(
     data: &Path,
     e: &QueueEntry,
     marks: &[u64],
-    left_out: bool,
 ) -> Result<
     (
         Transcript,
@@ -530,18 +537,7 @@ fn read_whole_or_archive(
     ),
     SessionError,
 > {
-    let read = if left_out {
-        Err(SessionError::Unreadable {
-            session: e.session_id.clone(),
-            reason: format!(
-                "[sessions] leave_out names {}",
-                Client::of(&e.transcript).as_str()
-            ),
-        })
-    } else {
-        read_queued_at(&e.session_id, &e.transcript, marks)
-    };
-    match read {
+    match read_queued_at(&e.session_id, &e.transcript, marks) {
         Ok((mut t, st)) => {
             let path = Path::new(&e.transcript);
             crate::agents::add_agents(

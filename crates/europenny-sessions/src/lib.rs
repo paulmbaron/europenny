@@ -61,11 +61,10 @@ pub use names::{
     session_id_problem, topic_problem, transcript_path_problem,
 };
 pub use note::{
-    AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT,
-    LONG_MESSAGE_CHARS, LogDraft, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft,
-    NoteOutcome, QUESTION_FOLLOWS, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm,
-    decision_summary, draft_problems, list_decisions, list_decisions_cached, matter_topic,
-    note_session, read_records,
+    AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT, LogDraft,
+    MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, QUESTION_FOLLOWS,
+    ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary, draft_problems,
+    list_decisions, list_decisions_cached, matter_topic, note_session, read_records,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
@@ -84,15 +83,15 @@ pub use proof::{
     ContextReport, MESSAGE_GONE, Undecided, ViewCache, WITHHELD, old_context, records_for_view,
 };
 pub use queue::{
-    Beyond, Coverage, Left, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE, QueueEntry, QueueFile,
-    QueueView, REWRITTEN, RUN_ENV, ReadFrom, Registered, SESSIONS_DIR, SPOOL_BAD_DIR,
-    SPOOL_TMP_PREFIX, Seen, SessionsConfig, Spool, SpoolMark, Stat, State, SweepReport,
-    after_learned, below_root, beyond_noted, boundary_for_new, content_boundary, coverage,
-    entry_read_from, find_in_roots, gone_before_read, hide_before, in_reading_run, link_on_the_way,
-    mark, mark_start, newest, not_started, noted_part, now_text, parse_hook_input, partly_read,
-    queue_view, read_queue, read_spool, register, register_from_roots, sessions_config,
-    settle_beyond, spool_waiting, stamp_read_from, start_line, start_refusal, stat, stat_of, sweep,
-    sweep_with, tmp_is_young, visible,
+    Beyond, Coverage, LAST_SWEEP_FILE, LastSweep, Left, MAX_HOOK_INPUT, MarkStart, QUEUE_FILE,
+    QueueEntry, QueueFile, QueueView, REWRITTEN, RUN_ENV, ReadFrom, Registered, SESSIONS_DIR,
+    SPOOL_BAD_DIR, SPOOL_TMP_PREFIX, Seen, SessionsConfig, Spool, SpoolMark, Stat, State,
+    SweepReport, after_learned, below_root, beyond_noted, boundary_for_new, closed,
+    content_boundary, coverage, entry_read_from, find_in_roots, gone_before_read, hide_before,
+    in_reading_run, last_sweep, link_on_the_way, mark, mark_start, newest, not_started, noted_part,
+    now_text, parse_hook_input, partly_read, queue_view, read_queue, read_spool, register,
+    register_from_roots, sessions_config, settle_beyond, spool_waiting, stamp_read_from,
+    start_line, start_refusal, stat, stat_of, sweep, sweep_with, tmp_is_young, visible,
 };
 pub use recent::{
     ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Reach, RecentRequest, RecentWork, Skip,
@@ -105,9 +104,9 @@ pub use record::{
 };
 pub use setup::{
     HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
-    TELL_CLIENT_FILE, TELL_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir,
-    learn_from_hook, learned_roots, next_learned_roots, parse_learned_roots, person_line,
-    read_learned_roots, root_of_transcript, salvage_roots, set_aside_name, tell_client_once,
+    TELL_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook,
+    learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
+    root_of_transcript, salvage_roots, set_aside_name,
 };
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,

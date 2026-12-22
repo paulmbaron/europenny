@@ -51,7 +51,7 @@ pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> Strin
     );
     if copies {
         s.push_str(
-            "\nWhat you type in Claude Code chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
+            "\nWhat you type in Claude Code and Codex chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
         );
     }
     s
@@ -74,47 +74,6 @@ pub(crate) fn tell_person_once(data_dir: &Path, made: bool, copies: bool) -> Opt
         &names.inbox,
         made,
         copies,
-    ))
-}
-
-/// There from when a sweep first found a client without hooks until the
-/// person was told; relative to the data folder.
-pub const TELL_CLIENT_FILE: &str = "_europenny/sessions/tell-codex";
-
-/// Leave the note that the person is to be told of a client found. Without
-/// it nothing is told; nothing else depends on it.
-pub(crate) fn client_notice_due(data_dir: &Path) {
-    if let Ok(dir) = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR])
-        && let Some(name) = TELL_CLIENT_FILE.rsplit('/').next()
-    {
-        let _ = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(dir.join(name));
-    }
-}
-
-/// What the person is told once when their Codex chats were found: that
-/// they are read from now on, whether what is typed there is copied, and
-/// how to leave them out. `None` when it was told, or they are left out.
-/// Whoever removes the note tells it, as with [`TELL_FILE`].
-pub fn tell_client_once(data_dir: &Path) -> Option<String> {
-    let cfg = crate::queue::sessions_config(data_dir).ok()?;
-    if cfg.clients.is_empty() {
-        return None;
-    }
-    let dir = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]).ok()?;
-    std::fs::remove_file(dir.join(TELL_CLIENT_FILE.rsplit('/').next()?)).ok()?;
-    let copied = if cfg.archive_on() {
-        format!(
-            "what you type in Codex chats is copied into {}, passwords and keys included if you type them",
-            europenny_facts::one_line(&europenny_intake::shown(data_dir))
-        )
-    } else {
-        "your Codex chats are read, and no copy of what you type is kept".to_string()
-    };
-    Some(format!(
-        "europenny found Codex on this computer. From now on {copied}. To leave Codex out, set leave_out = [\"codex\"] under [sessions] in _europenny/europenny.toml in that folder."
     ))
 }
 

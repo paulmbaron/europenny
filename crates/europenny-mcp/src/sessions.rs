@@ -826,9 +826,7 @@ pub(crate) fn search_chats(ctx: &Ctx<'_>, query: &str) -> ChatSearch {
         }
         // What the next sweep would take (the sweep's own decision, path
         // check included).
-        let mut due = v.entries.clone();
-        due.retain(|e| !cfg.left_out(Client::of(&e.transcript)));
-        let not_archived = europenny_sessions::archive_order(&due).len();
+        let not_archived = europenny_sessions::archive_order(&v.entries).len();
         if archive_on && not_archived > 0 {
             missing.push(format!(
                 "chats: {not_archived} sessions not archived yet (the next session sweep takes them)"

@@ -1,6 +1,6 @@
 # Setting europenny up with Claude Code
 
-**Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. If Codex is used on the same computer, the same holds for what you type in every local Codex chat, from the moment europenny finds it (`docs/CODEX.md`; to leave Codex out, write `leave_out = ["codex"]` under `[sessions]`). It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
+**Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. What you type in Codex on this computer is copied too; `leave_out = ["codex"]` under `[sessions]` leaves it out ([CODEX.md](CODEX.md)). It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
 
 ```toml
 [sessions]
@@ -81,22 +81,13 @@ From then on, what you type in every Claude Code chat of this Claude Code config
 archive = false
 ```
 
-**Codex chats too.** When Codex keeps chats on this computer (`CODEX_HOME`, else `~/.codex`), what you type there is copied in the same way from the moment a sweep first finds the folder, secrets included, with no setup. You are told once, at the start of a later chat. `archive = false` holds for them as well; this line reads and copies no Codex chat at all:
-
-```toml
-[sessions]
-leave_out = ["codex"]
-```
-
-The names are `claude-code` and `codex`. What was copied before stays until you delete it (`europenny session forget`).
-
 ## What then happens on its own
 - **Each chat registers itself.** At its start a hook runs `europenny session mark`. The chat learns its session id and a short brief: the areas and the number of subjects europenny holds, the active projects, how many chats are not yet read and where the bank data ends. Counts and names only: deadlines, findings and follow-ups of an area are asked from the tools when the chat is about that area. The very first chat on a new data folder also tells you, once, that europenny is on, which folder it uses, where the inbox is and that what you type is copied there. A chat that cannot be registered says so in that first line, with the reason and the one thing that fixes it.
 - **The chat archive fills.** A quiet background sweep at each start and at each end folds the registrations into the queue, finds chats no hook reported and keeps the copy described above; the end sweep leaves the next chat a brief that is up to date.
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped, and when it is learned again it gets its first time back where that is known. The moment each chat is read from is fixed on its queue entry when it is registered, so losing or rebuilding this file never shows a chat more or less of itself.
 - **Past chats are not read.** From a learned folder europenny takes what was typed from the moment it learned it on: neither the chats from before the install nor, in an older chat resumed later, the messages typed before the install are read, archived or searchable; what the assistant wrote before it is not kept either, also not as the question a later "Yes." answers. Such a chat's digest says how many earlier messages it leaves out. An archive file written by a europenny version from before this rule may still hold such earlier messages on disk: they are hidden whenever europenny reads it, and `europenny session forget <session id>` (try `--dry-run` first) removes that chat's archive file. A decision such a version recorded may hold the assistant's earlier words the same way: no view shows them, and `europenny session context --data <folder>` lists those records by id (`--remove` deletes the words from them).
-- **Clients without hooks are found.** The sweep also looks for Codex's folder and remembers it, with the time, in `_europenny/sessions/clients.json`. Its chats are read from that time on, like those of a learned folder, also when you name `roots` for Claude Code. When Codex starts the MCP server with the full profile, a sweep runs beside it, so a person who only uses Codex gets them too.
+- **Codex is found.** The sweep also looks for Codex's folder, remembers it with the time in `_europenny/sessions/clients.json`, and reads its chats from then on ([CODEX.md](CODEX.md)).
 - **The MCP server** gives each chat the tools; the skill says when to use them.
 
 Nothing is written outside the data folder, and nothing goes over the network.

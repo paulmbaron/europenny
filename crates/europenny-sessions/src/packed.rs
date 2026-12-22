@@ -85,8 +85,11 @@ pub(crate) fn open(path: &Path) -> Result<Box<dyn Read>, TranscriptError> {
     Ok(Box::new(r))
 }
 
+/// Size and time of a packed file, and the size of its content.
+type Counted = (u64, Option<SystemTime>, u64);
+
 /// Sizes counted by unpacking, by path, for as long as the file is the same.
-static COUNTED: Mutex<Option<HashMap<PathBuf, (u64, Option<SystemTime>, u64)>>> = Mutex::new(None);
+static COUNTED: Mutex<Option<HashMap<PathBuf, Counted>>> = Mutex::new(None);
 
 /// The size of the content of the transcript at `path`, of which `m` is the
 /// metadata. The head of a packed file says it; an older client left it

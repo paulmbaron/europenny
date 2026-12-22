@@ -53,6 +53,25 @@ impl Client {
         }
     }
 
+    /// The client named `name` ([`Client::as_str`]).
+    pub fn named(name: &str) -> Option<Client> {
+        Client::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    /// True when the client runs europenny's hooks.
+    pub fn has_hooks(self) -> bool {
+        self == Client::ClaudeCode
+    }
+
+    /// The most own characters of a message whose quote stands without the
+    /// person's yes. Codex marks no paste at all, so it is lower there.
+    pub fn plain_chars(self) -> usize {
+        match self {
+            Client::ClaudeCode => 2_000,
+            Client::Codex => 1_000,
+        }
+    }
+
     /// The client that wrote the transcript at `path`, by its file name
     /// alone; Claude Code when no other client's name fits. A pure decision
     /// on the string, so every read of the file, from the start or from the
@@ -479,6 +498,10 @@ mod tests {
         entries[0].read_from = Some(crate::queue::ReadFrom::Since(l[0].found.clone()));
         let (back, _) = next_clients(&[], &present, &entries, "2026-12-22T09:00:00.000Z");
         assert_eq!(back, l);
+        assert_eq!(Client::named("codex"), Some(Client::Codex));
+        assert_eq!(Client::named("Codex"), None);
+        assert!(Client::ClaudeCode.has_hooks() && !Client::Codex.has_hooks());
+        assert!(Client::Codex.plain_chars() < Client::ClaudeCode.plain_chars());
     }
 
     #[test]

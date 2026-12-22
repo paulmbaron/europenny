@@ -14,6 +14,11 @@ fn run(args: &[&str], stdin: &[u8], env: Option<(&str, &str)>) -> Output {
     let mut c = Command::new(europenny());
     c.args(args)
         .env_remove("EUROPENNY_SESSION_RUN")
+        // Never the chats of whoever runs the tests.
+        .env(
+            "CODEX_HOME",
+            std::env::temp_dir().join("europenny-no-codex"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

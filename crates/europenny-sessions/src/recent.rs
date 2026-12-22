@@ -170,7 +170,6 @@ pub(crate) fn chat_work_within(
     let mut entries = queue_view(data)?.entries;
     entries.retain(|e| {
         !matches!(e.state, State::Own | State::Refused)
-            && !cfg.is_ok_and(|c| c.left_out(Client::of(&e.transcript)))
             && transcript_path_problem(&e.transcript).is_none()
     });
     let mut out = ChatWork {

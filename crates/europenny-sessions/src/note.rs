@@ -21,6 +21,7 @@ use europenny_facts::{FactBase, Level, Value};
 use europenny_intake::{IntakeConfig, JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
+use crate::client::Client;
 use crate::digest::{not_registered, read_or_archive};
 use crate::error::SessionError;
 use crate::names::{session_id_problem, topic_problem};
@@ -664,10 +665,6 @@ impl By {
     }
 }
 
-/// A typed message with more own characters than this yields proposals:
-/// a paste the client did not mark cannot be told from typing.
-pub const LONG_MESSAGE_CHARS: usize = 2_000;
-
 /// Why a quote whose next sentence is a question waits for the person.
 pub const QUESTION_FOLLOWS: &str = "a question follows it";
 
@@ -679,6 +676,7 @@ type Context = (Option<String>, Option<String>);
 /// pure decision on the message.
 fn quote_problem(
     m: &crate::transcript::TypedMessage,
+    client: Client,
     quote: &str,
     reasons: &mut Vec<String>,
 ) -> Result<Context, String> {
@@ -733,9 +731,10 @@ fn quote_problem(
         ));
     }
     let own = m.own_chars();
-    if own > LONG_MESSAGE_CHARS {
+    let most = client.plain_chars();
+    if own > most {
         reasons.push(format!(
-                    "message {position} has {own} characters of the person's words (more than {LONG_MESSAGE_CHARS}); a paste the client did not mark cannot be told from typing"
+                    "message {position} has {own} characters of the person's words (more than {most}); a paste the client did not mark cannot be told from typing"
                 ));
     }
     Ok(context)
@@ -763,6 +762,7 @@ pub fn matter_topic(slug: &str, topic: &str) -> String {
 /// decision a proposal. A pure decision on the message.
 pub(crate) fn statement_holds(
     m: Option<&crate::transcript::TypedMessage>,
+    client: Client,
     position: usize,
     quote: &str,
 ) -> Result<(), String> {
@@ -772,7 +772,7 @@ pub(crate) fn statement_holds(
         ));
     };
     let mut reasons = Vec::new();
-    quote_problem(m, quote, &mut reasons)?;
+    quote_problem(m, client, quote, &mut reasons)?;
     match reasons.is_empty() {
         true => Ok(()),
         false => Err(reasons.join("; ")),
@@ -797,7 +797,12 @@ pub(crate) fn check_statement(
         .cloned()
         .ok_or_else(|| format!("session {session} is not registered"))?;
     let (t, _, _, _) = read_or_archive(data, &entry, &[]).map_err(|e| e.to_string())?;
-    statement_holds(t.message(position), position, quote)
+    statement_holds(
+        t.message(position),
+        Client::of(&entry.transcript),
+        position,
+        quote,
+    )
 }
 
 /// The message a resolution quotes as this read has it, and what bears on
@@ -1396,6 +1401,7 @@ pub fn note_session(
         Some(e) => e.clone(),
         None => return Err(not_registered(&d.session, true)),
     };
+    let client = Client::of(&entry.transcript);
     let part = noted_part(&entry);
     let mut marks = vec![bound];
     marks.extend(part.as_ref().map(|(n, _)| *n));
@@ -1574,6 +1580,7 @@ pub fn note_session(
                         || (by == By::Full && in_the_way(r.position, None).is_none()))
                     && statement_holds(
                         t.message(r.position).filter(|m| m.end <= bound),
+                        client,
                         r.position,
                         &r.quote,
                     )
@@ -1590,6 +1597,7 @@ pub fn note_session(
         if let (Some(q), Some(pos)) = (&np.quote, np.position) {
             set.checked.quote = Some(statement_holds(
                 t.message(pos).filter(|m| m.end <= bound),
+                client,
                 pos,
                 q,
             ));
@@ -1756,7 +1764,7 @@ pub fn note_session(
                 r.position,
                 t.messages.len()
             )),
-            Some(m) => match quote_problem(m, &r.quote, &mut reasons) {
+            Some(m) => match quote_problem(m, client, &r.quote, &mut reasons) {
                 Ok(c) if later.is_none_or(|x| x.is_some()) => context = c,
                 Ok(_) => {}
                 Err(e) => problems.push(format!("{at}: {e}")),
@@ -1935,10 +1943,7 @@ pub fn note_session(
         let a = archive_source(&data, &entry, &archive, hidden.since.as_deref());
         own_problem = match &from_archive {
             // Read from the archive: is the transcript gone, or not readable?
-            Some(_) => {
-                let cfg = crate::queue::sessions_config(&data).ok();
-                transcript_source(&entry, None, cfg.as_ref()).problem
-            }
+            Some(_) => transcript_source(&entry, None).problem,
             None => damaged(&t),
         }
         .or(a.problem);

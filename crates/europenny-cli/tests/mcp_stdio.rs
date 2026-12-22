@@ -655,11 +655,19 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     hello(&mut s, "codex-mcp-client");
     end(s);
     assert!(!data.exists());
-    // The first start finds Codex.
+    // Claude Code's hooks sweep: its server does not.
+    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+    let plain = hello(&mut s, "claude-code");
+    s.call(2, "overview", json!({}));
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert!(!own.join("sweep.json").exists());
+    end(s);
+    // The first start of Codex finds it.
     let mut s = Session::start_beside(&data, &db, &[], "", &codex);
     hello(&mut s, "codex-mcp-client");
     wait(own.join("clients.json"));
     wait(own.join("brief.json"));
+    wait(own.join("sweep.json"));
     end(s);
     // A chat typed after that.
     let at = chrono::Utc::now() + chrono::Duration::seconds(2);
@@ -688,10 +696,20 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     .join("\n");
     let file = day.join(format!("rollout-2026-12-20T09-00-00-{ID}.jsonl"));
     std::fs::write(&file, chat + "\n").unwrap();
-    // Claude Code's hook tells the brief: its instructions stay as they are.
+    // A sweep of minutes ago is enough; later the next one runs. Its brief
+    // comes with the instructions.
+    let sweep = own.join("sweep.json");
+    let ran = std::fs::read(&sweep).unwrap();
     let mut s = Session::start_beside(&data, &db, &[], "", &codex);
-    let plain = hello(&mut s, "claude-code");
-    assert!(!plain.contains("Tell the person"), "{plain}");
+    let first = hello(&mut s, "codex-mcp-client");
+    assert!(first.starts_with(&plain), "{first}");
+    assert!(first.contains("nothing is recorded yet"), "{first}");
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    assert_eq!(std::fs::read(&sweep).unwrap(), ran);
+    end(s);
+    std::fs::write(&sweep, r#"{"at":"2026-01-01T00:00:00Z","empty":0}"#).unwrap();
+    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+    hello(&mut s, "codex-mcp-client");
     wait(own.join("raw").join(format!("{ID}.jsonl")));
     let (q, err) = s.call(2, "session_queue", json!({}));
     assert!(!err && q.contains(&format!("{ID} (Codex)")), "{q}");
@@ -699,18 +717,5 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     assert!(q.contains(r#""client":"codex""#), "{q}");
     let (w, _) = s.call(4, "recent_work", json!({"query": "advert"}));
     assert!(w.contains("Codex chat 0199"), "{w}");
-    end(s);
-    // Codex is told once what is copied, and gets the brief.
-    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
-    let first = hello(&mut s, "codex-mcp-client");
-    assert!(first.starts_with(&plain), "{first}");
-    assert!(
-        first.contains("Tell the person") && first.contains("leave_out"),
-        "{first}"
-    );
-    assert!(first.contains("nothing is recorded yet"), "{first}");
-    end(s);
-    let mut s = Session::start_beside(&data, &db, &[], "", &codex);
-    assert!(!hello(&mut s, "codex-mcp-client").contains("Tell the person"));
     end(s);
 }

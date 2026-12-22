@@ -430,6 +430,7 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         refused: 99_999,
         waiting: 99_999,
         roots: 99,
+        notes: Vec::new(),
     };
     let none = europenny_sessions::Coverage {
         registered: 0,
@@ -443,6 +444,7 @@ fn overview_keeps_every_coverage_line_within_its_budget() {
         refused: 0,
         waiting: 0,
         roots: 0,
+        notes: Vec::new(),
     };
     let sessions = [many.lines(), none.lines()]
         .iter()

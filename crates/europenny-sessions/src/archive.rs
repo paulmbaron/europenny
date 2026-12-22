@@ -25,7 +25,6 @@ use europenny_intake::{JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
 use crate::agents::{AGENT_BYTES, add_agents, stamp_time};
-use crate::client::Client;
 use crate::error::SessionError;
 use crate::kinds::{Page, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
@@ -728,7 +727,7 @@ pub(crate) fn write_lines(
 /// did not delete its archive.
 pub(crate) fn archiving(cfg: &SessionsConfig, e: &QueueEntry) -> bool {
     cfg.archive_on()
-        && !cfg.left_out(Client::of(&e.transcript))
+        && crate::queue::closed(Ok(cfg), &e.transcript).is_none()
         && e.forgotten.is_none()
         && !matches!(e.state, State::Own | State::Refused)
 }
@@ -1680,9 +1679,8 @@ pub fn archived_chats_cached(
     // unreadable configuration never means "no boundary".
     let cfg = sessions_config(data).map_err(|e| e.to_string());
     let cfg = cfg.as_ref().map_err(String::as_str);
-    let entries = crate::queue::queue_view(data)
-        .map(|v| v.entries)
-        .unwrap_or_default();
+    let view = crate::queue::queue_view(data).unwrap_or_default();
+    let entries = &view.entries;
     let mut out = ChatArchive::default();
     match std::fs::symlink_metadata(&dir) {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
@@ -1714,6 +1712,9 @@ pub fn archived_chats_cached(
         };
         if session_id_problem(id).is_some() {
             out.unreadable.push(format!("{name}: not a session id"));
+            continue;
+        }
+        if view.closed.iter().any(|(e, _)| e.session_id == id) {
             continue;
         }
         let boundary = search_boundary(entries.iter().find(|e| e.session_id == id), cfg);

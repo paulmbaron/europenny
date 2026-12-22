@@ -59,6 +59,9 @@ pub(super) struct State {
     forked: bool,
     /// The folder of the turn.
     cwd: Option<String>,
+    /// Each user message so far: which message it became, when it is one of
+    /// the person's. What the person takes back is counted in these.
+    users: Vec<Option<usize>>,
     /// Why the whole thread is not the person's chat.
     pub(super) not_the_persons: Option<String>,
 }
@@ -89,10 +92,9 @@ const KNOWN_LINES: [&str; 10] = [
 ];
 
 /// Events without anything read here.
-const KNOWN_EVENTS: [&str; 17] = [
+const KNOWN_EVENTS: [&str; 16] = [
     "token_count",
     "thread_goal_updated",
-    "thread_rolled_back",
     "turn_aborted",
     "task_complete",
     "turn_complete",
@@ -429,6 +431,12 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
         b.codex.turn = started_by(p);
         return;
     }
+    if kind == "thread_rolled_back" {
+        b.stats.skipped += 1;
+        let n = p.get("num_turns").and_then(Value::as_u64).unwrap_or(0);
+        taken_back(b, usize::try_from(n).unwrap_or(usize::MAX));
+        return;
+    }
     if kind == "item_completed" {
         let ours = match (text(p, "thread_id"), b.expected.as_deref()) {
             (Some(t), Some(e)) => t == thread_of(e),
@@ -532,6 +540,23 @@ fn finished(b: &mut Builder, item: &Value, at: Option<&str>, copied: bool) {
     }
 }
 
+/// The person took back the last `n` turns: the words typed in them stay in
+/// the file and are no longer theirs. The messages keep their positions
+/// without words. Of a file read from its middle only what was read.
+fn taken_back(b: &mut Builder, n: usize) {
+    for _ in 0..n {
+        let Some(m) = b.codex.users.pop() else { break };
+        if let Some(c) = m.and_then(|i| b.candidates.get_mut(i)) {
+            b.stats.taken_back += 1;
+            for s in &mut c.segments {
+                if let Segment::Own(t) = s {
+                    *s = Segment::Injected(t.chars().count());
+                }
+            }
+        }
+    }
+}
+
 /// A message the client marks as user input.
 fn typed(
     b: &mut Builder,
@@ -543,6 +568,7 @@ fn typed(
     b.stats.user_lines += 1;
     b.any_user = true;
     b.any_origin = true;
+    b.codex.users.push(None);
     if copied {
         b.stats.foreign_session += 1;
         return;
@@ -561,6 +587,9 @@ fn typed(
     };
     let time = b.time(at);
     b.candidate(words, time, true, false, false);
+    if let Some(u) = b.codex.users.last_mut() {
+        *u = b.candidates.len().checked_sub(1);
+    }
     let cwd = b.codex.cwd.clone();
     here(b, at, cwd);
 }

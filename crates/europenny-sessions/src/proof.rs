@@ -27,8 +27,8 @@ use crate::error::SessionError;
 use crate::note::{Change, note_path, read_records};
 use crate::notefile::{SessionNote, parse_note_file};
 use crate::queue::{
-    QueueEntry, SessionsConfig, State, context_boundary, entry_read_from, hide_before, queue_view,
-    read_own_file, sessions_config, stat, typed_after,
+    QueueEntry, QueueView, SessionsConfig, State, context_boundary, entry_read_from, hide_before,
+    queue_view, read_own_file, sessions_config, stat, typed_after,
 };
 use crate::record::{DECISIONS_NAME, Record, RecordState, render};
 use crate::transcript::{Transcript, TypedMessage, collapse};
@@ -145,23 +145,8 @@ pub(crate) fn archive_source(
 
 /// The transcript of the chat `e` as it is now, from the boundary `since`.
 /// It is gone only when the folder it was in is there without it: a drive
-/// that is not mounted takes the folder along. Not opened when the person
-/// leaves its client out (`cfg`).
-pub(crate) fn transcript_source(
-    e: &QueueEntry,
-    since: Option<&str>,
-    cfg: Option<&SessionsConfig>,
-) -> Source {
-    let client = crate::client::Client::of(&e.transcript);
-    if cfg.is_some_and(|c| c.left_out(client)) {
-        return Source {
-            messages: Vec::new(),
-            problem: Some(Problem::unread(format!(
-                "its transcript is not read: [sessions] leave_out names {}",
-                client.as_str()
-            ))),
-        };
-    }
+/// that is not mounted takes the folder along.
+pub(crate) fn transcript_source(e: &QueueEntry, since: Option<&str>) -> Source {
     let path = Path::new(&e.transcript);
     let missing = matches!(
         std::fs::symlink_metadata(path),
@@ -262,7 +247,8 @@ pub struct ViewCache {
 pub(crate) struct ContextReader<'a> {
     data: &'a Path,
     cfg: Result<SessionsConfig, String>,
-    entries: Result<Vec<QueueEntry>, String>,
+    /// The open chats; a closed one says why ([`crate::closed`]).
+    view: Result<QueueView, String>,
     cache: Option<&'a mut ViewCache>,
     /// Per chat: its boundary, and its files' stamps before they were read.
     since: HashMap<String, Result<Option<String>, String>>,
@@ -278,9 +264,7 @@ impl<'a> ContextReader<'a> {
         ContextReader {
             data,
             cfg: sessions_config(data).map_err(|e| e.to_string()),
-            entries: queue_view(data)
-                .map(|q| q.entries)
-                .map_err(|e| format!("the queue cannot be read: {e}")),
+            view: queue_view(data).map_err(|e| format!("the queue cannot be read: {e}")),
             cache,
             since: HashMap::new(),
             stamps: HashMap::new(),
@@ -290,11 +274,14 @@ impl<'a> ContextReader<'a> {
     }
 
     fn entry(&self, session: &str) -> Result<&QueueEntry, String> {
-        let entries = self.entries.as_ref().map_err(String::clone)?;
-        entries
+        let view = self.view.as_ref().map_err(String::clone)?;
+        view.entries
             .iter()
             .find(|e| e.session_id == session)
-            .ok_or_else(|| "its chat is not in the queue".to_string())
+            .ok_or_else(|| {
+                let why = view.closed_why(session);
+                why.unwrap_or("its chat is not in the queue").to_string()
+            })
     }
 
     /// The boundary of the chat's stored context ([`context_boundary`]).
@@ -322,7 +309,7 @@ impl<'a> ContextReader<'a> {
                     let a = crate::archive::read_archive(self.data, session);
                     archive_source(self.data, e, &a, since)
                 }
-                Ok(e) => transcript_source(e, since, self.cfg.as_ref().ok()),
+                Ok(e) => transcript_source(e, since),
             };
             self.read.insert(key.clone(), s);
         }

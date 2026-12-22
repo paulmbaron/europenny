@@ -116,7 +116,7 @@ fn set_up(s: &Settings) -> Option<Result<bool, europenny_sessions::SessionError>
     (s.profile == ToolProfile::Full).then(|| europenny_sessions::ensure_data_dir(&s.data_dir))
 }
 
-/// Whether the server sweeps at its start: only for a client without hooks
+/// Whether the server sweeps when a client connects: only for a client without hooks
 /// (one of `homes` holds transcripts), so that a person who never opens
 /// Claude Code has their chats read too; only in the full profile and not
 /// in a reading run.
@@ -127,17 +127,38 @@ fn sweeps_at_start(s: &Settings, homes: &ClientHomes) -> bool {
         && !homes.present().is_empty()
 }
 
-/// One quiet sweep, as the hooks run it, on a thread of its own: the
-/// server answers meanwhile, and ends without waiting for it (a sweep cut
-/// off goes on at the next one).
-fn sweep_beside(s: Settings, homes: ClientHomes) {
+/// A sweep less than this many minutes ago is enough.
+const SWEEP_AGAIN_MINUTES: i64 = 10;
+/// How long a sweep that met another write waits before its one retry.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// One quiet sweep, as the hooks run it, once a client without hooks is
+/// connected, on a thread of its own: the server answers meanwhile, and
+/// ends without waiting for it (a sweep cut off goes on at the next one).
+/// None when one ran minutes ago; one retry when another write runs.
+fn sweep_beside(s: &Settings) {
+    let s = s.clone();
     let _ = std::thread::Builder::new()
         .name("sweep".into())
         .spawn(move || {
+            let homes = crate::cmd_session::client_homes();
+            let ran = europenny_sessions::last_sweep(&s.data_dir);
             let now = europenny_sessions::now_text();
-            let _ = europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
-                let _ = crate::cmd_session::refresh_brief(&s, &now);
-            });
+            if !sweeps_at_start(&s, &homes)
+                || ran.is_some_and(|l| l.just_ran(&now, SWEEP_AGAIN_MINUTES))
+            {
+                return;
+            }
+            let sweep = || {
+                let now = europenny_sessions::now_text();
+                europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
+                    let _ = crate::cmd_session::refresh_brief(&s, &now);
+                })
+            };
+            if sweep().is_err_and(|e| e.is_busy()) {
+                std::thread::sleep(BUSY_WAIT);
+                let _ = sweep();
+            }
         });
 }
 
@@ -174,11 +195,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    let homes = crate::cmd_session::client_homes();
-    if sweeps_at_start(&settings, &homes) {
-        sweep_beside(settings.clone(), homes);
-    }
-    match serve_stdio(settings) {
+    match serve_stdio(settings, sweep_beside) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("europenny mcp: {e}");

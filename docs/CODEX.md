@@ -2,7 +2,7 @@
 
 A decision typed in Claude Code can guide the next Codex chat, and one typed in Codex the next Claude Code chat. A letter filed in one appears on the same subject card in the other. Both use the same local folder; each starts its own copy of the program.
 
-**Before you start: what it keeps.** Once europenny runs on a computer where Codex keeps its chats, what you type in every local Codex chat, in every project, is copied into your europenny folder, passwords and keys included if you type them. It stays on your machine. This needs no setup and happens also when you only installed europenny for Claude Code. To leave Codex out, put this into `_europenny/europenny.toml` in that folder:
+**Before you start: what it keeps.** Once europenny runs on a computer where Codex keeps its chats, what you type in every local Codex chat, in every project, is copied into your europenny folder, passwords and keys included if you type them. It stays on your machine. This needs no setup and happens also when you only installed europenny for Claude Code. To leave Codex out (none of its chats is then opened, listed or searched), put this into `_europenny/europenny.toml` in that folder:
 
 ```toml
 [sessions]
@@ -29,6 +29,8 @@ For questions only, use this line instead. Read-only mode leaves the folder unto
 codex mcp add europenny -- europenny mcp serve --data "$HOME/papers" --profile read-only
 ```
 
+If your Codex home is not `~/.codex`, add `--env CODEX_HOME="$CODEX_HOME"` before the two dashes: Codex does not hand that variable to the server by itself.
+
 This registers the server for all projects. Both profiles can return private information, including excerpts from chats in the folder. What a tool returns in a conversation goes to that client's model.
 
 Check the registration with `codex mcp get europenny`. If the desktop app cannot find the program, use the absolute path of the executable in place of the second `europenny`. Restart Codex, open a fresh chat and ask for a read:
@@ -50,10 +52,9 @@ Restart Codex. Try a question about a subject already on file:
 ## How your Codex chats are read
 
 - **Found, not configured.** A sweep looks for `sessions` and `archived_sessions` in the Codex home (`CODEX_HOME`, else `~/.codex`). When they are there it remembers the folder and the time. Codex's own files are only ever read.
-- **When.** Codex runs no europenny hook. A sweep runs beside the server when Codex starts it with the full profile, and with every Claude Code chat if you use the plugin. What you type after that is taken by the next one. `europenny session sweep --data <folder> --report` runs one now.
+- **When.** Codex runs no europenny hook. A sweep runs beside the server when Codex has connected to it with the full profile, unless one ran in the last ten minutes, and with every Claude Code chat if you use the plugin. What you type after that is taken by the next one. `europenny session sweep --data <folder> --report` runs one now.
 - **From when.** What you typed before europenny first found Codex is not read. To have the past read too, name the folder: `roots = ["C:/Users/you/.codex/sessions"]` under `[sessions]`. Naming roots switches the learning of Claude Code's folders off, so name those as well; they are then read whole too.
-- **You are told once**, at the start of a later chat, that Codex chats are copied and how to leave them out.
-- **Only what you typed can be quoted.** It is taken from what Codex marks as user input. The context an editor adds before your request, the quoted question before an answer, and tagged blocks are not your words. Turns an automation started are left out and counted, and so are turns copied from the chat a fork came from. Threads started by a subagent, by `codex exec` or by another program are not read. A long paste is not marked as one by Codex and counts as typed.
+- **Only what you typed can be quoted.** It is taken from what Codex marks as user input. The context an editor adds before your request, the quoted question before an answer, and tagged blocks are not your words. Turns an automation started are left out and counted, and so are turns copied from the chat a fork came from. Threads started by a subagent, by `codex exec` or by another program are not read. A decision quoted from a message of more than 1,000 characters waits for your yes, because Codex does not mark a paste; a shorter paste cannot be told from typing.
 
 ## What carries over
 
@@ -63,14 +64,14 @@ Restart Codex. Try a question about a subject already on file:
 | File a letter, index a document, import a statement | Yes, with the full profile. |
 | What you decide in a Codex chat | Copied by the next sweep; a later session in either client notes it with your exact words (`session_queue`, `session_digest`, `session_note`). Not in the same turn: a Codex chat is not told its own session id. |
 | Files a chat wrote or named in a command, folders, published pages (`recent_work`) | Yes. Not what its subagents wrote. |
-| A brief when a chat starts | In the server's instructions, as the last sweep stored it (full profile). How much of it the model sees is up to Codex; ask for the overview when in doubt. |
+| A brief when a chat starts | In the server's instructions, as the last sweep stored it (full profile). The names of your areas and active projects go into every Codex chat with it. How much of it the model sees is up to Codex; ask for the overview when in doubt. |
 | Registering at the start, before a compaction and at the end | No hooks: sweeps do it. |
-| A chat Codex has compressed (`.jsonl.zst`, after some days) | Read from europenny's copy. One compressed before any sweep saw it cannot be read, and the sweep's report counts it. |
+| A chat Codex has compressed (`.jsonl.zst`, after some days) | Yes, as the same chat: nothing is read twice, and notes stay valid. |
 | Codex in the cloud, or on another computer | No. |
 
 ## When Codex changes
 
-The format of Codex's files is internal to it. europenny reads the two shapes found in the public source of openai/codex as of 2026-12-22 (commit `faa74c6`). A file it cannot read is listed as unreadable with the reason; a line of a kind it does not know is counted, and the chat's digest says so.
+The format of Codex's files is internal to it. europenny reads the two shapes found in the public source of openai/codex as of 2026-12-22 (commit `faa74c6`). A file it cannot read is listed as unreadable with the reason, in `overview` too, and so is a chat of which no message can be taken as yours; a line of a kind it does not know is counted, and the chat's digest says so.
 
 ## Disconnect
 

@@ -21,6 +21,18 @@ struct World {
 }
 
 impl World {
+    /// With Codex found at [`FOUND`].
+    fn found() -> World {
+        let w = World::new();
+        w.sweep(FOUND);
+        w
+    }
+
+    fn codex_root(&self) -> String {
+        let r = self.codex.join("sessions");
+        r.to_string_lossy().replace('\\', "/")
+    }
+
     fn new() -> World {
         let tmp = tempfile::tempdir().unwrap();
         let (data, codex) = (tmp.path().join("data"), tmp.path().join("codex"));
@@ -153,18 +165,13 @@ fn a_codex_chat_is_found_archived_and_read_from_when_it_was_found() {
         .map(|m| m.folders.clone())
         .collect();
     assert_eq!(folders, [["/w/boat"], ["/w/boat"]]);
-    // The client is told once what is copied.
-    let told = tell_client_once(&w.data).unwrap();
-    assert!(told.contains("passwords") && told.contains("leave_out"));
-    assert!(tell_client_once(&w.data).is_none());
     // Without the client's folder known to the caller, it is still read.
     assert_eq!(sweep(&w.data, LATER, false).unwrap().listed, 1);
 }
 
 #[test]
 fn a_chat_codex_moves_or_packs_stays_the_same_chat() {
-    let w = World::new();
-    w.sweep(FOUND);
+    let w = World::found();
     let p = w.put(THREAD, &chat(THREAD));
     set_time(&p, "2026-12-20T10:00:05Z");
     w.sweep(LATER);
@@ -222,8 +229,7 @@ fn a_chat_first_seen_packed_is_read_by_the_same_boundary() {
             w.pack(&p);
         }
     };
-    let w = World::new();
-    w.sweep(FOUND);
+    let w = World::found();
     put(&w);
     let rep = w.sweep(LATER);
     assert_eq!(
@@ -235,12 +241,7 @@ fn a_chat_first_seen_packed_is_read_by_the_same_boundary() {
     // Its folder named: whole.
     let w = World::new();
     put(&w);
-    let root = w
-        .codex
-        .join("sessions")
-        .to_string_lossy()
-        .replace('\\', "/");
-    w.settings(&format!("[sessions]\nroots = [\"{root}\"]\n"));
+    w.settings(&format!("[sessions]\nroots = [\"{}\"]\n", w.codex_root()));
     assert_eq!(w.sweep(FOUND).added, 2);
     assert_eq!(w.digest(old).unwrap().typed, 2);
     // Both forms there: one chat, the plain file.
@@ -259,8 +260,7 @@ fn a_chat_first_seen_packed_is_read_by_the_same_boundary() {
 
 #[test]
 fn a_chat_of_which_nothing_is_taken_is_loud_until_it_is_understood() {
-    let w = World::new();
-    w.sweep(FOUND);
+    let w = World::found();
     let lines = |trigger: &str| {
         let at = "2026-12-20T10:00:00.000Z";
         vec![
@@ -308,8 +308,7 @@ fn a_chat_of_which_nothing_is_taken_is_loud_until_it_is_understood() {
 
 #[test]
 fn a_subagents_thread_is_registered_once_and_never_read() {
-    let w = World::new();
-    w.sweep(FOUND);
+    let w = World::found();
     w.put(
         THREAD,
         &[
@@ -343,42 +342,107 @@ fn a_subagents_thread_is_registered_once_and_never_read() {
 }
 
 #[test]
-fn the_settings_leave_codex_out_or_ask_for_its_past() {
-    // Left out: not looked for, nothing told.
+fn a_client_left_out_is_out_everywhere() {
+    // Left out from the start: not looked for.
     let w = World::new();
     w.put(THREAD, &chat(THREAD));
     w.settings("[sessions]\nleave_out = [\"codex\"]\n");
     let rep = w.sweep(FOUND);
     assert_eq!((rep.found.len(), rep.listed), (0, 0));
-    // Found first, left out later: nothing more is archived.
-    w.settings("");
-    w.sweep(FOUND);
+    assert!(coverage(&w.data).unwrap().notes.is_empty());
+    // Copied first, left out later.
+    let w = World::found();
+    w.put(THREAD, &chat(THREAD));
+    w.sweep(LATER);
+    let searched = |w: &World| archived_chats(&w.data).unwrap().messages.len();
+    assert_eq!(searched(&w), 1);
     w.settings("[sessions]\nleave_out = [\"codex\"]\n");
-    w.put(
-        THREAD,
-        &[chat(THREAD), vec![user(LATER, THREAD, "More.")]].concat(),
-    );
-    let rep = w.sweep(LATER);
-    assert_eq!((rep.listed, rep.archive.sessions), (0, 0));
-    // What was copied before is all a digest shows.
-    let d = w.digest(THREAD).unwrap();
-    assert!(d.from_archive.unwrap().contains("leave_out"));
-    assert_eq!(d.typed, 1);
-    let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
-    assert!(work.turns.iter().all(|m| m.text != "More."));
-    assert!(tell_client_once(&w.data).is_none());
-    w.settings("[sessions]\nleave_out = [\"kodex\"]\n");
-    let e = sessions_config(&w.data).unwrap_err().to_string();
-    assert!(e.contains("claude-code, codex"), "{e}");
-    // Its folder named: read whole, the past included.
+    let mut more = chat(THREAD);
+    more.push(user("2026-12-20T13:00:00.000Z", THREAD, "Typed while out."));
+    w.put(THREAD, &more);
+    let out = |w: &World, why: &str| {
+        let v = queue_view(&w.data).unwrap();
+        assert!(v.entries.is_empty() && v.find(THREAD).is_none());
+        let c = coverage(&w.data).unwrap();
+        assert_eq!((c.registered, c.unread), (0, 0));
+        assert_eq!(searched(w), 0);
+        let e = w.digest(THREAD).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+        let e = register_from_roots(&w.data, THREAD, LATER).unwrap_err();
+        assert!(e.to_string().contains(why), "{e}");
+        let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
+        assert!(work.turns.is_empty());
+    };
+    out(&w, "leave_out");
+    let rep = w.sweep("2026-12-20T14:00:00.000Z");
+    assert_eq!((rep.listed, rep.archive.sessions, rep.unread), (0, 0, 0));
+    // Taken back in: read again.
+    w.settings("");
+    w.sweep("2026-12-20T15:00:00.000Z");
+    assert_eq!(w.digest(THREAD).unwrap().typed, 2);
+}
+
+#[test]
+fn settings_that_cannot_be_read_open_nothing() {
+    let w = World::found();
+    w.put(THREAD, &chat(THREAD));
+    w.sweep(LATER);
+    for bad in [
+        "[sessions]\nleave_out = [\"kodex\"]\n",
+        "[sessions]\nleave_out = \"codex\"\n",
+        "[sessions\n",
+    ] {
+        w.settings(bad);
+        let homes = ClientHomes::none().with(Client::Codex, &w.codex);
+        let r = sweep_with(&w.data, LATER, false, &homes, &mut || {});
+        assert!(r.is_err());
+        assert!(w.digest(THREAD).is_err());
+        assert!(archived_chats(&w.data).unwrap().messages.is_empty());
+        let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
+        assert!(work.turns.is_empty());
+        let lines = coverage(&w.data).unwrap().lines();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("until the settings can be read")),
+            "{lines:?}"
+        );
+        assert!(lines.iter().any(|l| l.contains("the sweep of 2026-12-20")));
+    }
+    let e = sessions_config(&w.data)
+        .map(|_| ())
+        .unwrap_err()
+        .to_string();
+    assert!(!e.is_empty());
+    w.settings("");
+    w.sweep(LATER);
+    assert_eq!(w.digest(THREAD).unwrap().typed, 1);
+    assert!(coverage(&w.data).unwrap().notes.is_empty());
+}
+
+#[test]
+fn whether_a_chat_is_open_is_decided_on_strings() {
+    let at = |n: &str| {
+        let d = if cfg!(windows) { "C:/none" } else { "/none" };
+        format!("{d}/{n}")
+    };
+    let codex = at(&format!("c/sessions/{}", World::name(THREAD)));
+    let claude = at("p/x/s-1.jsonl");
+    let mut c = SessionsConfig::default();
+    assert!(closed(Err("why"), &codex).unwrap().contains("why"));
+    assert!(closed(Err("why"), &claude).is_none());
+    assert!(closed(Ok(&c), &codex).is_none());
+    assert!(closed(Ok(&c), &claude).is_none());
+    c.leave_out = vec!["codex".into(), "claude-code".into()];
+    assert!(closed(Ok(&c), &codex).unwrap().contains("leave_out"));
+    assert!(closed(Ok(&c), &claude).is_some());
+}
+
+#[test]
+fn a_folder_the_person_names_is_read_whole() {
     let w = World::new();
     set_time(&w.put(THREAD, &chat(THREAD)), "2026-12-19T10:00:00Z");
-    let root = w
-        .codex
-        .join("sessions")
-        .to_string_lossy()
-        .replace('\\', "/");
-    w.settings(&format!("[sessions]\nroots = [\"{root}\"]\n"));
+    w.settings(&format!("[sessions]\nroots = [\"{}\"]\n", w.codex_root()));
     assert_eq!(w.sweep(FOUND).added, 1);
     let d = w.digest(THREAD).unwrap();
     assert_eq!((d.typed, d.before_boundary), (2, 0));
@@ -393,9 +457,8 @@ fn the_settings_leave_codex_out_or_ask_for_its_past() {
 }
 
 #[test]
-fn a_damaged_record_of_clients_reads_nothing_and_says_so() {
-    let w = World::new();
-    w.sweep(FOUND);
+fn a_damaged_record_of_clients_reads_nothing_new_and_says_so() {
+    let w = World::found();
     std::fs::write(w.data.join(CLIENTS_FILE), "{").unwrap();
     w.put(THREAD, &chat(THREAD));
     let rep = w.sweep(LATER);
@@ -405,15 +468,94 @@ fn a_damaged_record_of_clients_reads_nothing_and_says_so() {
         "{:?}",
         rep.warnings
     );
+    // Said without a sweep too.
+    let c = coverage(&w.data).unwrap();
+    assert!(c.lines().iter().any(|l| l.contains("remove it")));
     std::fs::remove_file(w.data.join(CLIENTS_FILE)).unwrap();
     assert_eq!(w.sweep(LATER).found.len(), 1);
 }
 
 #[test]
+fn what_cannot_be_read_is_in_the_coverage() {
+    let w = World::found();
+    let z = PathBuf::from(w.put(THREAD, &[]).to_string_lossy().into_owned() + ".zst");
+    std::fs::write(&z, "nothing packed").unwrap();
+    std::fs::remove_file(z.with_extension("")).unwrap();
+    std::fs::write(w.put("0199a1b2-0000-7000-8000-0000000000cc", &[]), "").unwrap();
+    w.sweep(LATER);
+    let c = coverage(&w.data).unwrap();
+    let has = |s: &str| c.notes.iter().any(|l| l.contains(s));
+    assert!(
+        has("1 chat(s) cannot be read") && has("1 transcripts were empty"),
+        "{:?}",
+        c.notes
+    );
+    // How the last sweep went, for the next one.
+    let l = last_sweep(&w.data).unwrap();
+    assert_eq!(
+        (l.at.as_str(), l.empty, l.problem.is_none()),
+        (LATER, 1, true)
+    );
+    assert!(l.just_ran("2026-12-20T12:05:00.000Z", 10));
+    assert!(!l.just_ran("2026-12-20T12:11:00.000Z", 10));
+    assert!(!l.just_ran("2026-12-20T11:00:00.000Z", 10));
+    let failed = LastSweep {
+        problem: Some("x".into()),
+        ..l
+    };
+    assert!(!failed.just_ran("2026-12-20T12:05:00.000Z", 10));
+    // Another write running is no failure of the sweep.
+    let lock = europenny_intake::JournalLock::acquire(&w.data).unwrap();
+    let homes = ClientHomes::none().with(Client::Codex, &w.codex);
+    let e = sweep_with(&w.data, LATER, false, &homes, &mut || {}).unwrap_err();
+    drop(lock);
+    assert!(e.is_busy(), "{e}");
+    assert!(last_sweep(&w.data).unwrap().problem.is_none());
+}
+
+#[test]
+fn what_the_person_took_back_keeps_its_place_without_words() {
+    let w = World::found();
+    let back = |n: u64| {
+        crate::transcript::codex_tests::row(
+            "2026-12-20T10:30:00.000Z",
+            "event_msg",
+            json!({"type": "thread_rolled_back", "num_turns": n}),
+        )
+    };
+    let mut lines = chat(THREAD);
+    lines.push(back(1));
+    lines.push(user(
+        "2026-12-20T11:00:00.000Z",
+        THREAD,
+        "We keep the boat after all.",
+    ));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    let d = w.digest(THREAD).unwrap();
+    assert!(d.render_text().contains("1 messages were taken back"));
+    let t = read_transcript_file(
+        Path::new(&w.entry(THREAD).unwrap().transcript),
+        u64::MAX,
+        Some(THREAD),
+    )
+    .unwrap();
+    let quote = |p: usize, q: &str| t.message(p).unwrap().check_quote(q);
+    assert_eq!(quote(2, "We sell the boat in May."), QuoteCheck::NotFound);
+    assert_eq!(quote(3, "We keep the boat after all."), QuoteCheck::Whole);
+    assert_eq!(quote(1, "The old plan is off."), QuoteCheck::Whole);
+    // More than there is: all of them.
+    lines.push(back(99));
+    let p = w.put(THREAD, &lines);
+    let t = read_transcript_file(&p, u64::MAX, Some(THREAD)).unwrap();
+    assert!(t.messages.iter().all(|m| m.own_chars() == 0));
+    assert_eq!((t.messages.len(), t.stats.taken_back), (3, 3));
+}
+
+#[test]
 fn a_decision_typed_in_codex_is_noted_with_its_quote() {
-    let w = World::new();
+    let w = World::found();
     std::fs::create_dir_all(w.data.join("auto/akten")).unwrap();
-    w.sweep(FOUND);
     w.put(THREAD, &chat(THREAD));
     w.sweep(LATER);
     let d = w.digest(THREAD).unwrap();

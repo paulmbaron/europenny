@@ -833,6 +833,9 @@ pub struct ReadStats {
     /// the reader knows, by what started them (the client's name for it).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub not_typed: BTreeMap<String, u64>,
+    /// Codex: messages of turns the person took back, kept without words.
+    #[serde(skip_serializing_if = "none")]
+    pub taken_back: u64,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
@@ -885,6 +888,7 @@ impl ReadStats {
                 }
                 all
             },
+            taken_back: f(base.taken_back, self.taken_back, before.taken_back),
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
             unfinished_tail: self.unfinished_tail,
