@@ -139,6 +139,11 @@ pub struct QueueEntry {
     /// the stamp is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_parser: Option<u32>,
+    /// The version of what the archive keeps of each turn's work (files,
+    /// folders, documents, pages; [`crate::pointers`]) for the whole chat:
+    /// absent when it was archived before those were kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub archived_pointers: Option<u32>,
     /// The last typed position the archive holds (its latest stretch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_position: Option<usize>,
@@ -815,6 +820,7 @@ pub fn register(
             source: source.to_string(),
             archived: None,
             archived_parser: None,
+            archived_pointers: None,
             archived_position: None,
             forgotten: None,
             lost_bytes: None,
@@ -2378,6 +2384,14 @@ pub fn sweep_with(
     drop(lock);
     before_archive();
     crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep, &mut pre_reads)?;
+    crate::pointers::sweep_pointers(
+        data_dir,
+        &cfg,
+        now,
+        dry_run,
+        &mut rep,
+        crate::archive::SWEEP_ARCHIVE_BYTES,
+    )?;
     Ok(rep)
 }
 

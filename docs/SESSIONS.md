@@ -44,6 +44,8 @@ Order: without words newest first. With words, what matches by its path or title
 
 A published page is recognised by shape: a call that gives a `title` (or one of four tool names in `kinds.rs`) whose result names exactly one link, without a query. A page published by a subagent, or by a command, is not seen.
 
+A chat archived before these pointers were kept has only the files of the file tools. The sweep reads each such chat once more by itself, newest first, 32 MiB of transcripts per sweep beside its usual work, exactly as far as it is archived and only when that part still hashes the same. It appends what the turns worked on; messages, positions, stamps and notes stay as they are and no stretch starts. A chat whose transcript is gone keeps what it has. Until it is done the scope line says how many chats wait.
+
 Freshness: the sweep takes the oldest transcripts first and 32 MiB at a time, so it may not reach a chat that has just run. `recent_work` therefore reads what lies beyond the archive itself, newest chat first, at most 16 MiB of a chat (its end), 64 MiB and 2 seconds in all, and writes nothing. Of a long transcript never archived it sees the last 16 MiB; the answer says how many chats were read in part, not reached, unreadable or gone. The boundary of a learned root and `session forget` hold here too.
 
 ## Rules

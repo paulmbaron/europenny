@@ -589,3 +589,195 @@ fn what_came_in_ranks_over_what_was_made_and_read() {
             .contains("no index entry: 3 of the 4 documents")
     );
 }
+
+impl World {
+    /// The archive and the queue as a version left them that kept only the
+    /// files of the file tools.
+    fn as_before_pointers(&self) {
+        let strip = |p: PathBuf, keys: &[&str]| {
+            let text = std::fs::read_to_string(&p).unwrap();
+            let lines: Vec<String> = text
+                .lines()
+                .map(|l| {
+                    let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
+                    v.as_object_mut()
+                        .unwrap()
+                        .retain(|k, _| !keys.contains(&k.as_str()));
+                    v.to_string() + "\n"
+                })
+                .collect();
+            std::fs::write(&p, lines.concat()).unwrap();
+        };
+        let work = [
+            "files_more",
+            "named",
+            "named_more",
+            "read",
+            "read_more",
+            "pages",
+            "folders",
+            "until",
+            "pointers",
+        ];
+        for e in read_queue(&self.data()).unwrap().entries {
+            let raw = crate::archive_path(&self.data(), &e.session_id);
+            if raw.exists() {
+                strip(raw, &work);
+            }
+        }
+        strip(self.data().join(crate::QUEUE_FILE), &["archived_pointers"]);
+    }
+    fn raw(&self, id: &str) -> String {
+        std::fs::read_to_string(crate::archive_path(&self.data(), id)).unwrap()
+    }
+}
+
+/// A chat archived before this version is read again once: what it worked
+/// on is found, everything else stays as it was.
+#[test]
+fn an_earlier_archive_gains_what_the_chat_worked_on() {
+    let w = World::new();
+    let cwd = w.path("work");
+    let shell = |c: &str, ts: &str| tool("Bash", json!({"command": c}), ts, &cwd, false);
+    for (id, day) in [("old", 10), ("mid", 12), ("gone", 14)] {
+        let at = |h: u32| format!("2026-12-{day}T{h:02}:00:00Z");
+        w.chat(
+            id,
+            &[
+                typed("We keep the garden shed for now.", &at(9), &cwd),
+                shell(&format!("make > first-{id}.csv"), &at(10)),
+                typed("And now the table, please.", &at(11), &cwd),
+                write(&format!("{cwd}/{id}.md"), &at(12), &cwd),
+                shell(&format!("make > second-{id}.csv"), &at(13)),
+            ],
+        );
+    }
+    sweep(&w.data(), NOW, false).unwrap();
+    let digest = |id: &str| {
+        let d = crate::session_digest(&w.data(), id, crate::DigestRequest::default()).unwrap();
+        (d.stamp.clone(), d.render_text())
+    };
+    let note = json!({"session": "old", "stamp": digest("old").0, "resolutions": [
+        {"area": "general", "kind": "decision", "topic": "shed", "text": "The shed stays.",
+            "quote": "We keep the garden shed for now.", "position": 1}]});
+    crate::note_session(
+        &europenny_intake::IntakeConfig::new(w.data()),
+        &serde_json::from_value(note).unwrap(),
+        NOW,
+        crate::By::Full,
+    )
+    .unwrap();
+    w.as_before_pointers();
+    std::fs::remove_file(w.transcript("gone")).unwrap();
+    let state = || {
+        let mut q = read_queue(&w.data()).unwrap().entries;
+        q.retain(|e| e.session_id != "gone");
+        for e in &mut q {
+            e.archived_pointers = None;
+            e.probed = None;
+        }
+        let notes = w.data().join("_europenny/sessions/notes/old.md");
+        (
+            q,
+            std::fs::read_to_string(notes).unwrap(),
+            std::fs::read_to_string(w.data().join("_europenny/decisions.md")).unwrap(),
+            ["old", "mid"].map(digest),
+        )
+    };
+    let before = (state(), ["old", "mid", "gone"].map(|i| w.raw(i)));
+    assert!(w.find("first-old").places.is_empty());
+    let scope = w.find("old").render_text();
+    assert!(scope.contains("3 earlier chats known only by"), "{scope}");
+
+    // The newest first, one per sweep under a small bound.
+    let step = || {
+        let cfg = crate::queue::sessions_config(&w.data()).unwrap();
+        let mut rep = crate::SweepReport::default();
+        crate::pointers::sweep_pointers(&w.data(), &cfg, NOW, false, &mut rep, 1).unwrap();
+        (rep.archive.reread, rep.archive.reread_left)
+    };
+    sweep(&w.data(), NOW, true).unwrap();
+    assert_eq!(w.raw("mid"), before.1[1], "a dry run writes nothing");
+    // The deleted transcript is tried and left; `mid` comes before `old`.
+    assert_eq!(step(), (1, 2));
+    assert!(!w.find("first-mid").places.is_empty());
+    assert!(w.find("first-old").places.is_empty());
+    let rep = sweep(&w.data(), NOW, false).unwrap();
+    assert_eq!((rep.archive.reread, rep.archive.reread_left), (1, 0));
+    assert_eq!((rep.archive.sessions, rep.archive.stretches), (0, 0));
+    for f in ["first-old", "second-old", "first-mid", "second-mid"] {
+        let r = w.find(f);
+        assert_eq!(paths(&r), [format!("{cwd}/{f}.csv")], "{f}");
+    }
+    let first = &w.find("first-old").places[0].last;
+    assert_eq!(first.position, Some(1));
+
+    // Everything else is what it was; the archive was only added to.
+    assert_eq!(state(), before.0);
+    for (i, id) in ["old", "mid"].into_iter().enumerate() {
+        assert!(w.raw(id).starts_with(&before.1[i]));
+        let a = read_archive(&w.data(), id).unwrap().unwrap();
+        assert_eq!((a.stretches.len(), a.skipped), (1, 0));
+    }
+    assert_eq!(w.raw("gone"), before.1[2]);
+    assert_eq!(paths(&w.find("gone.md")), [format!("{cwd}/gone.md")]);
+    let scope = w.find("gone.md").render_text();
+    assert!(
+        scope.contains("1 chats whose transcript is gone"),
+        "{scope}"
+    );
+    // Once only, and a chat that goes on keeps it.
+    let raw = w.raw("old");
+    let rep = sweep(&w.data(), NOW, false).unwrap();
+    assert_eq!((rep.archive.reread, rep.archive.reread_left), (0, 0));
+    assert_eq!(w.raw("old"), raw);
+    w.more(
+        "old",
+        &write(&format!("{cwd}/late.md"), "2026-12-20T10:00:00Z", &cwd),
+    );
+    sweep(&w.data(), NOW, false).unwrap();
+    assert_eq!(w.find("second-old").places.len(), 1);
+    assert_eq!(w.find("first-old").places.len(), 1);
+    assert_eq!(w.find("late.md").places.len(), 1);
+}
+
+/// 80 chats of 3.75 MB archived by an earlier version, the hook's bound;
+/// run with `--release --ignored`.
+#[test]
+#[ignore = "writes 300 MB"]
+fn timing_of_the_second_read_of_80_chats() {
+    let w = World::new();
+    let cwd = w.path("work");
+    let result = json!({"type": "user", "timestamp": "2026-12-20T09:01:00Z", "isSidechain": false,
+        "cwd": cwd, "message": {"role": "user", "content": [
+            {"type": "tool_result", "content": "word ".repeat(1_000)}]}})
+    .to_string();
+    for c in 0..80 {
+        let mut lines = Vec::new();
+        for i in 0..240 {
+            lines.push(typed(&format!("Step {i}."), "2026-12-20T09:00:00Z", &cwd));
+            let cmd = json!({"command": format!("make > f{c}-{i}.csv")});
+            lines.push(tool("Bash", cmd, "2026-12-20T09:00:30Z", &cwd, false));
+            lines.extend(std::iter::repeat_n(result.clone(), 3));
+        }
+        w.chat(&format!("c{c}"), &lines);
+    }
+    while sweep(&w.data(), NOW, false).unwrap().archive.remaining > 0 {}
+    w.as_before_pointers();
+    for n in 1.. {
+        let t = Instant::now();
+        let a = sweep(&w.data(), NOW, false).unwrap().archive;
+        eprintln!(
+            "sweep {n}: {:?}, {} read, {} wait",
+            t.elapsed(),
+            a.reread,
+            a.reread_left
+        );
+        if a.reread == 0 && a.reread_left == 0 {
+            break;
+        }
+    }
+    let t = Instant::now();
+    assert_eq!(w.find("f7-3.csv").places.len(), 1);
+    eprintln!("recent_work, cold: {:?}", t.elapsed());
+}

@@ -21,6 +21,7 @@ use crate::archive::{ArchiveEnd, ChatArchive, ChatCache, ChatMessage, archived_c
 use crate::error::SessionError;
 use crate::kinds::{FileKind, is_link, kind_of};
 use crate::names::{is_network_or_device, transcript_path_problem};
+use crate::pointers::pointers_due;
 use crate::queue::{
     QueueEntry, SessionsConfig, State, hide_entry, newest, queue_view, sessions_config, stat,
 };
@@ -68,6 +69,11 @@ pub struct ChatWork {
     pub unreadable: usize,
     /// Chats whose transcript went before it was archived.
     pub gone: usize,
+    /// Archived before this kept what a chat worked on: read again by the
+    /// next sweeps.
+    pub to_reread: usize,
+    /// The same, with the transcript gone: only what the file tools wrote.
+    pub only_written: usize,
     /// The client's own folders: the parents of its transcript roots.
     #[serde(skip)]
     pub client: Vec<String>,
@@ -164,6 +170,11 @@ pub(crate) fn chat_work_within(
         unreadable: archive.unreadable.len(),
         not_reached: archive.not_searched,
         gone: entries.iter().filter(|e| e.state == State::Gone).count(),
+        to_reread: entries.iter().filter(|e| pointers_due(e)).count(),
+        only_written: entries
+            .iter()
+            .filter(|e| e.state == State::Archived && e.archived_pointers.is_none())
+            .count(),
         ..ChatWork::default()
     };
     for e in &entries {
@@ -847,6 +858,14 @@ pub fn recent_work(work: &ChatWork, skip: &Skip, req: &RecentRequest) -> RecentW
                 "chats read only in their newest part (at most {} MB each)",
                 LIVE_CHAT_BYTES / (1024 * 1024)
             ),
+        ),
+        (
+            work.to_reread,
+            "earlier chats known only by the files their file tools wrote (the next sweeps read them again, newest first)".to_string(),
+        ),
+        (
+            work.only_written,
+            "chats whose transcript is gone, known only by those".to_string(),
         ),
         (work.unreadable, "chats that could not be read".to_string()),
         (

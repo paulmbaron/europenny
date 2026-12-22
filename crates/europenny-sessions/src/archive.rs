@@ -28,6 +28,7 @@ use crate::agents::{AGENT_BYTES, add_agents, stamp_time};
 use crate::error::SessionError;
 use crate::kinds::{Page, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
+use crate::pointers::{POINTER_VERSION, TurnPointers};
 use crate::queue::{
     QueueEntry, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest, noted_part,
     read_own_file, read_queue, sessions_config, stat, store_queue,
@@ -207,6 +208,10 @@ pub enum ArchiveLine {
         /// the typed marker, ...): the digest says it from the archive too.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stats: Option<ReadStats>,
+        /// What turns of the stretch worked on, read again for an archive
+        /// from before that was kept: in place of what their lines say.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        pointers: Vec<TurnPointers>,
     },
 }
 
@@ -388,12 +393,23 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                 }
             }
             ArchiveLine::Read {
-                bytes, hash, stats, ..
+                bytes,
+                hash,
+                stats,
+                pointers,
+                ..
             } => {
                 let Some(s) = stretches.last_mut() else {
                     skipped += 1;
                     continue;
                 };
+                for p in pointers {
+                    let at = s.messages.binary_search_by_key(&p.position, |m| m.position);
+                    match at.ok().and_then(|i| s.messages.get_mut(i)) {
+                        Some(m) => p.apply(m),
+                        None => skipped += 1,
+                    }
+                }
                 match parse_stamp(&format!("{bytes}:{hash}")) {
                     Some((b, h)) if !s.points.iter().any(|(x, _)| *x == b) => {
                         if let Some(st) = stats
@@ -522,7 +538,7 @@ pub struct ArchiveStep {
 }
 
 /// The hash of the first `n` bytes of `t`, when it is known.
-fn known_hash(t: &Transcript, n: u64) -> Option<&str> {
+pub(crate) fn known_hash(t: &Transcript, n: u64) -> Option<&str> {
     if n == t.read_bytes {
         Some(t.read_hash.as_str())
     } else {
@@ -605,6 +621,7 @@ pub fn plan_append(
         bytes,
         hash,
         at: now.to_string(),
+        pointers: Vec::new(),
     };
     match (restart, latest) {
         (None, Some(s)) => {
@@ -688,7 +705,7 @@ pub fn plan_append(
 }
 
 /// Append `lines` to the session's archive under the held lock.
-fn write_lines(
+pub(crate) fn write_lines(
     lock: &JournalLock,
     session: &str,
     lines: &[ArchiveLine],
@@ -760,6 +777,11 @@ pub(crate) fn take_in(
     }
     entry.archived = Some(stamp.to_string());
     entry.archived_parser = Some(PARSER_VERSION);
+    // A stretch written whole holds every turn's work; a chat that only
+    // went on keeps what it had.
+    if archive.is_none() || step.new_stretch {
+        entry.archived_pointers = Some(POINTER_VERSION);
+    }
     entry.archived_position = step.last_position.or(entry.archived_position);
     settle_before_boundary(entry, t, left.total());
     Ok(Some(step))
@@ -978,6 +1000,10 @@ pub struct ArchiveSweep {
     /// Sessions waiting: left for the next sweep by the bound (in a dry run,
     /// all that are due).
     pub remaining: usize,
+    /// Chats archived before this kept what they worked on and read again
+    /// for it, and those still waiting.
+    pub reread: usize,
+    pub reread_left: usize,
     pub warnings: Vec<String>,
 }
 
@@ -1005,6 +1031,12 @@ impl ArchiveSweep {
                 self.sessions, self.messages, self.stretches, self.remaining
             ));
         }
+        if self.reread > 0 || self.reread_left > 0 {
+            s.push_str(&format!(
+                "  archive: {} earlier chats read again for the files they worked on; {} wait for the next sweep\n",
+                self.reread, self.reread_left
+            ));
+        }
         for w in &self.warnings {
             s.push_str(&format!("  warning: {}\n", europenny_facts::one_line(w)));
         }
@@ -1030,7 +1062,7 @@ fn archive_due(e: &QueueEntry) -> bool {
 }
 
 /// True when a newer version of this program archived the transcript.
-fn by_newer(e: &QueueEntry) -> bool {
+pub(crate) fn by_newer(e: &QueueEntry) -> bool {
     e.archived_parser.is_some_and(|p| p > PARSER_VERSION)
 }
 
@@ -1041,7 +1073,7 @@ fn taken_in(e: &QueueEntry, stamp: Option<&str>) -> bool {
 
 /// True when the archive's latest stretch was cut by newer rules: the
 /// transcript need not be read for it.
-fn latest_by_newer(a: Option<&PrintedArchive>) -> bool {
+pub(crate) fn latest_by_newer(a: Option<&PrintedArchive>) -> bool {
     a.and_then(|(a, _)| a.latest())
         .is_some_and(Stretch::by_newer)
 }
@@ -1425,6 +1457,7 @@ pub fn forget(
         e.forgotten = Some(now.to_string());
         e.archived = None;
         e.archived_parser = None;
+        e.archived_pointers = None;
         e.archived_position = None;
         if e.state == State::Archived {
             e.state = State::Gone;
