@@ -660,14 +660,13 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     let plain = hello(&mut s, "claude-code");
     s.call(2, "overview", json!({}));
     std::thread::sleep(std::time::Duration::from_millis(500));
-    assert!(!own.join("sweep.json").exists());
+    assert!(!own.join("brief.json").exists());
     end(s);
     // The first start of Codex finds it.
     let mut s = Session::start_beside(&data, &db, &[], "", &codex);
     hello(&mut s, "codex-mcp-client");
     wait(own.join("clients.json"));
     wait(own.join("brief.json"));
-    wait(own.join("sweep.json"));
     end(s);
     // A chat typed after that.
     let at = chrono::Utc::now() + chrono::Duration::seconds(2);
@@ -698,7 +697,7 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     std::fs::write(&file, chat + "\n").unwrap();
     // A sweep of minutes ago is enough; later the next one runs. Its brief
     // comes with the instructions.
-    let sweep = own.join("sweep.json");
+    let sweep = own.join("brief.json");
     let ran = std::fs::read(&sweep).unwrap();
     let mut s = Session::start_beside(&data, &db, &[], "", &codex);
     let first = hello(&mut s, "codex-mcp-client");
@@ -707,7 +706,9 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     std::thread::sleep(std::time::Duration::from_millis(500));
     assert_eq!(std::fs::read(&sweep).unwrap(), ran);
     end(s);
-    std::fs::write(&sweep, r#"{"at":"2026-01-01T00:00:00Z","empty":0}"#).unwrap();
+    let mut old: Value = serde_json::from_slice(&ran).unwrap();
+    old["built"] = json!("2026-01-01T00:00:00Z");
+    std::fs::write(&sweep, old.to_string()).unwrap();
     let mut s = Session::start_beside(&data, &db, &[], "", &codex);
     hello(&mut s, "codex-mcp-client");
     wait(own.join("raw").join(format!("{ID}.jsonl")));

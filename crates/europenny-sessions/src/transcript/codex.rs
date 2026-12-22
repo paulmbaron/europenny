@@ -625,7 +625,8 @@ fn changed(b: &mut Builder, p: &Value, at: Option<&str>) {
     here(b, at, None);
 }
 
-/// A command that ran: what it names, never the command itself.
+/// A command that ran: the files it writes and its folders, never the
+/// command itself.
 fn ran(b: &mut Builder, args: &[&str], cwd: Option<&str>) {
     if args.is_empty() {
         return;
@@ -637,7 +638,7 @@ fn ran(b: &mut Builder, args: &[&str], cwd: Option<&str>) {
     folders.extend(cwd);
     b.turn().merge(Touched {
         targets: n.targets,
-        mentions: n.mentions,
+        unresolved: n.unresolved,
         folders,
         ..Touched::default()
     });
@@ -680,7 +681,7 @@ fn tool(b: &mut Builder, call: &Value, result: Option<&Value>) {
     let failed = ["is_error", "isError"]
         .iter()
         .any(|k| result.get(k).and_then(Value::as_bool) == Some(true));
-    if failed || !publishes(name, title.as_deref()) {
+    if failed || !publishes(name) {
         return;
     }
     let texts: Vec<&str> = result
@@ -785,7 +786,7 @@ pub(crate) mod tests {
                 "content": [{"type": "input_text", "text": "We sell the boat in May."}]})),
             user(T1, THREAD, "We sell the boat in May."),
             item(T2, THREAD, json!({"type": "CommandExecution", "id": "c",
-                "command": ["/bin/bash", "-lc", "cp a.txt out/list.csv"],
+                "command": ["/bin/bash", "-lc", "cp a.txt out/list.csv; cat /w/key.txt > $OUT/b.txt"],
                 "cwd": "file:///w/my%20boat", "status": "completed"})),
             item(T2, THREAD, json!({"type": "FileChange", "id": "f", "status": "completed",
                 "changes": {"/w/boat/ad.md": {"type": "add", "content": "x"},
@@ -811,11 +812,9 @@ pub(crate) mod tests {
         assert_eq!(m.until.as_deref(), Some(T2));
         assert_eq!(m.reply.as_deref(), Some("Shall I write the ad?"));
         assert_eq!(m.files, ["/w/boat/ad.md", "/w/boat/notes/new.md"]);
-        assert!(
-            m.named.contains(&"/w/my boat/out/list.csv".to_string()),
-            "{:?}",
-            m.named
-        );
+        // What a command writes; not what it reads.
+        assert_eq!(m.named, ["/w/my boat/out/list.csv"]);
+        assert_eq!(m.unresolved, 1);
         assert_eq!(m.folders, ["/w/boat", "/w/my boat"]);
         assert_eq!(m.pages[0].url, "https://example.org/p/1");
         assert_eq!(

@@ -380,7 +380,7 @@ fn a_rewritten_transcript_starts_a_new_stretch() {
     assert_eq!(a.stretches[1].messages[0].position, 1);
     // Search sees both stretches' words.
     let chats = archived_chats(&w.data).unwrap();
-    assert_eq!(chats.messages.len(), 3);
+    assert_eq!(chats.messages().count(), 3);
     assert_eq!(w.entry("s-rw").archived_position, Some(1));
     drop(p);
 }
@@ -635,6 +635,7 @@ fn archive_lines_are_read_strictly_but_skipped_one_by_one() {
             files_more: 0,
             named: vec![],
             named_more: 0,
+            unresolved: 0,
             read: vec![],
             read_more: 0,
             pages: vec![],
@@ -842,7 +843,7 @@ fn archived_chats_list_every_typed_message_once() {
     let c = archived_chats(&w.data).unwrap();
     assert_eq!(c.sessions, 1);
     assert_eq!(c.unreadable.len(), 1);
-    let texts: Vec<&str> = c.messages.iter().map(|m| m.text.as_str()).collect();
+    let texts: Vec<&str> = c.messages().map(|m| m.text.as_str()).collect();
     assert_eq!(
         texts,
         [
@@ -850,8 +851,8 @@ fn archived_chats_list_every_typed_message_once() {
             "Wir bleiben noch ein Jahr in der Wohnung."
         ]
     );
-    assert_eq!(c.messages[1].position, 2);
-    assert_eq!(c.messages[1].session, "s-x");
+    assert_eq!(c.messages().nth(1).unwrap().position, 2);
+    assert_eq!(c.messages().nth(1).unwrap().session, "s-x");
     let empty = tempfile::tempdir().unwrap();
     assert_eq!(
         archived_chats(empty.path()).unwrap(),
@@ -1136,7 +1137,7 @@ fn a_forget_stays_and_untimed_messages_stay_apart() {
     w.sweep();
     let c = archived_chats(&w.data).unwrap();
     assert_eq!(
-        c.messages.iter().filter(|m| m.session == "s-u").count(),
+        c.messages().filter(|m| m.session == "s-u").count(),
         2,
         "{c:?}"
     );

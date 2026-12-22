@@ -132,7 +132,8 @@ fn a_codex_chat_is_found_archived_and_read_from_when_it_was_found() {
         (0, 1, 1)
     );
     // What its turns worked on is kept from the start: no second reading.
-    assert!(w.entry(THREAD).unwrap().archived_pointers.is_some());
+    let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
+    assert_eq!((work.to_reread, work.only_written), (0, 0));
     assert_eq!((rep.archive.reread, rep.archive.reread_left), (0, 0));
     let d = w.digest(THREAD).unwrap();
     assert_eq!(
@@ -337,8 +338,19 @@ fn a_subagents_thread_is_registered_once_and_never_read() {
         "",
     )
     .unwrap();
+    let unregistered = |w: &World| {
+        chat_work(&w.data, &mut ChatCache::default(), u64::MAX)
+            .unwrap()
+            .unregistered
+    };
     assert_eq!(w.sweep(LATER).empty, 1);
     assert!(w.entry(empty).is_none());
+    assert_eq!(unregistered(&w), 0);
+    // Typed into since: said until a sweep has it.
+    set_time(&w.put(empty, &chat(empty)), "2026-12-20T10:00:05Z");
+    assert_eq!(unregistered(&w), 1);
+    w.sweep(LATER);
+    assert_eq!(unregistered(&w), 0);
 }
 
 #[test]
@@ -354,7 +366,7 @@ fn a_client_left_out_is_out_everywhere() {
     let w = World::found();
     w.put(THREAD, &chat(THREAD));
     w.sweep(LATER);
-    let searched = |w: &World| archived_chats(&w.data).unwrap().messages.len();
+    let searched = |w: &World| archived_chats(&w.data).unwrap().messages().count();
     assert_eq!(searched(&w), 1);
     w.settings("[sessions]\nleave_out = [\"codex\"]\n");
     let mut more = chat(THREAD);
@@ -371,7 +383,7 @@ fn a_client_left_out_is_out_everywhere() {
         let e = register_from_roots(&w.data, THREAD, LATER).unwrap_err();
         assert!(e.to_string().contains(why), "{e}");
         let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
-        assert!(work.turns.is_empty());
+        assert_eq!((work.turns.len(), work.unregistered), (0, 0));
     };
     out(&w, "leave_out");
     let rep = w.sweep("2026-12-20T14:00:00.000Z");
@@ -397,7 +409,7 @@ fn settings_that_cannot_be_read_open_nothing() {
         let r = sweep_with(&w.data, LATER, false, &homes, &mut || {});
         assert!(r.is_err());
         assert!(w.digest(THREAD).is_err());
-        assert!(archived_chats(&w.data).unwrap().messages.is_empty());
+        assert!(archived_chats(&w.data).unwrap().messages().next().is_none());
         let work = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
         assert!(work.turns.is_empty());
         let lines = coverage(&w.data).unwrap().lines();
@@ -407,7 +419,6 @@ fn settings_that_cannot_be_read_open_nothing() {
                 .any(|l| l.contains("until the settings can be read")),
             "{lines:?}"
         );
-        assert!(lines.iter().any(|l| l.contains("the sweep of 2026-12-20")));
     }
     let e = sessions_config(&w.data)
         .map(|_| ())
@@ -481,36 +492,15 @@ fn what_cannot_be_read_is_in_the_coverage() {
     let z = PathBuf::from(w.put(THREAD, &[]).to_string_lossy().into_owned() + ".zst");
     std::fs::write(&z, "nothing packed").unwrap();
     std::fs::remove_file(z.with_extension("")).unwrap();
-    std::fs::write(w.put("0199a1b2-0000-7000-8000-0000000000cc", &[]), "").unwrap();
     w.sweep(LATER);
     let c = coverage(&w.data).unwrap();
-    let has = |s: &str| c.notes.iter().any(|l| l.contains(s));
     assert!(
-        has("1 chat(s) cannot be read") && has("1 transcripts were empty"),
+        c.notes
+            .iter()
+            .any(|l| l.contains("1 chat(s) cannot be read")),
         "{:?}",
         c.notes
     );
-    // How the last sweep went, for the next one.
-    let l = last_sweep(&w.data).unwrap();
-    assert_eq!(
-        (l.at.as_str(), l.empty, l.problem.is_none()),
-        (LATER, 1, true)
-    );
-    assert!(l.just_ran("2026-12-20T12:05:00.000Z", 10));
-    assert!(!l.just_ran("2026-12-20T12:11:00.000Z", 10));
-    assert!(!l.just_ran("2026-12-20T11:00:00.000Z", 10));
-    let failed = LastSweep {
-        problem: Some("x".into()),
-        ..l
-    };
-    assert!(!failed.just_ran("2026-12-20T12:05:00.000Z", 10));
-    // Another write running is no failure of the sweep.
-    let lock = europenny_intake::JournalLock::acquire(&w.data).unwrap();
-    let homes = ClientHomes::none().with(Client::Codex, &w.codex);
-    let e = sweep_with(&w.data, LATER, false, &homes, &mut || {}).unwrap_err();
-    drop(lock);
-    assert!(e.is_busy(), "{e}");
-    assert!(last_sweep(&w.data).unwrap().problem.is_none());
 }
 
 #[test]

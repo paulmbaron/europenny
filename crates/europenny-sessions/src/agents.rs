@@ -76,6 +76,7 @@ pub(crate) fn add_agents(
     budget: u64,
     deadline: Option<Instant>,
 ) -> u64 {
+    t.agents_read = true;
     let Some(first) = t.messages.iter().find_map(|m| m.time.as_deref()) else {
         return 0;
     };

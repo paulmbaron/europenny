@@ -129,6 +129,15 @@ fn sweeps_at_start(s: &Settings, homes: &ClientHomes) -> bool {
 
 /// A sweep less than this many minutes ago is enough.
 const SWEEP_AGAIN_MINUTES: i64 = 10;
+
+/// True when the sweep that stored the start brief at `built` ran less
+/// than [`SWEEP_AGAIN_MINUTES`] before `now`. A pure decision.
+fn just_swept(built: &str, now: &str) -> bool {
+    let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    matches!((t(built), t(now)), (Some(b), Some(n))
+        if n >= b && n - b < chrono::Duration::minutes(SWEEP_AGAIN_MINUTES))
+}
+
 /// How long a sweep that met another write waits before its one retry.
 const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -142,11 +151,9 @@ fn sweep_beside(s: &Settings) {
         .name("sweep".into())
         .spawn(move || {
             let homes = crate::cmd_session::client_homes();
-            let ran = europenny_sessions::last_sweep(&s.data_dir);
+            let brief = europenny_mcp::read_stored_brief(&s.data_dir);
             let now = europenny_sessions::now_text();
-            if !sweeps_at_start(&s, &homes)
-                || ran.is_some_and(|l| l.just_ran(&now, SWEEP_AGAIN_MINUTES))
-            {
+            if !sweeps_at_start(&s, &homes) || brief.is_some_and(|b| just_swept(&b.built, &now)) {
                 return;
             }
             let sweep = || {
@@ -210,6 +217,15 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_sweep_of_minutes_ago_is_enough() {
+        let built = "2026-12-20T12:00:00.000Z";
+        assert!(just_swept(built, "2026-12-20T12:05:00.000Z"));
+        assert!(!just_swept(built, "2026-12-20T12:11:00.000Z"));
+        assert!(!just_swept(built, "2026-12-20T11:00:00.000Z"));
+        assert!(!just_swept("", built));
     }
 
     #[test]

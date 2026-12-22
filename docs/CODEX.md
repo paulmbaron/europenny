@@ -63,7 +63,7 @@ Restart Codex. Try a question about a subject already on file:
 | Look up a project, decision, paper, payment or deadline | Yes. Read again when another client is working on the record. |
 | File a letter, index a document, import a statement | Yes, with the full profile. |
 | What you decide in a Codex chat | Copied by the next sweep; a later session in either client notes it with your exact words (`session_queue`, `session_digest`, `session_note`). Not in the same turn: a Codex chat is not told its own session id. |
-| Files a chat wrote or named in a command, folders, published pages (`recent_work`) | Yes. Not what its subagents wrote. |
+| Files a chat wrote, by an edit or a command, folders, published pages (`recent_work`) | Yes. Not what its subagents wrote. |
 | A brief when a chat starts | In the server's instructions, as the last sweep stored it (full profile). The names of your areas and active projects go into every Codex chat with it. How much of it the model sees is up to Codex; ask for the overview when in doubt. |
 | Registering at the start, before a compaction and at the end | No hooks: sweeps do it. |
 | A chat Codex has compressed (`.jsonl.zst`, after some days) | Yes, as the same chat: nothing is read twice, and notes stay valid. |

@@ -140,11 +140,6 @@ pub struct QueueEntry {
     /// the stamp is the same.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_parser: Option<u32>,
-    /// The version of what the archive keeps of each turn's work (files,
-    /// folders, documents, pages; [`crate::pointers`]) for the whole chat:
-    /// absent when it was archived before those were kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub archived_pointers: Option<u32>,
     /// The last typed position the archive holds (its latest stretch).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub archived_position: Option<usize>,
@@ -833,7 +828,6 @@ pub fn register(
             source: source.to_string(),
             archived: None,
             archived_parser: None,
-            archived_pointers: None,
             archived_position: None,
             forgotten: None,
             lost_bytes: None,
@@ -917,6 +911,12 @@ fn fold(entries: &mut Vec<QueueEntry>, marks: &[(String, SpoolMark)]) -> usize {
             e.state = State::Refused;
             e.reason = Some(r.clone());
             changed += 1;
+        }
+        // A hook of a running chat takes it back.
+        if e.stamp.is_none() && matches!(e.state, State::New | State::Gone) {
+            let ended = matches!(m.event.as_deref(), Some("SessionEnd" | "PreCompact"));
+            e.state = if ended { State::Gone } else { State::New };
+            e.reason = ended.then(|| ENDED_UNSEEN.to_string());
         }
     }
     changed
@@ -1242,19 +1242,27 @@ pub fn register_from_roots(
     Ok(l.queue.entries.into_iter().find(|e| e.session_id == id))
 }
 
-/// Sessions whose transcript went away before any note read them.
-/// True for a chat a hook registered whose transcript nobody has seen yet:
-/// the client writes the file only with the first message, after the
-/// SessionStart hook ran.
+/// True for a chat a hook registered in the last day whose transcript
+/// nobody has seen yet: the client writes the file only with the first
+/// message, after the SessionStart hook ran.
 pub fn not_started(e: &QueueEntry) -> bool {
     e.state == State::New && e.stamp.is_none()
 }
 
+/// Why a chat is gone that a hook reported at its end, or as compacted,
+/// without a transcript.
+const ENDED_UNSEEN: &str = "it ended or was compacted, and no transcript is at its path";
+/// Why a chat is gone that has shown no transcript for a day.
+const NEVER_SEEN: &str = "no transcript appeared at its path within a day";
+
 /// Look again at the chats whose transcript was never seen: one that is
-/// there now is an ordinary new chat, any other has not started. An entry
-/// an earlier version called gone for this reason is set right. In memory;
-/// a sweep stores it.
-fn look_for_unseen(entries: &mut [QueueEntry]) {
+/// there now is an ordinary new chat. Any other has not started, and is gone
+/// when a hook reported its end or a day has passed since the last hook. An
+/// entry an earlier version called gone too soon is set right. In memory; a
+/// sweep stores it.
+fn look_for_unseen(entries: &mut [QueueEntry], now: &str) {
+    let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    let day = chrono::TimeDelta::days(1);
     for e in entries {
         if e.stamp.is_some()
             || !matches!(e.state, State::New | State::Gone)
@@ -1262,12 +1270,18 @@ fn look_for_unseen(entries: &mut [QueueEntry]) {
         {
             continue;
         }
-        e.state = State::New;
-        e.reason = None;
+        let ended = e.reason.as_deref() == Some(ENDED_UNSEEN);
+        let old = time(now)
+            .zip(time(&e.last_marked))
+            .is_some_and(|(n, m)| n - m > day);
+        (e.state, e.reason) = (State::New, None);
         if let Some(s) = stat(Path::new(&e.transcript)) {
             e.size = Some(s.size);
             e.modified = s.modified;
             e.stamp = Some(s.stamp);
+        } else if ended || old {
+            e.state = State::Gone;
+            e.reason = Some(if ended { ENDED_UNSEEN } else { NEVER_SEEN }.to_string());
         }
     }
 }
@@ -1334,6 +1348,7 @@ fn unreadable_lines(entries: &[QueueEntry], which: fn(&QueueEntry) -> bool) -> V
 /// Reasons named at most where chats cannot be read.
 const MAX_REASONS: usize = 3;
 
+/// Sessions whose transcript went away before any note read them.
 fn gone_unread(entries: &[QueueEntry]) -> usize {
     entries.iter().filter(|e| gone_before_read(e)).count()
 }
@@ -1462,7 +1477,7 @@ pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
         )));
     }
     let mut q = read_queue(data_dir)?;
-    look_for_unseen(&mut q.entries);
+    look_for_unseen(&mut q.entries, &now_text());
     let roots = sessions_config(data_dir).map_or(0, |c| c.all_roots().len());
     let view = QueueView {
         pending_marks: spool_waiting(data_dir),
@@ -1510,73 +1525,7 @@ fn open_view(data_dir: &Path, entries: Vec<QueueEntry>) -> QueueView {
             .into_iter()
             .map(|l| format!("sessions: {l}")),
     );
-    if let Some(l) = last_sweep(data_dir) {
-        if let Some(why) = &l.problem {
-            v.notes
-                .push(format!("sessions: the sweep of {} failed: {why}", l.at));
-        }
-        if l.empty > 0 {
-            v.notes.push(format!(
-                "sessions: {} transcripts were empty at the last sweep: looked at again when they grow",
-                l.empty
-            ));
-        }
-    }
     v
-}
-
-/// How the last sweep went, relative to the data folder.
-pub const LAST_SWEEP_FILE: &str = "_europenny/sessions/sweep.json";
-const LAST_SWEEP_NAME: &str = "sweep.json";
-
-/// What the last sweep left behind for the views and the next one.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LastSweep {
-    pub at: String,
-    /// Why it failed, when it did.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub problem: Option<String>,
-    /// Empty transcripts it met.
-    #[serde(default)]
-    pub empty: usize,
-}
-
-impl LastSweep {
-    /// True when it went well less than `minutes` before `now`. A pure
-    /// decision.
-    pub fn just_ran(&self, now: &str, minutes: i64) -> bool {
-        let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
-        self.problem.is_none()
-            && matches!((t(&self.at), t(now)), (Some(a), Some(n))
-                if n >= a && n - a < chrono::Duration::minutes(minutes))
-    }
-}
-
-/// How the last sweep went; `None` when none ran or it cannot be read.
-pub fn last_sweep(data_dir: &Path) -> Option<LastSweep> {
-    let t = read_own_file(&data_dir.join(LAST_SWEEP_FILE)).ok()??;
-    serde_json::from_str(&t).ok()
-}
-
-/// Keep how a sweep went. Not of one that only waited for another write,
-/// nor beside a file of a newer version: then nothing is written, and the
-/// views meet the same file and say so.
-fn keep_last(data_dir: &Path, now: &str, r: &Result<SweepReport, SessionError>) {
-    let l = LastSweep {
-        at: now.to_string(),
-        problem: r
-            .as_ref()
-            .err()
-            .map(|e| europenny_facts::one_line(&e.to_string())),
-        empty: r.as_ref().map_or(0, |r| r.empty),
-    };
-    let newer = |p: &String| p.contains(europenny_facts::NEWER_VERSION);
-    if matches!(r, Err(e) if e.is_busy()) || l.problem.as_ref().is_some_and(newer) {
-        return;
-    }
-    if let (Ok(lock), Ok(bytes)) = (JournalLock::acquire(data_dir), serde_json::to_vec(&l)) {
-        let _ = lock.replace_tool_file(&[SESSIONS_DIR], LAST_SWEEP_NAME, &bytes);
-    }
 }
 
 /// The queue with the spool folded in, without writing anything.
@@ -1591,7 +1540,7 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     let mut entries = q.entries;
     fold(&mut entries, &spool.marks);
     follow_packing(&mut entries);
-    look_for_unseen(&mut entries);
+    look_for_unseen(&mut entries, &now_text());
     Ok(QueueView {
         pending_marks: spool.marks.len(),
         bad_lines: q.bad_lines.len(),
@@ -2383,6 +2332,31 @@ fn list_root(root: &str, rep: &mut SweepReport) -> crate::client::Listing {
     }
 }
 
+/// How many transcripts of the roots a sweep would register: those the
+/// queue does not have, one from before a learned root apart.
+pub(crate) fn unregistered(cfg: &SessionsConfig, entries: &[QueueEntry]) -> usize {
+    let known: std::collections::HashSet<&str> =
+        entries.iter().map(|e| e.session_id.as_str()).collect();
+    let mut rep = SweepReport::default();
+    let mut n = 0;
+    for (root, since) in cfg.listed_roots() {
+        n += list_root(&root, &mut rep)
+            .files
+            .iter()
+            .filter(|(id, path, st)| {
+                let path = path.to_string_lossy();
+                !known.contains(id.as_str())
+                    && closed(Ok(cfg), &path).is_none()
+                    && (st.size > 0 || Client::of(&path).has_hooks())
+                    && since
+                        .as_deref()
+                        .is_none_or(|s| after_learned(st.modified.as_deref(), s))
+            })
+            .count();
+    }
+    n
+}
+
 /// Fold the spool into the queue, register transcripts in the configured
 /// roots that the queue misses or that changed, mark the ones that are gone,
 /// and take a short look at new ones. Under the write lock; one run log
@@ -2437,20 +2411,6 @@ fn find_clients(
 /// lock let go, before the archive step (the command line stores the start
 /// brief there, so a sweep cut off while archiving has refreshed it).
 pub fn sweep_with(
-    data_dir: &Path,
-    now: &str,
-    dry_run: bool,
-    homes: &ClientHomes,
-    before_archive: &mut dyn FnMut(),
-) -> Result<SweepReport, SessionError> {
-    let r = sweep_steps(data_dir, now, dry_run, homes, before_archive);
-    if !dry_run {
-        keep_last(data_dir, now, &r);
-    }
-    r
-}
-
-fn sweep_steps(
     data_dir: &Path,
     now: &str,
     dry_run: bool,
@@ -2578,7 +2538,7 @@ fn sweep_steps(
         rep.warnings
             .push(format!("{n} registered chat(s) are not read yet: {why}"));
     }
-    look_for_unseen(&mut l.queue.entries);
+    look_for_unseen(&mut l.queue.entries, now);
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     let mut pre_reads = std::collections::HashMap::new();
