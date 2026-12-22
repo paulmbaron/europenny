@@ -65,7 +65,7 @@ auto_renewal = { kind = "flag", meaning = "The contract renews unless cancelled"
 cancellation_date = { kind = "date", meaning = "Day notice was given", aliases = ["cancelled_on", "notice_given_on"] }
 cancellation_effective_date = { kind = "date", meaning = "Day a cancellation takes effect", aliases = ["terminated_effective", "cancellation_effective"] }
 payment_day = { kind = "count", meaning = "Day of the month a payment is due or debited", aliases = ["due_day", "debit_day"] }
-payment_frequency = { kind = "class", meaning = "How often it is paid: monthly, quarterly, yearly", aliases = ["billing_cycle", "payment_interval"] }
+payment_frequency = { kind = "text", meaning = "How often it is paid: monthly, quarterly, yearly", aliases = ["billing_cycle", "payment_interval"] }
 monthly_cost = { kind = "money", cadence = "monthly", meaning = "Total per month when no specific key fits", aliases = ["monthly_total", "cost_monthly"] }
 yearly_cost = { kind = "money", cadence = "yearly", meaning = "Total per year when no specific key fits", aliases = ["yearly_total", "annual_cost", "annual_total"] }
 setup_fee = { kind = "money", cadence = "one_off", meaning = "One-off fee at the start", aliases = ["sign_up_fee", "activation_fee", "joining_fee", "connection_fee"] }
@@ -110,7 +110,7 @@ registration_fee = { kind = "money", cadence = "one_off", types = ["lease", "veh
 list_price_gross = { kind = "money", cadence = "one_off", types = ["lease", "vehicle"], meaning = "Gross list price including options", aliases = ["gross_list_price"] }
 delivery_date = { kind = "date", types = ["lease", "vehicle"], meaning = "Day the vehicle was handed over", aliases = ["handover_date", "handed_over_on"] }
 return_date = { kind = "date", types = ["lease"], meaning = "Day the vehicle goes back", aliases = ["return_by", "handback_date"] }
-lease_type = { kind = "class", types = ["lease"], meaning = "Kilometre lease or residual value lease", aliases = ["leasing_type"] }
+lease_type = { kind = "text", types = ["lease"], meaning = "Kilometre lease or residual value lease", aliases = ["leasing_type"] }
 gap_cover = { kind = "flag", types = ["lease"], meaning = "GAP cover included", aliases = ["gap_included"] }
 
 # Vehicle.
@@ -175,7 +175,7 @@ yearly_consumption = { kind = "count", scope = "document", cadence = "yearly", t
 meter_reading = { kind = "count", scope = "document", types = ["utility"], meaning = "Meter reading", aliases = ["meter_value"] }
 meter_reading_date = { kind = "date", scope = "document", types = ["utility"], meaning = "Day of the meter reading", aliases = ["reading_date"] }
 meter_number = { kind = "identifier", types = ["utility"], meaning = "Meter number", aliases = ["meter_no", "meter_id"] }
-energy_type = { kind = "class", types = ["utility"], meaning = "Electricity, gas, water or heat", aliases = ["supply_type"] }
+energy_type = { kind = "text", types = ["utility"], meaning = "Electricity, gas, water or heat", aliases = ["supply_type"] }
 
 # Employment.
 yearly_salary_gross = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Gross salary per year", aliases = ["annual_gross_salary", "yearly_gross_salary", "gross_annual_salary"] }
@@ -205,7 +205,7 @@ effective_rate = { kind = "percent", types = ["loan"], meaning = "Effective annu
 remaining_balance = { kind = "money", scope = "document", cadence = "one_off", types = ["loan"], meaning = "Debt left on the document date", aliases = ["outstanding_balance", "remaining_debt"] }
 final_instalment = { kind = "money", cadence = "one_off", types = ["loan"], meaning = "Final (balloon) instalment", aliases = ["balloon_payment"] }
 fixed_rate_until = { kind = "date", types = ["loan"], meaning = "End of the fixed interest period", aliases = ["rate_fixed_until", "fixed_interest_until"] }
-first_instalment_date = { kind = "date", types = ["lease", "loan"], meaning = "Day of the first instalment", aliases = ["first_payment_date", "first_instalment", "first_debit", "first_debit_date"] }
+first_instalment_date = { kind = "date", types = ["lease", "loan"], meaning = "Day of the first instalment", aliases = ["first_payment_date", "first_debit_date"] }
 last_instalment_date = { kind = "date", types = ["loan"], meaning = "Day of the last instalment", aliases = ["last_payment_date"] }
 initial_repayment_rate = { kind = "percent", types = ["loan"], meaning = "Initial repayment per year, in percent", aliases = ["initial_repayment_percent"] }
 

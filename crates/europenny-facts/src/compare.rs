@@ -7,8 +7,6 @@
 //! flag does. Whether two wordings mean the same is for the session to
 //! judge: they are no conflict, and every place says that they differ.
 
-use std::collections::BTreeSet;
-
 use rust_decimal::Decimal;
 
 use crate::model::Value;
@@ -38,8 +36,7 @@ pub enum Agreement {
     Same,
     /// Two amounts of money within [`ROUNDING`].
     Rounding,
-    /// Texts that read differently without a sign that they contradict:
-    /// said, never raised as a conflict.
+    /// Texts in other words: said, never raised as a conflict.
     Wording,
     Differs,
 }
@@ -87,11 +84,7 @@ pub fn compare(
             }
         }
         (Value::Text(x), Value::Text(y)) => texts(kind, x, y),
-        // `3` with the unit months against `3 months to the end of a month`.
-        (Value::Text(x), Value::Number(y)) => typed_and_text(kind, &y.to_string(), x),
-        (Value::Number(x), Value::Text(y)) => typed_and_text(kind, &x.to_string(), y),
-        (Value::Text(x), Value::Date(y)) => typed_and_text(kind, &y.to_string(), x),
-        (Value::Date(x), Value::Text(y)) => typed_and_text(kind, &x.to_string(), y),
+        (Value::Text(_), _) | (_, Value::Text(_)) if !is_code(kind) => Agreement::Wording,
         _ => Agreement::Differs,
     }
 }
@@ -173,21 +166,18 @@ fn same_money(def: Option<&KeyDef>, a: &str, b: &str) -> bool {
         }
 }
 
-/// A number or date on one side, text on the other: they contradict when
-/// the text has no number or another one.
-fn typed_and_text(kind: Option<KeyKind>, typed: &str, text: &str) -> Agreement {
-    if matches!(kind, Some(KeyKind::Identifier | KeyKind::Class)) || numbers(text).is_empty() {
-        return Agreement::Differs;
-    }
-    texts(kind, typed, text)
+/// Keys whose texts stand for one of a set or one thing, not for a sentence.
+fn is_code(kind: Option<KeyKind>) -> bool {
+    matches!(
+        kind,
+        Some(KeyKind::Identifier | KeyKind::Class | KeyKind::Flag)
+    )
 }
 
 /// Two texts of one key. Spaces and case never tell two apart (an IBAN in
-/// groups of four). An identifier, flag or class must be equal otherwise.
-/// Elsewhere texts contradict when each has a number the other lacks (`X
-/// 430` and `X 430 Coupé` share theirs), when one number has another unit of
-/// time, or when only one of them denies or excludes something; a typed key
-/// also when a side has no number. All else is wording.
+/// groups of four). Otherwise an identifier, flag or class differs, and any
+/// other text is wording: whether the words mean the same is not decided
+/// here.
 fn texts(kind: Option<KeyKind>, a: &str, b: &str) -> Agreement {
     let squeeze = |s: &str| -> String {
         s.chars()
@@ -196,170 +186,12 @@ fn texts(kind: Option<KeyKind>, a: &str, b: &str) -> Agreement {
             .collect()
     };
     if squeeze(a) == squeeze(b) {
-        return Agreement::Same;
-    }
-    let (na, nb) = (numbers(a), numbers(b));
-    let typed = match kind {
-        Some(KeyKind::Identifier | KeyKind::Class | KeyKind::Flag) => return Agreement::Differs,
-        Some(KeyKind::Text) | None => false,
-        Some(_) => true,
-    };
-    let lacks = |x: &BTreeSet<Token>, y: &BTreeSet<Token>| {
-        x.iter().any(|t| !y.iter().any(|u| t.matches(u)))
-    };
-    if (lacks(&na, &nb) && lacks(&nb, &na))
-        || (typed && (na.is_empty() || nb.is_empty()))
-        || other_time(a, b)
-        || denies(a) != denies(b)
-    {
+        Agreement::Same
+    } else if is_code(kind) {
         Agreement::Differs
     } else {
         Agreement::Wording
     }
-}
-
-/// The words of a text, lowercase, without punctuation around them.
-fn words(s: &str) -> Vec<String> {
-    s.split_whitespace()
-        .map(|w| {
-            w.trim_matches(|c: char| !c.is_alphanumeric())
-                .to_lowercase()
-        })
-        .filter(|w| !w.is_empty())
-        .collect()
-}
-
-fn has_digit(s: &str) -> bool {
-    s.chars().any(|c| c.is_ascii_digit())
-}
-
-/// A word with a digit: a number or date in one notation, or a code.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Token {
-    text: String,
-    /// The digits with their separators, when letters stand around them
-    /// (`430d`, `kd-4711`).
-    digits: String,
-    letters: bool,
-}
-
-impl Token {
-    fn of(word: &str) -> Self {
-        let text = in_one_notation(word);
-        let digits = in_one_notation(text.trim_matches(|c: char| !c.is_ascii_digit()));
-        let letters = text.chars().any(char::is_alphabetic);
-        Token {
-            text,
-            digits,
-            letters,
-        }
-    }
-
-    /// The same, or one names only the number of the other (`430` and
-    /// `430d`); two codes with other letters are two.
-    fn matches(&self, o: &Token) -> bool {
-        self.text == o.text || (self.letters != o.letters && self.digits == o.digits)
-    }
-}
-
-/// `1.500,00` and `1500` as one number, `17.04.2029` as `2029-04-17`.
-fn in_one_notation(word: &str) -> String {
-    if let Ok(d) = chrono::NaiveDate::parse_from_str(word, "%d.%m.%Y") {
-        return d.to_string();
-    }
-    if word.is_empty() || !word.chars().all(|c| c.is_ascii_digit() || ".,".contains(c)) {
-        return word.to_string();
-    }
-    // The last separator is the decimal one, unless three digits follow it
-    // alone or it repeats.
-    let decimal = word.rfind(['.', ',']).filter(|i| {
-        let sep = &word[*i..=*i];
-        word.matches(sep).count() == 1
-            && (word.len() - i - 1 != 3 || word[..*i].contains(['.', ',']))
-    });
-    let digits = |s: &str| -> String { s.chars().filter(char::is_ascii_digit).collect() };
-    let plain = match decimal {
-        Some(i) => format!("{}.{}", digits(&word[..i]), digits(&word[i..])),
-        None => digits(word),
-    };
-    plain
-        .parse::<Decimal>()
-        .map_or(plain, |d| d.normalize().to_string())
-}
-
-fn numbers(s: &str) -> BTreeSet<Token> {
-    let words = words(s);
-    let with_digit = words.iter().filter(|w| has_digit(w));
-    with_digit.map(|w| Token::of(w)).collect()
-}
-
-/// The unit of time a word names, in English or German.
-fn time_unit(word: &str) -> Option<u8> {
-    const UNITS: &[&[&str]] = &[
-        &["day", "days", "tag", "tage", "tagen"],
-        &["week", "weeks", "woche", "wochen"],
-        &["month", "months", "monat", "monate", "monaten"],
-        &["quarter", "quarters", "quartal", "quartale", "quartalen"],
-        &["year", "years", "jahr", "jahre", "jahren"],
-    ];
-    let at = UNITS.iter().position(|u| u.contains(&word))?;
-    u8::try_from(at).ok()
-}
-
-/// True when one number is followed by another unit of time in each text:
-/// `3 months` against `3 weeks`.
-fn other_time(a: &str, b: &str) -> bool {
-    let spans = |s: &str| -> BTreeSet<(Token, u8)> {
-        let w = words(s);
-        w.iter()
-            .zip(w.iter().skip(1))
-            .filter(|(n, _)| has_digit(n))
-            .filter_map(|(n, u)| Some((Token::of(n), time_unit(u)?)))
-            .collect()
-    };
-    let (x, y) = (spans(a), spans(b));
-    x.iter().any(|(n, u)| {
-        let mut same = y.iter().filter(|(m, _)| m == n).peekable();
-        same.peek().is_some() && same.all(|(_, v)| v != u)
-    })
-}
-
-/// True when the text denies or excludes something, in English or German.
-fn denies(s: &str) -> bool {
-    const WORDS: &[&str] = &[
-        "no",
-        "not",
-        "none",
-        "never",
-        "neither",
-        "nor",
-        "without",
-        "waived",
-        "cannot",
-        "impossible",
-        "nein",
-        "nicht",
-        "nie",
-        "niemals",
-        "ohne",
-        "weder",
-        "noch",
-        "unmöglich",
-        "entfällt",
-        "entfallen",
-    ];
-    const STEMS: &[&str] = &["exclu", "kein", "ausgeschl", "ausschl", "ausgenommen"];
-    let w = words(s);
-    w.iter().enumerate().any(|(i, x)| {
-        // `Contract No. 4711` denies nothing; `noch` does only with `weder`.
-        let number_sign = x == "no" && w.get(i + 1).is_some_and(|n| has_digit(n));
-        let still = x == "noch" && !w.iter().any(|v| v == "weder");
-        !number_sign
-            && !still
-            && (WORDS.contains(&x.as_str())
-                || x.ends_with("n't")
-                || STEMS.iter().any(|t| x.starts_with(t)))
-    })
 }
 
 #[cfg(test)]
@@ -441,85 +273,43 @@ mod tests {
         );
     }
 
+    /// Words are never a conflict, whatever they say; typed values are
+    /// compared as such under any key.
     #[test]
-    fn other_words_are_wording_and_said() {
+    fn words_never_contradict_and_typed_values_do() {
         for (key, a, b) in [
             ("vehicle_model", "Q 510 Kombi (used)", "Q 510"),
-            ("vehicle_model", "Q 510d Kombi", "Q 510"),
-            (
-                "withdrawal_right",
-                "Fourteen days from signature, in writing",
-                "Within 14 days of receiving the confirmation",
-            ),
-            (
-                "notice_terms",
-                "3 months",
-                "3 months, but only after the minimum term",
-            ),
-            ("notice_terms", "up to 1.500,00 EUR", "at most 1500 EUR"),
-            ("notice_terms", "ends 17.04.2029", "until 2029-04-17"),
-            ("notice_terms", "Contract No. 4711", "contract 4711"),
-            ("notice_terms", "noch 3 Monate", "3 Monate"),
-            (
-                "notice_terms",
-                "excluded for used cars",
-                "nicht für Gebrauchtwagen",
-            ),
+            ("early_exit", "possible at any time", "excluded"),
+            ("payment_frequency", "monthly", "yearly"),
+            ("notice_period", "3 months", "3 weeks to the end of a month"),
         ] {
             assert_eq!(txt(key, a, b), Agreement::Wording, "{a} / {b}");
         }
         assert_eq!(
-            cmp("notice_terms", (num("3"), "months"), (text("3 months"), "")),
-            Agreement::Wording
-        );
-    }
-
-    #[test]
-    fn texts_that_contradict_are_conflicts() {
-        for (key, a, b) in [
-            // Another number, another unit of time, a denial on one side.
-            ("vehicle_model", "Q 510", "Q 530 Kombi"),
-            ("discount_terms", "10 % on the list price", "5 %"),
-            ("notice_terms", "3 months", "3 weeks"),
-            ("notice_terms", "3 Monate", "3 Jahre zum Monatsende"),
-            ("early_exit", "possible at any time", "excluded"),
-            ("early_exit", "jederzeit möglich", "ausgeschlossen"),
-            ("early_exit", "possible", "not possible"),
-            ("early_exit", "möglich", "Eine Kündigung ist nicht möglich"),
-            (
-                "withdrawal_right",
-                "14 days from the day the contract was signed, in text form",
-                "none for a contract signed at the dealer's premises",
-            ),
-            // One word of a fixed list, whatever its case.
-            ("payment_frequency", "monthly", "yearly"),
-            ("lease_type", "kilometre lease", "residual value lease"),
-            ("energy_type", "electricity", "gas"),
-        ] {
-            assert_eq!(txt(key, a, b), Agreement::Differs, "{a} / {b}");
-        }
-        assert_eq!(
-            txt("payment_frequency", "Monthly", "monthly"),
+            txt("early_exit", "Not possible", "not  possible"),
             Agreement::Same
         );
-        // Typed values are compared as such under any key.
+        assert_eq!(
+            cmp(
+                "notice_period",
+                (num("3"), "months"),
+                (text("3 months"), "")
+            ),
+            Agreement::Wording
+        );
+        let day = |s| Value::Date(crate::parse_iso_date(s).unwrap());
         for key in ["vehicle_model", "some_term"] {
-            assert_eq!(
-                cmp(key, (num("10"), "%"), (num("5"), "%")),
-                Agreement::Differs
-            );
-            let day = |s| Value::Date(crate::parse_iso_date(s).unwrap());
-            assert_eq!(
-                cmp(key, (day("2027-01-01"), ""), (day("2027-01-02"), "")),
-                Agreement::Differs
-            );
+            for (a, b) in [
+                ((num("10"), "%"), (num("5"), "%")),
+                ((num("3"), "months"), (num("3"), "weeks")),
+                ((day("2027-01-01"), ""), (day("2027-01-02"), "")),
+                ((Value::Bool(true), ""), (Value::Bool(false), "")),
+            ] {
+                assert_eq!(cmp(key, a, b), Agreement::Differs);
+            }
             assert_eq!(
                 cmp(key, (num("300.00"), "EUR"), (num("300.01"), "EUR")),
                 Agreement::Rounding
-            );
-            assert_eq!(
-                cmp(key, (num("3"), "months"), (text("6 months"), "")),
-                Agreement::Differs
             );
         }
     }
@@ -545,35 +335,12 @@ mod tests {
             txt("contract_number", "BL-4711", "BL-4712"),
             Agreement::Differs
         );
-        assert_eq!(txt("my_ref", "KD-4711", "KD-4712"), Agreement::Differs);
-        assert_eq!(
-            txt("my_ref", "KD-4711 (old)", "KD-4712"),
-            Agreement::Differs
-        );
-        assert_eq!(
-            txt("my_ref", "KD-4711 (old)", "KD-4711"),
-            Agreement::Wording
-        );
-        assert_eq!(txt("my_term", "3 months", "3 weeks"), Agreement::Differs);
-        assert_eq!(txt("my_flag", "yes", "No"), Agreement::Differs);
         assert_eq!(
             txt("gap_cover", "included", "not included"),
             Agreement::Differs
         );
         assert_eq!(txt("steuerklasse", "I", "III"), Agreement::Differs);
         assert_eq!(txt("sf_klasse", "SF 12", "SF 11"), Agreement::Differs);
-        assert_eq!(
-            txt(
-                "notice_period",
-                "3 months",
-                "3 months to the end of a month"
-            ),
-            Agreement::Wording
-        );
-        assert_eq!(
-            txt("notice_period", "3 months", "6 months"),
-            Agreement::Differs
-        );
         assert_eq!(
             txt(
                 "counterparty_iban",

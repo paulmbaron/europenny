@@ -82,14 +82,15 @@ fn outputs_stay_identical() {
     // chain stated, each with its sheet, `(before: ...)`; quiet: rounding and
     // wording are no conflict, one deadline is one line, a full card names
     // the facts it leaves out; quiet review: the scope line of a card counts
-    // sources, the first facts have their room on a full card); a change here
+    // sources, the first facts have their room on a full card; no alias
+    // note on filed sheets); a change here
     // means an output changed.
     assert_eq!(fx, FIXTURES_DIGEST, "fixtures");
     assert_eq!(gr, GROWN_DIGEST, "grown folder");
 }
 
-const FIXTURES_DIGEST: &str = "743d55839efd39265d49aecd6bd02ef90324e0b0de29970ebb9b398520d83601";
-const GROWN_DIGEST: &str = "160cc0928d22d235edc4a7afd5e5261812e7cc718d1766aa2ae2db1115700f68";
+const FIXTURES_DIGEST: &str = "acdc44cc8277d89f27bb80d84cb1465a336060a63595b0f71617b36d0c58b024";
+const GROWN_DIGEST: &str = "affcbea201eabe7c9d396e8593f30849e1df1d378946c618b42a0da293ab2100";
 
 fn timed(server: &EuropennyServer, tool: &str, a: &Map<String, Value>) -> (Duration, String) {
     let start = Instant::now();

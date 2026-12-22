@@ -316,12 +316,13 @@ pub(crate) fn resolve_key<'a>(
         .copied()
         .collect();
     if let Some(w) = alive_known.iter().max_by_key(|c| rank_of(c)).copied() {
-        // Any two live values of one level that contradict each other, as
-        // the check reports them: of three papers a cent apart each, the
-        // first and the last may, though the newest agrees with one.
+        // Any two live values of the winner's level that contradict each
+        // other: of three papers a cent apart each, the first and the last
+        // may, though the newest agrees with one.
         let conflict = |x: &Candidate<'_>, y: &Candidate<'_>| {
             !std::ptr::eq(x.0, y.0)
-                && x.1.level.rank() == y.1.level.rank()
+                && x.1.level.rank() == w.1.level.rank()
+                && y.1.level.rank() == w.1.level.rank()
                 && !names.agree(x.1, y.1)
         };
         let competing = alive_known

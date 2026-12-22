@@ -98,10 +98,6 @@ pub struct CardFact {
     /// docs/SCHEMA.md).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub also: Vec<Side>,
-    /// One of `also` is a text in other words: whether it means the same is
-    /// for the reader to judge.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub reads_differently: bool,
 }
 
 impl CardFact {
@@ -893,7 +889,18 @@ impl FactBase {
     }
 
     /// Run all integrity rules. Findings are sorted for stable output.
+    ///
+    /// Without the notes on aliases: a filed sheet is read rightly, so nobody
+    /// has to act, also when a later vocabulary makes a key an alias.
     pub fn check(&self) -> Report {
+        let mut report = self.check_with_aliases();
+        report.findings.retain(|f| f.kind != FindingKind::Alias);
+        report
+    }
+
+    /// [`FactBase::check`] with a warning per key written as an alias, for
+    /// a new draft.
+    pub fn check_with_aliases(&self) -> Report {
         let mut findings = self.structure_findings();
         if let Some(message) = self.load_state_message() {
             findings.push(Finding {
@@ -1017,16 +1024,15 @@ impl FactBase {
                     }
                     _ => Vec::new(),
                 };
-                let reads_differently = cands.iter().any(|c| {
-                    also.iter().any(|a| a.sheet == c.0.id)
-                        && names.compare(c.1, fact) == Agreement::Wording
-                });
-                // `90000 EUR/year` says more than `90000 EUR`.
+                // `90000 EUR/year` says more than `90000 EUR`; a
+                // note never adds it to what a paper says.
                 let period = |u: &&Option<String>| u.as_deref().is_some_and(names_period);
                 let unit = std::iter::once(&fact.unit)
                     .chain(
                         also.iter()
-                            .filter(|a| a.value == fact.value)
+                            .filter(|a| {
+                                a.value == fact.value && a.level.rank() >= fact.level.rank()
+                            })
                             .map(|a| &a.unit),
                     )
                     .find(period)
@@ -1034,7 +1040,6 @@ impl FactBase {
                     .clone();
                 Some(CardFact {
                     also,
-                    reads_differently,
                     before,
                     scope,
                     earlier: res.earlier.iter().map(side).collect(),
@@ -1149,10 +1154,7 @@ pub(crate) fn replaced_values(
     let mut newer = winner.1;
     for c in chain {
         // Other words may well be another term; a cent is not another value.
-        if matches!(
-            names.compare(c.1, newer),
-            Agreement::Wording | Agreement::Differs
-        ) {
+        if !names.compare(c.1, newer).same_value() {
             out.push(side(&c));
         }
         newer = c.1;
@@ -1381,6 +1383,10 @@ mod tests {
         assert_eq!((f.unit.as_deref(), conflicts), (Some("EUR/year"), 0));
         assert_eq!(f.also.len(), 1);
         assert_eq!(f.also[0].unit.as_deref(), Some("EUR/year"));
+        // A note never lends its period to what a paper says.
+        let user = "{key: pay, value: 90000, unit: EUR/year, level: user}";
+        let (f, _, _) = one(&[user, &pay("EUR")]);
+        assert_eq!(f.unit.as_deref(), Some("EUR"));
         let rate =
             |v: &str| format!("{{key: monthly_rate, value: {v}, unit: EUR, level: document}}");
         let (f, conflicts, _) = one(&[&rate("271.30"), &rate("271.32"), &rate("271.34")]);
@@ -1392,22 +1398,17 @@ mod tests {
         assert!(f.also.is_empty(), "named once: {f:?}");
         let (f, conflicts, _) = one(&[&rate("271.30"), &rate("271.31"), &rate("271.32")]);
         assert_eq!((f.disputed, conflicts), (false, 0));
+        // Two notes that contradict each other below a paper: settled.
+        let note = |v: &str| rate(v).replace("level: document", "level: user");
+        let (f, _, _) = one(&[&note("250"), &note("260"), &rate("271.30")]);
+        assert!(!f.disputed && f.competing.is_empty(), "{f:?}");
         let term = |v: &str| format!("{{key: exit_terms, value: \"{v}\", level: document}}");
-        let (f, conflicts, fb) = one(&[&term("3 months"), &term("3 months, after a year")]);
-        assert_eq!(
-            (f.disputed, f.reads_differently, conflicts),
-            (false, true, 0)
-        );
+        let (f, conflicts, fb) = one(&[&term("possible"), &term("not possible")]);
+        assert_eq!((f.disputed, f.also.len(), conflicts), (false, 1, 0));
         let said = fb.reads_differently("2026-02-01-b-x");
         assert_eq!(said.len(), 1);
         assert_eq!(said[0].0, "exit_terms");
         assert_eq!(said[0].2.sheet, "2026-01-01-a-x");
-        let (f, conflicts, fb) = one(&[&term("possible"), &term("not possible")]);
-        assert_eq!(
-            (f.disputed, f.reads_differently, conflicts),
-            (true, false, 1)
-        );
-        assert!(fb.reads_differently("2026-02-01-b-x").is_empty());
     }
 
     #[test]

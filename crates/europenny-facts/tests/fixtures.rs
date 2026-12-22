@@ -56,7 +56,10 @@ fn case3_rate_conflict_without_supersedes_is_error() {
 
 #[test]
 fn case3_a_cent_under_two_key_names_is_no_conflict() {
-    let report = load(&Config::default()).check();
+    // Filed sheets get no note on an alias; the check of a draft has it.
+    let filed = load(&Config::default()).check();
+    assert!(filed.findings.iter().all(|f| f.kind != FindingKind::Alias));
+    let report = load(&Config::default()).check_with_aliases();
     let f: Vec<_> = report
         .findings
         .iter()
@@ -142,7 +145,7 @@ fn case3_another_rate_under_two_key_names_is_a_conflict() {
 
 #[test]
 fn case3_supersedes_variant_is_silent() {
-    let report = load(&Config::default()).check();
+    let report = load(&Config::default()).check_with_aliases();
     // No comparison finding: the amendment supersedes the earlier sheets.
     assert!(!report.findings.iter().any(|f| {
         f.subject.as_deref() == Some("liability-88")

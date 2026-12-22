@@ -117,13 +117,12 @@ The test is what a good adviser would bother the person with. A difference that 
 | The same amount per month and per year, or in two currencies | differ |
 | Something paid once against something paid per period | differ |
 | Dates, counts, percentages, prices per unit (ct/kWh, EUR/km), amounts below 5.00, under any key | differ unless equal |
-| Identifiers, flags, classes (`steuerklasse`, `payment_frequency`, `lease_type`) | differ unless equal; spaces and case never count |
-| Texts of any other key: each has a number the other lacks, one number has another unit of time (`3 months`, `3 weeks`), or only one of them denies or excludes something (`possible`, `excluded`; German and English) | differ |
-| Texts that differ otherwise, also where one only adds a number | agree, and are said to read differently |
+| Identifiers, flags, classes (`steuerklasse`, `sf_klasse`) | differ unless equal; spaces and case never count |
+| Text of any other key, against text or a typed value | agree, and are said to read differently |
 
-Whether two texts mean the same is for the session to judge, so a difference in words is no conflict and never silent: `sheet_check` lists it (`reads differently from <sheet>: ... - same meaning?`), the card marks the fact in a few words (`(other words in 1 paper)`), and `subject` with `key` shows both texts.
+Whether two texts mean the same is for the session to judge, so words are never a conflict and never silent: `sheet_check` lists them (`reads differently from <sheet>: ... - same meaning?`), the card shows the other text beside the value (`(also: "..." in <sheet>)`), and `subject` with `key` shows both texts.
 
-Two cents is what adding net, VAT and gross in another order gives; below 5.00 a cent can be a price per kilometre written in plain `EUR`. Of values that agree the newest sheet's is shown. The others are in the fact's `also` (JSON, `facts card`, and `subject` with `key`); the short card marks only other wording. Of several values a cent apart each, any two that differ by more than 0.02 make the fact disputed, on the card as in the check. When a paper names the period, the card shows that unit (`EUR/year`). The bank cross-check uses the same 0.02 (docs/MONEY.md).
+Two cents is what adding net, VAT and gross in another order gives; below 5.00 a cent can be a price per kilometre written in plain `EUR`. Of values that agree the newest sheet's is shown. The others are in the fact's `also` (JSON, `facts card`, and `subject` with `key`); the short card shows only other wording. Of several values a cent apart each, any two at the level of the shown one that differ by more than 0.02 make the fact disputed. When a paper names the period, the card shows that unit (`EUR/year`). The bank cross-check uses the same 0.02 (docs/MONEY.md).
 
 ## Vocabulary
 The vocabulary is a default, never a fence. It names the usual subject types, document types and fact keys so that two sheets of one subject use the same key for the same thing; anything outside it is allowed and never blocks a check or a write.
@@ -144,7 +143,7 @@ Each key has a `kind` (`money`, `date`, `duration`, `count`, `percent`, `text`, 
 
 | Finding | Severity | When |
 |---|---|---|
-| `alias` | warning | A fact uses an alias: "`leasingrate` is read as `monthly_rate`; write `monthly_rate`". Also when one sheet gives a key under two names with the same value; with different values that is a `conflict` error |
+| `alias` | warning, only in the check of a new draft | A fact uses an alias: "`leasingrate` is read as `monthly_rate`; write `monthly_rate`". Also when one sheet gives a key under two names with the same value; with different values that is a `conflict` error |
 | `kind_mismatch` | warning | A `money` key with a number but no currency unit (`EUR`, `ct`, `EUR/kWh`), or with a date or true/false; a `date` key whose value is not a date. `none`, `n/a`, `open`, `unbefristet`, `unknown` and an empty value pass for a date key (an open-ended contract has no end date); text such as `none` passes for a money key |
 | `subject_type` | warning | Sheets of one subject give different standard subject types (or, with no standard type, different freeform ones). With freeform types only, it says that no type-specific aliases are applied, only the generic keys |
 | `unknown_key` | info | Once per sheet: the keys outside the vocabulary, each with the nearest standard keys |

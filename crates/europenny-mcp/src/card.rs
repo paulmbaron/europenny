@@ -4,7 +4,7 @@
 //! ```text
 //! <subject> | <counterparties, or: no sheet; known from index entries only> | refs: <key>=<value>, ...
 //! <sheet id> [<date if it differs from the id>] [UNREVIEWED] [<status if not open>]:
-//!   <key> = <value> <unit>[ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)][ (before: <value> <unit>[ [user]| [est]] in <sheet>, ...)][ (other words in <sheet>, ...| 1 paper)]
+//!   <key> = <value> <unit>[ (also: "<other words>" in <sheet>)][ [user]| [est: <note>]][ (beats <level> <value>)][ DISPUTED vs <value> (<sheet>)][ (later: unknown in <sheet>)][ (in <sheet>; same date: <value> in <sheet>)][ (before: <value> <unit>[ [user]| [est]] in <sheet>, ...)]
 //! ... <n> more facts[, <n> of them unknown]; ask with key: <key> (DISPUTED), <key>, ... and <n> more
 //! other sheets: <ids of sheets that hold no current fact>
 //! indexed (read from files by a session; not checked, not compared with the bank):
@@ -30,7 +30,7 @@
 //! when it is not `document`. `beats` names a lower-level value on the same
 //! key that this fact overrides (a note the letter contradicts). A value
 //! another sheet gives without contradicting this one is not on the card;
-//! a text in other words is marked, and the answer for one `key` and the
+//! a text in other words stands beside the value, and the answer for one `key` and the
 //! JSON have all of them.
 //!
 //! Everything is shown while the card stays within [`CARD_BUDGET`]
@@ -52,8 +52,7 @@
 //! `before` names what earlier sheets on the winning sheet's own `supersedes`
 //! chain stated (at most three, each with its sheet): `supersedes` does not
 //! tell a change from a correction, so no time range is claimed. They and
-//! which paper words a text otherwise are the first part to give way, before
-//! any fact; that one does stays marked.
+//! are the first part to give way, before any fact.
 //!
 //! A series is shown as lapsed (`no booking since`) only when the assessment
 //! the findings read judges its next payment missing: every account it was
@@ -225,6 +224,8 @@ const FEW_DIFFERS: usize = 2;
 /// Disputed facts placed even before those, with their values.
 const FIRST_DISPUTED: usize = 4;
 /// A text another paper words in another way, in the answer for its key.
+/// Longest text of another paper beside the value on a card.
+const OTHER_TEXT_CHARS: usize = 40;
 const READS_DIFFERENTLY: &str = "reads differently, same meaning?";
 /// Names of facts left out (or on file, for an unknown `key`); the rest is
 /// counted.
@@ -1485,6 +1486,10 @@ pub(crate) fn payment_facts(facts: &[CardFact], vocab: &Vocabulary) -> Vec<Payme
                 }
             };
             let minor = match to_minor(d) {
+                // `monthly_x` in `EUR/year`: which of them holds is not ours to say.
+                _ if key_cadence.zip(unit_cadence).is_some_and(|(k, u)| k != u) => {
+                    Err("names one period in the key and another in the unit")
+                }
                 None => Err("has more than two decimals"),
                 Some(0) => Err("is zero"),
                 Some(m) => Ok(m),
@@ -2108,9 +2113,10 @@ pub(crate) fn value_with_unit(v: &Value, unit: Option<&str>) -> String {
     format!("{}{unit}", short(&v.to_string(), VALUE_CHARS))
 }
 
-fn fact_line(f: &CardFact, overridden: &[Overridden], before: bool) -> String {
+/// `also` is what another paper says in other words, already in brackets.
+fn fact_line(f: &CardFact, overridden: &[Overridden], also: &str, before: bool) -> String {
     let mut s = format!(
-        "  {} = {}{}",
+        "  {} = {}{also}{}",
         f.key,
         value_with_unit(&f.value, f.unit.as_deref()),
         level_tag(f.level, f.note.as_deref())
@@ -2466,32 +2472,34 @@ impl CardView {
         near
     }
 
-    /// The papers that give `f` in other words: sheets, then files.
-    fn worded_in<'a>(&'a self, f: &'a CardFact) -> Vec<&'a str> {
-        let sheets = f.also.iter().filter(|_| f.reads_differently);
-        let files = self.index.differs.iter();
-        sheets
-            .map(|a| a.sheet.as_str())
-            .chain(
-                files
-                    .filter(|d| d.wording && !d.per_document && d.key == f.key)
-                    .map(|d| d.indexed.file.as_str()),
-            )
-            .collect()
+    /// True for a text of another sheet that says it in other words.
+    fn is_other_text(&self, f: &CardFact, c: &Side) -> bool {
+        let def = self.vocab.key(&f.key);
+        let (a, b) = (f.unit.as_deref(), c.unit.as_deref());
+        europenny_facts::compare(def, &f.value, a, &c.value, b) == Agreement::Wording
     }
 
-    /// The line of a fact on this card. That a paper says it in other words
-    /// is always on it: which one with `full`, else how many.
-    fn fact_text(&self, f: &CardFact, full: bool) -> String {
-        let mut s = fact_line(f, &self.overridden, full);
-        let papers = self.worded_in(f);
-        if full && !papers.is_empty() {
-            let _ = write!(s, " (other words in {})", one_line(&papers.join(", ")));
-        } else if !papers.is_empty() {
-            let many = if papers.len() == 1 { "" } else { "s" };
-            let _ = write!(s, " (other words in {} paper{many})", papers.len());
-        }
-        s
+    /// The line of a fact on this card, with the newest text that words it
+    /// otherwise beside the value: ` (also: "<text>" in <sheet>)`.
+    fn fact_text(&self, f: &CardFact, before: bool) -> String {
+        let sheets = f.also.iter().filter(|c| self.is_other_text(f, c));
+        let files = (self.index.differs.iter())
+            .filter(|d| d.wording && !d.per_document && d.key == f.key)
+            .map(|d| (&d.indexed.value, d.indexed.file.as_str()));
+        let others: Vec<_> = sheets
+            .map(|c| (&c.value, c.sheet.as_str()))
+            .chain(files)
+            .collect();
+        let Some((value, place)) = others.first() else {
+            return fact_line(f, &self.overridden, "", before);
+        };
+        let more = match others.len() - 1 {
+            0 => String::new(),
+            n => format!(" and {n} more"),
+        };
+        let text = short(&one_line(&value.to_string()), OTHER_TEXT_CHARS);
+        let also = format!(" (also: \"{text}\" in {place}{more})");
+        fact_line(f, &self.overridden, &also, before)
     }
 
     /// One line per value of `key`: `  <key> = <value> (<sheet or file>)`.
@@ -2543,16 +2551,11 @@ impl CardView {
                 line(format!("later: unknown in {u}"));
             }
             let beaten = self.overridden.iter().filter(|o| o.key == f.key);
-            let other_words = |c: &Side| {
-                let def = self.vocab.key(&f.key);
-                let (a, b) = (f.unit.as_deref(), c.unit.as_deref());
-                europenny_facts::compare(def, &f.value, a, &c.value, b) == Agreement::Wording
-            };
             let sides = (f.competing.iter().map(|c| ("disagrees", c)))
                 .chain(f.same_date.iter().map(|c| ("same date", c)))
                 .chain(beaten.map(|o| ("beats", &o.side)))
                 .chain(f.also.iter().map(|c| {
-                    let what = if other_words(c) {
+                    let what = if self.is_other_text(f, c) {
                         READS_DIFFERENTLY
                     } else {
                         "also, no contradiction"
@@ -3811,13 +3814,13 @@ mod tests {
             earlier(3, Level::User),
             earlier(4, Level::Document),
         ];
-        let line = fact_line(&c.card.facts[0], &[], true);
+        let line = fact_line(&c.card.facts[0], &[], "", true);
         assert!(line.contains(" [est] in 2025-02-01-earlier"), "{line}");
         assert!(line.contains(" [user] in 2025-04-01-earlier"), "{line}");
         assert!(line.contains("... [est] in"), "cut: {line}");
         assert!(line.ends_with(", ... 1 more)"), "{line}");
         assert!(!line.contains(&long), "a long value is cut: {line}");
-        assert!(!fact_line(&c.card.facts[0], &[], false).contains("before"));
+        assert!(!fact_line(&c.card.facts[0], &[], "", false).contains("before"));
         let v = case_view(c);
         let text = v.render_text();
         eprintln!("{} characters:\n{text}", text.chars().count());
@@ -4213,10 +4216,9 @@ mod tests {
             unit: Some("EUR".into()),
             level: Level::Document,
         }];
-        // Marked in a few words also where the budget cut the card.
+        // The other text stands beside it also where the budget cut the card.
         let term = |f: &CardFact| f.key == "end_date";
         let end = c.card.facts.iter().position(term).unwrap();
-        c.card.facts[end].reads_differently = true;
         c.card.facts[end].also = vec![Side {
             sheet: "2026-02-01-case-sheet-1".into(),
             value: Value::Text("end of 2028-10-31".into()),
@@ -4253,7 +4255,7 @@ mod tests {
             "  monthly_rate = 271.30 EUR\n",
             "  term_months = 24 months\n",
             "  mileage_per_year = 12000 km\n",
-            "  end_date = 2028-10-31 (other words in ",
+            "  end_date = 2028-10-31 (also: \"end of 2028-10-31\" in 2026-02-01-case-sheet-1)\n",
             "  a_note = 65 EUR DISPUTED vs 66 EUR (2026-02-01-case-sheet-1)",
             "step 0 of the handover",
             "step 3 of the handover",
@@ -4261,11 +4263,6 @@ mod tests {
         ] {
             assert!(text.contains(line), "{line}: {text}");
         }
-        // The mark that a paper words it otherwise is short, never dropped.
-        assert!(
-            v.fact_text(&v.card.facts[end], false)
-                .ends_with(" (other words in 1 paper)")
-        );
         // They stand on top, not below the other sheets' small print.
         let first = text.lines().nth(2).unwrap();
         assert_eq!(first, "  monthly_rate = 271.30 EUR", "{text}");
@@ -4371,13 +4368,14 @@ mod tests {
         model.value = Value::Text("Q 510".into());
         model.unit = None;
         model.also = vec![side(Value::Text("Q 510 Kombi (used)".into()), None)];
-        model.reads_differently = true;
         c.card.facts.push(model);
         let v = case_view(c);
         let text = v.render_text();
         assert!(text.contains("  monthly_fee = 9.90 EUR\n"), "{text}");
         assert!(
-            text.contains("  vehicle_model = Q 510 (other words in 2025-12-01-case-offer)\n"),
+            text.contains(
+                "  vehicle_model = Q 510 (also: \"Q 510 Kombi (used)\" in 2025-12-01-case-offer)\n"
+            ),
             "{text}"
         );
         assert!(!text.contains("DISPUTED"), "{text}");
@@ -4410,6 +4408,16 @@ mod tests {
             with("30.00")
         );
         assert!(with("30.09").contains("MISMATCH"), "{}", with("30.09"));
+        // The key says monthly, the unit a year: not compared, with why.
+        let mut c = card_cases::debt_collector();
+        c.card.facts[0].value = Value::Number("359.88".parse().unwrap());
+        c.card.facts[0].unit = Some("EUR/year".into());
+        let text = case_text(c);
+        assert!(
+            text.contains("names one period in the key and another in the unit"),
+            "{text}"
+        );
+        assert!(!text.contains("MISMATCH"), "{text}");
     }
 
     /// One deadline on a sheet and in a ledger is one line.
@@ -5166,7 +5174,10 @@ mod tests {
         );
         let mut f = fact("k", "1", None);
         f.newer_unknown = Some("s2".into());
-        assert_eq!(fact_line(&f, &[], true), "  k = 1 (later: unknown in s2)");
+        assert_eq!(
+            fact_line(&f, &[], "", true),
+            "  k = 1 (later: unknown in s2)"
+        );
         let beaten = Overridden {
             key: "k".into(),
             side: Side {
@@ -5181,7 +5192,7 @@ mod tests {
             ..beaten.clone()
         };
         assert_eq!(
-            fact_line(&f, &[beaten, other], true),
+            fact_line(&f, &[beaten, other], "", true),
             "  k = 1 (beats estimate 2) (later: unknown in s2)"
         );
         // Two documents of one date with different values: both shown, an open question.
@@ -5194,7 +5205,7 @@ mod tests {
             level: Level::Document,
         }];
         assert_eq!(
-            fact_line(&f, &[], true),
+            fact_line(&f, &[], "", true),
             "  k = 1 (in s1; same date: 2 in s2)"
         );
     }

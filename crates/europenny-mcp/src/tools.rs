@@ -1544,7 +1544,18 @@ fn subject(ctx: &Ctx<'_>, a: SubjectArgs) -> Result<String, String> {
                     .as_deref()
                     .map(|v| format!(": {v}"))
                     .unwrap_or_default();
-                let _ = writeln!(s, "{}: {}{value}", one_line(k), cov.answer.explained());
+                // Close names are no statement on what was not read.
+                let unread = if !cov.near.is_empty() && cov.behind.not_read() {
+                    format!("; {}", Answer::NotRead.explained())
+                } else {
+                    String::new()
+                };
+                let _ = writeln!(
+                    s,
+                    "{}: {}{value}{unread}",
+                    one_line(k),
+                    cov.answer.explained()
+                );
                 // One fact in full, or the names to choose from; the card
                 // is the answer without a key.
                 let held = view.render_key(&canonical);

@@ -391,7 +391,7 @@ impl IndexBase {
                 .skip(1)
                 .filter(|(_, o, _, _)| {
                     let how = compared(o, &f.value, f.unit.as_deref());
-                    !o.value.is_unknown() && matches!(how, Agreement::Wording | Agreement::Differs)
+                    !o.value.is_unknown() && !how.same_value()
                 })
                 .map(|(oe, of, ol, om)| side(oe, of, *ol, *om))
                 .collect();
@@ -671,10 +671,10 @@ mod tests {
         let full = "read: {extent: full, deadlines: checked}\n";
         let (nf, nd) = (facts.len(), days.len());
         assert_eq!(filed(full, &hash, &facts, &days), (0, 0, true, true));
-        // A session worded the deadline in another way: still one deadline.
+        // Another deadline of the same day stays.
         let mut worded = days.clone();
         worded[0].what = "quite other words".into();
-        assert_eq!(filed(full, &hash, &facts, &worded).1, 0);
+        assert_eq!(filed(full, &hash, &facts, &worded).1, 1);
         // What the sheet lacks stays: a fact, a deadline, all of them.
         assert_eq!(filed(full, &hash, &facts[1..], &days), (1, 0, true, true));
         assert_eq!(filed(full, &hash, &facts, &days[1..]), (0, 1, true, true));

@@ -1055,8 +1055,8 @@ impl IndexBase {
     /// is an original of a sheet repeats of that sheet is left out. Only of
     /// a sheet that records it was read in full (its deadlines: read for
     /// deadlines), only for the sheet's own subject, and never what the
-    /// sheet lacks: a fact it does not give or gives otherwise, a date on
-    /// which it has fewer deadlines. The entry stays, with its subjects and
+    /// sheet lacks: a fact it does not give or gives otherwise, a deadline
+    /// it does not state in the same words. The entry stays, with its subjects and
     /// `filed_as`. No file is changed.
     pub fn with_filed(self: Arc<Self>, fb: &crate::FactBase) -> Arc<Self> {
         let mut sheets: BTreeMap<&str, Vec<&crate::Sheet>> = BTreeMap::new();
@@ -1110,19 +1110,25 @@ impl IndexBase {
             x.subject.as_deref() != own || !sheet.facts.iter().any(|f| gives(&f))
         });
         if sheet.coverage().deadlines == Some(crate::DeadlineCheck::Checked) {
-            // Two sessions word one deadline in two ways: the date and the
-            // number of deadlines on it decide.
-            let mine: Vec<NaiveDate> = e
-                .deadlines
-                .iter()
-                .filter(|d| d.subject.as_deref() == own)
-                .map(|d| d.deadline.date)
-                .collect();
-            let on = |day: NaiveDate| mine.iter().filter(|d| **d == day).count();
-            let held = |day| sheet.deadlines.iter().filter(|d| d.date == day).count();
-            e.deadlines.retain(|d| {
-                let day = d.deadline.date;
-                d.subject.as_deref() != own || held(day) < on(day)
+            // One paper read twice: per document or not decides nothing.
+            fn matter<'a>(
+                d: &'a Deadline,
+                own: Option<&'a str>,
+                place: &'a str,
+            ) -> crate::Matter<'a> {
+                crate::Matter {
+                    date: d.date,
+                    subject: own,
+                    what: &d.what,
+                    action: d.action.as_deref(),
+                    place,
+                    per_document: false,
+                }
+            }
+            e.deadlines.retain(|x| {
+                let mine = matter(&x.deadline, own, "entry");
+                let given = |d| crate::due::same(&matter(d, own, "sheet"), &mine);
+                x.subject.as_deref() != own || !sheet.deadlines.iter().any(given)
             });
         }
         if (e.facts.len(), e.deadlines.len()) != before {

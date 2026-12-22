@@ -48,7 +48,7 @@ fn words(text: &str) -> BTreeSet<String> {
 }
 
 /// The same words, and the same action or none on one side.
-fn same(a: &Matter<'_>, b: &Matter<'_>) -> bool {
+pub(crate) fn same(a: &Matter<'_>, b: &Matter<'_>) -> bool {
     a.date == b.date
         && a.subject.is_some()
         && a.subject == b.subject

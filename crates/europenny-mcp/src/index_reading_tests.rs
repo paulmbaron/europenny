@@ -799,7 +799,7 @@ fn one_deadline_is_one_line_and_a_filed_entry_falls_silent() {
         "auto",
         "2026-12-01-x-ledger",
         &format!(
-            "originals:\n  - {{file: {copy}, sha256: {sha}}}\nfacts:\n  - {{key: monthly_rate, value: 640, unit: EUR, level: user}}\n  - {{key: odometer, value: 23400, unit: km, level: user}}\ndeadlines:\n  - {{date: 2027-03-01, what: Workshop for the service}}\n"
+            "originals:\n  - {{file: {copy}, sha256: {sha}}}\nfacts:\n  - {{key: monthly_rate, value: 640, unit: EUR, level: user}}\n  - {{key: odometer, value: 23400, unit: km, level: user}}\ndeadlines:\n  - {{date: 2027-03-01, what: Service due}}\n"
         ),
     );
     assert!(!list("auto").contains("CAR-LEDGER"), "{}", list("auto"));
@@ -1089,10 +1089,9 @@ fn a_near_key_is_answered_with_its_value() {
     };
     let text = ask("monthly_rate", "text");
     assert!(
-        text.starts_with("monthly_rate: no fact of that name; close ones on file\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
+        text.starts_with("monthly_rate: no fact of that name; close ones on file; not read (a source in scope was not read for it)\n  monthly_rate_gross = 449.80 EUR/month (2026-02-10-beispiel-leasing-gesellschaft-vertrag)\n  monthly_rate_net = 377.98 EUR/month ("),
         "{text}"
     );
-    assert!(!text.contains("not read (a source"), "{text}");
     let v: Value = serde_json::from_str(&ask("monthly_rate", "json")).unwrap();
     assert_eq!(v["answer"], "no_such_key");
     assert_eq!(v["coverage"]["near"][0], "monthly_rate_gross");

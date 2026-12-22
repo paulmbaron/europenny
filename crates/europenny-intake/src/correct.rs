@@ -80,9 +80,20 @@ pub(crate) fn changes(old: &Sheet, new: &Sheet) -> Result<Vec<String>, String> {
         ));
     }
     let day = |d: Option<chrono::NaiveDate>| d.map(|d| d.to_string()).unwrap_or_default();
+    let read = |r: &europenny_facts::ReadRecord| {
+        let parts = r.parts.as_deref().unwrap_or("all");
+        let more = if r.more == Some(true) { ", more" } else { "" };
+        format!(
+            "{:?} ({parts}{more}), deadlines {:?}",
+            r.extent, r.deadlines
+        )
+    };
     let fields = |s: &Sheet| {
         [
             ("title", s.title.clone()),
+            ("subject_type", s.subject_type.clone().unwrap_or_default()),
+            ("read", s.read.as_ref().map(read).unwrap_or_default()),
+            ("pages_seen", s.pages_seen.clone().unwrap_or_default()),
             ("type", s.doc_type.clone().unwrap_or_default()),
             ("counterparty", s.counterparty.clone()),
             ("doc_date", day(s.doc_date)),
@@ -115,7 +126,16 @@ pub(crate) fn changes(old: &Sheet, new: &Sheet) -> Result<Vec<String>, String> {
     let facts = |s: &Sheet| -> BTreeMap<String, String> {
         let text = |f: &Fact| {
             let unit = f.unit.as_deref().map(|u| format!(" {u}"));
-            format!("{}{} [{}]", f.value, unit.unwrap_or_default(), f.level)
+            let scope = f.scope.map(|s| format!(" scope {s:?}"));
+            let note = f.note.as_deref().map(|n| format!(" ({n})"));
+            format!(
+                "{}{} [{}]{}{}",
+                f.value,
+                unit.unwrap_or_default(),
+                f.level,
+                scope.unwrap_or_default(),
+                note.unwrap_or_default()
+            )
         };
         s.facts.iter().map(|f| (f.key.clone(), text(f))).collect()
     };
@@ -139,6 +159,9 @@ pub(crate) fn changes(old: &Sheet, new: &Sheet) -> Result<Vec<String>, String> {
     }
     for d in b.iter().filter(|d| !a.contains(d)) {
         say("deadline", None, Some(d));
+    }
+    if old.body.trim() != new.body.trim() {
+        out.push("text below the header changed".to_string());
     }
     Ok(out)
 }
@@ -448,7 +471,7 @@ mod tests {
         let said = out.render_text();
         assert!(said.contains("  - title: By hand, "), "{said}");
         assert!(
-            said.contains("fact monthly_fee: 49.90 EUR [document] -> 47.90 EUR [document]"),
+            said.contains("fact monthly_fee: 49.90 EUR [document] (Page 1: new fee since 2026-09) -> 47.90 EUR"),
             "{said}"
         );
     }
@@ -482,6 +505,22 @@ mod tests {
             "deadline: nothing -> 2027-01-31 Special termination right ends - Decide whether to cancel",
         ] {
             assert!(said.contains(line), "{line}: {said}");
+        }
+        // What says how far the paper was read, notes and the text count too.
+        let more = text
+            .replace("status: open", "status: open\nsubject_type: membership")
+            .replace(
+                "level: document}",
+                "level: document, scope: document, note: \"Page 9\"}",
+            )
+            + "\nAnother line.\n";
+        let said = plan_of(&more).render_text();
+        for part in [
+            "subject_type: nothing -> membership",
+            "scope Document (Page 9)",
+            "text below the header changed",
+        ] {
+            assert!(said.contains(part), "{part}: {said}");
         }
         let other = text.replace("subject: gym-beispiel-fitness", "subject: gym-other");
         let p = plan_of(&other);

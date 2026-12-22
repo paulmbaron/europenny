@@ -71,9 +71,8 @@ pub struct DraftCheck {
     pub beaten_by: Vec<Finding>,
     /// Unit warnings and `unknown` replacing a known value.
     pub other_effects: Vec<Finding>,
-    /// Texts that read differently from another sheet's without a sign that
-    /// they contradict: whether they mean the same is for the session to
-    /// judge. `<key>: here "..." reads differently from <sheet>: "..."`.
+    /// Texts that read differently from another sheet's: whether they mean
+    /// the same is for the session to judge.
     pub reads_differently: Vec<String>,
     /// Existing conflicts that this draft settles (by superseding a sheet).
     pub resolves: Vec<Finding>,
@@ -374,7 +373,7 @@ pub(crate) fn check_text(
     let before = base.check();
     let mut augmented = base.clone();
     augmented.insert_parsed(parsed, &rel);
-    let after = augmented.check();
+    let after = augmented.check_with_aliases();
     let me = sheet.id.as_str();
     for f in &after.findings {
         if f.kind == FindingKind::Structure {
@@ -427,11 +426,12 @@ pub(crate) fn check_text(
         .reads_differently(me)
         .into_iter()
         .map(|(key, mine, other)| {
+            let short = |s: &Side| cut_text(&side_text(s), TEXT_CHARS);
             europenny_facts::one_line(&format!(
-                "{key}: \"{}\" reads differently from {}: \"{}\" - same meaning?",
-                side_text(&mine),
+                "{key}: reads differently from {}: \"{}\" here, \"{}\" there - same meaning?",
                 other.sheet,
-                side_text(&other)
+                short(&mine),
+                short(&other)
             ))
         })
         .collect();
@@ -555,6 +555,17 @@ pub(crate) fn section(s: &mut String, head: &str, items: &[String], what: &str) 
             items.len() - MAX_SECTION
         );
     }
+}
+
+/// Longest text shown of each side in a wording line.
+const TEXT_CHARS: usize = 100;
+
+fn cut_text(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        return s.to_string();
+    }
+    let start: String = s.chars().take(max).collect();
+    format!("{start}...")
 }
 
 fn side_text(s: &Side) -> String {
@@ -746,7 +757,7 @@ impl DraftCheck {
         );
         section(
             &mut s,
-            "other wording (no conflict; ask the person only if the meaning differs)",
+            "other wording (no conflict; judge the meaning, note it on the fact if it matters)",
             &self.reads_differently,
             "texts",
         );
@@ -795,8 +806,7 @@ mod tests {
         draft("gym-price-letter.md").replace("pages_seen:", "source: mail:synthetic-1\npages_seen:")
     }
 
-    /// Other words are said in one line and never raised as a conflict;
-    /// another number is one.
+    /// Other words are said in one line and never raised as a conflict.
     #[test]
     fn other_words_are_a_line_not_a_conflict() {
         let tmp = data_copy();
@@ -822,12 +832,13 @@ mod tests {
         };
         let (said, conflicts, text) = check("3 months, but only after the minimum term");
         assert_eq!(conflicts, 1, "the fee only: {text}");
-        let line = "exit_terms: \"3 months, but only after the minimum term\" reads differently from 2025-09-20-beispiel-fitness-mitgliedschaft: \"3 months\" - same meaning?";
+        let line = "exit_terms: reads differently from 2025-09-20-beispiel-fitness-mitgliedschaft: \"3 months, but only after the minimum term\" here, \"3 months\" there - same meaning?";
         assert_eq!(said, [line]);
         assert!(text.contains(line), "{text}");
         assert_eq!(check("3 Months").0, [""; 0]);
-        let (said, conflicts, _) = check("6 months");
-        assert_eq!((said.len(), conflicts), (0, 2));
+        let (said, conflicts, _) = check(&"excluded ".repeat(20));
+        assert_eq!((said.len(), conflicts), (1, 1));
+        assert!(said[0].contains("...\" here"), "{said:?}");
     }
 
     #[test]
