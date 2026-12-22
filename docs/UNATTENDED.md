@@ -1,4 +1,6 @@
-# Unattended inbox run
+# Unattended runs
+
+This page describes the inbox run; "Nightly housekeeping" below is the run that keeps chats and index current.
 
 A session runs on a schedule (overnight, say) with nobody to ask. It files what it can, leaves the rest, and ends with a digest the person reads later. europenny does the moving, checking and logging; the session reads the documents.
 
@@ -45,6 +47,24 @@ A dedicated, initially empty folder is the intended drop folder; `--create` crea
 It refuses network and device paths, drive roots, the profiles folder and profile roots, the well-known folders directly in a profile root (Desktop, Documents, Downloads, Pictures, Music, Videos and the like) and sync roots there (OneDrive, Dropbox, iCloud, Google Drive; a dedicated subfolder below one is fine), the Windows, Program Files, ProgramData and AppData trees and the other system folders on any drive (Windows.old, Recovery, $Recycle.Bin, System Volume Information, $WinREAgent, PerfLogs, Boot, EFI), the data folder and anything containing or contained in it, a repository working tree, and a folder that is or lies under a link or junction. It lists what a pull would take from the folder now, writes the marker `.europenny-drop` into it and adds the folder with the marker's token to `<data>/_europenny/europenny.toml`. Every pull checks the marker against the configuration again; a folder without it is refused. There is no MCP tool for this.
 
 Check what a pull would do before the first run: `europenny intake pull --data <data-dir> --dry-run`. A first pull of more than 50 files needs `--max-files N` on the command line. The limits live in `[intake]` of `<data>/_europenny/europenny.toml`: `max_files` (default 50) and `max_placeholders` (cloud placeholders downloaded per run, default 25); an old `drop_folders = [...]` list there is refused with the hint to run `drop-init`.
+
+## Nightly housekeeping
+
+A second kind of unattended run keeps the record current: it notes the chats not read yet (`session_note`), then updates the index entries whose file changed, then writes entries for the files known only by name (both `index_write`). It reads files where they lie and moves none, so it needs no drop folder, and rules 7, 8 and 10 above do not apply to it: it ends with its own report. Rules 1 to 6 hold; it writes only through `session_note`, `project_set` and `index_write`. An update never rewrites an entry: what the draft does not name stays word for word, each value replaced or dropped is in the run log, and a whole replacement is refused (`docs/INDEX.md`, "Writing").
+
+With Claude Code, started in the data folder, with `EUROPENNY_SESSION_RUN=1` set so that the run does not queue its own chat:
+
+```
+claude -p "<prompt>" --model sonnet --restricted --tools "Read" --allowedTools "Read,mcp__europenny" --strict-mcp-config --mcp-config <file> --max-budget-usd <n> --no-session-persistence
+```
+
+`<prompt>` is the text of `docs/NIGHTLY-PROMPT.md`. `<file>` names one server, called `europenny`, with the unattended profile:
+
+```
+{"mcpServers": {"europenny": {"command": "europenny", "args": ["mcp", "serve", "--data", "<data-dir>", "--profile", "unattended"]}}}
+```
+
+The session can read files and call europenny, nothing else: no shell, no writing tool, no web. `<n>` caps the cost of one run; what it does not reach waits for the next one, and the files that changed come before those never read. The report says what was added or changed, what waits for the person's word, what was left and why. It names no deadlines or follow-ups of areas nobody asked about.
 
 ## What stays manual
 
