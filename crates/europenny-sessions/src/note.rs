@@ -99,7 +99,7 @@ pub struct ResolutionDraft {
     #[serde(default)]
     pub replaces: Option<String>,
     /// The open deadlines the quote settles (paid, cancelled, done), as
-    /// [`europenny_facts::named_deadlines`] reads them.
+    /// [`europenny_facts::named_deadline`] reads them.
     #[serde(default)]
     pub settles: Vec<String>,
 }
@@ -514,11 +514,6 @@ pub fn read_records(data: &Path) -> Result<Vec<Record>, SessionError> {
 pub fn settled_deadlines(
     data: &Path,
 ) -> Result<Vec<(europenny_facts::DeadlineRef, String)>, SessionError> {
-    // Most data folders have none: the records are then not parsed.
-    let mark = format!("- key: \"{SETTLES}\"");
-    if !read_own_file(&decisions_path(data))?.is_some_and(|t| t.contains(&mark)) {
-        return Ok(Vec::new());
-    }
     let mut out = Vec::new();
     for r in read_records(data)? {
         if r.state == RecordState::Current {
@@ -550,8 +545,8 @@ fn settles_value(
     let open = europenny_facts::open_deadlines(fb, &index);
     let (mut named, mut problems) = (Vec::new(), Vec::new());
     for g in given {
-        match europenny_facts::named_deadlines(&open, g) {
-            Ok(ds) => named.extend(ds.iter().map(ToString::to_string)),
+        match europenny_facts::named_deadline(&open, g) {
+            Ok(d) => named.push(d.to_string()),
             Err(e) => problems.push(e),
         }
     }
@@ -1880,6 +1875,9 @@ pub fn note_session(
         }
         let mut value = r.value.as_ref().and_then(|v| scalar_text(v).ok());
         if !r.settles.is_empty() {
+            if by == By::Unattended {
+                reasons.push("it closes a deadline and was written unattended".into());
+            }
             let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
             match settles_value(cfg, fb.as_ref(), &r.settles) {
                 Ok(v) => value = Some(v),
@@ -2012,6 +2010,7 @@ pub fn note_session(
     let mut not_added = Vec::new();
     for r in records {
         if let Some(old) = all.iter_mut().find(|x| x.id == r.id)
+            && by == By::Full
             && !r.settles().is_empty()
             && (old.key.is_none() || !old.settles().is_empty())
         {

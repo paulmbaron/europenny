@@ -10,7 +10,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use serde::Serialize;
 
-use crate::due::{Matter, same_deadlines, words};
+use crate::due::{Matter, same, words};
 use crate::{FactBase, IndexBase, one_line, parse_iso_date};
 
 /// Which deadline: the sheet id or indexed file that states it, its date
@@ -51,7 +51,7 @@ impl DeadlineRef {
 pub struct Closed {
     #[serde(flatten)]
     pub deadline: DeadlineRef,
-    /// The person's words with date and chat, or the booking.
+    /// The person's words with date and chat.
     pub by: String,
 }
 
@@ -63,6 +63,19 @@ struct Stated {
     per_document: bool,
     /// The paper itself states it as done.
     done: bool,
+}
+
+impl Stated {
+    fn matter(&self) -> Matter<'_> {
+        Matter {
+            date: self.at.date,
+            subject: self.subject.as_deref(),
+            what: &self.at.what,
+            action: self.action.as_deref(),
+            place: &self.at.place,
+            per_document: self.per_document,
+        }
+    }
 }
 
 fn stated(fb: &FactBase, index: &IndexBase) -> Vec<Stated> {
@@ -100,11 +113,11 @@ pub fn open_deadlines(fb: &FactBase, index: &IndexBase) -> Vec<DeadlineRef> {
 /// Most deadlines a refusal lists.
 const MAX_CANDIDATES: usize = 8;
 
-/// The open deadlines `given` names: `<sheet or file>` for all of a paper,
-/// `<sheet or file> | <date>`, and ` | <words of it>` where the paper has
+/// The open deadline `given` names: `<sheet or file>` where the paper has
+/// only one, else with ` | <date>`, and with ` | <words of it>` where it has
 /// several on that date. Refused, with the ones that come closest, when it
-/// names none, or several on one date. A pure decision on the strings.
-pub fn named_deadlines(open: &[DeadlineRef], given: &str) -> Result<Vec<DeadlineRef>, String> {
+/// names none or several. A pure decision on the strings.
+pub fn named_deadline(open: &[DeadlineRef], given: &str) -> Result<DeadlineRef, String> {
     let given = given.trim();
     let mut p = given.splitn(3, " | ").map(str::trim);
     let place = p.next().unwrap_or_default().replace('\\', "/");
@@ -134,13 +147,13 @@ pub fn named_deadlines(open: &[DeadlineRef], given: &str) -> Result<Vec<Deadline
         let all: Vec<&DeadlineRef> = open.iter().collect();
         return Err(refuse("no open deadline of such a sheet or file", &all));
     }
-    let Some(date) = date else {
-        return Ok(paper.into_iter().cloned().collect());
-    };
-    let Some(date) = parse_iso_date(date) else {
-        return Err(refuse("the date is not YYYY-MM-DD", &paper));
-    };
-    let on: Vec<&DeadlineRef> = paper.iter().filter(|o| o.date == date).copied().collect();
+    let mut on = paper.clone();
+    if let Some(date) = date {
+        let Some(date) = parse_iso_date(date) else {
+            return Err(refuse("the date is not YYYY-MM-DD", &paper));
+        };
+        on.retain(|o| o.date == date);
+    }
     if on.is_empty() {
         return Err(refuse("no open deadline on that date there", &paper));
     }
@@ -157,18 +170,22 @@ pub fn named_deadlines(open: &[DeadlineRef], given: &str) -> Result<Vec<Deadline
             .copied()
             .collect();
     }
-    let matters: BTreeSet<_> = hit.iter().map(|o| words(&o.what)).collect();
-    match matters.len() {
-        1 => Ok(hit.into_iter().cloned().collect()),
-        0 => Err(refuse("no open deadline with those words there", &on)),
-        _ => Err(refuse("more than one deadline fits: add its words", &on)),
+    let matters: BTreeSet<_> = hit.iter().map(|o| (o.date, words(&o.what))).collect();
+    match (hit.first(), matters.len()) {
+        (Some(o), 1) => Ok((*o).clone()),
+        (None, _) => Err(refuse("no open deadline with those words there", &on)),
+        _ => Err(refuse(
+            "more than one deadline fits: add its date and words",
+            &on,
+        )),
     }
 }
 
-/// Every open deadline that one of `said` settles, and the same deadline
-/// where another paper states it ([`same_deadlines`]). One whose paper gives
-/// it other words by now is found by paper and date, when it is the only one
-/// there; one on a file that became a sheet since, by the file's hash.
+/// Every open deadline that one of `said` settles, by paper, date and words,
+/// and the same deadline where another paper states it ([`same`]). A line
+/// that fits several papers which are not one matter (two invoices due on
+/// one day) stays open unless it is named itself. A file that became a sheet
+/// since is found by its hash.
 fn closed(fb: &FactBase, index: &IndexBase, said: &[(DeadlineRef, String)]) -> Vec<Closed> {
     let all = stated(fb, index);
     let mut by: Vec<Option<&str>> = vec![None; all.len()];
@@ -179,37 +196,41 @@ fn closed(fb: &FactBase, index: &IndexBase, said: &[(DeadlineRef, String)]) -> V
                 .iter()
                 .any(|s| s.id == id && s.originals.iter().any(|o| Some(o.sha256.as_str()) == hash))
         };
-        let on: Vec<usize> = (0..all.len())
-            .filter(|i| {
-                let at = &all[*i].at;
-                at.date == r.date && (at.place == r.place || filed(&at.place))
-            })
-            .collect();
-        for i in &on {
-            if on.len() == 1 || words(&all[*i].at.what) == words(&r.what) {
-                by[*i].get_or_insert(how);
+        for (o, by) in all.iter().zip(&mut by) {
+            if o.at.date == r.date
+                && words(&o.at.what) == words(&r.what)
+                && (o.at.place == r.place || filed(&o.at.place))
+            {
+                by.get_or_insert(how);
             }
         }
     }
-    let open = all.iter().zip(by).filter(|(o, _)| !o.done).collect();
-    let groups = same_deadlines(open, |(o, _)| Matter {
-        date: o.at.date,
-        subject: o.subject.as_deref(),
-        what: &o.at.what,
-        action: o.action.as_deref(),
-        place: &o.at.place,
-        per_document: o.per_document,
-    });
-    let mut out = Vec::new();
-    for g in groups {
-        if let Some(by) = g.iter().find_map(|(_, by)| *by) {
-            out.extend(g.iter().map(|(o, _)| Closed {
-                deadline: o.at.clone(),
-                by: by.to_string(),
-            }));
-        }
-    }
-    out
+    // One matter: every paper that fits either of the two fits all others.
+    let twins = |n: usize, t: usize| {
+        let fits = |i: usize| same(&all[n].matter(), &all[i].matter()) || i == n;
+        let either = |i: &usize| fits(*i) || *i == t || same(&all[t].matter(), &all[*i].matter());
+        let papers: Vec<usize> = (0..all.len()).filter(either).collect();
+        let one = |a: usize, b: usize| a == b || same(&all[a].matter(), &all[b].matter());
+        papers.iter().all(|a| papers.iter().all(|b| one(*a, *b)))
+    };
+    let named: Vec<(usize, &str)> = (0..all.len()).filter_map(|i| Some((i, by[i]?))).collect();
+    let how = |i: usize| {
+        by[i].or_else(|| {
+            let mut of = named
+                .iter()
+                .filter(|(n, _)| all[*n].at.date == all[i].at.date);
+            of.find(|(n, _)| twins(*n, i)).map(|(_, how)| *how)
+        })
+    };
+    (0..all.len())
+        .filter(|i| !all[*i].done)
+        .filter_map(|i| {
+            Some(Closed {
+                deadline: all[i].at.clone(),
+                by: how(i)?.to_string(),
+            })
+        })
+        .collect()
 }
 
 impl Closed {
@@ -221,7 +242,7 @@ impl Closed {
 impl FactBase {
     /// The base with every deadline that `said` settles read as done, on
     /// sheets here and in the index with [`IndexBase::with_closed`]. `said`
-    /// is each deadline with the words or the booking that settle it.
+    /// is each deadline with the words that settle it.
     pub fn with_settled(mut self, index: Arc<IndexBase>, said: &[(DeadlineRef, String)]) -> Self {
         if said.is_empty() {
             return self;
@@ -278,7 +299,7 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_names_one_deadline_or_a_whole_paper() {
+    fn a_reference_names_one_deadline() {
         let open: Vec<DeadlineRef> = [
             "bill-1 | 2027-01-15 | Invoice 11 due",
             "bill-2 | 2027-01-15 | Invoice 12 due",
@@ -288,14 +309,17 @@ mod tests {
         ]
         .map(r)
         .to_vec();
-        let named = |g: &str| named_deadlines(&open, g).map(|v| v.len());
-        assert_eq!(named("bill-1"), Ok(1));
-        assert_eq!(named("bill-2"), Ok(3));
-        assert_eq!(named("auto\\ledger.md | 2027-01-15"), Ok(1));
-        assert_eq!(named("bill-2 | 2027-01-15 | object"), Ok(1));
-        assert_eq!(named("bill-2 | 2027-01-15 | Invoice 12 due"), Ok(1));
+        let named = |g: &str| named_deadline(&open, g).map(|d| d.what);
+        assert_eq!(named("bill-1").unwrap(), "Invoice 11 due");
+        assert_eq!(named("auto\\ledger.md | 2027-01-15").unwrap(), "Lease rate");
+        assert_eq!(named("bill-2 | 2027-02-01").unwrap(), "Reminder fee");
+        let object = "Last day to object";
+        assert_eq!(named("bill-2 | 2027-01-15 | object").unwrap(), object);
+        let whole = "bill-2 | 2027-01-15 | Invoice 12 due";
+        assert_eq!(named(whole).unwrap(), "Invoice 12 due");
         // Neither guessed nor widened: refused, with what is open.
         let no = |g: &str| named(g).unwrap_err();
+        assert!(no("bill-2").contains("more than one") && no("bill-2").contains("Reminder fee"));
         assert!(no("bill-2 | 2027-01-15").contains("more than one"));
         assert!(no("bill-2 | 2027-01-15").contains("`bill-2 | 2027-01-15 | Last day to object`"));
         assert!(!no("bill-2 | 2027-01-15").contains("bill-1"));
@@ -305,13 +329,13 @@ mod tests {
         assert!(no("bill").contains("such a sheet"));
         assert!(no("").contains("such a sheet"));
         assert!(
-            named_deadlines(&[], "x")
+            named_deadline(&[], "x")
                 .unwrap_err()
                 .ends_with("open deadlines: none")
         );
         let many = vec![r("a | 2027-01-15 | b"); 12];
         assert!(
-            named_deadlines(&many, "x")
+            named_deadline(&many, "x")
                 .unwrap_err()
                 .contains("... 4 more")
         );

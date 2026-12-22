@@ -18,6 +18,7 @@ use serde_json::{Value, json};
 
 use crate::card::{self, BankInput, SeriesView, payment_facts};
 use crate::context::{Ctx, bank_date, parse_date};
+use crate::index::STATEMENTS_NOT_READ;
 use crate::text::one_line;
 use crate::tools::{Format, ToolDef, format_of, schema, to_json};
 
@@ -818,7 +819,10 @@ pub(crate) fn digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String, String
     if let Ok(Ok(list)) =
         crate::tools::deadline_list(ctx, as_of, europenny_intake::DEADLINE_DAYS, None)
     {
-        let scope = format!("{}; {}", list.answer.explained(), list.scope_counts);
+        let mut scope = format!("{}; {}", list.answer.explained(), list.scope_counts);
+        if list.indexed.notes.iter().any(|n| n == STATEMENTS_NOT_READ) {
+            let _ = write!(scope, "; {STATEMENTS_NOT_READ}");
+        }
         g.set_deadlines(list.brief_lines_in_force(), scope);
     }
     match format {

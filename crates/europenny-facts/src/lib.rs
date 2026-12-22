@@ -74,7 +74,7 @@ pub use parse::{
     split_frontmatter, valid_key,
 };
 pub use report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line};
-pub use settled::{Closed, DeadlineRef, named_deadlines, open_deadlines};
+pub use settled::{Closed, DeadlineRef, named_deadline, open_deadlines};
 pub use vocab::{
     Cadence, KeyDef, KeyKind, KeyReading, TypeDef, TypeReading, VocabError, Vocabulary,
 };

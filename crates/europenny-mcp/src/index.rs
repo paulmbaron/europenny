@@ -38,7 +38,8 @@ pub(crate) struct IndexView {
     /// compared with its file, and each is `unchecked`.
     pub checker: Option<EntryChecker>,
     /// `index: not read: <reason>`, `index: N entries could not be read`,
-    /// `index: files not compared with their entries: <reason>`.
+    /// `index: files not compared with their entries: <reason>`; and that
+    /// the person's statements could not be read.
     pub notes: Vec<String>,
     /// True when the index itself could not be read.
     pub not_read: bool,
@@ -50,6 +51,9 @@ impl IndexView {
         entry_mark(self.checker.as_ref(), &self.index, e)
     }
 }
+
+/// The note on decision records that could not be read, on a line of its own.
+pub(crate) const STATEMENTS_NOT_READ: &str = "statements: _europenny/decisions.md could not be read, so a deadline the person said is settled shows as open";
 
 /// Read the index for one call; never fails, says what it could not read.
 pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
@@ -106,6 +110,9 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
         Ok(fb) => index.with_filed(&fb).with_closed(fb.closed()),
         Err(_) => index,
     };
+    if europenny_sessions::settled_deadlines(&ctx.settings.data_dir).is_err() {
+        notes.push(STATEMENTS_NOT_READ.to_string());
+    }
     IndexView {
         index,
         checker,
@@ -164,7 +171,12 @@ pub(crate) fn coverage_report(ctx: &Ctx<'_>) -> Result<Arc<IndexTodo>, String> {
 /// looked at. With `area` (a root, as named in the data folder), the
 /// counts of that area only.
 pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView, area: Option<&str>) -> Vec<String> {
-    let mut parts: Vec<String> = view.notes.iter().map(|n| short(n, 160)).collect();
+    let mut parts: Vec<String> = view
+        .notes
+        .iter()
+        .filter(|n| *n != STATEMENTS_NOT_READ)
+        .map(|n| short(n, 160))
+        .collect();
     if view.not_read {
         return parts;
     }
