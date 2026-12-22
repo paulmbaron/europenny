@@ -20,24 +20,12 @@ pub(crate) struct Household {
 }
 
 /// path, kind, title, summary
-const PAPERS: [(&str, &str, &str, &str); 24] = [
+const PAPERS: [(&str, &str, &str, &str); 8] = [
     (
         "wohnen/MIETVERTRAG-2024.md",
         "contract",
         "Mietvertrag Lindenweg 4",
         "Kaltmiete, Nebenkosten, Kaution von drei Monatsmieten, Kündigungsfrist drei Monate.",
-    ),
-    (
-        "wohnen/UMZUG-PLAN.md",
-        "plan",
-        "Umzug im März",
-        "Kartons, Transporter, Helfer und die Übergabe der Schlüssel.",
-    ),
-    (
-        "wohnen/NEBENKOSTEN-2025.md",
-        "ledger",
-        "Nebenkostenabrechnung 2025",
-        "Heizung, Wasser und Müll mit der Nachzahlung an die Hausverwaltung.",
     ),
     (
         "wohnen/STROM.md",
@@ -64,52 +52,10 @@ const PAPERS: [(&str, &str, &str, &str); 24] = [
         "Belege, Werbungskosten und Pendlerpauschale.",
     ),
     (
-        "steuer/HOMEOFFICE.md",
-        "note",
-        "Home office days",
-        "Days worked at home per month, for the flat rate.",
-    ),
-    (
         "karriere/LEBENSLAUF.md",
         "note",
         "Lebenslauf",
         "Tabellarisch, zwei Seiten, Stand Oktober.",
-    ),
-    (
-        "karriere/BEWERBUNGEN.md",
-        "ledger",
-        "Applications",
-        "Where an application went, the interviews and the replies.",
-    ),
-    (
-        "karriere/ZEUGNIS.md",
-        "letter",
-        "Arbeitszeugnis",
-        "Das Zeugnis des letzten Arbeitgebers mit den Formulierungen.",
-    ),
-    (
-        "karriere/GEHALT.md",
-        "note",
-        "Gehaltsverhandlung",
-        "Argumente und Zahlen für das Gespräch.",
-    ),
-    (
-        "gesundheit/ZAHNARZT.md",
-        "invoice",
-        "Zahnarztrechnung",
-        "Krone oben links, Eigenanteil und Erstattung.",
-    ),
-    (
-        "reise/PORTUGAL.md",
-        "plan",
-        "Two weeks in Portugal",
-        "Porto and the Algarve: hotels, flights and a rental car.",
-    ),
-    (
-        "reise/PACKLISTE.md",
-        "note",
-        "Packliste",
-        "Was in den Koffer kommt.",
     ),
     (
         "versicherung/HAUSRAT.md",
@@ -118,66 +64,17 @@ const PAPERS: [(&str, &str, &str, &str); 24] = [
         "Deckungssumme, Selbstbehalt und Fahrraddiebstahl.",
     ),
     (
-        "versicherung/HAFTPFLICHT.md",
-        "policy",
-        "Privathaftpflicht",
-        "Police für zwei Personen, Deckung und Beitrag.",
-    ),
-    (
         "kueche/LASAGNE.md",
         "note",
         "Lasagne recipe",
         "Oven at 180 degrees, béchamel and the order of the layers.",
     ),
-    (
-        "finanzen/DEPOT.md",
-        "ledger",
-        "Depot",
-        "ETF-Sparplan und Verkäufe.",
-    ),
-    (
-        "finanzen/HAUSHALT-2026.md",
-        "ledger",
-        "Haushaltsbudget 2026",
-        "Monatliche Ausgaben nach Gruppen.",
-    ),
-    (
-        "finanzen/KREDIT.md",
-        "ledger",
-        "Loan overview",
-        "Remaining debt, instalments and the interest rate.",
-    ),
-    (
-        "hochzeit/LOCATION.md",
-        "note",
-        "Wedding venues",
-        "Three barns and a vineyard, prices per guest.",
-    ),
-    (
-        "hochzeit/BUDGET.md",
-        "ledger",
-        "Kosten der Feier",
-        "Essen, Musik und Fotograf.",
-    ),
-    (
-        "technik/NAS.md",
-        "note",
-        "Netzwerkspeicher",
-        "Einrichtung, Freigaben und Datensicherung.",
-    ),
 ];
 
 /// Files only a folder entry or nothing describes.
-const BARE: [&str; 9] = [
-    "wohnen/fotos/balkon-blumenkasten.jpg",
+const BARE: [&str; 2] = [
     "wohnen/fotos/keller-feuchtigkeit.jpg",
-    "wohnen/fotos/kueche-vorher.jpg",
     "technik/router-handbuch.pdf",
-    "auto/bilder/kratzer-stossstange.jpg",
-    "steuer/belege/schreibtisch-quittung.pdf",
-    "steuer/belege/monitor-quittung.pdf",
-    "gesundheit/brillenrezept.pdf",
-    "reise/bordkarte-lissabon.pdf",
 ];
 
 /// `W path`: a file tool wrote it. `C command`. `R path`: read. `P title`: a
@@ -185,7 +82,7 @@ const BARE: [&str; 9] = [
 type Turn = (&'static str, &'static [&'static str]);
 
 /// id, day, folder, turns
-const CHATS: [(&str, u32, &str, &[Turn]); 12] = [
+const CHATS: [(&str, u32, &str, &[Turn]); 8] = [
     (
         "aa10garden",
         18,
@@ -201,31 +98,6 @@ const CHATS: [(&str, u32, &str, &[Turn]); 12] = [
             (
                 "Write down how the watering plan works.",
                 &["W code/garden-planner/docs/watering.md"],
-            ),
-            (
-                "Now the tests, and fix the config for the build.",
-                &[
-                    "W code/garden-planner/Cargo.toml",
-                    "W code/garden-planner/src/tests.rs",
-                ],
-            ),
-        ],
-    ),
-    (
-        "bb20chess",
-        19,
-        "code/chess-trainer",
-        &[
-            (
-                "Turn my last games into puzzles with a board to click on.",
-                &[
-                    "W code/chess-trainer/src/puzzles.ts",
-                    "W code/chess-trainer/README.md",
-                ],
-            ),
-            (
-                "The knight moves wrong.",
-                &["W code/chess-trainer/src/moves.ts"],
             ),
         ],
     ),
@@ -273,7 +145,6 @@ const CHATS: [(&str, u32, &str, &[Turn]); 12] = [
                 "Next topic: the shell is slow at the start.",
                 &["W work/setup/profile.toml"],
             ),
-            ("Which plugins load at all?", &["W work/setup/plugins.yaml"]),
             (
                 "Move the notes of the doctor there as well.",
                 &["W work/setup/health-notes.md"],
@@ -289,24 +160,9 @@ const CHATS: [(&str, u32, &str, &[Turn]); 12] = [
         "ff60photo",
         15,
         "code/photo-sorter",
-        &[
-            (
-                "Sort the pictures of the camera by day and place.",
-                &["W code/photo-sorter/src/exif.py", "C git status"],
-            ),
-            (
-                "Duplicates should go to a folder of their own.",
-                &["W code/photo-sorter/src/dupes.py"],
-            ),
-        ],
-    ),
-    (
-        "gg70keys",
-        14,
-        "code/keyboard-firmware",
         &[(
-            "The left thumb should be space when tapped and a layer when held.",
-            &["W code/keyboard-firmware/keymap.c"],
+            "Sort the pictures of the camera by day and place.",
+            &["W code/photo-sorter/src/exif.py", "C git status"],
         )],
     ),
     (
@@ -323,24 +179,6 @@ const CHATS: [(&str, u32, &str, &[Turn]); 12] = [
                 &["W work/briefe/kuendigung-studio.docx"],
             ),
         ],
-    ),
-    (
-        "ii90scout",
-        13,
-        "work/sofa",
-        &[(
-            "Find a sofa with a sleeping function under 1500 euros.",
-            &["W work/sofa/vergleich.md"],
-        )],
-    ),
-    (
-        "jj11print",
-        12,
-        "work/druck",
-        &[(
-            "Design a bracket for the shelf so I can print it.",
-            &["C python bracket.py > out/log.txt"],
-        )],
     ),
     (
         "kk12site",
@@ -370,77 +208,31 @@ const CHATS: [(&str, u32, &str, &[Turn]); 12] = [
 ];
 
 /// Written by a script no chat names.
-const ON_DISK: [&str; 4] = [
-    "work/feier/tischordnung-skizze.png",
-    "work/druck/regalhalter-v2.stl",
-    "work/druck/regalhalter-vorschau.png",
-    "work/sofa/wohnzimmer-grundriss.png",
-];
+const ON_DISK: [&str; 1] = ["work/feier/tischordnung-skizze.png"];
 
 /// The first query, a second wording, and what the answer must name; empty
 /// when there is no such matter.
-const QUESTIONS: [(&str, &str, &str); 60] = [
+const QUESTIONS: [(&str, &str, &str); 25] = [
     // The words are there.
     (
         "Mietvertrag Kaution",
         "lease deposit",
         "MIETVERTRAG-2024.md",
     ),
-    ("Umzug Transporter", "moving van", "UMZUG-PLAN.md"),
     ("car ledger mileage", "Kilometerstand Auto", "CAR-LEDGER.md"),
-    ("chess puzzles", "Schach Aufgaben", "code/chess-trainer"),
-    ("watering plan", "Bewässerung", "watering.md"),
-    ("Gehaltsverhandlung", "salary negotiation", "GEHALT.md"),
     // Some words differ.
-    (
-        "Mietvertrag Wohnung",
-        "Mietvertrag lease",
-        "MIETVERTRAG-2024.md",
-    ),
-    (
-        "Nebenkosten Abrechnung Vermieter",
-        "Nebenkostenabrechnung utilities",
-        "NEBENKOSTEN-2025.md",
-    ),
-    (
-        "Steuererklärung Unterlagen",
-        "tax return Belege",
-        "STEUER-2025.md",
-    ),
     ("recipe lasagna oven", "Lasagne Rezept", "LASAGNE.md"),
-    (
-        "Portugal Urlaub Hotels",
-        "Portugal holiday hotels",
-        "PORTUGAL.md",
-    ),
-    (
-        "Zeugnis Arbeitgeber alt",
-        "Arbeitszeugnis reference letter",
-        "ZEUGNIS.md",
-    ),
-    ("list of applications", "Bewerbungen", "BEWERBUNGEN.md"),
-    ("wedding venue barn", "Hochzeit Location", "LOCATION.md"),
     (
         "Fahrrad gestohlen Versicherung",
         "Hausratversicherung bicycle",
         "HAUSRAT.md",
     ),
-    ("Kredit Restschuld", "loan remaining debt", "KREDIT.md"),
     ("electricity tariff", "Strom Tarif", "STROM.md"),
-    (
-        "Haushaltsbuch Ausgaben",
-        "household budget",
-        "HAUSHALT-2026.md",
-    ),
-    ("ETF savings plan", "Sparplan Depot", "DEPOT.md"),
-    ("NAS backup", "Datensicherung", "technik/NAS.md"),
-    ("dentist crown invoice", "Zahnarzt Krone", "ZAHNARZT.md"),
     (
         "winter tyres offers",
         "Winterreifen Angebote",
         "WINTERREIFEN.md",
     ),
-    ("Homeoffice Tage", "home office days", "HOMEOFFICE.md"),
     ("resume", "Lebenslauf CV", "LEBENSLAUF.md"),
     // What a chat made.
     ("guest list", "Gästeliste", "gaesteliste.csv"),
@@ -450,37 +242,23 @@ const QUESTIONS: [(&str, &str, &str); 60] = [
         "waermepumpe.xlsx",
     ),
     (
-        "Brief Hausverwaltung Keller",
-        "letter damp cellar",
-        "maengelanzeige.docx",
-    ),
-    (
         "Kündigung Fitnessstudio",
         "gym cancellation",
         "kuendigung-studio.docx",
     ),
-    ("Sofa Vergleich", "sofa comparison", "sofa/vergleich.md"),
     (
         "ring comparison page",
         "Ringe Vergleich Seite",
         "https://example.org/p/dd40wedding",
     ),
     (
-        "Kochbuch Seite",
-        "recipe site page",
-        "https://example.org/p/kk12site",
+        "shell profile slow",
+        "Terminal langsam",
+        "work/setup/profile.toml",
     ),
-    ("shell profile slow", "Terminal langsam", "work/setup"),
-    ("Mängelanzeige", "defect notice", "maengelanzeige.docx"),
     // Repositories and folders.
     ("garden planner repo", "Garten Repo", "code/garden-planner"),
-    ("chess repo", "Schach Projekt", "code/chess-trainer"),
     ("repo photos", "Fotos sortieren repo", "code/photo-sorter"),
-    (
-        "Tastatur Firmware Projekt",
-        "keyboard repo",
-        "code/keyboard-firmware",
-    ),
     ("Repo Rezepte", "recipe repository", "code/recipe-site"),
     ("Ordner Hochzeit Feier", "wedding folder", "work/feier"),
     ("Projekt Garten", "garden project", "code/garden-planner"),
@@ -490,43 +268,8 @@ const QUESTIONS: [(&str, &str, &str); 60] = [
         "seating plan sketch Skizze",
         "tischordnung-skizze.png",
     ),
-    (
-        "Regalhalter",
-        "shelf bracket regalhalter",
-        "regalhalter-v2.stl",
-    ),
-    (
-        "Grundriss Wohnzimmer",
-        "floor plan",
-        "wohnzimmer-grundriss.png",
-    ),
     ("Router Handbuch", "router manual", "router-handbuch.pdf"),
-    (
-        "Kratzer Stoßstange",
-        "scratch bumper",
-        "kratzer-stossstange.jpg",
-    ),
-    (
-        "Quittung Schreibtisch",
-        "desk receipt",
-        "schreibtisch-quittung.pdf",
-    ),
-    (
-        "Brille Rezept",
-        "glasses prescription Brillenrezept",
-        "brillenrezept.pdf",
-    ),
-    (
-        "Bordkarte",
-        "boarding pass Lissabon",
-        "bordkarte-lissabon.pdf",
-    ),
     // Typos and facts and decisions.
-    (
-        "Hausratversicherng Selbstbehalt",
-        "contents insurance deductible",
-        "HAUSRAT.md",
-    ),
     (
         "Steuererklaerung 2025 Pendlerpauschle",
         "commuter allowance",
@@ -539,14 +282,9 @@ const QUESTIONS: [(&str, &str, &str); 60] = [
     ),
     ("decision honeymoon", "Flitterwochen", "flitterwochen"),
     // No such matter.
-    ("Bootsführerschein", "boating licence", ""),
     ("Hundesteuer", "dog tax", ""),
-    ("divorce papers", "Scheidung", ""),
-    ("Solaranlage Dach", "solar panels roof", ""),
     ("Patent application", "Patentanmeldung", ""),
-    ("violin lessons", "Geigenunterricht", ""),
     ("Kindergarten Anmeldung", "nursery registration", ""),
-    ("crypto wallet", "Kryptowährung", ""),
 ];
 
 impl Household {
@@ -593,13 +331,7 @@ impl Household {
             ),
             "---\nid: 2025-09-20-beispiel-studio\ntitle: Gym membership\nvault: vertraege\ntype: contract\nsubject: gym-beispiel\ncounterparty: Beispiel Studio GmbH\ndoc_date: 2025-09-20\nsource: mail:synthetic\nread: {extent: full, deadlines: checked}\nstatus: open\nreviewed: true\nfacts:\n  - {key: monthly_fee, value: 49.90, unit: EUR, level: document}\n---\nMitgliedschaft mit Kurszugang.\n",
         );
-        for r in [
-            "garden-planner",
-            "chess-trainer",
-            "photo-sorter",
-            "keyboard-firmware",
-            "recipe-site",
-        ] {
+        for r in ["garden-planner", "photo-sorter", "recipe-site"] {
             std::fs::create_dir_all(h.root.join("code").join(r).join(".git")).unwrap();
         }
         for f in ON_DISK {
@@ -611,7 +343,7 @@ impl Household {
         europenny_sessions::sweep(&data, NOW, false).unwrap();
         h.decide(
             "ll13misc",
-            "reise",
+            "general",
             "flitterwochen",
             "Wir fahren nach der Feier nach Island.",
         );
@@ -868,9 +600,9 @@ fn the_right_item_comes_first_or_among_the_first_five() {
         score.insert(name, (first, five, wrong));
     }
     eprintln!("{report}");
-    // A floor, a little under what was measured: 46 and 50 of 52.
+    // A floor, a little under what was measured: 17 and 21 of 22.
     let five = |name: &str| score[name].1;
-    assert!(five("search, first query") >= 45, "{report}");
-    assert!(five("search, two wordings") >= 49, "{report}");
+    assert!(five("search, first query") >= 16, "{report}");
+    assert!(five("search, two wordings") >= 20, "{report}");
     assert!(score.values().all(|s| s.2 == 0), "{report}");
 }

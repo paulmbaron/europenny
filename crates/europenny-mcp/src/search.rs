@@ -204,6 +204,37 @@ struct Line {
     unknown: bool,
 }
 
+impl Line {
+    fn of(text: String, current: bool) -> Line {
+        Line {
+            shown: short(&text, SNIPPET_CHARS),
+            searched: text,
+            current,
+            unknown: false,
+        }
+    }
+
+    /// A deadline that is done, by the paper or the person's words, says so.
+    fn settled(mut self, done: bool) -> Line {
+        if done {
+            self.shown.push_str(" [settled]");
+        }
+        self
+    }
+
+    /// The one of `lines` that holds the most of `words`; a current one, then
+    /// the earliest, on a tie.
+    fn best(lines: Vec<Line>, words: &[String]) -> Option<Line> {
+        let holds = |l: &Line| {
+            let text = fold(&l.searched);
+            words.iter().filter(|w| text.contains(w.as_str())).count()
+        };
+        // Of equal ones `max_by_key` takes the last.
+        let from_last = lines.into_iter().rev();
+        from_last.max_by_key(|l| (holds(l), l.current))
+    }
+}
+
 /// The lines of a sheet, most specific first: facts, refs, deadlines,
 /// `title (counterparty)`, body lines. The subject key is searched with the
 /// title line but not shown: the hit line names it already.
@@ -231,12 +262,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
             unknown: f.value.is_unknown(),
         });
     }
-    let plain = |text: String| Line {
-        shown: short(&text, SNIPPET_CHARS),
-        searched: text,
-        current: !superseded,
-        unknown: false,
-    };
+    let plain = |text: String| Line::of(text, !superseded);
     for (k, v) in &s.refs {
         lines.push(plain(format!("{k} = {v}")));
     }
@@ -246,7 +272,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
             .as_deref()
             .map(|a| format!(" - {a}"))
             .unwrap_or_default();
-        lines.push(plain(format!("{} {}{action}", d.date, d.what)));
+        lines.push(plain(format!("{} {}{action}", d.date, d.what)).settled(d.done));
     }
     let title = format!("{} ({})", s.title, s.counterparty);
     lines.push(Line {
@@ -267,27 +293,16 @@ pub(crate) fn sheet_hit(
     states: &HashMap<(String, String), FactState>,
     words: &[String],
 ) -> Hit {
-    let lines = sheet_lines(s, states);
-    let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
-    // The line that holds the most query words; a current one, then the
-    // earliest, on a tie.
-    let best = folded
-        .iter()
-        .enumerate()
-        .max_by_key(|(i, l)| {
-            (
-                words.iter().filter(|w| l.contains(w.as_str())).count(),
-                lines.get(*i).is_some_and(|x| x.current),
-                std::cmp::Reverse(*i),
-            )
-        })
-        .map_or(0, |(i, _)| i);
-    let (shown, current) = lines
-        .get(best)
-        .map_or((short(&s.title, SNIPPET_CHARS), true), |l| {
-            (l.shown.clone(), l.current)
-        });
-    let mut snippet = shown;
+    let best = Line::best(sheet_lines(s, states), words)
+        .unwrap_or_else(|| Line::of(s.title.clone(), true));
+    let mut snippet = best.shown;
+    // Of the whole sheet, whatever line is shown.
+    if let Some(status @ (Status::Superseded | Status::Closed)) = s.status {
+        let mark = format!(" [{}]", status.as_str());
+        if !snippet.contains(&mark) {
+            snippet.push_str(&mark);
+        }
+    }
     if !s.reviewed.is_reviewed() {
         snippet.push_str(" [UNREVIEWED]");
     }
@@ -298,8 +313,8 @@ pub(crate) fn sheet_hit(
         sheet: Some(s.id.clone()),
         date: s.doc_date.map(|d| d.to_string()),
         snippet,
-        current,
-        unknown: lines.get(best).is_some_and(|l| l.unknown),
+        current: best.current,
+        unknown: best.unknown,
     }
 }
 
@@ -565,12 +580,7 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
             unknown: fact.value.is_unknown(),
         });
     }
-    let plain = |text: String| Line {
-        shown: short(&text, SNIPPET_CHARS),
-        searched: text,
-        current: fresh,
-        unknown: false,
-    };
+    let plain = |text: String| Line::of(text, fresh);
     for d in &e.deadlines {
         let action = d
             .deadline
@@ -578,10 +588,8 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
             .as_deref()
             .map(|a| format!(" - {a}"))
             .unwrap_or_default();
-        lines.push(plain(format!(
-            "{} {}{action}",
-            d.deadline.date, d.deadline.what
-        )));
+        let line = plain(format!("{} {}{action}", d.deadline.date, d.deadline.what));
+        lines.push(line.settled(d.deadline.done));
     }
     let subjects: Vec<&str> = e.all_subjects().into_iter().collect();
     lines.push(Line {
@@ -601,35 +609,15 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
     lines
 }
 
-/// Every searched field of an index entry, as one text.
-pub(crate) fn entry_text(e: &Entry) -> String {
-    format!(
-        "{} {} {} {} {} {} {}",
-        e.path,
-        e.title,
-        e.kind,
-        e.summary,
-        e.body,
-        e.all_subjects().into_iter().collect::<Vec<_>>().join(" "),
-        e.facts
-            .iter()
-            .map(|f| format!(
-                "{} {} {} {} {}",
-                f.fact.key,
-                f.fact.value,
-                f.fact.unit.as_deref().unwrap_or_default(),
-                f.fact.note.as_deref().unwrap_or_default(),
-                f.location.as_deref().unwrap_or_default()
-            ))
-            .chain(e.deadlines.iter().map(|d| format!(
-                "{} {} {}",
-                d.deadline.date,
-                d.deadline.what,
-                d.deadline.action.as_deref().unwrap_or_default()
-            )))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
+/// Everything searched of an index entry, folded, as one text.
+pub(crate) fn entry_text(e: &Entry, checked: &mut CheckedValues<'_>) -> String {
+    joined(entry_lines(e, EntryMark::Current, checked))
+}
+
+/// What is searched of `lines`, folded.
+fn joined(lines: Vec<Line>) -> String {
+    let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
+    folded.join("\n")
 }
 
 /// The line of an index entry that shows most of `words`; `m` is how it
@@ -640,24 +628,9 @@ pub(crate) fn entry_hit(
     checked: &mut CheckedValues<'_>,
     words: &[String],
 ) -> Hit {
-    let lines = entry_lines(e, m, checked);
-    let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
-    let best = folded
-        .iter()
-        .enumerate()
-        .max_by_key(|(i, l)| {
-            (
-                words.iter().filter(|w| l.contains(w.as_str())).count(),
-                lines.get(*i).is_some_and(|x| x.current),
-                std::cmp::Reverse(*i),
-            )
-        })
-        .map_or(0, |(i, _)| i);
-    let (shown, current) = lines.get(best).map_or(
-        (short(&e.title, SNIPPET_CHARS), m == EntryMark::Current),
-        |l| (l.shown.clone(), l.current),
-    );
-    let mut snippet = shown;
+    let best = Line::best(entry_lines(e, m, checked), words)
+        .unwrap_or_else(|| Line::of(e.title.clone(), m == EntryMark::Current));
+    let mut snippet = best.shown;
     if m != EntryMark::Current {
         let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" [{}]", m.as_str()));
     }
@@ -668,18 +641,14 @@ pub(crate) fn entry_hit(
         sheet: None,
         date: e.doc_date.map(|d| d.to_string()),
         snippet,
-        current,
-        unknown: lines.get(best).is_some_and(|l| l.unknown),
+        current: best.current,
+        unknown: best.unknown,
     }
 }
 
 /// Every searched line of a sheet, folded, as one text.
 pub(crate) fn sheet_text(s: &Sheet, states: &HashMap<(String, String), FactState>) -> String {
-    sheet_lines(s, states)
-        .into_iter()
-        .map(|l| fold(&l.searched))
-        .collect::<Vec<_>>()
-        .join("\n")
+    joined(sheet_lines(s, states))
 }
 
 /// The longest quote or message text shown in a hit line.
@@ -975,6 +944,67 @@ mod tests {
                 .unwrap()
                 .contains("ask the person")
         );
+    }
+
+    /// The decision comes before the message it quotes; a message whose
+    /// decision was replaced says so; neither passes for a checked fact.
+    #[test]
+    fn a_decision_comes_before_its_message() {
+        use europenny_sessions::RecordState as S;
+        let message = |p: usize, text: &str| europenny_sessions::ChatMessage {
+            session: "s-1".into(),
+            position: p,
+            time: Some("2026-11-01T09:00:00Z".into()),
+            text: text.into(),
+            folded: fold(text),
+            ..Default::default()
+        };
+        // The message holds the word more plainly than the long record.
+        let long = "Boiler. ".to_string() + &"Und noch viele andere Worte dazu. ".repeat(40);
+        let mut records = [record(
+            "d1",
+            S::Current,
+            "heizung",
+            &long,
+            "2026-11-01T09:00:00Z",
+        )];
+        let turns = [message(3, "Boiler.")];
+        let run = ServerRun::new();
+        let find = |records: &[europenny_sessions::Record]| {
+            let src = Sources {
+                records,
+                turns: turns.iter().collect(),
+                ..Sources::new(std::path::Path::new("none"), &run)
+            };
+            ask(&src, "boiler", 8)
+        };
+        let a = find(&records);
+        assert_eq!(a.total, 1, "{:?}", lines(&a));
+        assert!(lines(&a)[0].starts_with("decision d1 "), "{:?}", lines(&a));
+        assert!(
+            a.render()
+                .ends_with("\nnot checked facts: the lines from chats and decisions\n")
+        );
+        records[0].state = S::Superseded;
+        assert_eq!(
+            lines(&find(&records)),
+            [
+                "chat s-1 message 3, 2026-11-01, the person's words: Boiler. [replaced since: heizung]"
+            ]
+        );
+    }
+
+    /// The whole sheet is marked, also when its title is what matched.
+    #[test]
+    fn a_sheet_that_is_closed_or_superseded_says_so() {
+        let words = ["lease".to_string()];
+        let mut s = sheet_with("", "Lease");
+        let hit = |s: &Sheet| sheet_hit(s, &HashMap::new(), &words).render_line();
+        assert!(!hit(&s).contains("closed"));
+        s.status = Some(Status::Closed);
+        assert!(hit(&s).contains(" [closed]"), "{}", hit(&s));
+        s.status = Some(Status::Superseded);
+        assert_eq!(hit(&s).matches("[superseded]").count(), 1, "{}", hit(&s));
     }
 
     /// A chat is one hit, with its best message and the words around it; a

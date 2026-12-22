@@ -260,7 +260,7 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
         let found = answer(&src, &asked, limit, &mut disk);
         let mut gaps = work.not_covered();
         if found.not_listed > 0 {
-            gaps.push(format!("names in {} folders", found.not_listed));
+            gaps.insert(0, format!("names in {} folders", found.not_listed));
         }
         if format == Format::Json {
             let mut v = json!(found);

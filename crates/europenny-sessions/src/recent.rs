@@ -46,6 +46,11 @@ pub const LIVE_TIME: Duration = Duration::from_secs(2);
 const ASKED_CHARS: usize = 90;
 /// Files listed per place; more words find the others.
 const PLACE_FILES: usize = 4;
+/// Files the disk is asked for to find that many: what is gone makes room.
+const PLACE_ASKED: usize = 40;
+/// Files last touched this long before a place's newest touch are of other,
+/// earlier work there: counted, not named.
+const RECENT: chrono::Duration = chrono::Duration::days(30);
 
 /// The part of a chat read beyond its archive.
 #[derive(Debug, Clone)]
@@ -678,12 +683,19 @@ pub struct WorkPlace {
     pub last: WorkTouch,
     pub files: Vec<WorkFile>,
     pub files_total: usize,
+    /// Files that were looked for and are gone; not in `files`.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub files_gone: usize,
     /// Files of a repository that are no documents or pictures: the repository stands
     /// for them.
     pub source_files: usize,
     /// A worktree of a repository whose main checkout is elsewhere.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub worktree: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 /// The answer.
@@ -805,6 +817,14 @@ struct Gathered<'a> {
 
 fn when(m: &ChatMessage) -> Option<&str> {
     m.until.as_deref().or(m.time.as_deref())
+}
+
+/// Whether `t` is [`RECENT`] or more before `newest`.
+fn long_before(t: Option<&str>, newest: Option<&str>) -> bool {
+    let time = |t: Option<&str>| chrono::DateTime::parse_from_rfc3339(t?).ok();
+    time(t)
+        .zip(time(newest))
+        .is_some_and(|(t, newest)| newest - t >= RECENT)
 }
 
 fn start_of(text: &str) -> String {
@@ -934,13 +954,11 @@ pub(crate) fn recent_work_on(
     };
     let (mut places, beyond) = gather(kept, req.limit.saturating_mul(2), &touch, disk);
     // The folder a chat worked in says nothing beside a file.
-    if places
-        .iter()
-        .any(|p| !p.files.is_empty() || p.place.kind == "page")
-    {
-        places.retain(|p| {
-            p.place.kind != "folder" || p.place.how != Reach::WorkedIn || !p.files.is_empty()
-        });
+    let made = |p: &Gathered| {
+        p.place.kind != "folder" || p.place.how != Reach::WorkedIn || !p.files.is_empty()
+    };
+    if places.iter().any(made) {
+        places.retain(made);
     }
     places.sort_by(|a, b| {
         a.missing
@@ -964,7 +982,7 @@ pub(crate) fn recent_work_on(
 
 /// The places `found` lies in, the first `most` of them, each with its
 /// first files, and how many folders lie beyond. Only for those places the
-/// disk is asked: twice what is listed, so that what is gone can make room.
+/// disk is asked. What is gone is counted.
 fn gather<'a>(
     found: Vec<Found<'a>>,
     most: usize,
@@ -1016,6 +1034,7 @@ fn gather<'a>(
                             last: touch(f.turn),
                             files: Vec::new(),
                             files_total: 0,
+                            files_gone: 0,
                             source_files: 0,
                             worktree,
                         },
@@ -1040,16 +1059,19 @@ fn gather<'a>(
         };
         let g = &mut places[i];
         let p = &mut g.place;
-        p.how = p.how.min(f.how);
-        if when(f.turn) > p.last.time.as_deref() {
-            p.last = touch(f.turn);
+        // The newest touch of a place comes first.
+        let earlier = long_before(when(f.turn), p.last.time.as_deref());
+        if !earlier {
+            p.how = p.how.min(f.how);
+            g.low = g.low.min(if p.kind == "folder" { f.low() } else { 0 });
         }
-        g.low = g.low.min(if p.kind == "folder" { f.low() } else { 0 });
         if f.file && p.kind == "repo" && kind_of(&f.path) == FileKind::Other {
             p.source_files += 1;
         } else if f.file {
             p.files_total += 1;
-            g.files.push(f);
+            if !earlier {
+                g.files.push(f);
+            }
         }
     }
     for g in &mut places {
@@ -1059,22 +1081,27 @@ fn gather<'a>(
         }
         p.exists = disk.exists(&p.path);
         g.files.sort_by_cached_key(|f| (f.low(), f.how));
-        let mut files: Vec<WorkFile> = g
-            .files
-            .iter()
-            .take(2 * PLACE_FILES)
-            .map(|f| WorkFile {
-                exists: disk.exists(&f.path),
+        let mut files: Vec<WorkFile> = Vec::new();
+        for f in g.files.iter().take(PLACE_ASKED) {
+            let exists = disk.exists(&f.path);
+            // Of a place that is gone the files say what it was.
+            if exists == Some(false) && p.exists != Some(false) {
+                p.files_gone += 1;
+                continue;
+            }
+            files.push(WorkFile {
+                exists,
                 how: f.how,
                 indexed: None,
                 last: touch(f.turn),
                 path: f.path.clone(),
-            })
-            .collect();
-        files.sort_by_key(|f| f.exists == Some(false));
-        g.missing = p.exists == Some(false)
-            || (p.kind == "folder" && files.first().is_some_and(|f| f.exists == Some(false)));
-        files.truncate(PLACE_FILES);
+            });
+            if files.len() == PLACE_FILES {
+                break;
+            }
+        }
+        g.missing =
+            p.exists == Some(false) || (p.kind == "folder" && files.is_empty() && p.files_gone > 0);
         p.files = files;
     }
     (places, beyond.len())
@@ -1173,12 +1200,14 @@ pub fn render_places(places: &[WorkPlace]) -> String {
                 writeln!(s, "  {names} ({})", last.render(&mut said))
             };
         }
-        let more = p.files_total - p.files.len();
-        let rest: Vec<String> = [(more, "more files"), (p.source_files, "source files")]
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, what)| format!("{n} {what}"))
-            .collect();
+        let more = p.files_total - p.files.len() - p.files_gone;
+        let rest = [
+            (more, "more files"),
+            (p.source_files, "source files"),
+            (p.files_gone, "no longer there"),
+        ];
+        let rest = rest.into_iter().filter(|(n, _)| *n > 0);
+        let rest: Vec<String> = rest.map(|(n, what)| format!("{n} {what}")).collect();
         if !rest.is_empty() {
             let _ = writeln!(s, "  + {}", rest.join(", "));
         }

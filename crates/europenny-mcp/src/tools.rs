@@ -2770,7 +2770,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let found = crate::items::answer(&src, &asked, limit, &mut Disk::new(DISK));
     // Every search says what it did not look at, and where the bank data ends.
     let mut not_looked_at = crate::index::not_looked_at(ctx, &view, None);
-    let uncovered = !not_looked_at.is_empty();
+    let uncovered = !not_looked_at.is_empty() || found.not_listed > 0;
     let mut extra = String::new();
     if let Some(b) = &bank {
         extra.push_str(" and the bookings");
@@ -2799,7 +2799,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
         not_looked_at.splice(0..0, chats.not_swept());
     }
     if found.not_listed > 0 {
-        not_looked_at.push(format!("names in {} folders of chats", found.not_listed));
+        not_looked_at.insert(0, format!("names in {} folders of chats", found.not_listed));
     }
     let verdict = if found.total == 0 {
         answer::empty_answer(

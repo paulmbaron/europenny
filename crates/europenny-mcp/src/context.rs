@@ -114,9 +114,16 @@ impl IndexCache {
         let index = Arc::new(
             IndexBase::load(data_dir, cfg).map_err(|e| format!("cannot read the index: {e}"))?,
         );
-        *slot = Some((key, Arc::clone(&index)));
+        *slot = (!unread(index.issues())).then(|| (key, Arc::clone(&index)));
         Ok(index)
     }
+}
+
+/// Whether a file could not be read, as when another program holds it: such a
+/// load answers this call and is not kept. The files' sizes and times say
+/// nothing about it.
+fn unread(issues: &[europenny_facts::Finding]) -> bool {
+    issues.iter().any(|i| i.message.contains("cannot read"))
 }
 
 /// The loaded sheets with what a search asks of them, worked out once.
@@ -728,7 +735,10 @@ impl Ctx<'_> {
         let (data, cfg) = (&self.settings.data_dir, self.settings.config());
         let key = facts_fingerprint(data, &cfg);
         let mut slot = lock(&self.run.facts);
-        let kept = match slot.take().filter(|k| k.key == key) {
+        let kept = slot
+            .take()
+            .filter(|k| k.key == key && !unread(k.read.load_issues()));
+        let kept = match kept {
             Some(k) => k,
             None => KeptFacts {
                 key,
@@ -1257,6 +1267,33 @@ mod tests {
 
     /// The sheets are read once, and again after a sheet, the vocabulary or
     /// the settings changed.
+    /// Another program holds a sheet during one call: the next call has it,
+    /// though neither its size nor its time changed.
+    #[test]
+    #[cfg(windows)]
+    fn a_load_with_a_locked_file_is_not_kept() {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        let env = env();
+        let ctx = env.ctx();
+        let all = ctx.facts().unwrap().sheets().len();
+        let fresh = ServerRun::new();
+        let ctx = Ctx { run: &fresh, ..ctx };
+        let path = {
+            let fb = env.ctx().facts().unwrap();
+            env.settings.data_dir.join(&fb.sheets()[0].path)
+        };
+        let held = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(path)
+            .unwrap();
+        assert_eq!(ctx.facts().unwrap().sheets().len(), all - 1);
+        drop(held);
+        assert_eq!(ctx.facts().unwrap().sheets().len(), all);
+        // A whole load is kept.
+        assert!(Arc::ptr_eq(&ctx.facts().unwrap(), &ctx.facts().unwrap()));
+    }
+
     #[test]
     fn facts_are_kept_until_something_they_depend_on_changes() {
         let tmp = tempfile::tempdir().unwrap();

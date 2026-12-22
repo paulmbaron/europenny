@@ -410,6 +410,10 @@ pub(crate) struct ScopeLine<'a> {
     pub unknown: &'a [String],
 }
 
+fn plural(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}
+
 impl ScopeLine<'_> {
     pub(crate) fn render(&self) -> String {
         self.render_with(true)
@@ -418,17 +422,7 @@ impl ScopeLine<'_> {
     /// One short sentence: what was searched and the first gaps of `gaps`; the
     /// rest is counted and stands whole in the JSON answer.
     pub(crate) fn render_short(&self, gaps: &[String]) -> String {
-        let empty = Behind::default();
-        let head = ScopeLine {
-            missing: &[],
-            behind: &Behind {
-                sheets: self.behind.sheets,
-                entries: self.behind.entries,
-                ..empty
-            },
-            ..*self
-        }
-        .render_with(false);
+        let head = one_line(&self.searched());
         let mut all = gaps.to_vec();
         let read = [
             (&self.behind.read_in_part, "read in part"),
@@ -462,17 +456,20 @@ impl ScopeLine<'_> {
         self.render_with(false)
     }
 
-    fn render_with(&self, names: bool) -> String {
-        let b = self.behind;
-        let plural =
-            |n: usize, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
-        let mut s = format!(
+    /// How much was searched.
+    fn searched(&self) -> String {
+        format!(
             "scope: {}{}, {}{}",
             self.label,
-            plural(b.sheets, "sheet", "sheets"),
-            plural(b.entries, "index entry", "index entries"),
+            plural(self.behind.sheets, "sheet", "sheets"),
+            plural(self.behind.entries, "index entry", "index entries"),
             self.extra
-        );
+        )
+    }
+
+    fn render_with(&self, names: bool) -> String {
+        let b = self.behind;
+        let mut s = self.searched();
         if !self.missing.is_empty() {
             s.push_str(&format!("; {}: {}", self.tag, self.missing.join("; ")));
         }

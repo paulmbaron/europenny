@@ -279,7 +279,10 @@ fn files_from_commands_and_subagents_and_no_git() {
         assert_eq!(paths(&r), [agent.as_str()]);
         assert_eq!(r.places[0].last.position, Some(2));
         let r = w.find("gone.csv");
-        assert_eq!(r.places[0].files[0].exists, Some(false));
+        let gone = &r.places[0];
+        let files = (gone.files.len(), gone.files_total, gone.files_gone);
+        assert_eq!(files, (0, 1, 1));
+        assert!(r.render_text().contains("  + 1 no longer there\n"));
         sweep(&w.data(), NOW, false).unwrap();
         let raw = std::fs::read_to_string(crate::archive_path(&w.data(), "a")).unwrap();
         assert!(
@@ -821,6 +824,10 @@ fn an_earlier_archive_gains_what_the_chat_worked_on() {
         crate::By::Full,
     )
     .unwrap();
+    for f in ["first-old", "second-old", "first-mid", "second-mid"] {
+        w.file(&format!("work/{f}.csv"));
+    }
+    w.file("work/gone.md");
     w.as_before_pointers();
     std::fs::remove_file(w.transcript("gone")).unwrap();
     let state = || {
@@ -1016,6 +1023,72 @@ fn what_lies_beyond_the_listed_places_is_counted_and_not_asked_for() {
     );
 }
 
+/// Files that are gone make room and are counted; the files of a place are
+/// those of its recent chats; a folder in which the recent chat touched none
+/// is no place.
+#[test]
+fn a_place_shows_what_is_there_and_recent() {
+    let w = World::new();
+    let old = w.file("home/old.md");
+    let new = w.file("plans/new.md");
+    let before = w.file("plans/before.md");
+    let gone: Vec<String> = (0..12).map(|i| w.path(&format!("plans/a{i}.md"))).collect();
+    let mut last: Vec<&str> = gone.iter().map(String::as_str).collect();
+    last.push(&new);
+    let mut work = ChatWork {
+        turns: vec![
+            turn(
+                "a",
+                "2026-04-02T09:00:00Z",
+                "Note it.",
+                &[&old, &before],
+                &[],
+            ),
+            turn("b", "2026-12-18T09:00:00Z", "Write the plan.", &last, &[]),
+            turn(
+                "c",
+                "2026-12-20T09:00:00Z",
+                "What is a yard?",
+                &[],
+                &[&w.path("home")],
+            ),
+        ],
+        ..ChatWork::default()
+    };
+    let r = recent_work(&work, &Skip::default(), &ask(""));
+    let text = r.render_text();
+    assert_eq!((r.places.len(), r.places_total), (1, 1), "{text}");
+    assert_eq!(paths(&r), [new.as_str()]);
+    assert!(
+        text.contains("  new.md\n  + 1 more files, 12 no longer there\n"),
+        "{text}"
+    );
+    // With a file of a recent chat the folder is one again.
+    let made = w.file("home/yard.md");
+    work.turns[2].files = vec![made.clone()];
+    let r = recent_work(&work, &Skip::default(), &ask(""));
+    assert_eq!(paths(&r), [made, new]);
+    assert!(!r.render_text().contains("old.md"));
+}
+
+/// A cut falls between characters, never inside one of two parts; a
+/// replacement character shown was in the message.
+#[test]
+fn a_cut_quote_keeps_its_characters_whole() {
+    let w = World::new();
+    let file = w.file("work/a.md");
+    let cwd = w.path("work");
+    for n in 86..94 {
+        let text = "x".repeat(n) + &"\u{1f600}".repeat(9);
+        let at = "2026-12-20T09:00:00Z";
+        let w = World::new();
+        w.chat("a", &[typed(&text, at, &cwd), write(&file, at, &cwd)]);
+        sweep(&w.data(), NOW, false).unwrap();
+        let text = w.find("").render_text();
+        assert!(text.contains("xxx") && !text.contains('\u{fffd}'), "{text}");
+    }
+}
+
 #[test]
 fn a_turn_without_words_shows_the_message_before_it() {
     let mut image = turn("a", "2026-12-02T09:00:00Z", "", &["/gone/x.md"], &[]);
@@ -1146,6 +1219,7 @@ fn a_digest_leaves_the_subagents_to_the_sweep() {
     );
     let a = sweep(&w.data(), NOW, false).unwrap().archive;
     assert_eq!((a.reread, a.reread_left), (1, 0));
+    w.file("work/by-agent.md");
     assert_eq!(paths(&w.find("by-agent")), [format!("{cwd}/by-agent.md")]);
     let a = sweep(&w.data(), NOW, false).unwrap().archive;
     assert_eq!((a.reread, a.reread_left), (0, 0));

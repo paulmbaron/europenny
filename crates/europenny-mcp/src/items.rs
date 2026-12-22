@@ -34,8 +34,10 @@ use crate::text::{fold, one_line};
 const LOOKED_AT: usize = 3;
 /// Most items named as nearest, and only when fewer hold every word.
 pub(crate) const NEAREST: usize = 5;
-/// Files named below a repository or folder.
+/// Files named below a repository or folder, and how many are looked for on
+/// the disk to find that many.
 const FILES: usize = 3;
+const FILES_ASKED: usize = 40;
 /// How much less counts what is not current, what is gone, what lies in a
 /// temporary folder or the client's own.
 const NOT_CURRENT: f64 = 0.4;
@@ -141,16 +143,15 @@ impl Answered {
         for h in &self.hits {
             put(h, String::new());
         }
-        if self.nearest.is_empty() {
-            return s;
+        if !self.nearest.is_empty() {
+            put(
+                &Shown {
+                    line: "nearest, holding only some of the words:".into(),
+                    ..Shown::empty()
+                },
+                String::new(),
+            );
         }
-        put(
-            &Shown {
-                line: "nearest, holding only some of the words:".into(),
-                ..Shown::empty()
-            },
-            String::new(),
-        );
         for h in &self.nearest {
             let note = format!(
                 " (holds: {}; not: {})",
@@ -158,6 +159,10 @@ impl Answered {
                 h.missing.join(", ")
             );
             put(h, note);
+        }
+        let own_words = |h: &Shown| matches!(h.kind, Kind::Chat | Kind::Decision);
+        if self.hits.iter().chain(&self.nearest).any(own_words) {
+            s.push_str("not checked facts: the lines from chats and decisions\n");
         }
         s
     }
@@ -285,6 +290,7 @@ fn recorded<'a>(
     data: &Path,
     typed: &mut Vec<String>,
     first: usize,
+    checked: Option<&mut CheckedValues<'_>>,
 ) -> Items<'a> {
     let whole = |p: &str| data.join(p).to_string_lossy().replace('\\', "/");
     let mut items = Items {
@@ -307,18 +313,18 @@ fn recorded<'a>(
         let own = std::iter::once(whole(&s.path));
         items.add(item, own.chain(s.originals.iter().map(|o| whole(&o.file))));
     }
-    let entries = src.index.map_or(&[][..], |v| v.index.entries());
-    for (i, e) in entries.iter().enumerate() {
+    let entries = src.index.zip(checked);
+    for (i, e, text) in entries.into_iter().flat_map(|(v, c)| {
+        let all = v.index.entries().iter().enumerate();
+        all.map(|(i, e)| (i, e, entry_text(e, c)))
+    }) {
         let item = Item {
             of: Of::Entry(i),
             doc: Doc {
                 folder: e.is_folder(),
                 date: e.doc_date.map(|d| d.to_string()),
-                ..doc(
-                    Kind::Index,
-                    &format!("{} {}", e.title, e.path),
-                    &entry_text(e),
-                )
+                text,
+                ..doc(Kind::Index, &format!("{} {}", e.title, e.path), "")
             },
             ..Item::default()
         };
@@ -399,9 +405,9 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
     let papers = items.all.len();
     items.all.reserve(traces.len());
     items.at.reserve(traces.len());
-    // Per folder of a file, or folder: its item, whether it lies in a
-    // repository and whether it is noise.
-    let mut places: HashMap<&str, (usize, bool, bool)> = HashMap::new();
+    // Per folder of a file, or folder: its item, the length of the path of
+    // the repository it lies in, and whether it is noise.
+    let mut places: HashMap<&str, (usize, Option<usize>, bool)> = HashMap::new();
     for (n, t) in traces.iter().enumerate() {
         if let Some(i) = items.at.get(&t.key).copied().filter(|i| *i < papers) {
             items.all[i].turns.extend(&t.turns);
@@ -422,7 +428,7 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
             let repo = disk
                 .repo_of(folder)
                 .filter(|(root, _)| Some(key_of(root)) != data);
-            let in_repo = repo.is_some();
+            let in_repo = repo.as_ref().map(|(root, _)| root.len());
             let i = match repo {
                 Some((root, worktree)) => {
                     let i = items.at(&root, &key_of(&root), Kind::Repo);
@@ -435,7 +441,7 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
             (i, in_repo, noise)
         });
         let kind = kind_of(&t.path);
-        if t.file && (!in_repo || kind != FileKind::Other) {
+        if t.file && (in_repo.is_none() || kind != FileKind::Other) {
             let i = items.at(&t.path, &t.key, Kind::File);
             let f = &mut items.all[i];
             f.noise = noise;
@@ -449,8 +455,10 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
         let place = &mut items.all[at];
         place.turns.extend(&t.turns);
         if t.file {
-            if place.doc.kind == Kind::Repo {
-                let rel = t.path.get(place.path.len()..).unwrap_or(&t.path);
+            // The repository, or the project it is the place of, stands for
+            // its source files.
+            if let Some(root) = in_repo {
+                let rel = t.path.get(root..).unwrap_or(&t.path);
                 place.doc.text.push('\n');
                 place.doc.text.push_str(&fold(rel.trim_start_matches('/')));
             }
@@ -460,18 +468,27 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
 }
 
 /// The files known by name only: those of the index roots, and those
-/// directly in the folders the chats worked in. The folders whose names were
-/// not all listed are counted.
+/// directly in the folders the chats wrote in or were started in and in those
+/// of a project. The folders whose names were not all listed are counted.
 fn named(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk) -> usize {
     let whole = |p: &String| data.join(p).to_string_lossy().replace('\\', "/");
     let mut files: Vec<String> = src.names.iter().map(whole).collect();
     let own = Skip::of(std::iter::once(&*data.to_string_lossy()));
-    let folders = items.all.iter().filter(|i| {
-        let of_work = matches!(i.of, Of::Path) && i.doc.kind == Kind::Folder && !i.noise;
-        // The walk of the data folder has its own rules.
-        of_work && !own.holds(&i.path) && crate::on_disk::here(&i.path)
+    let made = |how: Reach| !matches!(how, Reach::Read | Reach::Given);
+    let of_work = items.all.iter().filter(|i| {
+        let folder = matches!(i.of, Of::Path) && i.doc.kind == Kind::Folder && !i.noise;
+        folder && i.turns.iter().any(|(_, how)| made(*how))
     });
-    let folders: Vec<String> = folders.map(|i| i.path.clone()).collect();
+    let mut folders: Vec<String> = of_work.map(|i| i.path.clone()).collect();
+    let places = src.projects.iter().flat_map(|p| &p.where_);
+    for p in places.filter_map(|w| normal_path(&whole(w), "")) {
+        let known = folders.iter().any(|f| key_of(f) == key_of(&p));
+        if !known && !src.skip.holds(&p) && disk.repo_of(&p).is_none() {
+            folders.push(p);
+        }
+    }
+    // The walk of the data folder has its own rules.
+    folders.retain(|f| !own.holds(f) && crate::on_disk::here(f));
     // When the disk stopped answering, it is not known which of them lie in
     // a repository.
     if folders.first().is_some_and(|f| disk.exists(f).is_none()) {
@@ -499,11 +516,10 @@ fn named(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk)
 
 /// Links every item to the messages typed beside it; a turn whose message
 /// has no words (a picture) to the one before it.
-fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
+fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) {
     let mut order: Vec<usize> = (0..turns.len()).collect();
     order.sort_by_key(|i| (&turns[*i].session, &turns[*i].time, turns[*i].position));
     let mut said: Vec<Option<usize>> = vec![None; turns.len()];
-    let mut chat_of = vec![0; turns.len()];
     let mut chats: Vec<Item> = Vec::new();
     let mut last: Option<usize> = None;
     for i in order {
@@ -520,7 +536,6 @@ fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
                 ..Item::default()
             });
         }
-        chat_of[i] = chats.len() - 1;
         if !m.text.is_empty() {
             last = Some(i);
             if let Some(c) = chats.last_mut() {
@@ -540,15 +555,9 @@ fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
         let mut best: Vec<(usize, f64)> = by_way.collect();
         best.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
         best.dedup_by_key(|x| x.0);
-        let made = |how: &Reach| !matches!(how, Reach::Read | Reach::WorkedIn);
-        let made = item.turns.iter().filter(|(_, how)| made(how));
-        let mut made: Vec<usize> = made.map(|(n, _)| chat_of[*n]).collect();
-        made.sort_unstable();
-        made.dedup();
         // What many messages touched is about none of them in particular.
         let many = 1.0 + 0.25 * (best.len().max(1) as f64).ln();
         item.doc.beside = best.into_iter().map(|(m, w)| (m, w / many)).collect();
-        item.doc.weak = made;
         let newest = item.turns.iter().filter_map(|(n, _)| when(turns[*n])).max();
         if item.doc.date.is_none() {
             item.doc.date = newest.map(str::to_string);
@@ -561,7 +570,6 @@ fn beside(items: &mut Items<'_>, turns: &[&ChatMessage]) -> Vec<usize> {
         }
     }
     items.all.extend(chats);
-    chat_of
 }
 
 /// One item per chat for what was pasted into it: text from elsewhere,
@@ -593,11 +601,12 @@ fn pasted(items: &mut Items<'_>, turns: &[&ChatMessage], typed: &mut Vec<String>
 pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut Disk) -> Answered {
     let data = src.data;
     let mut booked = Vec::new();
-    let mut items = recorded(src, data, &mut booked, src.turns.len());
+    let mut checked = src.facts.map(|f| CheckedValues::new(f));
+    let mut items = recorded(src, data, &mut booked, src.turns.len(), checked.as_mut());
     let traces = traces(&src.turns);
     worked_on(&mut items, &traces, &src.skip, data, disk);
     let not_listed = named(&mut items, src, data, disk);
-    let chat_of = beside(&mut items, &src.turns);
+    beside(&mut items, &src.turns);
     pasted(&mut items, &src.turns, &mut booked, src.turns.len());
     let typed: Vec<&str> = src
         .turns
@@ -610,7 +619,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
         .iter_mut()
         .map(|i| std::mem::take(&mut i.doc))
         .collect();
-    let mut found = rank(asked, &docs, &typed, &chat_of);
+    let mut found = rank(asked, &docs, &typed);
     // Temporary files only when there is nothing else.
     let real = |m: &Match| !items.all[m.doc].noise && docs[m.doc].kind != Kind::Pasted;
     if found.iter().any(|m| m.full && real(m)) {
@@ -626,7 +635,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
         traces: &traces,
         docs: &docs,
         origins: Origins::of(src.work.unwrap_or(&none), &src.turns),
-        checked: src.facts.map(|f| CheckedValues::new(f)),
+        checked,
         disk,
     };
     let mut told = HashSet::new();
@@ -683,10 +692,22 @@ impl Show<'_, '_> {
             h.score = shown_score(m.score * less);
             all.push((m, h, quoted));
         }
+        // A decision comes before the message it quotes.
+        let mut said: HashMap<Said, f64> = HashMap::new();
+        for (_, h, quoted) in all.iter().filter(|x| x.1.kind == Kind::Chat) {
+            said.extend(quoted.iter().map(|q| (q.clone(), h.score)));
+        }
+        for (_, h, quoted) in all.iter_mut().filter(|x| x.1.kind == Kind::Decision) {
+            let of_chat = quoted.iter().filter_map(|q| said.get(q));
+            h.score = of_chat.fold(h.score, |a, b| a.max(*b));
+        }
         let last = |h: &Shown| h.kind == Kind::Pasted;
+        let first = |h: &Shown| h.kind == Kind::Decision;
         all.sort_by(|a, b| {
             let by_kind = last(&a.1).cmp(&last(&b.1));
-            by_kind.then_with(|| b.1.score.total_cmp(&a.1.score))
+            by_kind
+                .then_with(|| b.1.score.total_cmp(&a.1.score))
+                .then_with(|| first(&b.1).cmp(&first(&a.1)))
         });
         let (mut out, mut left) = (Vec::new(), 0);
         for (m, mut h, quoted) in all {
@@ -784,8 +805,7 @@ impl Show<'_, '_> {
                 let p = crate::sessions::project_hit(&self.src.projects[i], self.src.data);
                 h.line = p.render_line();
                 h.item = json!(p);
-                let files = self.files(item, m, &words);
-                h.more.extend(one_of(&files, item.files.len()));
+                h.more.extend(self.files(item, m, &words).1);
                 h.more
                     .extend(origin.iter().map(|o| format!("worked on {o}")));
             }
@@ -797,8 +817,14 @@ impl Show<'_, '_> {
                     });
                     let more = more.count();
                     let snippet = around(&t.text, &words);
+                    // What was decided there and holds no more.
+                    let replaced = self.src.records.iter().find(|r| {
+                        r.state == RecordState::Superseded
+                            && (&r.session, r.position) == (&t.session, t.position)
+                    });
+                    let replaced = replaced.map(|r| one_line(&r.topic));
                     h.line = format!(
-                        "chat {} message {}, {}{}, the person's words: {snippet}{}{}{}",
+                        "chat {} message {}, {}{}, the person's words: {snippet}{}{}{}{}",
                         one_line(&t.session),
                         t.position,
                         day(t.time.as_deref()).as_deref().unwrap_or("undated"),
@@ -806,6 +832,9 @@ impl Show<'_, '_> {
                             .as_ref()
                             .and_then(|t| t.client)
                             .map_or(String::new(), |c| format!(" ({})", c.label())),
+                        replaced
+                            .as_ref()
+                            .map_or(String::new(), |r| format!(" [replaced since: {r}]")),
                         // Where it was, for a chat that made nothing.
                         t.folders
                             .first()
@@ -821,7 +850,8 @@ impl Show<'_, '_> {
                     );
                     h.item = json!({"session": t.session, "position": t.position,
                         "date": day(t.time.as_deref()), "snippet": snippet,
-                        "folder": t.folders.first(), "pasted": t.pasted, "more_messages": more});
+                        "folder": t.folders.first(), "pasted": t.pasted, "more_messages": more,
+                        "replaced_since": replaced});
                 }
             }
             Of::Pasted(blocks) => {
@@ -870,8 +900,8 @@ impl Show<'_, '_> {
                     if item.noise { " [temporary]" } else { "" },
                     origin.iter().map(|o| format!(", {o}")).collect::<String>()
                 );
-                let files = self.files(item, m, &words);
-                h.more.extend(one_of(&files, item.files.len()));
+                let (files, line) = self.files(item, m, &words);
+                h.more.extend(line);
                 h.item = json!({"path": item.path, "title": item.title, "exists": exists,
                     "worktree": item.worktree, "how": how, "files": files, "files_total": item.files.len(),
                     "last": touch});
@@ -880,40 +910,67 @@ impl Show<'_, '_> {
         (h, less, said.into_iter().collect())
     }
 
-    /// The files of a place to name: those whose path holds a
-    /// word asked for, those of the message that matched, the documents.
-    fn files(&mut self, item: &Item<'_>, m: &Match, words: &[String]) -> Vec<String> {
+    /// The files of a place to name, and the line that does: those whose path
+    /// holds a word asked for, those of the message that matched, the
+    /// documents. What is gone is counted, and named only when its own name
+    /// holds such a word.
+    fn files(
+        &mut self,
+        item: &Item<'_>,
+        m: &Match,
+        words: &[String],
+    ) -> (Vec<String>, Option<String>) {
+        let rel = |p: &'_ str| -> String {
+            let rel = p.get(item.path.len()..).unwrap_or(p);
+            rel.trim_start_matches('/').to_string()
+        };
+        let holds = |text: &str| {
+            let text = fold(text);
+            words.iter().any(|w| text.contains(w.as_str()))
+        };
         let mut files: Vec<(u8, bool, &str)> = Vec::new();
         for t in item.files.iter().filter_map(|n| self.traces.get(*n)) {
-            let (path, turns) = (&t.path, &t.turns);
-            let text = fold(path.get(item.path.len()..).unwrap_or(path));
-            let low = if words.iter().any(|w| text.contains(w.as_str())) {
+            let low = if holds(&rel(&t.path)) {
                 0
-            } else if turns.iter().any(|(n, _)| Some(*n) == m.beside) {
+            } else if t.turns.iter().any(|(n, _)| Some(*n) == m.beside) {
                 1
             } else {
                 2
             };
-            files.push((low, kind_of(path) != FileKind::Document, path));
+            files.push((low, kind_of(&t.path) != FileKind::Document, &t.path));
         }
         files.sort();
-        let mut names = Vec::new();
-        for (_, _, path) in files.iter().take(FILES) {
-            let rel = path.get(item.path.len()..).unwrap_or(path);
-            let gone = tag(self.disk.exists(path));
-            names.push(format!("{}{gone}", rel.trim_start_matches('/')));
+        let (mut names, mut asked_for, mut gone) = (Vec::new(), Vec::new(), 0);
+        for (_, _, path) in files.iter().take(FILES_ASKED) {
+            if names.len() == FILES {
+                break;
+            }
+            let exists = self.disk.exists(path);
+            let name = format!("{}{}", rel(path), tag(exists));
+            if exists != Some(false) {
+                names.push(name);
+            } else if holds(path.rsplit('/').next().unwrap_or(path)) {
+                asked_for.push(name);
+            } else {
+                gone += 1;
+            }
         }
-        names
+        let room = FILES - names.len();
+        gone += asked_for.len().saturating_sub(room);
+        names.extend(asked_for.into_iter().take(room));
+        let rest = [
+            (files.len() - names.len() - gone, "more files"),
+            (gone, "no longer there"),
+        ];
+        let rest = rest.iter().filter(|(n, _)| *n > 0);
+        let rest: Vec<String> = rest.map(|(n, what)| format!("{n} {what}")).collect();
+        let mut line = names.join(", ");
+        if !rest.is_empty() {
+            line.push_str(&format!(" + {}", rest.join(", ")));
+        }
+        let line = line.trim_start().to_string();
+        (names, (!line.is_empty()).then_some(line))
     }
-}
-
-/// The files named of `of`, as one line.
-fn one_of(names: &[String], of: usize) -> Option<String> {
-    let more = match of - names.len() {
-        0 => String::new(),
-        n => format!(" + {n} more files"),
-    };
-    (!names.is_empty()).then(|| format!("{}{more}", names.join(", ")))
 }
 
 /// As `recent_work` says it.
@@ -944,16 +1001,90 @@ mod tests {
 
     /// The lines found in `turns`, with the folder `at` standing as `~`.
     fn found(at: &str, turns: &[ChatMessage], words: &[&str]) -> Vec<String> {
+        let a = asked_of(turns, words);
+        a.hits.iter().map(|h| h.line.replace(at, "~")).collect()
+    }
+
+    fn asked_of(turns: &[ChatMessage], words: &[&str]) -> Answered {
+        asked_with(turns, words, &[], &[])
+    }
+
+    fn asked_with(
+        turns: &[ChatMessage],
+        words: &[&str],
+        projects: &[Project],
+        records: &[Record],
+    ) -> Answered {
         let words: Vec<String> = words.iter().map(|w| w.to_string()).collect();
         let asked = Asked::of(None, &words).unwrap().unwrap();
         let run = ServerRun::new();
         let src = Sources {
             turns: turns.iter().collect(),
+            projects,
+            records,
             ..Sources::new(Path::new("none"), &run)
         };
         let mut disk = Disk::new(Duration::from_secs(120));
-        let a = answer(&src, &asked, 8, &mut disk);
-        a.hits.iter().map(|h| h.line.replace(at, "~")).collect()
+        answer(&src, &asked, 8, &mut disk)
+    }
+
+    /// A project stands for its repository with the names of its source
+    /// files, and its folder is listed; a folder only read from is not.
+    #[test]
+    fn a_project_does_not_hide_what_is_in_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().to_string_lossy().replace('\\', "/");
+        for d in ["code/tool/.git", "code/tool/src", "plans", "library"] {
+            std::fs::create_dir_all(tmp.path().join(d)).unwrap();
+        }
+        let core = format!("{at}/code/tool/src/importer_core.rs");
+        for f in ["plans/skizze.png", "library/sketch.png", "library/a.md"] {
+            std::fs::write(tmp.path().join(f), "x").unwrap();
+        }
+        std::fs::write(&core, "x").unwrap();
+        let project: Project = serde_json::from_value(json!({
+            "title": "Shed", "goal": "Build it.", "state": "active", "since": "2026-12-01",
+            "where": [format!("{at}/code/tool"), format!("{at}/plans")], "created_by": "full"}))
+        .unwrap();
+        let mut turns = [
+            turn("s", 1, "Make it faster.", &[&core]),
+            turn("s", 2, "Compare it.", &[]),
+        ];
+        turns[1].read = vec![format!("{at}/library/a.md")];
+        let of = |words: &[&str]| {
+            let a = asked_with(&turns, words, std::slice::from_ref(&project), &[]);
+            let lines = a.hits.iter().map(|h| h.line.replace(&at, "~"));
+            lines.collect::<Vec<_>>()
+        };
+        let lines = of(&["importer_core"]);
+        assert!(lines[0].starts_with("project "), "{lines:#?}");
+        assert_eq!(of(&["skizze"]), ["on disk, not read: ~/plans/skizze.png"]);
+        assert!(of(&["sketch"]).is_empty());
+    }
+
+    /// Three files are named that are there; the gone are counted, unless
+    /// their own name was asked for.
+    #[test]
+    fn files_that_are_gone_come_last_and_are_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(tmp.path().join("shed/.git")).unwrap();
+        std::fs::write(tmp.path().join("shed/z.md"), "x").unwrap();
+        let mut files: Vec<String> = (0..5).map(|i| format!("{at}/shed/tree/a{i}.md")).collect();
+        files.push(format!("{at}/shed/tree/roof.md"));
+        files.push(format!("{at}/shed/z.md"));
+        let files: Vec<&str> = files.iter().map(String::as_str).collect();
+        let turns = [turn("s", 1, "Paint it.", &files)];
+        let more = |words: &str| {
+            let a = asked_of(&turns, &[words]);
+            let repo = a.hits.iter().find(|h| h.kind == Kind::Repo).unwrap();
+            repo.more.clone()
+        };
+        assert_eq!(more("shed"), ["z.md + 6 no longer there"]);
+        assert_eq!(
+            more("shed roof"),
+            ["z.md, tree/roof.md [no longer there] + 5 no longer there"]
+        );
     }
 
     /// One long chat worked on many things: a word typed at one turn brings
@@ -985,12 +1116,13 @@ mod tests {
         let lines = found(&at, &turns, &["meter repo"]);
         assert!(lines[0].starts_with("repo ~/code/meter"), "{lines:#?}");
         assert!(lines.iter().all(|l| !l.contains("ledger")), "{lines:#?}");
-        // A name and a word of another turn of the same chat do.
-        let lines = found(&at, &turns, &["ledger timeout"]);
-        assert!(
-            lines[0].starts_with("file ~/health/ledger.md"),
-            "{lines:#?}"
-        );
+        // A name and a word of another turn are the nearest, no answer.
+        assert!(found(&at, &turns, &["ledger timeout"]).is_empty());
+        let a = asked_of(&turns, &["ledger timeout"]);
+        let near = &a.nearest[0];
+        assert!(near.line.contains("health/ledger.md"), "{}", near.line);
+        assert_eq!(near.holds, ["ledger"]);
+        assert_eq!(near.missing, ["timeout"]);
     }
 
     /// A script wrote the picture and no command named it: it is found by the

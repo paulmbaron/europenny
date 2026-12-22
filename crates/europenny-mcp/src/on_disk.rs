@@ -1,12 +1,12 @@
 //! Files the disk knows and nothing describes: the names in the folders the
-//! chats worked in. A script saves a picture, the command names only the
+//! chats wrote in or were started in, and in those of a project. A script saves a picture, the command names only the
 //! script, and this is the one place the picture's name is known.
 //!
 //! It is no disk index: the files directly in such a folder and none below,
 //! not in the home folder or its Downloads, Desktop or Documents, not in a
 //! repository (it stands for its files), a hidden, tool, system or temporary
 //! folder. One thread reads the names, waited for until a deadline; no file
-//! is opened, no link followed, nothing stored. What was left out is said.
+//! is opened, no link or junction followed, nothing stored. What was left out is said.
 
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ use europenny_sessions::{is_network_or_device, parent};
 /// most entries looked at in one.
 pub(crate) const TIME: Duration = Duration::from_millis(if cfg!(test) { 120_000 } else { 400 });
 const NAMES: usize = 20_000;
-const ENTRIES: usize = 5_000;
+const ENTRIES: usize = if cfg!(test) { 50 } else { 5_000 };
 
 /// Folders of a home folder that hold what nobody sorted.
 const UNSORTED: [&str; 7] = [
@@ -30,7 +30,7 @@ const UNSORTED: [&str; 7] = [
     "pictures",
 ];
 /// Folders that tools fill.
-const TOOLS: [&str; 10] = [
+const TOOLS: [&str; 12] = [
     "node_modules",
     "target",
     "__pycache__",
@@ -41,6 +41,8 @@ const TOOLS: [&str; 10] = [
     "program files (x86)",
     "programdata",
     "windows",
+    "temp",
+    "tmp",
 ];
 
 /// Whether the names in a folder may be listed: a decision on the paths
@@ -107,6 +109,10 @@ pub(crate) fn list(folders: Vec<String>, time: Duration) -> Listed {
 
 /// The names in one folder, and whether there are more.
 fn names_in(folder: &str) -> (Vec<String>, bool) {
+    // A link or junction leads elsewhere.
+    if std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink()) {
+        return (Vec::new(), false);
+    }
     // A folder that went away since holds nothing.
     let Ok(read) = std::fs::read_dir(folder) else {
         return (Vec::new(), false);
@@ -171,6 +177,8 @@ mod tests {
             "C:/Users/eva/AppData/Roaming/x",
             "C:/Users/eva/app/node_modules/x",
             "C:/Windows/System32",
+            "C:/Users/eva/work/tmp",
+            "D:/Temp/scans",
             "//host/share/plans",
         ] {
             assert!(!may_list(no, home), "{no}");
@@ -191,6 +199,20 @@ mod tests {
         let r = list(vec![at.clone(), format!("{at}/none")], long);
         assert_eq!(r.files, [format!("{at}/a.md"), format!("{at}/b.png")]);
         assert_eq!(r.cut, 0);
+        // Nothing through a link or a junction.
+        let link = tmp.path().join("link");
+        #[cfg(windows)]
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(tmp.path().join("below"))
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(not(windows))]
+        let made = std::os::unix::fs::symlink(tmp.path().join("below"), &link).is_ok();
+        assert!(made && link.join("c.md").exists());
+        let r = list(vec![format!("{at}/link")], long);
+        assert!(r.files.is_empty(), "{r:?}");
         let r = list(vec![at], Duration::ZERO);
         assert_eq!((r.files.len(), r.cut), (0, 1));
     }
