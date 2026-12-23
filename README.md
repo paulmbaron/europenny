@@ -160,6 +160,7 @@ The good ideas in that field are worth reading. In Andrej Karpathy's [LLM Wiki](
 
 The rules here come from experience. The maintainer tried many second brains and built a knowledge system for coding agents at work before this one. What carried over:
 
+- **Context is everything.** The cleaner and sharper it is, the better the answer. A model that gets ten documents where one line would do has to find the line first. That is why there are three layers, described below.
 - **Upkeep is the hard part, not search.** Such systems die when adding something costs more than it gives back. So here you add a sentence or a photo, and the assistant does the filing. What stays with you is a bank export now and then, and a yes or no to what was filed.
 - **The model proposes, rules check.** Asked for a confidence score, a model will give you one. Here it has to name the source instead: a paper, your own words, or an estimate. Fixed rules rank the three.
 - **Replace, don't fade.** If unused entries fade, so does the contract nobody has asked about for years, although it may still apply. Here age alone never lowers a result; being replaced does.
@@ -168,7 +169,7 @@ The rules here come from experience. The maintainer tried many second brains and
 
 ### Three layers of memory
 
-Context is expensive, and a tool that has to be called is sometimes not called. So a little is there from the start, and the rest is one question away.
+The layers exist to keep the context clean. An assistant should see what matters for this question and nothing else: a few lines from the start, one short card when a matter comes up, and the original only when the card is not enough.
 
 | | Layer | What it holds | When a chat sees it |
 |---|---|---|---|
@@ -178,7 +179,7 @@ Context is expensive, and a tool that has to be called is sometimes not called. 
 
 One search runs over layers 2 and 3.
 
-The point of the cards is to read less. Whether that saves tokens depends: on a small invented record it took about a third fewer, on a real one about as many as reading the files. What it did there was find a document that file search missed, and avoid a wrong answer that file search gave ([docs/EVAL.md](docs/EVAL.md)). A card is written by a session that has read the file, one file or folder at a time, so a large folder fills up over several runs. europenny says how much is covered.
+Whether that also saves tokens depends: on a small invented record it took about a third fewer, on a real one about as many as reading the files. What it did there was find a document that file search missed, and avoid a wrong answer that file search gave ([docs/EVAL.md](docs/EVAL.md)). A card is written by a session that has read the file, one file or folder at a time, so a large folder fills up over several runs. europenny says how much is covered.
 
 ### Why no semantic search?
 
