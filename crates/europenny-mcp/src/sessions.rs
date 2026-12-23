@@ -37,7 +37,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
     vec![
         ToolDef {
             name: "recent_work",
-            description: "Which files, folders and git repositories the person's chats worked on: when, in which chat, the start of what the person asked there, and whether the path still exists. Ask it before saying that a file or repo cannot be found and before searching the disk widely; a chat that is still running is covered. Files come from the chats' file tools and, marked, from what their shell commands write to. Paths, times and the person's own words only, never file contents. Reads only.",
+            description: "Which files, folders and git repositories the person's earlier chats worked on: when, in which chat, the start of what the person asked there, and whether the path still exists. Ask it before saying that a file or repo cannot be found and before searching the disk widely; running chats are covered. Marked: files known only from shell commands. Never file contents.",
             input_schema: schema(
                 json!({
                     "query": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "One wording of a few words. Without it and queries: the newest work."},
@@ -135,7 +135,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "decisions",
-            description: "What the person decided, stated or answered in past sessions, per area: the current records with the person's quote, date and session (the summary is the reading session's, the quote is what counts), then proposals waiting for the person; with all: true also superseded and rejected ones. Call it with the area of the conversation before advising there; a current decision is not reopened. Without an area: one line per area with counts and the newest date. Says how many sessions are not yet read, or that none are collected. Reads only.",
+            description: "What the person decided, stated (tastes, sizes, limits, what they own) or answered in earlier chats, per area: the current records with quote, date and session (the quote counts, not the summary), then proposals waiting for the person. Call it with the area of the conversation before advising there; a current decision is not reopened. Without an area: one line per area with counts and the newest date. Says how many chats are not yet read.",
             input_schema: schema(
                 json!({
                     "area": area,
@@ -154,7 +154,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "projects",
-            description: "The person's active projects (one undertaking across sessions: a move, a job change, something being built), one line each; with all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>. Reads only.",
+            description: "The person's active projects (one undertaking across sessions: a move, a job change, something being built), one line each; with all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>.",
             input_schema: schema(
                 json!({"all": {"type": "boolean", "description": "Also parked and done projects."}}),
                 &[],
@@ -163,7 +163,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project",
-            description: "The card of one project: title, goal, state, dates, where its files live, its current decisions with quotes, proposals waiting, the newest session log blocks with what is open. Call it before advising on the project. Reads only.",
+            description: "The card of one project: title, goal, state, dates, where its files live, its current decisions with quotes, proposals waiting, the newest session log blocks with what is open. Call it before advising on the project.",
             input_schema: schema(
                 json!({"slug": {"type": "string", "maxLength": 80, "description": "The project's slug, as projects lists it."}}),
                 &["slug"],
@@ -172,7 +172,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project_set",
-            description: "action create sets up a project (refused when the slug exists) only with evidence: evidence = ids of decision records (d-...) of two different sessions that the matter came up in (they stay where they are), or, full profile only, quote and position of the person's message saying it is a project. Without it nothing is set up; that is no error. change changes its title, goal, state (active, parked, done), where (paths of its files, compared as strings, never read), or began and finished (full profile: when the undertaking began and ended, as the person said). Tell the person in one line. One resembling an existing project is refused: note into it, or (full profile) send distinct_from. Unattended: fills empty fields only, never parks, finishes or reopens. Nothing is deleted. Changes _europenny/projects.md.",
+            description: "action create sets up a project only with evidence: ids of decision records of two different sessions, or, full profile only, quote and position of the person's message saying it is a project. Without it nothing is set up; that is no error. change changes its title, goal, state, where, or began and finished. Tell the person in one line. One resembling an existing project is refused: note into it, or (full profile) send distinct_from. Unattended: fills empty fields only, never parks, finishes or reopens. Nothing is deleted. Changes _europenny/projects.md.",
             input_schema: schema(
                 json!({
                     "action": {"type": "string", "enum": ["create", "change"], "description": "create a new one, change one that exists."},
@@ -184,7 +184,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                     "reason": {"type": "string", "maxLength": 300, "description": "With parked or done: why."},
                     "distinct_from": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 60}, "description": "Existing projects a new one resembles and is different from."},
                     "session": {"type": "string", "maxLength": 100, "description": "Your own session id, kept with a new project."},
-                    "evidence": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 20}, "description": "create: ids of decision records (d-...) of two different sessions that the matter came up in."},
+                    "evidence": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 20}, "description": "create: ids of decision records (d-...) of two different sessions that the matter came up in; they stay where they are."},
                     "quote": {"type": "string", "maxLength": 500, "description": "create, full profile: the person's words saying it is a project; with position and session."},
                     "position": {"type": "integer", "minimum": 1, "description": "With quote: the position of the typed message in session."},
                     "began": {"type": "string", "maxLength": 10, "description": "Full profile: when the undertaking began, as the person said: YYYY-MM-DD or YYYY-MM; empty clears. Without it the registration date shows."},

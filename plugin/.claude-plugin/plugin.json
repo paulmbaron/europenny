@@ -1,7 +1,7 @@
 {
   "name": "europenny",
   "version": "0.1.1",
-  "description": "The memory of a personal assistant for one person's papers and money. Every chat registers itself, the chat archive fills, and each new chat starts knowing what europenny holds. Needs the europenny binary on PATH.",
+  "description": "The memory of a personal assistant for one person's life, at work and at home: projects, decisions, agreements, files, papers and money. Every chat registers itself, the chat archive fills, and each new chat starts knowing what europenny holds. Needs the europenny binary on PATH.",
   "author": {
     "name": "pmb0ss"
   },

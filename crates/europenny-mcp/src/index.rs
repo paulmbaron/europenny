@@ -327,13 +327,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_todo",
-            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first (files with the path shows the old entry to compare with), then unindexed, grouped by folder with size, extension and the current stamp (source_sha256 for a draft; only for files up to 256 KB stored on this machine, for the others take index_stat); a stale folder entry with no stale file below it is listed too; what the walk could not see, and orphan entries whose file is gone (kept and shown as gone, never deleted). Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs from its stamps counts as stale, unread, and no stamps are given: a stamp comes from index_stat, which only a server with the full or unattended profile offers.",
+            description: "What is left to index: per root how many files are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed; then the next files to do, stale first (files with the path shows the old entry to compare with), by folder with size and the current stamp (source_sha256 for a draft; for files over 256 KB or not on this machine take index_stat); what the walk could not see, and entries whose file is gone (kept). Changes only index stamps: an entry whose file was touched but holds the same content is refreshed. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs counts as stale, and no stamps are given.",
             input_schema: schema(
                 json!({
                     "root": {"type": "string", "maxLength": 256, "description": "Only this top-level folder."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_TODO_LIMIT, "description": "Most files listed; default 40."},
                     "verify": {"type": "boolean", "description": "Read and hash every indexed file instead of trusting size and modification time; in a cloud folder this downloads online-only files."},
-                    "report_only": {"type": "boolean", "description": "Report coverage and write nothing: no stamp is refreshed, no run log line written."},
+                    "report_only": {"type": "boolean", "description": "Write nothing."},
                 }),
                 &[],
             ),
@@ -341,7 +341,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_stat",
-            description: "The stamp of a file or folder of the data folder now: source_sha256 (of the content; of a folder, of the listing of every file below it: names, sizes and modification times), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches the file. It shows only that the file did not change between the stamp and the write, not that it was read. Reads only.",
+            description: "The stamp of a file or folder of the data folder now: source_sha256 (of the content; of a folder, of the names, sizes and times of the files below it), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches.",
             input_schema: schema(
                 json!({"path": {"type": "string", "maxLength": 1024, "description": "The path relative to the data folder, as the entry's path (a folder ends with /)."}}),
                 &["path"],

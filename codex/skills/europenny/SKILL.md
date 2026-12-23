@@ -1,6 +1,6 @@
 ---
 name: europenny
-description: Use the person's local europenny record for questions about their own papers, payments, deadlines, projects or past decisions, and for advice that depends on that history. Also use when asked to file a paper or check what changed. Skip software work on europenny itself.
+description: The memory of the person, at work and at home - what they work on, decisions and why, agreements with colleagues or clients, files, repos and documents of earlier chats, how they want things done, belongings, tastes, papers, money. Use before advising, drafting, planning or going on with work for them, also when they do not mention it, and when asked to file a paper or check what changed. Not for plain knowledge or self-contained text and code, nor for software work on europenny itself.
 ---
 
 # europenny
@@ -9,7 +9,7 @@ Use the europenny MCP tools. If unavailable, say the record was not checked. Nev
 
 ## Pick up the thread
 
-- Start with `overview` for context. For a known subject or project, go straight to `subject` or `project`. Use `subjects`, `projects`, `files` and a targeted `search` to find the right record. Search can return private excerpts from other chats. Keep the answer relevant to the question.
+- Start with a targeted `search`; `overview` gives the whole. For a known subject or project, go straight to `subject` or `project`; `subjects`, `projects` and `files` list what there is, `recent_work` the files, repos and documents of earlier chats. Search can return private excerpts from other chats. Keep the answer relevant to the question: no private matters in a work chat.
 - Before advising, check the area's `decisions`. Prefer the person's current quote over a summary. Distinguish proposals and superseded decisions. If two current quotes conflict, surface the conflict. Check any conditions against the latest document and booking evidence. Preserve exact thresholds and dates. If a necessary value is missing, ask for that value.
 - Give the answer, the decisive source and any material gap. Say when a sheet is unreviewed, an index entry stale or unchecked, or a deadline based on a partial reading. For payment questions check `bank_status` and `findings`. A missing booking beyond coverage is unknown. Use `deadlines` with the relevant area for individual due dates and `digest` for an overall check.
 - Another client can update the same record during a chat. Re-read the relevant card and decisions before acting on an earlier answer. If indexing or session reading is behind, say which part could still change the answer.

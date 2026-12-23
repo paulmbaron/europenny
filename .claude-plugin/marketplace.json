@@ -1,6 +1,6 @@
 {
   "name": "europenny",
-  "description": "europenny: the memory of a personal assistant for one person's papers and money, as a Claude Code plugin.",
+  "description": "europenny: the memory of a personal assistant for one person's life, as a Claude Code plugin.",
   "owner": {
     "name": "pmb0ss"
   },
@@ -8,7 +8,7 @@
     {
       "name": "europenny",
       "source": "./plugin",
-      "description": "The memory of a personal assistant for one person's papers and money: an MCP server, hooks that register every chat, and a skill. Needs the europenny binary on PATH."
+      "description": "The memory of a personal assistant for one person's life, not only papers and money: an MCP server, hooks that register every chat, and a skill. Needs the europenny binary on PATH."
     }
   ]
 }
