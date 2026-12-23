@@ -45,7 +45,7 @@ Codex runs no europenny hook, so a pointer in your own instructions matters more
 
 ```markdown
 <!-- europenny -->
-My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
 <!-- /europenny -->
 ```
 

@@ -34,7 +34,7 @@ pub const WORK_RULE: &str =
     "A file or repo from another chat: ask recent_work before searching the disk.";
 
 /// The line for a data folder that holds nothing yet.
-pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. If the person brings a paper, a contract or a bank matter, offer once, in one sentence, what europenny can do with it (intake_guide); otherwise do not mention europenny.";
+pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. When the person decides something, states a lasting fact or preference or starts a project, at work or at home, note it (session_guide) and say so in one line. For a paper, a contract or a bank matter offer once what europenny can do (intake_guide). Otherwise do not mention europenny.";
 
 /// The line for a record a part of which could not be read: no error
 /// text and no path, only where the whole answer is.
@@ -93,6 +93,11 @@ pub struct BriefFacts {
     pub subjects: usize,
     /// Active projects by slug.
     pub projects: Vec<String>,
+    /// Current decisions, facts and answers the person stated: a count, never
+    /// what they say. Without it the brief reads like a full list of what is
+    /// held, and a chat does not look for them (`docs/EVAL.md`).
+    #[serde(default)]
+    pub decisions: usize,
     /// Chats never read plus chats with unread parts.
     pub unread_chats: usize,
     /// The oldest of them (RFC 3339; the date is shown).
@@ -239,11 +244,16 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         lines.push(NOT_READ_IN_FULL.to_string());
     }
     let anything = f.subjects > 0 || !f.areas.is_empty() || !f.projects.is_empty();
+    let decided = match f.decisions {
+        0 => String::new(),
+        1 => "1 decision or fact from earlier chats, at work or at home (search); ".to_string(),
+        n => format!("{n} decisions and facts from earlier chats, at work and at home (search); "),
+    };
     if f.is_empty() {
         lines.push(NOTHING_RECORDED.to_string());
     } else if anything {
         let mut held = format!(
-            "europenny holds: {} subject{} in {} area{}",
+            "europenny holds: {decided}{} subject{} in {} area{}",
             f.subjects,
             if f.subjects == 1 { "" } else { "s" },
             f.areas.len(),
@@ -260,6 +270,8 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         }
         held.push('.');
         lines.push(held);
+    } else if f.decisions > 0 {
+        lines.push(format!("europenny holds: {decided}no papers yet."));
     } else if f.held.records > 0 {
         lines.push("europenny holds: noted decisions, no papers yet.".to_string());
     }
@@ -336,8 +348,15 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         }
     };
     held.projects = projects.len();
+    let mut decisions = 0;
     match europenny_sessions::read_records(data) {
-        Ok(r) => held.records = r.len(),
+        Ok(r) => {
+            held.records = r.len();
+            decisions = r
+                .iter()
+                .filter(|r| r.state == europenny_sessions::RecordState::Current)
+                .count();
+        }
         Err(_) => held.incomplete = true,
     }
     let (unread_chats, unread_since, refused_chats) = match europenny_sessions::coverage(data) {
@@ -367,6 +386,7 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         areas: areas.into_iter().collect(),
         subjects,
         projects,
+        decisions,
         unread_chats,
         unread_since,
         refused_chats,
@@ -648,6 +668,7 @@ mod tests {
             areas: names(&["auto", "wohnen"]),
             subjects: 1,
             projects: names(&["move-2027"]),
+            decisions: 12,
             unread_chats: 2,
             unread_since: Some("2026-12-01T08:00:00Z".into()),
             refused_chats: 1,
@@ -658,7 +679,7 @@ mod tests {
         assert_eq!(
             render_brief(&f),
             format!(
-                "europenny holds: 1 subject in 2 areas (auto, wohnen); active projects: move-2027.\nBehind: 2 chats not yet read since 2026-12-01 (session_queue); 1 chat not registered (session_queue); bank data ends 2026-11-30.\n{WORK_RULE}\n{BRIEF_RULE}"
+                "europenny holds: 12 decisions and facts from earlier chats, at work and at home (search); 1 subject in 2 areas (auto, wohnen); active projects: move-2027.\nBehind: 2 chats not yet read since 2026-12-01 (session_queue); 1 chat not registered (session_queue); bank data ends 2026-11-30.\n{WORK_RULE}\n{BRIEF_RULE}"
             )
         );
         // Many long names: still within the budget, the rest counted.
@@ -711,6 +732,17 @@ mod tests {
         let t = render_brief(&decided);
         assert!(
             t.contains("noted decisions") && t.contains("1 chat not yet read"),
+            "{t}"
+        );
+        // Decisions without a paper are counted, never quoted.
+        let t = render_brief(&BriefFacts {
+            decisions: 1,
+            ..decided.clone()
+        });
+        assert!(
+            t.starts_with(
+                "europenny holds: 1 decision or fact from earlier chats, at work or at home (search); no papers yet."
+            ),
             "{t}"
         );
         // A part that could not be read is never "nothing recorded".
@@ -936,6 +968,7 @@ mod tests {
             areas: names(&["auto", "wohnen"]),
             subjects: 1,
             projects: names(&["move-2027"]),
+            decisions: 12,
             unread_chats: 2,
             unread_since: Some("2026-12-01T09:00:00.000Z".into()),
             refused_chats: 0,

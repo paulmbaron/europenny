@@ -10,7 +10,7 @@ Work through the europenny MCP tools. The guides hold the detail: `intake_guide`
 - `overview` for the whole, `subject` for one contract.
 - A paper arrives: `intake_guide`; `inbox` lists what waits.
 - `search` and, before the disk, `recent_work`: the person's word, a document's word and the other language.
-- In the same turn, record with `session_note` what would change a later chat's advice, a lasting fact too (height, how reports should look); no orders for the work at hand.
+- In the same turn, record with `session_note` what would change a later chat's advice, a lasting fact or preference too; no orders for the work at hand.
 - Follow-ups of an area (`deadlines`, `findings`, `decisions`) come up only in a chat about that area, never as an unasked list; no private matters in a work chat.
 
 ## Hard rules

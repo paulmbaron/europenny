@@ -341,7 +341,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_stat",
-            description: "The stamp of a file or folder of the data folder now: source_sha256 (of the content; of a folder, of the names, sizes and times of the files below it), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches.",
+            description: "The stamp of a file or folder of the data folder now: source_sha256 (of the content; of a folder, of the names, sizes and times of the files below it), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches. It shows only that the file did not change since, not that it was read.",
             input_schema: schema(
                 json!({"path": {"type": "string", "maxLength": 1024, "description": "The path relative to the data folder, as the entry's path (a folder ends with /)."}}),
                 &["path"],
