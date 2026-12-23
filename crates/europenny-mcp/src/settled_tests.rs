@@ -129,6 +129,10 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     ]);
     let said = say(&e, "chat-1", "10", quote, bills.clone()).unwrap();
     assert!(said.contains("1 recorded"), "{said}");
+    // Named by the sheet alone, answered in full.
+    let full =
+        "settles bill-1 | 2026-12-01 | Invoice due | subject: praxis | action: none; bill-2 | ";
+    assert!(said.contains(full), "{said}");
     let text = deadlines(&e);
     assert!(text.contains(": 1 overdue"), "{text}");
     assert_eq!(state(&text, "bill-1"), (0, 1), "{text}");
@@ -163,7 +167,12 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
         serde_json::from_str(&call(&e, "subjects", json!({"format": "json"})).unwrap()).unwrap();
     assert!(v.to_string().contains("\"open_deadlines\":1"), "{v}");
     let digest = call(&e, "digest", json!({"as_of": "2026-12-04"})).unwrap();
-    assert_eq!(digest.matches("Invoice due").count(), 1, "{digest}");
+    assert_eq!(
+        digest.matches("[praxis] Invoice due").count(),
+        1,
+        "{digest}"
+    );
+    assert!(digest.contains(" - settles bill-1 | "), "{digest}");
     let ov = call(&e, "overview", json!({})).unwrap();
     assert!(
         ov.contains("1 overdue") && !ov.contains("4 overdue"),
