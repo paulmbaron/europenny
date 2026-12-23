@@ -419,7 +419,7 @@ fn recorded<'a>(
             doc: Doc {
                 factor: LOG,
                 date: day(Some(&l.at)),
-                ..doc(Kind::Log, "", &text)
+                ..doc(Kind::Log, l.strand.as_deref().unwrap_or(""), &text)
             },
             ..Item::default()
         };
@@ -1359,6 +1359,8 @@ mod tests {
                             "Worked on the {thing} at {client}, step {n}: {how} variant tried, {thing} settings compared."
                         ),
                         open: (n == 2).then(|| format!("Show the {how} {thing} to the team.")),
+                        strand: (n > 0).then(|| thing.to_string()),
+                        strand_state: (n > 0).then(|| "open".to_string()),
                     });
                 }
             }
@@ -1407,6 +1409,8 @@ mod tests {
             session: "s-1".into(),
             done: "Limit solved by batching.".into(),
             open: Some("Tell Alder about the batching.".into()),
+            strand: Some("rate-limit".into()),
+            strand_state: Some("ended 2026-12-20".into()),
         }];
         let run = ServerRun::new();
         let src = Sources {
@@ -1417,7 +1421,7 @@ mod tests {
         let a = answer(&src, &asked, 8, &mut Disk::new(Duration::from_secs(120)));
         let t = a.render();
         assert!(
-            t.starts_with("log [projects/alder], 2026-12-19, the session's words: done: Limit solved by batching.; open: Tell Alder about the batching. (session s-1)\n"),
+            t.starts_with("log [projects/alder / rate-limit], 2026-12-19, the session's words: done: Limit solved by batching.; open: Tell Alder about the batching. (session s-1) [strand ended 2026-12-20]\n"),
             "{t}"
         );
         assert!(t.contains("not the person's: no decision"), "{t}");

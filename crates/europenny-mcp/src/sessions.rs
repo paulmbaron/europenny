@@ -124,7 +124,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "area": area,
                             "done": {"type": "string", "maxLength": 300, "description": "What was done, one line."},
                             "open": {"type": "string", "maxLength": 300, "description": "What is open, one line."},
-                            "files": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Files that changed."}
+                            "files": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Files that changed."},
+                            "strand": {"type": "string", "maxLength": 60, "description": "In a project: the strand of work the line belongs to, kebab-case, the name the project card shows; one entry per strand. For what outlives the week or someone waits for."},
+                            "waits_for": {"type": "string", "maxLength": 80, "description": "Whose turn it is: me for the person, else a name. Left out, it stands as it was; empty clears. So for due and to."},
+                            "due": {"type": "string", "maxLength": 10, "description": "YYYY-MM-DD, only a day agreed with someone or set from outside."},
+                            "to": {"type": "string", "maxLength": 80, "description": "To whom it is owed."},
+                            "ended": {"type": "boolean", "description": "Full profile, with quote: the person says it is done or dropped. done says how it was solved and where the file is."},
+                            "quote": {"type": "string", "maxLength": 500, "description": "With ended: the person's typed words in this chat."}
                         }
                     }},
                     "reader_session": {"type": "string", "maxLength": 100, "description": "Your own session id: it is never queued for reading."},

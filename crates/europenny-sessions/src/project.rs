@@ -27,6 +27,7 @@ use crate::note::{By, read_notes, read_records};
 use crate::proof::{ViewCache, records_for_view};
 use crate::queue::read_own_file;
 use crate::record::{Record, RecordState};
+use crate::strand::{Strand, strands};
 
 /// The registry, relative to the data folder.
 pub const PROJECTS_FILE: &str = "_europenny/projects.md";
@@ -1781,10 +1782,34 @@ pub fn set_project(
     }
     let applied = apply_set(&mut reg, &set, now, by).map_err(SessionError::Refused)?;
     reg.store(&lock)?;
-    let warnings: Vec<String> = journal_applied(&lock, &reg, &set, &applied, by)
+    let mut warnings: Vec<String> = journal_applied(&lock, &reg, &set, &applied, by)
         .into_iter()
         .collect();
-    Ok(outcome_of(&reg, set.slug.trim(), applied, warnings))
+    // A finished project falls silent, so what is still open in it is said
+    // now; it stays as it is.
+    let slug = set.slug.trim();
+    let finished = matches!(&applied, Applied::Changed { changes }
+        if changes.iter().any(|c| c.field == "state" && c.new == ProjectState::Done.as_str()));
+    let mut live = Vec::new();
+    if finished {
+        match read_notes(data) {
+            Ok((notes, _)) => live.extend(
+                strands(&notes)
+                    .iter()
+                    .filter(|s| s.project == slug && s.is_live())
+                    .map(|s| {
+                        format!(
+                            "still open in {slug}, which is silent from now on: {}",
+                            s.line()
+                        )
+                    }),
+            ),
+            Err(e) => warnings.push(format!("its strands could not be read: {e}")),
+        }
+    }
+    let mut out = outcome_of(&reg, slug, applied, warnings);
+    out.notes.extend(live);
+    Ok(out)
 }
 
 fn project_line(p: &Project) -> String {
@@ -1935,8 +1960,14 @@ pub struct OpenLine {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProjectCard {
     pub project: Project,
-    /// The open lines of the newest [`CARD_OPEN_BLOCKS`] blocks, newest
-    /// first, each text once.
+    /// Its live strands: those with an agreed day first, by that day, then
+    /// the ones touched last.
+    pub strands: Vec<Strand>,
+    /// Its ended strands, the last one first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub ended_strands: Vec<Strand>,
+    /// The open lines without a strand of the newest [`CARD_OPEN_BLOCKS`]
+    /// blocks, newest first, each text once.
     pub open: Vec<OpenLine>,
     /// How many open lines older blocks hold.
     pub older_open: usize,
@@ -2000,7 +2031,11 @@ pub fn project_card_cached(
     });
     let (mut open, mut older) = (Vec::<OpenLine>::new(), Vec::<&str>::new());
     for (i, n) in mine.iter().enumerate() {
-        for text in n.log.iter().filter(|l| l.area == area) {
+        for text in n
+            .log
+            .iter()
+            .filter(|l| l.area == area && l.strand.is_none())
+        {
             let Some(text) = text.open.as_deref() else {
                 continue;
             };
@@ -2018,6 +2053,15 @@ pub fn project_card_cached(
         }
     }
     let older_open = older.len();
+    let (mut live, mut ended): (Vec<Strand>, Vec<Strand>) = strands(&notes)
+        .into_iter()
+        .filter(|s| s.project == slug)
+        .partition(Strand::is_live);
+    live.sort_by(|a, b| {
+        let day = |s: &Strand| s.due.clone().unwrap_or_else(|| "~".into());
+        day(a).cmp(&day(b)).then_with(|| b.last.cmp(&a.last))
+    });
+    ended.sort_by(|a, b| b.last.cmp(&a.last));
     let log = mine
         .into_iter()
         .take(CARD_LOG_BLOCKS)
@@ -2034,6 +2078,8 @@ pub fn project_card_cached(
     let mut current = pick(&|r| r.area == area && r.state == RecordState::Current);
     current.sort_by(|a, b| crate::record::later(b, a));
     Ok(ProjectCard {
+        strands: live,
+        ended_strands: ended,
         open,
         older_open,
         unreadable_notes,
@@ -2210,14 +2256,37 @@ impl ProjectCard {
 
     /// What is open, whole: this part is never cut.
     fn open_text(&self, s: &mut String) {
+        if !self.strands.is_empty() {
+            let _ = writeln!(
+                s,
+                "open strands ({}; the sessions' words):",
+                self.strands.len()
+            );
+        }
+        for x in &self.strands {
+            let _ = writeln!(s, "  {}", x.line());
+        }
+        if !self.ended_strands.is_empty() {
+            let ended: Vec<String> = self
+                .ended_strands
+                .iter()
+                .map(|x| format!("{} {}", x.name, day(&x.last)))
+                .collect();
+            let _ = writeln!(s, "ended strands: {}", names_within(&ended, CARD_QUOTE));
+        }
         if self.open.is_empty() && self.older_open == 0 {
-            if !self.log.is_empty() {
+            if !self.log.is_empty() && self.strands.is_empty() {
                 s.push_str("open: nothing in the session log\n");
             }
             return;
         }
         if !self.open.is_empty() {
-            let _ = writeln!(s, "open ({}; the sessions' words):", self.open.len());
+            let what = if self.strands.is_empty() && self.ended_strands.is_empty() {
+                "open"
+            } else {
+                "open without a strand"
+            };
+            let _ = writeln!(s, "{what} ({}; the sessions' words):", self.open.len());
         }
         for o in &self.open {
             let _ = writeln!(s, "  {}: {}", o.day, europenny_facts::one_line(&o.text));
@@ -2513,6 +2582,8 @@ mod tests {
         assert!(line.contains("(began 2026-09, ended 2026-12-05)"), "{line}");
         let card = ProjectCard {
             project: p.clone(),
+            strands: Vec::new(),
+            ended_strands: Vec::new(),
             open: Vec::new(),
             older_open: 0,
             unreadable_notes: 0,

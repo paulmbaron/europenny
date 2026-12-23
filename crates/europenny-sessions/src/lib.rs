@@ -39,6 +39,7 @@ mod queue;
 mod recent;
 mod record;
 mod setup;
+mod strand;
 mod transcript;
 mod update;
 
@@ -117,6 +118,7 @@ pub use setup::{
     learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
     root_of_transcript, salvage_roots, set_aside_name,
 };
+pub use strand::{FADED_DAYS, MANY_STRANDS, ME, QUIET_DAYS, Strand, name_problem, strands};
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,
     MAX_MESSAGE_CHARS, MAX_PASTE_BYTES, MAX_REPLY_CHARS, PARSER_VERSION, Paste, Probe, QuoteCheck,

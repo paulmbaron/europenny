@@ -733,20 +733,32 @@ pub(crate) struct LogHit {
     pub done: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub open: Option<String>,
+    /// The strand it belongs to, and how that stands now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strand_state: Option<String>,
 }
 
 impl LogHit {
-    /// `log [area], date, the session's words: done: ...; open: ... (session
-    /// s)`, each part around the words asked for.
+    /// `log [area / strand], date, the session's words: done: ...; open: ...
+    /// (session s) [strand ended <day>]`, each part around the words asked
+    /// for.
     pub(crate) fn render_line(&self, words: &[String]) -> String {
         let open = self.open.as_deref();
         format!(
-            "log [{}], {}, the session's words: done: {}{} (session {})",
+            "log [{}{}], {}, the session's words: done: {}{} (session {}){}",
             one_line(&self.area),
+            self.strand
+                .as_ref()
+                .map_or(String::new(), |s| format!(" / {}", one_line(s))),
             self.date,
             around(&self.done, words),
             open.map_or(String::new(), |o| format!("; open: {}", around(o, words))),
-            one_line(&self.session)
+            one_line(&self.session),
+            self.strand_state
+                .as_ref()
+                .map_or(String::new(), |s| format!(" [strand {s}]"))
         )
     }
 }
@@ -759,6 +771,8 @@ pub(crate) fn log_hit(l: &europenny_sessions::LogLine) -> LogHit {
         session: l.session.clone(),
         done: l.done.clone(),
         open: l.open.clone(),
+        strand: l.strand.clone(),
+        strand_state: l.strand_state.clone(),
     }
 }
 
