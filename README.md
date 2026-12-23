@@ -13,8 +13,6 @@ Meet Penny, the quiet executive assistant behind your AI agents. She takes notes
 
 Penny doesn't give advice. She brings the paperwork.
 
-**A second brain collects what you know. europenny keeps track of where you stand.**
-
 [Install](#install) · [What Penny remembers](#what-penny-remembers) · [Try it on invented data](docs/DEMO.md) · [How it works](#under-the-hood)
 
 ## A month with Theo, a week with Mara
