@@ -1,0 +1,10 @@
+session = "eval-status"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "status-report-format"
+text = "Status reports: at most three bullet points, risks first."
+quote = "My status reports have three bullet points at most, and what is at risk always comes first."
+position = 2

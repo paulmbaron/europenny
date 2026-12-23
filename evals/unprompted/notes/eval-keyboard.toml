@@ -1,0 +1,10 @@
+session = "eval-keyboard"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "keyboard"
+text = "Keyboard: silent linear switches and German ISO layout only; the one with brown switches went back."
+quote = "I sent it back. I want silent linear switches and the German ISO layout, nothing else."
+position = 2

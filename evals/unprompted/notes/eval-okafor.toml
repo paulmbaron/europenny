@@ -1,0 +1,10 @@
+session = "eval-okafor"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "okafor-go-live"
+text = "Agreed with Mr Okafor: no go-live on a Friday, test access one week before."
+quote = "I agreed with Mr Okafor that nothing goes live on a Friday and that he gets test access one week before."
+position = 2

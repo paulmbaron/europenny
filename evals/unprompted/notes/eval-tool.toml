@@ -1,0 +1,10 @@
+session = "eval-tool"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "team-planning-tool"
+text = "The team uses Planforge; Kanbanly is out because it has no export."
+quote = "We take Planforge for the team, because Kanbanly has no export."
+position = 2

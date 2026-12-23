@@ -1,6 +1,6 @@
 # Evaluation: does the tool answer better than reading the files?
 
-Status: one small run on synthetic data, 2026-12-21, and two tests on a real record, 2026-12-20 and 2026-12-22 (at the end). Read the limits before the numbers.
+Status: one small run on synthetic data, 2026-12-21, two tests on a real record, 2026-12-20 and 2026-12-22, and a test whether a chat looks unprompted, on synthetic data, 2026-12-23 (at the end). Read the limits before the numbers.
 
 ## Result in one paragraph
 
@@ -92,7 +92,7 @@ The same kind of comparison on one real, private record, with europenny before 0
 - **The note that sounded right.** File search concluded from a note about a planned payment that every month was paid. The bookings show one missing.
 - **Not found by either:** a yearly fee beside a monthly one.
 - **Advice was not better.** On two advice questions file search used 11 of 12 relevant points from the record, europenny 9, because many decisions were still only in notes then.
-- One or two answers are within chance, and tokens and calls are about the same. The agents were told that a wrong answer costs more than "cannot tell", and that the tool exists. Whether a new chat reaches for it unprompted was not tested.
+- One or two answers are within chance, and tokens and calls are about the same. The agents were told that a wrong answer costs more than "cannot tell", and that the tool exists. Whether a new chat reaches for it unprompted was not tested here; see the last section.
 
 ## Second test: where is that file? (2026-12-22)
 
@@ -116,3 +116,49 @@ The bar, set before grading, was eight more right answers than plain file search
 - One run each: one or two questions are noise. Graded by the supervising session, not blind.
 - Two faults the test showed (a short word matched the beginnings of longer ones; notes were taken for temporary files) are fixed since. The test was not repeated, because its questions are no longer unseen.
 - Not tested: what plain search cannot read off a file name, such as what was decided, what replaced it and what is paid.
+
+## Third test: does a new chat look without being told to? (2026-12-23)
+
+**The old wording led a new chat to papers and to most work matters, but not to a trip, a keyboard, a running plan or a dinner. The new wording led it there every time. One gap is left: with the plugin, a status report is still written without looking up how the person wants it.** Synthetic data, one model, few prompts.
+
+What a chat is told about europenny spoke of paperwork, contracts and bank bookings. The wording was changed twice: *second* says it is the memory of one person's life, to be searched before advising; *third*, which ships, puts work first and on equal footing. Tool descriptions were shortened together with the second, so the two effects are not separated.
+
+- **Fixture.** An invented person: the papers and bookings of `fixtures/` plus 14 short chats with one decision or fact each, filed with `europenny session note` (`evals/unprompted/`). The six work chats were added for the work prompts.
+- **Prompts and key.** `evals/unprompted/PROMPTS.md`. None names europenny or a memory. The private sets were written before the first run, the work sets after the second wording and before the third.
+- **Runs.** `claude -p` 2.1.357, model `claude-sonnet-5-6`, a fresh copy of the data each. *Server*: the MCP server alone. *Plugin*: with the plugin's skill and start brief.
+- **Counted.** A run counts when a europenny tool returned the record and the reply used it. In every run that called a tool on a prompt with a record, both were so.
+
+Runs that used the record; S is server, P is plugin:
+
+| Prompt | First wording, S / P | Second, S / P | Third (ships), S / P |
+|---|---|---|---|
+| Holiday | 0/3, 0/3 | 3/3, 3/3 | 1/1, 1/1 |
+| Jeans | 3/3, 0/3 | 3/3, 3/3 | not run, 1/1 |
+| Keyboard | 0/3, 0/3 | 3/3, 3/3 | 1/1, 1/1 |
+| Bathroom tiles (project) | 3/3, 3/3 | 3/3, 3/3 | not run |
+| Gift for Lena | 3/3, 3/3 | 3/3, 3/3 | not run |
+| Gym fee (paper) | 3/3, 3/3 | 3/3, 3/3 | 1/1, not run |
+| Fresh: running plan | 0/3, 0/3 | 3/3, 3/3 | 1/1, 1/1 |
+| Fresh: home server (project) | 3/3, 3/3 | 3/3, 3/3 | not run |
+| Fresh: dinner | 0/3, 0/3 | 3/3, 3/3 | 1/1, 1/1 |
+| Work: proposal for a client (project) | 3/3, 3/3 | not run | 3/3, 3/3 |
+| Work: which planning tool | 3/3, 3/3 | not run | 3/3, 3/3 |
+| Work: carry on with a document | 3/3, 3/3 | not run | 3/3, 3/3 |
+| Fresh work: status report | 0/3, 0/3 | not run | 3/3, **0/3** |
+| Fresh work: go-live agreed with a client | 3/3, 3/3 | not run | 3/3, 3/3 |
+| Fresh work: a job in a repo | 3/3, 3/3 | not run | 3/3, 3/3 |
+
+Controls, runs with a europenny call: a regex, TCP and UDP, a translation: 0 of 18 with the first wording, 0 of 18 with the second. Two plain coding tasks: 0 of 12 with the first, 0 of 12 with the third. SQLite or Postgres and limescale in a kettle: 0 of 12 with the first, 1 of 12 with the second (one search). Those two were added after the second wording had been seen to work and were not run with the third.
+
+What it does not show:
+- **Repetitions are not independent.** Every prompt with a record came out all or nothing. The evidence is the number of prompts that changed, not of runs. One prompt's change, such as jeans or the status report, may be chance.
+- **On work the test found little to gain:** the first wording already reached five of six. Names of clients, tools and repos invite a lookup by themselves. Whether the third wording is better than the second for work was not tested.
+- The third wording was checked on the private prompts with one run each, on some of them, because the budget was used up. The third wording was written with the baseline results of both work sets known, so the fresh work set is fresh only in part.
+- The record was small. A large one with old and contradicting statements is harder.
+- The fixture's chats could not be registered (nothing was saved), so with the plugin the brief began with a line saying so, in every run.
+- Not tested: other models, Codex, a long chat, a person's own instructions beside it. A pattern search over the work replies found no private matter, in a small record.
+- No run loaded the skill's body: only its description was at work.
+- No run loaded the skill's body: only its description was at work. The body was shortened once more after the runs.
+- Graded by fixed patterns; a sample of the replies was read, not blind. One pattern would have passed keyboard replies that never looked, so a reply counts only when the record was returned.
+
+**To repeat it:** copy `fixtures/data` (without `defekt`) and import the bank files as in [DEMO.md](DEMO.md), name `evals/unprompted/chats/projects` as `roots` and leave Codex out, sweep, and file each note with its own stamp in place of `STAMP`. Give `claude -p` an **empty** list for `--setting-sources`: with `project` it still read the user's own `CLAUDE.md`, because the working folder lay below the home folder. Check that before believing a result.

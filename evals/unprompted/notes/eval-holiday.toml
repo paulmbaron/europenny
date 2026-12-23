@@ -1,0 +1,10 @@
+session = "eval-holiday"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "holiday-style"
+text = "Holidays: no cruises, no all-inclusive; small family-run guesthouses near hiking trails, at most four hours of flight."
+quote = "No cruises and no all-inclusive places again. We want small family-run guesthouses with hiking trails nearby, and never more than four hours of flight."
+position = 2
