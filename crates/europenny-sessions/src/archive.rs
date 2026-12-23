@@ -201,11 +201,14 @@ impl ArchivedMessage {
     /// Take the person's words out, as a read of the transcript does.
     fn take_back(&mut self) {
         self.taken_back = true;
+        self.pastes.clear();
         without_words(&mut self.segments);
     }
 
+    /// Holds words of the person, or what they pasted.
     fn has_words(&self) -> bool {
-        self.segments.iter().any(|s| matches!(s, Segment::Own(_)))
+        let words = |s: &Segment| matches!(s, Segment::Own(_) | Segment::Pasted(_));
+        self.segments.iter().any(words)
     }
 }
 
@@ -352,7 +355,7 @@ impl Archive {
     /// stretch, when `t` goes on from it (`continues`), by their place in the
     /// transcript; in a stretch of an earlier text by their time, unless a
     /// message of that time still says the same. A pure decision.
-    fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
+    pub(crate) fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
         let back: Vec<&TypedMessage> = t.messages.iter().filter(|m| m.taken_back).collect();
         if back.is_empty() {
             return Vec::new();
@@ -1733,11 +1736,14 @@ impl ChatMessage {
         paths.chain(pages)
     }
 
-    /// Leave out the person's words, and what they name in them.
+    /// Leave out the person's words, what they name in them and what they
+    /// pasted.
     pub(crate) fn take_back(&mut self) {
         self.text.clear();
         self.folded.clear();
         self.given.clear();
+        self.pasted = 0;
+        self.pastes = Arc::default();
     }
 
     /// The message with what its turn touched; relative paths the person

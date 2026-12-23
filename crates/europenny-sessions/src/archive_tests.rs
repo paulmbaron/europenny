@@ -504,7 +504,7 @@ fn an_earlier_archive_gets_its_pastes_once() {
             .map(|l| {
                 let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
                 v.as_object_mut().unwrap().remove("pastes");
-                if v["work"] == json!(2) {
+                if v["work"] == json!(3) {
                     v["work"] = json!(1);
                 }
                 v.to_string() + "\n"

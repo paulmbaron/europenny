@@ -406,6 +406,12 @@ pub fn session_digest(
             t.stats.taken_back
         ));
     }
+    if t.stats.branched > 0 {
+        notes.push(format!(
+            "{} messages stand on a side branch of the chat, and nothing proves that the person took them back (two windows on one chat branch like this too): they are shown and count; ask the person before noting one that a later message says otherwise",
+            t.stats.branched
+        ));
+    }
     if t.stats.foreign_session > 0 {
         notes.push(format!(
             "{} lines belong to another session (their sessionId) and are left out",

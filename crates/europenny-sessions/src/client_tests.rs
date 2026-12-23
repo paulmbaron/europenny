@@ -686,7 +686,9 @@ fn a_chat_with_nothing_taken_back_is_archived_as_before() {
     let text = text
         .replace(&path, "\"T\"")
         .replace(&format!("\"buffer_peak\":{peak}"), "\"buffer_peak\":0");
-    // The bytes the archive held before it knew of turns taken back.
+    // The bytes the archive held before it knew of turns taken back, but for
+    // the version of what it keeps of a turn.
+    let text = text.replace("\"work\":3", "\"work\":2");
     let (n, hash) = crate::archive::fingerprint(text.as_bytes());
     assert_eq!((n, hash.as_str()), (1636, "cc18b1ee2fed9211f241"), "{text}");
 }

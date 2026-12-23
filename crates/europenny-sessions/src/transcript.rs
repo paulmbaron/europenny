@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
 mod codex;
+mod tree;
 #[cfg(test)]
 pub(crate) use codex::tests as codex_tests;
 
@@ -276,11 +277,13 @@ pub struct TypedMessage {
 }
 
 /// The blocks of a message the person took back: the length of each block
-/// of their words in place of it.
+/// of their words, and of what they pasted, in place of it.
 pub(crate) fn without_words(segments: &mut [Segment]) {
     for s in segments {
-        if let Segment::Own(t) = s {
-            *s = Segment::Injected(t.chars().count());
+        match s {
+            Segment::Own(t) => *s = Segment::Injected(t.chars().count()),
+            Segment::Pasted(n) => *s = Segment::Injected(*n),
+            Segment::Injected(_) | Segment::Image => {}
         }
     }
 }
@@ -323,6 +326,7 @@ impl TypedMessage {
     /// stays, as of text that is not theirs.
     pub(crate) fn take_back(&mut self) {
         self.taken_back = true;
+        self.pastes.clear();
         without_words(&mut self.segments);
     }
 
@@ -917,9 +921,13 @@ pub struct ReadStats {
     /// the reader knows, by what started them (the client's name for it).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub not_typed: BTreeMap<String, u64>,
-    /// Codex: messages of turns the person took back, kept without words.
+    /// Messages the person took back, kept without words.
     #[serde(skip_serializing_if = "none")]
     pub taken_back: u64,
+    /// Claude Code: messages on a branch the chat did not go on from, with
+    /// no proof that the person took them back: kept with their words.
+    #[serde(skip_serializing_if = "none")]
+    pub branched: u64,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
@@ -973,6 +981,7 @@ impl ReadStats {
                 all
             },
             taken_back: f(base.taken_back, self.taken_back, before.taken_back),
+            branched: f(base.branched, self.branched, before.branched),
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
             unfinished_tail: self.unfinished_tail,
@@ -1424,6 +1433,44 @@ struct RawLine {
     /// An `attachment` line's payload; read only when it is a
     /// `queued_command`.
     attachment: Option<serde_json::Value>,
+    uuid: Option<String>,
+    #[serde(rename = "parentUuid")]
+    parent: Option<String>,
+    #[serde(rename = "logicalParentUuid")]
+    logical_parent: Option<String>,
+}
+
+/// A `last-prompt` line: `explicit` when the person set the chat back.
+#[derive(Debug, Deserialize)]
+struct LastPrompt {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    explicit: Option<bool>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+}
+
+/// What a line is for the shape of a branch. A pure decision.
+fn role_of(raw: &RawLine) -> tree::Role {
+    use tree::Role;
+    let result = |c: &RawContent| matches!(c, RawContent::Blocks(b) if b.iter().any(|b| b.kind.as_deref() == Some("tool_result")));
+    let content = raw.message.as_ref().and_then(|m| m.content.as_ref());
+    match raw.kind.as_deref() {
+        Some("assistant") => Role::Work,
+        Some("user")
+            if raw.is_sidechain == Some(true)
+                || raw.is_compact_summary == Some(true)
+                || content.is_some_and(result) =>
+        {
+            Role::Work
+        }
+        Some("user") if raw.is_meta != Some(true) => Role::Prompt,
+        Some("attachment") => match &raw.attachment {
+            Some(a) if queued_prompt(a, &mut Vec::new()).is_some() => Role::Work,
+            _ => Role::Other,
+        },
+        _ => Role::Other,
+    }
 }
 
 /// A `user` line that may be a typed message under one of the two rules.
@@ -1742,6 +1789,8 @@ struct Builder {
     /// A read that starts in the middle: the format known from elsewhere
     /// and the typed messages before it.
     tail: Option<(TranscriptFormat, usize)>,
+    /// Claude Code: how the lines hang together.
+    tree: tree::Tree,
 }
 
 impl Builder {
@@ -1772,6 +1821,7 @@ impl Builder {
             return codex::line(self, bytes);
         }
         if !may_matter(bytes) {
+            self.place(bytes);
             // Bookkeeping. The first few are parsed to learn their types
             // and that the file is JSON at all; the rest are only counted.
             if self.stats.skipped < 50 {
@@ -1797,6 +1847,7 @@ impl Builder {
             Err(_) => {
                 // A known type with fields of an unexpected shape: not a
                 // line the reader can trust.
+                self.place(bytes);
                 self.stats.unparsable += 1;
                 return;
             }
@@ -1816,6 +1867,14 @@ impl Builder {
             until: raw.timestamp.as_deref().and_then(utc),
             ..Touched::default()
         });
+        let mut raw = raw;
+        let link = tree::Link {
+            uuid: raw.uuid.take(),
+            parent: raw.parent.take(),
+            logical_parent: raw.logical_parent.take(),
+        };
+        let role = role_of(&raw);
+        let candidates = self.candidates.len();
         match raw.kind.as_deref() {
             Some("user" | "assistant") if foreign => {
                 // Another session's line in this file: counted, never read
@@ -1842,8 +1901,28 @@ impl Builder {
             Some("attachment") => self.attachment(raw),
             _ => self.stats.skipped += 1,
         }
+        let typed = (self.candidates.len() > candidates).then_some(candidates);
+        self.tree.add(link, role, typed);
         if let Some(here) = here {
             self.turn().merge(here);
+        }
+    }
+
+    /// The place of a line that is not read further: the next message may go
+    /// on from it. And the client's line that the person set the chat back.
+    fn place(&mut self, bytes: &[u8]) {
+        if contains(bytes, b"\"parentUuid\"") {
+            if let Ok(link) = serde_json::from_slice(bytes) {
+                self.tree.add(link, tree::Role::Other, None);
+            }
+        } else if bytes.len() < 4096
+            && contains(bytes, b"\"explicit\"")
+            && let Ok(l) = serde_json::from_slice::<LastPrompt>(bytes)
+            && l.kind.as_deref() == Some("last-prompt")
+            && l.explicit == Some(true)
+            && (self.expected.is_none() || l.session_id == self.expected)
+        {
+            self.tree.set_back();
         }
     }
 
@@ -2084,7 +2163,9 @@ impl Builder {
                     "the archived message is not where it was; read from the start".into(),
                 ));
             }
-            if self.codex.set_back {
+            // Of Claude Code, also when a message goes on from a line of the
+            // part not read: that may be a rewind.
+            if self.codex.set_back || self.tree.said || self.tree.unknown_parent {
                 return Err(TranscriptError::Unreadable(
                     "turns were taken back since the archived part; read from the start".into(),
                 ));
@@ -2173,7 +2254,17 @@ impl Builder {
         let mut since = AssistantText::default();
         let mut sources: BTreeMap<usize, AssistantText> = BTreeMap::new();
         let first_from = self.resume.as_ref().and_then(|r| r.asked_from.clone());
-        for c in self.candidates {
+        // In a part of the file the branches are not known: only that the
+        // chat was set back.
+        let said = self.tree.said && self.tail.is_some();
+        let (back, aside) = match whole {
+            true => self.tree.finish(),
+            false => Default::default(),
+        };
+        // What the first message taken back answered: what the next one that
+        // counts answers.
+        let mut answered: Option<AssistantText> = None;
+        for (i, mut c) in self.candidates.into_iter().enumerate() {
             let typed = match format {
                 TranscriptFormat::Origin => c.by_origin,
                 TranscriptFormat::NoTypedMarker => c.by_shape,
@@ -2183,6 +2274,16 @@ impl Builder {
             }
             for (time, text) in c.asked.asked {
                 since.push(time, &text);
+            }
+            if back.contains(&i) {
+                answered.get_or_insert_with(|| since.clone());
+                stats.taken_back += u64::from(typed);
+                c.taken_back = true;
+                c.pastes.clear();
+                without_words(&mut c.segments);
+            } else {
+                since = answered.take().unwrap_or(since);
+                stats.branched += u64::from(typed && aside.contains(&i));
             }
             if typed {
                 let position = base + messages.len() + 1;
@@ -2253,7 +2354,7 @@ impl Builder {
             stats_before: None,
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
-            set_back: self.codex.set_back,
+            set_back: self.codex.set_back || said || !back.is_empty(),
             before_first,
             agents_unread: 0,
             agents_read: false,
