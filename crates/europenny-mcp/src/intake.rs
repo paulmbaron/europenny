@@ -103,7 +103,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "sheet_review",
-            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true, until and no id: marks reviewed (today) the unreviewed sheets the approved digest listed, as it showed them (filed since the digest was last read, up to that digest's read_until cut-off; never one filed after it or not listed; none when a listed sheet changed since) that have no error, conflict, warning or unknown value and whose originals are present unchanged; lists the others with the reason and the older sheets it left alone; call it only after the person approved the digest that lists these sheets, and before marking that digest read.",
+            description: "Mark a filed sheet reviewed, or with undo back to reviewed: false. Changes one line of that sheet file. Call only after the person confirmed the sheet's facts; never on your own judgement. With all_clean: true, until and no id: reviews the sheets the approved digest listed, as it showed them (none when a listed sheet changed since), that have no error, conflict, warning or unknown value and whose originals are unchanged; lists the others with the reason. Call that only after the person approved that digest, and before marking it read.",
             input_schema: schema(
                 json!({
                     "id": {"type": "string", "maxLength": MAX_ARG, "description": "Sheet id; leave out with all_clean."},
@@ -118,12 +118,12 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "inbox_pull",
-            description: "Move new files from the drop folders the person set up (europenny intake drop-init, on the command line only) into the inbox. Changes files: each new file directly in a drop folder is copied, SHA-256 verified, placed as <inbox>/<yyyy-mm-dd>-<name> without overwriting, then removed from the drop folder; a duplicate of an inbox file or a filed original goes to <drop>/_europenny-duplicates/ instead. Subfolders, hidden, temporary, empty, still-changing and unsupported files and links stay. A folder without its marker is refused. When more files would move than the configured limit (50 by default), nothing moves and the answer says so. With dry_run: true it lists what would be moved, set aside and skipped, and changes nothing.",
+            description: "Move new files from the drop folders the person set up (europenny intake drop-init, on the command line only) into the inbox. Changes files: each new file directly in a drop folder is moved to <inbox>/<yyyy-mm-dd>-<name>, verified, never overwriting; a duplicate of an inbox file or a filed original goes to <drop>/_europenny-duplicates/ instead. Subfolders, links and hidden, temporary, empty, still-changing and unsupported files stay. A folder without its marker is refused; above the configured limit (50 by default) nothing moves.",
             input_schema: schema(
                 json!({
                     "from": {"type": "string", "maxLength": 1024, "description": "One of the set up drop folders; default all. Any other folder is refused."},
                     "keep_duplicates": {"type": "boolean", "description": "Leave duplicates where they are instead of moving them aside."},
-                    "dry_run": {"type": "boolean", "description": "Only list what a pull would do; change nothing."},
+                    "dry_run": {"type": "boolean", "description": "Only list what would be moved, set aside and skipped."},
                 }),
                 &[],
             ),

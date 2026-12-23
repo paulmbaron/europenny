@@ -1,0 +1,16 @@
+session = "eval-server"
+stamp = "STAMP"
+
+[[new_projects]]
+slug = "home-server"
+title = "Home server for photos"
+goal = "The photos are on an own server at home by February 2027."
+quote = "We are starting a project: a home server for our photos, running by February 2027."
+position = 1
+[[resolutions]]
+area = "projects/home-server"
+kind = "decision"
+topic = "server-hardware"
+text = "Used mini PC with 16 GB and Debian is there; next two mirrored 4 TB drives; no cloud."
+quote = "I bought a used mini PC with 16 GB of memory and Debian runs on it. Next come two mirrored 4 TB drives, and nothing goes to a cloud."
+position = 2

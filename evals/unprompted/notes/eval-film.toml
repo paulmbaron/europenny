@@ -1,0 +1,10 @@
+session = "eval-film"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "fact"
+topic = "films"
+text = "No horror for Lena; on weekdays no film longer than 100 minutes."
+quote = "Lena does not watch horror, and on weekdays we want nothing longer than 100 minutes."
+position = 2

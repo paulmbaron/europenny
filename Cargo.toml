@@ -10,7 +10,7 @@ edition = "2024"
 rust-version = "1.89"
 license = "MIT"
 repository = "https://github.com/pmb0ss/europenny"
-description = "A personal paperwork and money advisor backend: fact sheets, bank statements, chat sessions and an MCP server, offline."
+description = "The memory of a personal assistant for one person's life: decisions, projects, chats, fact sheets, bank bookings and an MCP server, offline."
 # Nothing here is published to crates.io; the binary is built from source.
 publish = false
 

@@ -164,7 +164,7 @@ fn stdio_session_round_trips() {
     assert_eq!(result["serverInfo"]["name"], "europenny");
     assert!(result["capabilities"]["tools"].is_object(), "{init}");
     let instructions = result["instructions"].as_str().expect("instructions");
-    assert!(instructions.contains("document (read from the paper) beats user"));
+    assert!(instructions.contains("document beats user (the person said it)"));
     s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
     let pong = s.request(2, "ping", json!({}));

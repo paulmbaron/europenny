@@ -39,7 +39,7 @@ const BODY_CHARS: usize = 2000;
 pub(crate) fn definition() -> ToolDef {
     ToolDef {
         name: "files",
-        description: "What the index holds about the person's files (ledgers, notes, drafts, research folders): without arguments the roots with their entry counts; with folder, subject, kind or query the matching entries, one line each (path, kind, title, date, state: current, stale, gone, unchecked); with path one whole entry with its facts and deadlines. Index entries are read by a session, not checked: open the file for the full text. Reads only.",
+        description: "What the index holds about the person's files (ledgers, notes, drafts, research folders): without arguments the roots with their entry counts; with folder, subject, kind or query the matching entries, one line each (path, kind, title, date, state: current, stale, gone, unchecked); with path one whole entry with its facts and deadlines. Entries are written by a session, not checked: open the file for the full text.",
         input_schema: schema(
             json!({
                 "folder": {"type": "string", "maxLength": 256, "description": "Only entries in this folder: a top-level folder or any folder below it."},

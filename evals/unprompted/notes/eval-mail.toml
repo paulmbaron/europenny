@@ -1,0 +1,10 @@
+session = "eval-mail"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "client-mails"
+text = "Mails to clients: no small talk at the start, one clear question at the end."
+quote = "My mails to clients never open with small talk, and they end with one clear question."
+position = 2

@@ -115,7 +115,7 @@ fn usage() -> String {
 
 fn help() -> String {
     let mut s = format!(
-        "europenny {}: the memory of a personal assistant for one person's papers and money\n\nUsage: europenny <command> ...\n\nCommands:\n",
+        "europenny {}: the memory of a personal assistant for one person's life\n\nUsage: europenny <command> ...\n\nCommands:\n",
         env!("CARGO_PKG_VERSION")
     );
     for (n, what, _) in COMMANDS {

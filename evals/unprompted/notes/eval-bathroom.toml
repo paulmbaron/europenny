@@ -1,0 +1,16 @@
+session = "eval-bathroom"
+stamp = "STAMP"
+
+[[new_projects]]
+slug = "bathroom-renovation"
+title = "Bathroom renovation"
+goal = "The bathroom is renovated by the end of March 2027."
+quote = "We are starting a project: the bathroom renovation, done by the end of March 2027."
+position = 1
+[[resolutions]]
+area = "projects/bathroom-renovation"
+kind = "decision"
+topic = "bathroom-fittings"
+text = "Walk-in shower instead of the tub, matt light grey 60x60 tiles, at most 9,000 euros in all."
+quote = "The tub goes and a walk-in shower comes in. We take matt light grey tiles in 60x60, and the whole bathroom may cost 9,000 euros at most."
+position = 2

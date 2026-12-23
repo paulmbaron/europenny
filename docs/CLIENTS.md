@@ -35,7 +35,7 @@ Cursor reads `~/.cursor/mcp.json`. Add the entry to the servers already there, w
 
 ```markdown
 <!-- europenny -->
-My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. This chat cannot record a decision there: when I settle something that should last, remind me once to tell it to a Claude Code or Codex chat. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. This chat cannot record a decision there: when I settle something that should last, remind me once to tell it to a Claude Code or Codex chat. If its tools are missing in a chat, say so.
 <!-- /europenny -->
 ```
 

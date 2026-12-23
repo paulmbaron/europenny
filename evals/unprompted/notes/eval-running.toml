@@ -1,0 +1,10 @@
+session = "eval-running"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "running"
+text = "No marathon because of the knee; at most three runs a week and 10 km."
+quote = "I gave up the marathon plan because of the knee. I run three times a week at most and never more than 10 km."
+position = 2

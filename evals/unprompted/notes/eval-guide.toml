@@ -1,0 +1,10 @@
+session = "eval-guide"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "fact"
+topic = "onboarding-guide"
+text = "Onboarding guide in /home/theo/work/onboarding/guide.md; chapters one to three done, chapter four (access rights) next."
+quote = "The onboarding guide lies in /home/theo/work/onboarding/guide.md. Chapters one to three are done, and chapter four about access rights is next."
+position = 2
