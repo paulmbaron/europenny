@@ -1,6 +1,8 @@
 //! The project card on invented engagements: consulting for clients that do
 //! not exist, noted as a chat notes itself.
 
+mod history;
+
 use std::path::PathBuf;
 
 use serde_json::{Value, json};
