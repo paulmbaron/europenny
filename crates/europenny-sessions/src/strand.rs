@@ -80,9 +80,6 @@ pub struct Strand {
     /// The day they said so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_on: Option<String>,
-    /// The time of the newest line that states what is open.
-    #[serde(skip)]
-    pub(crate) opened: String,
 }
 
 pub(crate) fn day(t: &str) -> &str {
@@ -97,6 +94,12 @@ fn date(t: &str) -> Option<NaiveDate> {
 /// that neither a chat noted late nor one that goes on makes it newer.
 pub(crate) fn said_at<'a>(n: &'a SessionNote, l: &'a NoteLog) -> &'a str {
     l.at.as_deref().unwrap_or(&n.ended)
+}
+
+/// Whether a line opens its strand: it says what is open, or a day that
+/// binds. A target or whose turn it is does not.
+fn opens(l: &NoteLog) -> bool {
+    l.open.is_some() || l.due_is.is_firm()
 }
 
 impl Strand {
@@ -117,7 +120,6 @@ impl Strand {
             session: String::new(),
             ended: None,
             ended_on: None,
-            opened: String::new(),
         }
     }
 
@@ -188,13 +190,14 @@ impl Strand {
 
     /// Takes in a later line.
     fn take(&mut self, l: &NoteLog, at: &str, session: &str) {
-        // A line without `open` on an ended strand adds to its history and
-        // does not wake it.
+        // On an ended strand a line that opens nothing adds to its history
+        // and does not wake it.
+        let opens = opens(l);
         if l.ended == Some(false) {
             // The end was wrong: all stands as before it.
             (self.ended, self.ended_on) = (None, None);
         }
-        if self.ended.is_some() && l.open.is_some() {
+        if self.ended.is_some() && opens {
             // Woken as new work: nothing agreed before the end holds.
             (self.ended, self.ended_on) = (None, None);
             (self.waits_for, self.to) = (None, None);
@@ -203,7 +206,6 @@ impl Strand {
         if let Some(o) = &l.open {
             self.open = Some(o.clone());
             self.open_since = Some(day(at).to_string());
-            self.opened = at.to_string();
         }
         // What a line leaves out stands, so that a date is never lost by
         // silence; an empty value clears it.
@@ -222,8 +224,7 @@ impl Strand {
                 self.set_due(Some(d.to_string()), l.due_is, on);
             }
         }
-        // Words from before what is open now do not end it.
-        if l.ended == Some(true) && at > self.opened.as_str() {
+        if l.ended == Some(true) {
             self.ended = Some(l.quote.clone().unwrap_or_default());
             self.ended_on = Some(day(at).to_string());
         }
@@ -235,7 +236,8 @@ impl Strand {
 
 /// Every strand of every project in `notes`, live and ended, by project and
 /// name. The order in which the notes were written does not matter: a line
-/// counts from when its chat said it, and at one time the later note wins.
+/// counts from when its chat said it; at one time the chats go by their id, and
+/// the lines of one chat by message, then as its file has them.
 pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Strand> {
     strands_without(notes, &TakenBack::new())
 }
@@ -264,9 +266,10 @@ pub(crate) fn strands_without<'a>(
         })
         .filter(|(n, l, ..)| !is_gone(gone, n, l))
         .collect();
-    // Stable: the blocks of one chat keep the order of its file.
+    // Never by the time of noting. Stable: the lines on one message keep the
+    // order of the file.
     lines.sort_by(|(a, x, ..), (b, y, ..)| {
-        (said_at(a, x), &a.noted, &a.session).cmp(&(said_at(b, y), &b.noted, &b.session))
+        (said_at(a, x), &a.session, x.position).cmp(&(said_at(b, y), &b.session, y.position))
     });
     let mut out: Vec<Strand> = Vec::new();
     for (n, l, project, name) in lines {
@@ -378,7 +381,7 @@ pub(crate) fn told(
                     ("waits for", &w.waits_for, &now.waits_for),
                 ]
             })
-            .filter(|(_, _, now)| now.is_none())
+            .filter(|(_, was, now)| was != now)
             .filter_map(|(what, was, _)| Some(format!("{what} {}", was.as_deref()?)))
             .collect();
         let lost = match lost.is_empty() {
@@ -387,6 +390,14 @@ pub(crate) fn told(
                 "; no longer: {} (give it again if it still holds)",
                 lost.join(", ")
             ),
+        };
+        // The words beside the day, so that a wrong reading is seen.
+        let binds = noted
+            .iter()
+            .any(|x| x.strand.as_deref() == Some(name) && x.area == l.area && x.due_is.is_firm());
+        let rests = match &now.due_rests_on {
+            Some(q) if binds && now.is_live() => format!("; the day rests on \"{q}\""),
+            _ => String::new(),
         };
         let silent = projects
             .iter()
@@ -401,7 +412,7 @@ pub(crate) fn told(
         out.push((
             project,
             name,
-            format!("strand {project} / {state}{older}{lost}{silent}"),
+            format!("strand {project} / {state}{older}{lost}{silent}{rests}"),
         ));
     }
     let mut out: Vec<String> = out.into_iter().map(|(_, _, line)| line).collect();
@@ -544,15 +555,70 @@ pub(crate) fn left_out(
     })
 }
 
-/// Why a strand is not ended by words said at `at`: what is open in it was
-/// stated since. A pure decision.
-pub(crate) fn end_problem(s: &Strand, position: usize, at: &str) -> Option<String> {
-    (s.is_live() && at <= s.opened.as_str()).then(|| {
+/// Whether a line of `notes` opens the strand `name` of `area` at the very
+/// time `at`: words of that time cannot be told to end it. A pure decision.
+pub(crate) fn opened_at<'a>(
+    notes: impl IntoIterator<Item = &'a SessionNote>,
+    gone: &TakenBack,
+    (area, name): (&str, &str),
+    at: &str,
+) -> bool {
+    notes.into_iter().any(|n| {
+        n.log.iter().any(|l| {
+            l.area == area
+                && l.strand.as_deref() == Some(name)
+                && l.at.as_deref() == Some(at)
+                && opens(l)
+                && !is_gone(gone, n, l)
+        })
+    })
+}
+
+/// How to note a message that ends a piece of work and names the next.
+pub(crate) const END_AND_OPEN: &str = "when one message ends a piece of work and names the next, give one line without ended: open = the new work, due = \"\" and to = \"\" (or the new ones), so that the old day and person do not stand";
+
+/// The word in a quote that says that something is not over, as it is
+/// written folded. Not "not" or "today": plain ends hold them as often. A
+/// pure decision.
+pub(crate) fn part_word(quote: &str) -> Option<&'static str> {
+    const WORDS: [&str; 6] = ["yet", "partly", "almost", "noch", "fast", "teilweise"];
+    const PAIRS: [&str; 2] = ["for today", "fuer heute"];
+    let folded = europenny_facts::matching::fold(quote);
+    let words: Vec<&str> = folded
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let text = format!(" {} ", words.join(" "));
+    let found = |w: &&str| text.contains(&format!(" {w} "));
+    WORDS.into_iter().chain(PAIRS).find(found)
+}
+
+/// What an unattended run may not say on a strand that has ended, is meant
+/// for someone or has a day that binds: the fields of the line to leave
+/// out. A pure decision.
+pub(crate) fn unattended_problem(s: &Strand, l: &crate::note::LogDraft) -> Option<String> {
+    let why = match (&s.ended_on, &s.to, &s.due) {
+        (Some(on), ..) => format!("it has ended ({on})"),
+        (_, Some(to), _) => format!("it is meant for {to}"),
+        (_, _, Some(due)) if s.due_is.is_firm() => format!("its day {due} binds"),
+        _ => return None,
+    };
+    let given: Vec<&str> = [
+        ("open", l.open.is_some()),
+        ("waits_for", l.waits_for.is_some()),
+        ("due", l.due.is_some()),
+        ("due_is", l.due_is.is_firm()),
+        ("source", l.source.is_some()),
+        ("to", l.to.is_some()),
+        ("quote", l.quote.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(f, given)| given.then_some(f))
+    .collect();
+    (!given.is_empty()).then(|| {
         format!(
-            "message {position} of {} is older than what is open now, stated on {}: \"{}\"; it ends nothing. Leave ended out, or ask the person whether that is done too",
-            day(at),
-            day(&s.opened),
-            europenny_facts::one_line(s.open.as_deref().unwrap_or("not stated"))
+            "an unattended run says only what was done on this strand, because {why}: leave out {}, and put it into done if it matters",
+            given.join(", ")
         )
     })
 }
@@ -574,7 +640,21 @@ pub(crate) fn note_problems(before: &[Strand], logs: &[crate::note::LogDraft]) -
         if let Some(e) = name_problem(&known, project, name) {
             out.push(format!("{at}: {e}"));
         } else if find(&known, project, name).is_none() {
-            if l.open.is_none() && l.ended != Some(true) {
+            let same = |x: &&crate::note::LogDraft| x.area == l.area && x.strand == l.strand;
+            if l.ended == Some(true) {
+                if !logs.iter().filter(same).any(|x| x.open.is_some()) {
+                    // Those there, and the ones this note opens before it.
+                    let live: Vec<&str> = known
+                        .iter()
+                        .filter(|s| s.project == project && s.is_live())
+                        .map(|s| s.name.as_str())
+                        .collect();
+                    out.push(format!(
+                        "{at}: {project} has no strand `{name}` to end; open there: {}. Use the name that is meant, or leave the line out",
+                        if live.is_empty() { "none".to_string() } else { live.join(", ") }
+                    ));
+                }
+            } else if l.open.is_none() {
                 out.push(format!("{at}: a new strand says in open what is open"));
             }
             known.push(Strand::new(project, name));

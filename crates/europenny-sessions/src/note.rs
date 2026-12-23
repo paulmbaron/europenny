@@ -47,7 +47,8 @@ use crate::record::{
     words_digest,
 };
 use crate::strand::{
-    DueIs, TakenBack, due_word, end_problem, is_gone, left_out, line_time, strands_without,
+    DueIs, END_AND_OPEN, TakenBack, due_word, is_gone, left_out, line_time, opened_at,
+    strands_without, unattended_problem,
 };
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
@@ -525,12 +526,19 @@ pub fn draft_problems(d: &NoteDraft) -> Vec<String> {
     let mut seen = BTreeSet::new();
     for l in &d.log {
         if !seen.insert((&l.area, &l.strand, l.position)) {
+            // Said apart: the two lines are most often an end and new work.
+            if l.strand.is_some() {
+                p.push(format!(
+                    "log: the strand {} of {} has two lines on one message; give one: {}",
+                    europenny_facts::one_line(l.strand.as_deref().unwrap_or_default()),
+                    europenny_facts::one_line(&l.area),
+                    crate::strand::END_AND_OPEN
+                ));
+                continue;
+            }
             p.push(format!(
-                "log: the area {}{} appears twice; give one entry per area, and one per strand of a project and message",
-                europenny_facts::one_line(&l.area),
-                l.strand
-                    .as_ref()
-                    .map_or(String::new(), |x| format!(" with the strand {}", europenny_facts::one_line(x)))
+                "log: the area {} appears twice; give one entry per area, and one per strand of a project and message",
+                europenny_facts::one_line(&l.area)
             ));
         }
     }
@@ -1621,9 +1629,9 @@ pub fn note_session(
             "reread: true replaces the session's note and may mark records: only a run of the full profile sends it".into(),
         );
     }
-    if by == By::Unattended && d.log.iter().any(|l| l.ended == Some(true)) {
+    if by == By::Unattended && d.log.iter().any(|l| l.ended.is_some()) {
         problems.push(
-            "only the person ends a strand, in a run of the full profile: say in done what the chat holds and leave ended out".into(),
+            "only the person ends a strand or takes an end back, in a run of the full profile: say in done what the chat holds and leave ended out".into(),
         );
     }
     let clears = |l: &LogDraft| {
@@ -2219,10 +2227,13 @@ pub fn note_session(
                     format!("{at}: a day binds only by the person's plain statement: {e}. Without one it is a target: leave due_is and quote out")
                 }
             }));
+            if let Some(w) = crate::strand::part_word(q).filter(|_| l.ended == Some(true)) {
+                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over: leave ended out and ask them whether it is done"));
+            }
         }
     }
     // A day a filed paper states: found among its deadlines.
-    for (i, l) in logs.iter().enumerate() {
+    for (i, l) in d.log.iter().enumerate() {
         if let (Some(src), Some(due)) = (&l.source, &l.due) {
             let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
             let named = format!("{} | {}", src.trim(), due.trim());
@@ -2247,25 +2258,28 @@ pub fn note_session(
     if d.reread {
         problems.extend(left_out(&notes, &d.session, &gone, &logs));
     }
-    let strands_before = strands_without(
-        notes
-            .iter()
-            .filter(|n| n.session != d.session || (!d.reread && resent_block != Some(*n))),
-        &gone,
-    );
-    for (i, l) in logs
+    let others: Vec<&SessionNote> = notes
         .iter()
-        .enumerate()
-        .filter(|(_, l)| l.ended == Some(true))
-    {
-        let known = strands_before.iter().find(|s| {
-            Some(s.project.as_str()) == l.area.strip_prefix(PROJECT_AREA_PREFIX)
-                && Some(&s.name) == l.strand.as_ref()
+        .filter(|n| n.session != d.session || (!d.reread && resent_block != Some(*n)))
+        .collect();
+    let strands_before = strands_without(others.iter().copied(), &gone);
+    for (i, l) in logs.iter().enumerate() {
+        let Some(name) = &l.strand else { continue };
+        let at = format!("log {} ({name})", i + 1);
+        let same_time = times.get(&i).is_some_and(|t| {
+            let of = (l.area.as_str(), name.as_str());
+            opened_at(others.iter().copied(), &gone, of, t)
         });
-        if let (Some(s), Some(pos), Some(at)) = (known, l.position, times.get(&i)) {
-            problems.extend(
-                end_problem(s, pos, at).map(|e| format!("log {} ({}): {e}", i + 1, s.name)),
-            );
+        if l.ended == Some(true) && same_time {
+            problems.push(format!(
+                "{at}: what is open was stated at the same message; {END_AND_OPEN}"
+            ));
+        }
+        let known = strands_before.iter().find(|s| {
+            Some(s.project.as_str()) == l.area.strip_prefix(PROJECT_AREA_PREFIX) && s.name == *name
+        });
+        if let Some(s) = known.filter(|_| by == By::Unattended) {
+            problems.extend(unattended_problem(s, l).map(|e| format!("{at}: {e}")));
         }
     }
     problems.extend(crate::strand::note_problems(&strands_before, &logs));
