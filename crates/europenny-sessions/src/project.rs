@@ -2303,8 +2303,9 @@ impl ProjectCard {
         let rest: Vec<String> = self.current[shown..].iter().map(mark).collect();
         if !rest.is_empty() {
             let head = format!("also decided ({}; decisions of {}): ", rest.len(), p.area());
-            let used = [&s, &end, &head].map(|x| x.chars().count()).iter().sum();
-            let room = CARD_CHARS.saturating_sub(used).max(CARD_NAMES);
+            let used: usize = [&s, &end, &head].map(|x| x.chars().count()).iter().sum();
+            // 20: the "... N more" at the end of the names.
+            let room = CARD_CHARS.saturating_sub(used + 20).max(CARD_NAMES);
             let _ = writeln!(s, "{head}{}", names_within(&rest, room));
         }
         s + &end

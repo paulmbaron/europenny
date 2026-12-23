@@ -1301,10 +1301,9 @@ mod tests {
         );
     }
 
-    /// 120 decisions and 360 log lines of six invented engagements. For 24
-    /// questions about a decision its place is the same with and without the
-    /// log lines, or one lower at most where a log line says more; what only
-    /// a log line holds is found first.
+    /// 120 decisions beside 360 log lines of six invented engagements: 24
+    /// questions about a decision find it at the same place with and without
+    /// the log lines; what only a log line holds is found first.
     #[test]
     fn log_lines_do_not_drown_decisions() {
         const CLIENTS: [&str; 6] = ["alder", "birch", "cedar", "dahlia", "elm", "fir"];

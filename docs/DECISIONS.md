@@ -62,6 +62,11 @@ The decisions that shape europenny, each with the alternative that was on the ta
 **Why:** a list of projects that a session fills on a hunch is noise. A project is created only with decision records from two different sessions, or a checked quote in which the person calls it a project. The first version compared against a session id the caller supplied, so a session could vouch for itself; now only ids the tool stamped count.
 **Cost:** an undertaking mentioned once is noted in its area and waits. Synonyms between project names are not caught.
 
+## Strands on log lines, no tree of tasks
+**Instead of:** a tree under each project (engagement, workstream, task), a task list with statuses, or a store of open items of its own.
+**Why:** a tree has to be filed and moved, and nobody does that for a week. A strand is a name on a log line that the assistant writes anyway; its state is the newest line, folded from the notes on every read, so there is no second place to keep right. The view over all projects is a fixed order by agreed day, promise and silence, with no score. Only the person's quoted words end a strand; nothing closes by itself.
+**Cost:** it is as good as the lines the chats write: a chat that notes nothing leaves a strand standing, and an ended one stays in view until the person says so. Strands have no order or dependency among them, and names that mean the same in other words are not caught. A chat still running 0.1.1 refuses to note once a strand is on record, until it is restarted; nothing is lost, the chat stays in the queue.
+
 ## What was built and removed again
 - **A tamper check and an undo,** built because reviewers asked. The next review found faults of their own, a false alarm after a crash among them. Removed; a separate reviewer now reads each round only for what can be left out (`docs/BUILD-METHOD.md`).
 - **The compiled-in bank profile,** replaced by installed profiles and `profile-install`.
