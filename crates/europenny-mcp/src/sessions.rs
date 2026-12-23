@@ -125,14 +125,14 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "done": {"type": "string", "maxLength": 300, "description": "What was done, one line."},
                             "open": {"type": "string", "maxLength": 300, "description": "What is open, one line."},
                             "files": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Files that changed."},
-                            "strand": {"type": "string", "maxLength": 60, "description": "In a project: the strand of work the line belongs to, kebab-case, the name the project card shows; one entry per strand. For what outlives the week or someone waits for."},
+                            "strand": {"type": "string", "maxLength": 60, "description": "In a project: the strand of work the line belongs to, kebab-case, the name the project card shows; one entry per strand. An unattended run gives only position, done and open with it. For what outlives the week or someone waits for."},
                             "position": {"type": "integer", "minimum": 1, "description": "With strand: the typed message the line rests on, or that led to the work. Its time orders the lines."},
                             "waits_for": {"type": "string", "maxLength": 80, "description": "Whose turn it is: me for the person, else a name. Left out, it stands as it was; empty clears. So for due and to."},
                             "due": {"type": "string", "maxLength": 10, "description": "YYYY-MM-DD: a target or wish, unless due_is says more. A month without a day goes into open."},
                             "due_is": {"type": "string", "enum": ["proposed", "agreed", "set"], "description": "agreed with someone, or set from outside (a deadline, an exam day): with quote or source. Left out: proposed."},
                             "source": {"type": "string", "maxLength": 256, "description": "Instead of quote for a day: the sheet id or indexed file that states it as a deadline."},
                             "to": {"type": "string", "maxLength": 80, "description": "Who it is for."},
-                            "ended": {"type": "boolean", "description": "true (full profile, with quote): the person says it is done or dropped; done says how it was solved and where the file is. Handed over is waits_for, not ended. false (full profile): an end on record was wrong, all stands as before."},
+                            "ended": {"type": "boolean", "description": "true (full profile, with quote): the person says it is done or dropped; done says how it was solved and where the file is. Handed over is waits_for, not ended. false: an end on record was wrong, all stands as before."},
                             "quote": {"type": "string", "maxLength": 500, "description": "The person's typed words at position, by the rules of a resolution's quote: with ended that it is done, with due_is that the day is agreed or set."}
                         }
                     }},
