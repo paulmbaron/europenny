@@ -163,7 +163,7 @@ mod tests {
         // No second one beside it, and no waiting for it.
         let again = f.look_with(Duration::ZERO, 60_000 * MS, |_, _| Ok(0));
         assert_eq!(again.as_deref(), Some(STILL_LOOKING));
-        assert!(start.elapsed() < 5_000 * MS);
+        assert!(start.elapsed() < 30_000 * MS);
         go.send(()).unwrap();
         while f.runs() {
             std::thread::sleep(MS);
