@@ -127,6 +127,8 @@ Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, openco
 
 Never used a terminal much? Paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`. Otherwise it takes [two commands](#two-commands).
 
+Use Penny at home and at work: install her on each computer, and each keeps its own memory, separate from the other.
+
 ### What Penny remembers
 
 Read this before you install. From then on, what you type or paste in every Claude Code and Codex chat on this computer, in every project, is copied into your data folder, passwords and keys included. The copy stays on your machine. What an assistant looks up in it goes to that assistant's model, like everything else in the chat. `leave_out = ["codex"]` under `[sessions]` leaves Codex out. To keep no copy at all, create the file `_europenny/europenny.toml` in the folder for your papers before step 2, with these two lines:
