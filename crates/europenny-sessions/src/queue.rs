@@ -1478,7 +1478,7 @@ impl Coverage {
 }
 
 /// The coverage without reading the spool's files: the queue, the number
-/// of spool entries and the configured roots. What `overview` uses on
+/// of spool entries, the configured roots and the end of each archive. What `overview` uses on
 /// every call.
 pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
     if !data_dir.is_dir() {
@@ -1493,7 +1493,7 @@ pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
     let roots = cfg.map_or(0, |c| c.all_roots().len());
     let view = QueueView {
         pending_marks: spool_waiting(data_dir),
-        ..open_view(q.entries, cfg)
+        ..open_view(data_dir, q.entries, cfg)
     };
     Ok(view.coverage(roots))
 }
@@ -1510,7 +1510,11 @@ fn bad_kept(data_dir: &Path) -> usize {
 
 /// The chats of `entries` that are open, the closed ones apart, and what
 /// keeps chats from being read.
-fn open_view(entries: Vec<QueueEntry>, cfg: Result<&SessionsConfig, &str>) -> QueueView {
+fn open_view(
+    data: &Path,
+    entries: Vec<QueueEntry>,
+    cfg: Result<&SessionsConfig, &str>,
+) -> QueueView {
     let mut v = QueueView::default();
     let now = now_text();
     for e in entries {
@@ -1527,6 +1531,13 @@ fn open_view(entries: Vec<QueueEntry>, cfg: Result<&SessionsConfig, &str>) -> Qu
             "sessions: no sweep reads any chat, and no chat of a client without hooks is opened, until the settings can be read: {why}"
         )),
         Ok(c) => {
+            let n = crate::pointers::waiting(data, c, &v.entries);
+            if n > 0 {
+                v.notes.push(format!(
+                    "sessions: {n} earlier chats wait to be read again for messages taken back by a rewind; until then such a message still counts there (europenny session sweep takes {} MB at a time)",
+                    crate::archive::SWEEP_ARCHIVE_BYTES / (1024 * 1024)
+                ));
+            }
             if let Some(why) = &c.clients_problem {
                 v.notes.push(format!(
                     "sessions: chats of clients without hooks are not read: {why}"
@@ -1564,7 +1575,7 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
         bad_spool: spool.bad.len() + spool.left,
         in_progress: spool.in_progress,
         bad_kept: bad_kept(data_dir),
-        ..open_view(entries, cfg)
+        ..open_view(data_dir, entries, cfg)
     })
 }
 

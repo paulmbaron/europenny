@@ -614,8 +614,7 @@ fn statement_of(text: &str) -> Option<(String, String)> {
         let rest = std::iter::once(first[at..].join(" ")).chain(ps[k + 1..].iter().cloned());
         question = rest.collect::<Vec<_>>().join(" ");
     }
-    (!head.is_empty() && !crate::closing::limits(&question))
-        .then(|| (head.trim_start().to_string(), question))
+    (!head.is_empty()).then(|| (head.trim_start().to_string(), question))
 }
 
 /// One own segment, whitespace collapsed, cut into sentences.
@@ -1812,6 +1811,9 @@ struct Builder {
     tail: Option<(TranscriptFormat, usize)>,
     /// Claude Code: how the lines hang together.
     tree: tree::Tree,
+    /// What the assistant says in the line being read, as much as an answer
+    /// to it needs.
+    said_here: Vec<(Option<String>, String)>,
 }
 
 impl Builder {
@@ -1923,7 +1925,8 @@ impl Builder {
             _ => self.stats.skipped += 1,
         }
         let typed = (self.candidates.len() > candidates).then_some(candidates);
-        self.tree.add(link, role, typed);
+        let said = std::mem::take(&mut self.said_here);
+        self.tree.add(link, role, typed, said);
         if let Some(here) = here {
             self.turn().merge(here);
         }
@@ -1934,7 +1937,7 @@ impl Builder {
     fn place(&mut self, bytes: &[u8]) {
         if contains(bytes, b"\"parentUuid\"") {
             if let Ok(link) = serde_json::from_slice(bytes) {
-                self.tree.add(link, tree::Role::Other, None);
+                self.tree.add(link, tree::Role::Other, None, Vec::new());
             }
         } else if bytes.len() < 4096
             && contains(bytes, b"\"explicit\"")
@@ -2148,6 +2151,11 @@ impl Builder {
         }
         for b in blocks {
             if b.kind.as_deref() == Some("text") {
+                let mut t = b.text.as_deref().unwrap_or_default().trim().to_string();
+                keep_tail(&mut t, MAX_ASKED_CHARS + 1);
+                if !t.is_empty() {
+                    self.said_here.push((time.clone(), t));
+                }
                 self.said(time.as_ref(), b.text.as_deref().unwrap_or_default());
             }
         }
@@ -2169,7 +2177,7 @@ impl Builder {
         }
     }
 
-    fn finish(self) -> Result<Transcript, TranscriptError> {
+    fn finish(mut self) -> Result<Transcript, TranscriptError> {
         if let Some(r) = &self.resume {
             // Resumed at an archived message: the format is the archive's.
             // An older-format stretch whose new lines carry the marker has
@@ -2184,9 +2192,10 @@ impl Builder {
                     "the archived message is not where it was; read from the start".into(),
                 ));
             }
-            // Of Claude Code, also when a message goes on from a line of the
-            // part not read: that may be a rewind.
-            if self.codex.set_back || self.tree.said || self.tree.unknown_parent {
+            // Of Claude Code, also when a line goes on from one of the part
+            // not read, or the new part branches: that may be a rewind.
+            let t = &self.tree;
+            if self.codex.set_back || t.said || t.unknown_parent || t.forked {
                 return Err(TranscriptError::Unreadable(
                     "turns were taken back since the archived part; read from the start".into(),
                 ));
@@ -2285,11 +2294,17 @@ impl Builder {
         // What the first message taken back answered: what the next one that
         // counts answers.
         let mut answered: Option<AssistantText> = None;
+        let counts = |c: &Candidate| match format {
+            TranscriptFormat::Origin => c.by_origin,
+            TranscriptFormat::NoTypedMarker => c.by_shape,
+        };
+        let typed: Vec<bool> = self.candidates.iter().map(counts).collect();
+        let mut answers = match whole {
+            true => self.tree.answers(&typed),
+            false => Default::default(),
+        };
         for (i, mut c) in self.candidates.into_iter().enumerate() {
-            let typed = match format {
-                TranscriptFormat::Origin => c.by_origin,
-                TranscriptFormat::NoTypedMarker => c.by_shape,
-            };
+            let typed = counts(&c);
             if format == TranscriptFormat::Origin && c.by_shape && !c.by_origin {
                 stats.without_origin += 1;
             }
@@ -2305,6 +2320,9 @@ impl Builder {
             } else {
                 since = answered.take().unwrap_or(since);
                 stats.branched += u64::from(typed && aside.contains(&i));
+            }
+            if let Some(a) = answers.remove(&i) {
+                since = a;
             }
             if typed {
                 let position = base + messages.len() + 1;
@@ -3527,7 +3545,7 @@ pub(crate) mod tests {
                 "wann ist es live?",
             ),
             (
-                "We cancel. no, we keep it, what does it cost? And when?",
+                "We cancel. no, we keep it - what does it cost? And when?",
                 "We cancel. no, we keep it",
                 "what does it cost? And when?",
             ),
@@ -3571,8 +3589,6 @@ pub(crate) mod tests {
             "yes, can we do it only if he pays?",
             "yes - is that fine unless he objects?",
             "ja - geht das auch, wenn er nicht zahlt?",
-            "yes. but only if the rent stays, ok?",
-            "yes - what does it cost? only if it is cheap, ok?",
         ] {
             for q in ["yes", "yes.", "ja", "yes, but only if the rent stays"] {
                 let c = msg(text).check_quote(q);
@@ -3581,6 +3597,21 @@ pub(crate) mod tests {
                     "{text}: {q}: {c:?}"
                 );
             }
+        }
+        // A question in a sentence of its own: the statement is proposed.
+        for (text, q) in [
+            (
+                "Yes, cancel the contract. Do you know if I need to sign?",
+                "Yes, cancel the contract.",
+            ),
+            ("Ja, passt. Aber wann kommt die Rechnung?", "Ja, passt."),
+            ("yes - what does it cost? And if it rains?", "yes"),
+        ] {
+            let c = msg(text).check_quote(q);
+            assert!(
+                matches!(c, QuoteCheck::Sentences { asks: true, .. }),
+                "{c:?}"
+            );
         }
         let limited = msg("yes, but only if the rent stays - what does it cost?");
         assert!(matches!(

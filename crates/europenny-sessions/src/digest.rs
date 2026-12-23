@@ -178,7 +178,9 @@ fn turn(
         pastes = shown;
         more += rest;
     }
-    let reply = m.reply.as_ref().map(|r| cut(r, 0, REPLY_CHARS).0);
+    // The answer to a message taken back repeats what it said.
+    let answer = m.reply.as_ref().filter(|_| !m.taken_back);
+    let reply = answer.map(|r| cut(r, 0, REPLY_CHARS).0);
     DigestTurn {
         position: m.position,
         time: m.time.clone(),
@@ -187,7 +189,7 @@ fn turn(
         more_chars: more,
         offset,
         reply,
-        reply_chars: m.reply_chars,
+        reply_chars: answer.map_or(0, |_| m.reply_chars),
         files: m.files.iter().take(TURN_FILES).cloned().collect(),
         files_more: m.files_more + m.files.len().saturating_sub(TURN_FILES),
         noted: m.position <= noted_up_to,

@@ -330,3 +330,200 @@ fn an_earlier_archive_learns_of_its_rewinds() {
     sweep(&w.data, NOW, false).unwrap();
     assert_eq!(w.raw(), raw);
 }
+
+fn queued(id: &str, up: &str, n: u32, words: &str) -> String {
+    let more = json!({"type": "attachment", "attachment": {"type": "queued_command",
+        "prompt": words, "commandMode": "prompt", "origin": {"kind": "human"}}});
+    row(id, up, n, more)
+}
+
+/// Two windows and one rewind: which branch it left nothing tells.
+#[test]
+fn a_rewind_takes_back_one_branch_only() {
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(typed("m4", "d1", 6, json!("Cash.")));
+    lines.push(rewound());
+    let (words, back, aside) = left(&lines);
+    assert_eq!((words.len(), back, aside), (4, 0, 2));
+    // Told by where the chat goes on: the rewind went back to a line of the
+    // second window.
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(done("d3", "m3", 5));
+    lines.push(typed("m4", "d3", 6, json!("Cash.")));
+    lines.push(typed("m5", "d3", 7, json!("Transfer.")));
+    lines.push(rewound());
+    let (words, back, aside) = left(&lines);
+    assert_eq!((back, aside), (1, 1));
+    assert_eq!(words, [BOAT, CAR, PRICE, "Transfer."]);
+    // One line of the branch, and beside it what an earlier rewind left.
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    lines.push(typed("m4", "d1", 6, json!("Cash.")));
+    lines.push(rewound());
+    assert_eq!(left(&lines), (vec![BOAT.into(), "Cash.".into()], 2, 0));
+}
+
+/// The client's line belongs to the message just typed: once the assistant
+/// answered, it is not that message's.
+#[test]
+fn a_late_line_of_the_client_takes_nothing_back() {
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(reply("a3", "m3", 6, "Fine."));
+    lines.push(reply("a4", "d2", 6, "And more."));
+    lines.push(rewound());
+    let (words, back, aside) = left(&lines);
+    assert_eq!((words.len(), back, aside), (3, 0, 1));
+}
+
+#[test]
+fn a_line_written_twice_is_taken_back_twice() {
+    for late in [false, true] {
+        let mut lines = chat();
+        let copy = lines[3].clone();
+        if !late {
+            lines.push(copy.clone());
+        }
+        lines.push(typed("m3", "d1", 5, json!(PRICE)));
+        lines.push(rewound());
+        if late {
+            lines.push(copy);
+        }
+        assert_eq!(left(&lines), (vec![BOAT.into(), PRICE.into()], 2, 0));
+    }
+}
+
+/// A line of the old branch that cannot be read: what stands behind it is
+/// kept, and counted.
+#[test]
+fn a_message_behind_an_unreadable_line_is_counted() {
+    let mut lines = chat();
+    lines[4] = "{broken".into();
+    lines.push(typed("m3", "d2", 5, json!(PRICE)));
+    lines.push(typed("m4", "d1", 6, json!("Cash.")));
+    lines.push(rewound());
+    let (words, back, aside) = left(&lines);
+    assert_eq!((words.len(), back, aside), (4, 0, 2));
+    // On the way to both: what stands before it is not on a side branch.
+    let mut lines = chat();
+    lines[1] = "{broken".into();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    assert_eq!(left(&lines), (vec![BOAT.into(), PRICE.into()], 1, 0));
+}
+
+/// What a message answers is what stands above it, not what another branch
+/// said in between.
+#[test]
+fn a_message_answers_its_own_branch() {
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    lines.push(reply("a3", "m3", 6, "Shall I cancel the lease?"));
+    lines.push(typed("m4", "d2", 7, json!("yes")));
+    let t = read(&lines);
+    let asked = |p: usize| t.message(p).unwrap().asked.clone().unwrap_or_default();
+    assert_eq!(asked(4), "Noted, for how much?");
+    assert_eq!(asked(3), "And the car?");
+    assert_eq!(asked(2), "And the car?");
+    // The lines of two windows, one after the other.
+    let mut lines = chat();
+    lines.extend([
+        typed("m3", "d1", 5, json!(PRICE)),
+        reply("a3", "m3", 6, "Cancel the lease?"),
+        reply("b2", "d2", 6, "To whom?"),
+        queued("q", "b2", 7, "To Mia."),
+    ]);
+    let t = read(&lines);
+    assert_eq!(
+        t.message(4).unwrap().asked.as_deref(),
+        Some("Noted, for how much?\nTo whom?")
+    );
+}
+
+/// Back on the old branch after a sweep took its words out: they are the
+/// person's again, in the archive too.
+#[test]
+fn going_back_to_the_old_branch_restores_its_words() {
+    let w = World::new();
+    let mut lines = chat();
+    w.put(&lines);
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    w.put(&lines);
+    assert_eq!(w.searched(), [BOAT, PRICE]);
+    let first = w.raw();
+    lines.push(typed("m4", "d2", 6, json!("Cash only.")));
+    let rep = w.put(&lines);
+    assert_eq!((rep.archive.messages, rep.archive.stretches), (1, 0));
+    assert_eq!(w.searched(), [BOAT, CAR, PRICE, "Cash only."]);
+    assert!(w.raw().starts_with(&first));
+    let a = read_archive(&w.data, ID).unwrap().unwrap();
+    assert_eq!(a.skipped, 0);
+    let kept = a.latest().unwrap().transcript(ID, None).messages;
+    assert_eq!(kept, read(&lines).messages);
+    // Once, and again after another rewind.
+    let raw = w.raw();
+    sweep(&w.data, NOW, false).unwrap();
+    assert_eq!(w.raw(), raw);
+    lines.push(typed("m5", "d1", 7, json!("Keep both.")));
+    lines.push(rewound());
+    w.put(&lines);
+    let left = read(&lines);
+    let left: Vec<String> = left.messages.iter().map(TypedMessage::own_text).collect();
+    let left: Vec<&String> = left.iter().filter(|x| !x.is_empty()).collect();
+    assert_eq!(w.searched().iter().collect::<Vec<_>>(), left);
+    // Archived first when it was taken back already.
+    let w = World::new();
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    w.put(&lines);
+    lines.push(typed("m4", "d2", 6, json!("Cash only.")));
+    w.put(&lines);
+    assert_eq!(w.searched(), [BOAT, CAR, PRICE, "Cash only."]);
+}
+
+/// The assistant's answer to a message taken back repeats what it said.
+#[test]
+fn the_digest_leaves_out_the_reply_to_a_message_taken_back() {
+    let w = World::new();
+    let mut lines = chat();
+    lines[4] = reply("a2", "m2", 4, "You sell the car, noted.");
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    lines.push(reply("a3", "m3", 6, "Fine."));
+    w.put(&lines);
+    let d = w.digest().render_text();
+    assert!(!d.contains("sell the car") && d.contains("Fine."), "{d}");
+}
+
+/// After the upgrade: how many chats wait for the second read is said, and
+/// a chat that was noted stays read.
+#[test]
+fn chats_that_wait_for_the_second_read_are_said() {
+    let w = World::new();
+    w.put(&chat());
+    w.note(&w.digest().stamp, 2, CAR).unwrap();
+    let waits = || {
+        let c = coverage(&w.data).unwrap();
+        let v = queue_view(&w.data).unwrap().coverage(1);
+        assert_eq!((c.unread, c.partly_read, v.unread), (0, 0, 0));
+        assert_eq!(c.lines(), v.lines());
+        c.lines().iter().any(|l| l.contains("1 earlier chats wait"))
+    };
+    assert!(!waits());
+    // Taken in by a digest first: not an earlier chat.
+    let raw = w.raw();
+    std::fs::write(archive_path(&w.data, ID), raw.replace(",\"work\":3", "")).unwrap();
+    assert!(!waits());
+    let old = raw.replace("\"work\":3", "\"work\":2");
+    std::fs::write(archive_path(&w.data, ID), old).unwrap();
+    assert!(waits());
+    let rep = sweep(&w.data, NOW, false).unwrap();
+    assert_eq!((rep.archive.reread, rep.unread), (1, 0));
+    assert!(!waits());
+}

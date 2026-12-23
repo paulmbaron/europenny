@@ -124,9 +124,8 @@ pub(crate) fn at_hand(e: &QueueEntry) -> bool {
 /// The most bytes of a `read` line without pointers.
 const LAST_LINE: u64 = 8 * 1024;
 
-/// True when the archive's last line says that the chat was read for all
-/// this version keeps of it. Reads the end of the file only.
-fn marked(data: &Path, session: &str) -> bool {
+/// The end of an archive's file; empty when it cannot be read.
+fn end_of(data: &Path, session: &str) -> Vec<u8> {
     let end = || -> std::io::Result<Vec<u8>> {
         let mut f = std::fs::File::open(archive_path(data, session))?;
         let len = f.metadata()?.len();
@@ -135,12 +134,43 @@ fn marked(data: &Path, session: &str) -> bool {
         f.take(LAST_LINE).read_to_end(&mut v)?;
         Ok(v)
     };
-    let end = end().unwrap_or_default();
+    end().unwrap_or_default()
+}
+
+/// True when the archive's last line says that the chat was read for all
+/// this version keeps of it. Reads the end of the file only.
+fn marked(data: &Path, session: &str) -> bool {
+    let end = end_of(data, session);
     let line = end.trim_ascii_end().rsplit(|b| *b == b'\n').next();
     matches!(
         line.map(serde_json::from_slice::<ArchiveLine>),
         Some(Ok(ArchiveLine::Read { work: Some(w), .. })) if w >= POINTER_VERSION
     )
+}
+
+/// How many earlier chats wait to be read again for what a rewind took back
+/// in them: until then such words are still found. Codex chats need no second
+/// read for it. A chat only a digest took in has no mark that says which
+/// version did: it is not counted, and the next sweep reads it. Reads the end of each archive only.
+pub(crate) fn waiting(data: &Path, cfg: &SessionsConfig, entries: &[QueueEntry]) -> usize {
+    let older = |session: &str| {
+        let end = end_of(data, session);
+        let lines = end.split(|b| *b == b'\n').filter_map(|l| {
+            match serde_json::from_slice::<ArchiveLine>(l) {
+                Ok(ArchiveLine::Read { work, .. }) => work,
+                _ => None,
+            }
+        });
+        lines.max().is_some_and(|w| w < POINTER_VERSION)
+    };
+    let waits = |e: &&QueueEntry| {
+        Client::of(&e.transcript) == Client::ClaudeCode
+            && archiving(cfg, e)
+            && may_reread(e)
+            && older(&e.session_id)
+            && at_hand(e)
+    };
+    entries.iter().filter(waits).count()
 }
 
 /// What the turns of `t` worked on beyond what the archived `messages` say:
