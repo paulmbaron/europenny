@@ -450,7 +450,7 @@ const DONE: &str = "the paper marks that deadline as done already, so nothing is
 /// Refused, with the open ones that come closest, when it names none or
 /// several. Deadlines marked done may be what is meant: words that are
 /// exactly those of a row name no other row, and without words a done row
-/// refuses the open one unless both say the same (the rent of last month).
+/// refuses the open one: "paid" may mean the rent of last month.
 /// A pure decision on the strings.
 pub fn named_deadline(stated: &[StatedDeadline], given: &str) -> Result<DeadlineRef, String> {
     let given = given.trim();
@@ -517,18 +517,11 @@ pub fn named_deadline(stated: &[StatedDeadline], given: &str) -> Result<Deadline
     };
     let hit = if text.is_empty() {
         let open = having(&|o| !o.done);
-        if let [one] = open.as_slice() {
-            let other = |o: &&StatedDeadline| {
-                let day = DeadlineRef {
-                    date: one.at.date,
-                    ..o.at.clone()
-                };
-                o.done && !one.at.says(&day)
-            };
-            if fit.iter().any(other) {
-                let why = "the paper has others there marked done, which may be the one meant: add the date and words";
-                return Err(refuse(why, &on));
-            }
+        // One alike in date too has its own refusal.
+        let other = |one: &StatedDeadline| fit.iter().any(|o| o.done && !one.at.says(&o.at));
+        if open.len() == 1 && other(open[0]) {
+            let why = "the paper has others there marked done, which may be the one meant: add the date and words";
+            return Err(refuse(why, &on));
         }
         if open.is_empty() { fit.clone() } else { open }
     } else {
@@ -1161,13 +1154,18 @@ mod tests {
                 .contains("done already")
         );
         assert!(name(&bill, " | 2027-03-20").unwrap().contains("object"));
-        // The same thing every month: the open one is meant.
+        // The same thing every month: which one is for the caller to say.
         let months = of(&[
             ("2027-01-01", "Rent due", true),
             ("2027-02-01", "Rent due", true),
             (day, "Rent due", false),
         ]);
-        assert!(name(&months, "").unwrap().contains(day));
+        let no = name(&months, "").unwrap_err();
+        assert!(no.contains("marked done") && no.contains(day), "{no}");
+        let next = name(&months, &format!(" | {day}")).unwrap();
+        assert!(next.contains(day));
+        let last = name(&months, " | 2027-02-01").unwrap_err();
+        assert!(last.contains("done already"), "{last}");
         // A whole reference whose row is gone is not a word of another one.
         let left = of(&[(day, "Garage rent due", false)]);
         assert!(name(&left, &format!(" | {day} | Rent due | {labels}")).is_err());
