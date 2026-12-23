@@ -48,13 +48,13 @@ enum Shape {
     Events,
 }
 
-/// A user message.
+/// A turn that counts when turns are taken back.
 #[derive(Debug, Default)]
-struct User {
-    /// Which message it became, when it is one of the person's.
-    candidate: Option<usize>,
-    /// The assistant's text it may answer: once it is taken back, what the
-    /// next one answers.
+struct UserTurn {
+    /// The messages of it that are the person's.
+    messages: Vec<usize>,
+    /// The assistant's text its first message may answer: once the turn is
+    /// taken back, what the next message answers.
     asked: AssistantText,
 }
 
@@ -69,13 +69,13 @@ pub(super) struct State {
     forked: bool,
     /// The folder of the turn.
     cwd: Option<String>,
-    /// Each user message so far. What the person takes back is counted in
-    /// these.
-    users: Vec<User>,
+    /// The turns so far that count when some are taken back.
+    turns: Vec<UserTurn>,
+    /// Whether the last of `turns` is the turn being read; `None` before
+    /// the first line that starts a turn (older files have none).
+    counted: Option<bool>,
     /// Turns were taken back.
     pub(super) set_back: bool,
-    /// How many user messages of those lie before the part read.
-    pub(super) taken_back_before: usize,
     /// Why the whole thread is not the person's chat.
     pub(super) not_the_persons: Option<String>,
 }
@@ -333,6 +333,9 @@ pub(super) fn line(b: &mut Builder, bytes: &[u8]) {
     };
     if !read {
         b.any_parsed = true;
+        if kind.starts_with("inter_agent_communication") && b.codex.counted == Some(false) {
+            count_turn(b);
+        }
         *b.unknown_types.entry(kind.to_string()).or_default() += 1;
         if kind != "response_item" && !KNOWN_LINES.contains(&kind) {
             b.stats.unknown_kind += 1;
@@ -443,6 +446,7 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
         // Items name their thread, so a copied one is told by that.
         b.codex.copied = copied(b, p, at);
         b.codex.turn = started_by(p);
+        b.codex.counted = Some(false);
         return;
     }
     if kind == "thread_rolled_back" {
@@ -554,27 +558,57 @@ fn finished(b: &mut Builder, item: &Value, at: Option<&str>, copied: bool) {
     }
 }
 
-/// The person took back the last `n` turns: the words typed in them stay in
-/// the file and are no longer theirs. The messages keep their positions
-/// without words, and the next one answers what the first of them did. Of a
-/// file read from its middle only what was read; the rest is counted.
+/// A message arrived that makes its turn count when turns are taken back:
+/// the turn being read, once. Without lines that start turns every message
+/// is one of its own.
+///
+/// The rule is Codex's, from its public source (commit above). Reading a
+/// thread again it skips, per turn taken back, the last stretch from one
+/// `task_started` to the next that holds a user message, whoever sent it, or
+/// another agent's (`core/src/session/rollout_reconstruction.rs`). A turn
+/// without one, a compaction for example, does not count there; the view of
+/// the thread counts it (`app-server-protocol/src/protocol/
+/// thread_history.rs`). Where the two differ, the rule that takes back more
+/// is followed: words wrongly kept as the person's are worse than words to
+/// be said again. Both the view and the model's history
+/// (`core/src/context_manager/history.rs`) count every message of a file
+/// without turn starts.
+fn count_turn(b: &mut Builder) {
+    if b.codex.counted == Some(true) {
+        return;
+    }
+    if b.codex.counted.is_some() {
+        b.codex.counted = Some(true);
+    }
+    b.codex.turns.push(UserTurn {
+        messages: Vec::new(),
+        asked: b.pending_text.clone(),
+    });
+}
+
+/// The person took back the last `n` turns ([`count_turn`]): the words typed
+/// in them stay in the file and are no longer theirs. The messages keep their
+/// positions without words, and the next one answers what the first of them
+/// did. Only a read from the start of the file knows all the turns.
 fn taken_back(b: &mut Builder, n: usize) {
     if n == 0 {
         return;
     }
     b.codex.set_back = true;
-    for i in 0..n {
-        let Some(u) = b.codex.users.pop() else {
-            let before = &mut b.codex.taken_back_before;
-            *before = before.saturating_add(n - i);
-            b.pending_text = AssistantText::default();
+    if b.codex.counted.is_some() {
+        b.codex.counted = Some(false);
+    }
+    for _ in 0..n {
+        let Some(turn) = b.codex.turns.pop() else {
             break;
         };
-        b.pending_text = u.asked;
-        if let Some(c) = u.candidate.and_then(|i| b.candidates.get_mut(i)) {
-            b.stats.taken_back += 1;
-            c.taken_back = true;
-            without_words(&mut c.segments);
+        b.pending_text = turn.asked;
+        for i in turn.messages {
+            if let Some(c) = b.candidates.get_mut(i) {
+                b.stats.taken_back += 1;
+                c.taken_back = true;
+                without_words(&mut c.segments);
+            }
         }
     }
 }
@@ -590,10 +624,10 @@ fn typed(
     b.stats.user_lines += 1;
     b.any_user = true;
     b.any_origin = true;
-    b.codex.users.push(User {
-        candidate: None,
-        asked: b.pending_text.clone(),
-    });
+    // The other shape names a message that was counted already.
+    if b.codex.shape.is_none_or(|s| s == shape) {
+        count_turn(b);
+    }
     if copied {
         b.stats.foreign_session += 1;
         return;
@@ -613,8 +647,9 @@ fn typed(
     let time = b.time(at);
     // Codex marks no paste.
     b.candidate(words, Vec::new(), time, true, false, false);
-    if let Some(u) = b.codex.users.last_mut() {
-        u.candidate = b.candidates.len().checked_sub(1);
+    let i = b.candidates.len().checked_sub(1);
+    if let Some(t) = b.codex.turns.last_mut() {
+        t.messages.extend(i);
     }
     let cwd = b.codex.cwd.clone();
     here(b, at, cwd);
@@ -773,7 +808,7 @@ pub(crate) mod tests {
         )
     }
 
-    fn started(at: &str, more: Value) -> String {
+    pub(crate) fn started(at: &str, more: Value) -> String {
         let mut p = json!({"type": "task_started", "turn_id": "t"});
         if let (Some(p), Some(m)) = (p.as_object_mut(), more.as_object()) {
             p.extend(m.clone());

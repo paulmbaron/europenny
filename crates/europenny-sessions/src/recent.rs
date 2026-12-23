@@ -58,11 +58,34 @@ pub(crate) struct LiveChat {
     /// What the files looked like when it was read.
     key: (String, Option<SystemTime>, Option<u64>),
     turns: Arc<Vec<ChatMessage>>,
-    /// The archived messages after this position were taken back since.
-    back_from: Option<usize>,
+    /// What was taken back since the archive took the chat in.
+    back: Back,
     /// Something between the archive and now was not read.
     partly: bool,
     failed: bool,
+}
+
+/// Which archived messages of a chat the person took back since.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) enum Back {
+    #[default]
+    None,
+    /// These positions, or in an earlier text the messages of these times.
+    Some(HashSet<usize>, HashSet<String>),
+    /// Some, and the transcript could not be read whole to tell which.
+    Unknown,
+}
+
+impl Back {
+    fn has(&self, m: &ChatMessage) -> bool {
+        match self {
+            Back::None => false,
+            Back::Some(at, times) => {
+                at.contains(&m.position) || m.time.as_ref().is_some_and(|t| times.contains(t))
+            }
+            Back::Unknown => true,
+        }
+    }
 }
 
 /// The turns of the chats, and what is not among them.
@@ -233,13 +256,13 @@ fn read_live(
     end: Option<&ArchiveEnd>,
     budget: u64,
     deadline: Instant,
-) -> Result<(Vec<ChatMessage>, Option<usize>, bool, u64), TranscriptError> {
+) -> Result<(Vec<ChatMessage>, Back, bool, u64), TranscriptError> {
     let path = Path::new(&e.transcript);
     // From where the archive ends; a shorter file was rewritten.
     let end = end.filter(|x| x.reach <= size);
     let from = end.map_or(0, |x| x.reach);
-    let start = from.max(size.saturating_sub(budget.min(LIVE_CHAT_BYTES)));
-    let last = end.and_then(|x| x.last.as_ref());
+    let mut start = from.max(size.saturating_sub(budget.min(LIVE_CHAT_BYTES)));
+    let mut last = end.and_then(|x| x.last.as_ref());
     let known = (
         end.map_or(TranscriptFormat::Origin, |x| x.format),
         last.map_or(0, |m| m.position),
@@ -250,24 +273,47 @@ fn read_live(
         // Only a subagent wrote since.
         Transcript::empty(known.0)
     };
-    let mut partly = start > from || Instant::now() >= deadline;
+    // Which turns were taken back only the whole text tells, by the same
+    // count as the archive's: read from its start when the bound allows.
+    let mut unknown = false;
+    if t.set_back && start > 0 {
+        let whole = (size <= budget.min(LIVE_CHAT_BYTES))
+            .then(|| read_tail(path, 0, size, &e.session_id, known, deadline).ok())
+            .flatten();
+        match whole {
+            Some(w) => (t, start, last) = (w, 0, None),
+            None => unknown = true,
+        }
+    }
+    let late = Instant::now() >= deadline;
+    unknown |= t.set_back && late;
+    let mut partly = start > from || late || unknown;
     if start > from {
         // How many were typed in the part not read is not known.
         for m in &mut t.messages {
             m.position = 0;
         }
     }
-    // Turns taken back that were archived already. Which they were only the
-    // whole text tells: here as many of the last typed ones, never fewer.
-    let back_from = last
-        .filter(|_| t.taken_back_before > 0)
-        .map(|m| m.position.saturating_sub(t.taken_back_before));
+    let back = if unknown {
+        for m in &mut t.messages {
+            m.take_back();
+        }
+        Back::Unknown
+    } else if t.set_back {
+        let taken = || t.messages.iter().filter(|m| m.taken_back);
+        Back::Some(
+            taken().map(|m| m.position).collect(),
+            taken().filter_map(|m| m.time.clone()).collect(),
+        )
+    } else {
+        Back::None
+    };
     // The turn the read began in: the last archived message's, or one
     // whose words were not read.
     let before = std::mem::take(&mut t.before_first);
     if let Some(m) = last.filter(|_| start == from) {
         let mut m = m.clone();
-        if back_from.is_some() {
+        if unknown {
             m.take_back();
         }
         m.touch(before);
@@ -294,7 +340,7 @@ fn read_live(
         .into_iter()
         .map(|m| ChatMessage::of(&e.session_id, m))
         .collect();
-    Ok((turns, back_from, partly, read + agents))
+    Ok((turns, back, partly, read + agents))
 }
 
 /// The turns of every chat: the archive read through `cache` (at most
@@ -350,7 +396,7 @@ pub(crate) fn chat_work_within(
     }
     due.sort_by(|a, b| b.0.cmp(&a.0));
     let mut left = bytes;
-    let mut live: HashMap<&str, (Arc<Vec<ChatMessage>>, Option<usize>)> = HashMap::new();
+    let mut live: HashMap<&str, (Arc<Vec<ChatMessage>>, Back)> = HashMap::new();
     for (_, e, st, agent) in due {
         let id = e.session_id.as_str();
         let end = archived.get(id).and_then(|c| c.end.as_ref());
@@ -371,12 +417,12 @@ pub(crate) fn chat_work_within(
                     read_live(e, cfg, st.size, end, left, deadline)
                 };
                 let c = match read {
-                    Ok((turns, back_from, partly, n)) => {
+                    Ok((turns, back, partly, n)) => {
                         left = left.saturating_sub(n);
                         LiveChat {
                             key,
                             turns: Arc::new(turns),
-                            back_from,
+                            back,
                             partly,
                             failed: false,
                         }
@@ -384,7 +430,7 @@ pub(crate) fn chat_work_within(
                     Err(_) => LiveChat {
                         key,
                         turns: Arc::default(),
-                        back_from: None,
+                        back: Back::None,
                         partly: false,
                         failed: true,
                     },
@@ -398,7 +444,7 @@ pub(crate) fn chat_work_within(
         };
         out.partly += usize::from(chat.partly);
         out.unreadable += usize::from(chat.failed);
-        live.insert(id, (chat.turns, chat.back_from));
+        live.insert(id, (chat.turns, chat.back));
     }
     // A turn read now replaces the archive's line of it.
     for c in &archive.chats {
@@ -413,9 +459,9 @@ pub(crate) fn chat_work_within(
                 .as_deref()
                 .is_none_or(|t| !now.contains(&(t, m.text.as_str())))
         };
-        let back_from = live.get(c.session.as_str()).and_then(|(_, b)| *b);
+        let back = live.get(c.session.as_str()).map(|(_, b)| b);
         let archived = c.messages.iter().cloned().map(|mut m| {
-            if back_from.is_some_and(|b| m.position > b) {
+            if back.is_some_and(|b| b.has(&m)) {
                 m.take_back();
             }
             m

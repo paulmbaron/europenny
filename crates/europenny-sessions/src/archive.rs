@@ -318,7 +318,7 @@ impl Stretch {
             stats_before: None,
             sources: Default::default(),
             prior: Vec::new(),
-            taken_back_before: 0,
+            set_back: false,
             before_first: Default::default(),
             agents_unread: 0,
             agents_read: false,
