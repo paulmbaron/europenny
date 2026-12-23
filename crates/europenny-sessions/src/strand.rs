@@ -80,6 +80,9 @@ pub struct Strand {
     /// The day they said so.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_on: Option<String>,
+    /// What is open is the word of an unattended run: no attended line says.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 pub(crate) fn day(t: &str) -> &str {
@@ -120,6 +123,7 @@ impl Strand {
             session: String::new(),
             ended: None,
             ended_on: None,
+            unattended: false,
         }
     }
 
@@ -146,7 +150,7 @@ impl Strand {
     /// Too long untouched to be shown as more than a count; not when it is
     /// meant for someone or has a day that binds.
     pub fn faded(&self, today: NaiveDate) -> bool {
-        self.due_is.is_proposed() && self.to.is_none() && self.untouched(today) > FADED_DAYS
+        !self.is_promise() && self.untouched(today) > FADED_DAYS
     }
 
     /// The bracket behind its text: ` [due 2027-01-15, for J. Doe, waits for
@@ -167,6 +171,18 @@ impl Strand {
         }
     }
 
+    fn mark(&self) -> &'static str {
+        match self.unattended {
+            true => " (noted by an unattended run)",
+            false => "",
+        }
+    }
+
+    /// Whether someone counts on it: a day that binds, or a person it is for.
+    fn is_promise(&self) -> bool {
+        self.due_is.is_firm() || self.to.is_some()
+    }
+
     /// What is open, with the day it was stated, the day of a later line and
     /// the bracket.
     pub fn line(&self) -> String {
@@ -177,9 +193,10 @@ impl Strand {
             format!(" (last line {})", day(&self.last))
         };
         format!(
-            "{}, {since}: {}{}{later}",
+            "{}, {since}: {}{}{}{later}",
             self.name,
             europenny_facts::one_line(self.open.as_deref().unwrap_or("not stated")),
+            self.mark(),
             self.tag()
         )
     }
@@ -237,7 +254,9 @@ impl Strand {
 /// Every strand of every project in `notes`, live and ended, by project and
 /// name. The order in which the notes were written does not matter: a line
 /// counts from when its chat said it; at one time the chats go by their id, and
-/// the lines of one chat by message, then as its file has them.
+/// the lines of one chat by message, then as its file has them. A line of an
+/// unattended run is a hint: it says what is open where no attended line does,
+/// and changes nothing else.
 pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Strand> {
     strands_without(notes, &TakenBack::new())
 }
@@ -257,7 +276,7 @@ pub(crate) fn strands_without<'a>(
     notes: impl IntoIterator<Item = &'a SessionNote>,
     gone: &TakenBack,
 ) -> Vec<Strand> {
-    let mut lines: Vec<(&SessionNote, &NoteLog, &str, &str)> = notes
+    let mut lines: Vec<Line> = notes
         .into_iter()
         .flat_map(|n| n.log.iter().map(move |l| (n, l)))
         .filter_map(|(n, l)| {
@@ -271,11 +290,34 @@ pub(crate) fn strands_without<'a>(
     lines.sort_by(|(a, x, ..), (b, y, ..)| {
         (said_at(a, x), &a.session, x.position).cmp(&(said_at(b, y), &b.session, y.position))
     });
+    let mut out = fold(lines.iter().filter(|x| !x.1.unattended));
+    for hint in fold(lines.iter().filter(|x| x.1.unattended)) {
+        let unattended = true;
+        match out
+            .iter_mut()
+            .find(|s| s.project == hint.project && s.name == hint.name)
+        {
+            None => out.push(Strand { unattended, ..hint }),
+            Some(s) if s.open.is_none() && hint.open.is_some() => {
+                (s.open, s.open_since, s.unattended) = (hint.open, hint.open_since, unattended);
+            }
+            Some(_) => {}
+        }
+    }
+    out.sort_by(|a, b| (&a.project, &a.name).cmp(&(&b.project, &b.name)));
+    out
+}
+
+/// A strand's line with its note, project and name.
+type Line<'a> = (&'a SessionNote, &'a NoteLog, &'a str, &'a str);
+
+/// The strands the ordered `lines` leave.
+fn fold<'a>(lines: impl Iterator<Item = &'a Line<'a>>) -> Vec<Strand> {
     let mut out: Vec<Strand> = Vec::new();
     for (n, l, project, name) in lines {
         let i = match out
             .iter()
-            .position(|s| s.project == project && s.name == name)
+            .position(|s| s.project == *project && s.name == *name)
         {
             Some(i) => i,
             None => {
@@ -285,7 +327,6 @@ pub(crate) fn strands_without<'a>(
         };
         out[i].take(l, said_at(n, l), &n.session);
     }
-    out.sort_by(|a, b| (&a.project, &a.name).cmp(&(&b.project, &b.name)));
     out
 }
 
@@ -369,6 +410,8 @@ pub(crate) fn told(
         };
         let older = if counts {
             ""
+        } else if by == By::Unattended {
+            "; this line is a hint: an unattended run changes nothing on a strand the person's chats noted"
         } else {
             "; this note's line is older than the newest one, which counts"
         };
@@ -391,6 +434,22 @@ pub(crate) fn told(
                 lost.join(", ")
             ),
         };
+        // An end is kept also before its opening: the queue gives the newest
+        // chat first. The name may be wrong as well.
+        let unopened = match was {
+            None if !now.is_live() && now.open.is_none() => {
+                let of = |s: &&Strand| s.project == project && s.is_live();
+                let live: Vec<&str> = after.iter().filter(of).map(|s| s.name.as_str()).collect();
+                let live = match live.is_empty() {
+                    true => "none".to_string(),
+                    false => live.join(", "),
+                };
+                format!(
+                    "; warning: no line opened it so far; live in {project}: {live}. If it is one of these, end that one"
+                )
+            }
+            _ => String::new(),
+        };
         // The words beside the day, so that a wrong reading is seen.
         let binds = noted
             .iter()
@@ -412,7 +471,7 @@ pub(crate) fn told(
         out.push((
             project,
             name,
-            format!("strand {project} / {state}{older}{lost}{silent}{rests}"),
+            format!("strand {project} / {state}{older}{lost}{unopened}{silent}{rests}"),
         ));
     }
     let mut out: Vec<String> = out.into_iter().map(|(_, _, line)| line).collect();
@@ -493,16 +552,14 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
     p
 }
 
-/// Why the typed message `position` cannot carry a line that ends a strand
-/// (`ended`) or any other: `m` is that message of the part read, `after` the
-/// last one the earlier notes cover. An end needs a message of this note; a
-/// run of the full profile may give any other line an earlier one. The
-/// time of the message when it can. A pure decision.
+/// Why the typed message `position` cannot carry a strand's line: `m` is that
+/// message of the part read, `after` the last one the earlier notes cover; a
+/// run of the full profile may give a line for an earlier one, which counts
+/// as old as it is. The time of the message when it can. A pure decision.
 pub(crate) fn line_time(
     m: Option<&crate::transcript::TypedMessage>,
     position: usize,
     after: usize,
-    ended: bool,
     by: By,
 ) -> Result<String, String> {
     let m = m.ok_or_else(|| {
@@ -513,14 +570,9 @@ pub(crate) fn line_time(
             "message {position} was taken back by the person: nothing rests on it"
         ));
     }
-    if position <= after && (ended || by == By::Unattended) {
+    if position <= after && by == By::Unattended {
         return Err(format!(
-            "message {position} was noted before (up to message {after}): {}",
-            if ended {
-                "an end rests on a message this note covers"
-            } else {
-                "a line rests on a message after it"
-            }
+            "message {position} was noted before (up to message {after}): a line rests on a message after it"
         ));
     }
     m.time.clone().ok_or_else(|| {
@@ -555,8 +607,9 @@ pub(crate) fn left_out(
     })
 }
 
-/// Whether a line of `notes` opens the strand `name` of `area` at the very
-/// time `at`: words of that time cannot be told to end it. A pure decision.
+/// Whether an attended line of `notes` opens the strand `name` of `area` at
+/// the very time `at`: words of that time cannot be told to end it. A pure
+/// decision.
 pub(crate) fn opened_at<'a>(
     notes: impl IntoIterator<Item = &'a SessionNote>,
     gone: &TakenBack,
@@ -569,6 +622,7 @@ pub(crate) fn opened_at<'a>(
                 && l.strand.as_deref() == Some(name)
                 && l.at.as_deref() == Some(at)
                 && opens(l)
+                && !l.unattended
                 && !is_gone(gone, n, l)
         })
     })
@@ -593,23 +647,16 @@ pub(crate) fn part_word(quote: &str) -> Option<&'static str> {
     WORDS.into_iter().chain(PAIRS).find(found)
 }
 
-/// What an unattended run may not say on a strand that has ended, is meant
-/// for someone or has a day that binds: the fields of the line to leave
-/// out. A pure decision.
-pub(crate) fn unattended_problem(s: &Strand, l: &crate::note::LogDraft) -> Option<String> {
-    let why = match (&s.ended_on, &s.to, &s.due) {
-        (Some(on), ..) => format!("it has ended ({on})"),
-        (_, Some(to), _) => format!("it is meant for {to}"),
-        (_, _, Some(due)) if s.due_is.is_firm() => format!("its day {due} binds"),
-        _ => return None,
-    };
+/// What an unattended run may not give a strand: the fields to leave out. A
+/// pure decision.
+pub(crate) fn unattended_problem(l: &crate::note::LogDraft) -> Option<String> {
     let given: Vec<&str> = [
-        ("open", l.open.is_some()),
         ("waits_for", l.waits_for.is_some()),
         ("due", l.due.is_some()),
         ("due_is", l.due_is.is_firm()),
         ("source", l.source.is_some()),
         ("to", l.to.is_some()),
+        ("ended", l.ended.is_some()),
         ("quote", l.quote.is_some()),
     ]
     .into_iter()
@@ -617,7 +664,7 @@ pub(crate) fn unattended_problem(s: &Strand, l: &crate::note::LogDraft) -> Optio
     .collect();
     (!given.is_empty()).then(|| {
         format!(
-            "an unattended run says only what was done on this strand, because {why}: leave out {}, and put it into done if it matters",
+            "an unattended run gives a strand only position, done and open: leave out {}; a day, a name or an end goes as words into open",
             given.join(", ")
         )
     })
@@ -640,21 +687,7 @@ pub(crate) fn note_problems(before: &[Strand], logs: &[crate::note::LogDraft]) -
         if let Some(e) = name_problem(&known, project, name) {
             out.push(format!("{at}: {e}"));
         } else if find(&known, project, name).is_none() {
-            let same = |x: &&crate::note::LogDraft| x.area == l.area && x.strand == l.strand;
-            if l.ended == Some(true) {
-                if !logs.iter().filter(same).any(|x| x.open.is_some()) {
-                    // Those there, and the ones this note opens before it.
-                    let live: Vec<&str> = known
-                        .iter()
-                        .filter(|s| s.project == project && s.is_live())
-                        .map(|s| s.name.as_str())
-                        .collect();
-                    out.push(format!(
-                        "{at}: {project} has no strand `{name}` to end; open there: {}. Use the name that is meant, or leave the line out",
-                        if live.is_empty() { "none".to_string() } else { live.join(", ") }
-                    ));
-                }
-            } else if l.open.is_none() {
+            if l.open.is_none() && l.ended != Some(true) {
                 out.push(format!("{at}: a new strand says in open what is open"));
             }
             known.push(Strand::new(project, name));
@@ -771,16 +804,17 @@ impl NowLine {
             )),
             _ => turn.push(format!("{n} {days}")),
         }
-        if self.why == Matters::Yours
+        if matches!(self.why, Matters::Yours | Matters::Chase)
             && let Some(d) = s.due.as_ref().filter(|_| s.due_is.is_firm())
         {
             turn.push(format!("due {d}"));
         }
         format!(
-            "{why}  {} / {}: {}{}{}",
+            "{why}  {} / {}: {}{}{}{}",
             s.project,
             s.name,
             crate::project::cut(s.open.as_deref().unwrap_or("not stated"), NOW_CHARS),
+            s.mark(),
             s.to.as_ref()
                 .map_or(String::new(), |t| format!(", for {t}")),
             if turn.is_empty() {
@@ -804,7 +838,8 @@ pub struct Now {
 }
 
 /// The view over the live strands of `projects` on `today`: in the fixed
-/// order of [`Matters`], within a kind the longest first; at most
+/// order of [`Matters`], but a promise before what is only the person's turn,
+/// within a kind the longest first; at most
 /// [`NOW_LINES`] and [`NOW_PER_PROJECT`] a project, what is overdue always.
 /// `None` without a live strand. A pure decision: nothing is weighed, and
 /// nothing is closed.
@@ -841,7 +876,8 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
             Matters::Due | Matters::Later => l.days,
             _ => -l.days,
         };
-        (l.why, first)
+        let promise = l.why <= Matters::Awaited || l.strand.is_promise();
+        (l.why > Matters::Chase, !promise, l.why, first)
     });
     let mut shown: Vec<NowLine> = Vec::new();
     let mut not_shown: Vec<(Matters, usize)> = Vec::new();
@@ -852,12 +888,13 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
         let room = shown.len() < NOW_LINES && of_project.count() < NOW_PER_PROJECT;
         if l.why == Matters::Overdue || (l.why <= Matters::Chase && room) {
             shown.push(l);
-        } else if let Some(n) = not_shown.last_mut().filter(|n| n.0 == l.why) {
+        } else if let Some(n) = not_shown.iter_mut().find(|n| n.0 == l.why) {
             n.1 += 1;
         } else {
             not_shown.push((l.why, 1));
         }
     }
+    not_shown.sort();
     Some(Now {
         live,
         lines: shown,

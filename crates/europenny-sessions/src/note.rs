@@ -713,10 +713,14 @@ pub fn log_lines(data: &Path) -> Result<(Vec<LogLine>, usize), SessionError> {
             .iter()
             .find(|s| s.project == project && Some(&s.name) == l.strand.as_ref())?;
         let day = crate::strand::day(&s.last);
-        Some(match (&s.ended_on, s.last == at) {
+        let state = match (&s.ended_on, s.last == at) {
             (Some(on), _) => format!("ended {on}"),
             (None, true) => "open".to_string(),
             (None, false) => format!("open, newest line {day}"),
+        };
+        Some(match l.unattended {
+            true => format!("{state}; line of an unattended run"),
+            false => state,
         })
     };
     let lines = notes.iter().flat_map(|n| {
@@ -1629,21 +1633,10 @@ pub fn note_session(
             "reread: true replaces the session's note and may mark records: only a run of the full profile sends it".into(),
         );
     }
-    if by == By::Unattended && d.log.iter().any(|l| l.ended.is_some()) {
-        problems.push(
-            "only the person ends a strand or takes an end back, in a run of the full profile: say in done what the chat holds and leave ended out".into(),
-        );
-    }
-    let clears = |l: &LogDraft| {
-        let given = [&l.waits_for, &l.due, &l.to];
-        given
-            .iter()
-            .any(|v| v.as_ref().is_some_and(|v| v.trim().is_empty()))
-    };
-    if by == By::Unattended && d.log.iter().any(clears) {
-        problems.push(
-            "an empty waits_for, due or to takes back what is on record: only a run of the full profile does; leave it out and it stands".into(),
-        );
+    if by == By::Unattended {
+        for (i, l) in d.log.iter().enumerate() {
+            problems.extend(unattended_problem(l).map(|e| format!("log {}: {e}", i + 1)));
+        }
     }
     if !problems.is_empty() {
         problems.push(GUIDE_HINT.to_string());
@@ -2213,7 +2206,7 @@ pub fn note_session(
         };
         let at = format!("log {} ({name})", i + 1);
         let m = t.message(pos).filter(|m| m.end <= bound);
-        match line_time(m, pos, after, l.ended == Some(true), by) {
+        match line_time(m, pos, after, by) {
             Ok(time) => {
                 times.insert(i, time);
             }
@@ -2275,15 +2268,20 @@ pub fn note_session(
                 "{at}: what is open was stated at the same message; {END_AND_OPEN}"
             ));
         }
-        let known = strands_before.iter().find(|s| {
-            Some(s.project.as_str()) == l.area.strip_prefix(PROJECT_AREA_PREFIX) && s.name == *name
-        });
-        if let Some(s) = known.filter(|_| by == By::Unattended) {
-            problems.extend(unattended_problem(s, l).map(|e| format!("{at}: {e}")));
-        }
     }
     problems.extend(crate::strand::note_problems(&strands_before, &logs));
-    if already && adding.is_empty() {
+    // What a night run read an attended note may still end or date: a line on
+    // a message without an attended one is new.
+    let stored = |l: &LogDraft| {
+        let mut all = earlier_blocks.iter().flat_map(|b| &b.log);
+        all.any(|x| {
+            !x.unattended
+                && (&x.area, &x.strand, x.position, x.ended)
+                    == (&l.area, &l.strand, l.position, l.ended)
+        })
+    };
+    let more = logs.iter().any(|l| l.strand.is_some() && !stored(l));
+    if already && adding.is_empty() && !(more && by == By::Full) {
         problems.push(format!(
             "this part of the transcript is noted already (up to message {}, stamp {stamp}): nothing new to note. Read session_digest again when the session has gone on",
             entry.read_position.unwrap_or(0)
@@ -2495,6 +2493,7 @@ pub fn note_session(
                 .map(|q| europenny_facts::one_line(q.trim())),
             position: x.position,
             at: x.strand.as_ref().and_then(|_| times.get(&i).cloned()),
+            unattended: by == By::Unattended && x.strand.is_some(),
         })
         .collect();
     let noted_lines = log.clone();

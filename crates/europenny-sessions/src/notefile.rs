@@ -116,6 +116,9 @@ pub struct NoteLog {
     /// Written by the tool on a strand's line: the time of that message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
+    /// Written by the tool on a strand's line: an unattended run noted it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 const HEADER: [&str; 13] = [
@@ -147,7 +150,7 @@ const RESOLUTION: [&str; 12] = [
     "unit",
     "proposal_reason",
 ];
-const LOG: [&str; 14] = [
+const LOG: [&str; 15] = [
     "area",
     "done",
     "open",
@@ -162,6 +165,7 @@ const LOG: [&str; 14] = [
     "quote",
     "position",
     "at",
+    "unattended",
 ];
 
 fn fields(s: &mut String, v: &impl Serialize, order: &[&str]) {
@@ -405,7 +409,10 @@ pub fn render_area_log(area: &str, notes: &[SessionNote], unreadable: usize) -> 
             let strand = l
                 .strand
                 .as_ref()
-                .map_or(String::new(), |x| format!(" ({x})"));
+                .map_or(String::new(), |x| match l.unattended {
+                    true => format!(" ({x}, unattended run)"),
+                    false => format!(" ({x})"),
+                });
             let _ = writeln!(s, "- done{strand}: {}", europenny_facts::one_line(&l.done));
             if let Some(o) = &l.open {
                 let _ = writeln!(s, "- open{strand}: {}", europenny_facts::one_line(o));
