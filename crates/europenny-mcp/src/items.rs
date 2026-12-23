@@ -117,9 +117,29 @@ pub(crate) struct Answered {
     pub nearest: Vec<Shown>,
     /// Folders the chats worked in whose names were not all listed.
     pub not_listed: usize,
+    /// Folders behind a link or on a drive that is not there, while no file
+    /// was found; else empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub not_looked_in: Vec<String>,
 }
 
 impl Answered {
+    /// The line on `not_looked_in`, with its line break; empty without any.
+    pub(crate) fn elsewhere(&self) -> String {
+        let n = self.not_looked_in.len();
+        if n == 0 {
+            return String::new();
+        }
+        let mut names = self.not_looked_in[..n.min(3)].join(", ");
+        if n > 3 {
+            names.push_str(&format!(" and {} more", n - 3));
+        }
+        format!(
+            "not looked in, as it is behind a link or its drive is not there (ask the person for the real path): {}\n",
+            europenny_facts::one_line(&names)
+        )
+    }
+
     /// `N hits for "a", "b"`, and how many of them are shown.
     pub(crate) fn head(&self, asked: &Asked) -> String {
         let given: Vec<String> = asked.given.iter().map(|q| format!("{q:?}")).collect();
@@ -169,6 +189,12 @@ impl Answered {
 }
 
 impl Shown {
+    /// No sheet, entry or file: it does not answer where a file is.
+    pub(crate) fn no_file(&self) -> bool {
+        use Kind::{Chat, Decision, Page, Pasted, Payee};
+        matches!(self.kind, Chat | Decision | Page | Pasted | Payee)
+    }
+
     /// Shows a fact stored as `unknown`.
     pub(crate) fn unknown(&self) -> bool {
         self.paper.as_ref().is_some_and(|h| h.unknown)
@@ -472,8 +498,14 @@ fn worked_on(items: &mut Items<'_>, traces: &[Trace], skip: &Skip, data: &Path, 
 
 /// The files known by name only: those of the index roots, and those
 /// directly in the folders the chats wrote in or were started in and in those
-/// of a project. The folders whose names were not all listed are counted.
-fn named(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk) -> usize {
+/// of a project. How many folders were not read to their end, and which lie
+/// behind a link or on a drive that is not there.
+fn named(
+    items: &mut Items<'_>,
+    src: &Sources<'_>,
+    data: &Path,
+    disk: &mut Disk,
+) -> (usize, Vec<String>) {
     let whole = |p: &String| data.join(p).to_string_lossy().replace('\\', "/");
     let mut files: Vec<String> = src.names.iter().map(whole).collect();
     let own = Skip::of(std::iter::once(&*data.to_string_lossy()));
@@ -495,7 +527,7 @@ fn named(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk)
     // When the disk stopped answering, it is not known which of them lie in
     // a repository.
     if folders.first().is_some_and(|f| disk.exists(f).is_none()) {
-        return folders.len();
+        return (folders.len(), Vec::new());
     }
     let listed = crate::on_disk::list(folders, src.list_time);
     files.extend(listed.files);
@@ -514,7 +546,7 @@ fn named(items: &mut Items<'_>, src: &Sources<'_>, data: &Path, disk: &mut Disk)
         item.doc.text = fold(&near);
         item.doc.factor = factor;
     }
-    listed.cut
+    (listed.cut, listed.away)
 }
 
 /// Links every item to the messages typed beside it; a turn whose message
@@ -608,7 +640,7 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
     let mut items = recorded(src, data, &mut booked, src.turns.len(), checked.as_mut());
     let traces = traces(&src.turns);
     worked_on(&mut items, &traces, &src.skip, data, disk);
-    let not_listed = named(&mut items, src, data, disk);
+    let (not_listed, away) = named(&mut items, src, data, disk);
     beside(&mut items, &src.turns);
     pasted(&mut items, &src.turns, &mut booked, src.turns.len());
     let typed: Vec<&str> = src
@@ -656,11 +688,14 @@ pub(crate) fn answer(src: &Sources<'_>, asked: &Asked, limit: usize, disk: &mut 
         }
         h
     };
+    let hits: Vec<Shown> = hits.into_iter().map(line).collect();
+    let no_file = hits.iter().all(Shown::no_file);
     Answered {
         total,
-        hits: hits.into_iter().map(line).collect(),
+        hits,
         nearest: near.into_iter().map(line).collect(),
         not_listed,
+        not_looked_in: if no_file { away } else { Vec::new() },
     }
 }
 

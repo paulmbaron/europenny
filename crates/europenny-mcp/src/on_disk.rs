@@ -7,8 +7,8 @@
 //! repository (it stands for its files), a hidden, tool, system or temporary
 //! folder. One thread reads the names, waited for until a deadline; no file
 //! is opened, no link or junction followed, on the way to the folder either,
-//! nothing stored. What was left out is said, also a folder behind a link that
-//! was always there.
+//! nothing stored. What was left out is said; a folder behind a link, or on a
+//! drive that is not there, only when no file was found.
 
 use std::path::Path;
 use std::sync::mpsc;
@@ -82,6 +82,17 @@ pub(crate) struct Listed {
     pub files: Vec<String>,
     /// Folders not read, or not to their end.
     pub cut: usize,
+    /// Folders behind a link, or on a drive that is not there: so for good,
+    /// and no gap of this answer.
+    pub away: Vec<String>,
+}
+
+/// How the names of one folder were read.
+#[derive(Debug, PartialEq, Eq)]
+enum Read {
+    Whole,
+    Cut,
+    Away,
 }
 
 /// The files directly in `folders`, without hidden ones and clutter.
@@ -91,7 +102,7 @@ pub(crate) fn list(folders: Vec<String>, time: Duration) -> Listed {
     let (to, from) = mpsc::channel();
     let thread = std::thread::Builder::new().spawn(move || {
         for f in folders {
-            if Instant::now() >= until || to.send(names_in(&f)).is_err() {
+            if Instant::now() >= until || to.send((names_in(&f), f)).is_err() {
                 break;
             }
         }
@@ -101,10 +112,13 @@ pub(crate) fn list(folders: Vec<String>, time: Duration) -> Listed {
     if thread.is_ok() {
         while out.files.len() < NAMES {
             let left = until.saturating_duration_since(Instant::now());
-            let Ok((names, cut)) = from.recv_timeout(left) else {
+            let Ok(((names, read), folder)) = from.recv_timeout(left) else {
                 break;
             };
-            whole += usize::from(!cut);
+            whole += usize::from(read != Read::Cut);
+            if read == Read::Away {
+                out.away.push(folder);
+            }
             out.files.extend(names);
         }
     }
@@ -112,30 +126,37 @@ pub(crate) fn list(folders: Vec<String>, time: Duration) -> Listed {
     out
 }
 
-/// The names in one folder, and whether it was not read, or not to its end:
-/// a link or junction on the way to it leads elsewhere, and a folder that
-/// cannot be read may hold anything. One that went away holds nothing.
-fn names_in(folder: &str) -> (Vec<String>, bool) {
+/// The names in one folder, and how they were read: a link or junction on
+/// the way to it leads elsewhere, and a folder that cannot be read may hold
+/// anything. One that went away holds nothing, but not when its whole drive
+/// is not there.
+fn names_in(folder: &str) -> (Vec<String>, Read) {
     let (root, rel) = below_root(folder);
+    if let Err(e) = std::fs::symlink_metadata(root) {
+        let refused = e.kind() == std::io::ErrorKind::PermissionDenied;
+        return (Vec::new(), if refused { Read::Cut } else { Read::Away });
+    }
     match path_meta(Path::new(root), rel) {
         Ok(m) if m.is_dir() => {}
         Ok(_) | Err(EntryState::Gone | EntryState::Unchecked(Unchecked::PathNotFolder)) => {
-            return (Vec::new(), false);
+            return (Vec::new(), Read::Whole);
         }
-        Err(_) => return (Vec::new(), true),
+        Err(EntryState::Unchecked(Unchecked::BehindLink)) => return (Vec::new(), Read::Away),
+        Err(_) => return (Vec::new(), Read::Cut),
     }
     let read = match std::fs::read_dir(folder) {
         Ok(r) => r,
-        Err(e) => return (Vec::new(), e.kind() != std::io::ErrorKind::NotFound),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Vec::new(), Read::Whole),
+        Err(_) => return (Vec::new(), Read::Cut),
     };
     let (mut names, mut seen) = (Vec::new(), 0);
     for e in read {
         seen += 1;
         let Ok(e) = e else {
-            return (names, true);
+            return (names, Read::Cut);
         };
         if seen > ENTRIES {
-            return (names, true);
+            return (names, Read::Cut);
         }
         let name = e.file_name().to_string_lossy().into_owned();
         let file = e.file_type().is_ok_and(|t| t.is_file());
@@ -144,7 +165,7 @@ fn names_in(folder: &str) -> (Vec<String>, bool) {
         }
     }
     names.sort();
-    (names, false)
+    (names, Read::Whole)
 }
 
 /// `folder` as the place its names are looked at from, and the rest. That
@@ -175,7 +196,7 @@ pub(crate) fn here(folder: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -229,7 +250,7 @@ mod tests {
         assert_eq!((r.files.len(), r.cut), (0, 1));
     }
 
-    fn link(link: &Path, to: &Path) {
+    pub(crate) fn link(link: &Path, to: &Path) {
         #[cfg(windows)]
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
@@ -243,18 +264,38 @@ mod tests {
     }
 
     /// Not through a link or junction, wherever on the way it is; such a
-    /// folder counts as not listed.
+    /// folder is named apart from the ones cut short, as is one whose drive
+    /// is not there.
     #[test]
-    fn a_folder_behind_a_link_is_not_listed_and_counted() {
+    fn a_folder_behind_a_link_is_not_listed_and_named() {
         let tmp = tempfile::tempdir().unwrap();
         let at = tmp.path().to_string_lossy().replace('\\', "/");
         std::fs::create_dir_all(tmp.path().join("other/Reports")).unwrap();
         std::fs::write(tmp.path().join("other/Reports/c.md"), "x").unwrap();
         link(&tmp.path().join("Client"), &tmp.path().join("other"));
         assert!(tmp.path().join("Client/Reports/c.md").exists());
-        for (folder, cut) in [("Client", 1), ("Client/Reports", 1), ("other/Reports", 0)] {
-            let r = list(vec![format!("{at}/{folder}")], Duration::from_secs(120));
-            assert_eq!((r.files.len(), r.cut), (1 - cut, cut), "{folder}");
+        let long = Duration::from_secs(120);
+        for (folder, away) in [
+            ("Client", true),
+            ("Client/Reports", true),
+            ("other/Reports", false),
+        ] {
+            let folder = format!("{at}/{folder}");
+            let r = list(vec![folder.clone()], long);
+            assert_eq!((r.files.is_empty(), r.cut), (away, 0), "{folder}");
+            assert_eq!(r.away.contains(&folder), away, "{folder}");
+        }
+        let none = if cfg!(windows) {
+            let free = (b'D'..=b'Z').rev().map(|c| format!("{}:/", char::from(c)));
+            free.into_iter()
+                .find(|d| std::fs::symlink_metadata(d).is_err())
+                .map(|d| format!("{d}plans"))
+        } else {
+            Some("/no-such-first-folder/plans".to_string())
+        };
+        if let Some(none) = none {
+            let r = list(vec![none.clone()], long);
+            assert_eq!((r.cut, r.away), (0, vec![none]));
         }
     }
 

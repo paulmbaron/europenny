@@ -25,7 +25,7 @@ use crate::card::{self, SeriesView};
 use crate::context::{Bank, BankState, Ctx, NO_BANK, ToolProfile, bank_date, display, parse_date};
 use crate::index::IndexDues;
 use crate::items::{Shown, Sources};
-use crate::rank::{Asked, Kind};
+use crate::rank::Asked;
 use crate::sessions::DISK;
 use crate::text::{money, one_line, short, timing};
 
@@ -2810,11 +2810,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     // answers an empty search gives.
     not_looked_at.extend(chats.missing.iter().cloned());
     // Where else a file may be, only when none was found.
-    let no_file = |h: &Shown| {
-        use Kind::{Chat, Decision, Page, Pasted, Payee};
-        matches!(h.kind, Chat | Decision | Page | Pasted | Payee)
-    };
-    if found.hits.iter().all(no_file) {
+    if found.hits.iter().all(Shown::no_file) {
         not_looked_at.splice(0..0, chats.not_swept());
     }
     if found.not_listed > 0 {
@@ -2851,6 +2847,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
             "bank": bank_note,
             "index": index_note,
             "not_looked_at": not_looked_at,
+            "not_looked_in": found.not_looked_in,
             "behind": behind,
             "scope": scope.render(),
         }));
@@ -2868,6 +2865,7 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     s.push('\n');
     s.push_str(&found.render());
     let _ = writeln!(s, "{}", scope.render_short(&not_looked_at));
+    s.push_str(&found.elsewhere());
     Ok(s)
 }
 

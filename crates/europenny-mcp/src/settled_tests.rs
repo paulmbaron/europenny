@@ -207,6 +207,52 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     assert!(text.contains("no, the second one is still open"), "{text}");
 }
 
+/// A chat that was started in `folder`, swept.
+fn chat_in(e: &Env, id: &str, folder: &std::path::Path) {
+    let line = json!({"type": "user", "timestamp": "2026-12-10T09:00:00Z", "cwd": folder,
+        "isSidechain": false, "origin": {"kind": "human", "promptSource": "typed"},
+        "message": {"role": "user", "content": "Sort these."}});
+    let t = chats(e).join(format!("{id}.jsonl"));
+    std::fs::write(&t, format!("{line}\n")).unwrap();
+    let hook = json!({"session_id": id, "transcript_path": t}).to_string();
+    let now = "2026-12-12T09:00:00.000Z";
+    let data = &e.settings.data_dir;
+    europenny_sessions::mark(data, hook.as_bytes(), now, false).unwrap();
+    europenny_sessions::sweep(data, now, false).unwrap();
+}
+
+/// A work folder behind a link is no alarm in every answer: an empty one is
+/// still "not found", and only one without a file names the folder.
+#[test]
+fn a_folder_behind_a_link_is_named_only_when_no_file_was_found() {
+    let e = practice();
+    let data = &e.settings.data_dir;
+    std::fs::remove_dir_all(data.join("_europenny/index")).unwrap();
+    std::fs::remove_file(data.join("gesundheit/ledger.md")).unwrap();
+    let at = chats(&e).parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(at.join("real/plans")).unwrap();
+    crate::on_disk::tests::link(&at.join("work"), &at.join("real"));
+    chat_in(&e, "chat-l", &at.join("work/plans"));
+    let ask = |tool: &str, words: &str| call(&e, tool, json!({"query": words})).unwrap();
+    let text = ask("search", "zyxw");
+    assert!(text.starts_with("0 hits for \"zyxw\": not found"), "{text}");
+    let named = |t: &str| {
+        t.lines()
+            .any(|l| l.starts_with("not looked in") && l.contains("work/plans"))
+    };
+    assert!(named(&text), "{text}");
+    let text = ask("search", "bill");
+    assert!(text.contains("bill-1") && !named(&text), "{text}");
+    let text = ask("recent_work", "zyxw");
+    assert!(named(&text) && !text.contains("names in"), "{text}");
+    let json = json!({"query": "zyxw", "format": "json"});
+    for tool in ["search", "recent_work"] {
+        let v: Value = serde_json::from_str(&call(&e, tool, json.clone()).unwrap()).unwrap();
+        let folder = v["not_looked_in"][0].as_str().unwrap();
+        assert!(folder.ends_with("work/plans"), "{v}");
+    }
+}
+
 /// A folder whose names were not all read comes first among what an empty
 /// answer did not look at, and nobody says all was.
 #[test]
@@ -217,15 +263,7 @@ fn a_folder_cut_short_is_named_first() {
     std::fs::remove_file(data.join("gesundheit/ledger.md")).unwrap();
     let many = chats(&e).parent().unwrap().join("many");
     std::fs::create_dir_all(&many).unwrap();
-    let line = json!({"type": "user", "timestamp": "2026-12-10T09:00:00Z", "cwd": many,
-        "isSidechain": false, "origin": {"kind": "human", "promptSource": "typed"},
-        "message": {"role": "user", "content": "Sort these."}});
-    let t = chats(&e).join("chat-m.jsonl");
-    std::fs::write(&t, format!("{line}\n")).unwrap();
-    let hook = json!({"session_id": "chat-m", "transcript_path": t}).to_string();
-    let now = "2026-12-12T09:00:00.000Z";
-    europenny_sessions::mark(data, hook.as_bytes(), now, false).unwrap();
-    europenny_sessions::sweep(data, now, false).unwrap();
+    chat_in(&e, "chat-m", &many);
     let ask = || call(&e, "search", json!({"query": "zyxw"})).unwrap();
     assert!(
         ask().starts_with("0 hits for \"zyxw\": not found"),

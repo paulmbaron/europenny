@@ -109,10 +109,6 @@ pub struct EntryCheck {
     /// What the draft changes in the existing entry, and how much stays.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub update: Option<EntryUpdate>,
-    /// The revision of the existing entry: what the draft of an update gives
-    /// as `entry_revision`.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub entry_revision: Option<String>,
     /// Errors and warnings of the entry's fields, as the loader gives them.
     pub structure: Vec<Finding>,
     /// `stamp_given`, `out_of_scope`, `missing`, `link`, `spelling`,
@@ -464,7 +460,6 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
     let mut whole = text.to_string();
     let mut update = None;
     let mut problems = Vec::new();
-    let mut revision = None;
     let new_document = header_has(text, NEW_DOCUMENT).unwrap_or(false);
     let given = revision_given(text);
     if let Some(p) = &path
@@ -474,6 +469,10 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
             Ok(u) => {
                 whole = u.text.clone();
                 parsed = parse_entry(&whole, entry_location(p).as_deref(), &cfg.facts);
+                // That of the merged text, which no entry has.
+                if let Some(e) = &mut parsed.entry {
+                    e.entry_revision = None;
+                }
                 update = Some(u);
             }
             Err(e) => {
@@ -491,9 +490,8 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
             said(&old).is_some_and(|e| update.is_some() && Some(e) == said(&whole))
         };
         if given.as_deref() != Some(now.as_str()) && !same() {
-            problems.push(revision_problem(given.as_deref(), &now));
+            problems.push(revision_problem(given.is_some()));
         }
-        revision = Some(now);
         if new_document && !cfg.person_present {
             problems.push(problem(
                 Severity::Error,
@@ -523,7 +521,6 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
         folder: parsed.entry.as_ref().is_some_and(Entry::is_folder),
         replaces: false,
         update,
-        entry_revision: revision,
         structure: parsed.issues,
         problems,
         vocabulary: Vec::new(),
@@ -684,26 +681,28 @@ fn said_of(e: Entry) -> Entry {
     }
 }
 
-/// Why a draft that gives `given` may not update the entry whose revision
-/// is `now`. A pure decision.
-fn revision_problem(given: Option<&str>, now: &str) -> Problem {
-    match given {
-        None => problem(
-            Severity::Error,
-            "entry_unnamed",
-            format!(
-                "this path has an entry, and the draft does not say which state of it it was made from: compare the draft with the entry as it is now (files with the path; CLI: europenny index files --path <path>), then add `{ENTRY_REVISION}: {now}`"
-            ),
-        ),
-        Some(given) => problem(
-            Severity::Error,
+/// Why a draft that names no revision of the entry, or (`given`) another than
+/// the present one, may not update it. The present one is not told: it comes
+/// with the entry, so that a session cannot pass without having it read. A
+/// pure decision.
+fn revision_problem(given: bool) -> Problem {
+    let read = format!(
+        "read the entry with files and the path (CLI: europenny index files --path <path>), compare, draft what is still to change and take the `{ENTRY_REVISION}` from there"
+    );
+    let (code, why) = if given {
+        (
             "entry_changed",
             format!(
-                "the entry changed since the draft was made (`{ENTRY_REVISION}` {}, now {now}), by another session or by this draft sent before: read the entry again (files with the path; CLI: europenny index files --path <path>), keep what is newer there, and draft what is still to change with `{ENTRY_REVISION}: {now}`",
-                one_line(given)
+                "the entry is not the one `{ENTRY_REVISION}` names: it changed since, by another session or by this draft sent before"
             ),
-        ),
-    }
+        )
+    } else {
+        (
+            "entry_unnamed",
+            "this path has an entry, and the draft does not name the state of it that it was made from".to_string(),
+        )
+    };
+    problem(Severity::Error, code, format!("{why}: {read}"))
 }
 
 fn unread_entry(location: &str) -> Problem {
