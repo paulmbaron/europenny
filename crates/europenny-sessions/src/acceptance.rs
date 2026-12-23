@@ -2069,8 +2069,9 @@ fn a_running_session_is_found_by_its_id() {
     );
     assert!(d.stamp.contains(':'));
     // Deeper or unknown: not found.
-    assert!(find_in_roots(&[w.root.to_string_lossy().into_owned()], "s-none").is_none());
-    assert!(find_in_roots(&[w.root.to_string_lossy().into_owned()], "../x").is_none());
+    let cfg = sessions_config(&w.data).unwrap();
+    assert!(find_in_roots(&cfg, "s-none").is_none());
+    assert!(find_in_roots(&cfg, "../x").is_none());
 }
 
 /// Item 4: a transcript rewritten or shrunk since its note is said so;

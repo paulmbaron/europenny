@@ -1051,9 +1051,25 @@ fn a_reading_run_replaces_no_index_entry() {
     );
     let stat: serde_json::Value = serde_json::from_slice(&stat.stdout).unwrap();
     let stamp = stat["source_sha256"].as_str().unwrap();
+    // What an update is made from, as the listing of the entry gives it.
+    let revision = || {
+        let args = [
+            "index",
+            "files",
+            "--data",
+            data,
+            "--path",
+            "wohnen/notes.md",
+        ];
+        let shown = String::from_utf8(run(&args, b"", None).stdout).unwrap();
+        let line = shown.lines().find(|l| l.starts_with("entry_revision: "));
+        line.and_then(|l| l.split(' ').nth(1))
+            .map_or(String::new(), |r| format!("entry_revision: {r}\n"))
+    };
     let write = |rest: &str, env| {
+        let revision = revision();
         let draft = format!(
-            "---\npath: wohnen/notes.md\nsource_sha256: {stamp}\nread: {{extent: full, deadlines: checked}}\n{rest}---\n"
+            "---\npath: wohnen/notes.md\nsource_sha256: {stamp}\n{revision}read: {{extent: full, deadlines: checked}}\n{rest}---\n"
         );
         let out = run(
             &["index", "write", "--data", data, "-"],

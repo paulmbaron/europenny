@@ -317,7 +317,7 @@ pub(crate) fn due_line(d: &MarkedDue, also_in: &[String], full: bool) -> String 
 
 /// The index tools' definitions.
 pub(crate) fn definitions() -> Vec<ToolDef> {
-    let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted entry: markdown with YAML frontmatter (see index_guide); for a path that has an entry only what changed."});
+    let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted entry: markdown with YAML frontmatter (see index_guide); for a path that has an entry only what changed, with the entry_revision files shows."});
     vec![
         ToolDef {
             name: "index_guide",
@@ -350,13 +350,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_check",
-            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now, and vocabulary notes on the facts. When the path has an entry: how much of it is kept, and each value replaced (old -> new), dropped or new; read these lines before writing.",
+            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now and its entry_revision that of the entry it updates, and vocabulary notes on the facts. When the path has an entry: how much of it is kept, and each value replaced (old -> new), dropped or new; read these lines before writing.",
             input_schema: schema(json!({"draft": draft}), &["draft"]),
             read_only: true,
         },
         ToolDef {
             name: "index_write",
-            description: "Write a checked index entry. Changes files: writes _europenny/index/<path>.md (a folder: <folder>/_folder.md) with sha256, size, modified and indexed added. When the path has an entry, updates it: what the draft does not name stays word for word, a fact with the same key is replaced, and only drop: [{key, why}] removes one. The described file is only read, never changed. Refused on any error.",
+            description: "Write a checked index entry. Changes files: writes _europenny/index/<path>.md (a folder: <folder>/_folder.md) with sha256, size, modified and indexed added. When the path has an entry, updates it: what the draft does not name stays word for word, a fact with the same key is replaced, and only drop: [{key, why}] removes one; refused when the entry is not the one the draft names by entry_revision (another session wrote to it). The described file is only read, never changed. Refused on any error.",
             input_schema: schema(json!({"draft": draft}), &["draft"]),
             read_only: false,
         },
@@ -780,9 +780,21 @@ mod tests {
             .filter(|l| l.starts_with("path:") || l.starts_with("source") || l.starts_with("read"))
             .map(|l| format!("{l}\n"))
             .collect();
-        let with =
-            |rest: &str| args(serde_json::json!({"draft": format!("---\n{head}{rest}---\n")}));
-        let whole = with("new_document: another car\nkind: note\ntitle: t\nsummary: s\n");
+        let revision = |e: &crate::context::testutil::Env| {
+            let old = call_tool(&e.ctx(), "files", Some(&path)).text;
+            let l = old.lines().find(|l| l.starts_with("entry_revision: "));
+            l.unwrap().split(' ').nth(1).unwrap().to_string()
+        };
+        let with = |e: &crate::context::testutil::Env, rest: &str| {
+            let r = revision(e);
+            args(
+                serde_json::json!({"draft": format!("---\n{head}entry_revision: {r}\n{rest}---\n")}),
+            )
+        };
+        let whole = with(
+            &e,
+            "new_document: another car\nkind: note\ntitle: t\nsummary: s\n",
+        );
         for tool in ["index_check", "index_write"] {
             let out = call_tool(&e.ctx(), tool, Some(&whole));
             assert!(
@@ -792,7 +804,7 @@ mod tests {
             );
         }
         assert_eq!(e.run.index_written(), 0);
-        let drop = with("drop: [{key: odometer, why: no longer kept}]\n");
+        let drop = with(&e, "drop: [{key: odometer, why: no longer kept}]\n");
         let out = call_tool(&e.ctx(), "index_write", Some(&drop));
         assert!(
             !out.is_error
@@ -802,6 +814,10 @@ mod tests {
             out.text
         );
         e.settings.profile = ToolProfile::Full;
+        let whole = with(
+            &e,
+            "new_document: another car\nkind: note\ntitle: t\nsummary: s\n",
+        );
         let out = call_tool(&e.ctx(), "index_write", Some(&whole));
         assert!(!out.is_error, "{}", out.text);
     }

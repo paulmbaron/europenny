@@ -45,6 +45,8 @@ struct Unpacked(StreamingDecoder<BufReader<std::fs::File>, FrameDecoder>);
 
 impl Unpacked {
     fn open(path: &Path) -> Result<Unpacked, TranscriptError> {
+        #[cfg(test)]
+        tests::OPENED.lock().unwrap().push(path.to_path_buf());
         let f = BufReader::new(std::fs::File::open(path)?);
         StreamingDecoder::new_with_max_window_size(f, MAX_WINDOW)
             .map(Unpacked)
@@ -120,6 +122,14 @@ pub(crate) fn content_size(path: &Path, m: &std::fs::Metadata) -> u64 {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    /// Every packed file opened, by any test.
+    pub(crate) static OPENED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+    /// How often the packed file at `p` was opened.
+    pub(crate) fn opened(p: &Path) -> usize {
+        OPENED.lock().unwrap().iter().filter(|o| *o == p).count()
+    }
 
     /// `text` packed as the client does it: one frame, its size in the head.
     pub(crate) fn pack(text: &[u8]) -> Vec<u8> {

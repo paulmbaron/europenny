@@ -21,7 +21,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
 use crate::names::{root_problem, session_id_problem};
-use crate::queue::{QueueEntry, SESSIONS_DIR, Stat, below_root, read_own_file, stat_at, stat_of};
+use crate::queue::{
+    QueueEntry, SESSIONS_DIR, SessionsConfig, Stat, below_root, read_own_file, stat_at, stat_of,
+};
 
 /// A client whose transcripts europenny reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -149,9 +151,10 @@ pub(crate) struct Listing {
 /// The transcripts below `root`, each client's where it keeps them: for
 /// Claude Code `<root>/<project>/<session>.jsonl`, for Codex the root itself
 /// (`archived_sessions`) and `<root>/YYYY/MM/DD` (`sessions`). Links are not
-/// followed; names and stats only, no file is opened. `None` when the root
-/// cannot be listed.
-pub(crate) fn list_transcripts(root: &Path) -> Option<Listing> {
+/// followed; names and stats only (of a packed file its head, for the size).
+/// Those of a client `cfg` leaves out are passed over by their names. `None`
+/// when the root cannot be listed.
+pub(crate) fn list_transcripts(root: &Path, cfg: &SessionsConfig) -> Option<Listing> {
     let mut out = Listing::default();
     let mut dirs = vec![(root.to_path_buf(), 0usize, true)];
     std::fs::read_dir(root).ok()?;
@@ -175,7 +178,7 @@ pub(crate) fn list_transcripts(root: &Path) -> Option<Listing> {
                 }
                 continue;
             }
-            if !m.is_file() {
+            if !m.is_file() || cfg.left_out(Client::of(&name)) {
                 continue;
             }
             if let Some(id) = codex_session(&name) {
@@ -458,7 +461,7 @@ mod tests {
         put("projects/p/deep/s-2.jsonl".into());
         put("projects/p/Not An Id.jsonl".into());
         let ids = |d: &str| {
-            let l = list_transcripts(&r.join(d)).unwrap();
+            let l = list_transcripts(&r.join(d), &SessionsConfig::default()).unwrap();
             let mut f: Vec<String> = l.files.iter().map(|f| f.0.clone()).collect();
             f.sort();
             (f, l.skipped_names)
@@ -466,7 +469,7 @@ mod tests {
         assert_eq!(ids("sessions"), (vec![A.to_string(), B.to_string()], 0));
         assert_eq!(ids("archived_sessions"), (vec![B.to_string()], 0));
         assert_eq!(ids("projects"), (vec!["s-1".to_string()], 1));
-        assert!(list_transcripts(&r.join("none")).is_none());
+        assert!(list_transcripts(&r.join("none"), &SessionsConfig::default()).is_none());
         let homes = ClientHomes::none().with(Client::Codex, r);
         assert_eq!(homes.present().len(), 1);
     }

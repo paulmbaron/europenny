@@ -414,6 +414,45 @@ fn a_client_left_out_is_out_everywhere() {
     assert_eq!(w.digest(THREAD).unwrap().typed, 2);
 }
 
+/// Left out, a packed chat is not opened, whatever the tool does: not
+/// where it was, not at its other name, not in a listing.
+#[test]
+fn a_packed_chat_of_a_client_left_out_is_not_opened() {
+    const NEW: &str = "0199a1b2-0000-7000-8000-0000000000ab";
+    let w = World::found();
+    let p = w.put(THREAD, &chat(THREAD));
+    w.sweep(LATER);
+    let stored = w.entry(THREAD).unwrap();
+    // Packed since, and one no sweep has seen; the folder is a root too.
+    let z = w.pack(&p);
+    let unseen = w.pack(&w.put(NEW, &chat(NEW)));
+    w.settings(&format!(
+        "[sessions]\nleave_out = [\"codex\"]\nroots = [\"{}\"]\n",
+        w.codex_root()
+    ));
+    assert!(queue_view(&w.data).unwrap().entries.is_empty());
+    assert_eq!(crate::packed::tests::opened(&z), 0);
+    assert_eq!(coverage(&w.data).unwrap().registered, 0);
+    assert!(w.digest(THREAD).is_err());
+    assert!(register_from_roots(&w.data, THREAD, LATER).is_err());
+    assert!(register_from_roots(&w.data, NEW, LATER).unwrap().is_none());
+    let rep = w.sweep("2026-12-20T14:00:00.000Z");
+    assert_eq!((rep.listed, rep.added), (0, 0));
+    // Settings that cannot be read leave it closed too.
+    w.settings("[sessions\n");
+    assert!(queue_view(&w.data).unwrap().entries.is_empty());
+    for f in [&z, &unseen] {
+        assert_eq!(crate::packed::tests::opened(f), 0, "{}", f.display());
+    }
+    assert_eq!(w.entry(THREAD).unwrap(), stored);
+    // Taken back in: read at its other name.
+    w.settings("");
+    w.sweep("2026-12-20T15:00:00.000Z");
+    assert!(crate::packed::tests::opened(&z) > 0);
+    assert_eq!(PathBuf::from(w.entry(THREAD).unwrap().transcript), z);
+    assert_eq!(w.digest(THREAD).unwrap().typed, 1);
+}
+
 #[test]
 fn settings_that_cannot_be_read_open_nothing() {
     let w = World::found();
