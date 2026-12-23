@@ -2129,7 +2129,10 @@ pub fn project_card_cached(
             .filter(|s| s.project == slug)
             .partition(Strand::is_live);
     live.sort_by(|a, b| {
-        let day = |s: &Strand| s.due.clone().unwrap_or_else(|| "~".into());
+        let day = |s: &Strand| {
+            let firm = s.due.clone().filter(|_| s.due_is.is_firm());
+            firm.unwrap_or_else(|| "~".into())
+        };
         day(a).cmp(&day(b)).then_with(|| b.last.cmp(&a.last))
     });
     let lately = |s: &Strand| {
@@ -2138,7 +2141,7 @@ pub fn project_card_cached(
             .as_deref()
             .and_then(europenny_facts::parse_iso_date);
         let near = today.is_none_or(|t| on.is_some_and(|d| (t - d).num_days() <= ENDED_DAYS));
-        near && (s.to.is_some() || s.due.is_some())
+        near && (s.to.is_some() || s.due_is.is_firm())
     };
     ended.sort_by_key(|s| (!lately(s), std::cmp::Reverse(s.ended_on.clone())));
     let ended_lately = ended.iter().filter(|s| lately(s)).count();

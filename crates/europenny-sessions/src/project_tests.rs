@@ -167,17 +167,17 @@ fn a_strand_lives_until_the_person_ends_it() {
     let out = w
         .note("s-1", json!({"log": [
             {"area": AREA, "strand": "export-spec", "done": "Listed the fields.", "open": "Send the export spec.",
-             "waits_for": "Me", "to": "Jo", "due": "2027-01-09"},
+             "waits_for": "Me", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": said},
             {"area": AREA, "strand": "test-data", "done": "Asked for it.", "open": "Load the test data.", "waits_for": "Birch"},
             {"area": AREA, "done": "Tidied the folder."}]}))
         .unwrap();
     assert_eq!(
         out.strands[0],
-        "strand birch / export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, to Jo, waits for me]"
+        "strand birch / export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]"
     );
     let t = w.card("birch");
     assert!(
-        t.contains("open strands (2; the sessions' words):\n  export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, to Jo, waits for me]\n  test-data, 2026-12-10: Load the test data. [waits for Birch]\n"),
+        t.contains("open strands (2; the sessions' words):\n  export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]\n  test-data, 2026-12-10: Load the test data. [waits for Birch]\n"),
         "{t}"
     );
     // A line without `open` leaves the text, the date and the promise.
@@ -228,7 +228,7 @@ fn a_strand_lives_until_the_person_ends_it() {
         "strand birch / export-spec ended: \"Sent it to Jo this morning.\""
     );
     let t = w.card("birch");
-    assert!(t.contains("  export-spec ended 2026-12-14 by \"Sent it to Jo this morning.\": Send the export spec. [due 2027-01-09, to Jo, waits for me]\n"), "{t}");
+    assert!(t.contains("  export-spec ended 2026-12-14 by \"Sent it to Jo this morning.\": Send the export spec. [due 2027-01-09, for Jo, waits for me]\n"), "{t}");
     let later = europenny_facts::parse_iso_date("2026-12-29");
     let c = project_card_cached(&w.data, "birch", later, &mut ViewCache::default()).unwrap();
     assert!(
@@ -414,7 +414,7 @@ fn a_strand_line_is_checked() {
             vec![l(
                 json!({"strand": "go-live", "open": "y", "quote": "Let us begin."}),
             )],
-            "quote goes with ended",
+            "quote goes with ended, or with due_is",
         ),
         (
             vec![
@@ -459,7 +459,7 @@ fn a_strand_line_is_checked() {
     let l = lines.iter().find(|l| l.area == "general").unwrap();
     assert_eq!(
         l.open.as_deref(),
-        Some("Write the offer.; due 2027-01-20; to Lin")
+        Some("Write the offer.; target 2027-01-20; for Lin")
     );
     assert!(l.strand.is_none());
 }
@@ -511,7 +511,8 @@ fn what_is_quiet_and_what_is_left_is_said() {
 }
 
 /// One strand of the invented record: project, name, the day of its line,
-/// whose turn, to whom, the agreed day, what is open; empty for none.
+/// whose turn, for whom, the agreed day (`~`: a target), what is open;
+/// empty for none.
 type Row = (
     &'static str,
     &'static str,
@@ -549,7 +550,7 @@ const RECORD: [Row; 43] = [
     ("alder", "monitoring", "2026-12-11", "", "", "", "Choose the alarms"),
     ("alder", "pilot", "2026-12-01", "ENDED", "P. Novak", "2026-12-01", "Report on the pilot"),
     ("dahlia", "contract", "2026-11-30", "Dahlia", "", "", "Signed contract"),
-    ("dahlia", "sessions", "2026-11-26", "me", "", "", "Plan the training sessions"),
+    ("dahlia", "sessions", "2026-11-26", "me", "", "~2026-12-22", "Plan the training sessions"),
     ("dahlia", "firewall", "2026-12-16", "Dahlia", "", "", "Open the port"),
     ("dahlia", "reporting", "2026-12-17", "", "", "", "Add the monthly view"),
     ("dahlia", "mailbox", "2026-12-09", "", "", "", "Sort the old mails"),
@@ -559,7 +560,7 @@ const RECORD: [Row; 43] = [
     ("elm", "licences", "2026-12-18", "Elm", "", "", "Number of licences"),
     ("elm", "discovery", "2026-12-18", "", "", "", "Read the process map"),
     ("elm", "offer", "2026-12-18", "me", "", "", "Price the second phase"),
-    ("elm", "glossary", "2026-12-07", "", "", "", "Collect the terms"),
+    ("elm", "glossary", "2026-12-07", "", "", "~2026-12-15", "Collect the terms"),
     ("internal", "laptop-order", "2026-12-10", "the IT desk", "", "", "Delivery date"),
     ("internal", "demo", "2026-12-16", "", "", "", "Shorten the demo"),
     ("internal", "onboarding", "2026-12-14", "", "", "", "Finish the last course"),
@@ -573,16 +574,16 @@ const RECORD: [Row; 43] = [
 
 /// The answer key: written from the rules of the view before it was run.
 const KEY: [&str; 7] = [
-    "overdue 3 days  birch / audit-export: Send the export spec, to J. Okafor [me]",
+    "overdue 3 days  birch / audit-export: Send the export spec, for J. Okafor [me]",
     "overdue 1 day  cedar / invoice-data: Sample of the invoice data [waits for Cedar]",
     "due 2026-12-22  certification / exam: Sit the exam [me]",
-    "due 2026-12-23  alder / go-live: Confirm the date, to M. Lindqvist [me]",
+    "due 2026-12-23  alder / go-live: Confirm the date, for M. Lindqvist [me]",
     "due 2026-12-24  birch / workshop: Send the agenda [me]",
     "due 2026-12-27  birch / access-list: Names of the test users [waits for Birch]",
     // Birch has its three lines: its older promise is counted.
-    "owed  alder / rate-limit: Answer on the call limits, to P. Novak [me, since 2026-12-12]",
+    "awaited  alder / rate-limit: Answer on the call limits, for P. Novak [me, since 2026-12-12]",
 ];
-const KEY_COUNTS: &str = "not shown: 2 owed to someone, 2 waiting for others over 14 days, 1 waiting for the person, quiet 21 days or more, 4 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 16 moving";
+const KEY_COUNTS: &str = "not shown: 2 meant for someone, no day agreed, 2 waiting for others over 14 days, 1 waiting for the person, quiet 21 days or more, 4 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 16 moving";
 
 /// Writes `rows` as the notes of one chat each.
 fn record(w: &World, rows: &[Row]) {
@@ -597,7 +598,11 @@ fn record(w: &World, rows: &[Row]) {
             open: some(open),
             strand: some(name),
             waits_for: some(turn).filter(|t| t != "ENDED"),
-            due: some(due),
+            due: some(due.trim_start_matches('~')),
+            due_is: match due.is_empty() || due.starts_with('~') {
+                true => DueIs::Proposed,
+                false => DueIs::Agreed,
+            },
             to: some(to),
             at: some(&at),
             ..NoteLog::default()
@@ -607,6 +612,7 @@ fn record(w: &World, rows: &[Row]) {
             log.push(NoteLog {
                 open: None,
                 due: None,
+                due_is: DueIs::Proposed,
                 to: None,
                 ended: true,
                 quote: Some("That is done.".into()),
@@ -959,4 +965,93 @@ fn an_old_line_does_not_reopen_unattended() {
     w.send(d, NOW, By::Unattended).unwrap();
     let s = strand_of(&w, "draft");
     assert_eq!(s.ended_on.as_deref(), Some("2026-12-04"));
+}
+
+/// A target is no agreed day: it is never due or late, and only the
+/// person's plain statement or a filed paper makes a day bind.
+#[test]
+fn a_target_is_no_agreed_day() {
+    let w = World::new(&["birch"]);
+    let chat = [
+        (
+            "Could we try for Friday the eleventh with Jo? It is only a goal, nothing is fixed yet.",
+            "2026-12-01T09:00:00Z",
+        ),
+        (
+            "Jo and I agreed on the ninth of January.",
+            "2026-12-02T09:00:00Z",
+        ),
+        (
+            "Maybe we manage it before Christmas.",
+            "2026-12-03T09:00:00Z",
+        ),
+    ];
+    w.chat("s-1", &chat);
+    let line = |pos: usize, more: Value| {
+        let mut l = json!({"area": AREA, "strand": "spec", "done": "x", "position": pos});
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        l
+    };
+    let day = europenny_facts::parse_iso_date("2026-12-20").unwrap();
+    for (more, why) in [
+        (
+            json!({"open": "Send it.", "due": "2026-12-11", "due_is": "agreed"}),
+            "needs quote",
+        ),
+        (
+            json!({"open": "Send it.", "due_is": "agreed", "quote": chat[0].0}),
+            "due_is goes with due",
+        ),
+        (
+            json!({"open": "Send it.", "due": "2026-12-11", "due_is": "agreed", "quote": "Could we try for Friday the eleventh with Jo?"}),
+            "question",
+        ),
+        (
+            json!({"open": "Send it.", "due": "2026-12-11", "due_is": "set", "source": "exam-letter"}),
+            "source: ",
+        ),
+    ] {
+        let e = w
+            .note("s-1", json!({"log": [line(1, more)]}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    let target = line(
+        1,
+        json!({"open": "Send it.", "due": "2026-12-11", "to": "Jo", "waits_for": "me"}),
+    );
+    w.note("s-1", json!({"log": [target]})).unwrap();
+    let t = w.card("birch");
+    assert!(
+        t.contains("spec, 2026-12-01: Send it. [target 2026-12-11, for Jo, waits for me]"),
+        "{t}"
+    );
+    let now = projects_view(&w.data, false, day).unwrap().render_text();
+    assert!(
+        now.contains("  awaited  birch / spec: Send it., for Jo [me, since 2026-12-01]"),
+        "{now}"
+    );
+    assert!(!now.contains("overdue"), "{now}");
+    // Agreed, with the words it rests on; a later wish does not undo it.
+    w.chat("s-2", &chat);
+    let agreed = line(
+        2,
+        json!({"due": "2027-01-09", "due_is": "agreed", "quote": chat[1].0}),
+    );
+    w.note(
+        "s-2",
+        json!({"log": [agreed, line(3, json!({"due": "2026-12-23"}))]}),
+    )
+    .unwrap();
+    let s = strand_of(&w, "spec");
+    assert_eq!(
+        (s.due.as_deref(), s.due_is),
+        (Some("2027-01-09"), DueIs::Agreed)
+    );
+    assert_eq!(s.due_rests_on.as_deref(), Some(chat[1].0));
+    let v = serde_json::to_value(project_card(&w.data, "birch").unwrap()).unwrap();
+    assert_eq!(v["strands"][0]["due_rests_on"], chat[1].0);
 }

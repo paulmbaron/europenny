@@ -7,7 +7,7 @@
 use std::collections::BTreeSet;
 
 use chrono::NaiveDate;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::note::By;
 use crate::notefile::{NoteLog, SessionNote};
@@ -24,6 +24,29 @@ pub const MANY_STRANDS: usize = 7;
 /// The longest name in `waits_for` and `to`.
 const MAX_WHO: usize = 80;
 
+/// What a day is. Only the last two bind anyone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DueIs {
+    /// A target or a wish.
+    #[default]
+    Proposed,
+    /// Agreed with someone.
+    Agreed,
+    /// Set from outside: a deadline, the day of an exam.
+    Set,
+}
+
+impl DueIs {
+    pub fn is_firm(&self) -> bool {
+        *self != DueIs::Proposed
+    }
+
+    pub(crate) fn is_proposed(&self) -> bool {
+        !self.is_firm()
+    }
+}
+
 /// One strand as its lines leave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Strand {
@@ -39,10 +62,16 @@ pub struct Strand {
     /// Whose turn it is: [`ME`] for the person, else a name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<String>,
-    /// The day agreed with someone or set from outside.
+    /// The day named for it, and what kind of day that is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    /// To whom it is owed.
+    #[serde(skip_serializing_if = "DueIs::is_proposed")]
+    pub due_is: DueIs,
+    /// What an agreed or set day rests on: the person's words, or the filed
+    /// paper that states it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub due_rests_on: Option<String>,
+    /// Who it is for. That someone waits for it is no promise yet.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
     /// The time of its newest line, that line's `done` and chat.
@@ -84,6 +113,8 @@ impl Strand {
             open_since: None,
             waits_for: None,
             due: None,
+            due_is: DueIs::Proposed,
+            due_rests_on: None,
             to: None,
             last: String::new(),
             done: String::new(),
@@ -103,8 +134,10 @@ impl Strand {
         date(&self.last).map_or(0, |d| (today - d).num_days())
     }
 
-    /// Days until the agreed day; negative when it has passed.
+    /// Days until the day agreed or set; negative when it has passed. A
+    /// target is never late.
     pub fn days_left(&self, today: NaiveDate) -> Option<i64> {
+        self.due_is.is_firm().then_some(())?;
         Some((date(self.due.as_deref()?)? - today).num_days())
     }
 
@@ -114,15 +147,15 @@ impl Strand {
 
     /// Too long untouched to be shown as more than a name.
     pub fn faded(&self, today: NaiveDate) -> bool {
-        self.due.is_none() && self.untouched(today) > FADED_DAYS
+        self.due_is.is_proposed() && self.untouched(today) > FADED_DAYS
     }
 
-    /// The bracket behind its text: ` [due 2027-01-15, to J. Doe, waits for
-    /// me]`; empty when nothing of it is known.
+    /// The bracket behind its text: ` [due 2027-01-15, for J. Doe, waits for
+    /// me]`, or `target 2027-01-15`; empty when nothing of it is known.
     pub fn tag(&self) -> String {
         let parts: Vec<String> = [
-            ("due", &self.due),
-            ("to", &self.to),
+            (due_word(self.due_is), &self.due),
+            ("for", &self.to),
             ("waits for", &self.waits_for),
         ]
         .into_iter()
@@ -152,6 +185,10 @@ impl Strand {
         )
     }
 
+    fn set_due(&mut self, due: Option<String>, is: DueIs, rests_on: Option<String>) {
+        (self.due, self.due_is, self.due_rests_on) = (due, is, rests_on);
+    }
+
     /// Takes in a later line.
     fn take(&mut self, l: &NoteLog, at: &str, session: &str) {
         // A line without `open` on an ended strand adds to its history and
@@ -159,7 +196,8 @@ impl Strand {
         if self.ended.is_some() && l.open.is_some() {
             // Woken: nothing agreed before the end holds.
             (self.ended, self.ended_on) = (None, None);
-            (self.waits_for, self.due, self.to) = (None, None, None);
+            (self.waits_for, self.to) = (None, None);
+            self.set_due(None, DueIs::Proposed, None);
         }
         if let Some(o) = &l.open {
             self.open = Some(o.clone());
@@ -168,13 +206,19 @@ impl Strand {
         }
         // What a line leaves out stands, so that a date is never lost by
         // silence; an empty value clears it.
-        for (mine, given) in [
-            (&mut self.waits_for, &l.waits_for),
-            (&mut self.due, &l.due),
-            (&mut self.to, &l.to),
-        ] {
+        for (mine, given) in [(&mut self.waits_for, &l.waits_for), (&mut self.to, &l.to)] {
             if let Some(v) = given {
                 *mine = (!v.is_empty()).then(|| v.clone());
+            }
+        }
+        match l.due.as_deref() {
+            None => {}
+            Some("") => self.set_due(None, DueIs::Proposed, None),
+            // A target beside a day that binds changes nothing.
+            Some(_) if self.due_is.is_firm() && !l.due_is.is_firm() => {}
+            Some(d) => {
+                let on = l.quote.as_ref().or(l.source.as_ref()).cloned();
+                self.set_due(Some(d.to_string()), l.due_is, on);
             }
         }
         // Words from before what is open now do not end it.
@@ -239,6 +283,11 @@ pub(crate) fn strands_without<'a>(
     }
     out.sort_by(|a, b| (&a.project, &a.name).cmp(&(&b.project, &b.name)));
     out
+}
+
+/// How a day is named: only one that binds is due.
+pub(crate) fn due_word(is: DueIs) -> &'static str {
+    if is.is_firm() { "due" } else { "target" }
 }
 
 /// Whose turn it is, in one spelling when it is the person's.
@@ -376,11 +425,15 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
     let Some(name) = &l.strand else {
         if l.ended
             || l.position.is_some()
-            || [&l.waits_for, &l.due, &l.to, &l.quote]
+            || l.due_is.is_firm()
+            || [&l.waits_for, &l.due, &l.to, &l.source, &l.quote]
                 .iter()
                 .any(|x| x.is_some())
         {
-            p.push("position, waits_for, due, to, ended and quote go with a strand".into());
+            p.push(
+                "position, waits_for, due, due_is, to, source, ended and quote go with a strand"
+                    .into(),
+            );
         }
         return p;
     };
@@ -403,8 +456,7 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
         && (d.len() != 10 || europenny_facts::parse_iso_date(d).is_none())
     {
         p.push(
-            "due is a day YYYY-MM-DD agreed with someone or set from outside; leave a wish out"
-                .into(),
+            "due is a day YYYY-MM-DD: a target, or with due_is one agreed with someone or set from outside".into(),
         );
     }
     if l.ended {
@@ -414,8 +466,19 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
         if l.quote.is_none() {
             p.push("ended needs quote: the person's typed words that it is done or dropped".into());
         }
-    } else if l.quote.is_some() {
-        p.push("quote goes with ended: true".into());
+    }
+    let firm = l.due_is.is_firm();
+    if firm && l.due.as_deref().is_none_or(|d| d.trim().is_empty()) {
+        p.push("due_is goes with due".into());
+    }
+    if firm && l.quote.is_none() && l.source.is_none() {
+        p.push("due_is agreed or set needs quote, the person's words at position that say so, or source, the filed paper that states the day; without either it is a target: leave due_is out".into());
+    }
+    if l.quote.is_some() && !l.ended && !firm {
+        p.push("quote goes with ended, or with due_is agreed or set".into());
+    }
+    if l.source.is_some() && !firm {
+        p.push("source goes with due_is agreed or set".into());
     }
     p
 }
@@ -514,8 +577,8 @@ pub enum Matters {
     Overdue,
     /// Agreed for one of the next [`DUE_DAYS`] days.
     Due,
-    /// The person's turn, promised to someone, without a day.
-    Owed,
+    /// The person's turn and meant for someone, without a day that binds.
+    Awaited,
     /// Someone else's turn, and no word for more than [`CHASE_DAYS`] days.
     Chase,
     /// The person's turn, untouched for [`QUIET_DAYS`] days.
@@ -539,7 +602,7 @@ impl Matters {
         match left {
             Some(d) if d < 0 => Matters::Overdue,
             Some(d) if d <= DUE_DAYS => Matters::Due,
-            None if s.waits_for_me() && s.to.is_some() => Matters::Owed,
+            None if s.waits_for_me() && s.to.is_some() => Matters::Awaited,
             None if s.faded(today) => Matters::Faded,
             _ if other && quiet > CHASE_DAYS => Matters::Chase,
             None if s.waits_for_me() && quiet >= QUIET_DAYS => Matters::Quiet,
@@ -554,7 +617,7 @@ impl Matters {
         match self {
             Matters::Overdue => "overdue".into(),
             Matters::Due => format!("due within {DUE_DAYS} days"),
-            Matters::Owed => "owed to someone".into(),
+            Matters::Awaited => "meant for someone, no day agreed".into(),
             Matters::Chase => format!("waiting for others over {CHASE_DAYS} days"),
             Matters::Quiet => format!("waiting for the person, quiet {QUIET_DAYS} days or more"),
             Matters::Later => "due later".into(),
@@ -569,14 +632,14 @@ impl Matters {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct NowLine {
     pub why: Matters,
-    /// Days overdue, until the day, since the promise, or untouched.
+    /// Days overdue, until the day, since it is open, or untouched.
     pub days: i64,
     #[serde(flatten)]
     pub strand: Strand,
 }
 
 impl NowLine {
-    /// `overdue 3 days  birch / audit-export: Send the spec, to Jo [me]`.
+    /// `overdue 3 days  birch / audit-export: Send the spec, for Jo [me]`.
     pub fn line(&self) -> String {
         let s = &self.strand;
         let n = self.days;
@@ -584,7 +647,7 @@ impl NowLine {
         let why = match self.why {
             Matters::Overdue => format!("overdue {n} {days}"),
             Matters::Due => format!("due {}", s.due.as_deref().unwrap_or_default()),
-            Matters::Owed => "owed".into(),
+            Matters::Awaited => "awaited".into(),
             Matters::Chase => "chase".into(),
             _ => "quiet".into(),
         };
@@ -596,7 +659,7 @@ impl NowLine {
         }
         match self.why {
             Matters::Overdue | Matters::Due => {}
-            Matters::Owed => turn.push(format!(
+            Matters::Awaited => turn.push(format!(
                 "since {}",
                 s.open_since.as_deref().unwrap_or(day(&s.last))
             )),
@@ -607,7 +670,8 @@ impl NowLine {
             s.project,
             s.name,
             crate::project::cut(s.open.as_deref().unwrap_or("not stated"), NOW_CHARS),
-            s.to.as_ref().map_or(String::new(), |t| format!(", to {t}")),
+            s.to.as_ref()
+                .map_or(String::new(), |t| format!(", for {t}")),
             if turn.is_empty() {
                 String::new()
             } else {
@@ -640,7 +704,7 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
             let days = match why {
                 Matters::Overdue => -s.days_left(today).unwrap_or(0),
                 Matters::Due | Matters::Later => s.days_left(today).unwrap_or(0),
-                Matters::Owed => s
+                Matters::Awaited => s
                     .open_since
                     .as_deref()
                     .and_then(date)

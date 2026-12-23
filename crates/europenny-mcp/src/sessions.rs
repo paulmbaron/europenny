@@ -126,11 +126,14 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "open": {"type": "string", "maxLength": 300, "description": "What is open, one line."},
                             "files": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Files that changed."},
                             "strand": {"type": "string", "maxLength": 60, "description": "In a project: the strand of work the line belongs to, kebab-case, the name the project card shows; one entry per strand. For what outlives the week or someone waits for."},
+                            "position": {"type": "integer", "minimum": 1, "description": "With strand: the typed message the line rests on, or that led to the work. Its time orders the lines."},
                             "waits_for": {"type": "string", "maxLength": 80, "description": "Whose turn it is: me for the person, else a name. Left out, it stands as it was; empty clears. So for due and to."},
-                            "due": {"type": "string", "maxLength": 10, "description": "YYYY-MM-DD, only a day agreed with someone or set from outside."},
-                            "to": {"type": "string", "maxLength": 80, "description": "To whom it is owed."},
+                            "due": {"type": "string", "maxLength": 10, "description": "YYYY-MM-DD: a target or wish, unless due_is says more."},
+                            "due_is": {"type": "string", "enum": ["proposed", "agreed", "set"], "description": "agreed with someone, or set from outside (a deadline, an exam day): with quote or source. Left out: proposed."},
+                            "source": {"type": "string", "maxLength": 256, "description": "Instead of quote for a day: the sheet id or indexed file that states it as a deadline."},
+                            "to": {"type": "string", "maxLength": 80, "description": "Who it is for."},
                             "ended": {"type": "boolean", "description": "Full profile, with quote: the person says it is done or dropped. done says how it was solved and where the file is."},
-                            "quote": {"type": "string", "maxLength": 500, "description": "With ended: the person's typed words in this chat."}
+                            "quote": {"type": "string", "maxLength": 500, "description": "The person's typed words at position, by the rules of a resolution's quote: with ended that it is done, with due_is that the day is agreed or set."}
                         }
                     }},
                     "reader_session": {"type": "string", "maxLength": 100, "description": "Your own session id: it is never queued for reading."},
@@ -160,7 +163,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "projects",
-            description: "The person's active projects (one undertaking across sessions: a move, a job change, something being built), one line each, and first what matters now over all of them: at most seven strands of work, overdue and promised ones first, the rest counted. For \"what is next\", \"what do I owe\". With all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>.",
+            description: "The person's active projects (one undertaking across sessions: a move, a job change, something being built), one line each, and first what matters now over all of them: at most seven strands of work, agreed days first, everything overdue, the rest counted. For \"what is next\". With all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>.",
             input_schema: schema(
                 json!({"all": {"type": "boolean", "description": "Also parked and done projects."}}),
                 &[],

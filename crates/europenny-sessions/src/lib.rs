@@ -119,7 +119,7 @@ pub use setup::{
     root_of_transcript, salvage_roots, set_aside_name,
 };
 pub use strand::{
-    FADED_DAYS, MANY_STRANDS, ME, Matters, Now, NowLine, QUIET_DAYS, Strand, name_problem,
+    DueIs, FADED_DAYS, MANY_STRANDS, ME, Matters, Now, NowLine, QUIET_DAYS, Strand, name_problem,
     now_view, strands,
 };
 pub use transcript::{

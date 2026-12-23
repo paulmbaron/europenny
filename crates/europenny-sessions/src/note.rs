@@ -46,7 +46,7 @@ use crate::record::{
     current_topics, earlier_version, live_for, parse, record_id, render, settle, version_id,
     words_digest,
 };
-use crate::strand::{TakenBack, end_problem, is_gone, line_time, strands_without};
+use crate::strand::{DueIs, TakenBack, due_word, end_problem, is_gone, line_time, strands_without};
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
 };
@@ -123,10 +123,15 @@ pub struct LogDraft {
     /// leaves out stands; an empty value clears it. So for `due` and `to`.
     #[serde(default)]
     pub waits_for: Option<String>,
-    /// The day agreed with someone or set from outside, never a wish.
+    /// A day: a target unless `due_is` says that it binds, which rests on
+    /// `quote` or on `source`, a filed paper that states it as a deadline.
     #[serde(default)]
     pub due: Option<String>,
-    /// To whom it is owed.
+    #[serde(default)]
+    pub due_is: DueIs,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Who it is for.
     #[serde(default)]
     pub to: Option<String>,
     /// The typed message the line rests on: the person's words, or those
@@ -1905,8 +1910,8 @@ pub fn note_session(
                     format!(
                         "{}{}{}{}",
                         o.trim(),
-                        of("due", &x.due),
-                        of("to", &x.to),
+                        of(due_word(x.due_is), &x.due),
+                        of("for", &x.to),
                         of("waits for", &x.waits_for)
                     )
                 }),
@@ -1915,6 +1920,8 @@ pub fn note_session(
                 position: None,
                 waits_for: None,
                 due: None,
+                due_is: DueIs::Proposed,
+                source: None,
                 to: None,
                 ended: false,
                 quote: None,
@@ -2157,8 +2164,25 @@ pub fn note_session(
         }
         if let Some(q) = l.quote.as_ref().filter(|_| m.is_some()) {
             problems.extend(statement_holds(m, client, pos, q).err().map(|e| {
-                format!("{at}: only the person's plain statement ends a strand: {e}. If it is in doubt, leave ended out and ask them whether it is done")
+                if l.ended {
+                    format!("{at}: only the person's plain statement ends a strand: {e}. If it is in doubt, leave ended out and ask them whether it is done")
+                } else {
+                    format!("{at}: a day binds only by the person's plain statement: {e}. Without one it is a target: leave due_is and quote out")
+                }
             }));
+        }
+    }
+    // A day a filed paper states: found among its deadlines.
+    for (i, l) in logs.iter().enumerate() {
+        if let (Some(src), Some(due)) = (&l.source, &l.due) {
+            let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
+            let named = format!("{} | {}", src.trim(), due.trim());
+            if let Err(ps) = settles_value(cfg, fb.as_ref(), &[named]) {
+                problems.extend(
+                    ps.into_iter()
+                        .map(|e| format!("log {}: source: {e}", i + 1)),
+                );
+            }
         }
     }
     // The area logs and the strands are made from every note: one that a
@@ -2387,6 +2411,11 @@ pub fn note_session(
             strand: x.strand.clone(),
             waits_for: x.waits_for.as_deref().map(crate::strand::whose_turn),
             due: x.due.as_ref().map(|v| v.trim().to_string()),
+            due_is: x.due_is,
+            source: x
+                .source
+                .as_ref()
+                .map(|v| europenny_facts::one_line(v.trim())),
             to: x.to.as_ref().map(|v| europenny_facts::one_line(v.trim())),
             ended: x.ended,
             quote: x
