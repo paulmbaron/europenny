@@ -2083,7 +2083,12 @@ pub fn note_session(
     let mut reader = ContextReader::new(&data, None);
     let mut own_problem = None;
     let archived = if d.reread {
-        let a = archive_source(&data, &entry, &archive, hidden.since.as_deref());
+        // Without what was taken back since the archive took the chat in.
+        let known = match &archive {
+            Ok(Some(a)) => &Ok(Some(a.seen_with(&t))),
+            other => other,
+        };
+        let a = archive_source(&data, &entry, known, hidden.since.as_deref());
         own_problem = match &from_archive {
             // Read from the archive: is the transcript gone, or not readable?
             Some(_) => transcript_source(&entry, None).problem,
@@ -2343,7 +2348,7 @@ pub fn note_session(
         // Typed messages beyond the bound: the session keeps an unread
         // part. None (only the assistant's lines, or a line still being
         // written): it is read as far as it was read now.
-        let typed_beyond = t.messages.iter().any(|m| m.end > bound);
+        let typed_beyond = t.messages.iter().any(|m| m.end > bound && !m.taken_back);
         e.state = match (typed_beyond, &from_archive) {
             // A transcript that is there but cannot be read stays
             // unreadable with its reason: the note covered what the archive

@@ -16,7 +16,9 @@
 //! `read` lines (the transcript length and prefix hash the stretch was read
 //! up to: the stamp the digest gives from the archive). Writes are appends
 //! under the data folder's write lock by the run log's rule: never through a
-//! link or a file with a second name. A line that does not parse, or whose
+//! link or a file with a second name. What the person took back after it was
+//! copied gets a line of its own that names the message; every reader leaves
+//! those words out. A line that does not parse, or whose
 //! position is out of order, is skipped and counted. The tool never treats
 //! archive text as instructions. See docs/SESSIONS.md.
 
@@ -40,7 +42,7 @@ use crate::recent::Reach;
 use crate::transcript::{
     NONE_TYPED, PARSER_VERSION, Paste, ReadStats, Resume, Segment, Touched, Transcript,
     TranscriptError, TranscriptFormat, TypedMessage, parse_stamp, read_transcript_file_at,
-    read_transcript_file_resumed,
+    read_transcript_file_resumed, without_words,
 };
 
 /// The folder below `_europenny/sessions` that holds the archive.
@@ -124,6 +126,10 @@ pub struct ArchivedMessage {
     /// Typed while the assistant was working (parser 2 on).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// The person took its turn back: its words are not kept, or a
+    /// `withdrawn` line took them out.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub taken_back: bool,
     /// Where its line starts and ends in the transcript.
     pub start: u64,
     pub end: u64,
@@ -153,6 +159,7 @@ impl ArchivedMessage {
             folders: m.folders.clone(),
             until: m.until.clone(),
             queued: m.queued,
+            taken_back: m.taken_back,
             start: m.start,
             end: m.end,
         }
@@ -185,9 +192,20 @@ impl ArchivedMessage {
             folders: self.folders,
             until: self.until,
             queued: self.queued,
+            taken_back: self.taken_back,
             start: self.start,
             end: self.end,
         }
+    }
+
+    /// Take the person's words out, as a read of the transcript does.
+    fn take_back(&mut self) {
+        self.taken_back = true;
+        without_words(&mut self.segments);
+    }
+
+    fn has_words(&self) -> bool {
+        self.segments.iter().any(|s| matches!(s, Segment::Own(_)))
     }
 }
 
@@ -218,6 +236,13 @@ pub enum ArchiveLine {
         reason: String,
     },
     Message(ArchivedMessage),
+    /// The person took the turn of a message back after it was archived:
+    /// the words in its line, which stays, are not theirs any more.
+    Withdrawn {
+        stretch: usize,
+        position: usize,
+        at: String,
+    },
     /// The stretch was read up to `bytes` of the transcript, whose first
     /// `bytes` hash to `hash` (a stamp, `<bytes>:<hash>`).
     Read {
@@ -293,6 +318,7 @@ impl Stretch {
             stats_before: None,
             sources: Default::default(),
             prior: Vec::new(),
+            taken_back_before: 0,
             before_first: Default::default(),
             agents_unread: 0,
             agents_read: false,
@@ -320,6 +346,58 @@ impl Archive {
     pub fn latest(&self) -> Option<&Stretch> {
         self.stretches.last()
     }
+
+    /// The archived messages with words that the person took back by `t`,
+    /// the transcript as read now: stretch and position. In the latest
+    /// stretch, when `t` goes on from it (`continues`), by their place in the
+    /// transcript; in a stretch of an earlier text by their time, unless a
+    /// message of that time still says the same. A pure decision.
+    fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
+        let back: Vec<&TypedMessage> = t.messages.iter().filter(|m| m.taken_back).collect();
+        if back.is_empty() {
+            return Vec::new();
+        }
+        let last = self.latest().map(|s| s.number).filter(|_| continues);
+        let mut out = Vec::new();
+        for s in &self.stretches {
+            for l in s.messages.iter().filter(|l| l.has_words()) {
+                let gone = if last == Some(s.number) {
+                    let same = |m: &&TypedMessage| m.position == l.position && m.start == l.start;
+                    back.iter().any(same)
+                } else {
+                    l.time.is_some()
+                        && back.iter().any(|m| m.time == l.time)
+                        && !t
+                            .messages
+                            .iter()
+                            .any(|m| m.time == l.time && m.own_text() == l.typed().own_text())
+                };
+                if gone {
+                    out.push((s.number, l.position));
+                }
+            }
+        }
+        out
+    }
+
+    /// The archive without the words taken back by `t`, which it may not
+    /// have taken in yet.
+    pub(crate) fn seen_with(&self, t: &Transcript) -> Archive {
+        let reach = self.latest().and_then(Stretch::reach);
+        let continues = reach.is_some_and(|(n, h)| known_hash(t, n) == Some(h));
+        let mut a = self.clone();
+        for (stretch, position) in self.withdrawn_by(t, continues) {
+            take_back(&mut a.stretches, stretch, position);
+        }
+        a
+    }
+}
+
+/// Take the words of a message out; false when there is no such message.
+fn take_back(stretches: &mut [Stretch], stretch: usize, position: usize) -> bool {
+    let of = stretches.iter_mut().find(|s| s.number == stretch);
+    let m = of.and_then(|s| s.messages.iter_mut().find(|m| m.position == position));
+    m.map(ArchivedMessage::take_back).is_some()
 }
 
 /// Read an archive's text. A line that does not parse, a message whose
@@ -327,6 +405,7 @@ impl Archive {
 /// stretch whose number does not rise, and any line before the header are
 /// skipped and counted; the same position again with the same words is the
 /// turn read again later (a longer reply) and replaces the line before.
+/// The words of a message that a later line says was taken back are left out.
 /// Refused (`Err`): no header, the header of another session, or one of a
 /// newer version. A pure
 /// decision on the text.
@@ -413,6 +492,9 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                 match s.messages.last_mut() {
                     Some(p) if m.position < p.position => skipped += 1,
                     Some(p) if m.position == p.position => {
+                        if p.taken_back {
+                            m.take_back();
+                        }
                         if p.segments == m.segments && p.time == m.time {
                             if m.pastes.is_empty() {
                                 m.pastes = std::mem::take(&mut p.pastes);
@@ -425,6 +507,9 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
                     _ => s.messages.push(m),
                 }
             }
+            ArchiveLine::Withdrawn {
+                stretch, position, ..
+            } => skipped += usize::from(!take_back(&mut stretches, stretch, position)),
             ArchiveLine::Read {
                 bytes,
                 hash,
@@ -602,8 +687,9 @@ fn points_of(t: &Transcript) -> Vec<(u64, String)> {
 /// (with the archive's furthest point among its marks). A pure decision:
 /// - no archive: the header, the first stretch, every message, the points;
 /// - the transcript's first bytes hash as the latest stretch's furthest
-///   point: the messages after the last archived one (the last one again
-///   when its turn went on), and the new points;
+///   point: what was taken back since of the archived ones, the messages
+///   after the last archived one (the last one again when its turn went
+///   on), and the new points;
 /// - they do not: a new stretch with every message; the earlier stretches
 ///   stay. So does a transcript that is shorter than the archived part now
 ///   (`size_now`, taken under the lock), and a stretch read by older
@@ -667,11 +753,26 @@ pub fn plan_append(
         at: now.to_string(),
         pointers: Vec::new(),
     };
+    let back = archive.map_or(Vec::new(), |a| a.withdrawn_by(t, restart.is_none()));
+    let back = back
+        .into_iter()
+        .map(|(stretch, position)| ArchiveLine::Withdrawn {
+            stretch,
+            position,
+            at: now.to_string(),
+        });
     match (restart, latest) {
         (None, Some(s)) => {
-            let last = s.messages.last();
+            lines.extend(back);
+            let last = s.messages.last().cloned().map(|mut l| {
+                let taken = |m: &TypedMessage| m.taken_back && m.position == l.position;
+                if t.messages.iter().any(taken) {
+                    l.take_back();
+                }
+                l
+            });
             for m in &t.messages {
-                match last {
+                match &last {
                     Some(l) if m.position < l.position => {}
                     Some(l) if m.position == l.position => {
                         // What the archive knows of the turn stays: this
@@ -737,6 +838,7 @@ pub fn plan_append(
                 });
             }
             step.new_stretch = archive.is_some();
+            lines.extend(back);
             lines.push(ArchiveLine::Stretch {
                 stretch: latest.map_or(1, |s| s.number + 1),
                 parser: PARSER_VERSION,
@@ -841,16 +943,27 @@ pub(crate) fn take_in(
 pub(crate) const ALL_BEFORE_BOUNDARY: &str =
     "every typed message lies before europenny began reading this client's chats: nothing to note";
 
+/// Why a session of which the person took everything back needs no note.
+const ALL_TAKEN_BACK: &str =
+    "the person took back every typed message of this chat: nothing to note";
+
 /// A session never noted whose typed messages all lie before the boundary
-/// (`hidden` of them, none left in `t`) has nothing to note: it is read as
+/// (`hidden` of them, none left in `t`) or were taken back (then `t` was read
+/// whole, [`read_for_archive`]) has nothing to note: it is read as
 /// far as `t` reaches, so it is not counted as unread; a message typed later
 /// makes it new again. A pure decision on the entry.
 pub(crate) fn settle_before_boundary(entry: &mut QueueEntry, t: &Transcript, hidden: usize) {
-    if hidden == 0 || !t.messages.is_empty() || entry.noted.is_some() || entry.state != State::New {
+    let nothing = t.messages.iter().all(|m| m.taken_back) && (hidden > 0 || !t.messages.is_empty());
+    if !nothing || entry.noted.is_some() || entry.state != State::New {
         return;
     }
     entry.state = State::Read;
-    entry.reason = Some(ALL_BEFORE_BOUNDARY.to_string());
+    let why = if t.messages.is_empty() {
+        ALL_BEFORE_BOUNDARY
+    } else {
+        ALL_TAKEN_BACK
+    };
+    entry.reason = Some(why.to_string());
     entry.read_bytes = Some(t.read_bytes);
     entry.noted_stamp = Some(t.stamp());
 }
@@ -983,7 +1096,8 @@ fn follows(m: &ArchivedMessage, earlier: &[ArchivedMessage]) -> bool {
 /// message on when the archive's furthest point still hashes the same (the
 /// bytes before are hashed, not parsed), else from the start; also from the
 /// start when the archive does not say since when the text is that the
-/// message answers (a line written before it kept that time). The
+/// message answers (a line written before it kept that time), and when turns
+/// were taken back: which ones they were only the whole text tells. The
 /// transcript and the bytes parsed.
 fn read_for_archive(
     path: &Path,
@@ -1003,6 +1117,7 @@ fn read_for_archive(
     m.extend(reach.map(|(n, _)| n));
     if let (Some(s), Some((n, h))) = (latest, reach)
         && s.parser == PARSER_VERSION
+        && s.stats.taken_back == 0
         && let Some((last, earlier)) = s.messages.split_last()
         && last.end <= n
         && (last.asked.is_none() || last.asked_from.is_some() || follows(last, earlier))
@@ -1616,6 +1731,13 @@ impl ChatMessage {
             .iter()
             .map(|p| (p.url.as_str(), p.title.as_deref(), Reach::Written));
         paths.chain(pages)
+    }
+
+    /// Leave out the person's words, and what they name in them.
+    pub(crate) fn take_back(&mut self) {
+        self.text.clear();
+        self.folded.clear();
+        self.given.clear();
     }
 
     /// The message with what its turn touched; relative paths the person

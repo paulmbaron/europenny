@@ -789,6 +789,7 @@ fn archive_lines_are_read_strictly_but_skipped_one_by_one() {
             folders: vec![],
             until: None,
             queued: false,
+            taken_back: false,
             start: 10 * p as u64,
             end: 10 * p as u64 + 5,
         }))

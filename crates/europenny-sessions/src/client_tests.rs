@@ -86,6 +86,26 @@ impl World {
     fn digest(&self, id: &str) -> Result<SessionDigest, SessionError> {
         session_digest(&self.data, id, DigestRequest::default())
     }
+
+    /// A note of [`THREAD`] with one decision.
+    fn note(
+        &self,
+        stamp: &str,
+        position: usize,
+        quote: &str,
+        reread: bool,
+    ) -> Result<NoteOutcome, SessionError> {
+        let d = json!({"session": THREAD, "stamp": stamp, "reread": reread,
+            "resolutions": [{"area": "auto", "kind": "decision", "topic": "car",
+                "text": "The person decided about the car.", "quote": quote,
+                "position": position}]});
+        note_session(
+            &europenny_intake::IntakeConfig::new(&self.data),
+            &serde_json::from_value(d).unwrap(),
+            LATER,
+            By::Full,
+        )
+    }
 }
 
 fn set_time(p: &Path, t: &str) {
@@ -560,4 +580,307 @@ fn a_decision_typed_in_codex_is_noted_with_its_quote() {
     let m = t.message(d.turns[0].position).unwrap();
     assert_eq!(m.check_quote("We sell the boat in May."), QuoteCheck::Whole);
     assert_eq!(m.check_quote("Noted."), QuoteCheck::NotFound);
+}
+
+const CAR: &str = "I decided to sell my car.";
+
+/// The client's line that `n` turns were taken back.
+fn back(at: &str, n: u64) -> String {
+    crate::transcript::codex_tests::row(
+        at,
+        "event_msg",
+        json!({"type": "thread_rolled_back", "num_turns": n}),
+    )
+}
+
+#[test]
+fn words_taken_back_after_they_were_archived_are_no_evidence() {
+    let w = World::found();
+    // Typed, and archived by a sweep.
+    let mut lines = vec![
+        head("2026-12-20T10:00:00.000Z", THREAD, json!({})),
+        user("2026-12-20T10:00:01.000Z", THREAD, CAR),
+        agent("2026-12-20T10:00:05.000Z", THREAD, "Noted."),
+    ];
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    let stamp = w.digest(THREAD).unwrap().stamp;
+    assert_eq!(archived_chats(&w.data).unwrap().messages().count(), 1);
+    // Taken back, read by a later sweep; then the transcript goes.
+    lines.push(back("2026-12-20T10:30:00.000Z", 1));
+    let p = w.put(THREAD, &lines);
+    w.sweep(LATER);
+    std::fs::remove_file(p).unwrap();
+    w.sweep(LATER);
+    let d = w.digest(THREAD).unwrap();
+    assert!(d.from_archive.is_some());
+    assert!(!d.render_text().contains("sell my car"), "{d:?}");
+    let chats = archived_chats(&w.data).unwrap();
+    assert!(chats.messages().all(|m| m.text.is_empty()), "{chats:?}");
+    // Neither the stamp from before nor the one of now lets it be quoted.
+    std::fs::create_dir_all(w.data.join("auto")).unwrap();
+    for s in [&stamp, &d.stamp] {
+        assert!(w.note(s, 1, CAR, false).is_err());
+    }
+    assert!(read_records(&w.data).unwrap().is_empty());
+}
+
+#[test]
+fn a_chat_with_nothing_taken_back_is_archived_as_before() {
+    let w = World::found();
+    let mut lines = chat(THREAD);
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    lines.push(user("2026-12-20T11:00:00.000Z", THREAD, "Not under 4000."));
+    lines.push(agent(
+        "2026-12-20T11:00:05.000Z",
+        THREAD,
+        "Cash or transfer?",
+    ));
+    lines.push(user("2026-12-20T11:01:00.000Z", THREAD, "Cash only."));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    let text = std::fs::read_to_string(archive_path(&w.data, THREAD)).unwrap();
+    let path = serde_json::to_string(&w.entry(THREAD).unwrap().transcript).unwrap();
+    let kept = read_archive(&w.data, THREAD).unwrap().unwrap();
+    let peak = kept.latest().unwrap().stats.buffer_peak;
+    let text = text
+        .replace(&path, "\"T\"")
+        .replace(&format!("\"buffer_peak\":{peak}"), "\"buffer_peak\":0");
+    // The bytes the archive held before it knew of turns taken back.
+    let (n, hash) = crate::archive::fingerprint(text.as_bytes());
+    assert_eq!((n, hash.as_str()), (1636, "cc18b1ee2fed9211f241"), "{text}");
+}
+
+const BOAT: &str = "We sell the boat in May.";
+const ANCHOR: &str = "The anchor goes with it.";
+const PRICE: &str = "Not under 4000.";
+
+/// Three messages of which the last two are taken back, and one typed after.
+fn set_back(more: serde_json::Value) -> (Vec<String>, Vec<String>) {
+    let at = |m: u32| format!("2026-12-20T10:{m:02}:00.000Z");
+    let before = vec![
+        head(&at(0), THREAD, more),
+        user(&at(1), THREAD, BOAT),
+        agent(&at(2), THREAD, "With the anchor?"),
+        user(&at(3), THREAD, CAR),
+        agent(&at(4), THREAD, "And the anchor?"),
+        user(&at(5), THREAD, ANCHOR),
+        agent(&at(6), THREAD, "Noted."),
+    ];
+    let after = vec![back(&at(10), 2), user(&at(11), THREAD, PRICE)];
+    (before, after)
+}
+
+fn live(w: &World) -> Transcript {
+    let p = w.entry(THREAD).unwrap().transcript;
+    read_transcript_file(Path::new(&p), u64::MAX, Some(THREAD)).unwrap()
+}
+
+fn searched(w: &World) -> Vec<String> {
+    let c = archived_chats(&w.data).unwrap();
+    let words = c.messages().map(|m| m.text.clone());
+    words.filter(|t| !t.is_empty()).collect()
+}
+
+/// The archive says what the live reader says, whatever else came in the
+/// same read, also of a packed file and of a fork.
+#[test]
+fn the_archive_agrees_with_the_transcript_after_a_set_back() {
+    let fork = json!({"forked_from_id": "0199a1b2-0000-7000-8000-00000000000b"});
+    for (more, packed) in [(json!({}), false), (json!({}), true), (fork, false)] {
+        let w = World::found();
+        let (mut lines, after) = set_back(more);
+        w.put(THREAD, &lines);
+        w.sweep(LATER);
+        assert_eq!(searched(&w), [BOAT, CAR, ANCHOR]);
+        let early = w.digest(THREAD).unwrap().stamp;
+        let first = std::fs::read_to_string(archive_path(&w.data, THREAD)).unwrap();
+        lines.extend(after);
+        let mut p = w.put(THREAD, &lines);
+        // Before a sweep has it, recent work goes by it already.
+        let words = |w: &World| -> Vec<String> {
+            let c = chat_work(&w.data, &mut ChatCache::default(), u64::MAX).unwrap();
+            let mut t: Vec<String> = c.turns.into_iter().map(|m| m.text).collect();
+            t.retain(|t| !t.is_empty());
+            t.sort();
+            t
+        };
+        assert_eq!(words(&w), [PRICE, BOAT]);
+        if packed {
+            p = w.pack(&p);
+        }
+        let rep = w.sweep(LATER);
+        assert_eq!((rep.archive.messages, rep.archive.stretches), (1, 0));
+        assert_eq!(searched(&w), [BOAT, PRICE]);
+        assert_eq!(words(&w), [PRICE, BOAT]);
+        // Only added to.
+        let text = std::fs::read_to_string(archive_path(&w.data, THREAD)).unwrap();
+        assert!(text.starts_with(&first));
+        assert_eq!(text.matches("\"kind\":\"withdrawn\"").count(), 2, "{text}");
+        let t = live(&w);
+        let kept = read_archive(&w.data, THREAD).unwrap().unwrap();
+        assert_eq!(kept.skipped, 0);
+        let kept = kept.latest().unwrap().transcript(THREAD, None);
+        assert_eq!(kept.messages, t.messages);
+        assert_eq!((&kept.stats, kept.stamp()), (&t.stats, t.stamp()));
+        // What the new message answers is not what was said in between.
+        let m = t.message(4).unwrap();
+        assert_eq!(m.asked.as_deref(), Some("With the anchor?"));
+        // Swept again: nothing new. Grown: the next message only.
+        w.sweep(LATER);
+        assert_eq!(
+            std::fs::read_to_string(archive_path(&w.data, THREAD)).unwrap(),
+            text
+        );
+        if packed {
+            std::fs::remove_file(&p).unwrap();
+        }
+        lines.push(user("2026-12-20T10:20:00.000Z", THREAD, "Cash only."));
+        let p = w.put(THREAD, &lines);
+        let rep = w.sweep(LATER);
+        assert_eq!((rep.archive.messages, rep.archive.stretches), (1, 0));
+        // From the archive alone.
+        std::fs::remove_file(p).unwrap();
+        w.sweep(LATER);
+        assert_eq!(searched(&w), [BOAT, PRICE, "Cash only."]);
+        std::fs::create_dir_all(w.data.join("auto")).unwrap();
+        let d = w.digest(THREAD).unwrap();
+        assert!(d.from_archive.is_some());
+        assert!(!d.render_text().contains(ANCHOR));
+        for s in [&early, &d.stamp] {
+            let e = w.note(s, 3, ANCHOR, false).unwrap_err().to_string();
+            assert!(
+                e.contains("not in the person's own words of message 3"),
+                "{e}"
+            );
+        }
+        w.note(&d.stamp, 4, PRICE, false).unwrap();
+        let r = read_records(&w.data).unwrap();
+        assert_eq!((r.len(), r[0].position), (1, 4));
+        assert_eq!(r[0].asked.as_deref(), Some("With the anchor?"));
+    }
+}
+
+/// A turn taken back leaves nothing to read; the next message does.
+#[test]
+fn a_chat_taken_back_whole_is_not_unread() {
+    let w = World::found();
+    let mut lines = vec![
+        head("2026-12-20T10:00:00.000Z", THREAD, json!({})),
+        user("2026-12-20T10:00:01.000Z", THREAD, CAR),
+    ];
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(w.entry(THREAD).unwrap().state, State::New);
+    lines.push(back("2026-12-20T10:01:00.000Z", 1));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    let e = w.entry(THREAD).unwrap();
+    assert_eq!(e.state, State::Read, "{e:?}");
+    assert!(e.reason.unwrap().contains("took back"));
+    lines.push(user("2026-12-20T10:02:00.000Z", THREAD, BOAT));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(w.entry(THREAD).unwrap().state, State::New);
+    // Noted, then more typed and taken back: nothing beyond the note.
+    std::fs::create_dir_all(w.data.join("auto")).unwrap();
+    let stamp = w.digest(THREAD).unwrap().stamp;
+    w.note(&stamp, 2, BOAT, false).unwrap();
+    lines.push(user("2026-12-20T10:03:00.000Z", THREAD, ANCHOR));
+    lines.push(back("2026-12-20T10:04:00.000Z", 1));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(w.entry(THREAD).unwrap().state, State::Read);
+}
+
+/// A record noted before its words were taken back stays as it is; a
+/// re-read says that its chat no longer holds them, from the transcript
+/// before a sweep saw it, and from the archive alone.
+#[test]
+fn a_record_of_words_taken_back_is_marked_by_a_re_read() {
+    for from_archive in [false, true] {
+        let w = World::found();
+        std::fs::create_dir_all(w.data.join("auto")).unwrap();
+        let (mut lines, after) = set_back(json!({}));
+        w.put(THREAD, &lines);
+        w.sweep(LATER);
+        let stamp = w.digest(THREAD).unwrap().stamp;
+        w.note(&stamp, 2, CAR, false).unwrap();
+        let noted = read_records(&w.data).unwrap();
+        lines.extend(after);
+        let p = w.put(THREAD, &lines);
+        if from_archive {
+            w.sweep(LATER);
+            std::fs::remove_file(p).unwrap();
+            w.sweep(LATER);
+        }
+        assert_eq!(read_records(&w.data).unwrap(), noted);
+        // The read-only digest leaves the archive alone.
+        let stamp = w.digest(THREAD).unwrap().stamp;
+        assert!(w.note(&stamp, 2, CAR, true).is_err());
+        w.note(&stamp, 4, PRICE, true).unwrap();
+        let all = read_records(&w.data).unwrap();
+        let r = all.iter().find(|r| r.quote == CAR).unwrap();
+        assert!(r.message_gone.is_some(), "{from_archive}: {r:?}");
+        assert_eq!(r.id, noted[0].id);
+        // The note itself took it into the archive.
+        assert_eq!(searched(&w), [BOAT, PRICE]);
+    }
+}
+
+/// A rewritten transcript starts a stretch; words taken back in it are out
+/// of the earlier stretches too, others stay.
+#[test]
+fn words_taken_back_are_out_of_earlier_stretches() {
+    let w = World::found();
+    let (mut lines, after) = set_back(json!({}));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    lines[2] = agent("2026-12-20T10:02:00.000Z", THREAD, "With all of it?");
+    lines.extend(after);
+    w.put(THREAD, &lines);
+    assert_eq!(w.sweep(LATER).archive.stretches, 1);
+    assert_eq!(searched(&w), [BOAT, PRICE]);
+    // An archive that read past it before it kept such lines: the words go
+    // when the chat goes on.
+    let p = archive_path(&w.data, THREAD);
+    let text = std::fs::read_to_string(&p).unwrap();
+    let old: Vec<&str> = text.lines().filter(|l| !l.contains("withdrawn")).collect();
+    std::fs::write(&p, old.join("\n") + "\n").unwrap();
+    assert_eq!(searched(&w), [BOAT, CAR, ANCHOR, PRICE]);
+    lines.push(user("2026-12-20T10:20:00.000Z", THREAD, "Cash only."));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(searched(&w), [BOAT, PRICE, "Cash only."]);
+    // A line that names no message is counted, not fatal.
+    let p = archive_path(&w.data, THREAD);
+    let text = std::fs::read_to_string(p).unwrap();
+    let odd = text + "{\"kind\":\"withdrawn\",\"stretch\":9,\"position\":1,\"at\":\"x\"}\n";
+    assert_eq!(parse_archive(&odd, THREAD).unwrap().skipped, 1);
+    // What a version says that does not know a kind of line.
+    let e = parse_archive(&odd.replace("withdrawn", "later"), THREAD).unwrap_err();
+    assert!(e.contains(europenny_facts::NEWER_VERSION), "{e}");
+}
+
+/// What stands before a turn taken back is not newer for it: the boundary
+/// holds for what the next message answers.
+#[test]
+fn a_set_back_opens_nothing_before_the_boundary() {
+    let w = World::found();
+    let lines = [
+        head("2026-12-20T08:00:00.000Z", THREAD, json!({})),
+        user("2026-12-20T08:00:01.000Z", THREAD, "The old plan is off."),
+        agent("2026-12-20T08:00:05.000Z", THREAD, "Sell the old mast?"),
+        user("2026-12-20T10:00:00.000Z", THREAD, CAR),
+        back("2026-12-20T10:01:00.000Z", 1),
+        user("2026-12-20T10:02:00.000Z", THREAD, PRICE),
+    ];
+    let p = w.put(THREAD, &lines);
+    w.sweep(LATER);
+    let raw = std::fs::read_to_string(archive_path(&w.data, THREAD)).unwrap();
+    assert!(raw.contains(PRICE) && !raw.contains("mast") && !raw.contains(CAR));
+    std::fs::remove_file(p).unwrap();
+    let d = w.digest(THREAD).unwrap().render_text();
+    assert!(d.contains(PRICE) && !d.contains("mast"), "{d}");
 }
