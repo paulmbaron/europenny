@@ -225,7 +225,11 @@ fn a_strand_lives_until_the_person_ends_it() {
         NOW,
         By::Unattended,
     );
-    assert!(e.unwrap_err().to_string().contains("only the person ends"));
+    assert!(
+        e.unwrap_err()
+            .to_string()
+            .contains("leave out ended, quote")
+    );
     assert!(strand_of(&w, "export-spec").is_live());
     let out = w
         .send(end(Some("Sent it to Jo this morning.")), NOW, By::Full)
@@ -889,8 +893,8 @@ fn a_line_on_words_taken_back_does_not_count() {
 }
 
 /// What does not end a strand: a word with nothing before it, a sentence a
-/// question follows, one out of a long text that may be a paste, and words
-/// of an earlier part of the chat, whatever they were about.
+/// question follows, one out of a long text that may be a paste; also in an
+/// earlier part of the chat.
 #[test]
 fn a_doubtful_end_is_asked_about() {
     let w = World::new(&["birch"]);
@@ -919,7 +923,7 @@ fn a_doubtful_end_is_asked_about() {
     chat.push((&long, "2026-12-05T09:00:00Z"));
     w.chat("s-1", &chat);
     for (pos, quote, why) in [
-        (1, "Done.", "was noted before"),
+        (1, "Done.", "a short answer"),
         (2, "ok", "a short answer"),
         (3, "It went out I think.", "a question follows it"),
         (
@@ -935,46 +939,104 @@ fn a_doubtful_end_is_asked_about() {
     assert!(strand_of(&w, "export-spec").is_live());
 }
 
-/// An unattended run that reads an old chat opens nothing that ended since:
-/// only what was done goes in.
+/// An unattended line is a hint: noted before or after the attended ones,
+/// about an earlier or a later message, it changes nothing they set, wakes
+/// nothing and is no sign of life.
 #[test]
-fn an_old_line_does_not_reopen_unattended() {
+fn an_unattended_line_is_a_hint() {
+    let agreed = "Jo and I agreed on the fifth of January.";
+    let sent = "The draft is with Alex now.";
+    for night_first in [true, false] {
+        let w = World::new(&["birch"]);
+        w.chat(
+            "s-1",
+            &[
+                (agreed, "2026-12-01T09:00:00Z"),
+                (sent, "2026-12-04T09:00:00Z"),
+            ],
+        );
+        w.chat(
+            "s-n",
+            &[(
+                "Jo gets it on the fifth of May I guess.",
+                "2026-12-08T09:00:00Z",
+            )],
+        );
+        let day = || {
+            let spec = json!({"open": "Send it.", "waits_for": "Jo", "due": "2027-01-05", "due_is": "agreed", "quote": agreed});
+            w.note(
+                "s-1",
+                json!({"log": [a_line("spec", 1, spec),
+                a_line("draft", 1, json!({"open": "Send the draft.", "to": "Alex"})),
+                a_line("draft", 2, json!({"ended": true, "quote": sent}))]}),
+            )
+            .unwrap();
+        };
+        if !night_first {
+            day();
+        }
+        let d = json!({"session": "s-n", "stamp": w.stamp("s-n"), "log": [
+            a_line("spec", 1, json!({"open": "Send it on 5 May, perhaps."})),
+            a_line("draft", 1, json!({"open": "Send the draft again."}))]});
+        let out = w.send(d, NOW, By::Unattended).unwrap();
+        if night_first {
+            day();
+        } else {
+            assert!(
+                out.strands.iter().all(|x| x.contains("a hint")),
+                "{:?}",
+                out.strands
+            );
+        }
+        let s = strand_of(&w, "spec");
+        assert_eq!(
+            (s.open.as_deref(), s.due.as_deref()),
+            (Some("Send it."), Some("2027-01-05")),
+            "{night_first}"
+        );
+        assert!(s.last.starts_with("2026-12-01"), "{}", s.last);
+        assert_eq!(
+            strand_of(&w, "draft").ended_on.as_deref(),
+            Some("2026-12-04")
+        );
+        assert!(!w.card("birch").contains("by an unattended run"));
+    }
+}
+
+/// What only unattended runs noted is live, with what they say is open and
+/// marked as theirs; an attended line that leaves that out keeps it.
+#[test]
+fn a_strand_of_unattended_runs_is_marked() {
     let w = World::new(&["birch"]);
     w.chat(
-        "s-old",
-        &[
-            ("Alex gets a draft.", "2026-12-02T09:00:00Z"),
-            ("Hello again.", "2026-12-08T09:00:00Z"),
-        ],
+        "s-n",
+        &[("Look at the roof some day.", "2026-12-01T09:00:00Z")],
     );
-    w.chat(
-        "s-new",
-        &[
-            ("A draft is needed.", "2026-12-01T09:00:00Z"),
-            ("The draft is with Alex.", "2026-12-04T09:00:00Z"),
-        ],
-    );
-    w.note(
-        "s-new",
-        json!({"log": [a_line("draft", 1, json!({"open": "Send the draft."})),
-        a_line("draft", 2, json!({"ended": true, "quote": "The draft is with Alex."}))]}),
+    by_night(
+        &w,
+        "s-n",
+        a_line("roof", 1, json!({"open": "Look at the roof."})),
     )
     .unwrap();
-    let e = by_night(
-        &w,
-        "s-old",
-        a_line("draft", 1, json!({"open": "Send the draft."})),
+    let mark = "Look at the roof. (noted by an unattended run)";
+    assert!(w.card("birch").contains(mark), "{}", w.card("birch"));
+    w.chat("s-1", &[("The roof is on me.", "2026-12-03T09:00:00Z")]);
+    w.note(
+        "s-1",
+        json!({"log": [a_line("roof", 1, json!({"waits_for": "me"}))]}),
     )
-    .unwrap_err();
-    assert!(
-        e.contains("it has ended") && e.contains("leave out open"),
-        "{e}"
+    .unwrap();
+    assert!(view(&w, "2026-12-05").contains(&format!("{mark} [me, 2 days]")));
+    w.chat(
+        "s-2",
+        &[("Roof: call the roofer first.", "2026-12-04T09:00:00Z")],
     );
-    by_night(&w, "s-old", a_line("draft", 1, json!({}))).unwrap();
-    assert_eq!(
-        strand_of(&w, "draft").ended_on.as_deref(),
-        Some("2026-12-04")
-    );
+    w.note(
+        "s-2",
+        json!({"log": [a_line("roof", 1, json!({"open": "Call the roofer."}))]}),
+    )
+    .unwrap();
+    assert!(!w.card("birch").contains("by an unattended run"));
 }
 
 /// A target is no agreed day: it is never due or late, and only the
@@ -1114,7 +1176,7 @@ fn nothing_is_lost_without_a_word() {
         let mut d = line(json!({f: "", "position": 1}));
         (d["session"], d["stamp"]) = (json!("s-2"), json!(w.stamp("s-2")));
         let e = w.send(d, NOW, By::Unattended).unwrap_err().to_string();
-        assert!(e.contains("takes back what is on record"), "{e}");
+        assert!(e.contains(&format!("leave out {f}")), "{e}");
     }
     // A wrong end, taken back: day and promise are there again.
     let end = "The spec is with Jo now.";
@@ -1264,60 +1326,106 @@ fn a_day_agreed_after_an_end_opens_the_strand() {
     }
 }
 
-/// An unattended run changes nothing on a strand that is meant for someone,
-/// has a day that binds or has ended; what was done goes in, and the
-/// refusal says what to leave out.
+/// An unattended run gives a strand `done` and `open`, nothing else: the
+/// refusal says what to leave out and where it goes.
 #[test]
-fn an_unattended_run_changes_no_promise() {
-    let agreed = "Jo and I agreed on the fifth of January.";
-    let maybe = "Jo may get it on the fifth of May I guess.";
+fn an_unattended_run_gives_only_words() {
+    let said = "Jo may get it on the fifth of May I guess.";
+    let w = World::new(&["birch"]);
+    w.chat("s-n", &[(said, "2026-12-05T09:00:00Z")]);
+    for (more, why) in [
+        (
+            json!({"due": "2027-05-05", "due_is": "agreed", "quote": said}),
+            "leave out due, due_is, quote",
+        ),
+        (json!({"due": "2027-05-05"}), "leave out due;"),
+        (json!({"to": "Ines"}), "leave out to;"),
+        (json!({"waits_for": "me"}), "leave out waits_for;"),
+        (json!({"ended": false}), "leave out ended;"),
+    ] {
+        let mut l = a_line("spec", 1, more);
+        l["open"] = json!("Send it.");
+        let e = by_night(&w, "s-n", l).map(|o| o.strands);
+        assert!(
+            e.as_ref()
+                .is_err_and(|e| e.contains(why) && e.contains("words into open")),
+            "{why}: {e:?}"
+        );
+    }
+}
+
+/// What a night run has read the person ends the next morning, without a
+/// new message and without a re-read; the same note twice adds nothing.
+#[test]
+fn an_end_on_what_a_night_run_read() {
+    let sent = "The export spec is with Jo now.";
     let w = World::new(&["birch"]);
     w.chat(
         "s-1",
         &[
-            (agreed, "2026-12-01T09:00:00Z"),
-            ("The old paper is settled.", "2026-12-02T09:00:00Z"),
+            ("Jo needs the export spec.", "2026-12-01T09:00:00Z"),
+            (sent, "2026-12-02T09:00:00Z"),
         ],
     );
-    w.note("s-1", json!({"log": [
-        a_line("spec", 1, json!({"open": "Send it.", "due": "2027-01-05", "due_is": "agreed", "quote": agreed})),
-        a_line("plan", 1, json!({"open": "Send the plan.", "to": "Alex"})),
-        a_line("paper", 1, json!({"open": "Settle it."})),
-        a_line("wiki", 1, json!({"open": "Tidy it."})),
-        a_line("paper", 2, json!({"ended": true, "quote": "The old paper is settled."}))]}))
-        .unwrap();
-    w.chat("s-n", &[(maybe, "2026-12-05T09:00:00Z")]);
-    let state = |n: &str| {
-        let s = strand_of(&w, n);
-        (s.open, s.due, s.to, s.waits_for, s.ended)
+    by_night(
+        &w,
+        "s-1",
+        a_line("spec", 2, json!({"open": "Send it, or is it sent?"})),
+    )
+    .unwrap();
+    let end = || {
+        w.note(
+            "s-1",
+            json!({"log": [a_line("spec", 2, json!({"ended": true, "quote": sent}))]}),
+        )
     };
-    let was: Vec<_> = ["spec", "plan", "paper"].map(state).into();
-    for (name, more, why) in [
-        (
-            "spec",
-            json!({"due": "2027-05-05", "due_is": "agreed", "quote": maybe}),
-            "leave out due, due_is, quote",
+    end().unwrap();
+    assert_eq!(strand_of(&w, "spec").ended.as_deref(), Some(sent));
+    assert!(end().unwrap_err().to_string().contains("noted already"));
+}
+
+/// In the view what is promised stands before what is only the person's
+/// turn, also when it waits for someone else.
+#[test]
+fn a_promise_comes_before_the_persons_turn() {
+    let w = World::new(&["alder", "birch", "cedar"]);
+    let day = "The migration is agreed for the first of March.";
+    w.chat("s-1", &[(day, "2026-12-01T09:00:00Z")]);
+    w.chat("s-2", &[("These are all mine.", "2026-11-20T09:00:00Z")]);
+    let promise = json!({"open": "Move it.", "waits_for": "Cedar", "due": "2027-03-01", "due_is": "agreed", "quote": day});
+    let mut l = [
+        a_line("move", 1, promise),
+        a_line(
+            "offer",
+            1,
+            json!({"open": "Price it.", "to": "Jo", "waits_for": "Jo"}),
         ),
-        ("spec", json!({"open": "Nothing."}), "leave out open"),
-        ("spec", json!({"to": "Ines"}), "leave out to"),
-        ("plan", json!({"waits_for": "Ines"}), "leave out waits_for"),
-        ("paper", json!({"open": "Again."}), "leave out open"),
-        ("paper", json!({"ended": false}), "leave ended out"),
-        ("wiki", json!({"ended": false}), "leave ended out"),
-    ] {
-        let e = by_night(&w, "s-n", a_line(name, 1, more)).map(|o| o.strands);
-        assert!(
-            e.as_ref().is_err_and(|e| e.contains(why)),
-            "{name} {why}: {e:?}"
-        );
-    }
-    let d = json!({"session": "s-n", "stamp": w.stamp("s-n"), "log": [a_line("spec", 1, json!({})), a_line("plan", 1, json!({})),
-        a_line("paper", 1, json!({})), a_line("wiki", 1, json!({"open": "Tidy half of it.", "waits_for": "Ines"})),
-        a_line("roof", 1, json!({"open": "Look at it.", "to": "Ines"}))]});
-    w.send(d, NOW, By::Unattended).unwrap();
-    assert_eq!(was, ["spec", "plan", "paper"].map(state));
-    assert_eq!(strand_of(&w, "wiki").waits_for.as_deref(), Some("Ines"));
-    assert_eq!(strand_of(&w, "roof").to.as_deref(), Some("Ines"));
+    ];
+    l[0]["area"] = json!("projects/cedar");
+    l[1]["area"] = json!("projects/cedar");
+    w.note("s-1", json!({"log": l})).unwrap();
+    let mine: Vec<Value> = ["alder", "birch"]
+        .iter()
+        .flat_map(|p| {
+            ["one-task", "second-job", "third-thing"].map(|n| {
+                let mut l = a_line(n, 1, json!({"open": "Do it.", "waits_for": "me"}));
+                l["area"] = json!(format!("projects/{p}"));
+                l
+            })
+        })
+        .collect();
+    w.note("s-2", json!({"log": mine})).unwrap();
+    let v = view(&w, "2026-12-20");
+    assert_eq!(
+        v.lines().skip(1).take(3).collect::<Vec<_>>(),
+        [
+            "  chase  cedar / move: Move it. [waits for Cedar, 19 days, due 2027-03-01]",
+            "  chase  cedar / offer: Price it., for Jo [waits for Jo, 19 days]",
+            "  yours  alder / one-task: Do it. [me, 30 days]",
+        ],
+        "{v}"
+    );
+    assert!(v.contains("not shown: 1 waiting for the person\n"), "{v}");
 }
 
 /// Without its project a line keeps all it says, as words, and its quote is
@@ -1508,30 +1616,48 @@ fn words_of_a_part_end_nothing() {
     }
 }
 
-/// An end under a name that was never opened leaves the real strand open: it
-/// is refused with the names there are.
+/// The queue gives the newest chat first: an end comes before the promise it
+/// ends, is kept, and the answer names what is open there in case it is the
+/// same matter.
 #[test]
-fn an_end_needs_a_strand_that_was_opened() {
+fn an_end_noted_before_its_opening_is_kept() {
+    let agreed = "Jo and I agreed on the fourth of December.";
+    let sent = "The onboarding deck is with Jo.";
     let w = World::new(&["birch"]);
-    w.chat(
+    w.chat("s-1", &[("The handbook is next.", "2026-12-01T09:00:00Z")]);
+    w.note(
         "s-1",
-        &[
-            ("Jo gets a deck.", "2026-12-01T09:00:00Z"),
-            ("The onboarding deck is with Jo.", "2026-12-02T09:00:00Z"),
-        ],
-    );
-    let end = a_line(
-        "onboarding",
-        2,
-        json!({"ended": true, "quote": "The onboarding deck is with Jo."}),
-    );
-    let e = w.note(
-        "s-1",
-        json!({"log": [a_line("deck", 1, json!({"open": "Send it."})), end]}),
-    );
-    let e = e.unwrap_err().to_string();
+        json!({"log": [a_line("handbook", 1, json!({"open": "Write it."}))]}),
+    )
+    .unwrap();
+    w.chat("s-2", &[(sent, "2026-12-03T09:00:00Z")]);
+    let out = w
+        .note(
+            "s-2",
+            json!({"log": [a_line("deck", 1, json!({"ended": true, "quote": sent}))]}),
+        )
+        .unwrap();
     assert!(
-        e.contains("no strand `onboarding`") && e.contains("open there: deck"),
-        "{e}"
+        out.strands[0].contains("no line opened it so far")
+            && out.strands[0].contains("live in birch: handbook"),
+        "{:?}",
+        out.strands
     );
+    w.chat("s-0", &[(agreed, "2026-12-02T09:00:00Z")]);
+    let open =
+        json!({"open": "Send the deck.", "due": "2026-12-04", "due_is": "agreed", "quote": agreed});
+    let out = w
+        .note("s-0", json!({"log": [a_line("deck", 1, open)]}))
+        .unwrap();
+    assert!(
+        out.strands[0].starts_with("strand birch / deck ended: "),
+        "{:?}",
+        out.strands
+    );
+    let s = strand_of(&w, "deck");
+    assert_eq!(
+        (s.ended.as_deref(), s.open.as_deref()),
+        (Some(sent), Some("Send the deck."))
+    );
+    assert!(!view(&w, "2026-12-20").contains("overdue"));
 }
