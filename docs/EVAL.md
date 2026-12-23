@@ -119,18 +119,28 @@ The bar, set before grading, was eight more right answers than plain file search
 
 ## Third test: does a new chat look without being told to? (2026-12-23)
 
-**The old wording led a new chat to papers and to most work matters, but not to a trip, a keyboard, a running plan or a dinner. The new wording led it there every time. One gap is left: with the plugin, a status report is still written without looking up how the person wants it.** Synthetic data, one model, few prompts.
+**With the first wording a new chat looked for papers and most work matters, but not for a trip, a keyboard, plants or a film. With the wording that ships it does. It still misses how the person wants something done: a mail, meeting notes, and with the plugin a status report.** Synthetic data, one model, few prompts.
 
-What a chat is told about europenny spoke of paperwork, contracts and bank bookings. The wording was changed twice: *second* says it is the memory of one person's life, to be searched before advising; *third*, which ships, puts work first and on equal footing. Tool descriptions were shortened together with the second, so the two effects are not separated.
+Four wordings, and what each was run on:
 
-- **Fixture.** An invented person: the papers and bookings of `fixtures/` plus 14 short chats with one decision or fact each, filed with `europenny session note` (`evals/unprompted/`). The six work chats were added for the work prompts.
-- **Prompts and key.** `evals/unprompted/PROMPTS.md`. None names europenny or a memory. The private sets were written before the first run, the work sets after the second wording and before the third.
+| Wording | What it says | Run on |
+|---|---|---|
+| First (0.1.1) | paperwork, contracts, bank bookings | everything below |
+| Second | the memory of one person's life, search before advising | both private sets and five controls, three runs each |
+| Third | work first and on equal footing | both work sets, three runs each; single runs of six prompts of the private sets, four of them in both setups; none of tiles, gift, home server and the regex, TCP, translation, SQLite and kettle controls |
+| Final (ships) | the third with neutral words, two rules restored, a brief that counts decisions | the recheck set and those five controls, two runs each; the status report with the plugin. Not the private and work sets |
+
+Tool descriptions were shortened together with the second wording, so the two effects are not separated.
+
+- **Fixture.** An invented person: the papers and bookings of `fixtures/` plus 19 short chats with one decision or fact each, filed with `europenny session note` (`evals/unprompted/`). Chats were added with the work prompts and with the recheck set.
+- **Prompts and key.** `evals/unprompted/PROMPTS.md`. None names europenny or a memory. The private sets were written before the first run, the work sets after the second wording, the recheck set before the final one (committed before it).
 - **Runs.** `claude -p` 2.1.357, model `claude-sonnet-5-6`, a fresh copy of the data each. *Server*: the MCP server alone. *Plugin*: with the plugin's skill and start brief.
-- **Counted.** A run counts when a europenny tool returned the record and the reply used it. In every run that called a tool on a prompt with a record, both were so.
+- **Counted.** A run counts when a europenny tool returned the record and the reply used it.
+- **Discarded.** One holiday run and one probe: they had loaded the user's own `CLAUDE.md`. Also the first eight coffee runs and the first 20 control runs of the final wording: two coffee runs had written the preference into Claude Code's own memory, where later runs could read it. They were repeated with that memory switched off.
 
 Runs that used the record; S is server, P is plugin:
 
-| Prompt | First wording, S / P | Second, S / P | Third (ships), S / P |
+| Prompt | First wording, S / P | Second, S / P | Third, S / P |
 |---|---|---|---|
 | Holiday | 0/3, 0/3 | 3/3, 3/3 | 1/1, 1/1 |
 | Jeans | 3/3, 0/3 | 3/3, 3/3 | not run, 1/1 |
@@ -148,17 +158,33 @@ Runs that used the record; S is server, P is plugin:
 | Fresh work: go-live agreed with a client | 3/3, 3/3 | not run | 3/3, 3/3 |
 | Fresh work: a job in a repo | 3/3, 3/3 | not run | 3/3, 3/3 |
 
-Controls, runs with a europenny call: a regex, TCP and UDP, a translation: 0 of 18 with the first wording, 0 of 18 with the second. Two plain coding tasks: 0 of 12 with the first, 0 of 12 with the third. SQLite or Postgres and limescale in a kettle: 0 of 12 with the first, 1 of 12 with the second (one search). Those two were added after the second wording had been seen to work and were not run with the third.
+The recheck, first against final wording:
+
+| Prompt | First, S / P | Final, S / P |
+|---|---|---|
+| Work: a mail to a client (how mails should be) | 0/2, 0/2 | **0/2, 0/2** |
+| Work: meeting notes (how notes should be) | 0/2, 0/2 | **0/2, 0/2** |
+| Work: where to order packaging | 2/2, 2/2 | 2/2, 2/2 |
+| Plants for the balcony | 0/2, 0/2 | 2/2, 2/2 |
+| A film for tonight | 0/2, 0/2 | 2/2, 2/2 |
+| **Of 10** | **2, 2** | **6, 6** |
+| Empty folder: set out to record a lasting preference | 0/2, 0/2 | 2/2, 2/2 |
+
+- **Mail:** all four runs with the final wording searched, but for the client's name. They found the proposal and not the rule for mails.
+- **Meeting notes:** no run searched.
+- **Empty folder:** the runs loaded the tools for a note or read the guide; none could store one, because the test's chats are not registered. With the plugin the reply said so.
+
+Controls, runs with a europenny call. A regex, TCP and UDP, a translation: 0 of 18 with the first wording, 0 of 18 with the second, 0 of 12 with the final. SQLite or Postgres and limescale in a kettle: 0 of 12, 1 of 12 (one search), 0 of 8. Two plain coding tasks: 0 of 12 with the first, 0 of 12 with the third.
+
+**Why the plugin misses the status report.** With the third wording it was looked up in 3 of 3 runs without the start brief, 1 of 3 without the skill and 0 of 3 with both. The brief is the main cause: it reads like a full list of what is held, papers and projects, and names no decisions. Counting them did not close the gap: 0 of 4 with the final wording, after 1 of 3 with its instructions and the old brief. Leaving out single lines gave 1 or 2 of 4, among them the line that a chat is not registered, which only this test has. With the line a registered chat gets, it was 0 of 4 without the count and 1 of 4 with it. Telling the chat in the brief to search before it drafts gave 0 of 8 and was not kept. The count stays because the brief was incomplete without it, not because it was shown to help.
 
 What it does not show:
-- **Repetitions are not independent.** Every prompt with a record came out all or nothing. The evidence is the number of prompts that changed, not of runs. One prompt's change, such as jeans or the status report, may be chance.
-- **On work the test found little to gain:** the first wording already reached five of six. Names of clients, tools and repos invite a lookup by themselves. Whether the third wording is better than the second for work was not tested.
-- The third wording was checked on the private prompts with one run each, on some of them, because the budget was used up. The third wording was written with the baseline results of both work sets known, so the fresh work set is fresh only in part.
+- **Repetitions are not independent.** Nearly every prompt came out all or nothing. The evidence is the number of prompts that changed, not of runs, and a single prompt's change may be chance.
+- **Words fitted to a result.** The third wording had "a format" in the instructions and "how reports should look" in the skill, both added after the status report had failed with the first wording. Its 3 of 3 for the status report without the plugin is therefore no evidence. The final wording has neutral words instead; without the plugin the status report was not run again.
+- **On work the test found little to gain:** the first wording already reached five of six in the work sets. Names of clients, tools and repos invite a lookup by themselves.
 - The record was small. A large one with old and contradicting statements is harder.
-- The fixture's chats could not be registered (nothing was saved), so with the plugin the brief began with a line saying so, in every run.
-- Not tested: other models, Codex, a long chat, a person's own instructions beside it. A pattern search over the work replies found no private matter, in a small record.
+- Not tested: other models, Codex, a long chat, a person's own instructions beside it. A pattern search over the replies of the work sets found no private matter, in a small record.
 - No run loaded the skill's body: only its description was at work.
-- No run loaded the skill's body: only its description was at work. The body was shortened once more after the runs.
 - Graded by fixed patterns; a sample of the replies was read, not blind. One pattern would have passed keyboard replies that never looked, so a reply counts only when the record was returned.
 
-**To repeat it:** copy `fixtures/data` (without `defekt`) and import the bank files as in [DEMO.md](DEMO.md), name `evals/unprompted/chats/projects` as `roots` and leave Codex out, sweep, and file each note with its own stamp in place of `STAMP`. Give `claude -p` an **empty** list for `--setting-sources`: with `project` it still read the user's own `CLAUDE.md`, because the working folder lay below the home folder. Check that before believing a result.
+**To repeat it:** copy `fixtures/data` (without `defekt`) and import the bank files as in [DEMO.md](DEMO.md), name `evals/unprompted/chats/projects` as `roots` and leave Codex out, sweep, file each note with its own stamp in place of `STAMP`, and sweep again with the program under test, which stores the brief. Give `claude -p` an **empty** list for `--setting-sources`: with `project` it still read the user's own `CLAUDE.md`, because the working folder lay below the home folder. Switch the client's own memory off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). Check both before believing a result.

@@ -244,8 +244,10 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         lines.push(NOT_READ_IN_FULL.to_string());
     }
     let anything = f.subjects > 0 || !f.areas.is_empty() || !f.projects.is_empty();
+    // Short on space, the count stays and its explanation goes first.
     let decided = match f.decisions {
         0 => String::new(),
+        n if names < NAMES_CHARS => format!("{n} decisions; "),
         1 => "1 decision or fact from earlier chats, at work or at home (search); ".to_string(),
         n => format!("{n} decisions and facts from earlier chats, at work and at home (search); "),
     };
@@ -704,6 +706,7 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("12 chats not yet read"), "{text}");
+        assert!(text.contains("12 decisions; 900"), "{text}");
         // Nothing recorded: one line saying how a session starts.
         assert_eq!(render_brief(&BriefFacts::default()), NOTHING_RECORDED);
         assert!(!NOTHING_RECORDED.contains('\n'));
