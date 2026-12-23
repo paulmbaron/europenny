@@ -392,7 +392,7 @@ fn a_strand_line_is_checked() {
     for (lines, why) in [
         (
             vec![l(json!({"strand": "audit-exports", "open": "y"}))],
-            "resembles `audit-export` of birch (live)",
+            "resembles `audit-export` of birch (live). Is it the same matter?",
         ),
         (
             vec![l(json!({"strand": "Go Live", "open": "y"}))],
@@ -469,50 +469,39 @@ fn a_strand_line_is_checked() {
     assert!(l.strand.is_none());
 }
 
-/// A note names the strand of its project that is quiet longest, and says
-/// when there are many; a project set to done lists what is still open.
+/// A project that falls silent says what is still open in it: all when it
+/// is done, what someone waits for or a day binds when it is parked. So does
+/// a note into it.
 #[test]
-fn what_is_quiet_and_what_is_left_is_said() {
+fn what_falls_silent_is_said() {
     let w = World::new(&["birch"]);
-    w.chat("s-1", &[("Two things to do.", "2026-11-10T09:00:00Z")]);
-    w.note("s-1", json!({"log": [
-        {"area": AREA, "strand": "training", "done": "x", "open": "Plan the sessions.", "waits_for": "me"},
-        {"area": AREA, "strand": "handbook", "done": "x", "open": "Write it."}]}))
-        .unwrap();
-    w.chat("s-2", &[("Now the handbook.", "2026-12-19T09:00:00Z")]);
-    let d = json!({"log": [{"area": AREA, "strand": "handbook", "done": "Wrote a page."}]});
+    w.chat("s-1", &[("The report goes to Jo.", "2026-11-10T09:00:00Z")]);
+    w.note(
+        "s-1",
+        json!({"log": [
+        {"area": AREA, "strand": "report", "done": "x", "open": "Send it.", "to": "Jo"},
+        {"area": AREA, "strand": "handbook", "done": "x", "open": "Write it."}]}),
+    )
+    .unwrap();
+    let set = |state: &str| {
+        let d = json!({"action": "change", "slug": "birch", "state": state});
+        set_project(&w.data, &serde_json::from_value(d).unwrap(), NOW, By::Full)
+            .unwrap()
+            .notes
+    };
+    assert_eq!(
+        set("parked"),
+        ["still open in birch, which is silent from now on: report, 2026-11-10: Send it. [for Jo]"]
+    );
+    assert_eq!(set("done").len(), 2);
+    w.chat("s-2", &[("Alex gets a copy too.", "2026-12-19T09:00:00Z")]);
+    let d = json!({"log": [{"area": AREA, "strand": "copy", "done": "x", "open": "Send a copy.", "to": "Alex"}]});
     let out = w.note("s-2", d).unwrap();
     assert!(
-        out.strands.iter().any(|l| l.starts_with("quiet for 40 days in birch: training, 2026-11-10: Plan the sessions. [waits for me]. If it fits, ask")),
-        "{:?}", out.strands
-    );
-    w.chat("s-3", &[("And seven more.", "2026-12-20T09:00:00Z")]);
-    let names = ["roof", "cellar", "window", "garden", "kitchen", "stairs"];
-    let logs: Vec<Value> = names
-        .iter()
-        .map(|n| json!({"area": AREA, "strand": n, "done": "x", "open": "Do it."}))
-        .collect();
-    let out = w.note("s-3", json!({"log": logs})).unwrap();
-    assert!(
-        out.strands
-            .iter()
-            .any(|l| l.contains("birch has 8 live strands")),
+        out.strands[0].ends_with("; birch is done: nothing in it shows among what matters now"),
         "{:?}",
         out.strands
     );
-    let done = json!({"action": "change", "slug": "birch", "state": "done"});
-    let out = set_project(
-        &w.data,
-        &serde_json::from_value(done).unwrap(),
-        NOW,
-        By::Full,
-    )
-    .unwrap();
-    assert_eq!(out.notes.len(), 8, "{:?}", out.notes);
-    assert!(out.notes.iter().any(|n| {
-        n.starts_with("still open in birch, which is silent from now on: training, 2026-11-10")
-    }));
-    assert_eq!(project_card(&w.data, "birch").unwrap().strands.len(), 8);
 }
 
 /// One strand of the invented record: project, name, the day of its line,
@@ -619,7 +608,7 @@ fn record(w: &World, rows: &[Row]) {
                 due: None,
                 due_is: DueIs::Proposed,
                 to: None,
-                ended: true,
+                ended: Some(true),
                 quote: Some("That is done.".into()),
                 at: some(&format!("{day}T10:00:00.000Z")),
                 ..log[0].clone()
@@ -1081,4 +1070,116 @@ fn a_bare_yes_shows_the_summary() {
         "{t}"
     );
     assert!(!t.contains("Monday stays."), "{t}");
+}
+
+/// What is on record is not lost without a word: an unattended run cannot
+/// clear it, an attended one is told what went, a reread cannot leave a
+/// strand out, and a wrong end is taken back whole.
+#[test]
+fn nothing_is_lost_without_a_word() {
+    let w = World::new(&["birch"]);
+    let line = |more: Value| {
+        let mut l = json!({"area": AREA, "strand": "spec", "done": "x"});
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"log": [l]})
+    };
+    let agreed = "Jo and I agreed on the ninth of January.";
+    w.chat("s-1", &[(agreed, "2026-12-01T09:00:00Z")]);
+    let first = line(
+        json!({"open": "Send it.", "waits_for": "me", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": agreed}),
+    );
+    w.note("s-1", first).unwrap();
+    // Unattended.
+    let mut chat = vec![("Jo is away until March.", "2026-12-02T09:00:00Z")];
+    w.chat("s-2", &chat);
+    for f in ["waits_for", "due", "to"] {
+        let mut d = line(json!({f: "", "position": 1}));
+        (d["session"], d["stamp"]) = (json!("s-2"), json!(w.stamp("s-2")));
+        let e = w.send(d, NOW, By::Unattended).unwrap_err().to_string();
+        assert!(e.contains("takes back what is on record"), "{e}");
+    }
+    // A wrong end, taken back: day and promise are there again.
+    let end = "The spec is with Jo now.";
+    chat.push((end, "2026-12-03T09:00:00Z"));
+    w.chat("s-2", &chat);
+    w.note("s-2", line(json!({"ended": true, "quote": end})))
+        .unwrap();
+    chat.push(("No, that was another paper.", "2026-12-04T09:00:00Z"));
+    w.chat("s-2", &chat);
+    w.note("s-2", line(json!({"ended": false}))).unwrap();
+    let s = strand_of(&w, "spec");
+    assert_eq!(
+        (s.is_live(), s.due.as_deref(), s.to.as_deref()),
+        (true, Some("2027-01-09"), Some("Jo"))
+    );
+    // Opened again as new work: what fell away is named. So when cleared.
+    let gone =
+        "; no longer: due 2027-01-09, for Jo, waits for me (give it again if it still holds)";
+    let more = [
+        ("Now it is with Jo for good.", "2026-12-05T09:00:00Z"),
+        ("Jo wants another chapter.", "2026-12-06T09:00:00Z"),
+    ];
+    chat.push(more[0]);
+    w.chat("s-2", &chat);
+    w.note("s-2", line(json!({"ended": true, "quote": more[0].0})))
+        .unwrap();
+    chat.push(more[1]);
+    w.chat("s-2", &chat);
+    let out = w
+        .note(
+            "s-2",
+            line(json!({"open": "Write the chapter.", "to": "Jo"})),
+        )
+        .unwrap();
+    assert!(
+        out.strands[0].contains("; no longer: due 2027-01-09, waits for me (give"),
+        "{:?}",
+        out.strands
+    );
+    let clear = World::new(&["birch"]);
+    clear.chat("s-1", &[(agreed, "2026-12-01T09:00:00Z")]);
+    let first = line(
+        json!({"open": "Send it.", "waits_for": "me", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": agreed}),
+    );
+    clear.note("s-1", first).unwrap();
+    clear.chat("s-2", &[("No date any more.", "2026-12-02T09:00:00Z")]);
+    let out = clear
+        .note("s-2", line(json!({"waits_for": "", "due": "", "to": ""})))
+        .unwrap();
+    assert!(out.strands[0].ends_with(gone), "{:?}", out.strands);
+    // A reread that forgets the strand.
+    let e = w.note(
+        "s-1",
+        json!({"reread": true, "log": [{"area": AREA, "done": "Read again."}]}),
+    );
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("leaves out the strands spec (projects/birch)"),
+        "{e}"
+    );
+}
+
+/// What someone waits for does not fade, whoever's turn it is, and open
+/// lines without a strand are counted.
+#[test]
+fn the_view_leaves_nothing_uncounted() {
+    let w = World::new(&["birch"]);
+    w.chat("s-1", &[("Three things are open.", "2026-08-01T09:00:00Z")]);
+    w.note("s-1", json!({"log": [
+        {"area": AREA, "strand": "report", "done": "x", "open": "Send it.", "to": "Jo"},
+        {"area": AREA, "strand": "licence", "done": "x", "open": "Get the key.", "to": "Alex", "waits_for": "Birch"},
+        {"area": AREA, "strand": "archive", "done": "x", "open": "Look at it."},
+        {"area": AREA, "done": "x", "open": "Tidy the folder."}]}))
+        .unwrap();
+    assert_eq!(
+        view(&w, "2026-12-20").lines().take(4).collect::<Vec<_>>(),
+        [
+            "now (2 of 3 live strands; the sessions' words):",
+            "  awaited  birch / report: Send it., for Jo [since 2026-08-01]",
+            "  chase  birch / licence: Get the key., for Alex [waits for Birch, 141 days]",
+            "not shown: 1 untouched over 60 days, 1 open lines without a strand (project)",
+        ]
+    );
 }

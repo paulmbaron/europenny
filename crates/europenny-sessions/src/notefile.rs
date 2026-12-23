@@ -104,8 +104,9 @@ pub struct NoteLog {
     pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ended: bool,
+    /// True ends the strand; false says that its end was wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
     /// The person's words that ended it, or that the day rests on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
@@ -415,7 +416,7 @@ pub fn render_area_log(area: &str, notes: &[SessionNote], unreadable: usize) -> 
                 ("the day is on", &l.source),
                 ("for", &l.to),
                 (
-                    if l.ended {
+                    if l.ended == Some(true) {
                         "ended by the person's words"
                     } else {
                         "the day by the person's words"

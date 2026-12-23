@@ -132,7 +132,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "due_is": {"type": "string", "enum": ["proposed", "agreed", "set"], "description": "agreed with someone, or set from outside (a deadline, an exam day): with quote or source. Left out: proposed."},
                             "source": {"type": "string", "maxLength": 256, "description": "Instead of quote for a day: the sheet id or indexed file that states it as a deadline."},
                             "to": {"type": "string", "maxLength": 80, "description": "Who it is for."},
-                            "ended": {"type": "boolean", "description": "Full profile, with quote: the person says it is done or dropped. done says how it was solved and where the file is."},
+                            "ended": {"type": "boolean", "description": "true (full profile, with quote): the person says it is done or dropped; done says how it was solved and where the file is. false: an end on record was wrong, all stands as before."},
                             "quote": {"type": "string", "maxLength": 500, "description": "The person's typed words at position, by the rules of a resolution's quote: with ended that it is done, with due_is that the day is agreed or set."}
                         }
                     }},

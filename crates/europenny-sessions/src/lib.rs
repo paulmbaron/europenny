@@ -119,8 +119,8 @@ pub use setup::{
     root_of_transcript, salvage_roots, set_aside_name,
 };
 pub use strand::{
-    DueIs, FADED_DAYS, MANY_STRANDS, ME, Matters, Now, NowLine, QUIET_DAYS, Strand, name_problem,
-    now_view, strands,
+    DueIs, FADED_DAYS, ME, Matters, Now, NowLine, QUIET_DAYS, Strand, name_problem, now_view,
+    strands,
 };
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,

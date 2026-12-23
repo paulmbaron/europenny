@@ -46,7 +46,9 @@ use crate::record::{
     current_topics, earlier_version, live_for, parse, record_id, render, settle, version_id,
     words_digest,
 };
-use crate::strand::{DueIs, TakenBack, due_word, end_problem, is_gone, line_time, strands_without};
+use crate::strand::{
+    DueIs, TakenBack, due_word, end_problem, is_gone, left_out, line_time, strands_without,
+};
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
 };
@@ -138,9 +140,10 @@ pub struct LogDraft {
     /// that led to the work. It gives the line its time.
     #[serde(default)]
     pub position: Option<usize>,
-    /// The strand is over, by the person's words in `quote`.
+    /// True: the strand is over, by the person's words in `quote`. False:
+    /// its end was wrong, it stands as before.
     #[serde(default)]
-    pub ended: bool,
+    pub ended: Option<bool>,
     #[serde(default)]
     pub quote: Option<String>,
 }
@@ -1579,9 +1582,20 @@ pub fn note_session(
             "reread: true replaces the session's note and may mark records: only a run of the full profile sends it".into(),
         );
     }
-    if by == By::Unattended && d.log.iter().any(|l| l.ended) {
+    if by == By::Unattended && d.log.iter().any(|l| l.ended == Some(true)) {
         problems.push(
             "only the person ends a strand, in a run of the full profile: say in done what the chat holds and leave ended out".into(),
+        );
+    }
+    let clears = |l: &LogDraft| {
+        let given = [&l.waits_for, &l.due, &l.to];
+        given
+            .iter()
+            .any(|v| v.as_ref().is_some_and(|v| v.trim().is_empty()))
+    };
+    if by == By::Unattended && d.log.iter().any(clears) {
+        problems.push(
+            "an empty waits_for, due or to takes back what is on record: only a run of the full profile does; leave it out and it stands".into(),
         );
     }
     if !problems.is_empty() {
@@ -1923,7 +1937,7 @@ pub fn note_session(
                 due_is: DueIs::Proposed,
                 source: None,
                 to: None,
-                ended: false,
+                ended: None,
                 quote: None,
             },
             None => x.clone(),
@@ -2156,7 +2170,7 @@ pub fn note_session(
         };
         let at = format!("log {} ({name})", i + 1);
         let m = t.message(pos).filter(|m| m.end <= bound);
-        match line_time(m, pos, after, l.ended, by) {
+        match line_time(m, pos, after, l.ended == Some(true), by) {
             Ok(time) => {
                 times.insert(i, time);
             }
@@ -2164,7 +2178,7 @@ pub fn note_session(
         }
         if let Some(q) = l.quote.as_ref().filter(|_| m.is_some()) {
             problems.extend(statement_holds(m, client, pos, q).err().map(|e| {
-                if l.ended {
+                if l.ended == Some(true) {
                     format!("{at}: only the person's plain statement ends a strand: {e}. If it is in doubt, leave ended out and ask them whether it is done")
                 } else {
                     format!("{at}: a day binds only by the person's plain statement: {e}. Without one it is a target: leave due_is and quote out")
@@ -2194,13 +2208,21 @@ pub fn note_session(
     // This chat as read now, which its archive may not know yet.
     let back = t.messages.iter().filter(|m| m.taken_back);
     gone.extend(back.filter_map(|m| Some((d.session.clone(), m.time.clone()?))));
+    let strands_were = strands_without(&notes, &gone);
+    if d.reread {
+        problems.extend(left_out(&notes, &d.session, &gone, &logs));
+    }
     let strands_before = strands_without(
         notes
             .iter()
             .filter(|n| n.session != d.session || (!d.reread && resent_block != Some(*n))),
         &gone,
     );
-    for (i, l) in logs.iter().enumerate().filter(|(_, l)| l.ended) {
+    for (i, l) in logs
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.ended == Some(true))
+    {
         let known = strands_before.iter().find(|s| {
             Some(s.project.as_str()) == l.area.strip_prefix(PROJECT_AREA_PREFIX)
                 && Some(&s.name) == l.strand.as_ref()
@@ -2680,11 +2702,10 @@ pub fn note_session(
         ),
     );
     let told = crate::strand::told(
-        &strands_before,
+        &strands_were,
         &strands_without(&notes, &gone),
         &noted_lines,
-        now.get(..10).and_then(europenny_facts::parse_iso_date),
-        projects.len() > 1,
+        &projects,
         by,
     );
     Ok(NoteOutcome {
