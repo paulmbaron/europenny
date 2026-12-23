@@ -662,3 +662,38 @@ fn a_view_with_an_unreadable_note_says_so() {
     );
     assert!(w.card("birch").contains("warning: 1 session notes"));
 }
+
+/// A new strand asks once to look into the other projects; a known one, one
+/// that is over at once, a single project and an unattended run do not.
+#[test]
+fn a_new_strand_asks_to_look_elsewhere_once() {
+    let ask = "Search the other projects by problem, technique and product";
+    let said = |out: NoteOutcome| out.render_text().matches(ask).count();
+    let line = |v: Value| {
+        let mut l = json!({"area": AREA, "strand": "rate-limit", "done": "x"});
+        l.as_object_mut()
+            .unwrap()
+            .extend(v.as_object().unwrap().clone());
+        json!({"log": [l]})
+    };
+    let w = World::new(&["alder", "birch"]);
+    let chat = [("The calls are throttled.", "2026-12-10T09:00:00Z")];
+    w.chat("s-0", &chat);
+    let over = line(json!({"strand": "typo", "ended": true, "quote": chat[0].0}));
+    assert_eq!(said(w.note("s-0", over).unwrap()), 0);
+    w.chat("s-1", &chat);
+    assert_eq!(said(w.note("s-1", line(json!({"open": "y"}))).unwrap()), 1);
+    w.chat("s-2", &[("Still throttled.", "2026-12-11T09:00:00Z")]);
+    assert_eq!(said(w.note("s-2", line(json!({"open": "z"}))).unwrap()), 0);
+    w.chat("s-3", &[("The login fails.", "2026-12-12T09:00:00Z")]);
+    let mut d = line(json!({"strand": "login", "open": "y"}));
+    d["session"] = json!("s-3");
+    d["stamp"] = json!(w.stamp("s-3"));
+    assert_eq!(said(w.send(d, NOW, By::Unattended).unwrap()), 0);
+    let alone = World::new(&["birch"]);
+    alone.chat("s-1", &chat);
+    assert_eq!(
+        said(alone.note("s-1", line(json!({"open": "y"}))).unwrap()),
+        0
+    );
+}

@@ -243,15 +243,19 @@ fn find<'a>(all: &'a [Strand], project: &str, name: &str) -> Option<&'a Strand> 
 /// What a note's answer says about the strands its lines `noted` belong to:
 /// how each stands now, and per project the one that has been quiet longest
 /// and that there are many. `before` and `after` are the strands without and
-/// with the note, `at` the time its lines were said. A pure decision.
+/// with the note, `elsewhere` whether there is another project. When the
+/// note opened a strand, one line asks the assistant to look there. A pure
+/// decision.
 pub(crate) fn told(
     before: &[Strand],
     after: &[Strand],
     noted: &[NoteLog],
     today: Option<NaiveDate>,
+    elsewhere: bool,
     by: By,
 ) -> Vec<String> {
     let mut out = Vec::new();
+    let mut new: Vec<&str> = Vec::new();
     let mut projects: Vec<&str> = Vec::new();
     let mine = |project: &str, name: &str| {
         noted.iter().any(|l| {
@@ -273,6 +277,9 @@ pub(crate) fn told(
             continue;
         };
         let was = find(before, project, name);
+        if was.is_none() && now.is_live() {
+            new.push(name);
+        }
         let newer = l.at.as_deref().is_some_and(|at| now.last.as_str() > at);
         let state = match (&now.ended, was.and_then(|w| w.ended.as_ref())) {
             (Some(q), _) => format!("{name} ended: \"{q}\""),
@@ -286,6 +293,14 @@ pub(crate) fn told(
             } else {
                 ""
             }
+        ));
+    }
+    // The program supplies the moment, the assistant the words: it knows
+    // that two names mean one problem, a comparison of words does not.
+    if !new.is_empty() && elsewhere && by == By::Full {
+        out.push(format!(
+            "new: {}. Search the other projects by problem, technique and product (search, several wordings); tell the person at most one real hit, with its source and what was done, else say nothing",
+            new.join(", ")
         ));
     }
     for p in projects {

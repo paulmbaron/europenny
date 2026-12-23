@@ -2634,6 +2634,7 @@ pub fn note_session(
         &strands(&notes),
         &noted_lines,
         now.get(..10).and_then(europenny_facts::parse_iso_date),
+        projects.len() > 1,
         by,
     );
     Ok(NoteOutcome {
