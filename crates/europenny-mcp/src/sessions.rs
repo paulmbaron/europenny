@@ -791,6 +791,7 @@ fn skipped(client: &[String]) -> Skip {
 /// projects, and the archive of the chats.
 pub(crate) struct ChatData {
     records: Vec<europenny_sessions::Record>,
+    logs: Vec<europenny_sessions::LogLine>,
     archive: Option<europenny_sessions::ChatArchive>,
     /// What the queue and the archive tell of the chats.
     work: Option<ChatWork>,
@@ -813,6 +814,7 @@ impl ChatData {
         let client = self.work.as_ref().map_or(&[][..], |w| &w.client);
         Sources {
             records: &self.records,
+            logs: &self.logs,
             projects: &self.projects,
             work: self.work.as_ref(),
             turns: self.archive.iter().flat_map(|c| c.messages()).collect(),
@@ -832,6 +834,13 @@ impl ChatData {
             missing.push(failed("decisions not read", &e));
             Vec::new()
         });
+        let (logs, unread) = europenny_sessions::log_lines(data).unwrap_or_else(|e| {
+            missing.push(failed("session logs not read", &e));
+            (Vec::new(), 0)
+        });
+        if unread > 0 {
+            missing.push(format!("session logs: {unread} notes could not be read"));
+        }
         let archive = match ctx.run.archived_chats(data) {
             Ok(c) => {
                 for (n, what) in [
@@ -908,6 +917,7 @@ impl ChatData {
         });
         ChatData {
             records,
+            logs,
             archive,
             work,
             chats: queue.is_some_and(|v| !v.entries.is_empty()),

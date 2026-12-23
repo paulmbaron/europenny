@@ -66,6 +66,8 @@ pub(crate) enum Kind {
     Page,
     Chat,
     Decision,
+    /// A line of a session log: the session's words, not the person's.
+    Log,
     Project,
     Payee,
     /// Known by its name on the disk only.
@@ -86,6 +88,7 @@ impl Kind {
             Kind::Page => "page",
             Kind::Chat => "chat",
             Kind::Decision => "decision",
+            Kind::Log => "log",
             Kind::Project => "project",
             Kind::Payee => "payee",
             Kind::OnDisk => "on disk",

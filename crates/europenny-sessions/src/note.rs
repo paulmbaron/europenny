@@ -619,6 +619,35 @@ pub(crate) fn read_notes(data: &Path) -> Result<(Vec<SessionNote>, usize), Sessi
     Ok((out, bad))
 }
 
+/// One log line of a session note: what a chat did in an area and what it
+/// left open. The session's words, never the person's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogLine {
+    pub area: String,
+    /// The time the chat ended.
+    pub at: String,
+    pub session: String,
+    pub done: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+}
+
+/// Every log line of the notes that still speak, and how many note files
+/// could not be read.
+pub fn log_lines(data: &Path) -> Result<(Vec<LogLine>, usize), SessionError> {
+    let (notes, unreadable) = read_notes(data)?;
+    let lines = notes.iter().flat_map(|n| {
+        n.log.iter().map(|l| LogLine {
+            area: l.area.clone(),
+            at: n.ended.clone(),
+            session: n.session.clone(),
+            done: l.done.clone(),
+            open: l.open.clone(),
+        })
+    });
+    Ok((lines.collect(), unreadable))
+}
+
 /// A note file as it is named to the person.
 fn note_file(name: &str) -> String {
     format!("_europenny/{SESSIONS_DIR}/{NOTES_DIR}/{name}")
