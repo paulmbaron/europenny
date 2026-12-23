@@ -2228,6 +2228,15 @@ fn names_within(names: &[String], max: usize) -> String {
     s
 }
 
+/// For a quote of one or two words, which says nothing by itself: the
+/// summary beside it, as the session's.
+fn bare_answer(r: &Record) -> String {
+    if r.quote.split_whitespace().count() > 2 {
+        return String::new();
+    }
+    format!(" (the session's summary: {})", cut(&r.text, CARD_QUOTE))
+}
+
 impl ProjectCard {
     /// What a chat needs to go on: what is open first, then what was decided
     /// last, the names of the rest. How the entry came to be and changed is
@@ -2277,11 +2286,12 @@ impl ProjectCard {
         for r in &self.current[..shown] {
             let _ = writeln!(
                 s,
-                "  {} {}, {}: \"{}\"",
+                "  {} {}, {}: \"{}\"{}",
                 r.id,
                 r.topic,
                 r.stated.as_deref().map_or("no time", day),
-                cut(&r.quote, CARD_QUOTE)
+                cut(&r.quote, CARD_QUOTE),
+                bare_answer(r)
             );
             review_line(&mut s, r);
         }
@@ -2308,10 +2318,11 @@ impl ProjectCard {
             for r in &self.proposed {
                 let _ = writeln!(
                     end,
-                    "  {} {}: \"{}\"",
+                    "  {} {}: \"{}\"{}",
                     r.id,
                     r.topic,
-                    cut(&r.quote, CARD_QUOTE)
+                    cut(&r.quote, CARD_QUOTE),
+                    bare_answer(r)
                 );
                 review_line(&mut end, r);
             }

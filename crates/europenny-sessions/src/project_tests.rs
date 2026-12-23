@@ -76,7 +76,12 @@ impl World {
         // A strand's line rests on the last message, unless the test says.
         let p = self.root.join("p").join(format!("{id}.jsonl"));
         let last = std::fs::read_to_string(p).unwrap().lines().count();
-        for l in d["log"].as_array_mut().into_iter().flatten() {
+        for l in d
+            .get_mut("log")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
             if l.get("strand").is_some() && l.get("position").is_none() {
                 l["position"] = json!(last);
             }
@@ -1054,4 +1059,26 @@ fn a_target_is_no_agreed_day() {
     assert_eq!(s.due_rests_on.as_deref(), Some(chat[1].0));
     let v = serde_json::to_value(project_card(&w.data, "birch").unwrap()).unwrap();
     assert_eq!(v["strands"][0]["due_rests_on"], chat[1].0);
+}
+
+/// A decision whose quote is a bare "yes" shows what the session made of it.
+#[test]
+fn a_bare_yes_shows_the_summary() {
+    let w = World::new(&["birch"]);
+    w.chat(
+        "s-1",
+        &[
+            ("Yes.", "2026-12-01T09:00:00Z"),
+            ("We keep the weekly call on Monday.", "2026-12-02T09:00:00Z"),
+        ],
+    );
+    let r = |topic: &str, text: &str, quote: &str, pos: usize| json!({"area": AREA, "kind": "decision", "topic": topic, "text": text, "quote": quote, "position": pos});
+    w.note("s-1", json!({"resolutions": [r("format", "Takes CSV.", "Yes.", 1), r("call", "Monday stays.", "We keep the weekly call on Monday.", 2)]}))
+        .unwrap();
+    let t = w.card("birch");
+    assert!(
+        t.contains(": \"Yes.\" (the session's summary: Takes CSV.)\n"),
+        "{t}"
+    );
+    assert!(!t.contains("Monday stays."), "{t}");
 }
