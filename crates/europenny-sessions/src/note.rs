@@ -966,6 +966,45 @@ fn quote_problem(
     Ok(context)
 }
 
+/// `slug / strand`, or the slug alone.
+fn of_strand(slug: &str, x: &LogDraft) -> String {
+    x.strand
+        .as_ref()
+        .map_or(slug.to_string(), |n| format!("{slug} / {n}"))
+}
+
+/// The strand fields of a log line as words, for a line that goes where no
+/// strand can be. A pure decision.
+fn in_words(x: &LogDraft) -> String {
+    let mut out = String::new();
+    let kind = match x.due_is {
+        DueIs::Proposed => "",
+        DueIs::Agreed => " (agreed)",
+        DueIs::Set => " (set)",
+    };
+    let quote = x.quote.as_ref().map(|q| format!("\"{}\"", q.trim()));
+    for (what, v, after) in [
+        (due_word(x.due_is), &x.due, kind),
+        ("for", &x.to, ""),
+        ("waits for", &x.waits_for, ""),
+        ("by the paper", &x.source, ""),
+        (
+            if x.ended == Some(true) {
+                "ended by the person:"
+            } else {
+                "the person:"
+            },
+            &quote,
+            "",
+        ),
+    ] {
+        if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            out.push_str(&format!("; {what} {v}{after}"));
+        }
+    }
+    out
+}
+
 /// The topic a resolution about a project that was not set up gets in the
 /// area the note named for it: the slug, then its own topic, cut to the topic length at a word.
 /// A pure decision.
@@ -1912,23 +1951,17 @@ pub fn note_session(
         .log
         .iter()
         .map(|x| match instead(&x.area) {
-            // No project, no strand: its fields go on as words.
+            // No project, no strand: all it says goes on as words.
             Some((slug, area)) => LogDraft {
                 area,
-                done: format!("[{slug}] {}", x.done.trim()),
-                open: x.open.as_ref().map(|o| {
-                    let of = |what: &str, v: &Option<String>| {
-                        let v = v.as_deref().map(str::trim).filter(|v| !v.is_empty());
-                        v.map_or(String::new(), |v| format!("; {what} {v}"))
-                    };
-                    format!(
-                        "{}{}{}{}",
-                        o.trim(),
-                        of(due_word(x.due_is), &x.due),
-                        of("for", &x.to),
-                        of("waits for", &x.waits_for)
-                    )
-                }),
+                done: match &x.open {
+                    Some(_) => format!("[{}] {}", of_strand(&slug, x), x.done.trim()),
+                    None => format!("[{}] {}{}", of_strand(&slug, x), x.done.trim(), in_words(x)),
+                },
+                open: x
+                    .open
+                    .as_ref()
+                    .map(|o| format!("{}{}", o.trim(), in_words(x))),
                 files: x.files.clone(),
                 strand: None,
                 position: None,
@@ -2164,7 +2197,9 @@ pub fn note_session(
     let mut times: BTreeMap<usize, String> = BTreeMap::new();
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
+        // As it was sent: a line whose project is not set up is checked too.
         // draft_problems asks for a position with every strand.
+        let l = d.log.get(i).unwrap_or(l);
         let (Some(name), Some(pos)) = (&l.strand, l.position) else {
             continue;
         };
@@ -2445,7 +2480,7 @@ pub fn note_session(
                 .as_ref()
                 .map(|q| europenny_facts::one_line(q.trim())),
             position: x.position,
-            at: times.get(&i).cloned(),
+            at: x.strand.as_ref().and_then(|_| times.get(&i).cloned()),
         })
         .collect();
     let noted_lines = log.clone();

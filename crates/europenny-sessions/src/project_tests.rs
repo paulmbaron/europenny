@@ -1224,3 +1224,35 @@ fn what_waits_for_the_person_fills_the_view() {
         ]
     );
 }
+
+/// Without its project a line keeps all it says, as words, and its quote is
+/// checked all the same.
+#[test]
+fn nothing_is_dropped_without_the_project() {
+    let w = World::new(&["birch"]);
+    let said = "Jo gets the form on the eighth of January.";
+    w.chat("s-1", &[(said, "2026-12-01T09:00:00Z")]);
+    let send = |quote: &str| {
+        let mut l = a_line(
+            "form",
+            1,
+            json!({"to": "Jo", "due": "2027-01-08", "due_is": "agreed", "quote": quote}),
+        );
+        (l["area"], l["done"]) = (json!("projects/cedar"), json!("Took it on."));
+        w.note("s-1", json!({"new_projects": [{"slug": "cedar", "title": "Cedar", "goal": "Help Cedar."}], "log": [l]}))
+    };
+    assert!(send("Jo gets it in January.").is_err());
+    send(said).unwrap();
+    let (lines, _) = log_lines(&w.data).unwrap();
+    assert_eq!(
+        lines[0].done,
+        format!(
+            "[cedar / form] Took it on.; due 2027-01-08 (agreed); for Jo; the person: \"{said}\""
+        )
+    );
+    let note = std::fs::read_to_string(w.data.join("_europenny/sessions/notes/s-1.md")).unwrap();
+    assert!(
+        !note.contains("- at:") && !note.contains("- strand:"),
+        "{note}"
+    );
+}
