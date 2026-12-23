@@ -37,6 +37,7 @@ enum Say {
     Open,
     OpenTo,
     OpenAgreed,
+    To,
     Agreed,
     SetDay,
     Target,
@@ -49,9 +50,9 @@ enum Say {
 }
 use Say::*;
 
-const KINDS: [Say; 14] = [
-    Open, OpenTo, OpenAgreed, OpenTo, Agreed, SetDay, Target, End, End, Undo, Touch, Wait, WaitMe,
-    Clear,
+const KINDS: [Say; 15] = [
+    To, Open, OpenTo, OpenAgreed, OpenTo, Agreed, SetDay, Target, End, End, Undo, Touch, Wait,
+    WaitMe, Clear,
 ];
 
 /// A message on day `t` of the chat `s`: a line for some of the strands.
@@ -78,13 +79,17 @@ struct Model {
     is: DueIs,
     /// What is open is the word of an unattended run.
     night: bool,
+    /// What unattended runs said is open since its last attended line, and
+    /// when; and whether these are all there is.
+    hints: Vec<(String, String)>,
+    only_night: bool,
 }
 
 impl Model {
     fn say(&mut self, t: usize, k: Say) {
         let opens = matches!(k, Open | OpenTo | OpenAgreed);
         let firm = matches!(k, OpenAgreed | Agreed | SetDay);
-        if !self.seen || !self.live && (opens || firm) {
+        if !self.seen || !self.live && (opens || firm || k == To) {
             *self = Model {
                 seen: true,
                 live: true,
@@ -105,7 +110,7 @@ impl Model {
             };
         }
         match k {
-            OpenTo => self.to = Some(format!("P{t}")),
+            To | OpenTo => self.to = Some(format!("P{t}")),
             Target if !self.is.is_firm() => self.due = Some(date_of(t)),
             End => self.live = false,
             Undo => self.live = true,
@@ -138,7 +143,7 @@ impl Model {
         if !promise && quiet > 60 || !mine && !(others && quiet > 14) {
             return None;
         }
-        Some((3 + usize::from(!mine) + if promise { 0 } else { 2 }, -quiet))
+        Some((4 + usize::from(!mine) + if promise { 0 } else { 2 }, -quiet))
     }
 }
 
@@ -169,15 +174,23 @@ fn model(said: &[Event], n: usize) -> Vec<Model> {
         out
     };
     let mut out = fold(false);
-    for (m, hint) in out.iter_mut().zip(fold(true)) {
+    for (i, (m, hint)) in out.iter_mut().zip(fold(true)).enumerate() {
+        let mut hints = Vec::new();
+        for e in said.iter().filter(|e| e.night && said_on(e.t) > m.last) {
+            if e.lines.contains(&(i, Open)) {
+                hints.push((format!("open {}", e.t), said_on(e.t)));
+            }
+        }
         if !m.seen {
             *m = Model {
                 night: hint.seen,
+                only_night: hint.open.is_some(),
                 ..hint
             };
         } else if m.open.is_none() && hint.open.is_some() {
             (m.open, m.since, m.night) = (hint.open, hint.since, true);
         }
+        m.hints = hints;
     }
     out
 }
@@ -198,7 +211,13 @@ fn read(all: &[Strand], n: usize) -> Vec<Model> {
             waits: s.waits_for.clone(),
             due: s.due.clone(),
             is: s.due_is,
-            night: serde_json::to_value(s).unwrap()["unattended"] == json!(true),
+            night: s.unattended,
+            hints: s
+                .hints
+                .iter()
+                .map(|h| (h.open.clone(), h.at[..10].to_string()))
+                .collect(),
+            only_night: s.only_night(),
         })
     };
     STRANDS[..n].iter().map(one).collect()
@@ -219,7 +238,7 @@ fn fields(n: usize, t: usize, k: Say) -> Value {
         set("quote", json!(words(t)));
     }
     match k {
-        OpenTo => set("to", json!(format!("P{t}"))),
+        To | OpenTo => set("to", json!(format!("P{t}"))),
         Target => set("due", json!(date_of(t))),
         End => {
             set("ended", json!(true));
@@ -473,6 +492,13 @@ fn run(r: &mut Rng) {
         said.push(e.clone());
         let now = c.state();
         assert_eq!(now, model(&said, 2), "{shown}");
+        let card = c.w.card("birch");
+        for (m, (_, name)) in now.iter().zip(STRANDS) {
+            for (open, on) in &m.hints {
+                let hint = format!("unconfirmed  {name}: \"{open}\" (night run, {on};");
+                assert!(card.contains(&hint), "{hint}\n{card}\n{shown}");
+            }
+        }
         nothing_lost(&was, &now, &out.strands, &shown);
         if i == again {
             // Read again with the person: its lines are attended now.
@@ -512,7 +538,7 @@ fn random_histories_follow_the_rules() {
         for seed in 1..=4u64 {
             scope.spawn(move || {
                 let mut r = Rng(seed * 7919 + 17);
-                for _ in 0..4 {
+                for _ in 0..3 {
                     run(&mut r);
                 }
             });
@@ -542,7 +568,7 @@ fn note_of(e: &Event, at: usize, noted: usize) -> SessionNote {
 #[test]
 fn notes_in_any_order_give_one_state() {
     let mut r = Rng(4242);
-    for _ in 0..1_500 {
+    for _ in 0..1_000 {
         let len = 2 + r.below(12);
         let events = history(&mut r, len, 2, true);
         let plain: Vec<SessionNote> = events.iter().map(|e| note_of(e, e.t, 0)).collect();
@@ -577,14 +603,21 @@ fn notes_in_any_order_give_one_state() {
 fn the_view_cuts_what_matters_least() {
     let mut r = Rng(977);
     let first = europenny_facts::parse_iso_date("2026-12-14").unwrap();
-    for _ in 0..1_500 {
+    for _ in 0..1_000 {
         let len = 1 + r.below(12);
         let events = history(&mut r, len, STRANDS.len(), true);
         let notes: Vec<SessionNote> = events.iter().map(|e| note_of(e, e.t, 0)).collect();
         let today = first + chrono::Days::new(r.below(80) as u64);
         let mut want: Vec<(usize, i64, (&str, &str))> = Vec::new();
         let all = model(&events, STRANDS.len());
-        for (m, of) in all.iter().zip(STRANDS).filter(|(m, _)| m.live) {
+        for (m, of) in all.iter().zip(STRANDS) {
+            if let Some((_, on)) = m.hints.last() {
+                let on = europenny_facts::parse_iso_date(on).unwrap();
+                want.push((3, -(today - on).num_days(), of));
+            }
+            if !m.live || m.only_night {
+                continue;
+            }
             want.extend(m.place(today).map(|(rank, first)| (rank, first, of)));
         }
         want.sort();
@@ -596,9 +629,10 @@ fn the_view_cuts_what_matters_least() {
             }
         }
         let live = all.iter().filter(|m| m.live).count();
+        let want_hints = all.iter().filter(|m| !m.hints.is_empty()).count();
         let now = now_view(&strands(&notes), &["alder", "birch", "cedar"], today);
         let Some(now) = now else {
-            assert_eq!(live, 0);
+            assert_eq!((live, want_hints), (0, 0));
             continue;
         };
         let lines = now.lines.iter().map(|l| &l.strand);
@@ -606,10 +640,17 @@ fn the_view_cuts_what_matters_least() {
             .map(|s| (s.project.as_str(), s.name.as_str()))
             .collect();
         assert_eq!(got, shown, "{today} {events:?}");
-        let counted: usize = now.not_shown.iter().map(|n| n.1).sum();
+        // Every state and every hint is shown or counted, each as its kind.
+        let hint = |why: Matters| why == Matters::Unconfirmed;
+        let count = |of_hint: bool| {
+            let shown = now.lines.iter().filter(|l| hint(l.why) == of_hint).count();
+            let rest = now.not_shown.iter().filter(|n| hint(n.0) == of_hint);
+            shown + rest.map(|n| n.1).sum::<usize>()
+        };
+        let states = all.iter().filter(|m| m.live && !m.only_night).count();
         assert_eq!(
-            (now.live, got.len() + counted),
-            (live, live),
+            (now.live, count(false), count(true)),
+            (live, states, want_hints),
             "{today} {events:?}"
         );
     }

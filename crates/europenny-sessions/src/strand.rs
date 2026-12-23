@@ -43,6 +43,31 @@ impl DueIs {
     }
 }
 
+/// What an unattended run says is open: a hint until an attended line on the
+/// same or a later message settles it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hint {
+    pub open: String,
+    /// The time of the message it rests on.
+    pub at: String,
+}
+
+impl Hint {
+    /// `"Send the form." (night run, 2026-12-20; ask the person)`, with
+    /// `earlier` hints of its strand counted, its words cut at `chars`.
+    fn text(&self, earlier: usize, chars: usize) -> String {
+        let more = match earlier {
+            0 => String::new(),
+            n => format!("; {n} earlier: project"),
+        };
+        format!(
+            "\"{}\" (night run, {}{more}; ask the person)",
+            crate::project::cut(&europenny_facts::one_line(&self.open), chars),
+            day(&self.at)
+        )
+    }
+}
+
 /// One strand as its lines leave it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Strand {
@@ -83,6 +108,10 @@ pub struct Strand {
     /// What is open is the word of an unattended run: no attended line says.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
+    /// What unattended runs noted as open since its last attended line, the
+    /// oldest first. It changes nothing above.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hints: Vec<Hint>,
 }
 
 pub(crate) fn day(t: &str) -> &str {
@@ -100,9 +129,10 @@ pub(crate) fn said_at<'a>(n: &'a SessionNote, l: &'a NoteLog) -> &'a str {
 }
 
 /// Whether a line opens its strand: it says what is open, or a day that
-/// binds. A target or whose turn it is does not.
+/// binds, or whom it is for. A target or whose turn it is does not.
 fn opens(l: &NoteLog) -> bool {
-    l.open.is_some() || l.due_is.is_firm()
+    let to = l.to.as_ref().is_some_and(|t| !t.is_empty());
+    l.open.is_some() || l.due_is.is_firm() || to
 }
 
 impl Strand {
@@ -124,6 +154,7 @@ impl Strand {
             ended: None,
             ended_on: None,
             unattended: false,
+            hints: Vec::new(),
         }
     }
 
@@ -169,6 +200,17 @@ impl Strand {
         } else {
             format!(" [{}]", parts.join(", "))
         }
+    }
+
+    /// Whether hints are all there is: an attended line would be older.
+    pub fn only_night(&self) -> bool {
+        self.hints.last().is_some_and(|h| h.at <= self.last)
+    }
+
+    /// Its hints, a line each and whole, for the project card.
+    pub(crate) fn hint_lines(&self) -> impl Iterator<Item = String> {
+        let line = |h: &Hint| format!("unconfirmed  {}: {}", self.name, h.text(0, usize::MAX));
+        self.hints.iter().map(line)
     }
 
     fn mark(&self) -> &'static str {
@@ -256,7 +298,7 @@ impl Strand {
 /// counts from when its chat said it; at one time the chats go by their id, and
 /// the lines of one chat by message, then as its file has them. A line of an
 /// unattended run is a hint: it says what is open where no attended line does,
-/// and changes nothing else.
+/// stands beside the state until one settles it, and changes nothing else.
 pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Strand> {
     strands_without(notes, &TakenBack::new())
 }
@@ -293,15 +335,33 @@ pub(crate) fn strands_without<'a>(
     let mut out = fold(lines.iter().filter(|x| !x.1.unattended));
     for hint in fold(lines.iter().filter(|x| x.1.unattended)) {
         let unattended = true;
-        match out
+        let known = out
             .iter_mut()
-            .find(|s| s.project == hint.project && s.name == hint.name)
-        {
-            None => out.push(Strand { unattended, ..hint }),
-            Some(s) if s.open.is_none() && hint.open.is_some() => {
-                (s.open, s.open_since, s.unattended) = (hint.open, hint.open_since, unattended);
-            }
-            Some(_) => {}
+            .find(|s| s.project == hint.project && s.name == hint.name);
+        let last = known.as_ref().map_or(String::new(), |s| s.last.clone());
+        let hints = lines
+            .iter()
+            .filter(|(n, l, project, name)| {
+                l.unattended
+                    && (*project, *name) == (hint.project.as_str(), hint.name.as_str())
+                    && said_at(n, l) > last.as_str()
+            })
+            .filter_map(|(n, l, ..)| {
+                let (open, at) = (l.open.clone()?, said_at(n, l).to_string());
+                Some(Hint { open, at })
+            })
+            .collect();
+        let Some(s) = known else {
+            out.push(Strand {
+                unattended,
+                hints,
+                ..hint
+            });
+            continue;
+        };
+        s.hints = hints;
+        if s.open.is_none() && hint.open.is_some() {
+            (s.open, s.open_since, s.unattended) = (hint.open, hint.open_since, unattended);
         }
     }
     out.sort_by(|a, b| (&a.project, &a.name).cmp(&(&b.project, &b.name)));
@@ -411,7 +471,7 @@ pub(crate) fn told(
         let older = if counts {
             ""
         } else if by == By::Unattended {
-            "; this line is a hint: an unattended run changes nothing on a strand the person's chats noted"
+            "; this line is a hint: it changes nothing on a strand the person's chats noted, and what it says is open is shown as unconfirmed"
         } else {
             "; this note's line is older than the newest one, which counts"
         };
@@ -432,6 +492,20 @@ pub(crate) fn told(
             false => format!(
                 "; no longer: {} (give it again if it still holds)",
                 lost.join(", ")
+            ),
+        };
+        // An attended line settles older hints, whatever it is about.
+        let settled: Vec<String> = was
+            .iter()
+            .flat_map(|w| &w.hints)
+            .filter(|h| !now.hints.contains(h))
+            .map(|h| format!("\"{}\"", europenny_facts::one_line(&h.open)))
+            .collect();
+        let settled = match settled.is_empty() {
+            true => String::new(),
+            false => format!(
+                "; settles what a night run noted: {} (ask the person if this line does not answer it)",
+                settled.join(", ")
             ),
         };
         // An end is kept also before its opening: the queue gives the newest
@@ -471,7 +545,7 @@ pub(crate) fn told(
         out.push((
             project,
             name,
-            format!("strand {project} / {state}{older}{lost}{unopened}{silent}{rests}"),
+            format!("strand {project} / {state}{older}{lost}{settled}{unopened}{silent}{rests}"),
         ));
     }
     let mut out: Vec<String> = out.into_iter().map(|(_, _, line)| line).collect();
@@ -718,6 +792,9 @@ pub enum Matters {
     Due,
     /// Meant for someone and nobody else's turn, without a day that binds.
     Awaited,
+    /// Noted by an unattended run only: a [`Hint`], beside its strand's own
+    /// kind.
+    Unconfirmed,
     /// The person's turn, whatever else.
     Yours,
     /// Someone else's turn, and no word for more than [`CHASE_DAYS`] days.
@@ -757,6 +834,7 @@ impl Matters {
             Matters::Overdue => "overdue".into(),
             Matters::Due => format!("due within {DUE_DAYS} days"),
             Matters::Awaited => "meant for someone, no day agreed".into(),
+            Matters::Unconfirmed => "noted by a night run, unconfirmed".into(),
             Matters::Chase => format!("waiting for others over {CHASE_DAYS} days"),
             Matters::Yours => "waiting for the person".into(),
             Matters::Later => "due later".into(),
@@ -782,6 +860,10 @@ impl NowLine {
     pub fn line(&self) -> String {
         let s = &self.strand;
         let n = self.days;
+        if let (Matters::Unconfirmed, Some(h)) = (self.why, s.hints.last()) {
+            let text = h.text(s.hints.len() - 1, NOW_CHARS);
+            return format!("unconfirmed  {} / {}: {text}", s.project, s.name);
+        }
         let days = if n == 1 { "day" } else { "days" };
         let why = match self.why {
             Matters::Overdue => format!("overdue {n} {days}"),
@@ -841,12 +923,12 @@ pub struct Now {
 /// order of [`Matters`], but a promise before what is only the person's turn,
 /// within a kind the longest first; at most
 /// [`NOW_LINES`] and [`NOW_PER_PROJECT`] a project, what is overdue always.
-/// `None` without a live strand. A pure decision: nothing is weighed, and
+/// `None` without a live strand or a hint. A pure decision: nothing is weighed, and
 /// nothing is closed.
 pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<Now> {
     let mut lines: Vec<NowLine> = all
         .iter()
-        .filter(|s| s.is_live() && projects.contains(&s.project.as_str()))
+        .filter(|s| s.is_live() && !s.only_night() && projects.contains(&s.project.as_str()))
         .map(|s| {
             let why = Matters::of(s, today);
             let days = match why {
@@ -866,17 +948,29 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
             }
         })
         .collect();
+    let mut live = lines.len();
+    for s in all
+        .iter()
+        .filter(|s| projects.contains(&s.project.as_str()))
+    {
+        let Some(h) = s.hints.last() else { continue };
+        live += usize::from(s.only_night());
+        lines.push(NowLine {
+            why: Matters::Unconfirmed,
+            days: date(&h.at).map_or(0, |d| (today - d).num_days()),
+            strand: s.clone(),
+        });
+    }
     if lines.is_empty() {
         return None;
     }
-    let live = lines.len();
     // An agreed day: the nearest first. Anything else: the longest first.
     lines.sort_by_key(|l| {
         let first = match l.why {
             Matters::Due | Matters::Later => l.days,
             _ => -l.days,
         };
-        let promise = l.why <= Matters::Awaited || l.strand.is_promise();
+        let promise = l.why <= Matters::Unconfirmed || l.strand.is_promise();
         (l.why > Matters::Chase, !promise, l.why, first)
     });
     let mut shown: Vec<NowLine> = Vec::new();
@@ -905,9 +999,15 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
 
 impl Now {
     pub fn render_text(&self) -> String {
+        // A strand may have two lines, its own and a hint; an ended one a hint.
+        let live = self.lines.iter().map(|l| &l.strand);
+        let live = live.filter(|s| s.is_live());
+        let shown: BTreeSet<(&str, &str)> = live
+            .map(|s| (s.project.as_str(), s.name.as_str()))
+            .collect();
         let mut s = format!(
             "now ({} of {} live strands; the sessions' words):\n",
-            self.lines.len(),
+            shown.len(),
             self.live
         );
         for l in &self.lines {
