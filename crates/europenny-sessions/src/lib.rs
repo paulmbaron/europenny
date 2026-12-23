@@ -78,13 +78,14 @@ pub use notefile::{
     render_note_file,
 };
 pub use project::{
-    CARD_LOG_BLOCKS, Checked, DistinctFrom, FieldChange, GENERAL_AREA, Likeness, LogBlock,
-    MAX_EVIDENCE, MAX_WHERE, NOT_A_PROJECT, NewProject, Origin, PROJECT_AREA_PREFIX, PROJECTS_FILE,
-    Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState, Resemblance,
-    SetAction, alike, all_areas, cwd_projects, evidence_problem, likeness, list_projects,
-    log_file_name, normalised, not_created_line, overview_line as projects_overview_line,
-    parse_projects, project_card, project_card_cached, read_projects, render_projects, resembling,
-    set_project, slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
+    CARD_DECISIONS, CARD_LOG_BLOCKS, CARD_OPEN_BLOCKS, Checked, DistinctFrom, FieldChange,
+    GENERAL_AREA, Likeness, LogBlock, MAX_EVIDENCE, MAX_WHERE, NOT_A_PROJECT, NewProject, OpenLine,
+    Origin, PROJECT_AREA_PREFIX, PROJECTS_FILE, Project, ProjectCard, ProjectList, ProjectOutcome,
+    ProjectSet, ProjectState, Resemblance, SetAction, alike, all_areas, cwd_projects,
+    evidence_problem, likeness, list_projects, log_file_name, normalised, not_created_line,
+    overview_line as projects_overview_line, parse_projects, project_card, project_card_cached,
+    read_projects, render_projects, resembling, set_project, slug_problem, tell_changed_line,
+    tell_line, unknown_project, where_problem,
 };
 pub use proof::{
     ContextReport, MESSAGE_GONE, Undecided, ViewCache, WITHHELD, old_context, records_for_view,
@@ -137,6 +138,8 @@ mod boundary_tests;
 mod client_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod project_tests;
 #[cfg(test)]
 mod recent_tests;
 #[cfg(test)]

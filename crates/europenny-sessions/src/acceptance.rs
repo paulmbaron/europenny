@@ -1792,7 +1792,7 @@ fn projects_and_general_are_areas() {
         "where: /model/project",
         "\"Wir nehmen den Kombi, nicht den SUV.\"",
         "done: Compared estate and SUV.",
-        "open: Book a test drive.",
+        "open (1; the sessions' words):\n  2026-12-18: Book a test drive.",
     ] {
         assert!(t.contains(want), "{want}: {t}");
     }
@@ -1904,8 +1904,9 @@ fn a_second_note_keeps_the_first_part() {
     )
     .unwrap();
     assert!(log.contains("Compared estate and SUV.") && log.contains("Planned the test drive."));
-    let card = project_card(&w.data, "car-purchase").unwrap().render_text();
-    assert!(card.contains("done: Compared estate and SUV."), "{card}");
+    let card = project_card(&w.data, "car-purchase").unwrap();
+    assert_eq!(card.log[1].done, ["Compared estate and SUV."]);
+    let card = card.render_text();
     assert!(card.contains("done: Planned the test drive."), "{card}");
     assert!(
         card.contains("\"Wir nehmen den Kombi, nicht den SUV.\""),
@@ -2856,8 +2857,10 @@ fn creating_and_changing_a_project_are_distinct() {
             && text.contains("goal \"Choose the next car.\" -> \"Buy an estate by March.\" - changed by an attended run, session s-day"),
         "{text}"
     );
-    let card = project_card(&w.data, "car-purchase").unwrap().render_text();
-    assert!(card.contains("changed 2026-12-18: goal"), "{card}");
+    // On the card the history is in the JSON only.
+    let card = project_card(&w.data, "car-purchase").unwrap();
+    assert!(card.project.history.iter().any(|c| c.field == "goal"));
+    assert!(!card.render_text().contains("changed 2026"));
 }
 
 /// Items 3 and 4: `where` refusals reach the tool; an equal path refuses,
@@ -2976,13 +2979,10 @@ fn distinct_from_is_stored_shown_and_the_persons() {
         ),
         "{reg}"
     );
-    let card = project_card(&w.data, "gardens").unwrap().render_text();
-    assert!(
-        card.contains(
-            "distinct from garden: stated by an attended run on 2026-12-18, session s-day"
-        ),
-        "{card}"
-    );
+    let card = project_card(&w.data, "gardens").unwrap();
+    let d = &card.project.distinct_from[0];
+    assert_eq!((d.slug.as_str(), d.by.as_str()), ("garden", "full"));
+    assert_eq!(d.session.as_deref(), Some("s-day"));
     let text = digest_now(&w).render_text();
     assert!(
         text.contains("set up project Gardens (gardens): The allotment. - by an attended run, session s-day; from d-")
@@ -3111,11 +3111,10 @@ fn a_project_is_set_up_when_it_comes_up_in_another_session() {
     assert_eq!(card.current.len(), 1);
     let text = card.render_text();
     assert!(
-        text.contains("set up by an unattended run, session s-two; from ")
-            && text.contains(&format!(
-                "came up before (the records it was set up from, in their own areas):\n  {} [wohnen] shed-build-year, 2026-12-17: \"Wir bauen naechstes Jahr ein Gartenhaus.\" (session s-one)",
-                r.id
-            )),
+        text.contains(&format!(
+            "set up from (in their own areas): {} [wohnen] shed-build-year\n",
+            r.id
+        )),
         "{text}"
     );
     // Sent again: done already, nothing changes.
@@ -3192,12 +3191,9 @@ fn a_project_is_set_up_when_it_comes_up_in_another_session() {
     assert_eq!(out.what, "created");
     let origin = out.project.unwrap().origin.unwrap();
     assert_eq!((origin.session.as_str(), origin.position), ("s-three", 1));
-    assert!(
-        project_card(&w.data, "garden-house")
-            .unwrap()
-            .render_text()
-            .contains("the person said \"Das Gartenhaus wird unser grosses Projekt")
-    );
+    let card = project_card(&w.data, "garden-house").unwrap();
+    let said = card.project.origin.unwrap().quote;
+    assert!(said.starts_with("Das Gartenhaus wird unser grosses Projekt"));
     // No brake: unattended runs set up every project that has evidence.
     for word in ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"] {
         let out = set_by(
