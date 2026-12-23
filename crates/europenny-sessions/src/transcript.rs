@@ -442,11 +442,7 @@ impl TypedMessage {
         if whole.chars().count() <= WHOLE_MESSAGE_CHARS {
             // Whole, or whole but for the questions it closes with: a
             // question states nothing, and it is kept as the sentence after.
-            let own = self.segments.iter().filter_map(|s| match s {
-                Segment::Own(t) => Some(t.as_str()),
-                _ => None,
-            });
-            let statement = statement_of(&own.collect::<Vec<_>>().join(" "));
+            let statement = statement_of(&self.own_lines());
             if let Some((head, question)) = &statement
                 && *head == q
             {
@@ -512,9 +508,33 @@ impl TypedMessage {
                 }
             }
         }
+        // The statement before a closing question in the same sentence.
+        if let Some((head, question)) = statement_of(&self.own_lines()) {
+            let b = Sentences::of(&head, true, true, (true, true));
+            if let Some(s) = b.text.len().checked_sub(q.len())
+                && b.text.ends_with(q.as_str())
+                && let Some((first, _)) = b.whole_sentences(s, b.text.len())
+            {
+                let before = first.checked_sub(1).map(|k| b.piece(k));
+                return QuoteCheck::Sentences {
+                    before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
+                    after: head_chars(&question, CONTEXT_CHARS),
+                    asks: true,
+                };
+            }
+        }
         QuoteCheck::NotWholeSentences {
             enclosing: around.unwrap_or_default(),
         }
+    }
+
+    /// The person's own words with their line breaks.
+    fn own_lines(&self) -> String {
+        let own = self.segments.iter().filter_map(|s| match s {
+            Segment::Own(t) => Some(t.as_str()),
+            _ => None,
+        });
+        own.collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -594,7 +614,8 @@ fn statement_of(text: &str) -> Option<(String, String)> {
         let rest = std::iter::once(first[at..].join(" ")).chain(ps[k + 1..].iter().cloned());
         question = rest.collect::<Vec<_>>().join(" ");
     }
-    (!head.is_empty()).then(|| (head.trim_start().to_string(), question))
+    (!head.is_empty() && !crate::closing::limits(&question))
+        .then(|| (head.trim_start().to_string(), question))
 }
 
 /// One own segment, whitespace collapsed, cut into sentences.
@@ -3535,6 +3556,54 @@ pub(crate) mod tests {
             assert!(matches!(
                 msg(text).check_quote(part),
                 QuoteCheck::QuoteWhole { message } if message == text
+            ));
+        }
+        // The message as it was typed, and half of it that says more.
+        let real = msg("yes to all - what makes it live from the codex pr?");
+        assert!(matches!(
+            real.check_quote("yes to all"),
+            QuoteCheck::Sentences { asks: true, .. }
+        ));
+        for text in [
+            "yes, but only if the rent stays, ok?",
+            "yes - but what does it cost?",
+            "ja, aber nur wenn die Miete bleibt, ok?",
+            "yes, can we do it only if he pays?",
+            "yes - is that fine unless he objects?",
+            "ja - geht das auch, wenn er nicht zahlt?",
+            "yes. but only if the rent stays, ok?",
+            "yes - what does it cost? only if it is cheap, ok?",
+        ] {
+            for q in ["yes", "yes.", "ja", "yes, but only if the rent stays"] {
+                let c = msg(text).check_quote(q);
+                assert!(
+                    matches!(c, QuoteCheck::NotFound | QuoteCheck::QuoteWhole { .. }),
+                    "{text}: {q}: {c:?}"
+                );
+            }
+        }
+        let limited = msg("yes, but only if the rent stays - what does it cost?");
+        assert!(matches!(
+            limited.check_quote("yes"),
+            QuoteCheck::QuoteWhole { .. }
+        ));
+        // In a long message too, where the statement is long enough.
+        let filler = "Wir haben lange ueber die Wohnung, den Keller und den Garten gesprochen, und ueber das Treppenhaus. ".repeat(2);
+        let long = msg(&format!(
+            "{filler}Morgen mehr. We keep the car for a year - what does the insurance cost?"
+        ));
+        assert_eq!(
+            long.check_quote("We keep the car for a year"),
+            QuoteCheck::Sentences {
+                before: "Morgen mehr.".into(),
+                after: "what does the insurance cost?".into(),
+                asks: true
+            }
+        );
+        for part in ["keep the car for a year", "We keep the car for a"] {
+            assert!(matches!(
+                long.check_quote(part),
+                QuoteCheck::NotWholeSentences { .. }
             ));
         }
         // In a long message, each lowercase sentence stands alone.

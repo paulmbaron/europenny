@@ -3,13 +3,15 @@
 //!
 //! Strict on both sides, as a wrong cut would make half a question a quote:
 //! the part before must open like an answer or a statement, the part after
-//! like a question. Anything else stays one question.
+//! like a question. Anything else stays one question, and a question that may
+//! set a condition takes what stands before it with it ([`limits`]).
 
 use crate::kinds::folded;
 
 const ANSWERS: &str = " yes yep yeah no nope ok okay sure fine agreed correct exactly right good \
      great perfect ja nein jo genau gut klar einverstanden gerne richtig korrekt perfekt super \
-     stimmt passt ";
+     stimmt passt approved accepted confirmed absolutely definitely sounds alright done lgtm \
+     jawohl ";
 /// Openings of a statement of two words or more: the person, or what is to
 /// be done.
 const STATEMENTS: &str = " i we ich wir keep take use go leave skip make cancel behalte nimm \
@@ -17,6 +19,9 @@ const STATEMENTS: &str = " i we ich wir keep take use go leave skip make cancel 
 /// Last words that lead into a question ("I wonder, should we go?").
 const LEADS: &str = " think guess wonder wondering know ask asking question idea unsure sure \
      denke glaube meine frage mich weiss ahnung unsicher sicher ";
+/// Words that may limit what was said before.
+const LIMITS: &str = " if but unless only except provided wenn falls aber nur sofern solange \
+     ausser jedoch sondern vorausgesetzt ";
 const QUESTION_WORDS: &str = " what why how who whom whose which when where was warum wieso \
      weshalb wie wer wen wem wessen welche welcher welches welchen welchem wann wo wohin woher \
      womit wofuer ";
@@ -46,6 +51,13 @@ fn plain(word: &str) -> String {
     }
 }
 
+/// True when the closing question may limit what stands before it ("yes, can
+/// we do it only if he pays?"): then nothing is cut off, also where "if"
+/// only means "whether".
+pub(crate) fn limits(question: &str) -> bool {
+    question.split(' ').any(|w| among(LIMITS, &plain(w)))
+}
+
 fn plain_words(words: &[&str]) -> Vec<String> {
     let all = words.iter().map(|w| plain(w));
     all.filter(|w| !w.is_empty()).collect()
@@ -59,7 +71,8 @@ fn states(words: &[String]) -> bool {
     let last = rest.last().map(String::as_str).unwrap_or_default();
     let unsure = matches!(last, "nicht" | "not") && words.iter().any(|w| w == "weiss");
     let about = first == "passt" && !rest.is_empty();
-    (among(ANSWERS, first) && !about || among(STATEMENTS, first) && !rest.is_empty())
+    let order = first == "do" && matches!(rest.first().map(String::as_str), Some("it" | "so"));
+    (order || among(ANSWERS, first) && !about || among(STATEMENTS, first) && !rest.is_empty())
         && !among(LEADS, last)
         && !unsure
 }
@@ -128,6 +141,14 @@ mod tests {
             ("ja, machen wir so", " - ", "wann ist der Termin?"),
             ("Wir kündigen", ", ", "können wir das online machen?"),
             ("ich nehme B", ", ", "was kostet das?"),
+            ("approved", " - ", "when is it live?"),
+            ("sounds good", ", ", "what comes next?"),
+            ("do it", " - ", "how long does it take?"),
+            (
+                "yes, but only if the rent stays",
+                " - ",
+                "what does it cost?",
+            ),
         ] {
             let (h, q) = cut(&format!("{head}{sep}{question}")).unwrap_or_else(|| panic!("{head}"));
             assert_eq!(h.trim_end_matches([',', ':']), head);
@@ -156,9 +177,15 @@ mod tests {
             "passt das, was meinst du?",
             "we cancel - right?",
             "yes to all what makes it live?",
+            "yes, but only if the rent stays, ok?",
+            "yes - but what does it cost?",
+            "yes, unless it rains?",
+            "ja, aber nur wenn die Miete bleibt, ok?",
+            "do we keep it, what does it cost?",
             "yes?",
         ] {
             assert_eq!(cut(text), None, "{text}");
         }
+        assert!(limits("is that fine, If he pays?") && !limits("what does it cost?"));
     }
 }
