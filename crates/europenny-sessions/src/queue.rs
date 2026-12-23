@@ -1094,11 +1094,11 @@ pub fn noted_part(e: &QueueEntry) -> Option<(u64, String)> {
 }
 
 /// What lies beyond `n` bytes hashed `hash` in `t`, which was read with
-/// `n` among its marks.
+/// `n` among its marks. A message the person took back is nothing to note.
 pub fn beyond_noted(t: &crate::transcript::Transcript, n: u64, hash: &str) -> Beyond {
     if t.hash_at(n) != Some(hash) {
         Beyond::Rewritten
-    } else if t.messages.iter().any(|m| m.end > n) {
+    } else if t.messages.iter().any(|m| m.end > n && !m.taken_back) {
         Beyond::Typed
     } else {
         Beyond::Nothing
@@ -1855,9 +1855,17 @@ pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> Left {
         .filter(|(_, s)| **s == Seen::After)
         .map(|((p, _), _)| *p)
         .collect();
+    // What follows messages taken back answers what stands before them.
+    let back: BTreeSet<usize> = t
+        .messages
+        .iter()
+        .filter(|m| m.taken_back)
+        .map(|m| m.position)
+        .collect();
     t.messages.retain(|m| after.contains(&m.position));
     for m in &mut t.messages {
-        let follows = m.position > 1 && after.contains(&(m.position - 1));
+        let before = (1..m.position).rev().find(|p| !back.contains(p));
+        let follows = before.is_some_and(|p| after.contains(&p));
         bound_text(m, t.sources.entry(m.position).or_default(), follows, since);
     }
     left

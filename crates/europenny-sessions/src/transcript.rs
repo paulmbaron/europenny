@@ -262,6 +262,9 @@ pub struct TypedMessage {
     /// `queued_command` attachment, not as a `user` line.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub queued: bool,
+    /// The person took its turn back: it keeps its place without words.
+    #[serde(skip)]
+    pub taken_back: bool,
     /// The byte offset where the line of this message starts: where an
     /// incremental read of the archive starts again.
     #[serde(skip)]
@@ -270,6 +273,16 @@ pub struct TypedMessage {
     /// quote it only when it lies within the part of the file it is bound to.
     #[serde(skip)]
     pub end: u64,
+}
+
+/// The blocks of a message the person took back: the length of each block
+/// of their words in place of it.
+pub(crate) fn without_words(segments: &mut [Segment]) {
+    for s in segments {
+        if let Segment::Own(t) = s {
+            *s = Segment::Injected(t.chars().count());
+        }
+    }
 }
 
 pub(crate) fn is_zero(n: &usize) -> bool {
@@ -300,9 +313,17 @@ impl TypedMessage {
             folders: Vec::new(),
             until: None,
             queued: false,
+            taken_back: false,
             start: 0,
             end: 0,
         }
+    }
+
+    /// Take the person's words out: of each block of them only the length
+    /// stays, as of text that is not theirs.
+    pub(crate) fn take_back(&mut self) {
+        self.taken_back = true;
+        without_words(&mut self.segments);
     }
 
     /// Add what was touched in this turn beyond what the message lists:
@@ -1026,6 +1047,10 @@ pub struct Transcript {
     /// before the one it starts at.
     #[serde(skip)]
     pub prior: Vec<(usize, Option<String>)>,
+    /// How many user messages the person took back lie before the part read
+    /// ([`read_tail`]).
+    #[serde(skip)]
+    pub(crate) taken_back_before: usize,
     /// What was touched before the first typed message read: in a read that
     /// starts in the middle ([`read_tail`]) the turn of a message before it.
     #[serde(skip)]
@@ -1058,6 +1083,7 @@ impl Transcript {
             stats_before: None,
             sources: BTreeMap::new(),
             prior: Vec::new(),
+            taken_back_before: 0,
             before_first: Touched::default(),
             agents_unread: 0,
             agents_read: false,
@@ -1420,6 +1446,8 @@ struct Candidate {
     touched: Touched,
     /// A `queued_command` attachment: typed while the assistant worked.
     queued: bool,
+    /// The person took its turn back.
+    taken_back: bool,
     /// The byte offset where its line starts.
     start: u64,
     /// The byte offset just after its line.
@@ -1988,6 +2016,7 @@ impl Builder {
             reply_chars: 0,
             touched: Touched::default(),
             queued,
+            taken_back: false,
             start: self.line_start,
             end: self.at,
         });
@@ -2053,6 +2082,11 @@ impl Builder {
             if self.candidates.first().is_none_or(|c| c.start != r.start) {
                 return Err(TranscriptError::Unreadable(
                     "the archived message is not where it was; read from the start".into(),
+                ));
+            }
+            if self.codex.set_back {
+                return Err(TranscriptError::Unreadable(
+                    "turns were taken back since the archived part; read from the start".into(),
                 ));
             }
         }
@@ -2185,6 +2219,7 @@ impl Builder {
                     folders: Vec::new(),
                     until: None,
                     queued: c.queued,
+                    taken_back: c.taken_back,
                     start: c.start,
                     end: c.end,
                 };
@@ -2218,6 +2253,7 @@ impl Builder {
             stats_before: None,
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
+            taken_back_before: self.codex.taken_back_before,
             before_first,
             agents_unread: 0,
             agents_read: false,
@@ -3004,6 +3040,7 @@ pub(crate) mod tests {
             folders: vec![],
             until: None,
             queued: false,
+            taken_back: false,
             start: 0,
             end: 0,
         };
@@ -3139,6 +3176,7 @@ pub(crate) mod tests {
             folders: vec![],
             until: None,
             queued: false,
+            taken_back: false,
             start: 0,
             end: 0,
         }
