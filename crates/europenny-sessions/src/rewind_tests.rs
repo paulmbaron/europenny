@@ -527,3 +527,37 @@ fn chats_that_wait_for_the_second_read_are_said() {
     assert_eq!((rep.archive.reread, rep.unread), (1, 0));
     assert!(!waits());
 }
+
+/// A version that knows no rewinds took the chat in after the person went
+/// back to the old branch: the second read gives the words back.
+#[test]
+fn the_second_read_restores_what_an_older_version_missed() {
+    let w = World::new();
+    let mut lines = chat();
+    lines.push(typed("m3", "d1", 5, json!(PRICE)));
+    lines.push(rewound());
+    w.put(&lines);
+    lines.push(typed("m4", "d2", 6, json!("Cash only.")));
+    w.put(&lines);
+    // As the older version leaves it: no such line, and its own mark.
+    let old: Vec<String> = w
+        .raw()
+        .lines()
+        .filter(|l| !l.contains("\"kind\":\"restored\""))
+        .map(|l| l.replace("\"work\":3", "\"work\":2") + "\n")
+        .collect();
+    std::fs::write(archive_path(&w.data, ID), old.concat()).unwrap();
+    assert_eq!(w.searched(), [BOAT, PRICE, "Cash only."]);
+    let rep = sweep(&w.data, NOW, false).unwrap();
+    assert_eq!((rep.archive.reread, rep.archive.stretches), (1, 0));
+    let all = [BOAT, CAR, PRICE, "Cash only."];
+    assert_eq!(w.searched(), all);
+    assert!(w.raw().starts_with(&old.concat()));
+    let raw = w.raw();
+    sweep(&w.data, NOW, false).unwrap();
+    assert_eq!(w.raw(), raw);
+    std::fs::remove_file(&w.path).unwrap();
+    sweep(&w.data, NOW, false).unwrap();
+    assert_eq!(w.searched(), all);
+    assert!(w.digest().render_text().contains(CAR));
+}

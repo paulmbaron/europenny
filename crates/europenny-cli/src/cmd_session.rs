@@ -127,7 +127,8 @@ enum Cmd {
         draft: String,
     },
     /// Delete the tool's archive of one session (what the person typed
-    /// there) and never archive it again; records already noted stay.
+    /// there), of a Codex chat that of its whole thread, and never archive
+    /// it again; records already noted stay.
     /// Refused when EUROPENNY_SESSION_RUN is set.
     Forget {
         #[command(flatten)]

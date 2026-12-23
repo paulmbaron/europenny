@@ -364,3 +364,96 @@ fn a_forgotten_chat_stays_forgotten_when_it_goes_on_in_a_new_file() {
     w.sweep(LATER);
     assert!(!w.found("We sell the boat in May."));
 }
+
+/// A copy whose queue line is lost goes with its thread, and the dry run
+/// names what the real run deletes. Another thread's copy stays, however
+/// alike its name.
+#[test]
+fn a_copy_without_a_queue_line_is_forgotten_with_its_thread() {
+    let said = [(TURN, "We sell the boat in May.")];
+    let on = format!("{THREAD}_{SET_BACK}");
+    let world = || {
+        let w = World::new();
+        w.put(THREAD, &chat(THREAD, json!("cli"), &said));
+        w.put(&on, &chat(THREAD, json!("cli"), &said));
+        w.sweep(LATER);
+        let q = w.data.join("_europenny/sessions/queue.jsonl");
+        let text = std::fs::read_to_string(&q).unwrap();
+        let left = text.lines().filter(|l| !l.contains(SET_BACK));
+        let left: String = left.map(|l| format!("{l}\n")).collect();
+        assert_ne!(left, text);
+        std::fs::write(q, left).unwrap();
+        w
+    };
+    let raw = |w: &World| {
+        let dir = archive_path(&w.data, THREAD)
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let files = std::fs::read_dir(dir).unwrap().map(|f| f.unwrap());
+        let mut v: Vec<(String, u64)> = files
+            .map(|f| {
+                let name = f.file_name().into_string().unwrap();
+                (name, f.metadata().unwrap().len())
+            })
+            .collect();
+        v.sort();
+        v
+    };
+    // By the thread, and by the copy itself.
+    for id in [THREAD, &on] {
+        let w = world();
+        let strangers = [
+            format!("{FORK}_{SET_BACK}"),
+            format!("{THREAD}_x"),
+            format!("{THREAD}0"),
+            THREAD[..35].to_string(),
+        ];
+        for s in &strangers {
+            std::fs::write(archive_path(&w.data, s), "other\n").unwrap();
+        }
+        let before = raw(&w);
+        let dry = forget(&w.data, id, LATER, true).unwrap();
+        assert_eq!(raw(&w), before);
+        let real = forget(&w.data, id, LATER, false).unwrap();
+        let after = raw(&w);
+        assert_eq!(after.len(), strangers.len());
+        let gone = before.iter().filter(|f| !after.contains(f));
+        let gone: Vec<(String, u64)> = gone
+            .map(|(n, b)| (format!("_europenny/sessions/raw/{n}"), *b))
+            .collect();
+        assert_eq!(gone.len(), 2);
+        for rep in [dry, real] {
+            let text = rep.render_text();
+            for (n, b) in &gone {
+                assert!(text.contains(&format!("{n} ({b} bytes")), "{text}");
+            }
+            assert_eq!(text.matches("sessions/raw/").count(), 2, "{text}");
+            let named = |s: &String| text.contains(&format!("raw/{s}.jsonl"));
+            assert!(!strangers.iter().any(named), "{text}");
+        }
+    }
+    // Only the copy is left, and it is found by its thread.
+    let w = world();
+    std::fs::remove_file(archive_path(&w.data, THREAD)).unwrap();
+    std::fs::write(w.data.join("_europenny/sessions/queue.jsonl"), "").unwrap();
+    forget(&w.data, THREAD, LATER, false).unwrap();
+    assert!(raw(&w).is_empty());
+    assert!(forget(&w.data, THREAD, LATER, false).is_err());
+    // A link in its place: refused, and nothing is deleted.
+    let w = world();
+    let (paper, copy) = (w.data.join("paper.txt"), archive_path(&w.data, &on));
+    std::fs::write(&paper, "SYNTHETIC PAPER").unwrap();
+    std::fs::remove_file(&copy).unwrap();
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&paper, &copy).is_ok();
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&paper, &copy).is_ok();
+    if made {
+        for dry in [true, false] {
+            let e = forget(&w.data, THREAD, LATER, dry).unwrap_err();
+            assert!(e.to_string().contains("is a link"), "{e}");
+        }
+        assert!(paper.exists() && archive_path(&w.data, THREAD).exists());
+    }
+}

@@ -73,7 +73,7 @@ Most assistants have a memory of their own by now, and none of them knows what y
 | Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, the same way | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
 
-What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup, in Claude Code when a chat starts or ends, and a later chat or the nightly run notes what matters.
+What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup (with the full profile; one within ten seconds of another can miss the newest words), in Claude Code when a chat starts or ends, and a later chat or the nightly run notes what matters.
 
 Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
