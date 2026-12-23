@@ -31,7 +31,7 @@ text summarises the person's quote, never the assistant's words. A day: due on a
 
 Strands: in a project, what outlives the week or someone waits for gets a name, reused from the project card; a new one needs open. One [[log]] each:
 strand = \"audit-export\"; position = the typed message it rests on or that led to the work; waits_for = \"me\" (the person, not you) or a name; to = who it is for; due = a day, a target unless due_is = \"agreed\" or \"set\" (from outside), with the person's words as quote or a filed paper as source. \"Could we try for Monday? Only a goal, nothing fixed.\" is a target.
-Only the person ends one: ended = true, their words as quote. \"Done for today\", \"not yet\", half finished end nothing; handed over is waits_for, not ended: in doubt ask them. Unattended: only done, open. \"unconfirmed\": ask them, then an attended line settles it.
+Only the person ends one: ended = true, their words as quote. \"Done for today\", \"not yet\", half finished end nothing; handed over is waits_for, not ended: in doubt ask them. Unattended: only done, open. \"unconfirmed\": ask them, then a line with hint_settled = true.
 Starting work: search other projects by problem, technique, product; name at most one real hit.
 
 Quotes:
