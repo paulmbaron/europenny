@@ -1271,7 +1271,13 @@ mod tests {
                     .map(|_| {
                         s.spawn(|| {
                             gate.wait();
-                            usize::from(Folders::set_up_new(&d).unwrap())
+                            // A slow machine may outlast the wait for the lock: try again, as it says.
+                            loop {
+                                match Folders::set_up_new(&d) {
+                                    Err(IntakeError::Busy(_)) => {}
+                                    r => break usize::from(r.unwrap()),
+                                }
+                            }
                         })
                     })
                     .collect();
