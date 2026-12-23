@@ -10,7 +10,7 @@ pub const SESSION_GUIDE: &str = "How to note a chat session
 2. session_digest shows one from the end. Keep its stamp.
 3. One session_note per session with the stamp. It covers messages after those noted, up to the stamp; do not repeat their records, but (attended) add one for an earlier message that has none, or settles to one. reread: true (attended) replaces the session's whole note; not for adding.
 
-Worth a record: only what would change how a later chat, that knows nothing of this one, advises or acts: a choice, a preference, a limit, something settled. A lasting fact about the person too, even said in passing (height, size, allergy, family, what they own): kind fact, with the word a later chat would search for (\"height\") in topic and text. Not an instruction for this work, a go-ahead for one step, an order or message sent: that goes into the log line or nowhere. When in doubt, no record: nothing: true is the normal result.
+Worth a record: only what would change how a later chat, that knows nothing of this one, advises or acts: a choice, a preference, a limit, something settled. A lasting fact about the person too, even said in passing (height, size, allergy, family, what they own): kind fact, with the word a later chat would search for (\"height\") in topic and text. Not an instruction for now, a go-ahead for one step, an order or message sent: log line or nowhere. When in doubt, no record: nothing: true is the normal result.
 
 A note (TOML, or the tool's fields):
 session = \"<id>\"
@@ -31,7 +31,7 @@ text summarises the person's quote, never the assistant's words. A day: due on a
 
 Strands: in a project, what outlives the week or someone waits for gets a name, reused from the project card; a new one needs open. One [[log]] each:
 strand = \"audit-export\"; position = the typed message it rests on or that led to the work; waits_for = \"me\" (the person, not you) or a name; to = who it is for; due = a day, a target unless due_is = \"agreed\" or \"set\" (from outside), with the person's words as quote or a filed paper as source. \"Could we try for Monday? Only a goal, nothing fixed.\" is a target.
-Only the person ends one: ended = true, their words as quote. \"Done for today\", \"not yet\", half finished end nothing; handed over is waits_for, not ended: in doubt ask them. Unattended: only done, open.
+Only the person ends one: ended = true, their words as quote. \"Done for today\", \"not yet\", half finished end nothing; handed over is waits_for, not ended: in doubt ask them. Unattended: only done, open. \"unconfirmed\": ask them, then an attended line settles it.
 Starting work: search other projects by problem, technique, product; name at most one real hit.
 
 Quotes:
@@ -43,7 +43,7 @@ Quotes:
 The tool decides what is proposed; only the person answers it (decision_confirm).
 
 Areas: the roles, projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
-Projects: one undertaking across sessions (a move, something being built); what serves one is noted into it. A one-off matter goes to its role. When it came up in an earlier session (decisions, search), set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it one, send quote and position (attended). Without evidence nothing is set up. An unwanted one the person sets to done, reason \"not a project\".";
+Projects: one undertaking across sessions (a move, something being built). A one-off matter goes to its role. When it came up in an earlier session (decisions, search), set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it one, send quote and position (attended). Without evidence nothing is set up. An unwanted one the person sets to done, reason \"not a project\".";
 
 /// The most characters of the whole guide.
 const GUIDE_MAX_CHARS: usize = 3_600;
