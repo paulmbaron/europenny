@@ -15,8 +15,6 @@ use crate::project::{Likeness, PROJECT_AREA_PREFIX, likeness};
 
 /// Whose turn it is when it is the person's.
 pub const ME: &str = "me";
-/// Untouched for so many days, a strand that waits for the person is quiet.
-pub const QUIET_DAYS: i64 = 21;
 /// Untouched for so many days, one without a date is only counted.
 pub const FADED_DAYS: i64 = 60;
 /// The longest name in `waits_for` and `to`.
@@ -607,11 +605,11 @@ pub enum Matters {
     Due,
     /// Meant for someone and nobody else's turn, without a day that binds.
     Awaited,
+    /// The person's turn, whatever else.
+    Yours,
     /// Someone else's turn, and no word for more than [`CHASE_DAYS`] days.
     Chase,
-    /// The person's turn, untouched for [`QUIET_DAYS`] days.
-    Quiet,
-    /// Agreed for a later day.
+    /// Agreed for a later day and not the person's turn.
     Later,
     /// Someone else's turn, asked not long ago.
     Waiting,
@@ -632,8 +630,8 @@ impl Matters {
             Some(d) if d <= DUE_DAYS => Matters::Due,
             None if s.to.is_some() && !other => Matters::Awaited,
             None if s.faded(today) => Matters::Faded,
+            _ if s.waits_for_me() => Matters::Yours,
             _ if other && quiet > CHASE_DAYS => Matters::Chase,
-            None if s.waits_for_me() && quiet >= QUIET_DAYS => Matters::Quiet,
             Some(_) => Matters::Later,
             None if other => Matters::Waiting,
             None => Matters::Moving,
@@ -647,7 +645,7 @@ impl Matters {
             Matters::Due => format!("due within {DUE_DAYS} days"),
             Matters::Awaited => "meant for someone, no day agreed".into(),
             Matters::Chase => format!("waiting for others over {CHASE_DAYS} days"),
-            Matters::Quiet => format!("waiting for the person, quiet {QUIET_DAYS} days or more"),
+            Matters::Yours => "waiting for the person".into(),
             Matters::Later => "due later".into(),
             Matters::Waiting => format!("waiting for others up to {CHASE_DAYS} days"),
             Matters::Faded => format!("untouched over {FADED_DAYS} days"),
@@ -677,7 +675,7 @@ impl NowLine {
             Matters::Due => format!("due {}", s.due.as_deref().unwrap_or_default()),
             Matters::Awaited => "awaited".into(),
             Matters::Chase => "chase".into(),
-            _ => "quiet".into(),
+            _ => "yours".into(),
         };
         let mut turn: Vec<String> = Vec::new();
         match s.waits_for.as_deref() {
@@ -692,6 +690,11 @@ impl NowLine {
                 s.open_since.as_deref().unwrap_or(day(&s.last))
             )),
             _ => turn.push(format!("{n} {days}")),
+        }
+        if self.why == Matters::Yours
+            && let Some(d) = s.due.as_ref().filter(|_| s.due_is.is_firm())
+        {
+            turn.push(format!("due {d}"));
         }
         format!(
             "{why}  {} / {}: {}{}{}",
@@ -767,7 +770,7 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
             .iter()
             .filter(|x| x.strand.project == l.strand.project);
         let room = shown.len() < NOW_LINES && of_project.count() < NOW_PER_PROJECT;
-        if l.why == Matters::Overdue || (l.why <= Matters::Quiet && room) {
+        if l.why == Matters::Overdue || (l.why <= Matters::Chase && room) {
             shown.push(l);
         } else if let Some(n) = not_shown.last_mut().filter(|n| n.0 == l.why) {
             n.1 += 1;

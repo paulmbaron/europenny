@@ -577,7 +577,7 @@ const KEY: [&str; 7] = [
     // Birch has its three lines: its older promise is counted.
     "awaited  alder / rate-limit: Answer on the call limits, for P. Novak [me, since 2026-12-12]",
 ];
-const KEY_COUNTS: &str = "not shown: 2 meant for someone, no day agreed, 2 waiting for others over 14 days, 1 waiting for the person, quiet 21 days or more, 4 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 16 moving";
+const KEY_COUNTS: &str = "not shown: 2 meant for someone, no day agreed, 4 waiting for the person, 2 waiting for others over 14 days, 3 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 14 moving";
 
 /// Writes `rows` as the notes of one chat each.
 fn record(w: &World, rows: &[Row]) {
@@ -1180,6 +1180,47 @@ fn the_view_leaves_nothing_uncounted() {
             "  awaited  birch / report: Send it., for Jo [since 2026-08-01]",
             "  chase  birch / licence: Get the key., for Alex [waits for Birch, 141 days]",
             "not shown: 1 untouched over 60 days, 1 open lines without a strand (project)",
+        ]
+    );
+}
+
+/// A line for `name` on the message `position`.
+fn a_line(name: &str, position: usize, more: Value) -> Value {
+    let mut l = json!({"area": AREA, "strand": name, "done": "x", "position": position});
+    l.as_object_mut()
+        .unwrap()
+        .extend(more.as_object().unwrap().clone());
+    l
+}
+
+/// What waits for the person is shown as long as there is room, however
+/// fresh it is.
+#[test]
+fn what_waits_for_the_person_fills_the_view() {
+    let w = World::new(&["birch"]);
+    w.chat("s-1", &[("Two things are mine.", "2026-12-18T09:00:00Z")]);
+    w.chat(
+        "s-2",
+        &[(
+            "And an older one, the handbook by the first of March.",
+            "2026-12-15T09:00:00Z",
+        )],
+    );
+    w.note(
+        "s-1",
+        json!({"log": [a_line("slides", 1, json!({"open": "Draw them.", "waits_for": "me"})),
+        a_line("roof", 1, json!({"open": "Look at it."}))]}),
+    )
+    .unwrap();
+    w.note("s-2", json!({"log": [a_line("handbook", 1, json!({"open": "Write it.", "waits_for": "me", "due": "2027-03-01", "due_is": "agreed", "quote": "And an older one, the handbook by the first of March."}))]}))
+        .unwrap();
+    assert_eq!(
+        view(&w, "2026-12-20").lines().take(4).collect::<Vec<_>>(),
+        [
+            "now (2 of 3 live strands; the sessions' words):",
+            "  yours  birch / handbook: Write it. [me, 5 days, due 2027-03-01]",
+            "  yours  birch / slides: Draw them. [me, 2 days]",
+            "not shown: 1 moving",
         ]
     );
 }
