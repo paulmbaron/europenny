@@ -56,7 +56,8 @@ What you planned, what you decided and what actually happened are three differen
 ## What is in her notes
 
 - **What you said,** in your own words, with the date. Change your mind, and the old version moves to the history.
-- **What you are in the middle of:** the move, the job hunt, the side project, across all the chats it takes.
+- **What you are in the middle of:** the move, the job hunt, five clients at once. Each project keeps what is open, whose turn it is, and a date if you agreed on one with someone.
+- **What matters now:** ask, and you get at most seven lines across all projects, overdue and promised things first. She never ticks anything off on her own; only your word does.
 - **What your papers say.** Point your assistant to a contract, a bill, a saved photo of a letter. It reads the paper, europenny checks and files it.
 - **Where she knows it from:** you said it, a paper says it, or it is only an estimate. What she has not read, she says so.
 
@@ -226,6 +227,7 @@ I directed coding agents; the code was written by models. Every change went thro
 
 - **That a chat asks by itself when it should.** It does for facts and agreements, in a small test. It did not check how the person likes a mail or meeting notes to look.
 - **That the advice gets better.** More context should help, but one small test did not show it: on two advice questions, file search used more of the record. In a test on finding files, europenny did no better than plain file search and missed the bar set beforehand. What was measured, and how: [docs/EVAL.md](docs/EVAL.md).
+- **That open work is complete.** What a chat does not note is missing, and nothing says so. Showing what is open across projects is new and was tested on invented projects only.
 - **That it stays clean over months.** Housekeeping needs a run, in a chat or at night. Nightly runs have been tried a few times on one real record, not over weeks.
 - **That a paper was read correctly.** A fact marked `document` is the assistant's claim about the paper. europenny compares it with other papers and the bank, and a new sheet stays unreviewed until you approve it.
 - **That every quote still stands.** A message you take back does not count. But if you rewind a Claude Code chat and type nothing after it, there is no trace of that, and the message stays.
@@ -239,6 +241,7 @@ Planned, not built: a project two people can share, each with their own agents. 
 
 ### When something else fits better
 
+- **You want to plan and assign tasks in a team:** a task tool such as [Linear](https://linear.app).
 - **You use one assistant and want no setup:** its built-in memory.
 - **You want to collect knowledge on a subject:** a second brain, such as the two above.
 - **You want to scan and search a large paper archive:** [Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx).

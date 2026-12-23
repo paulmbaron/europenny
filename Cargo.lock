@@ -308,7 +308,7 @@ dependencies = [
 
 [[package]]
 name = "europenny-bank"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "csv",
  "rusqlite",
@@ -323,7 +323,7 @@ dependencies = [
 
 [[package]]
 name = "europenny-cli"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "anyhow",
  "chrono",
@@ -342,7 +342,7 @@ dependencies = [
 
 [[package]]
 name = "europenny-facts"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "rust_decimal",
@@ -357,7 +357,7 @@ dependencies = [
 
 [[package]]
 name = "europenny-intake"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "europenny-bank",
@@ -374,7 +374,7 @@ dependencies = [
 
 [[package]]
 name = "europenny-mcp"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "europenny-bank",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "europenny-sessions"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "chrono",
  "europenny-facts",
