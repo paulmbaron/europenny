@@ -126,6 +126,15 @@ pub(crate) fn is_uuid(s: &str) -> bool {
         })
 }
 
+/// The thread of a session id: what stands before the `_` of a chat that
+/// was set back ([`codex_session`]), else the id itself. A pure decision.
+pub(crate) fn thread_of(id: &str) -> &str {
+    match id.split_once('_') {
+        Some((thread, rollout)) if is_uuid(thread) && is_uuid(rollout) => thread,
+        _ => id,
+    }
+}
+
 /// The session id in the name of a Codex transcript,
 /// `rollout-<YYYY-MM-DDThh-mm-ss>-<thread>.jsonl`, or `<thread>_<rollout>`
 /// for a thread that was set back and goes on in a new file: each file is a

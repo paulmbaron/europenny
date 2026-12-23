@@ -29,6 +29,9 @@ mod card_cases;
 mod context;
 mod error;
 mod files;
+mod fresh;
+#[cfg(test)]
+mod fresh_tests;
 mod index;
 #[cfg(test)]
 mod index_reading_tests;

@@ -4,7 +4,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use crate::transcript::codex_tests::{THREAD, agent, head, row, user};
+use crate::transcript::codex_tests::{
+    THREAD, agent, desktop_head, desktop_turn, desktop_user, head, row, user,
+};
 use crate::*;
 
 const FOUND: &str = "2026-12-20T09:00:00.000Z";
@@ -84,14 +86,17 @@ impl World {
     }
 
     fn take(&self, a: &mut Watch) {
-        let homes = ClientHomes::none().with(Client::Codex, &self.codex);
-        a.take(&self.data, &homes, LATER).unwrap();
+        a.take(&self.data, LATER, soon()).unwrap();
     }
 
     fn found(&self, words: &str) -> bool {
         let all = archived_chats(&self.data).unwrap();
         all.messages().any(|m| m.text == words)
     }
+}
+
+fn soon() -> std::time::Instant {
+    std::time::Instant::now() + std::time::Duration::from_secs(60)
 }
 
 fn append(p: &Path, text: &str) {
@@ -265,8 +270,9 @@ fn the_watch_sees_typed_words_and_nothing_else() {
     append(&p, &(user(AT, THREAD, "Cash only.") + "\n"));
     assert!(a.typed(&w.data).unwrap());
     let lock = europenny_intake::JournalLock::acquire(&w.data).unwrap();
-    let busy = a.take(&w.data, &ClientHomes::none(), LATER).unwrap_err();
-    assert!(busy.is_busy(), "{busy}");
+    let start = std::time::Instant::now();
+    assert_eq!(a.look(&w.data, LATER, soon()).unwrap(), 1);
+    assert!(start.elapsed() < std::time::Duration::from_secs(1));
     drop(lock);
     assert!(a.typed(&w.data).unwrap());
     w.take(&mut a);
@@ -299,74 +305,62 @@ fn the_watch_leaves_alone_what_a_sweep_would() {
     assert!(!typed());
 }
 
-/// Run by hand for the numbers in docs/SESSIONS.md:
-/// `cargo test --release -p europenny-sessions watch_costs -- --ignored --nocapture`.
 #[test]
-#[ignore = "a measurement"]
-fn watch_costs() {
-    let w = World::new();
-    let id = |i: usize| format!("0199a1b2-0000-7000-8000-{i:012x}");
-    // 200 chats taken in, 1,800 from before Codex was found.
-    let old = chrono::DateTime::parse_from_rfc3339("2026-12-19T09:00:00Z").unwrap();
-    for i in 0..2_000 {
-        let id = id(i);
-        let p = w.put(
-            &id,
-            &chat(&id, json!("cli"), &[(TURN, "We sell the boat in May.")]),
-        );
-        if i >= 200 {
-            let f = std::fs::File::options().write(true).open(&p).unwrap();
-            f.set_modified(old.into()).unwrap();
+fn a_chat_that_cannot_be_read_hides_no_other_chats_words() {
+    for (bad, good) in [(THREAD, FORK), (FORK, THREAD)] {
+        let w = World::new();
+        for id in [bad, good] {
+            w.put(id, &chat(id, json!("cli"), &[(TURN, "Hello.")]));
         }
+        w.sweep(LATER);
+        let mut a = Watch::default();
+        assert!(!a.typed(&w.data).unwrap());
+        // Started by something the reader does not know: nothing is taken.
+        w.put(
+            bad,
+            &[
+                desktop_head(AT, bad),
+                desktop_turn(AT, "voice_pad", json!(null), json!(null)),
+                desktop_user(AT, bad, &"Sell the boat. ".repeat(100)),
+            ],
+        );
+        let both = [(TURN, "Hello."), (NEXT, "Not under 4000.")];
+        w.put(good, &chat(good, json!("cli"), &both));
+        assert!(a.typed(&w.data).unwrap());
+        w.take(&mut a);
+        assert!(w.found("Not under 4000."), "{bad} first");
+        assert!(!a.typed(&w.data).unwrap());
     }
-    let big = id(9_999);
-    let mut lines = chat(&big, json!("cli"), &[(TURN, "We sell the boat in May.")]);
-    let filler = row(
-        AT,
-        "response_item",
-        json!({"type": "function_call_output", "output": "x".repeat(20_000)}),
-    );
-    lines.extend(std::iter::repeat_n(filler.clone(), 2_500));
-    let p = w.put(&big, &lines);
-    while w.sweep(LATER).archive.remaining > 0 {}
-    let time = |what: &str, f: &mut dyn FnMut()| {
-        let t = std::time::Instant::now();
-        f();
-        println!("{what}: {:.1} ms", t.elapsed().as_secs_f64() * 1e3);
-    };
+}
+
+#[test]
+fn a_forgotten_chat_stays_forgotten_when_it_goes_on_in_a_new_file() {
+    let w = World::new();
+    let said = [(TURN, "We sell the boat in May.")];
+    w.put(THREAD, &chat(THREAD, json!("cli"), &said));
+    w.sweep(LATER);
+    forget(&w.data, THREAD, LATER, false).unwrap();
+    // Set back: the new file repeats the turn.
+    let on = format!("{THREAD}_{SET_BACK}");
+    w.put(&on, &chat(THREAD, json!("cli"), &said));
     let mut a = Watch::default();
-    time("first look, 2001 chats", &mut || {
-        assert!(!a.typed(&w.data).unwrap())
-    });
-    for _ in 0..3 {
-        time("nothing changed", &mut || {
-            assert!(!a.typed(&w.data).unwrap())
-        });
+    if a.typed(&w.data).unwrap() {
+        w.take(&mut a);
     }
-    append(&p, &(filler + "\n"));
-    time("one 50 MB file grew by 20 KB, nothing typed", &mut || {
-        assert!(!a.typed(&w.data).unwrap())
-    });
-    append(&p, &(user(AT, &big, "Not under 4000.") + "\n"));
-    time("the same file, typed", &mut || {
-        assert!(a.typed(&w.data).unwrap())
-    });
-    time("taking it in", &mut || w.take(&mut a));
-    assert!(w.found("Not under 4000."));
-    let d = session_digest(&w.data, &big, DigestRequest::default()).unwrap();
-    let d = json!({"session": big, "stamp": d.stamp, "nothing": true});
-    note_session(
-        &europenny_intake::IntakeConfig::new(&w.data),
-        &serde_json::from_value(d).unwrap(),
-        LATER,
-        By::Full,
-    )
-    .unwrap();
-    append(&p, &(user(AT, &big, "Cash only.") + "\n"));
-    assert!(a.typed(&w.data).unwrap());
-    time("taking it in, noted before", &mut || w.take(&mut a));
-    assert!(w.found("Cash only."));
-    time("current_session in the 50 MB file", &mut || {
-        assert_eq!(w.current(&caller(&big, Some(TURN))).unwrap(), big)
-    });
+    assert!(!w.found("We sell the boat in May."), "the look");
+    w.sweep(LATER);
+    assert!(!w.found("We sell the boat in May."), "the sweep");
+    // One that was taken in before goes with the first.
+    let w = World::new();
+    w.put(THREAD, &chat(THREAD, json!("cli"), &said));
+    w.put(&on, &chat(THREAD, json!("cli"), &said));
+    w.sweep(LATER);
+    let dry = forget(&w.data, THREAD, LATER, true).unwrap();
+    assert!(dry.render_text().contains(&on), "{}", dry.render_text());
+    assert!(w.found("We sell the boat in May."));
+    forget(&w.data, THREAD, LATER, false).unwrap();
+    assert!(!w.found("We sell the boat in May."));
+    assert!(!archive_path(&w.data, &on).exists());
+    w.sweep(LATER);
+    assert!(!w.found("We sell the boat in May."));
 }

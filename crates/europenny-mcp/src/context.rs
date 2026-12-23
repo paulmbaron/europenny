@@ -227,6 +227,8 @@ pub struct ServerRun {
     facts: Mutex<Option<KeptFacts>>,
     /// The report-only coverage, keyed on `coverage_fingerprint`.
     coverage: Mutex<Option<(String, Arc<IndexTodo>)>>,
+    /// Looks for words typed just now in clients without hooks.
+    pub(crate) fresh: crate::fresh::Fresh,
     /// Archive files read for search, kept for the run.
     chats: Mutex<europenny_sessions::ChatCache>,
     /// What was decided on the context stored with decisions.

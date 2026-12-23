@@ -668,7 +668,31 @@ pub fn read_queue(data_dir: &Path) -> Result<QueueFile, SessionError> {
             _ => q.bad_lines.push(line.to_string()),
         }
     }
+    // Here, so that nothing that decides on an entry can miss it.
+    let marked: Vec<QueueEntry> = q
+        .entries
+        .iter()
+        .filter(|e| e.forgotten.is_some())
+        .cloned()
+        .collect();
+    for e in &mut q.entries {
+        if e.forgotten.is_none() {
+            e.forgotten = thread_forgotten(&marked, &e.session_id);
+        }
+    }
     Ok(q)
+}
+
+/// When the person had the thread of the chat `id` forgotten: a thread that
+/// was set back goes on as `<thread>_<rollout>` and can repeat the turns
+/// from before, so a mark on any of its chats stands for all. A pure
+/// decision.
+pub(crate) fn thread_forgotten(entries: &[QueueEntry], id: &str) -> Option<String> {
+    let thread = crate::client::thread_of(id);
+    entries
+        .iter()
+        .filter(|e| crate::client::thread_of(&e.session_id) == thread)
+        .find_map(|e| e.forgotten.clone())
 }
 
 /// The queue as text, one line per entry, then the lines kept as they were.
@@ -809,6 +833,7 @@ pub fn register(
     source: &str,
 ) -> Registered {
     let Some(e) = entries.iter_mut().find(|e| e.session_id == id) else {
+        let forgotten = thread_forgotten(entries, id);
         entries.push(QueueEntry {
             session_id: id.to_string(),
             transcript: transcript.to_string(),
@@ -829,7 +854,7 @@ pub fn register(
             archived: None,
             archived_parser: None,
             archived_position: None,
-            forgotten: None,
+            forgotten,
             lost_bytes: None,
             read_from: None,
         });

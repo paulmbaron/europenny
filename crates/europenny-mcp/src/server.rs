@@ -29,8 +29,8 @@ pub struct EuropennyServer {
     settings: Arc<Settings>,
     cache: Arc<BankCache>,
     run: Arc<ServerRun>,
-    /// Called once a client is connected.
-    connected: fn(&Settings, bool),
+    /// Called once a client without europenny's hooks is connected.
+    connected: fn(&Settings),
 }
 
 /// True for the client whose hooks sweep and tell the brief. A decision on
@@ -46,13 +46,13 @@ impl EuropennyServer {
             settings: Arc::new(settings),
             cache: Arc::new(BankCache::new()),
             run: Arc::new(ServerRun::new()),
-            connected: |_, _| {},
+            connected: |_| {},
         }
     }
 
-    /// `f` runs, on the server's own thread, once a client is connected,
-    /// with whether that client runs europenny's hooks: it returns at once.
-    pub fn on_connected(mut self, f: fn(&Settings, bool)) -> Self {
+    /// `f` runs, on the server's own thread, once a client without
+    /// europenny's hooks is connected: it returns at once.
+    pub fn on_connected(mut self, f: fn(&Settings)) -> Self {
         self.connected = f;
         self
     }
@@ -85,6 +85,8 @@ impl EuropennyServer {
 
     /// [`EuropennyServer::call_now`] for the chat `caller`, as the client
     /// names it beside the call: what `session` "current" stands for.
+    /// Before a lookup, what was typed just now in a client without hooks
+    /// is taken in (full profile only).
     pub fn call_from(
         &self,
         name: &str,
@@ -102,6 +104,11 @@ impl EuropennyServer {
             }
         };
         let args = named.as_ref().or(args);
+        let looks = crate::fresh::is_lookup(name)
+            && self.settings.profile == ToolProfile::Full
+            && self.settings.unusable().is_none()
+            && !europenny_sessions::in_reading_run();
+        let missing = looks.then(|| self.run.fresh.look(data)).flatten();
         let ctx = Ctx {
             settings: &self.settings,
             today: chrono::Local::now().date_naive(),
@@ -109,13 +116,16 @@ impl EuropennyServer {
             cache: &self.cache,
             run: &self.run,
         };
-        call_tool(&ctx, name, args)
+        let mut out = call_tool(&ctx, name, args);
+        if let (Some(note), false) = (missing, out.is_error) {
+            out.text = crate::fresh::say(out.text, &note);
+        }
+        out
     }
 }
 
 impl EuropennyServer {
-    /// What a chat without a start hook is told: in Codex how it names
-    /// itself, and the start brief the last sweep stored (at most
+    /// The start brief the last sweep stored (at most
     /// [`crate::brief::BRIEF_CHARS`]), for a client without europenny's start
     /// hook, in the full profile.
     fn start_brief(&self, client: &str) -> Option<String> {
@@ -125,21 +135,11 @@ impl EuropennyServer {
         {
             return None;
         }
-        let brief = crate::brief::read_stored_brief(&self.settings.data_dir).map(|b| {
-            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-            crate::brief::stored_brief_text(&b, &now, None)
-        });
-        // As the start hook tells a chat its id.
-        let line = client
-            .starts_with("codex")
-            .then(|| CURRENT_LINE.to_string());
-        let text: Vec<String> = line.into_iter().chain(brief).collect();
-        (!text.is_empty()).then(|| text.join("\n"))
+        let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Some(crate::brief::stored_brief_text(&b, &now, None))
     }
 }
-
-/// How a Codex chat records a decision in the turn it is made.
-const CURRENT_LINE: &str = "europenny: this chat is session \"current\"; record what the person decides in the same turn: session_digest, then session_note with its stamp (session_guide).";
 
 fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
     defs.into_iter()
@@ -204,8 +204,8 @@ impl ServerHandler for EuropennyServer {
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         let named = context.peer.peer_info();
-        if let Some(p) = named {
-            (self.connected)(&self.settings, has_hooks(&p.client_info.name));
+        if named.is_some_and(|p| !has_hooks(&p.client_info.name)) {
+            (self.connected)(&self.settings);
         }
     }
 
@@ -245,7 +245,7 @@ impl ServerHandler for EuropennyServer {
 /// Only protocol messages go to stdout. A missing data folder does not stop
 /// the server: every tool reports it, so the session can tell the person.
 /// `connected`: see [`EuropennyServer::on_connected`].
-pub fn serve_stdio(settings: Settings, connected: fn(&Settings, bool)) -> Result<(), McpError> {
+pub fn serve_stdio(settings: Settings, connected: fn(&Settings)) -> Result<(), McpError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

@@ -1,19 +1,21 @@
 //! Chats of a client without hooks while they run: which transcript is that
-//! of the chat that is calling ([`current_session`]), and whether something
-//! was typed since the archive last took a transcript in ([`Watch`]).
+//! of the chat that is calling ([`current_session`]), and what was typed
+//! since the archive last took a transcript in, looked for before a lookup
+//! is answered ([`Watch`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use europenny_intake::{JournalEntry, JournalLock};
 use serde_json::Value;
 
-use crate::client::{Client, ClientHomes, list_transcripts};
+use crate::client::{Client, list_transcripts};
 use crate::error::SessionError;
 use crate::queue::{
     SessionsConfig, State, SweepReport, after_learned, closed, list_root, load_locked, read_queue,
-    register, sessions_config, stat, store_locked, sweep_with,
+    register, sessions_config, stamp_read_from, stat, store_locked, thread_forgotten,
 };
 use crate::transcript::{Probe, probe};
 
@@ -182,34 +184,66 @@ fn scan(path: &Path, from: u64, marks: &[&str]) -> std::io::Result<Scan> {
 #[derive(Debug, Clone)]
 struct Seen {
     stamp: String,
-    upto: u64,
+    /// The end of the last whole line looked at; `None` when only the
+    /// queue said that the archive has it: then the archive says how far.
+    upto: Option<u64>,
 }
 
-/// A transcript with something typed.
+/// A transcript with something typed that the archive does not have.
 #[derive(Debug)]
 struct Waiting {
     id: String,
     path: PathBuf,
+    modified: Option<String>,
     seen: Seen,
-    /// In the queue at this path and read before: no sweep is needed.
-    known: bool,
 }
 
-/// Looks for words typed since the archive last took a transcript in, in
-/// the chats of the clients without hooks. One look lists their folders; a
-/// file is opened only when it changed, and read from where the look before
-/// ended. It writes nothing and takes no lock; [`Watch::take`] does.
+/// What became of one waiting transcript.
+enum Taken {
+    /// The archive has it.
+    Yes,
+    /// Another write came first, or it could not be read now.
+    Later,
+    /// There is a reason not to take it, and the queue or the next sweep
+    /// says it.
+    No,
+}
+
+/// Looks, when it is asked to, for words typed in the chats of the clients
+/// without hooks since the archive last took them in, and takes them in.
+/// Each look lists every folder of those clients: a chat resumed after
+/// weeks goes on in the folder of its first day, and may never have been in
+/// the queue. A file is opened only when it changed, and read from where
+/// the look before ended.
 #[derive(Debug, Default)]
 pub struct Watch {
     seen: HashMap<PathBuf, Seen>,
-    /// With something typed: passed over once it was taken in.
+    /// Newest first. A look finds again what stays here.
     waiting: Vec<Waiting>,
 }
 
 impl Watch {
+    /// Look, and take in what is found until `until`, at least one chat.
+    /// How many chats hold typed words that are still not in the archive.
+    /// A running write is never waited for: then all of them wait.
+    pub fn look(
+        &mut self,
+        data_dir: &Path,
+        now: &str,
+        until: Instant,
+    ) -> Result<usize, SessionError> {
+        if !self.typed(data_dir)? {
+            return Ok(0);
+        }
+        match self.take(data_dir, now, until) {
+            Err(e) if !e.is_busy() => Err(e),
+            _ => Ok(self.waiting.len()),
+        }
+    }
+
     /// True when a transcript holds typed words (or takes some back) that
-    /// the archive does not have.
-    pub fn typed(&mut self, data_dir: &Path) -> Result<bool, SessionError> {
+    /// the archive does not have. Writes nothing and takes no lock.
+    pub(crate) fn typed(&mut self, data_dir: &Path) -> Result<bool, SessionError> {
         self.waiting.clear();
         let cfg = sessions_config(data_dir)?;
         if !cfg.archive_on() {
@@ -232,20 +266,25 @@ impl Watch {
         }
         let queue = read_queue(data_dir)?.entries;
         for (id, path, st, since) in changed {
-            let known = queue.iter().find(|e| e.session_id == id);
-            let settled = match known {
+            let settled = match queue.iter().find(|e| e.session_id == id) {
                 Some(e) => {
-                    e.archived.as_deref() == Some(st.stamp.as_str())
+                    let same = Some(st.stamp.as_str());
+                    e.archived.as_deref() == same
+                        || (e.state == State::Unreadable && e.stamp.as_deref() == same)
                         || e.forgotten.is_some()
                         || matches!(e.state, State::Own | State::Refused)
                 }
-                None => since
-                    .as_deref()
-                    .is_some_and(|s| !after_learned(st.modified.as_deref(), s)),
+                None => {
+                    thread_forgotten(&queue, &id).is_some()
+                        || since
+                            .as_deref()
+                            .is_some_and(|s| !after_learned(st.modified.as_deref(), s))
+                }
             };
+            let before = self.seen.get(&path).and_then(|s| s.upto);
             let mut seen = Seen {
                 stamp: st.stamp,
-                upto: st.size,
+                upto: before,
             };
             if settled || crate::packed::is_packed(&path) {
                 // Packed after some quiet days: the next sweep takes it.
@@ -253,12 +292,9 @@ impl Watch {
                 continue;
             }
             let reach = || crate::archive::reach_of(data_dir, &id).unwrap_or(0);
-            let mut from = self
-                .seen
-                .get(&path)
-                .map_or_else(reach, |s| s.upto)
-                .min(st.size);
+            let from = before.unwrap_or_else(reach).min(st.size);
             let marks = Client::of(&path.to_string_lossy()).typed_marks();
+            // One that cannot be read now is looked at again.
             let Ok(mut found) = scan(&path, from, marks) else {
                 continue;
             };
@@ -267,93 +303,119 @@ impl Watch {
                 && let have = reach()
                 && at < have
             {
-                from = have.min(st.size);
-                match scan(&path, from, marks) {
+                match scan(&path, have.min(st.size), marks) {
                     Ok(s) => found = s,
                     Err(_) => continue,
                 }
             }
-            seen.upto = found.end;
+            seen.upto = Some(found.end);
             if found.first.is_some() {
-                let known = known.is_some_and(|e| {
-                    Path::new(&e.transcript) == path && matches!(e.state, State::New | State::Read)
-                });
                 self.waiting.push(Waiting {
                     id,
                     path,
+                    modified: st.modified,
                     seen,
-                    known,
                 });
             } else {
                 self.seen.insert(path, seen);
             }
         }
+        self.waiting.sort_by(|a, b| b.modified.cmp(&a.modified));
         Ok(!self.waiting.is_empty())
     }
 
-    /// Take in what the last look found. A chat in the queue is read
-    /// without the write lock, which is held only to store its new size and
-    /// to append its words; with any other chat one ordinary sweep runs.
-    /// When another write runs, or a chat grew meanwhile, it stays due and
-    /// the next look finds it again; what there was a reason not to take is
-    /// passed over until something is typed again.
-    pub fn take(
+    /// Take in what waits, each chat on its own: read without the write
+    /// lock, which is held only to put the chats into the queue and to
+    /// append their words. Only a chat the archive took in is passed over.
+    pub(crate) fn take(
         &mut self,
         data_dir: &Path,
-        homes: &ClientHomes,
         now: &str,
+        until: Instant,
     ) -> Result<(), SessionError> {
-        let done = if self.waiting.iter().all(|w| w.known) {
-            self.take_known(data_dir, now)
-        } else {
-            sweep_with(data_dir, now, false, homes, &mut || {}).map(|r| r.archive.remaining == 0)
-        };
-        if !matches!(&done, Ok(false)) && !done.as_ref().is_err_and(SessionError::is_busy) {
-            self.swept();
-        }
-        done.map(|_| ())
-    }
-
-    /// False when a chat moved meanwhile.
-    fn take_known(&self, data_dir: &Path, now: &str) -> Result<bool, SessionError> {
-        let lock = JournalLock::acquire(data_dir)?;
-        let mut l = load_locked(&lock)?;
-        for w in &self.waiting {
-            if let Some(st) = stat(&w.path) {
-                let shown = w.path.to_string_lossy();
-                let all = &mut l.queue.entries;
-                register(all, &w.id, &shown, None, Some(&st), now, "sweep");
+        let registered = self.register(data_dir, now)?;
+        let (mut chats, mut messages) = (0, 0);
+        for (i, w) in std::mem::take(&mut self.waiting).into_iter().enumerate() {
+            let taken = if !registered.contains(&w.id) {
+                Taken::No
+            } else if i > 0 && Instant::now() >= until {
+                Taken::Later
+            } else {
+                match crate::archive::archive_one(data_dir, &w.id, now, &mut || {}, None) {
+                    Ok(Some((step, _))) if !step.undecided => {
+                        chats += usize::from(step.lines > 0);
+                        messages += step.messages;
+                        Taken::Yes
+                    }
+                    Ok(Some(_)) => Taken::Later,
+                    Ok(None) | Err(SessionError::Unreadable { .. }) => Taken::No,
+                    Err(_) => Taken::Later,
+                }
+            };
+            match taken {
+                Taken::Yes => {
+                    self.seen.insert(w.path, w.seen);
+                }
+                Taken::Later => self.waiting.push(w),
+                Taken::No => {}
             }
         }
-        store_locked(&lock, &l)?;
-        drop(lock);
-        let (mut all, mut chats, mut messages) = (true, 0, 0);
-        for w in &self.waiting {
-            if let Some((step, _)) =
-                crate::archive::archive_one(data_dir, &w.id, now, &mut || {}, None)?
-            {
-                all &= !step.undecided;
-                chats += usize::from(step.lines > 0);
-                messages += step.messages;
-            }
-        }
-        if chats > 0 {
-            let _ = JournalLock::acquire(data_dir)?.note(
+        if chats > 0
+            && let Ok(lock) = JournalLock::try_acquire(data_dir)
+        {
+            let _ = lock.note(
                 &JournalEntry::new("session_archive", "ok")
                     .path(crate::archive::RAW_FOLDER, "")
                     .detail(format!(
-                        "{chats} sessions archived while they run, {messages} typed messages"
+                        "{chats} sessions archived before a lookup, {messages} typed messages"
                     )),
             );
         }
-        Ok(all)
+        Ok(())
     }
 
-    /// What waited was taken in: it is passed over. What was typed since
-    /// the look lies behind it and is found by the next one.
-    fn swept(&mut self) {
-        self.seen
-            .extend(self.waiting.drain(..).map(|w| (w.path, w.seen)));
+    /// Put the waiting chats into the queue as they are now, as a sweep
+    /// does: those that are to be read.
+    fn register(&self, data_dir: &Path, now: &str) -> Result<HashSet<String>, SessionError> {
+        let mut looked = Vec::new();
+        for w in &self.waiting {
+            if let Some(st) = stat(&w.path) {
+                looked.push((w, st, probe(&w.path, crate::queue::PROBE_BYTES)));
+            }
+        }
+        let lock = JournalLock::try_acquire(data_dir)?;
+        let cfg = sessions_config(data_dir)?;
+        let mut l = load_locked(&lock)?;
+        let mut out = HashSet::new();
+        for (w, st, probed) in looked {
+            let shown = w.path.to_string_lossy();
+            if closed(Ok(&cfg), &shown).is_some() {
+                continue;
+            }
+            let entries = &mut l.queue.entries;
+            register(entries, &w.id, &shown, None, Some(&st), now, "sweep");
+            let Some(e) = entries.iter_mut().find(|e| e.session_id == w.id) else {
+                continue;
+            };
+            if stamp_read_from(e, Ok(&cfg)).is_err() {
+                continue;
+            }
+            match probed {
+                // What lies beyond a noted part is for the next sweep.
+                Probe::Readable | Probe::Undecided => {}
+                Probe::Unreadable(why) => {
+                    e.state = State::Unreadable;
+                    e.reason = Some(why);
+                }
+                Probe::NotThePersons(why) => {
+                    e.state = State::Own;
+                    e.reason = Some(why);
+                }
+            }
+            out.insert(w.id.clone());
+        }
+        store_locked(&lock, &l)?;
+        Ok(out)
     }
 }
 
