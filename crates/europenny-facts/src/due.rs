@@ -38,13 +38,46 @@ pub fn same_deadlines<T>(items: Vec<T>, matter: impl Fn(&T) -> Matter<'_>) -> Ve
     groups
 }
 
+/// The words of a text in lower case, in order. A number keeps its decimals
+/// (`50.50` is one word), and a currency sign or `%` is a word.
+pub(crate) fn tokens(text: &str) -> Vec<String> {
+    let text: Vec<char> = text.to_lowercase().chars().collect();
+    let digit = |i: Option<usize>| {
+        i.and_then(|i| text.get(i))
+            .is_some_and(|c| c.is_ascii_digit())
+    };
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for (i, c) in text.iter().enumerate() {
+        let in_number =
+            matches!(c, '.' | ',') && digit(i.checked_sub(1)) && digit(i.checked_add(1));
+        if c.is_alphanumeric() || in_number {
+            word.push(*c);
+            continue;
+        }
+        out.push(std::mem::take(&mut word));
+        if matches!(c, '€' | '$' | '£' | '%') {
+            out.push(c.to_string());
+        }
+    }
+    out.push(word);
+    out.retain(|w| !w.is_empty());
+    out
+}
+
 /// The words of a text, in any order and case.
 pub(crate) fn words(text: &str) -> BTreeSet<String> {
-    text.to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
+    tokens(text).into_iter().collect()
+}
+
+/// The same words in any order, with the same numbers in the same order.
+pub(crate) fn same_words(a: &str, b: &str) -> bool {
+    let numbers = |t: &str| -> Vec<String> {
+        let mut t = tokens(t);
+        t.retain(|w| w.contains(|c: char| c.is_numeric()));
+        t
+    };
+    words(a) == words(b) && numbers(a) == numbers(b)
 }
 
 /// The same words, and the same action or none on one side.
@@ -54,9 +87,9 @@ pub(crate) fn same(a: &Matter<'_>, b: &Matter<'_>) -> bool {
         && a.subject == b.subject
         && a.place != b.place
         && !(a.per_document && b.per_document)
-        && words(a.what) == words(b.what)
+        && same_words(a.what, b.what)
         && match (a.action, b.action) {
-            (Some(x), Some(y)) => words(x) == words(y),
+            (Some(x), Some(y)) => same_words(x, y),
             _ => true,
         }
 }
@@ -110,6 +143,10 @@ mod tests {
         );
         two(m("Rent due", "x"), m("Garage rent due", "y"));
         two(m("Invoice 4711 due", "x"), m("Invoice 4712 due", "y"));
+        two(m("Pay 50.50 EUR", "x"), m("Pay 50 EUR", "y"));
+        two(m("Pay 12.50 for 3", "x"), m("Pay 3.50 for 12", "y"));
+        two(m("Rate 1 of 2", "x"), m("Rate 2 of 1", "y"));
+        two(m("Pay 50 €", "x"), m("Pay 50 $", "y"));
         // One title, two things to do.
         let to_do = |place, action| Matter {
             action: Some(action),

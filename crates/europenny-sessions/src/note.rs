@@ -543,10 +543,10 @@ fn settles_value(
     let fb = fb.map_err(|e| read(e.clone()))?;
     let index = europenny_facts::IndexBase::load(&cfg.data_dir, &cfg.facts)
         .map_err(|e| read(e.to_string()))?;
-    let open = europenny_facts::open_deadlines(fb, &index);
+    let stated = europenny_facts::stated_deadlines(fb, &index);
     let (mut named, mut problems) = (Vec::new(), Vec::new());
     for g in given {
-        match europenny_facts::named_deadline(&open, g) {
+        match europenny_facts::named_deadline(&stated, g) {
             Ok(d) => named.push(d.stored()),
             Err(e) => problems.push(e),
         }
@@ -670,7 +670,17 @@ fn changes(
                 whats.push("not_in_latest_note");
             }
         }
+        let list = |r: &Record| -> String {
+            let all: Vec<String> = r.settles().iter().map(ToString::to_string).collect();
+            all.join("; ")
+        };
         for what in whats {
+            // Which deadlines it closes, in full: the note may have named
+            // them by the file alone.
+            let closes = Some(list(r)).filter(|l| !l.is_empty()).map(|l| match what {
+                "proposed" => format!("would settle {l}"),
+                _ => format!("settles {l}"),
+            });
             out.push(Change {
                 what: what.into(),
                 id: r.id.clone(),
@@ -700,20 +710,24 @@ fn changes(
                                     .and_then(|p| version_reason(p, r)),
                             )
                             .chain(joined_reason(before, after, r))
+                            .chain(closes.filter(|_| what != "superseded_on_arrival"))
                             .collect();
                         (!reasons.is_empty()).then(|| reasons.join("; "))
                     }
                     "completed" => {
-                        let list = |r: &Record| -> String {
-                            let all: Vec<String> =
-                                r.settles().iter().map(ToString::to_string).collect();
-                            all.join("; ")
-                        };
                         let was = old.map(list).filter(|w| !w.is_empty());
                         let was = was.map_or(String::new(), |w| format!(", before: {w}"));
                         Some(format!("settles {}{was}", list(r)))
                     }
-                    "superseded" | "confirmed" => joined_reason(before, after, r),
+                    "confirmed" => {
+                        let closes = closes.filter(|_| r.state == RecordState::Current);
+                        let all: Vec<String> = joined_reason(before, after, r)
+                            .into_iter()
+                            .chain(closes)
+                            .collect();
+                        (!all.is_empty()).then(|| all.join("; "))
+                    }
+                    "superseded" => joined_reason(before, after, r),
                     "not_in_latest_note" => {
                         Some("the latest note of its session no longer states it; it stays".into())
                     }
