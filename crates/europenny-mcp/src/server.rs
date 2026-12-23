@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use europenny_sessions::Caller;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
@@ -28,8 +29,8 @@ pub struct EuropennyServer {
     settings: Arc<Settings>,
     cache: Arc<BankCache>,
     run: Arc<ServerRun>,
-    /// Called once a client without europenny's hooks is connected.
-    connected: fn(&Settings),
+    /// Called once a client is connected.
+    connected: fn(&Settings, bool),
 }
 
 /// True for the client whose hooks sweep and tell the brief. A decision on
@@ -45,13 +46,13 @@ impl EuropennyServer {
             settings: Arc::new(settings),
             cache: Arc::new(BankCache::new()),
             run: Arc::new(ServerRun::new()),
-            connected: |_| {},
+            connected: |_, _| {},
         }
     }
 
-    /// `f` runs, on the server's own thread, once a client without
-    /// europenny's hooks is connected: it returns at once.
-    pub fn on_connected(mut self, f: fn(&Settings)) -> Self {
+    /// `f` runs, on the server's own thread, once a client is connected,
+    /// with whether that client runs europenny's hooks: it returns at once.
+    pub fn on_connected(mut self, f: fn(&Settings, bool)) -> Self {
         self.connected = f;
         self
     }
@@ -79,6 +80,28 @@ impl EuropennyServer {
         name: &str,
         args: Option<&serde_json::Map<String, Value>>,
     ) -> ToolOutput {
+        self.call_from(name, args, None)
+    }
+
+    /// [`EuropennyServer::call_now`] for the chat `caller`, as the client
+    /// names it beside the call: what `session` "current" stands for.
+    pub fn call_from(
+        &self,
+        name: &str,
+        args: Option<&serde_json::Map<String, Value>>,
+        caller: Option<&Caller>,
+    ) -> ToolOutput {
+        let data = &self.settings.data_dir;
+        let named = match crate::sessions::name_current(data, name, args, caller) {
+            Ok(named) => named,
+            Err(text) => {
+                return ToolOutput {
+                    text,
+                    is_error: true,
+                };
+            }
+        };
+        let args = named.as_ref().or(args);
         let ctx = Ctx {
             settings: &self.settings,
             today: chrono::Local::now().date_naive(),
@@ -91,7 +114,8 @@ impl EuropennyServer {
 }
 
 impl EuropennyServer {
-    /// The start brief the last sweep stored (at most
+    /// What a chat without a start hook is told: in Codex how it names
+    /// itself, and the start brief the last sweep stored (at most
     /// [`crate::brief::BRIEF_CHARS`]), for a client without europenny's start
     /// hook, in the full profile.
     fn start_brief(&self, client: &str) -> Option<String> {
@@ -101,11 +125,21 @@ impl EuropennyServer {
         {
             return None;
         }
-        let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
-        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        Some(crate::brief::stored_brief_text(&b, &now, None))
+        let brief = crate::brief::read_stored_brief(&self.settings.data_dir).map(|b| {
+            let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+            crate::brief::stored_brief_text(&b, &now, None)
+        });
+        // As the start hook tells a chat its id.
+        let line = client
+            .starts_with("codex")
+            .then(|| CURRENT_LINE.to_string());
+        let text: Vec<String> = line.into_iter().chain(brief).collect();
+        (!text.is_empty()).then(|| text.join("\n"))
     }
 }
+
+/// How a Codex chat records a decision in the turn it is made.
+const CURRENT_LINE: &str = "europenny: this chat is session \"current\"; record what the person decides in the same turn: session_digest, then session_note with its stamp (session_guide).";
 
 fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
     defs.into_iter()
@@ -170,8 +204,8 @@ impl ServerHandler for EuropennyServer {
 
     async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
         let named = context.peer.peer_info();
-        if named.is_some_and(|p| !has_hooks(&p.client_info.name)) {
-            (self.connected)(&self.settings);
+        if let Some(p) = named {
+            (self.connected)(&self.settings, has_hooks(&p.client_info.name));
         }
     }
 
@@ -186,20 +220,23 @@ impl ServerHandler for EuropennyServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let server = self.clone();
         let name = request.name.to_string();
         let args = request.arguments;
+        let caller = Caller::from_meta(&context.meta.0.0);
         // Files and SQLite are blocking; a panic in a handler must not take
         // the session down, so it runs on the blocking pool and a failure is
         // reported as a tool error.
-        let out = tokio::task::spawn_blocking(move || server.call_now(&name, args.as_ref()))
-            .await
-            .unwrap_or_else(|e| ToolOutput {
-                text: format!("internal error in the tool: {e}"),
-                is_error: true,
-            });
+        let out = tokio::task::spawn_blocking(move || {
+            server.call_from(&name, args.as_ref(), caller.as_ref())
+        })
+        .await
+        .unwrap_or_else(|e| ToolOutput {
+            text: format!("internal error in the tool: {e}"),
+            is_error: true,
+        });
         Ok(to_result(out).into())
     }
 }
@@ -208,7 +245,7 @@ impl ServerHandler for EuropennyServer {
 /// Only protocol messages go to stdout. A missing data folder does not stop
 /// the server: every tool reports it, so the session can tell the person.
 /// `connected`: see [`EuropennyServer::on_connected`].
-pub fn serve_stdio(settings: Settings, connected: fn(&Settings)) -> Result<(), McpError> {
+pub fn serve_stdio(settings: Settings, connected: fn(&Settings, bool)) -> Result<(), McpError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()

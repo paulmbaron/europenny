@@ -27,6 +27,7 @@ mod disk;
 mod error;
 mod guide;
 mod kinds;
+mod live;
 mod names;
 mod note;
 mod notefile;
@@ -60,6 +61,7 @@ pub use disk::{DISK_TIME, Disk, key_of, parent};
 pub use error::SessionError;
 pub use guide::{SESSION_GUIDE, session_guide};
 pub use kinds::{FileKind, kind_of};
+pub use live::{CURRENT, Caller, Watch, current_session};
 pub use names::{
     MAX_SESSION_CHARS, MAX_TOPIC_CHARS, areas, is_network_or_device, root_problem,
     session_id_problem, topic_problem, transcript_path_problem,
@@ -133,6 +135,8 @@ mod archive_tests;
 mod boundary_tests;
 #[cfg(test)]
 mod client_tests;
+#[cfg(test)]
+mod live_tests;
 #[cfg(test)]
 mod recent_tests;
 #[cfg(test)]

@@ -121,10 +121,7 @@ fn set_up(s: &Settings) -> Option<Result<bool, europenny_sessions::SessionError>
 /// Claude Code has their chats read too; only in the full profile and not
 /// in a reading run.
 fn sweeps_at_start(s: &Settings, homes: &ClientHomes) -> bool {
-    s.profile == ToolProfile::Full
-        && s.set_up_problem.is_none()
-        && !europenny_sessions::in_reading_run()
-        && !homes.present().is_empty()
+    writes_beside(s) && !homes.present().is_empty()
 }
 
 /// A sweep less than this many minutes ago is enough.
@@ -141,11 +138,48 @@ fn just_swept(built: &str, now: &str) -> bool {
 /// How long a sweep that met another write waits before its one retry.
 const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// One quiet sweep, as the hooks run it, once a client without hooks is
-/// connected, on a thread of its own: the server answers meanwhile, and
-/// ends without waiting for it (a sweep cut off goes on at the next one).
-/// None when one ran minutes ago; one retry when another write runs.
-fn sweep_beside(s: &Settings) {
+/// The pause between two looks for words typed in a client without hooks.
+const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The pause after a look, and the taking in it led to, that took `took`: at
+/// most a twentieth of the time goes into them, however slow the disk.
+fn pause(took: std::time::Duration) -> std::time::Duration {
+    LOOK_EVERY.max(took * 20)
+}
+
+/// While the server runs: when something was typed in a client without
+/// hooks since the archive last took its chat in, it is taken in, so that every server finds it. Nothing is written or locked otherwise.
+/// The brief is left to the sweeps of the chats' starts and ends.
+fn watch(s: &Settings, homes: &ClientHomes) -> ! {
+    let mut w = europenny_sessions::Watch::default();
+    loop {
+        let start = std::time::Instant::now();
+        if w.typed(&s.data_dir).unwrap_or(false) {
+            let now = europenny_sessions::now_text();
+            // What did not go through is due again at the next look.
+            let _ = w.take(&s.data_dir, homes, &now);
+        }
+        std::thread::sleep(pause(start.elapsed()));
+    }
+}
+
+/// Whether the server writes beside its answers: only in the full profile
+/// and not in a reading run.
+fn writes_beside(s: &Settings) -> bool {
+    s.profile == ToolProfile::Full
+        && s.set_up_problem.is_none()
+        && !europenny_sessions::in_reading_run()
+}
+
+/// Once a client is connected, on a thread of its own: one quiet sweep, as
+/// the hooks run it, for a client without hooks, then [`watch`]. The server
+/// answers meanwhile, and ends without waiting (a sweep cut off goes on at
+/// the next one). No sweep when one ran minutes ago; one retry when another
+/// write runs.
+fn sweep_beside(s: &Settings, hooks: bool) {
+    if !writes_beside(s) {
+        return;
+    }
     let s = s.clone();
     let _ = std::thread::Builder::new()
         .name("sweep".into())
@@ -153,19 +187,20 @@ fn sweep_beside(s: &Settings) {
             let homes = crate::cmd_session::client_homes();
             let brief = europenny_mcp::read_stored_brief(&s.data_dir);
             let now = europenny_sessions::now_text();
-            if !sweeps_at_start(&s, &homes) || brief.is_some_and(|b| just_swept(&b.built, &now)) {
-                return;
-            }
             let sweep = || {
                 let now = europenny_sessions::now_text();
                 europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
                     let _ = crate::cmd_session::refresh_brief(&s, &now);
                 })
             };
-            if sweep().is_err_and(|e| e.is_busy()) {
+            let due = !hooks
+                && sweeps_at_start(&s, &homes)
+                && !brief.is_some_and(|b| just_swept(&b.built, &now));
+            if due && sweep().is_err_and(|e| e.is_busy()) {
                 std::thread::sleep(BUSY_WAIT);
                 let _ = sweep();
             }
+            watch(&s, &homes)
         });
 }
 
@@ -226,6 +261,13 @@ mod tests {
         assert!(!just_swept(built, "2026-12-20T12:11:00.000Z"));
         assert!(!just_swept(built, "2026-12-20T11:00:00.000Z"));
         assert!(!just_swept("", built));
+    }
+
+    #[test]
+    fn a_slow_look_is_made_less_often() {
+        let ms = std::time::Duration::from_millis;
+        assert_eq!(pause(ms(5)), LOOK_EVERY);
+        assert_eq!(pause(ms(2_000)), ms(40_000));
     }
 
     #[test]

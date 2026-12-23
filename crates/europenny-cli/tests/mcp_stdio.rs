@@ -720,3 +720,136 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     assert!(w.contains("Codex chat 0199"), "{w}");
     end(s);
 }
+
+/// Two assistants open at once on one folder. What the person decides in
+/// the Codex chat is noted by it in the same turn and found through the
+/// other server; what they only type is found there without a new chat.
+#[test]
+fn what_is_typed_in_codex_is_found_through_another_running_server() {
+    use std::io::Write as _;
+    const ID: &str = "0199a1b2-0000-7000-8000-00000000000a";
+    const TURN: &str = "0199a1b2-0000-7000-8000-0000000000f1";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("papers");
+    let db = tmp.path().join("none.db");
+    let codex = tmp.path().join("codex");
+    let day = codex.join("sessions/2026/12/20");
+    std::fs::create_dir_all(&day).unwrap();
+    let hello = |s: &mut Session, name: &str| {
+        let r = s.request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": "0"}}),
+        );
+        s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        r["result"]["instructions"].as_str().unwrap().to_string()
+    };
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < TIMEOUT, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        start.elapsed()
+    };
+    let mut first = Session::start_beside(&data, &db, &[], "", &codex);
+    let told = hello(&mut first, "codex-mcp-client");
+    assert!(told.contains("this chat is session \"current\""), "{told}");
+    let found = data.join("_europenny/sessions/clients.json");
+    wait("Codex is found", &mut || found.exists());
+    let mut other = Session::start_beside(&data, &db, &[], "", &codex);
+    let told = hello(&mut other, "claude-code");
+    assert!(!told.contains("session \"current\""), "{told}");
+
+    let at = || {
+        let t = chrono::Utc::now() + chrono::Duration::seconds(2);
+        t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    };
+    let line = |kind: &str, payload: Value| {
+        json!({"timestamp": at(), "type": kind, "payload": payload}).to_string() + "\n"
+    };
+    let typed = |words: &str| {
+        line(
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": TURN,
+                "item": {"type": "UserMessage", "id": "u", "content": [{"type": "text", "text": words}]}}),
+        )
+    };
+    let file = day.join(format!("rollout-2026-12-20T09-00-00-{ID}.jsonl"));
+    let head = line(
+        "session_meta",
+        json!({"id": ID, "cwd": "/w/boat", "source": "cli"}),
+    );
+    std::fs::write(&file, head + &typed("We sell the boat in May.")).unwrap();
+
+    // As Codex sends a call: the thread and the turn beside the arguments.
+    let ask = |s: &mut Session, id: u64, tool: &str, args: Value, thread: Option<&str>| {
+        let mut params = json!({"name": tool, "arguments": args});
+        if let Some(t) = thread {
+            params["_meta"] =
+                json!({"threadId": t, "x-codex-turn-metadata": {"turn_id": TURN, "thread_id": t}});
+        }
+        let v = s.request(id, "tools/call", params);
+        let r = &v["result"];
+        let text = r["content"][0]["text"].as_str().unwrap().to_string();
+        (text, r["isError"] == json!(true))
+    };
+    let current = json!({"session": "current", "format": "json"});
+    // Without a thread, and from a thread that has no transcript: refused.
+    let (t, err) = ask(&mut first, 2, "session_digest", current.clone(), None);
+    assert!(err && t.contains("did not say which chat"), "{t}");
+    let stray = "0199a1b2-0000-7000-8000-00000000000b";
+    let (t, err) = ask(
+        &mut first,
+        3,
+        "session_digest",
+        current.clone(),
+        Some(stray),
+    );
+    assert!(err && t.contains("no transcript of this chat"), "{t}");
+    let (t, err) = ask(&mut first, 4, "session_digest", current, Some(ID));
+    assert!(!err, "{t}");
+    let d: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(d["session"], json!(ID));
+    let note = |quote: &str| {
+        json!({"session": "current", "stamp": d["stamp"], "resolutions": [{
+            "area": "general", "kind": "decision", "topic": "boat-sale",
+            "text": "The person sells the boat in May.", "quote": quote, "position": 1}]})
+    };
+    let (t, err) = ask(
+        &mut first,
+        5,
+        "session_note",
+        note("We keep the boat."),
+        Some(ID),
+    );
+    assert!(err, "words nobody typed: {t}");
+    let (t, err) = ask(
+        &mut first,
+        6,
+        "session_note",
+        note("We sell the boat in May."),
+        Some(ID),
+    );
+    assert!(!err, "{t}");
+    // The other server has it with its next answer.
+    let (t, err) = other.call(2, "decisions", json!({"area": "general"}));
+    assert!(!err && t.contains("We sell the boat in May."), "{t}");
+
+    // Typed only: no tool is called in that chat, and no chat starts.
+    let mut f = std::fs::File::options().append(true).open(&file).unwrap();
+    f.write_all(typed("Not under 4000 for the trailer.").as_bytes())
+        .unwrap();
+    drop(f);
+    let mut id = 10;
+    let took = wait("the typed words are found", &mut || {
+        id += 1;
+        let (t, _) = other.call(id, "search", json!({"query": "trailer"}));
+        t.contains("Not under 4000 for the trailer.")
+    });
+    println!("typed words found by the other server after {took:?}");
+    for mut s in [first, other] {
+        drop(s.stdin.take());
+        let _ = s.child.wait();
+    }
+}

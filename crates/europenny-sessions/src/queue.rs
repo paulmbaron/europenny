@@ -37,7 +37,7 @@ pub fn in_reading_run() -> bool {
 pub const MAX_HOOK_INPUT: usize = 64 * 1024;
 /// The most bytes the sweep reads of one new transcript to decide whether
 /// it is one at all.
-const PROBE_BYTES: u64 = 4 * 1024 * 1024;
+pub(crate) const PROBE_BYTES: u64 = 4 * 1024 * 1024;
 /// The most bytes one sweep reads for such looks in all.
 const PROBE_TOTAL: u64 = 64 * 1024 * 1024;
 /// The largest spool file read.
@@ -2322,7 +2322,11 @@ impl SweepReport {
 
 /// List one root ([`list_transcripts`]); why it cannot be listed goes into
 /// the report.
-fn list_root(root: &str, cfg: &SessionsConfig, rep: &mut SweepReport) -> crate::client::Listing {
+pub(crate) fn list_root(
+    root: &str,
+    cfg: &SessionsConfig,
+    rep: &mut SweepReport,
+) -> crate::client::Listing {
     let out = crate::client::Listing::default();
     if let Some(p) = root_problem(root) {
         rep.warnings.push(p);
