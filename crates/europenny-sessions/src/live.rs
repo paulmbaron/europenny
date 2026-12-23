@@ -91,8 +91,9 @@ pub fn current_session(data_dir: &Path, caller: Option<&Caller>) -> Result<Strin
     let found = files.len();
     if let Some(turn) = &c.turn {
         // Unescaped, so never a message that quotes such a line.
-        let mark = format!("\"turn_id\":\"{turn}\"");
-        files.retain(|(_, p)| scan(p, 0, &[&mark]).is_ok_and(|s| s.first.is_some()));
+        let marks = ["", " "].map(|gap| format!("\"turn_id\":{gap}\"{turn}\""));
+        let marks = marks.each_ref().map(String::as_str);
+        files.retain(|(_, p)| scan(p, 0, &marks).is_ok_and(|s| s.first.is_some()));
     }
     let (id, path) = match files.as_slice() {
         [one] => one,

@@ -179,6 +179,11 @@ fn a_chat_that_cannot_be_told_is_refused_with_what_to_do() {
     w.put(THREAD, &lines);
     let e = w.current(&me).unwrap_err();
     assert!(e.contains("call again"), "{e}");
+    // JSON may hold a space after the colon.
+    lines.push(turn(TURN).replace("\":", "\": "));
+    w.put(THREAD, &lines);
+    assert_eq!(w.current(&me).unwrap(), THREAD);
+    lines.pop();
     lines.push(turn(TURN));
     let p = w.put(THREAD, &lines);
     assert_eq!(w.current(&me).unwrap(), THREAD);
