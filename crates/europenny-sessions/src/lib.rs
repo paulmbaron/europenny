@@ -45,9 +45,9 @@ mod update;
 pub use archive::{
     ARCHIVE_VERSION, ARCHIVED_FROM, Archive, ArchiveLine, ArchiveStep, ArchiveSweep,
     ArchivedMessage, CHAT_READ_BOUND, ChatArchive, ChatCache, ChatMessage, ForgetReport,
-    FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, Sums, archive_order,
-    archive_path, archived_chats, archived_chats_cached, forget, holds_typed, lost_beyond,
-    parse_archive, plan_append, read_archive,
+    ForgottenWith, FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, Sums,
+    archive_order, archive_path, archived_chats, archived_chats_cached, forget, holds_typed,
+    lost_beyond, parse_archive, plan_append, read_archive,
 };
 pub use client::{
     CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,

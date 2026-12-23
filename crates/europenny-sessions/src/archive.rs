@@ -393,7 +393,7 @@ impl Archive {
     /// The messages of the latest stretch without words that are the
     /// person's again by `t`, which goes on from it, as they are to be kept.
     /// A pure decision.
-    fn restored_by(&self, t: &Transcript) -> Vec<ArchivedMessage> {
+    pub(crate) fn restored_by(&self, t: &Transcript) -> Vec<ArchivedMessage> {
         let of = |l: &ArchivedMessage| {
             let m = t.message(l.position)?;
             (m.start == l.start && !m.taken_back).then(|| ArchivedMessage {
@@ -1596,7 +1596,17 @@ pub struct ForgetReport {
     /// The other chats of its thread (Codex: it was set back and goes on in
     /// another file, which can hold the same words): forgotten with it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub with: Vec<String>,
+    pub with: Vec<ForgottenWith>,
+}
+
+/// Another chat of a forgotten thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForgottenWith {
+    pub session: String,
+    /// Its archive file, relative to the data folder, when there is one,
+    /// and its size.
+    pub archive: Option<String>,
+    pub bytes: u64,
 }
 
 impl ForgetReport {
@@ -1633,9 +1643,21 @@ impl ForgetReport {
             ));
         }
         if !self.with.is_empty() {
+            let each = self.with.iter().map(|w| match &w.archive {
+                Some(p) => format!(
+                    "{} {p} ({} bytes)",
+                    if self.dry_run {
+                        "would remove"
+                    } else {
+                        "removed"
+                    },
+                    w.bytes
+                ),
+                None => format!("{} (no archive file)", w.session),
+            });
             s.push_str(&format!(
-                "; the same for the other chats of its thread: {}",
-                self.with.join(", ")
+                "; with it the other chats of its thread: {}",
+                each.collect::<Vec<_>>().join(", ")
             ));
         }
         s.push_str("; records already noted stay\n");
@@ -1658,8 +1680,55 @@ fn forget_entry(e: &mut QueueEntry, now: &str) -> State {
     e.state
 }
 
-/// Delete a session's archive at the person's word: remove the file (only
-/// a regular file below the tool's folder; a link is refused) and mark the
+/// The size of a session's archive file, `None` when there is none; a link
+/// or anything but a regular file is refused.
+fn removable(data: &Path, session: &str) -> Result<Option<u64>, SessionError> {
+    let path = archive_path(data, session);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => Ok(Some(m.len())),
+        Ok(_) => Err(SessionError::refused(format!(
+            "{} is a link or not a regular file; it is not removed",
+            europenny_intake::shown(&path)
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SessionError::refused(format!(
+            "{} cannot be looked at: {e}",
+            europenny_intake::shown(&path)
+        ))),
+    }
+}
+
+/// The sessions that have an archive file, by the names in its folder.
+fn archived_names(data: &Path) -> Result<Vec<String>, SessionError> {
+    let dir = data.join("_europenny").join(SESSIONS_DIR).join(RAW_DIR);
+    let unread = |e: std::io::Error| {
+        SessionError::refused(format!(
+            "{} cannot be listed: {e}",
+            europenny_intake::shown(&dir)
+        ))
+    };
+    let files = match std::fs::read_dir(&dir) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unread(e)),
+    };
+    let mut out = Vec::new();
+    for f in files {
+        let name = f.map_err(unread)?.file_name();
+        out.extend(
+            name.to_str()
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .map(str::to_string),
+        );
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Delete a session's archive at the person's word, and with it those of the
+/// other chats of its thread, also one the queue has no line for: remove the
+/// files (only regular files below the tool's folder; with a link among them
+/// nothing is removed) and mark the
 /// queue entry, so it is never archived again; a session kept only there is
 /// gone then. Records already noted stay. There is no undo. Under the write lock with a run
 /// log line; `dry_run` reads only. The caller refuses it under
@@ -1681,18 +1750,8 @@ pub fn forget(
     } else {
         Some(JournalLock::acquire(data)?)
     };
-    let path = archive_path(data, session);
-    let meta = std::fs::symlink_metadata(&path).ok();
-    if meta
-        .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink() || !m.is_file())
-    {
-        return Err(SessionError::refused(format!(
-            "{} is a link or not a regular file; it is not removed",
-            europenny_intake::shown(&path)
-        )));
-    }
-    let messages = match meta {
+    let size = removable(data, session)?;
+    let messages = match size {
         Some(_) => read_archive(data, session)
             .ok()
             .flatten()
@@ -1700,8 +1759,25 @@ pub fn forget(
         None => 0,
     };
     let mut q = read_queue(data)?;
+    let thread = crate::client::thread_of(session);
+    let mut others = archived_names(data)?;
+    others.extend(q.entries.iter().map(|e| e.session_id.clone()));
+    others.retain(|id| id != session && crate::client::thread_of(id) == thread);
+    others.sort();
+    others.dedup();
+    let with = others
+        .into_iter()
+        .map(|id| {
+            let size = removable(data, &id)?;
+            Ok(ForgottenWith {
+                archive: size.map(|_| format!("{RAW_FOLDER}/{}", archive_name(&id))),
+                bytes: size.unwrap_or(0),
+                session: id,
+            })
+        })
+        .collect::<Result<Vec<_>, SessionError>>()?;
     let entry = q.entries.iter_mut().find(|e| e.session_id == session);
-    if meta.is_none() && entry.is_none() {
+    if size.is_none() && entry.is_none() && with.is_empty() {
         return Err(SessionError::refused(format!(
             "the session `{session}` has no archive and is not in the queue"
         )));
@@ -1709,23 +1785,21 @@ pub fn forget(
     let mut rep = ForgetReport {
         session: session.to_string(),
         dry_run,
-        archive: meta
-            .as_ref()
-            .map(|_| format!("{RAW_FOLDER}/{}", archive_name(session))),
-        bytes: meta.as_ref().map_or(0, std::fs::Metadata::len),
+        archive: size.map(|_| format!("{RAW_FOLDER}/{}", archive_name(session))),
+        bytes: size.unwrap_or(0),
         messages,
         queue_marked: entry.is_some(),
         state: None,
-        with: Vec::new(),
+        with,
     };
     if let Some(e) = entry {
         rep.state = Some(forget_entry(e, now));
     }
-    let thread = crate::client::thread_of(session);
+    let mut marked = rep.queue_marked;
     for e in &mut q.entries {
-        if e.session_id != session && crate::client::thread_of(&e.session_id) == thread {
+        if rep.with.iter().any(|w| w.session == e.session_id) {
             forget_entry(e, now);
-            rep.with.push(e.session_id.clone());
+            marked = true;
         }
     }
     let Some(lock) = lock else {
@@ -1733,24 +1807,27 @@ pub fn forget(
     };
     // The mark first: should the removal fail, the session is still never
     // archived or read from its archive again.
-    if rep.queue_marked || !rep.with.is_empty() {
+    if marked {
         store_queue(&lock, &q)?;
     }
-    for id in &rep.with {
-        let there = std::fs::symlink_metadata(archive_path(data, id));
-        if there.is_ok_and(|m| m.is_file()) {
-            lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(id))?;
-        }
+    for w in rep.with.iter().filter(|w| w.archive.is_some()) {
+        lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(&w.session))?;
     }
     if rep.archive.is_some() {
         lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(session))?;
     }
+    let others: String = rep
+        .with
+        .iter()
+        .filter(|w| w.archive.is_some())
+        .map(|w| format!(", and of {} ({} bytes)", w.session, w.bytes))
+        .collect();
     let _ = lock.note(
         &JournalEntry::new("session_forget", "ok")
             .id(session.to_string())
             .path(RAW_FOLDER, "")
             .detail(format!(
-                "the person deleted the archive of session {session} ({} bytes, {} typed messages); records already noted stay",
+                "the person deleted the archive of session {session} ({} bytes, {} typed messages){others}; records already noted stay",
                 rep.bytes, rep.messages
             )),
     );

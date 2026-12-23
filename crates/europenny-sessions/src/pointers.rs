@@ -5,7 +5,8 @@
 //! paste only the length. The sweep reads each such transcript once more,
 //! newest chat first, exactly as far as it is archived and only when it
 //! still hashes the same, and appends what the turns lack to a `read` line,
-//! and a `withdrawn` line per message taken back.
+//! and a `withdrawn` or `restored` line per message taken back, or given
+//! back since: a version that knows no rewinds may have read the chat between.
 //! The messages, their positions, the points read and the stamps stay as
 //! they are, no stretch starts, and a chat whose transcript is gone keeps
 //! what it has.
@@ -31,7 +32,9 @@ use crate::client::Client;
 use crate::error::SessionError;
 use crate::kinds::Page;
 use crate::names::transcript_path_problem;
-use crate::queue::{QueueEntry, SessionsConfig, State, SweepReport, newest, read_queue};
+use crate::queue::{
+    QueueEntry, SessionsConfig, State, SweepReport, hide_entry, newest, read_queue, sessions_config,
+};
 use crate::transcript::{
     Paste, Segment, Touched, Transcript, TranscriptError, TypedMessage, is_zero,
     read_transcript_file_at,
@@ -242,7 +245,7 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
         return Ok(None);
     };
     let again = || read_transcript_file_at(&path, n, Some(session), &[]);
-    let mut back = Vec::new();
+    let (mut back, mut restored) = (Vec::new(), Vec::new());
     let (pointers, read) = match (!complete(s, Client::of(&e.transcript))).then(again) {
         // Only the mark is missing: the transcript is not needed.
         None => (Vec::new(), before.as_ref().map_or(0, |(_, p)| p.0)),
@@ -250,6 +253,15 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
             back = before
                 .as_ref()
                 .map_or(back, |(a, _)| a.withdrawn_by(&t, true));
+            // What is given back obeys the chat's boundary like any words.
+            let mut seen = t.clone();
+            let cfg = sessions_config(data)?;
+            if hide_entry(e, Ok(&cfg), &mut seen).is_err() {
+                return Ok(None);
+            }
+            if let Some((a, _)) = &before {
+                restored = a.restored_by(&seen);
+            }
             let agents = add_agents(&mut t, &path, session, None, AGENT_BYTES, None);
             (gained(&s.messages, &t), n + agents)
         }
@@ -278,7 +290,12 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
             position,
             at: now.to_string(),
         });
-    lines.splice(0..0, back);
+    let restored = restored.into_iter().map(|m| ArchiveLine::Restored {
+        stretch: s.number,
+        at: now.to_string(),
+        message: Box::new(m),
+    });
+    lines.splice(0..0, back.chain(restored));
     let lock = JournalLock::acquire(data)?;
     let q = read_queue(data)?;
     let now_print = read_archive_print(data, session)?;
