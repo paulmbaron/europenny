@@ -488,3 +488,177 @@ fn what_is_quiet_and_what_is_left_is_said() {
     }));
     assert_eq!(project_card(&w.data, "birch").unwrap().strands.len(), 8);
 }
+
+/// One strand of the invented record: project, name, the day of its line,
+/// whose turn, to whom, the agreed day, what is open; empty for none.
+type Row = (
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+    &'static str,
+);
+
+/// Five engagements, internal work and a certification on 2026-12-20: 40
+/// live strands, two ended ones and one of a parked project.
+#[rustfmt::skip]
+const RECORD: [Row; 43] = [
+    ("birch", "audit-export", "2026-12-08", "me", "J. Okafor", "2026-12-17", "Send the export spec"),
+    ("birch", "workshop", "2026-12-14", "me", "", "2026-12-24", "Send the agenda"),
+    ("birch", "access-list", "2026-12-15", "Birch", "", "2026-12-27", "Names of the test users"),
+    ("birch", "price-list", "2026-12-09", "me", "J. Okafor", "", "Explain the new prices"),
+    ("birch", "test-data", "2026-12-04", "Birch", "", "", "Export of the test data"),
+    ("birch", "legal-review", "2026-12-19", "Birch", "", "", "Answer on the contract annex"),
+    ("birch", "schema", "2026-12-18", "", "", "", "Map the last six fields"),
+    ("birch", "dashboards", "2026-12-11", "", "", "", "Build the second page"),
+    ("birch", "kickoff", "2026-12-02", "ENDED", "", "2026-12-03", "Hold the first meeting"),
+    ("cedar", "invoice-data", "2026-12-12", "Cedar", "", "2026-12-19", "Sample of the invoice data"),
+    ("cedar", "audit", "2026-12-10", "me", "", "2027-02-01", "Prepare the audit"),
+    ("cedar", "test-users", "2026-12-06", "Cedar", "", "", "Create the test users"),
+    ("cedar", "migration", "2026-12-17", "", "", "", "Move the second half"),
+    ("cedar", "training", "2026-12-13", "", "", "", "Write the exercises"),
+    ("cedar", "handbook", "2026-11-30", "me", "", "", "Finish chapter two"),
+    ("alder", "go-live", "2026-12-16", "me", "M. Lindqvist", "2026-12-23", "Confirm the date"),
+    ("alder", "rate-limit", "2026-12-12", "me", "P. Novak", "", "Answer on the call limits"),
+    ("alder", "renewal", "2026-12-12", "", "", "2027-01-15", "Renew the certificate"),
+    ("alder", "sso", "2026-12-15", "Alder", "", "", "Settings of the login"),
+    ("alder", "connector", "2026-12-18", "", "", "", "Retry on time-outs"),
+    ("alder", "monitoring", "2026-12-11", "", "", "", "Choose the alarms"),
+    ("alder", "pilot", "2026-12-01", "ENDED", "P. Novak", "2026-12-01", "Report on the pilot"),
+    ("dahlia", "contract", "2026-11-30", "Dahlia", "", "", "Signed contract"),
+    ("dahlia", "sessions", "2026-11-26", "me", "", "", "Plan the training sessions"),
+    ("dahlia", "firewall", "2026-12-16", "Dahlia", "", "", "Open the port"),
+    ("dahlia", "reporting", "2026-12-17", "", "", "", "Add the monthly view"),
+    ("dahlia", "mailbox", "2026-12-09", "", "", "", "Sort the old mails"),
+    ("dahlia", "archive", "2026-10-05", "", "", "", "Look at the old archive"),
+    ("elm", "summary", "2026-12-15", "me", "T. Vale", "", "Send the summary of the visit"),
+    ("elm", "kickoff", "2026-12-18", "", "", "2026-12-28", "Hold the first meeting"),
+    ("elm", "licences", "2026-12-18", "Elm", "", "", "Number of licences"),
+    ("elm", "discovery", "2026-12-18", "", "", "", "Read the process map"),
+    ("elm", "offer", "2026-12-18", "me", "", "", "Price the second phase"),
+    ("elm", "glossary", "2026-12-07", "", "", "", "Collect the terms"),
+    ("internal", "laptop-order", "2026-12-10", "the IT desk", "", "", "Delivery date"),
+    ("internal", "demo", "2026-12-16", "", "", "", "Shorten the demo"),
+    ("internal", "onboarding", "2026-12-14", "", "", "", "Finish the last course"),
+    ("internal", "wiki", "2026-10-10", "me", "", "", "Tidy the team page"),
+    ("certification", "exam", "2026-12-13", "me", "", "2026-12-22", "Sit the exam"),
+    ("certification", "second-exam", "2026-12-13", "", "", "2027-03-10", "Book the second exam"),
+    ("certification", "labs", "2026-12-12", "", "", "", "Do labs four to six"),
+    ("certification", "notes", "2026-12-01", "", "", "", "Sort the notes"),
+    ("fir", "report", "2026-12-01", "me", "K. Aho", "2026-12-05", "Send the last report"),
+];
+
+/// The answer key: written from the rules of the view before it was run.
+const KEY: [&str; 7] = [
+    "overdue 3 days  birch / audit-export: Send the export spec, to J. Okafor [me]",
+    "overdue 1 day  cedar / invoice-data: Sample of the invoice data [waits for Cedar]",
+    "due 2026-12-22  certification / exam: Sit the exam [me]",
+    "due 2026-12-23  alder / go-live: Confirm the date, to M. Lindqvist [me]",
+    "due 2026-12-24  birch / workshop: Send the agenda [me]",
+    "due 2026-12-27  birch / access-list: Names of the test users [waits for Birch]",
+    // Birch has its three lines: its older promise is counted.
+    "owed  alder / rate-limit: Answer on the call limits, to P. Novak [me, since 2026-12-12]",
+];
+const KEY_COUNTS: &str = "not shown: 2 owed to someone, 2 waiting for others over 14 days, 1 waiting for the person, quiet 21 days or more, 4 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 16 moving";
+
+/// Writes `rows` as the notes of one chat each.
+fn record(w: &World, rows: &[Row]) {
+    let notes = w.data.join("_europenny/sessions/notes");
+    std::fs::create_dir_all(&notes).unwrap();
+    for (i, (project, name, day, turn, to, due, open)) in rows.iter().enumerate() {
+        let some = |s: &str| (!s.is_empty()).then(|| s.to_string());
+        let at = format!("{day}T09:00:00.000Z");
+        let line = NoteLog {
+            area: format!("projects/{project}"),
+            done: "Worked on it.".into(),
+            open: some(open),
+            strand: some(name),
+            waits_for: some(turn).filter(|t| t != "ENDED"),
+            due: some(due),
+            to: some(to),
+            at: some(&at),
+            ..NoteLog::default()
+        };
+        let mut log = vec![line];
+        if *turn == "ENDED" {
+            log.push(NoteLog {
+                open: None,
+                due: None,
+                to: None,
+                ended: true,
+                quote: Some("That is done.".into()),
+                ..log[0].clone()
+            });
+        }
+        let id = format!("s-{i:02}");
+        let v = json!({"session": id, "transcript": "/t/x.jsonl", "stamp": "1:0", "format": "origin",
+            "ended": at, "noted": at, "nothing": false});
+        let mut n: SessionNote = serde_json::from_value(v).unwrap();
+        n.log = log;
+        std::fs::write(notes.join(format!("{id}.md")), render_note_file(&[n])).unwrap();
+    }
+}
+
+fn view(w: &World, today: &str) -> String {
+    let today = europenny_facts::parse_iso_date(today).unwrap();
+    projects_view(&w.data, false, today).unwrap().render_text()
+}
+
+/// The view over 40 strands against the key: the bar was six of seven lines
+/// and nothing overdue missing.
+#[test]
+fn what_matters_now_over_all_projects() {
+    let w = World::new(&[
+        "alder",
+        "birch",
+        "cedar",
+        "certification",
+        "dahlia",
+        "elm",
+        "fir",
+        "internal",
+    ]);
+    let short = view(&w, "2026-12-20");
+    assert!(short.starts_with("alder [active]"), "{short}");
+    record(&w, &RECORD);
+    let park = json!({"action": "change", "slug": "fir", "state": "parked"});
+    set_project(
+        &w.data,
+        &serde_json::from_value(park).unwrap(),
+        NOW,
+        By::Full,
+    )
+    .unwrap();
+    let t = view(&w, "2026-12-20");
+    let mut lines = t.lines();
+    assert_eq!(
+        lines.next(),
+        Some("now (7 of 40 live strands; the sessions' words):"),
+        "{t}"
+    );
+    let got: Vec<&str> = lines.by_ref().take(7).map(str::trim).collect();
+    assert_eq!(got, KEY, "{t}");
+    assert_eq!(lines.next(), Some(KEY_COUNTS), "{t}");
+    // What is overdue is never cut, however much there is.
+    let late = view(&w, "2027-03-20");
+    assert_eq!(late.matches("  overdue ").count(), 10, "{late}");
+    // A chat about one engagement sees its own card only.
+    let card = w.card("alder");
+    assert!(!card.contains("birch") && !card.contains("exam"), "{card}");
+}
+
+/// What an older version cannot place is said, not left out.
+#[test]
+fn a_view_with_an_unreadable_note_says_so() {
+    let w = World::new(&["birch"]);
+    record(&w, &RECORD[..1]);
+    std::fs::write(w.data.join("_europenny/sessions/notes/s-99.md"), "- torn").unwrap();
+    let t = view(&w, "2026-12-20");
+    assert!(
+        t.contains("now (1 of 1") && t.contains("warning: 1 session notes could not be read"),
+        "{t}"
+    );
+    assert!(w.card("birch").contains("warning: 1 session notes"));
+}

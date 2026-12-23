@@ -8,8 +8,8 @@ use europenny_sessions::{
     By, CURRENT, Caller, ChatWork, Client, DISK_TIME, DigestRequest, Disk, LogDraft, NewProject,
     NoteDraft, ProjectSet, RecentRequest, ResolutionDraft, SetAction, Skip, archived_work, confirm,
     coverage, current_session, decision_summary, list_decisions_cached, list_projects, normal_path,
-    note_session, project_card_cached, queue_view, recent_work, session_digest, session_guide,
-    sessions_config, set_project,
+    note_session, project_card_cached, projects_view, queue_view, recent_work, session_digest,
+    session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -660,8 +660,8 @@ pub(crate) struct ProjectsArgs {
 
 pub(crate) fn projects_tool(ctx: &Ctx<'_>, a: ProjectsArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
-    let l =
-        list_projects(&ctx.settings.data_dir, a.all.unwrap_or(false)).map_err(|e| e.to_string())?;
+    let l = projects_view(&ctx.settings.data_dir, a.all.unwrap_or(false), ctx.today)
+        .map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&l),
         Format::Text => Ok(l.render_text()),

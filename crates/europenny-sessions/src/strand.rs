@@ -387,3 +387,220 @@ pub(crate) fn note_problems(before: &[Strand], logs: &[crate::note::LogDraft]) -
     }
     out
 }
+
+/// An agreed day this near is due now.
+const DUE_DAYS: i64 = 7;
+/// Someone else is asked again after so many days without a word.
+const CHASE_DAYS: i64 = 14;
+/// Most lines of the view over all projects, and of one project in it. What
+/// is overdue is always shown.
+const NOW_LINES: usize = 7;
+const NOW_PER_PROJECT: usize = 3;
+/// The longest text of a line in that view.
+const NOW_CHARS: usize = 110;
+
+/// Why a strand matters now, in the fixed order of the view, then the kinds
+/// that are only counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Matters {
+    /// The agreed day has passed.
+    Overdue,
+    /// Agreed for one of the next [`DUE_DAYS`] days.
+    Due,
+    /// The person's turn, promised to someone, without a day.
+    Owed,
+    /// Someone else's turn, and no word for more than [`CHASE_DAYS`] days.
+    Chase,
+    /// The person's turn, untouched for [`QUIET_DAYS`] days.
+    Quiet,
+    /// Agreed for a later day.
+    Later,
+    /// Someone else's turn, asked not long ago.
+    Waiting,
+    /// Without a day and untouched for more than [`FADED_DAYS`] days.
+    Faded,
+    /// Everything else.
+    Moving,
+}
+
+impl Matters {
+    /// The kind of a live strand on `today`. A pure decision.
+    pub fn of(s: &Strand, today: NaiveDate) -> Matters {
+        let left = s.days_left(today);
+        let quiet = s.untouched(today);
+        let other = s.waits_for.is_some() && !s.waits_for_me();
+        match left {
+            Some(d) if d < 0 => Matters::Overdue,
+            Some(d) if d <= DUE_DAYS => Matters::Due,
+            None if s.waits_for_me() && s.to.is_some() => Matters::Owed,
+            None if s.faded(today) => Matters::Faded,
+            _ if other && quiet > CHASE_DAYS => Matters::Chase,
+            None if s.waits_for_me() && quiet >= QUIET_DAYS => Matters::Quiet,
+            Some(_) => Matters::Later,
+            None if other => Matters::Waiting,
+            None => Matters::Moving,
+        }
+    }
+
+    /// How the ones not shown are counted.
+    fn counted(self) -> String {
+        match self {
+            Matters::Overdue => "overdue".into(),
+            Matters::Due => format!("due within {DUE_DAYS} days"),
+            Matters::Owed => "owed to someone".into(),
+            Matters::Chase => format!("waiting for others over {CHASE_DAYS} days"),
+            Matters::Quiet => format!("waiting for the person, quiet {QUIET_DAYS} days or more"),
+            Matters::Later => "due later".into(),
+            Matters::Waiting => format!("waiting for others up to {CHASE_DAYS} days"),
+            Matters::Faded => format!("untouched over {FADED_DAYS} days"),
+            Matters::Moving => "moving".into(),
+        }
+    }
+}
+
+/// One line of [`Now`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct NowLine {
+    pub why: Matters,
+    /// Days overdue, until the day, since the promise, or untouched.
+    pub days: i64,
+    #[serde(flatten)]
+    pub strand: Strand,
+}
+
+impl NowLine {
+    /// `overdue 3 days  birch / audit-export: Send the spec, to Jo [me]`.
+    pub fn line(&self) -> String {
+        let s = &self.strand;
+        let n = self.days;
+        let days = if n == 1 { "day" } else { "days" };
+        let why = match self.why {
+            Matters::Overdue => format!("overdue {n} {days}"),
+            Matters::Due => format!("due {}", s.due.as_deref().unwrap_or_default()),
+            Matters::Owed => "owed".into(),
+            Matters::Chase => "chase".into(),
+            _ => "quiet".into(),
+        };
+        let mut turn: Vec<String> = Vec::new();
+        match s.waits_for.as_deref() {
+            Some(ME) => turn.push(ME.into()),
+            Some(who) => turn.push(format!("waits for {who}")),
+            None => {}
+        }
+        match self.why {
+            Matters::Overdue | Matters::Due => {}
+            Matters::Owed => turn.push(format!(
+                "since {}",
+                s.open_since.as_deref().unwrap_or(day(&s.last))
+            )),
+            _ => turn.push(format!("{n} {days}")),
+        }
+        format!(
+            "{why}  {} / {}: {}{}{}",
+            s.project,
+            s.name,
+            crate::project::cut(s.open.as_deref().unwrap_or("not stated"), NOW_CHARS),
+            s.to.as_ref().map_or(String::new(), |t| format!(", to {t}")),
+            if turn.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", turn.join(", "))
+            }
+        )
+    }
+}
+
+/// What matters now over all active projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Now {
+    pub live: usize,
+    pub lines: Vec<NowLine>,
+    /// The live strands not shown, counted by kind.
+    pub not_shown: Vec<(Matters, usize)>,
+}
+
+/// The view over the live strands of `projects` on `today`: in the fixed
+/// order of [`Matters`], within a kind the longest first; at most
+/// [`NOW_LINES`] and [`NOW_PER_PROJECT`] a project, what is overdue always.
+/// `None` without a live strand. A pure decision: nothing is weighed, and
+/// nothing is closed.
+pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<Now> {
+    let mut lines: Vec<NowLine> = all
+        .iter()
+        .filter(|s| s.is_live() && projects.contains(&s.project.as_str()))
+        .map(|s| {
+            let why = Matters::of(s, today);
+            let days = match why {
+                Matters::Overdue => -s.days_left(today).unwrap_or(0),
+                Matters::Due | Matters::Later => s.days_left(today).unwrap_or(0),
+                Matters::Owed => s
+                    .open_since
+                    .as_deref()
+                    .and_then(date)
+                    .map_or(0, |d| (today - d).num_days()),
+                _ => s.untouched(today),
+            };
+            NowLine {
+                why,
+                days,
+                strand: s.clone(),
+            }
+        })
+        .collect();
+    if lines.is_empty() {
+        return None;
+    }
+    let live = lines.len();
+    // An agreed day: the nearest first. Anything else: the longest first.
+    lines.sort_by_key(|l| {
+        let first = match l.why {
+            Matters::Due | Matters::Later => l.days,
+            _ => -l.days,
+        };
+        (l.why, first)
+    });
+    let mut shown: Vec<NowLine> = Vec::new();
+    let mut not_shown: Vec<(Matters, usize)> = Vec::new();
+    for l in lines {
+        let of_project = shown
+            .iter()
+            .filter(|x| x.strand.project == l.strand.project);
+        let room = shown.len() < NOW_LINES && of_project.count() < NOW_PER_PROJECT;
+        if l.why == Matters::Overdue || (l.why <= Matters::Quiet && room) {
+            shown.push(l);
+        } else if let Some(n) = not_shown.last_mut().filter(|n| n.0 == l.why) {
+            n.1 += 1;
+        } else {
+            not_shown.push((l.why, 1));
+        }
+    }
+    Some(Now {
+        live,
+        lines: shown,
+        not_shown,
+    })
+}
+
+impl Now {
+    pub fn render_text(&self) -> String {
+        let mut s = format!(
+            "now ({} of {} live strands; the sessions' words):\n",
+            self.lines.len(),
+            self.live
+        );
+        for l in &self.lines {
+            s.push_str(&format!("  {}\n", l.line()));
+        }
+        let rest: Vec<String> = self
+            .not_shown
+            .iter()
+            .map(|(why, n)| format!("{n} {}", why.counted()))
+            .collect();
+        if !rest.is_empty() {
+            s.push_str(&format!("not shown: {}\n", rest.join(", ")));
+        }
+        s.push_str("dates on papers are not in it: deadlines\n");
+        s
+    }
+}

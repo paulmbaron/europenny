@@ -27,7 +27,7 @@ use crate::note::{By, read_notes, read_records};
 use crate::proof::{ViewCache, records_for_view};
 use crate::queue::read_own_file;
 use crate::record::{Record, RecordState};
-use crate::strand::{Strand, strands};
+use crate::strand::{Now, Strand, now_view, strands};
 
 /// The registry, relative to the data folder.
 pub const PROJECTS_FILE: &str = "_europenny/projects.md";
@@ -1901,6 +1901,62 @@ pub fn list_projects(data: &Path, all: bool) -> Result<ProjectList, SessionError
     })
 }
 
+/// What `projects` answers: [`list_projects`], and before it what matters
+/// now over all active projects.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ProjectsView {
+    /// `None` when no active project has a live strand.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now: Option<Now>,
+    /// What is missing in `now` because it could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now_missing: Option<String>,
+    #[serde(flatten)]
+    pub list: ProjectList,
+}
+
+impl ProjectsView {
+    pub fn render_text(&self) -> String {
+        let mut s = self.now.as_ref().map_or(String::new(), Now::render_text);
+        if let Some(m) = &self.now_missing {
+            let _ = writeln!(s, "warning: {}", europenny_facts::one_line(m));
+        }
+        if !s.is_empty() {
+            s.push_str("projects:\n");
+        }
+        s + &self.list.render_text()
+    }
+}
+
+/// The projects with what matters now in them on `today`.
+pub fn projects_view(
+    data: &Path,
+    all: bool,
+    today: chrono::NaiveDate,
+) -> Result<ProjectsView, SessionError> {
+    let list = list_projects(data, all)?;
+    let active: Vec<&str> = list
+        .projects
+        .iter()
+        .filter(|p| p.state == ProjectState::Active)
+        .map(|p| p.slug.as_str())
+        .collect();
+    let (now, now_missing) = match read_notes(data) {
+        Ok((notes, bad)) => (
+            now_view(&strands(&notes), &active, today),
+            (bad > 0).then(|| {
+                format!("{bad} session notes could not be read; strands they hold are missing here")
+            }),
+        ),
+        Err(e) => (None, Some(format!("what is open now is not known: {e}"))),
+    };
+    Ok(ProjectsView {
+        now,
+        now_missing,
+        list,
+    })
+}
+
 /// The overview's line: the active projects by name; `None` when there are
 /// none. Nothing else of a project is in the overview, but a registry that
 /// does not parse is said in one line.
@@ -2119,7 +2175,7 @@ fn review_line(s: &mut String, r: &Record) {
 }
 
 /// `text` on one line, cut at `max` characters.
-fn cut(text: &str, max: usize) -> String {
+pub(crate) fn cut(text: &str, max: usize) -> String {
     let t = europenny_facts::one_line(text);
     match t.char_indices().nth(max) {
         Some((i, _)) => format!("{}...", t[..i].trim_end()),

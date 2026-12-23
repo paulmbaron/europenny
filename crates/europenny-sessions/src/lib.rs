@@ -82,11 +82,11 @@ pub use project::{
     CARD_DECISIONS, CARD_LOG_BLOCKS, CARD_OPEN_BLOCKS, Checked, DistinctFrom, FieldChange,
     GENERAL_AREA, Likeness, LogBlock, MAX_EVIDENCE, MAX_WHERE, NOT_A_PROJECT, NewProject, OpenLine,
     Origin, PROJECT_AREA_PREFIX, PROJECTS_FILE, Project, ProjectCard, ProjectList, ProjectOutcome,
-    ProjectSet, ProjectState, Resemblance, SetAction, alike, all_areas, cwd_projects,
+    ProjectSet, ProjectState, ProjectsView, Resemblance, SetAction, alike, all_areas, cwd_projects,
     evidence_problem, likeness, list_projects, log_file_name, normalised, not_created_line,
     overview_line as projects_overview_line, parse_projects, project_card, project_card_cached,
-    read_projects, render_projects, resembling, set_project, slug_problem, tell_changed_line,
-    tell_line, unknown_project, where_problem,
+    projects_view, read_projects, render_projects, resembling, set_project, slug_problem,
+    tell_changed_line, tell_line, unknown_project, where_problem,
 };
 pub use proof::{
     ContextReport, MESSAGE_GONE, Undecided, ViewCache, WITHHELD, old_context, records_for_view,
@@ -118,7 +118,10 @@ pub use setup::{
     learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
     root_of_transcript, salvage_roots, set_aside_name,
 };
-pub use strand::{FADED_DAYS, MANY_STRANDS, ME, QUIET_DAYS, Strand, name_problem, strands};
+pub use strand::{
+    FADED_DAYS, MANY_STRANDS, ME, Matters, Now, NowLine, QUIET_DAYS, Strand, name_problem,
+    now_view, strands,
+};
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,
     MAX_MESSAGE_CHARS, MAX_PASTE_BYTES, MAX_REPLY_CHARS, PARSER_VERSION, Paste, Probe, QuoteCheck,
