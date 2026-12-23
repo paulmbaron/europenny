@@ -2270,18 +2270,49 @@ pub fn note_session(
         }
     }
     problems.extend(crate::strand::note_problems(&strands_before, &logs));
-    // What a night run read an attended note may still end or date: a line on
-    // a message without an attended one is new.
-    let stored = |l: &LogDraft| {
-        let mut all = earlier_blocks.iter().flat_map(|b| &b.log);
-        all.any(|x| {
-            !x.unattended
-                && (&x.area, &x.strand, x.position, x.ended)
-                    == (&l.area, &l.strand, l.position, l.ended)
+    let log: Vec<NoteLog> = logs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| NoteLog {
+            area: x.area.clone(),
+            done: europenny_facts::one_line(x.done.trim()),
+            open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
+            files: x
+                .files
+                .iter()
+                .map(|f| europenny_facts::one_line(f.trim()))
+                .collect(),
+            strand: x.strand.clone(),
+            waits_for: x.waits_for.as_deref().map(crate::strand::whose_turn),
+            due: x.due.as_ref().map(|v| v.trim().to_string()),
+            due_is: x.due_is,
+            source: x
+                .source
+                .as_ref()
+                .map(|v| europenny_facts::one_line(v.trim())),
+            to: x.to.as_ref().map(|v| europenny_facts::one_line(v.trim())),
+            ended: x.ended,
+            quote: x
+                .quote
+                .as_ref()
+                .map(|q| europenny_facts::one_line(q.trim())),
+            position: x.position,
+            at: x.strand.as_ref().and_then(|_| times.get(&i).cloned()),
+            unattended: by == By::Unattended && x.strand.is_some(),
         })
+        .collect();
+    // What a night run read an attended note may still end or date, and what
+    // it said of a message it may correct: a line that differs from the last
+    // one on its message is new.
+    let new_line = |l: &NoteLog| {
+        let mut all = earlier_blocks.iter().rev().flat_map(|b| &b.log);
+        let same = |x: &&NoteLog| {
+            !x.unattended && (&x.area, &x.strand, x.position) == (&l.area, &l.strand, l.position)
+        };
+        l.strand.is_some() && all.find(same) != Some(l)
     };
-    let more = logs.iter().any(|l| l.strand.is_some() && !stored(l));
-    if already && adding.is_empty() && !(more && by == By::Full) {
+    let more = by == By::Full && log.iter().any(new_line);
+    if already && adding.is_empty() && !more {
         problems.push(format!(
             "this part of the transcript is noted already (up to message {}, stamp {stamp}): nothing new to note. Read session_digest again when the session has gone on",
             entry.read_position.unwrap_or(0)
@@ -2465,37 +2496,6 @@ pub fn note_session(
     };
     let fresh = own_earlier(&|r| new_ids.contains(&r.id));
     let with_own = own_earlier(&|r| new_ids.contains(&r.id) || resent_own(r));
-    let log: Vec<NoteLog> = logs
-        .iter()
-        .enumerate()
-        .map(|(i, x)| NoteLog {
-            area: x.area.clone(),
-            done: europenny_facts::one_line(x.done.trim()),
-            open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
-            files: x
-                .files
-                .iter()
-                .map(|f| europenny_facts::one_line(f.trim()))
-                .collect(),
-            strand: x.strand.clone(),
-            waits_for: x.waits_for.as_deref().map(crate::strand::whose_turn),
-            due: x.due.as_ref().map(|v| v.trim().to_string()),
-            due_is: x.due_is,
-            source: x
-                .source
-                .as_ref()
-                .map(|v| europenny_facts::one_line(v.trim())),
-            to: x.to.as_ref().map(|v| europenny_facts::one_line(v.trim())),
-            ended: x.ended,
-            quote: x
-                .quote
-                .as_ref()
-                .map(|q| europenny_facts::one_line(q.trim())),
-            position: x.position,
-            at: x.strand.as_ref().and_then(|_| times.get(&i).cloned()),
-            unattended: by == By::Unattended && x.strand.is_some(),
-        })
-        .collect();
     let noted_lines = log.clone();
     // A block that added no record is this note's only with the same lines.
     let resent = resent_block.is_some_and(|b| {

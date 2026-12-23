@@ -2390,6 +2390,11 @@ impl ProjectCard {
         for x in &self.strands {
             let _ = writeln!(s, "  {}", x.line());
         }
+        for x in self.strands.iter().chain(&self.ended_strands) {
+            for hint in x.hint_lines() {
+                let _ = writeln!(s, "  {hint}");
+            }
+        }
         let (lately, before) = self
             .ended_strands
             .split_at(self.ended_lately.min(self.ended_strands.len()));
