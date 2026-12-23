@@ -26,7 +26,7 @@ The record is a folder of markdown files and a local database, not a vendor's me
 | Its decisions are recorded with your own words as proof | yes, in the same chat | yes, by a later chat in either client | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
 
-Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md). Tested with these two. If you stop using europenny, the markdown stays readable without it.
+Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
 ## What that looks like
 
@@ -72,7 +72,7 @@ irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
 ```
 
-For Codex, follow `docs/CODEX.md` instead of step 2. For another MCP client, register `europenny mcp serve --data <folder>` as a local server, and put the block from step 3 of `docs/SETUP.md` into the instructions file it reads.
+For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, pi, Cursor, Copilot CLI and other MCP clients follow `docs/CLIENTS.md`.
 
 Then just start a chat and drop a paper in. On macOS and Linux the script may print a PATH line to add to your shell profile first.
 

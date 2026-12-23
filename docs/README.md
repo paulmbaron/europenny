@@ -10,6 +10,7 @@ Status as checked against the code at the time of writing: built, built in part,
 | `ARCHITECTURE.md` | Layers, crates, the acceptance cases, lessons from each milestone | Built, except the rows marked not built (mail, persona, packs beyond vocabulary) |
 | `SCHEMA.md` | The fact sheet format, integrity rules, vocabulary, index entry, bank store, booking list, session files | Built |
 | `CODEX.md` | Using europenny with Codex: connecting, what is copied, what carries over | Codex guide |
+| `CLIENTS.md` | Using europenny with Gemini CLI, opencode, pi, Cursor and Copilot CLI | Client guide; says what was tried |
 | `DEMO.md` | A walkthrough by hand on the invented data in `fixtures/` | Shows the built commands |
 | `SETUP.md` | Installing the binary and the plugin, the data folder, configuration | Installation and update guide |
 | `BUILD-METHOD.md` | How it was built with coder and reviewer agents, what the method caught and where it failed | Draft account |
