@@ -38,7 +38,7 @@ Each principle ends with the question a reviewer asks of a change.
 
 ## What it is not
 - Not an advisor. Advice, judgement and conversation are the session's work.
-- Not a task manager. A project carries its goal, its decisions and a log of what was done and what is open. It has no task list, priorities or schedule of its own.
+- Not a task manager. A project carries its goal, its decisions, a log of what was done, and its few open strands: what is next, whose turn it is, and a date only when one was agreed with someone. It has no task list, assignment, priorities or planning of its own.
 - Not accounting or budgeting software, and not a document management system with its own viewer.
 - Not a service. Nothing is hosted, nothing phones home.
 - Not an agent of the person towards others. It never sends, pays, cancels or signs.
