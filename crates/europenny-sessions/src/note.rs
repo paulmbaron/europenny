@@ -1633,7 +1633,7 @@ pub fn note_session(
         })
     };
     // The record of the same words under the same topic, which `settles` is
-    // added to: that touches no other record, so it needs no newer digest.
+    // added to: that touches no other record.
     let completes = |r: &ResolutionDraft| {
         let words = crate::transcript::collapse(&r.quote);
         by == By::Full
@@ -1647,15 +1647,6 @@ pub fn note_session(
                     && (x.key.is_none() || !x.settles().is_empty())
                     && !all.iter().any(|y| y.previous.as_ref() == Some(&x.id))
             })
-    };
-    // A note stored from the same digest (the same stamp) that covered the
-    // earlier message `pos`: another run read what this one read and was
-    // first. Its records are what that digest showed; adding to them would
-    // record a decision twice under two topics.
-    let same_digest = |pos: usize| {
-        earlier_blocks.iter().any(|b| {
-            b.stamp == stamp && b.after_position < pos && b.to_position.is_some_and(|t| pos <= t)
-        })
     };
     // The earlier messages this note means to add a record for; which ones
     // got one is settled after the store.
@@ -1866,16 +1857,10 @@ pub fn note_session(
         } else {
             None
         };
-        let raced =
-            earlier && !completed && by == By::Full && blocked.is_none() && same_digest(r.position);
-        if earlier && by == By::Full && blocked.is_none() && !raced {
+        if earlier && by == By::Full && blocked.is_none() {
             adding.insert(r.position);
         }
         match msg {
-            _ if raced => problems.push(format!(
-                "{at}: message {} was noted from the same digest (stamp {stamp}) by another note, which came first; read session_digest again and note what it does not show yet",
-                r.position
-            )),
             _ if earlier && (by != By::Full || blocked.is_some()) => {
                 problems.push(format!(
                     "{at}: message {} was noted before: the notes of this session reach message {after}, and a note covers the messages after it; its records stay as they are{}",

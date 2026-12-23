@@ -1435,7 +1435,7 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
         &[
             typed("Kurz zur Wohnung.", &day(10, 8)),
             reply("Ja?", &day(10, 8), None),
-            typed("ja. oder doch nicht?", &day(10, 9)),
+            typed("ja - wann ist es fertig?", &day(10, 9)),
             reply("Gut.", &day(10, 9), None),
             typed(&long, &day(10, 10)),
             reply("Gut.", &day(10, 10), None),
@@ -1453,7 +1453,7 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
     let out = w
         .note_by(
             json!({"session": "s-ask", "stamp": w.stamp("s-ask"), "resolutions": [
-                r("answer", "ja.", 2),
+                r("answer", "ja", 2),
                 r("split", "so would have been y.", 3),
                 r(
                     "keep",
@@ -2332,12 +2332,12 @@ fn registry(w: &World) -> String {
     std::fs::read_to_string(w.data.join(PROJECTS_FILE)).unwrap()
 }
 
-/// Item 1: two notes prepared from the same digest, the second waiting for
-/// the lock: it decides on the queue the first stored, so it is refused;
-/// the first block stays, nothing is stored twice and the queue never
-/// moves back.
+/// Item 1: notes prepared from the same digest, each waiting for the lock:
+/// each decides on what the one before stored. A message that got a record
+/// is refused to the next, under another topic too; one without a record is
+/// added. The queue never moves back.
 #[test]
-fn two_notes_from_one_digest_race_for_the_lock() {
+fn notes_from_one_digest_race_for_the_lock() {
     let w = World::new();
     let p = w.transcript(
         "s-race",
@@ -2354,14 +2354,12 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .unwrap()
     };
     let a = draft("parking", "Wir behalten den Stellplatz.", 1);
-    // Another message than a: whichever comes second has no record for its
-    // message, but the first stored it from the same digest, so it is
-    // refused all the same.
+    let same = draft("parking-space", "Wir behalten den Stellplatz.", 1);
     let b = draft("cellar", "Und die Kellerbox geben wir zurueck.", 2);
-    // Both wait for the lock this test holds, then go one after the other.
+    // All wait for the lock this test holds, then go one after the other.
     let held = JournalLock::acquire(&w.data).unwrap();
     let outcomes: Vec<Result<NoteOutcome, SessionError>> = std::thread::scope(|s| {
-        let hs: Vec<_> = [a, b]
+        let hs: Vec<_> = [a, same, b]
             .into_iter()
             .map(|d| {
                 let cfg = w.cfg();
@@ -2377,18 +2375,17 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .iter()
         .filter_map(|o| o.as_ref().err().map(|e| e.to_string()))
         .collect();
-    assert_eq!((ok.len(), refused.len()), (1, 1), "{refused:?}");
-    assert!(
-        refused[0].contains("noted from the same digest")
-            && refused[0].contains("read session_digest again")
-            && refused[0].contains("noted already"),
-        "{refused:?}"
-    );
-    // Stored once: one block, one record, the queue at the stamp.
+    assert_eq!((ok.len(), refused.len()), (2, 1), "{refused:?}");
+    assert!(refused[0].contains("it has a record"), "{refused:?}");
+    // Each message stored once, the queue at the stamp.
     let blocks = note_file(&w, "s-race");
-    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks.len(), 2);
     assert_eq!(blocks[0].to_position, Some(2));
-    assert_eq!(w.records().len(), 1);
+    let at: Vec<usize> = w.records().iter().map(|r| r.position).collect();
+    assert!(
+        at.len() == 2 && at.contains(&1) && at.contains(&2),
+        "{at:?}"
+    );
     let e = queue_view(&w.data).unwrap().find("s-race").unwrap().clone();
     let (bound, _) = parse_stamp(&stamp).unwrap();
     assert_eq!((e.read_bytes, e.read_position), (Some(bound), Some(2)));
@@ -2411,14 +2408,62 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .note(json!({"session": "s-race", "stamp": newer, "nothing": true}))
         .unwrap();
     assert!(out.written.is_empty() && out.warnings[0].contains("noted already"));
-    assert_eq!(note_file(&w, "s-race").len(), 2);
+    assert_eq!(note_file(&w, "s-race").len(), 3);
+}
+
+/// A chat that has ended keeps its digest: what a note of `nothing` missed
+/// is added from that digest, message by message; sent again it changes
+/// nothing.
+#[test]
+fn a_missed_statement_is_added_from_the_same_digest() {
+    let w = World::new();
+    let p = w.transcript(
+        "s-end",
+        &[
+            typed("Ich bin 172 cm gross.", &day(18, 9)),
+            typed("Wir behalten den Stellplatz.", &day(18, 10)),
+        ],
+    );
+    w.mark("s-end", &p);
+    let stamp = w.stamp("s-end");
+    w.note(json!({"session": "s-end", "stamp": stamp, "nothing": true}))
+        .unwrap();
+    let add = |topic: &str, quote: &str, position: usize, by: By| {
+        w.note_by(
+            json!({"session": "s-end", "stamp": stamp, "resolutions": [
+                {"area": "general", "kind": "fact", "topic": topic, "text": "Said in passing.", "quote": quote, "position": position}],
+                "log": [{"area": "general", "done": format!("Added {topic}.")}]}),
+            by,
+        )
+    };
+    let height = |topic: &str, by: By| add(topic, "Ich bin 172 cm gross.", 1, by);
+    let e = height("height", By::Unattended).unwrap_err().to_string();
+    assert!(e.contains("message 1 was noted before"), "{e}");
+    assert!(w.records().is_empty());
+    assert_eq!(height("height", By::Full).unwrap().changes.len(), 1);
+    let once = w.records();
+    assert_eq!(height("height", By::Full).unwrap().changes.len(), 0);
+    assert_eq!(w.records(), once);
+    let e = height("body-size", By::Full).unwrap_err().to_string();
+    assert!(e.contains("it has a record"), "{e}");
+    add("parking", "Wir behalten den Stellplatz.", 2, By::Full).unwrap();
+    assert_eq!(w.records().len(), 2);
+    let adds: Vec<Vec<usize>> = note_file(&w, "s-end")
+        .into_iter()
+        .map(|b| b.adds_earlier)
+        .collect();
+    assert_eq!(adds, [vec![], vec![1], vec![2]]);
+    let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/general.md")).unwrap();
+    for line in ["Added height.", "Added parking."] {
+        assert_eq!(log.matches(line).count(), 1, "{log}");
+    }
 }
 
 /// A decision an earlier note missed: in the full profile a normal note
-/// adds its record, also with no new typed message since (from a later
-/// digest; one from the same digest is refused), and leaves every other
-/// record, mark and log line alone; a message that has a record is refused,
-/// and the unattended profile keeps the refusal.
+/// adds its record, also with no new typed message since and from the same
+/// digest, and leaves every other record, mark and log line alone; a
+/// message that has a record is refused, and the unattended profile keeps
+/// the refusal.
 #[test]
 fn a_note_adds_a_missed_decision_of_an_earlier_message() {
     let w = World::new();
@@ -2454,19 +2499,6 @@ fn a_note_adds_a_missed_decision_of_an_earlier_message() {
         std::fs::read_to_string(w.data.join(format!("_europenny/sessions/logs/{area}.md"))).unwrap()
     };
     let auto_before = log("auto");
-    // From the digest the first note came from, an addition is refused: that
-    // digest's note was stored, and the two would record one decision twice.
-    let e = w
-        .note(json!({"session": "s-miss", "stamp": stamp, "resolutions": [
-            {"area": "wohnen", "kind": "decision", "topic": "cellar", "text": "Returns the cellar box.", "quote": "Die Kellerbox geben wir zum Monatsende zurueck.", "position": 2}]}))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("message 2 was noted from the same digest")
-            && e.contains("read session_digest again"),
-        "{e}"
-    );
-    assert_eq!(note_file(&w, "s-miss").len(), 1);
     // The session goes on without a typed message (an answer of the
     // assistant): a later digest has a newer stamp.
     append(&p, &(reply("Notiert.", &day(18, 12), None) + "\n"));

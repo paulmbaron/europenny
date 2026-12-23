@@ -417,7 +417,11 @@ impl TypedMessage {
         if whole.chars().count() <= WHOLE_MESSAGE_CHARS {
             // Whole, or whole but for the questions it closes with: a
             // question states nothing, and it is kept as the sentence after.
-            let statement = statement_of(&whole);
+            let own = self.segments.iter().filter_map(|s| match s {
+                Segment::Own(t) => Some(t.as_str()),
+                _ => None,
+            });
+            let statement = statement_of(&own.collect::<Vec<_>>().join(" "));
             if let Some((head, question)) = &statement
                 && *head == q
             {
@@ -539,13 +543,33 @@ fn is_question(q: &str) -> bool {
         .ends_with(['?', '\u{ff1f}'])
 }
 
-/// A text (whitespace collapsed) that closes with one or more questions
-/// after at least one sentence that is none: the sentences before them and
-/// the questions. `None` otherwise. A pure decision on the string.
+/// A text that closes with one or more questions after something that is
+/// none: what stands before them and the questions, whitespace collapsed.
+/// The first of them may be set off within its sentence ("yes to all - what
+/// makes it live?", see [`crate::closing`]). `None` otherwise. A pure
+/// decision on the string.
 fn statement_of(text: &str) -> Option<(String, String)> {
-    let ps = sentences(text);
+    let ps = sentences(&collapse(text));
     let k = ps.len() - ps.iter().rev().take_while(|p| is_question(p)).count();
-    (k > 0 && k < ps.len()).then(|| (ps[..k].join(" "), ps[k..].join(" ")))
+    let first: Vec<&str> = ps.get(k)?.split(' ').collect();
+    // The words a line break stands before, counted over the whole text.
+    let mut broken = std::collections::BTreeSet::new();
+    let mut n = 0;
+    for line in text.lines() {
+        broken.insert(n);
+        n += line.split_whitespace().count();
+    }
+    let before: usize = ps[..k].iter().map(|p| p.split(' ').count()).sum();
+    let mut head = ps[..k].join(" ");
+    let mut question = ps[k..].join(" ");
+    let cut = crate::closing::closing_question(&first, |i| broken.contains(&(before + i)));
+    if let Some((end, at)) = cut {
+        let said = first[..end].join(" ");
+        head = format!("{head} {}", said.trim_end_matches([',', ':']));
+        let rest = std::iter::once(first[at..].join(" ")).chain(ps[k + 1..].iter().cloned());
+        question = rest.collect::<Vec<_>>().join(" ");
+    }
+    (!head.is_empty()).then(|| (head.trim_start().to_string(), question))
 }
 
 /// One own segment, whitespace collapsed, cut into sentences.
@@ -3329,6 +3353,51 @@ pub(crate) mod tests {
         assert_eq!(m.check_quote(real), QuoteCheck::Question);
         assert_eq!(statement_of("ja? nein?"), None);
         assert_eq!(statement_of("ja. nein."), None);
+        // A closing question within the sentence: a dash, a line break, and
+        // after an earlier sentence, whose reversal is not left out.
+        for (text, statement, question) in [
+            (
+                "yes to all - what makes it live from the X?",
+                "yes to all",
+                "what makes it live from the X?",
+            ),
+            (
+                "ja, so machen\nwann ist es live?",
+                "ja, so machen",
+                "wann ist es live?",
+            ),
+            (
+                "We cancel. no, we keep it, what does it cost? And when?",
+                "We cancel. no, we keep it",
+                "what does it cost? And when?",
+            ),
+        ] {
+            let after = question.to_string();
+            let asked = QuoteCheck::Sentences {
+                before: String::new(),
+                after,
+                asks: true,
+            };
+            assert_eq!(msg(text).check_quote(statement), asked);
+            assert_eq!(msg(text).check_quote(text), QuoteCheck::Question);
+            let message = statement.to_string();
+            let part = &statement[..3];
+            assert_eq!(
+                msg(text).check_quote(part),
+                QuoteCheck::QuoteWhole { message }
+            );
+        }
+        // One question stays one: no part of it can be quoted.
+        for (text, part) in [
+            ("should we cancel, yes or no?", "should we cancel"),
+            ("keep the car - or not?", "keep the car"),
+            ("ja so machen wann ist es live?", "ja so machen"),
+        ] {
+            assert!(matches!(
+                msg(text).check_quote(part),
+                QuoteCheck::QuoteWhole { message } if message == text
+            ));
+        }
         // In a long message, each lowercase sentence stands alone.
         let filler = "wir haben lange ueber die wohnung, den keller, den garten und die nachbarn im zweiten stock gesprochen, und ueber das treppenhaus. ".repeat(2);
         let long = msg(&format!(

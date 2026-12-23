@@ -20,6 +20,7 @@
 mod agents;
 mod archive;
 mod client;
+mod closing;
 mod commands;
 mod digest;
 mod disk;

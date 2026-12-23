@@ -6,18 +6,19 @@ use crate::project::{all_areas, read_projects};
 
 /// The guide without the area list.
 pub const SESSION_GUIDE: &str = "How to note a chat session
-1. session_queue: unread sessions, newest first; take them in order.
-2. session_digest shows one from the end (page 2 goes back). Keep its stamp.
-3. One session_note per session with the stamp. It covers messages after those noted, up to the stamp; do not repeat their records, but (attended) add one for an earlier message that has none, or settles to one. nothing: true says the messages it covers hold nothing durable. reread: true (attended) replaces the session's whole note; not for adding.
-Typed messages: archived by default.
+1. session_queue: unread sessions; take them in order.
+2. session_digest shows one from the end. Keep its stamp.
+3. One session_note per session with the stamp. It covers messages after those noted, up to the stamp; do not repeat their records, but (attended) add one for an earlier message that has none, or settles to one. reread: true (attended) replaces the session's whole note; not for adding.
 
-A note (TOML for europenny session note -; the tools' fields):
+Worth a record: only what would change how a later chat, that knows nothing of this one, advises or acts: a choice between options, a preference, a limit, something settled. A lasting fact about the person too, even said in passing (height, size, allergy, family, what they own): kind fact, with the word a later chat would search for (\"height\") in topic and text. Not an instruction for the work at hand, a go-ahead for one step, an order or message sent: what was done goes into the log line or nowhere. When in doubt, no record: nothing: true is the normal result of most chats.
+
+A note (TOML; the tool has the same fields):
 session = \"<id>\"
 stamp = \"<stamp from the digest>\"
 [[resolutions]]
 area = \"auto\"
-kind = \"decision\"   # decision, fact or answer
-topic = \"lease-end\" # kebab-case, stable per matter
+kind = \"decision\" # decision, fact or answer
+topic = \"lease-end\" # kebab-case, stable
 text = \"Returns the car when the lease ends.\"
 quote = \"Wir geben das Auto am Ende zurueck.\"
 position = 4
@@ -31,13 +32,13 @@ text summarises the person's quote, never the assistant's words. open carries no
 Quotes:
 - whole sentences of the typed message at position, copied exactly;
 - a message up to 200 characters is quoted whole, a closing question aside;
-- a question is no decision: never quoted; a quote before one is proposed;
-- never pasted or injected text or the assistant's.
+- never a question; a quote before one is proposed;
+- never pasted or injected text.
 
-A proposal for the person: a fact against a document value, a short answer with nothing asked before, a message without time or over 2,000 characters (Codex 1,000), an old format. Only the person answers (decision_confirm).
+The tool decides what is only proposed; only the person answers that (decision_confirm).
 
-Areas: the roles (folders and index roots; a top folder named projects is not one), projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
-Projects: one undertaking across sessions (a move, a renovation, something being built); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). Tell the person in a line. One resembling a project is refused: note into <slug>, or (attended) resend with distinct_from. Unattended runs fill only empty fields. An unwanted one the person sets to done, reason \"not a project\".";
+Areas: the roles, projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
+Projects: one undertaking across sessions (a move, something being built); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). An unwanted one the person sets to done, reason \"not a project\".";
 
 /// The most characters of the whole guide.
 const GUIDE_MAX_CHARS: usize = 3_000;
@@ -76,17 +77,18 @@ mod tests {
         );
         assert!(!SESSION_GUIDE.contains(['\u{2013}', '\u{2014}']));
         for want in [
-            "nothing: true says",
+            "would change how a later chat, that knows nothing of this one",
+            "When in doubt, no record: nothing: true is the normal result",
+            "even said in passing (height,",
+            "the word a later chat would search for (\"height\") in topic and text",
             "never the assistant's words",
             "parked or done project still takes notes",
             "general only for what belongs to no role and no project",
             "no date or priority",
             "came up in an earlier session",
             "A one-off matter goes to its role",
-            "archived by default",
             "add one for an earlier message that has none",
             "replaces the session's whole note; not for adding",
-            "note into <slug>",
             "\"not a project\"",
             "action create",
             "Without evidence nothing is set up",
