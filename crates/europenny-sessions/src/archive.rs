@@ -201,11 +201,14 @@ impl ArchivedMessage {
     /// Take the person's words out, as a read of the transcript does.
     fn take_back(&mut self) {
         self.taken_back = true;
+        self.pastes.clear();
         without_words(&mut self.segments);
     }
 
+    /// Holds words of the person, or what they pasted.
     fn has_words(&self) -> bool {
-        self.segments.iter().any(|s| matches!(s, Segment::Own(_)))
+        let words = |s: &Segment| matches!(s, Segment::Own(_) | Segment::Pasted(_));
+        self.segments.iter().any(words)
     }
 }
 
@@ -242,6 +245,13 @@ pub enum ArchiveLine {
         stretch: usize,
         position: usize,
         at: String,
+    },
+    /// The person went back to the branch of a message that was taken out:
+    /// it is theirs again, with its words, in place of its line.
+    Restored {
+        stretch: usize,
+        at: String,
+        message: Box<ArchivedMessage>,
     },
     /// The stretch was read up to `bytes` of the transcript, whose first
     /// `bytes` hash to `hash` (a stamp, `<bytes>:<hash>`).
@@ -352,7 +362,7 @@ impl Archive {
     /// stretch, when `t` goes on from it (`continues`), by their place in the
     /// transcript; in a stretch of an earlier text by their time, unless a
     /// message of that time still says the same. A pure decision.
-    fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
+    pub(crate) fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
         let back: Vec<&TypedMessage> = t.messages.iter().filter(|m| m.taken_back).collect();
         if back.is_empty() {
             return Vec::new();
@@ -380,7 +390,28 @@ impl Archive {
         out
     }
 
-    /// The archive without the words taken back by `t`, which it may not
+    /// The messages of the latest stretch without words that are the
+    /// person's again by `t`, which goes on from it, as they are to be kept.
+    /// A pure decision.
+    fn restored_by(&self, t: &Transcript) -> Vec<ArchivedMessage> {
+        let of = |l: &ArchivedMessage| {
+            let m = t.message(l.position)?;
+            (m.start == l.start && !m.taken_back).then(|| ArchivedMessage {
+                segments: m.segments.clone(),
+                pastes: m.pastes.clone(),
+                cut: m.cut,
+                asked: m.asked.clone(),
+                asked_from: m.asked_from.clone(),
+                taken_back: false,
+                ..l.clone()
+            })
+        };
+        let kept = self.latest().map_or(&[][..], |s| &s.messages);
+        let out = kept.iter().filter(|l| l.taken_back);
+        out.filter_map(of).collect()
+    }
+
+    /// The archive with what `t` took back or restored, which it may not
     /// have taken in yet.
     pub(crate) fn seen_with(&self, t: &Transcript) -> Archive {
         let reach = self.latest().and_then(Stretch::reach);
@@ -388,6 +419,11 @@ impl Archive {
         let mut a = self.clone();
         for (stretch, position) in self.withdrawn_by(t, continues) {
             take_back(&mut a.stretches, stretch, position);
+        }
+        if let (true, Some(n)) = (continues, self.latest().map(|s| s.number)) {
+            for m in self.restored_by(t) {
+                restore(&mut a.stretches, n, m);
+            }
         }
         a
     }
@@ -398,6 +434,16 @@ fn take_back(stretches: &mut [Stretch], stretch: usize, position: usize) -> bool
     let of = stretches.iter_mut().find(|s| s.number == stretch);
     let m = of.and_then(|s| s.messages.iter_mut().find(|m| m.position == position));
     m.map(ArchivedMessage::take_back).is_some()
+}
+
+/// Put a restored message in the place of its line; false when there is none.
+fn restore(stretches: &mut [Stretch], stretch: usize, by: ArchivedMessage) -> bool {
+    let of = stretches.iter_mut().find(|s| s.number == stretch);
+    let m = of.and_then(|s| {
+        let mut all = s.messages.iter_mut();
+        all.find(|m| m.position == by.position && m.start == by.start)
+    });
+    m.map(|m| *m = by).is_some()
 }
 
 /// Read an archive's text. A line that does not parse, a message whose
@@ -510,6 +556,9 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
             ArchiveLine::Withdrawn {
                 stretch, position, ..
             } => skipped += usize::from(!take_back(&mut stretches, stretch, position)),
+            ArchiveLine::Restored {
+                stretch, message, ..
+            } => skipped += usize::from(!restore(&mut stretches, stretch, *message)),
             ArchiveLine::Read {
                 bytes,
                 hash,
@@ -764,13 +813,22 @@ pub fn plan_append(
     match (restart, latest) {
         (None, Some(s)) => {
             lines.extend(back);
+            let restored = archive.map_or(Vec::new(), |a| a.restored_by(t));
             let last = s.messages.last().cloned().map(|mut l| {
+                if let Some(r) = restored.last().filter(|r| r.position == l.position) {
+                    return r.clone();
+                }
                 let taken = |m: &TypedMessage| m.taken_back && m.position == l.position;
                 if t.messages.iter().any(taken) {
                     l.take_back();
                 }
                 l
             });
+            lines.extend(restored.into_iter().map(|m| ArchiveLine::Restored {
+                stretch: s.number,
+                at: now.to_string(),
+                message: Box::new(m),
+            }));
             for m in &t.messages {
                 match &last {
                     Some(l) if m.position < l.position => {}
@@ -1120,6 +1178,7 @@ fn read_for_archive(
         && s.stats.taken_back == 0
         && let Some((last, earlier)) = s.messages.split_last()
         && last.end <= n
+        && !last.taken_back
         && (last.asked.is_none() || last.asked_from.is_some() || follows(last, earlier))
     {
         let resume = Resume {
@@ -1733,11 +1792,14 @@ impl ChatMessage {
         paths.chain(pages)
     }
 
-    /// Leave out the person's words, and what they name in them.
+    /// Leave out the person's words, what they name in them and what they
+    /// pasted.
     pub(crate) fn take_back(&mut self) {
         self.text.clear();
         self.folded.clear();
         self.given.clear();
+        self.pasted = 0;
+        self.pastes = Arc::default();
     }
 
     /// The message with what its turn touched; relative paths the person

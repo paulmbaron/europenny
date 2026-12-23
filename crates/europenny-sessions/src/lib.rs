@@ -137,3 +137,5 @@ mod client_tests;
 mod recent_tests;
 #[cfg(test)]
 mod replace_tests;
+#[cfg(test)]
+mod rewind_tests;

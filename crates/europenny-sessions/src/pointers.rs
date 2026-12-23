@@ -1,10 +1,11 @@
-//! What earlier chats worked on and what was pasted into them, for archives
-//! from before it was kept.
+//! What earlier chats worked on, what was pasted into them and what the
+//! person took back in them, for archives from before it was kept.
 //!
 //! Such an archive has only the files the client's file tools wrote, or of a
 //! paste only the length. The sweep reads each such transcript once more,
 //! newest chat first, exactly as far as it is archived and only when it
-//! still hashes the same, and appends what the turns lack to a `read` line.
+//! still hashes the same, and appends what the turns lack to a `read` line,
+//! and a `withdrawn` line per message taken back.
 //! The messages, their positions, the points read and the stamps stay as
 //! they are, no stretch starts, and a chat whose transcript is gone keeps
 //! what it has.
@@ -26,6 +27,7 @@ use crate::archive::{
     ArchiveLine, ArchivedMessage, RAW_FOLDER, Stretch, archive_path, archiving, by_newer,
     known_hash, latest_by_newer, read_archive_print, write_lines,
 };
+use crate::client::Client;
 use crate::error::SessionError;
 use crate::kinds::Page;
 use crate::names::transcript_path_problem;
@@ -36,8 +38,9 @@ use crate::transcript::{
 };
 
 /// The version of what the archive keeps of a turn beside its words: 1 what
-/// it worked on, 2 also what was pasted.
-pub(crate) const POINTER_VERSION: u32 = 2;
+/// it worked on, 2 also what was pasted, 3 what a rewind of a Claude Code
+/// chat took back.
+pub(crate) const POINTER_VERSION: u32 = 3;
 
 /// What one archived turn worked on.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,9 +124,8 @@ pub(crate) fn at_hand(e: &QueueEntry) -> bool {
 /// The most bytes of a `read` line without pointers.
 const LAST_LINE: u64 = 8 * 1024;
 
-/// True when the archive's last line says that the chat was read for all
-/// this version keeps of it. Reads the end of the file only.
-fn marked(data: &Path, session: &str) -> bool {
+/// The end of an archive's file; empty when it cannot be read.
+fn end_of(data: &Path, session: &str) -> Vec<u8> {
     let end = || -> std::io::Result<Vec<u8>> {
         let mut f = std::fs::File::open(archive_path(data, session))?;
         let len = f.metadata()?.len();
@@ -132,12 +134,43 @@ fn marked(data: &Path, session: &str) -> bool {
         f.take(LAST_LINE).read_to_end(&mut v)?;
         Ok(v)
     };
-    let end = end().unwrap_or_default();
+    end().unwrap_or_default()
+}
+
+/// True when the archive's last line says that the chat was read for all
+/// this version keeps of it. Reads the end of the file only.
+fn marked(data: &Path, session: &str) -> bool {
+    let end = end_of(data, session);
     let line = end.trim_ascii_end().rsplit(|b| *b == b'\n').next();
     matches!(
         line.map(serde_json::from_slice::<ArchiveLine>),
         Some(Ok(ArchiveLine::Read { work: Some(w), .. })) if w >= POINTER_VERSION
     )
+}
+
+/// How many earlier chats wait to be read again for what a rewind took back
+/// in them: until then such words are still found. Codex chats need no second
+/// read for it. A chat only a digest took in has no mark that says which
+/// version did: it is not counted, and the next sweep reads it. Reads the end of each archive only.
+pub(crate) fn waiting(data: &Path, cfg: &SessionsConfig, entries: &[QueueEntry]) -> usize {
+    let older = |session: &str| {
+        let end = end_of(data, session);
+        let lines = end.split(|b| *b == b'\n').filter_map(|l| {
+            match serde_json::from_slice::<ArchiveLine>(l) {
+                Ok(ArchiveLine::Read { work, .. }) => work,
+                _ => None,
+            }
+        });
+        lines.max().is_some_and(|w| w < POINTER_VERSION)
+    };
+    let waits = |e: &&QueueEntry| {
+        Client::of(&e.transcript) == Client::ClaudeCode
+            && archiving(cfg, e)
+            && may_reread(e)
+            && older(&e.session_id)
+            && at_hand(e)
+    };
+    entries.iter().filter(waits).count()
 }
 
 /// What the turns of `t` worked on beyond what the archived `messages` say:
@@ -182,9 +215,10 @@ fn gained(messages: &[ArchivedMessage], t: &Transcript) -> Vec<TurnPointers> {
 }
 
 /// True when the archive has all a second read could give: its work was read
-/// already, and no paste is known by its length only.
-fn complete(s: &Stretch) -> bool {
-    s.work.is_some()
+/// already, no paste is known by its length only, and its rewinds are known
+/// (of a Codex chat they always were).
+fn complete(s: &Stretch, client: Client) -> bool {
+    s.work.is_some_and(|w| w >= 3 || client == Client::Codex)
         && s.messages.iter().all(|m| {
             let pasted = |x: &&Segment| matches!(x, Segment::Pasted(_));
             m.pastes.len() == m.segments.iter().filter(pasted).count()
@@ -208,10 +242,14 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
         return Ok(None);
     };
     let again = || read_transcript_file_at(&path, n, Some(session), &[]);
-    let (pointers, read) = match (!complete(s)).then(again) {
+    let mut back = Vec::new();
+    let (pointers, read) = match (!complete(s, Client::of(&e.transcript))).then(again) {
         // Only the mark is missing: the transcript is not needed.
         None => (Vec::new(), before.as_ref().map_or(0, |(_, p)| p.0)),
         Some(Ok(mut t)) if known_hash(&t, n) == Some(h) => {
+            back = before
+                .as_ref()
+                .map_or(back, |(a, _)| a.withdrawn_by(&t, true));
             let agents = add_agents(&mut t, &path, session, None, AGENT_BYTES, None);
             (gained(&s.messages, &t), n + agents)
         }
@@ -233,6 +271,14 @@ fn reread_one(data: &Path, session: &str, now: &str) -> Result<Option<u64>, Sess
     if !pointers.is_empty() {
         lines.insert(0, line(None, pointers));
     }
+    let back = back
+        .into_iter()
+        .map(|(stretch, position)| ArchiveLine::Withdrawn {
+            stretch,
+            position,
+            at: now.to_string(),
+        });
+    lines.splice(0..0, back);
     let lock = JournalLock::acquire(data)?;
     let q = read_queue(data)?;
     let now_print = read_archive_print(data, session)?;
