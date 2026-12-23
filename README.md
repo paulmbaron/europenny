@@ -11,7 +11,7 @@
 
 Meet Penny, the quiet executive assistant behind your AI agents. She takes notes while you talk: the idea you dropped in passing, what you decided on Tuesday, where you saved that file, what the letter said. Tell Claude Code something, and a Codex chat you already have open can look it up moments later.
 
-Penny does not give advice. She makes sure that whoever does has read the file.
+Penny doesn't give advice. She brings the paperwork.
 
 [Install](#install) · [Try it on invented data](docs/DEMO.md) · [How it works](#under-the-hood)
 
@@ -24,8 +24,6 @@ Today you ask Codex whether you can afford a new apartment. You will not think o
 Penny has. She keeps a small index of what you showed your assistants: what each paper says, which part of your life it belongs to, and what you said about it. So Codex can look up the letter, compare the rent with your bank export if you added one, and pick up the conversation from three weeks ago.
 
 Even if you never mentioned the letter.
-
-She also checks. In one test run, plain file search had the bank exports too, but believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. ([The whole test](docs/EVAL.md), including where file search did better.)
 
 ## A month with Theo
 
@@ -45,13 +43,23 @@ She also checks. In one test run, plain file search had the bank exports too, bu
 
 > **Theo:** the bigger studio next door is free. should I take it??
 >
-> **Claude:** What would you use it for? You don't want more than 8 people, and you only teach on Saturdays. A second course on Wednesdays fits the room you have. If you do want it, your current lease has three months' notice, so you might pay for both for a while.
+> **Claude:** You already tried twelve people, remember? You spent the whole time running around. Could you fit a second group in on Saturday afternoons instead? Also, your current lease has three months' notice. You might end up paying for both studios.
 >
 > **Theo:** oh. forgot about the notice
 
 Penny had not.
 
 <sub>Theo is invented, and so are his chats. His lease was filed earlier. Codex chats are noted by a later chat or a nightly run, here in the night after Wednesday.</sub>
+
+## Didn't I already pay that?
+
+Three weeks ago you told Claude you would pay the kiln repair on Friday. Today you ask Codex whether that is done.
+
+A memory that only stores what was said finds the sentence and has nothing to check it against. Penny returns it as your words, with the date you said them. Codex can then look for the payment in your last bank export, and she says on which day that export ends. So the answer can be: "You planned to. I find no payment to the repair shop in the bank data, which ends on the 20th."
+
+What you meant to do, what you decided, and what the bank says happened are three different things. In [one small test](docs/EVAL.md), plain file search had the bank exports too, but believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. (In another test, file search caught a missing payment just as well.)
+
+Remembering what you said is useful. Knowing how much of it you can rely on is more useful.
 
 ## What Penny keeps
 
@@ -70,10 +78,10 @@ Most assistants have a memory of their own by now, and none of them knows what y
 |---|---|---|---|
 | Look up papers, decisions, projects, deadlines, earlier work | yes | yes | yes |
 | File papers, check them, import bank data | yes | yes | yes |
-| Its chats and the files they worked on are remembered by themselves | yes | yes, chats on this computer | not yet |
-| Its decisions are recorded with your own words as proof | yes, in the same chat | yes, by a later chat in either client | not yet |
-| What you say there reaches the other assistants | at once, when the chat notes it | your words are copied when a later chat starts; decisions follow once a later chat or the nightly run notes them | not yet |
+| Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, a little later | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
+
+"A little later" means: what you typed in Codex is copied when a later chat starts. Your decisions follow when a chat reads the new ones, because you ask it to or in the nightly run.
 
 Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
@@ -137,6 +145,27 @@ flowchart LR
   M -- "brief, search, cards" --> S
 ```
 
+### Not another second brain
+
+A second brain collects what you know. europenny keeps track of where you stand: your contracts, your decisions, your projects, and what has actually happened.
+
+The good ideas in that field are worth reading. In Andrej Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) a model writes and maintains a wiki from your sources and checks it for contradictions. Nate B. Jones's [Open Brain](https://github.com/NateBJones-Projects/OB1) is a database of your thoughts with vector search that any assistant can reach over MCP. If you want to build up knowledge on a subject, start there.
+
+| | A typical second brain | europenny |
+|---|---|---|
+| Is about | whatever you collect, often topics and ideas | one person's life |
+| You ask | "What do I know about this?" | "What does this mean for me?" |
+| An entry is | a note, a page, a thought | a decision, a fact or a booking, with its source and date |
+| Who checks it | a model, against your sources and the other notes, or nobody | fixed rules, against your typed words, your other papers and your bank export |
+
+The rules here come from experience. The maintainer tried many second brains and built a knowledge system for coding agents at work before this one. What carried over:
+
+- **Upkeep is the hard part, not search.** Such systems die when adding something costs more than it gives back. So here you add a sentence or a photo, and the assistant does the filing. What stays with you is a bank export now and then, and a yes or no to what was filed.
+- **The model proposes, rules check.** Asked for a confidence score, a model will give you one. Here it has to name the source instead: a paper, your own words, or an estimate. Fixed rules rank the three.
+- **Replace, don't fade.** If unused entries fade, so does the contract nobody has asked about for years, although it may still apply. Here age alone never lowers a result; being replaced does.
+- **Remind the model to look.** If it has to think of searching, it often won't. So a Claude Code chat starts with a brief that says what is on file. How reliably that works is not measured yet.
+- **Show the contradiction.** Merged into one smooth paragraph, it is gone, and so is your chance to settle it.
+
 ### Three layers of memory
 
 Context is expensive, and a tool that has to be called is sometimes not called. So a little is there from the start, and the rest is one question away.
@@ -147,9 +176,17 @@ Context is expensive, and a tool that has to be called is sometimes not called. 
 | <img src="docs/img/layer-record.svg" width="48" alt=""> | **2. The record** | Decisions, facts, projects, deadlines, bookings, each with its source | On request, as a short card for one matter instead of a pile of documents |
 | <img src="docs/img/layer-files.svg" width="48" alt=""> | **3. The files** | What your other files say, what earlier chats worked on, your own typed words | On request, when the record is not enough. The original is always one step further |
 
-One search runs over layers 2 and 3, ranked by plain keywords, without embeddings. The assistant brings the synonyms and the second language, up to four wordings per call ([why](docs/DECISIONS.md#keyword-search-with-in-house-ranking-no-embedding-index)).
+One search runs over layers 2 and 3.
 
 The point of the cards is to read less. Whether that saves tokens depends: on a small invented record it took about a third fewer, on a real one about as many as reading the files. What it did there was find a document that file search missed, and avoid a wrong answer that file search gave ([docs/EVAL.md](docs/EVAL.md)). A card is written by a session that has read the file, one file or folder at a time, so a large folder fills up over several runs. europenny says how much is covered.
+
+### Why no semantic search?
+
+Because the one asking is already a language model. It knows that moving house, relocation and *Umzug* are the same thing, so it can ask for all three in one call, and europenny ranks the matches by plain keywords.
+
+That leaves no embedding model to run, no vector database and no API calls. There is one Rust binary and your files, and something can be found as soon as it is recorded. The ranking has no randomness: the same words on the same record score the same, so a wrong hit can be traced.
+
+The price: if the assistant does not think of the right word, europenny will not guess it. A match on only some of the words is marked as "nearest", never given as the answer. For a large collection of texts by many authors, embeddings earn their place; for one person's record, nothing has needed them so far ([the decision](docs/DECISIONS.md#keyword-search-with-in-house-ranking-no-embedding-index)).
 
 ### Nightly runs keep it fresh
 
@@ -200,9 +237,14 @@ One person directed coding agents; the code was written by models. Every change 
 
 Known gaps: chats in the cloud are not read. A bill counts as paid when you say so; the bank only hints at it. The page that sums up who you are now is a design ([docs/PERSONA.md](docs/PERSONA.md)); only the brief exists. One bank profile ships (`profiles/de-c24`); a session can write one for another bank's CSV export. Statements as PDF are not offered yet.
 
+### Where it could go next
+
+Planned, not built: a project two people can share, each with their own agents. Both sides would see what was decided, by whom and on what evidence, while everything else stays in each person's own folder.
+
 ### When something else fits better
 
 - **You use one assistant and want no setup:** its built-in memory.
+- **You want to collect knowledge on a subject:** a second brain, such as the two above.
 - **You want to scan and search a large paper archive:** [Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx).
 - **You want an agent that acts for you, sends and books:** europenny does none of that. It can only be such an agent's memory.
 
