@@ -5,7 +5,7 @@ Status: draft, to be confirmed by the maintainer. Once confirmed, only the maint
 This is the document every contribution refers to and every review checks against. `docs/ARCHITECTURE.md` says how the tool is built; this file says what it is for and what it must never become. Where the two disagree, this file wins and the other is corrected.
 
 ## In one sentence
-The memory of a personal assistant for one person's papers and money: it knows who the person is, where every paper is and what it says, so that any AI session starts from there and not from zero.
+The memory of a personal assistant for one person's life, not only their papers and money: it knows who the person is, what they are working on, what they decided, and where every paper is and what it says, so that any AI session starts from there and not from zero.
 
 ## The picture
 A good personal assistant does not start from documents. They start from the person. This person rents a flat, so there is a lease, a rent that leaves the account every month and a utility statement once a year. This person has a job, so there is a contract, a payslip and a tax certificate in February. Everything else hangs off these few simple basics, and whatever cannot be traced back to them does not belong in the tool.
