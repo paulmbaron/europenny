@@ -46,7 +46,7 @@ pub const TELL_FILE: &str = "_europenny/sessions/tell-person";
 pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> String {
     let new = if made { ", created just now" } else { "" };
     let mut s = format!(
-        "europenny is on. It keeps your papers in {}{new}; what waits to be filed goes into its folder {inbox}.",
+        "europenny is on. It keeps what you decide and file in {}{new}; what waits to be filed goes into its folder {inbox}.",
         europenny_facts::one_line(folder)
     );
     if copies {
@@ -805,7 +805,7 @@ mod tests {
         let off = person_line("C:/papers", "inbox", false, false);
         assert_eq!(
             off,
-            "europenny is on. It keeps your papers in C:/papers; what waits to be filed goes into its folder inbox."
+            "europenny is on. It keeps what you decide and file in C:/papers; what waits to be filed goes into its folder inbox."
         );
     }
 

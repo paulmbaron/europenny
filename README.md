@@ -51,7 +51,7 @@ Penny had not. Nobody had mentioned the lease, so Claude had no reason to look f
 
 What you planned, what you decided and what actually happened are three different things. Penny keeps them apart.
 
-<sub>Theo is invented, and so are his chats. His lease and his bank export were added earlier. Codex chats are noted by a later chat or a nightly run. In [one small test](docs/EVAL.md) with the same bank exports, plain file search believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. In another test, file search caught a missing payment just as well.</sub>
+<sub>Theo is invented, and so are his chats. His lease and his bank export were added earlier. In [one small test](docs/EVAL.md) with the same bank exports, plain file search believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. In another test, file search caught a missing payment just as well.</sub>
 
 ## What is in her notes
 
@@ -70,10 +70,10 @@ Most assistants have a memory of their own by now, and none of them knows what y
 |---|---|---|---|
 | Look up papers, decisions, projects, deadlines, earlier work | yes | yes | yes |
 | File papers, check them, import bank data | yes | yes | yes |
-| Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, a little later | not yet |
+| Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, the same way | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
 
-"A little later" means: what you typed in Codex is copied when a later chat starts, unless a copy ran in the last ten minutes. Your decisions follow when a chat reads the new ones, because you ask it to or in the nightly run.
+What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup, in Claude Code when a chat starts or ends, and a later chat or the nightly run notes what matters.
 
 Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
@@ -158,7 +158,7 @@ I've tried more second brains than I'd care to admit. I've also built a knowledg
 - **Upkeep is the hard part, not search.** Such systems die when adding something costs more than it gives back. So you add a sentence or a photo, and the assistant does the filing. What stays with you is a bank export now and then, and a yes or no to what was filed.
 - **The model proposes, rules check.** Asked for a confidence score, a model will give you one. Here it has to name the source instead: a paper, your own words, or an estimate. Fixed rules rank the three.
 - **Replace, don't fade.** Facts never expire just because nobody asked about them. The contract you forgot for years may still apply. A fact gives way to a newer one, not to time.
-- **Remind the model to look.** If it has to think of searching, it often won't. So a Claude Code chat starts with a brief that says what is on file. How reliably that works is not measured yet.
+- **Remind the model to look.** If it has to think of searching, it often won't. So a Claude Code chat starts with a brief that says what is on file. In [a small test](docs/EVAL.md), new chats looked up private matters and agreed details at work by themselves, but not how you like something done.
 - **Show the contradiction.** Merged into one smooth paragraph, it is gone, and so is your chance to settle it.
 
 </details>
@@ -213,7 +213,7 @@ These rules do not catch everything. A quote can be real and still be read wrong
 ### Decisions worth arguing with
 
 - **No model inside.** It cannot read a document itself, and so it cannot verify one either. In return, the same draft gets the same answer from every assistant, and there is no key and no provider.
-- **About forty narrow tools instead of five general ones.** That costs context in every chat. In return, a profile can offer the check without the write.
+- **About forty narrow tools instead of five general ones.** That costs context in clients that load every tool at once. In return, a profile can offer the check without the write.
 - **`MISMATCH` only when the match is unambiguous.** Some real differences come out only as hints. In return, an assistant does not repeat a false alarm as fact.
 
 All of them, with the alternatives and the price: [docs/DECISIONS.md](docs/DECISIONS.md). What others do better: [docs/PRIOR-ART.md](docs/PRIOR-ART.md).
@@ -224,10 +224,11 @@ I directed coding agents; the code was written by models. Every change went thro
 
 ### What is not shown yet
 
+- **That a chat asks by itself when it should.** It does for facts and agreements, in a small test. It did not check how the person likes a mail or meeting notes to look.
 - **That the advice gets better.** More context should help, but one small test did not show it: on two advice questions, file search used more of the record. In a test on finding files, europenny did no better than plain file search and missed the bar set beforehand. What was measured, and how: [docs/EVAL.md](docs/EVAL.md).
 - **That it stays clean over months.** Housekeeping needs a run, in a chat or at night. Nightly runs have been tried a few times on one real record, not over weeks.
 - **That a paper was read correctly.** A fact marked `document` is the assistant's claim about the paper. europenny compares it with other papers and the bank, and a new sheet stays unreviewed until you approve it.
-- **That every quote still stands.** A message you took back by rewinding a Claude Code chat still counts as typed. A fix is planned.
+- **That every quote still stands.** A message you take back does not count. But if you rewind a Claude Code chat and type nothing after it, there is no trace of that, and the message stays.
 - **That the chat formats hold.** Transcripts of Claude Code and Codex are internal to those clients and may change. What cannot be read is reported, never skipped silently.
 
 Known gaps: chats in the cloud are not read. A bill counts as paid when you say so; the bank only hints at it. The page that sums up who you are now is a design ([docs/PERSONA.md](docs/PERSONA.md)); only the brief exists. One bank profile ships (`profiles/de-c24`); a session can write one for another bank's CSV export. Statements as PDF are not offered yet.
