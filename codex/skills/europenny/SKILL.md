@@ -21,6 +21,7 @@ Use the europenny MCP tools. If unavailable, say the record was not checked. Nev
 
 ## Decisions in Codex
 
-- What the person types here is copied into their europenny folder by a later sweep, and a later session notes it with their exact words. This chat does not know its own session id: never call `session_note` for it, and never attribute its messages to another chat. When the person settles something durable, use it here and say that europenny picks it up later.
+- When the person settles something durable, record it in the same turn: `session_digest` with session `current`, then `session_note` with session `current`, its stamp, and their exact words at that position. Read `session_guide` before the first note.
+- If `current` is refused, do what the refusal says and never send another chat's id for this one. What the person types is copied anyway, and a later session notes it: say that it is not recorded yet.
 - Read `decisions` before advising and say when the new decision replaces one on record.
 - When asked to catch up, follow `session_guide`: `session_queue`, then `session_digest` and `session_note` per chat, each with its own stamp and words.

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use europenny_sessions::Caller;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
@@ -79,6 +80,35 @@ impl EuropennyServer {
         name: &str,
         args: Option<&serde_json::Map<String, Value>>,
     ) -> ToolOutput {
+        self.call_from(name, args, None)
+    }
+
+    /// [`EuropennyServer::call_now`] for the chat `caller`, as the client
+    /// names it beside the call: what `session` "current" stands for.
+    /// Before a lookup, what was typed just now in a client without hooks
+    /// is taken in (full profile only).
+    pub fn call_from(
+        &self,
+        name: &str,
+        args: Option<&serde_json::Map<String, Value>>,
+        caller: Option<&Caller>,
+    ) -> ToolOutput {
+        let data = &self.settings.data_dir;
+        let named = match crate::sessions::name_current(data, name, args, caller) {
+            Ok(named) => named,
+            Err(text) => {
+                return ToolOutput {
+                    text,
+                    is_error: true,
+                };
+            }
+        };
+        let args = named.as_ref().or(args);
+        let looks = crate::fresh::is_lookup(name)
+            && self.settings.profile == ToolProfile::Full
+            && self.settings.unusable().is_none()
+            && !europenny_sessions::in_reading_run();
+        let missing = looks.then(|| self.run.fresh.look(data)).flatten();
         let ctx = Ctx {
             settings: &self.settings,
             today: chrono::Local::now().date_naive(),
@@ -86,7 +116,11 @@ impl EuropennyServer {
             cache: &self.cache,
             run: &self.run,
         };
-        call_tool(&ctx, name, args)
+        let mut out = call_tool(&ctx, name, args);
+        if let (Some(note), false) = (missing, out.is_error) {
+            out.text = crate::fresh::say(out.text, &note);
+        }
+        out
     }
 }
 
@@ -186,20 +220,23 @@ impl ServerHandler for EuropennyServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let server = self.clone();
         let name = request.name.to_string();
         let args = request.arguments;
+        let caller = Caller::from_meta(&context.meta.0.0);
         // Files and SQLite are blocking; a panic in a handler must not take
         // the session down, so it runs on the blocking pool and a failure is
         // reported as a tool error.
-        let out = tokio::task::spawn_blocking(move || server.call_now(&name, args.as_ref()))
-            .await
-            .unwrap_or_else(|e| ToolOutput {
-                text: format!("internal error in the tool: {e}"),
-                is_error: true,
-            });
+        let out = tokio::task::spawn_blocking(move || {
+            server.call_from(&name, args.as_ref(), caller.as_ref())
+        })
+        .await
+        .unwrap_or_else(|e| ToolOutput {
+            text: format!("internal error in the tool: {e}"),
+            is_error: true,
+        });
         Ok(to_result(out).into())
     }
 }

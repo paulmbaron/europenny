@@ -60,10 +60,16 @@ Restart Codex. Try a question about a subject already on file:
 ## How your Codex chats are read
 
 - **Found, not configured.** A sweep looks for `sessions` and `archived_sessions` in the Codex home (`CODEX_HOME`, else `~/.codex`). When they are there it remembers the folder and the time. Codex's own files are only ever read.
-- **When.** Codex runs no europenny hook. A sweep runs beside the server when Codex has connected to it with the full profile, unless one ran in the last ten minutes, and with every Claude Code chat if you use the plugin. What you type after that is taken by the next one. `europenny session sweep --data <folder> --report` runs one now.
+- **When.** Codex runs no europenny hook. A sweep runs beside the server when Codex has connected to it with the full profile, unless one ran in the last ten minutes, and with every Claude Code chat if you use the plugin. What you type after that is taken in when any open chat with the full profile, in Codex or Claude Code, next looks something up (at most every ten seconds); that answer already has it, or says that it may be missing. Nothing runs in between. `europenny session sweep --data <folder> --report` runs one now.
 - **From when.** What you typed before europenny first found Codex is not read. To have the past read too, name the folder: `roots = ["C:/Users/you/.codex/sessions"]` under `[sessions]`. Naming roots switches the learning of Claude Code's folders off, so name those as well; they are then read whole too.
 - **Only what you typed can be quoted.** It is taken from what Codex marks as user input. The context an editor adds before your request, the quoted question before an answer, and tagged blocks are not your words. Turns an automation started are left out and counted, and so are turns copied from the chat a fork came from. Threads started by a subagent, by `codex exec` or by another program are not read. A decision quoted from a message of more than 1,000 characters waits for your yes, because Codex does not mark a paste; a shorter paste cannot be told from typing.
-- **What you take back does not count.** When you set a chat back, the words of those turns are no longer shown, found or quoted, also when they were copied before. They stay in the copy on your disk until you delete it with `europenny session forget`. A decision already noted from them stays: say so if it no longer holds.
+- **What you take back does not count.** When you set a chat back, the words of those turns are no longer shown, found or quoted, also when they were copied before. They stay in the copy on your disk until you delete it with `europenny session forget`, which covers every file of the chat, also one it goes on in later. A decision already noted from them stays: say so if it no longer holds.
+
+## How a chat knows itself
+
+Codex names the thread and the turn beside every tool call (`_meta.threadId` and `x-codex-turn-metadata.turn_id`); the model does not write them. europenny uses them only to find the file: session `current` is the one transcript of that thread that holds the turn. The quote is then checked in that file like any other. When no file or more than one fits, when Codex is left out, or when a subagent or `codex exec` runs the thread, the call is refused with the reason, and nothing is guessed. A chat Codex keeps no file of cannot be noted.
+
+Codex sends the thread since [April 2026](https://github.com/openai/codex/pull/18093) (first release 0.123.0). An older Codex cannot note its own chat; the copy and a later session still work. The field is not documented as stable, and [a proposal](https://github.com/openai/codex/pull/31328) to stop sending it to servers you add yourself is open: europenny would then say that the client did not name the chat.
 
 ## What carries over
 
@@ -71,7 +77,7 @@ Restart Codex. Try a question about a subject already on file:
 |---|---|
 | Look up a project, decision, paper, payment or deadline | Yes. Read again when another client is working on the record. |
 | File a letter, index a document, import a statement | Yes, with the full profile. |
-| What you decide in a Codex chat | Copied by the next sweep; a later session in either client notes it with your exact words (`session_queue`, `session_digest`, `session_note`). Not in the same turn: a Codex chat is not told its own session id. |
+| What you decide in a Codex chat | Noted by that chat in the same turn, with your exact words (`session_digest` and `session_note` with session `current`), and seen by every other open chat at its next lookup. What it does not note is copied, and a later session in either client notes it. |
 | Files a chat wrote, by an edit or a command, folders, published pages (`recent_work`) | Yes. Not what its subagents wrote. |
 | A brief when a chat starts | In the server's instructions, as the last sweep stored it (full profile). The names of your areas and active projects go into every Codex chat with it. How much of it the model sees is up to Codex; ask for the overview when in doubt. |
 | Registering at the start, before a compaction and at the end | No hooks: sweeps do it. |

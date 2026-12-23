@@ -74,6 +74,20 @@ impl Client {
         }
     }
 
+    /// What stands in a line of its transcript when the person typed
+    /// something or took it back, as the client writes it; empty for a
+    /// client whose hooks say when to look.
+    pub(crate) fn typed_marks(self) -> &'static [&'static str] {
+        match self {
+            Client::ClaudeCode => &[],
+            Client::Codex => &[
+                r#""type":"UserMessage""#,
+                r#""type":"user_message""#,
+                r#""type":"thread_rolled_back""#,
+            ],
+        }
+    }
+
     /// The client that wrote the transcript at `path`, by its file name
     /// alone; Claude Code when no other client's name fits. A pure decision
     /// on the string, so every read of the file, from the start or from the
@@ -104,12 +118,21 @@ fn file_name(path: &str) -> &str {
 }
 
 /// True for the text form of a UUID in lowercase.
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
         })
+}
+
+/// The thread of a session id: what stands before the `_` of a chat that
+/// was set back ([`codex_session`]), else the id itself. A pure decision.
+pub(crate) fn thread_of(id: &str) -> &str {
+    match id.split_once('_') {
+        Some((thread, rollout)) if is_uuid(thread) && is_uuid(rollout) => thread,
+        _ => id,
+    }
 }
 
 /// The session id in the name of a Codex transcript,

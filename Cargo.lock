@@ -398,6 +398,7 @@ dependencies = [
  "chrono",
  "europenny-facts",
  "europenny-intake",
+ "memchr",
  "rust_decimal",
  "ruzstd",
  "serde",

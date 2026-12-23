@@ -1593,6 +1593,10 @@ pub struct ForgetReport {
     pub queue_marked: bool,
     /// The entry's state afterwards.
     pub state: Option<State>,
+    /// The other chats of its thread (Codex: it was set back and goes on in
+    /// another file, which can hold the same words): forgotten with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<String>,
 }
 
 impl ForgetReport {
@@ -1628,9 +1632,30 @@ impl ForgetReport {
                     .unwrap_or_default()
             ));
         }
+        if !self.with.is_empty() {
+            s.push_str(&format!(
+                "; the same for the other chats of its thread: {}",
+                self.with.join(", ")
+            ));
+        }
         s.push_str("; records already noted stay\n");
         s
     }
+}
+
+/// Mark an entry as forgotten; its state afterwards.
+fn forget_entry(e: &mut QueueEntry, now: &str) -> State {
+    e.forgotten = Some(now.to_string());
+    e.archived = None;
+    e.archived_parser = None;
+    e.archived_position = None;
+    if e.state == State::Archived {
+        e.state = State::Gone;
+        e.reason = Some(
+            "the transcript is gone and the person deleted its archive (session forget)".into(),
+        );
+    }
+    e.state
 }
 
 /// Delete a session's archive at the person's word: remove the file (only
@@ -1691,27 +1716,31 @@ pub fn forget(
         messages,
         queue_marked: entry.is_some(),
         state: None,
+        with: Vec::new(),
     };
     if let Some(e) = entry {
-        e.forgotten = Some(now.to_string());
-        e.archived = None;
-        e.archived_parser = None;
-        e.archived_position = None;
-        if e.state == State::Archived {
-            e.state = State::Gone;
-            e.reason = Some(
-                "the transcript is gone and the person deleted its archive (session forget)".into(),
-            );
+        rep.state = Some(forget_entry(e, now));
+    }
+    let thread = crate::client::thread_of(session);
+    for e in &mut q.entries {
+        if e.session_id != session && crate::client::thread_of(&e.session_id) == thread {
+            forget_entry(e, now);
+            rep.with.push(e.session_id.clone());
         }
-        rep.state = Some(e.state);
     }
     let Some(lock) = lock else {
         return Ok(rep);
     };
     // The mark first: should the removal fail, the session is still never
     // archived or read from its archive again.
-    if rep.queue_marked {
+    if rep.queue_marked || !rep.with.is_empty() {
         store_queue(&lock, &q)?;
+    }
+    for id in &rep.with {
+        let there = std::fs::symlink_metadata(archive_path(data, id));
+        if there.is_ok_and(|m| m.is_file()) {
+            lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(id))?;
+        }
     }
     if rep.archive.is_some() {
         lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(session))?;
@@ -2037,7 +2066,13 @@ pub fn archived_chats_cached(
         if view.closed.iter().any(|(e, _)| e.session_id == id) {
             continue;
         }
-        let boundary = search_boundary(entries.iter().find(|e| e.session_id == id), cfg);
+        // The copy of a set-back chat whose thread was forgotten before
+        // that went for all its files.
+        let entry = entries.iter().find(|e| e.session_id == id);
+        if entry.is_some_and(|e| e.forgotten.is_some()) {
+            continue;
+        }
+        let boundary = search_boundary(entry, cfg);
         let cached = cache
             .files
             .get(&name)
