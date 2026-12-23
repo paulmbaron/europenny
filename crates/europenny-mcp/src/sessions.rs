@@ -275,6 +275,7 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
             let _ = write!(s, "; not covered: {}", gaps.join(", "));
         }
         s.push('\n');
+        s.push_str(&found.elsewhere());
         return Ok(s);
     }
     let mut r = recent_work(&work, &skip, &RecentRequest { since, limit }, DISK);

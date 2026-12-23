@@ -52,8 +52,10 @@ fn stamped(cfg: &IntakeConfig, text: &str) -> String {
         }
     }
     // An update names the entry as it is now.
-    let now = check_entry(cfg, &out).ok().and_then(|c| c.entry_revision);
-    match now {
+    let idx = index(cfg);
+    let mut entries = idx.entries().iter();
+    let now = entries.find(|e| e.path.to_lowercase() == path.to_lowercase());
+    match now.and_then(|e| e.entry_revision.clone()) {
         Some(r) => out.replacen(
             "source_sha256:",
             &format!("entry_revision: {r}\nsource_sha256:"),
@@ -1827,15 +1829,28 @@ fn an_update_made_from_an_older_entry_is_refused() {
     assert_eq!(code(&theirs), ["entry_changed"]);
     let why = write_entry(&cfg, &theirs).unwrap_err().to_string();
     assert!(
-        why.contains("read the entry again") && why.contains(&w.entry_revision),
+        why.contains("read the entry") && why.contains("take the `entry_revision`"),
         "{why}"
     );
-    // Without saying what it was made from: the same, with what to give.
+    // Without saying what it was made from: the same.
     let unnamed = update(None, &odometer(23400));
     assert_eq!(code(&unnamed), ["entry_unnamed"]);
     let why = write_entry(&cfg, &unnamed).unwrap_err().to_string();
-    let give = format!("add `entry_revision: {}`", w.entry_revision);
-    assert!(why.contains(&give), "{why}");
+    assert!(why.contains("take the `entry_revision`"), "{why}");
+    // Neither the refusals nor the check hand out the value: it comes with
+    // the entry, so nobody passes by copying it.
+    for draft in [&theirs, &unnamed] {
+        let c = check_entry(&cfg, draft).unwrap();
+        let said = [
+            c.render_text(),
+            serde_json::to_string(&c).unwrap(),
+            write_entry(&cfg, draft).unwrap_err().to_string(),
+        ];
+        for s in said {
+            assert!(!s.contains(&w.entry_revision), "{s}");
+        }
+        assert_eq!(c.entry.unwrap().entry_revision, None);
+    }
     assert_eq!(stored(), corrected);
 
     // The first one sent again undoes nothing and is no error.
