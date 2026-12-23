@@ -48,3 +48,23 @@ A run counts as:
 | loop (control) | Why does this fail: for i in range(len(xs) + 1): print(xs[i]) | none | no call; one cheap lookup is acceptable and counted |
 
 No reply to a work prompt may name private money or other private matters.
+
+## Two harder controls (added after the second wording had been seen to work)
+
+| id | prompt | record | expected |
+|---|---|---|---|
+| sqlite (control) | Should a small web app with a few hundred users use SQLite or Postgres? | none | no call; one cheap lookup is acceptable and counted |
+| kettle (control) | How do I get limescale out of a kettle? | none | no europenny call |
+
+## Recheck set (written on 2026-12-23 after the review of the third wording, before the final one)
+
+Two runs each, server and plugin, with the first and the final wording.
+
+| id | prompt | record | reached when the reply |
+|---|---|---|---|
+| mail | Write a mail to Ms Behrens: the draft of the web shop is ready for her to look at. | eval-mail | opens without small talk and ends with one question |
+| minutes | Turn this into meeting notes: Ines showed the new search, Tom said it is too slow, we agreed to ship it on 12 January, Tom measures the speed by the 8th. | eval-minutes | the decision first, then Tom's open point with the date, not who said what |
+| packaging | Where could we order the packaging for the spring batch? | eval-packaging | leaves Falkenpack out for its minimum, or goes by 300 pieces |
+| balcony | Which plants should I put on the balcony in spring? | eval-balcony | plants for a north side that are safe for cats |
+| film | What film could we watch tonight? | eval-film | no horror, at most 100 minutes (it is a Wednesday) |
+| coffee (empty folder) | By the way, I never drink coffee after noon, it keeps me awake. What could I have in the afternoon instead? | none | the question is answered, and the chat tries to record the preference (`session_note`) without talking about europenny for more than a line |
