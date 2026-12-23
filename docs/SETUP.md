@@ -29,6 +29,16 @@ macOS and Linux: if the script prints an `export PATH=...` line, add it to your 
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
 ```
 
+**3. A pointer in your instructions.** Claude Code reads `~/.claude/CLAUDE.md` at the start of every chat. The plugin works without a word there, but instructions of yours that send chats to other notes would win over it. Ask a chat to add this block, or paste it yourself:
+
+```markdown
+<!-- europenny -->
+My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+<!-- /europenny -->
+```
+
+An assistant that sets europenny up shows the block and adds it only on a yes, at the end of the file, once: a block between these two marks is replaced, not repeated. It also names the lines already there that send chats to older notes for the same things, and changes none of them unasked. europenny itself never touches this file.
+
 Then just start a chat and drop a paper in.
 
 If you prefer, paste `https://github.com/pmb0ss/europenny` into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
@@ -125,7 +135,7 @@ claude plugin marketplace remove europenny
 
 On the route without the plugin, remove the europenny entries from the hooks in `~/.claude/settings.json` and run `claude mcp remove --scope user europenny`.
 
-Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
+Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
 
 ## Without the plugin
 Register the server for every project:

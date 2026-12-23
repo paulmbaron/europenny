@@ -41,6 +41,14 @@ If the record looks empty, compare the configured paths before filing anything. 
 
 ## Teach Codex when to look
 
+Codex runs no europenny hook, so a pointer in your own instructions matters more here than in Claude Code. Codex reads `AGENTS.md` in its home folder (normally `~/.codex/AGENTS.md`) in every project. Add this block at the end, or ask Codex to; the rules for an assistant that does it are in step 3 of [SETUP.md](SETUP.md):
+
+```markdown
+<!-- europenny -->
+My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+<!-- /europenny -->
+```
+
 The optional [europenny skill](../codex/skills/europenny/SKILL.md) helps Codex find the relevant project, tell a proposal from a decision and check how current the evidence is. The server works without it. Copy the folder `codex/skills/europenny` of this repository into your Codex home under `skills/` (normally `~/.codex/skills/europenny/SKILL.md`), or ask Codex:
 
 > Use $skill-installer to install https://github.com/pmb0ss/europenny/tree/main/codex/skills/europenny
@@ -75,6 +83,6 @@ The format of Codex's files is internal to it. europenny reads the two shapes fo
 
 ## Disconnect
 
-Run `codex mcp remove europenny`, and remove the skill's folder from your Codex home if you installed it. Restart Codex. As long as europenny runs for another client, Codex chats are still read: set `leave_out` as above to stop that. The folder with your papers stays; `europenny session forget <session> --data <folder>` deletes the copy of one chat.
+Run `codex mcp remove europenny`, and remove the skill's folder and the block in `AGENTS.md` from your Codex home if you added them. Restart Codex. As long as europenny runs for another client, Codex chats are still read: set `leave_out` as above to stop that. The folder with your papers stays; `europenny session forget <session> --data <folder>` deletes the copy of one chat.
 
 See the [Codex MCP guide](https://developers.openai.com/codex/mcp/) and [skills guide](https://developers.openai.com/codex/skills/) for client configuration.

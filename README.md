@@ -72,7 +72,7 @@ irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
 ```
 
-For Codex, follow `docs/CODEX.md` instead of step 2. For another MCP client, register `europenny mcp serve --data <folder>` as a local server.
+For Codex, follow `docs/CODEX.md` instead of step 2. For another MCP client, register `europenny mcp serve --data <folder>` as a local server, and put the block from step 3 of `docs/SETUP.md` into the instructions file it reads.
 
 Then just start a chat and drop a paper in. On macOS and Linux the script may print a PATH line to add to your shell profile first.
 
