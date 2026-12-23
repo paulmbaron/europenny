@@ -39,6 +39,7 @@ mod queue;
 mod recent;
 mod record;
 mod setup;
+mod strand;
 mod transcript;
 mod update;
 
@@ -68,9 +69,9 @@ pub use names::{
 };
 pub use note::{
     AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT, LogDraft,
-    MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, QUESTION_FOLLOWS,
+    LogLine, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, QUESTION_FOLLOWS,
     ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary, draft_problems,
-    list_decisions, list_decisions_cached, matter_topic, note_session, read_records,
+    list_decisions, list_decisions_cached, log_lines, matter_topic, note_session, read_records,
     settled_deadlines,
 };
 pub use notefile::{
@@ -78,13 +79,14 @@ pub use notefile::{
     render_note_file,
 };
 pub use project::{
-    CARD_LOG_BLOCKS, Checked, DistinctFrom, FieldChange, GENERAL_AREA, Likeness, LogBlock,
-    MAX_EVIDENCE, MAX_WHERE, NOT_A_PROJECT, NewProject, Origin, PROJECT_AREA_PREFIX, PROJECTS_FILE,
-    Project, ProjectCard, ProjectList, ProjectOutcome, ProjectSet, ProjectState, Resemblance,
-    SetAction, alike, all_areas, cwd_projects, evidence_problem, likeness, list_projects,
-    log_file_name, normalised, not_created_line, overview_line as projects_overview_line,
-    parse_projects, project_card, project_card_cached, read_projects, render_projects, resembling,
-    set_project, slug_problem, tell_changed_line, tell_line, unknown_project, where_problem,
+    CARD_DECISIONS, CARD_LOG_BLOCKS, CARD_OPEN_BLOCKS, Checked, DistinctFrom, FieldChange,
+    GENERAL_AREA, Likeness, LogBlock, MAX_EVIDENCE, MAX_WHERE, NOT_A_PROJECT, NewProject, OpenLine,
+    Origin, PROJECT_AREA_PREFIX, PROJECTS_FILE, Project, ProjectCard, ProjectList, ProjectOutcome,
+    ProjectSet, ProjectState, ProjectsView, Resemblance, SetAction, alike, all_areas, cwd_projects,
+    evidence_problem, likeness, list_projects, log_file_name, normalised, not_created_line,
+    overview_line as projects_overview_line, parse_projects, project_card, project_card_cached,
+    projects_view, read_projects, render_projects, resembling, set_project, slug_problem,
+    tell_changed_line, tell_line, unknown_project, where_problem,
 };
 pub use proof::{
     ContextReport, MESSAGE_GONE, Undecided, ViewCache, WITHHELD, old_context, records_for_view,
@@ -116,6 +118,10 @@ pub use setup::{
     learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
     root_of_transcript, salvage_roots, set_aside_name,
 };
+pub use strand::{
+    FADED_DAYS, MANY_STRANDS, ME, Matters, Now, NowLine, QUIET_DAYS, Strand, name_problem,
+    now_view, strands,
+};
 pub use transcript::{
     ABBREVIATIONS, AssistantText, CONTEXT_CHARS, MAX_ASKED_CHARS, MAX_LINE_BYTES,
     MAX_MESSAGE_CHARS, MAX_PASTE_BYTES, MAX_REPLY_CHARS, PARSER_VERSION, Paste, Probe, QuoteCheck,
@@ -137,6 +143,8 @@ mod boundary_tests;
 mod client_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod project_tests;
 #[cfg(test)]
 mod recent_tests;
 #[cfg(test)]

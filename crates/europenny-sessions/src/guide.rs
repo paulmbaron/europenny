@@ -27,7 +27,12 @@ area = \"auto\"
 done = \"Compared lease offers.\"
 open = \"Ask for the return date.\"
 A fact adds subject, key, value, unit. \"Paid\", \"done\": same turn, with settles = [\"<sheet or file> | <date>\"]. Same matter as a current topic: replaces = \"<its current id>\".
-text summarises the person's quote, never the assistant's words. open carries no date or priority.
+text summarises the person's quote, never the assistant's words. open carries no priority, and a date only as due.
+
+Strands: in a project, what outlives the week or someone waits for gets a strand name, reused as the project card shows it; one [[log]] per strand:
+strand = \"audit-export\"; waits_for = \"me\" or a name; to = who it is owed to; due = a day agreed with someone, never a guess.
+What a line leaves out stands. Only the person ends one: ended = true with their words as quote (attended), done saying how it was solved. Steps of one session stay in done.
+Starting a piece of work or a new strand: search the other projects by problem, technique and product. Mention at most one real hit, with its source; same word only, or the person knows it: say nothing.
 
 Quotes:
 - whole sentences of the typed message at position, copied exactly;
@@ -41,7 +46,7 @@ Areas: the roles, projects/<slug>, and general only for what belongs to no role 
 Projects: one undertaking across sessions (a move, something being built); what serves an existing one is noted into it. A one-off matter goes to its role. When decisions or search shows it came up in an earlier session, set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it a project, send their quote and position (attended only). Without evidence nothing is set up and the note goes to area (default general). An unwanted one the person sets to done, reason \"not a project\".";
 
 /// The most characters of the whole guide.
-const GUIDE_MAX_CHARS: usize = 3_000;
+const GUIDE_MAX_CHARS: usize = 3_600;
 
 /// The guide with the areas of this data folder; past the length the guide
 /// keeps, the last project areas are counted instead of named.
@@ -71,7 +76,7 @@ mod tests {
     #[test]
     fn the_guide_is_short_and_names_the_areas() {
         assert!(
-            SESSION_GUIDE.chars().count() < 2_800,
+            SESSION_GUIDE.chars().count() < 3_500,
             "{}",
             SESSION_GUIDE.chars().count()
         );
@@ -84,7 +89,9 @@ mod tests {
             "never the assistant's words",
             "parked or done project still takes notes",
             "general only for what belongs to no role and no project",
-            "no date or priority",
+            "no priority, and a date only as due",
+            "Only the person ends one",
+            "at most one real hit",
             "came up in an earlier session",
             "A one-off matter goes to its role",
             "add one for an earlier message that has none",

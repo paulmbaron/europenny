@@ -7,7 +7,7 @@ Work through the europenny MCP tools. The guides hold the detail: `intake_guide`
 
 ## When to use it
 - Before you advise, draft or plan, at work or at home: `search`, then the area's `decisions` or the `project`.
-- `overview` for the whole, `subject` for one contract.
+- `overview`, `projects` (what is next), `subject` for one contract.
 - A paper arrives: `intake_guide`; `inbox` lists what waits.
 - `search` and, before the disk, `recent_work`: the person's word, a document's word and the other language.
 - In the same turn, record with `session_note` what would change a later chat's advice, a lasting fact or preference too; no orders for the work at hand.

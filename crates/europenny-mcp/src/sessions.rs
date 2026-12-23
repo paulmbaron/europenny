@@ -8,8 +8,8 @@ use europenny_sessions::{
     By, CURRENT, Caller, ChatWork, Client, DISK_TIME, DigestRequest, Disk, LogDraft, NewProject,
     NoteDraft, ProjectSet, RecentRequest, ResolutionDraft, SetAction, Skip, archived_work, confirm,
     coverage, current_session, decision_summary, list_decisions_cached, list_projects, normal_path,
-    note_session, project_card_cached, queue_view, recent_work, session_digest, session_guide,
-    sessions_config, set_project,
+    note_session, project_card_cached, projects_view, queue_view, recent_work, session_digest,
+    session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -74,7 +74,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "session_note",
-            description: "Store what one read session holds; the Codex chat you are in is session \"current\" (session_digest first, in the same turn). Record only what would change how a later chat that knows nothing of this one advises or acts, not an instruction for the work at hand; a lasting fact about the person (height, allergy, what they own) also when said in passing, as kind fact with the word to search for in topic and text; when in doubt nothing: true, the normal result. Resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added, and settles to a record by the same quote under its topic. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
+            description: "Store what one read session holds; the Codex chat you are in is session \"current\" (session_digest first, in the same turn). Record only what would change how a later chat that knows nothing of this one advises or acts, not an instruction for the work at hand; a lasting fact about the person (height, allergy, what they own) also when said in passing, as kind fact with the word to search for in topic and text; when in doubt nothing: true, the normal result. Resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files; in a project one per strand of work, with whose turn it is), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added, and settles to a record by the same quote under its topic. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "maxLength": 100, "description": "The session read; in Codex \"current\" for this chat."},
@@ -124,7 +124,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "area": area,
                             "done": {"type": "string", "maxLength": 300, "description": "What was done, one line."},
                             "open": {"type": "string", "maxLength": 300, "description": "What is open, one line."},
-                            "files": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Files that changed."}
+                            "files": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 256}, "description": "Files that changed."},
+                            "strand": {"type": "string", "maxLength": 60, "description": "In a project: the strand of work the line belongs to, kebab-case, the name the project card shows; one entry per strand. For what outlives the week or someone waits for."},
+                            "waits_for": {"type": "string", "maxLength": 80, "description": "Whose turn it is: me for the person, else a name. Left out, it stands as it was; empty clears. So for due and to."},
+                            "due": {"type": "string", "maxLength": 10, "description": "YYYY-MM-DD, only a day agreed with someone or set from outside."},
+                            "to": {"type": "string", "maxLength": 80, "description": "To whom it is owed."},
+                            "ended": {"type": "boolean", "description": "Full profile, with quote: the person says it is done or dropped. done says how it was solved and where the file is."},
+                            "quote": {"type": "string", "maxLength": 500, "description": "With ended: the person's typed words in this chat."}
                         }
                     }},
                     "reader_session": {"type": "string", "maxLength": 100, "description": "Your own session id: it is never queued for reading."},
@@ -154,7 +160,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "projects",
-            description: "The person's active projects (one undertaking across sessions: a move, a job change, something being built), one line each; with all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>.",
+            description: "The person's active projects (one undertaking across sessions: a move, a job change, something being built), one line each, and first what matters now over all of them: at most seven strands of work, overdue and promised ones first, the rest counted. For \"what is next\", \"what do I owe\". With all: true also parked and done ones. A project is an area for notes and decisions: projects/<slug>.",
             input_schema: schema(
                 json!({"all": {"type": "boolean", "description": "Also parked and done projects."}}),
                 &[],
@@ -163,7 +169,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "project",
-            description: "The card of one project: title, goal, state, dates, where its files live, its current decisions with quotes, proposals waiting, the newest session log blocks with what is open. Call it before advising on the project.",
+            description: "The card of one project: goal, state, where its files live, its open strands (whose turn, agreed day, to whom) and other open lines, the newest decisions with quotes and the names of the others (decisions gives them), proposals waiting, the last session log. Call it before advising on the project.",
             input_schema: schema(
                 json!({"slug": {"type": "string", "maxLength": 80, "description": "The project's slug, as projects lists it."}}),
                 &["slug"],
@@ -654,8 +660,8 @@ pub(crate) struct ProjectsArgs {
 
 pub(crate) fn projects_tool(ctx: &Ctx<'_>, a: ProjectsArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
-    let l =
-        list_projects(&ctx.settings.data_dir, a.all.unwrap_or(false)).map_err(|e| e.to_string())?;
+    let l = projects_view(&ctx.settings.data_dir, a.all.unwrap_or(false), ctx.today)
+        .map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&l),
         Format::Text => Ok(l.render_text()),
@@ -791,6 +797,7 @@ fn skipped(client: &[String]) -> Skip {
 /// projects, and the archive of the chats.
 pub(crate) struct ChatData {
     records: Vec<europenny_sessions::Record>,
+    logs: Vec<europenny_sessions::LogLine>,
     archive: Option<europenny_sessions::ChatArchive>,
     /// What the queue and the archive tell of the chats.
     work: Option<ChatWork>,
@@ -813,6 +820,7 @@ impl ChatData {
         let client = self.work.as_ref().map_or(&[][..], |w| &w.client);
         Sources {
             records: &self.records,
+            logs: &self.logs,
             projects: &self.projects,
             work: self.work.as_ref(),
             turns: self.archive.iter().flat_map(|c| c.messages()).collect(),
@@ -832,6 +840,13 @@ impl ChatData {
             missing.push(failed("decisions not read", &e));
             Vec::new()
         });
+        let (logs, unread) = europenny_sessions::log_lines(data).unwrap_or_else(|e| {
+            missing.push(failed("session logs not read", &e));
+            (Vec::new(), 0)
+        });
+        if unread > 0 {
+            missing.push(format!("session logs: {unread} notes could not be read"));
+        }
         let archive = match ctx.run.archived_chats(data) {
             Ok(c) => {
                 for (n, what) in [
@@ -908,6 +923,7 @@ impl ChatData {
         });
         ChatData {
             records,
+            logs,
             archive,
             work,
             chats: queue.is_some_and(|v| !v.entries.is_empty()),
