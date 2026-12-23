@@ -44,15 +44,17 @@ enum Say {
     End,
     Undo,
     Touch,
+    Unfirm,
+    Settle,
     Wait,
     WaitMe,
     Clear,
 }
 use Say::*;
 
-const KINDS: [Say; 15] = [
-    To, Open, OpenTo, OpenAgreed, OpenTo, Agreed, SetDay, Target, End, End, Undo, Touch, Wait,
-    WaitMe, Clear,
+const KINDS: [Say; 19] = [
+    To, Open, OpenTo, OpenAgreed, OpenTo, Agreed, SetDay, Target, Unfirm, Settle, End, End, Undo,
+    Touch, Touch, Wait, Wait, WaitMe, Clear,
 ];
 
 /// A message on day `t` of the chat `s`: a line for some of the strands.
@@ -75,12 +77,13 @@ struct Model {
     last: String,
     to: Option<String>,
     waits: Option<String>,
+    /// The day from which its present turn runs.
+    waits_since: Option<String>,
     due: Option<String>,
     is: DueIs,
     /// What is open is the word of an unattended run.
     night: bool,
-    /// What unattended runs said is open since its last attended line, and
-    /// when; and whether these are all there is.
+    /// What unattended runs said is open that nothing has settled, and when; and whether these are all there is.
     hints: Vec<(String, String)>,
     only_night: bool,
 }
@@ -95,6 +98,7 @@ impl Model {
                 live: true,
                 open: self.open.take(),
                 since: self.since.take(),
+                is: DueIs::Proposed,
                 ..Model::default()
             };
         }
@@ -114,15 +118,23 @@ impl Model {
             Target if !self.is.is_firm() => self.due = Some(date_of(t)),
             End => self.live = false,
             Undo => self.live = true,
-            Wait => self.waits = Some(format!("W{t}")),
-            WaitMe => self.waits = Some("me".into()),
+            Unfirm => (self.due, self.is) = (Some(date_of(t)), DueIs::Proposed),
+            Wait => self.wait(t, &format!("W{}", t % 2)),
+            WaitMe => self.wait(t, "me"),
             Clear => {
                 (self.due, self.is) = (None, DueIs::Proposed);
-                (self.to, self.waits) = (None, None);
+                (self.to, self.waits, self.waits_since) = (None, None, None);
             }
             _ => {}
         }
         self.last = said_on(t);
+    }
+
+    /// The turn is `who`'s; it runs on when it was theirs already.
+    fn wait(&mut self, t: usize, who: &str) {
+        if self.waits.as_deref() != Some(who) {
+            (self.waits, self.waits_since) = (Some(who.into()), Some(said_on(t)));
+        }
     }
 
     /// Its place in the view on `today`, if it has one, and what orders it
@@ -133,6 +145,7 @@ impl Model {
         let quiet = days(&self.last);
         let mine = self.waits.as_deref() == Some("me");
         let others = self.waits.is_some() && !mine;
+        let waited = self.waits_since.as_deref().map_or(0, days);
         let promise = self.to.is_some() || late.is_some();
         if let Some(late) = late.filter(|l| *l >= -7) {
             return Some((usize::from(late <= 0), -late));
@@ -140,10 +153,13 @@ impl Model {
         if self.to.is_some() && late.is_none() && !others {
             return Some((2, -self.since.as_deref().map_or(0, days)));
         }
-        if !promise && quiet > 60 || !mine && !(others && quiet > 14) {
+        if !promise && quiet > 60 || !mine && !(others && waited > 14) {
             return None;
         }
-        Some((4 + usize::from(!mine) + if promise { 0 } else { 2 }, -quiet))
+        Some((
+            4 + usize::from(!mine) + if promise { 0 } else { 2 },
+            -if mine { quiet } else { waited },
+        ))
     }
 }
 
@@ -157,6 +173,22 @@ fn date_of(t: usize) -> String {
 
 fn words(t: usize) -> String {
     format!("Statement number {t} of the person about the matter.")
+}
+
+/// Whether the attended lines on the strand `i` settle a hint of day `t`: one
+/// that says so on that day or later, or an end that is not taken back.
+fn is_settled(said: &[&Event], i: usize, t: usize) -> bool {
+    let mut by_end = false;
+    for e in said.iter().filter(|e| !e.night && e.t >= t) {
+        for (_, k) in e.lines.iter().filter(|l| l.0 == i) {
+            let wakes = matches!(k, Open | OpenTo | OpenAgreed | Agreed | SetDay | To);
+            if *k == Settle || by_end && wakes {
+                return true;
+            }
+            by_end = *k == End || by_end && *k != Undo;
+        }
+    }
+    by_end
 }
 
 /// The first `n` strands after `said`, whatever the order it is given in:
@@ -176,8 +208,8 @@ fn model(said: &[Event], n: usize) -> Vec<Model> {
     let mut out = fold(false);
     for (i, (m, hint)) in out.iter_mut().zip(fold(true)).enumerate() {
         let mut hints = Vec::new();
-        for e in said.iter().filter(|e| e.night && said_on(e.t) > m.last) {
-            if e.lines.contains(&(i, Open)) {
+        for e in said.iter().filter(|e| e.night) {
+            if e.lines.contains(&(i, Open)) && !is_settled(&said, i, e.t) {
                 hints.push((format!("open {}", e.t), said_on(e.t)));
             }
         }
@@ -209,6 +241,7 @@ fn read(all: &[Strand], n: usize) -> Vec<Model> {
             last: s.last[..10].to_string(),
             to: s.to.clone(),
             waits: s.waits_for.clone(),
+            waits_since: s.waits_since.clone(),
             due: s.due.clone(),
             is: s.due_is,
             night: s.unattended,
@@ -245,7 +278,12 @@ fn fields(n: usize, t: usize, k: Say) -> Value {
             set("quote", json!(words(t)));
         }
         Undo => set("ended", json!(false)),
-        Wait => set("waits_for", json!(format!("W{t}"))),
+        Unfirm => {
+            set("due", json!(date_of(t)));
+            set("due_is", json!("proposed"));
+        }
+        Settle => set("hint_settled", json!(true)),
+        Wait => set("waits_for", json!(format!("W{}", t % 2))),
         WaitMe => set("waits_for", json!("me")),
         Clear => {
             for f in ["due", "to", "waits_for"] {

@@ -24,8 +24,11 @@ const MAX_WHO: usize = 80;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DueIs {
-    /// A target or a wish.
+    /// Not said: a target, which replaces no day that binds.
     #[default]
+    #[serde(skip)]
+    Unsaid,
+    /// A target or a wish; said outright, it replaces also a day that binds.
     Proposed,
     /// Agreed with someone.
     Agreed,
@@ -35,16 +38,20 @@ pub enum DueIs {
 
 impl DueIs {
     pub fn is_firm(&self) -> bool {
-        *self != DueIs::Proposed
+        matches!(self, DueIs::Agreed | DueIs::Set)
     }
 
-    pub(crate) fn is_proposed(&self) -> bool {
+    fn is_target(&self) -> bool {
         !self.is_firm()
+    }
+
+    pub(crate) fn is_unsaid(&self) -> bool {
+        *self == DueIs::Unsaid
     }
 }
 
 /// What an unattended run says is open: a hint until an attended line on the
-/// same or a later message settles it.
+/// same or a later message says that it is settled, or ends the strand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hint {
     pub open: String,
@@ -83,10 +90,14 @@ pub struct Strand {
     /// Whose turn it is: [`ME`] for the person, else a name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub waits_for: Option<String>,
+    /// The day of the message at which `waits_for` got its present name:
+    /// neither other work nor the same name again moves it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_since: Option<String>,
     /// The day named for it, and what kind of day that is.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
-    #[serde(skip_serializing_if = "DueIs::is_proposed")]
+    #[serde(skip_serializing_if = "DueIs::is_target")]
     pub due_is: DueIs,
     /// What an agreed or set day rests on: the person's words, or the filed
     /// paper that states it.
@@ -108,10 +119,19 @@ pub struct Strand {
     /// What is open is the word of an unattended run: no attended line says.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unattended: bool,
-    /// What unattended runs noted as open since its last attended line, the
-    /// oldest first. It changes nothing above.
+    /// What unattended runs noted as open and nothing has settled, the oldest
+    /// first. It changes nothing above.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hints: Vec<Hint>,
+    /// No attended line is on it.
+    #[serde(skip)]
+    night_only: bool,
+    /// The times up to which hints are settled: for good, and by its end,
+    /// which can be taken back.
+    #[serde(skip)]
+    settled: String,
+    #[serde(skip)]
+    ended_at: String,
 }
 
 pub(crate) fn day(t: &str) -> &str {
@@ -155,6 +175,10 @@ impl Strand {
             ended_on: None,
             unattended: false,
             hints: Vec::new(),
+            night_only: false,
+            settled: String::new(),
+            ended_at: String::new(),
+            waits_since: None,
         }
     }
 
@@ -165,6 +189,12 @@ impl Strand {
     /// Whole days since its newest line.
     pub fn untouched(&self, today: NaiveDate) -> i64 {
         date(&self.last).map_or(0, |d| (today - d).num_days())
+    }
+
+    /// Whole days since its turn is the one of `waits_for`.
+    fn waited(&self, today: NaiveDate) -> i64 {
+        let since = self.waits_since.as_deref().and_then(date);
+        since.map_or(0, |d| (today - d).num_days())
     }
 
     /// Days until the day agreed or set; negative when it has passed. A
@@ -187,10 +217,14 @@ impl Strand {
     /// The bracket behind its text: ` [due 2027-01-15, for J. Doe, waits for
     /// me]`, or `target 2027-01-15`; empty when nothing of it is known.
     pub fn tag(&self) -> String {
+        let waits = self.waits_for.as_ref().map(|who| match &self.waits_since {
+            Some(since) if !self.waits_for_me() => format!("{who} since {since}"),
+            _ => who.clone(),
+        });
         let parts: Vec<String> = [
             (due_word(self.due_is), &self.due),
             ("for", &self.to),
-            ("waits for", &self.waits_for),
+            ("waits for", &waits),
         ]
         .into_iter()
         .filter_map(|(what, v)| Some(format!("{what} {}", v.as_deref()?)))
@@ -202,9 +236,9 @@ impl Strand {
         }
     }
 
-    /// Whether hints are all there is: an attended line would be older.
+    /// Whether hints are all there is.
     pub fn only_night(&self) -> bool {
-        self.hints.last().is_some_and(|h| h.at <= self.last)
+        self.night_only && !self.hints.is_empty()
     }
 
     /// Its hints, a line each and whole, for the project card.
@@ -259,7 +293,8 @@ impl Strand {
         if self.ended.is_some() && opens {
             // Woken as new work: nothing agreed before the end holds.
             (self.ended, self.ended_on) = (None, None);
-            (self.waits_for, self.to) = (None, None);
+            (self.waits_for, self.waits_since, self.to) = (None, None, None);
+            self.settled = std::cmp::max(&self.settled, &self.ended_at).clone();
             self.set_due(None, DueIs::Proposed, None);
         }
         if let Some(o) = &l.open {
@@ -268,24 +303,35 @@ impl Strand {
         }
         // What a line leaves out stands, so that a date is never lost by
         // silence; an empty value clears it.
-        for (mine, given) in [(&mut self.waits_for, &l.waits_for), (&mut self.to, &l.to)] {
-            if let Some(v) = given {
-                *mine = (!v.is_empty()).then(|| v.clone());
+        let given = |v: &String| (!v.is_empty()).then(|| v.clone());
+        if let Some(who) = &l.waits_for {
+            if self.waits_for.as_ref().is_none_or(|w| w != who) {
+                self.waits_since = given(who).map(|_| day(at).to_string());
             }
+            self.waits_for = given(who);
+        }
+        if let Some(to) = &l.to {
+            self.to = given(to);
+        }
+        if l.hint_settled {
+            self.settled = at.to_string();
         }
         match l.due.as_deref() {
             None => {}
             Some("") => self.set_due(None, DueIs::Proposed, None),
-            // A target beside a day that binds changes nothing.
-            Some(_) if self.due_is.is_firm() && !l.due_is.is_firm() => {}
-            Some(d) => {
+            // A target beside a day that binds changes nothing, unless the
+            // line says outright that the day is only proposed.
+            Some(_) if self.due_is.is_firm() && l.due_is.is_unsaid() => {}
+            Some(d) if l.due_is.is_firm() => {
                 let on = l.quote.as_ref().or(l.source.as_ref()).cloned();
                 self.set_due(Some(d.to_string()), l.due_is, on);
             }
+            Some(d) => self.set_due(Some(d.to_string()), DueIs::Proposed, None),
         }
         if l.ended == Some(true) {
             self.ended = Some(l.quote.clone().unwrap_or_default());
             self.ended_on = Some(day(at).to_string());
+            self.ended_at = at.to_string();
         }
         self.last = at.to_string();
         self.done = l.done.clone();
@@ -298,7 +344,7 @@ impl Strand {
 /// counts from when its chat said it; at one time the chats go by their id, and
 /// the lines of one chat by message, then as its file has them. A line of an
 /// unattended run is a hint: it says what is open where no attended line does,
-/// stands beside the state until one settles it, and changes nothing else.
+/// stands beside the state until one says that it is settled, and changes nothing else.
 pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Strand> {
     strands_without(notes, &TakenBack::new())
 }
@@ -338,13 +384,16 @@ pub(crate) fn strands_without<'a>(
         let known = out
             .iter_mut()
             .find(|s| s.project == hint.project && s.name == hint.name);
-        let last = known.as_ref().map_or(String::new(), |s| s.last.clone());
+        let settled = known.as_ref().map_or(String::new(), |s| match s.is_live() {
+            true => s.settled.clone(),
+            false => std::cmp::max(&s.settled, &s.ended_at).clone(),
+        });
         let hints = lines
             .iter()
             .filter(|(n, l, project, name)| {
                 l.unattended
                     && (*project, *name) == (hint.project.as_str(), hint.name.as_str())
-                    && said_at(n, l) > last.as_str()
+                    && said_at(n, l) > settled.as_str()
             })
             .filter_map(|(n, l, ..)| {
                 let (open, at) = (l.open.clone()?, said_at(n, l).to_string());
@@ -355,6 +404,7 @@ pub(crate) fn strands_without<'a>(
             out.push(Strand {
                 unattended,
                 hints,
+                night_only: true,
                 ..hint
             });
             continue;
@@ -468,18 +518,24 @@ pub(crate) fn told(
             (None, Some(q)) => format!("{} (open again; it had ended: \"{q}\")", now.line()),
             (None, None) => now.line(),
         };
-        let older = if counts {
+        let older = if by == By::Unattended && !now.night_only {
+            "; this line is a hint: it changes nothing on a strand the person's chats noted, and what it says is open is shown as unconfirmed until it is settled"
+        } else if counts {
             ""
-        } else if by == By::Unattended {
-            "; this line is a hint: it changes nothing on a strand the person's chats noted, and what it says is open is shown as unconfirmed"
         } else {
             "; this note's line is older than the newest one, which counts"
         };
         let lost: Vec<String> = was
             .iter()
             .flat_map(|w| {
+                // The same day, but it does not bind any more.
+                let binds = !w.due_is.is_firm() || now.due_is.is_firm();
                 [
-                    (due_word(w.due_is), &w.due, &now.due),
+                    (
+                        due_word(w.due_is),
+                        &w.due,
+                        if binds { &now.due } else { &None },
+                    ),
                     ("for", &w.to, &now.to),
                     ("waits for", &w.waits_for, &now.waits_for),
                 ]
@@ -494,20 +550,29 @@ pub(crate) fn told(
                 lost.join(", ")
             ),
         };
-        // An attended line settles older hints, whatever it is about.
-        let settled: Vec<String> = was
-            .iter()
-            .flat_map(|w| &w.hints)
-            .filter(|h| !now.hints.contains(h))
-            .map(|h| format!("\"{}\"", europenny_facts::one_line(&h.open)))
-            .collect();
-        let settled = match settled.is_empty() {
-            true => String::new(),
-            false => format!(
-                "; settles what a night run noted: {} (ask the person if this line does not answer it)",
-                settled.join(", ")
-            ),
+        // What a night run noted stays until a line says that it is settled:
+        // so every attended note on the strand is told of it.
+        let words = |hints: Vec<&Hint>| {
+            let words = hints.iter().map(|h| h.text(0, usize::MAX));
+            words.collect::<Vec<_>>().join(", ")
         };
+        let gone = |h: &&Hint| !now.hints.contains(h);
+        let gone: Vec<&Hint> = was.iter().flat_map(|w| &w.hints).filter(gone).collect();
+        let says = noted
+            .iter()
+            .any(|x| x.strand.as_deref() == Some(name) && x.area == l.area && x.hint_settled);
+        let mut hints = match (gone.is_empty(), says) {
+            (false, _) => format!("; settles what a night run noted: {}", words(gone)),
+            (true, true) => "; hint_settled: there is no hint to settle so far; an older one a night run notes later is settled by it".into(),
+            (true, false) => String::new(),
+        };
+        if let Some(newest) = now.hints.last().filter(|_| by == By::Full) {
+            hints.push_str(&format!(
+                "; not confirmed: {}. Ask, then give a line with hint_settled = true on a message of {} or later: with the new due, to or open if it holds, with done alone if not",
+                words(now.hints.iter().collect()),
+                day(&newest.at)
+            ));
+        }
         // An end is kept also before its opening: the queue gives the newest
         // chat first. The name may be wrong as well.
         let unopened = match was {
@@ -529,7 +594,9 @@ pub(crate) fn told(
             .iter()
             .any(|x| x.strand.as_deref() == Some(name) && x.area == l.area && x.due_is.is_firm());
         let rests = match &now.due_rests_on {
-            Some(q) if binds && now.is_live() => format!("; the day rests on \"{q}\""),
+            Some(q) if binds && now.is_live() => format!(
+                "; the day rests on \"{q}\" (if it was not agreed or set: one line with due_is = \"proposed\" makes it a target, one with due = \"\" takes it back)"
+            ),
             _ => String::new(),
         };
         let silent = projects
@@ -545,7 +612,7 @@ pub(crate) fn told(
         out.push((
             project,
             name,
-            format!("strand {project} / {state}{older}{lost}{settled}{unopened}{silent}{rests}"),
+            format!("strand {project} / {state}{older}{lost}{hints}{unopened}{silent}{rests}"),
         ));
     }
     let mut out: Vec<String> = out.into_iter().map(|(_, _, line)| line).collect();
@@ -567,13 +634,14 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
     let Some(name) = &l.strand else {
         if l.ended.is_some()
             || l.position.is_some()
-            || l.due_is.is_firm()
+            || !l.due_is.is_unsaid()
+            || l.hint_settled
             || [&l.waits_for, &l.due, &l.to, &l.source, &l.quote]
                 .iter()
                 .any(|x| x.is_some())
         {
             p.push(
-                "position, waits_for, due, due_is, to, source, ended and quote go with a strand"
+                "position, waits_for, due, due_is, to, source, ended, hint_settled and quote go with a strand"
                     .into(),
             );
         }
@@ -611,7 +679,7 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
         }
     }
     let firm = l.due_is.is_firm();
-    if firm && l.due.as_deref().is_none_or(|d| d.trim().is_empty()) {
+    if !l.due_is.is_unsaid() && l.due.as_deref().is_none_or(|d| d.trim().is_empty()) {
         p.push("due_is goes with due".into());
     }
     if firm && l.quote.is_none() && l.source.is_none() {
@@ -709,7 +777,15 @@ pub(crate) const END_AND_OPEN: &str = "when one message ends a piece of work and
 /// written folded. Not "not" or "today": plain ends hold them as often. A
 /// pure decision.
 pub(crate) fn part_word(quote: &str) -> Option<&'static str> {
-    const WORDS: [&str; 6] = ["yet", "partly", "almost", "noch", "fast", "teilweise"];
+    const WORDS: [&str; 7] = [
+        "yet",
+        "still",
+        "partly",
+        "almost",
+        "noch",
+        "fast",
+        "teilweise",
+    ];
     const PAIRS: [&str; 2] = ["for today", "fuer heute"];
     let folded = europenny_facts::matching::fold(quote);
     let words: Vec<&str> = folded
@@ -727,10 +803,11 @@ pub(crate) fn unattended_problem(l: &crate::note::LogDraft) -> Option<String> {
     let given: Vec<&str> = [
         ("waits_for", l.waits_for.is_some()),
         ("due", l.due.is_some()),
-        ("due_is", l.due_is.is_firm()),
+        ("due_is", !l.due_is.is_unsaid()),
         ("source", l.source.is_some()),
         ("to", l.to.is_some()),
         ("ended", l.ended.is_some()),
+        ("hint_settled", l.hint_settled),
         ("quote", l.quote.is_some()),
     ]
     .into_iter()
@@ -772,7 +849,7 @@ pub(crate) fn note_problems(before: &[Strand], logs: &[crate::note::LogDraft]) -
 
 /// An agreed day this near is due now.
 const DUE_DAYS: i64 = 7;
-/// Someone else is asked again after so many days without a word.
+/// Someone else is asked again after so many days.
 const CHASE_DAYS: i64 = 14;
 /// Most lines of the view over all projects, and of one project in it. What
 /// is overdue is always shown.
@@ -797,7 +874,8 @@ pub enum Matters {
     Unconfirmed,
     /// The person's turn, whatever else.
     Yours,
-    /// Someone else's turn, and no word for more than [`CHASE_DAYS`] days.
+    /// Someone else's turn for more than [`CHASE_DAYS`] days, whatever was
+    /// done meanwhile.
     Chase,
     /// Agreed for a later day and not the person's turn.
     Later,
@@ -813,7 +891,6 @@ impl Matters {
     /// The kind of a live strand on `today`. A pure decision.
     pub fn of(s: &Strand, today: NaiveDate) -> Matters {
         let left = s.days_left(today);
-        let quiet = s.untouched(today);
         let other = s.waits_for.is_some() && !s.waits_for_me();
         match left {
             Some(d) if d < 0 => Matters::Overdue,
@@ -821,7 +898,7 @@ impl Matters {
             None if s.to.is_some() && !other => Matters::Awaited,
             None if s.faded(today) => Matters::Faded,
             _ if s.waits_for_me() => Matters::Yours,
-            _ if other && quiet > CHASE_DAYS => Matters::Chase,
+            _ if other && s.waited(today) > CHASE_DAYS => Matters::Chase,
             Some(_) => Matters::Later,
             None if other => Matters::Waiting,
             None => Matters::Moving,
@@ -939,6 +1016,7 @@ pub fn now_view(all: &[Strand], projects: &[&str], today: NaiveDate) -> Option<N
                     .as_deref()
                     .and_then(date)
                     .map_or(0, |d| (today - d).num_days()),
+                Matters::Chase => s.waited(today),
                 _ => s.untouched(today),
             };
             NowLine {

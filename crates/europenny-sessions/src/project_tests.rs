@@ -180,11 +180,11 @@ fn a_strand_lives_until_the_person_ends_it() {
         .unwrap();
     assert_eq!(
         out.strands[0],
-        "strand birch / export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]; the day rests on \"I promised Jo the export spec by the ninth of January.\""
+        "strand birch / export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]; the day rests on \"I promised Jo the export spec by the ninth of January.\" (if it was not agreed or set: one line with due_is = \"proposed\" makes it a target, one with due = \"\" takes it back)"
     );
     let t = w.card("birch");
     assert!(
-        t.contains("open strands (2; the sessions' words):\n  export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]\n  test-data, 2026-12-10: Load the test data. [waits for Birch]\n"),
+        t.contains("open strands (2; the sessions' words):\n  export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]\n  test-data, 2026-12-10: Load the test data. [waits for Birch since 2026-12-10]\n"),
         "{t}"
     );
     // A line without `open` leaves the text, the date and the promise.
@@ -1518,7 +1518,7 @@ fn a_replaced_day_is_named() {
     };
     let t = day(0, "2027-01-05", "Jo");
     assert!(
-        t.ends_with(&format!("; the day rests on \"{}\"", days[0])),
+        t.contains(&format!("; the day rests on \"{}\"", days[0])),
         "{t}"
     );
     let t = day(1, "2027-01-09", "Alex");
@@ -1580,6 +1580,7 @@ fn words_of_a_part_end_nothing() {
     let w = World::new(&["birch"]);
     let part = [
         "Done with that for today.",
+        "I still have not received the accounts.",
         "That is not done yet.",
         "It is partly done.",
         "I almost finished the slides.",
@@ -1712,9 +1713,10 @@ fn a_hint_of_a_night_run_is_shown_until_it_is_settled() {
         assert!(c.contains(&hint), "{hint}: {c}");
     }
     assert!(!strand_of(&w, "draft").is_live());
-    // The person is asked: the lines rest on the message the night run read.
-    let moved = json!({"due": "2027-01-03", "due_is": "agreed", "quote": night});
-    let out = w.note("s-n", json!({"log": [a_line("spec", 1, moved), a_line("draft", 1, json!({})), a_line("form", 1, json!({"open": "Send the form."}))]})).unwrap();
+    // Asked, the person says that the third holds and the draft is nothing.
+    let moved =
+        json!({"hint_settled": true, "due": "2027-01-03", "due_is": "agreed", "quote": night});
+    let out = w.note("s-n", json!({"log": [a_line("spec", 1, moved), a_line("draft", 1, json!({"hint_settled": true})), a_line("form", 1, json!({"open": "Send the form.", "hint_settled": true}))]})).unwrap();
     assert!(
         out.strands
             .iter()
@@ -1771,5 +1773,180 @@ fn a_corrected_line_on_the_same_message_goes_in() {
         day(d).unwrap();
         assert_eq!(strand_of(&w, "spec").due.as_deref(), Some(d));
         assert!(day(d).unwrap_err().contains("noted already"));
+    }
+}
+
+/// Work done while waiting does not reset the wait for someone: it runs from
+/// the message at which the name was given.
+#[test]
+fn the_wait_for_someone_has_its_own_start() {
+    let w = World::new(&["birch"]);
+    let mut said: Vec<(String, String)> = Vec::new();
+    let mut line = |day: u32, more: Value| {
+        said.push((
+            format!("Statement of day {day}."),
+            format!("2026-12-{day:02}T09:00:00Z"),
+        ));
+        let chat: Vec<(&str, &str)> = said.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
+        w.chat("s-1", &chat);
+        w.note(
+            "s-1",
+            json!({"log": [a_line("accounts", said.len(), more)]}),
+        )
+        .unwrap();
+        view(&w, "2026-12-23")
+    };
+    let chase = |v: &str, days: u32| {
+        v.contains(&format!(
+            "  chase  birch / accounts: Get the accounts. [waits for Alder, {days} days]"
+        ))
+    };
+    line(
+        7,
+        json!({"open": "Get the accounts.", "waits_for": "Alder"}),
+    );
+    let v = line(12, json!({}));
+    assert!(chase(&v, 16), "{v}");
+    let v = line(13, json!({"waits_for": "Alder"}));
+    assert!(chase(&v, 16), "{v}");
+    let c = w.card("birch");
+    assert!(
+        c.contains("[waits for Alder since 2026-12-07] (last line 2026-12-13)"),
+        "{c}"
+    );
+    let sent = json!({"ended": true, "quote": "Statement of day 14."});
+    assert!(!line(14, sent).contains("chase"));
+    assert!(chase(&line(15, json!({"ended": false})), 16));
+    // Another name, a cleared one and new work after an end start anew.
+    let v = line(16, json!({"waits_for": "Cedar"}));
+    assert!(!v.contains("chase"), "{v}");
+    line(17, json!({"waits_for": ""}));
+    line(18, json!({"waits_for": "Alder"}));
+    assert_eq!(
+        strand_of(&w, "accounts")
+            .line()
+            .matches("since 2026-12-18")
+            .count(),
+        1
+    );
+    line(19, json!({"ended": true, "quote": "Statement of day 19."}));
+    line(20, json!({"open": "Get new ones.", "waits_for": "Alder"}));
+    assert!(
+        strand_of(&w, "accounts")
+            .line()
+            .contains("since 2026-12-20")
+    );
+}
+
+/// A hint stays through other work until an attended line says it is
+/// settled, or a later end; also when that line was noted before the night
+/// run read the chat.
+#[test]
+fn a_hint_stays_until_it_is_settled() {
+    let agreed = "Jo and I agreed on the twelfth of January.";
+    let night = "Jo moved the day to the twenty-fourth of December.";
+    let hint = "Now due 24 December.";
+    for settled_first in [false, true] {
+        let w = World::new(&["birch"]);
+        w.chat("s-1", &[(agreed, "2026-12-01T09:00:00Z")]);
+        w.note("s-1", json!({"log": [a_line("spec", 1, json!({"open": "Send it.", "due": "2027-01-12", "due_is": "agreed", "quote": agreed}))]})).unwrap();
+        w.chat("s-n", &[(night, "2026-12-08T09:00:00Z")]);
+        w.chat(
+            "s-2",
+            &[
+                ("Now the examples.", "2026-12-09T09:00:00Z"),
+                ("That move was another paper.", "2026-12-10T09:00:00Z"),
+            ],
+        );
+        let read = || by_night(&w, "s-n", a_line("spec", 1, json!({"open": hint}))).unwrap();
+        let send = |l: Value| w.note("s-2", json!({"log": [l]})).unwrap().strands[0].clone();
+        if !settled_first {
+            read();
+            let t = send(a_line("spec", 1, json!({"done": "Updated the examples."})));
+            assert!(t.contains(hint) && t.contains("hint_settled = true"), "{t}");
+            assert!(w.card("birch").contains(hint) && view(&w, "2026-12-20").contains(hint));
+        }
+        let t = send(a_line("spec", 2, json!({"hint_settled": true})));
+        assert_eq!(
+            t.contains("there is no hint to settle so far"),
+            settled_first,
+            "{t}"
+        );
+        if settled_first {
+            read();
+        }
+        assert!(!w.card("birch").contains(hint), "{settled_first}");
+        assert_eq!(strand_of(&w, "spec").due.as_deref(), Some("2027-01-12"));
+        // Not by a night run.
+        w.chat("s-m", &[("Something else.", "2026-12-11T09:00:00Z")]);
+        let e = by_night(&w, "s-m", a_line("spec", 1, json!({"hint_settled": true})));
+        assert!(e.unwrap_err().contains("leave out hint_settled"));
+        // A later end settles it; taken back, the hint stands again.
+        by_night(
+            &w,
+            "s-m",
+            a_line("spec", 1, json!({"open": "Perhaps a table."})),
+        )
+        .unwrap();
+        let end = "The spec is with Jo now.";
+        w.chat(
+            "s-3",
+            &[
+                (end, "2026-12-12T09:00:00Z"),
+                ("No, that was another one.", "2026-12-13T09:00:00Z"),
+            ],
+        );
+        w.note(
+            "s-3",
+            json!({"log": [a_line("spec", 1, json!({"ended": true, "quote": end}))]}),
+        )
+        .unwrap();
+        assert!(!w.card("birch").contains("Perhaps a table."));
+        w.note(
+            "s-3",
+            json!({"log": [a_line("spec", 2, json!({"ended": false}))]}),
+        )
+        .unwrap();
+        assert!(w.card("birch").contains("Perhaps a table."));
+    }
+}
+
+/// A day wrongly taken as agreed is taken back in one line, to a target or
+/// to nothing; the answer beside the quoted words says how.
+#[test]
+fn a_wrong_agreed_day_is_taken_back_in_one_line() {
+    let said = "Jo hopes to have it by the ninth of January.";
+    for (fix, due) in [
+        (
+            json!({"due": "2027-01-09", "due_is": "proposed"}),
+            Some("2027-01-09"),
+        ),
+        (json!({"due": ""}), None),
+    ] {
+        let w = World::new(&["birch"]);
+        w.chat("s-1", &[(said, "2026-12-01T09:00:00Z")]);
+        let day =
+            json!({"open": "Send it.", "due": "2027-01-09", "due_is": "agreed", "quote": said});
+        let t = w
+            .note("s-1", json!({"log": [a_line("spec", 1, day)]}))
+            .unwrap()
+            .strands[0]
+            .clone();
+        assert!(
+            t.contains(said) && t.contains("due_is = \"proposed\"") && t.contains("due = \"\""),
+            "{t}"
+        );
+        let t = w
+            .note("s-1", json!({"log": [a_line("spec", 1, fix)]}))
+            .unwrap()
+            .strands[0]
+            .clone();
+        assert!(t.contains("no longer: due 2027-01-09"), "{t}");
+        let s = strand_of(&w, "spec");
+        assert_eq!(
+            (s.due.as_deref(), s.due_is.is_firm(), s.due_rests_on),
+            (due, false, None)
+        );
+        assert!(!view(&w, "2027-02-20").contains("overdue"));
     }
 }

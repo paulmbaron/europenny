@@ -98,7 +98,7 @@ pub struct NoteLog {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
     /// Whether that day binds, and the filed paper that states it.
-    #[serde(default, skip_serializing_if = "DueIs::is_proposed")]
+    #[serde(default, skip_serializing_if = "DueIs::is_unsaid")]
     pub due_is: DueIs,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
@@ -107,6 +107,9 @@ pub struct NoteLog {
     /// True ends the strand; false says that its end was wrong.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<bool>,
+    /// What unattended runs noted as open up to this message is settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hint_settled: bool,
     /// The person's words that ended it, or that the day rests on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
@@ -150,7 +153,7 @@ const RESOLUTION: [&str; 12] = [
     "unit",
     "proposal_reason",
 ];
-const LOG: [&str; 15] = [
+const LOG: [&str; 16] = [
     "area",
     "done",
     "open",
@@ -162,6 +165,7 @@ const LOG: [&str; 15] = [
     "source",
     "to",
     "ended",
+    "hint_settled",
     "quote",
     "position",
     "at",
@@ -435,6 +439,9 @@ pub fn render_area_log(area: &str, notes: &[SessionNote], unreadable: usize) -> 
                     let v = if v.is_empty() { "(cleared)" } else { v };
                     let _ = writeln!(s, "- {what}{strand}: {}", europenny_facts::one_line(v));
                 }
+            }
+            if l.hint_settled {
+                let _ = writeln!(s, "- hint settled{strand}");
             }
             if !l.files.is_empty() {
                 let _ = writeln!(
