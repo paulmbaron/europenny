@@ -145,6 +145,10 @@ pub struct LogDraft {
     /// its end was wrong, it stands as before.
     #[serde(default)]
     pub ended: Option<bool>,
+    /// The person was asked about what unattended runs noted as open up to
+    /// this message: it is in this line if it holds.
+    #[serde(default)]
+    pub hint_settled: bool,
     #[serde(default)]
     pub quote: Option<String>,
 }
@@ -990,7 +994,7 @@ fn of_strand(slug: &str, x: &LogDraft) -> String {
 fn in_words(x: &LogDraft) -> String {
     let mut out = String::new();
     let kind = match x.due_is {
-        DueIs::Proposed => "",
+        DueIs::Unsaid | DueIs::Proposed => "",
         DueIs::Agreed => " (agreed)",
         DueIs::Set => " (set)",
     };
@@ -1968,7 +1972,8 @@ pub fn note_session(
                 position: None,
                 waits_for: None,
                 due: None,
-                due_is: DueIs::Proposed,
+                due_is: DueIs::Unsaid,
+                hint_settled: false,
                 source: None,
                 to: None,
                 ended: None,
@@ -2292,6 +2297,7 @@ pub fn note_session(
                 .map(|v| europenny_facts::one_line(v.trim())),
             to: x.to.as_ref().map(|v| europenny_facts::one_line(v.trim())),
             ended: x.ended,
+            hint_settled: x.hint_settled,
             quote: x
                 .quote
                 .as_ref()
