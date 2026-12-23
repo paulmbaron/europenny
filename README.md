@@ -57,7 +57,7 @@ What you planned, what you decided and what actually happened are three differen
 
 - **What you said,** in your own words, with the date. Change your mind, and the old version moves to the history.
 - **What you are in the middle of:** the move, the job hunt, five clients at once. Each project keeps what is open, whose turn it is, and a date if you agreed on one with someone.
-- **What matters now:** ask, and you get at most seven lines across all projects, overdue and promised things first. She never ticks anything off on her own; only your word does.
+- **What matters now:** ask, and you get about seven lines across all projects, never leaving out what is overdue. She never ticks anything off on her own; only your word does.
 - **What your papers say.** Point your assistant to a contract, a bill, a saved photo of a letter. It reads the paper, europenny checks and files it.
 - **Where she knows it from:** you said it, a paper says it, or it is only an estimate. What she has not read, she says so.
 
