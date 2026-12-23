@@ -3861,6 +3861,49 @@ fn what_a_statement_settles_is_kept_with_the_record() {
     assert!(settled_deadlines(&w.data).unwrap().is_empty());
 }
 
+/// A strand's day may rest on a filed paper instead of the person's words:
+/// one that states it as a deadline, not another day.
+#[test]
+fn a_day_may_rest_on_a_filed_paper() {
+    let w = World::new();
+    let sheet = "auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md";
+    let text = std::fs::read_to_string(w.data.join(sheet)).unwrap();
+    let due = "deadlines:\n  - {date: 2026-12-30, what: Return the car}\n---\nConfirmation.";
+    std::fs::write(w.data.join(sheet), text.replace("---\nConfirmation.", due)).unwrap();
+    let p: Project = serde_json::from_value(json!({"title": "Birch", "goal": "Hand it over.",
+        "state": "active", "since": "2026-10-01T08:00:00Z"}))
+    .unwrap();
+    let p = Project {
+        slug: "birch".into(),
+        ..p
+    };
+    std::fs::write(w.data.join(PROJECTS_FILE), render_projects(&[p])).unwrap();
+    let chat = w.transcript("s-1", &[typed("The paper has the day.", &day(10, 9))]);
+    w.mark("s-1", &chat);
+    let note = |due: &str| {
+        w.note(json!({"session": "s-1", "stamp": w.stamp("s-1"), "log": [{
+            "area": "projects/birch", "strand": "return", "done": "Read it.", "open": "Return the car.",
+            "position": 1, "due": due, "due_is": "set",
+            "source": "2026-03-20-beispiel-leasing-bestaetigung"}]}))
+    };
+    assert!(
+        note("2026-12-29")
+            .unwrap_err()
+            .to_string()
+            .contains("log 1: source: ")
+    );
+    note("2026-12-30").unwrap();
+    let s = &project_card(&w.data, "birch").unwrap().strands[0];
+    assert_eq!(
+        (s.due_is, s.due.as_deref()),
+        (DueIs::Set, Some("2026-12-30"))
+    );
+    assert_eq!(
+        s.due_rests_on.as_deref(),
+        Some("2026-03-20-beispiel-leasing-bestaetigung")
+    );
+}
+
 /// `settles` is added to one record of a noted chat by a normal note; the
 /// other records and log lines stay, and only a re-read judges them.
 #[test]

@@ -10,6 +10,7 @@
 //! value. The area logs are generated from all blocks, newest first, and
 //! only read by people and sessions, never parsed back.
 
+use crate::strand::{DueIs, due_word};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -96,15 +97,23 @@ pub struct NoteLog {
     pub waits_for: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub due: Option<String>,
+    /// Whether that day binds, and the filed paper that states it.
+    #[serde(default, skip_serializing_if = "DueIs::is_proposed")]
+    pub due_is: DueIs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub to: Option<String>,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub ended: bool,
-    /// The person's words that ended it.
+    /// True ends the strand; false says that its end was wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
+    /// The person's words that ended it, or that the day rests on.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
-    /// Written by the tool on a strand's line: the time of the last typed
-    /// message the note covers.
+    /// The typed message a strand's line rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    /// Written by the tool on a strand's line: the time of that message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
@@ -138,7 +147,7 @@ const RESOLUTION: [&str; 12] = [
     "unit",
     "proposal_reason",
 ];
-const LOG: [&str; 11] = [
+const LOG: [&str; 14] = [
     "area",
     "done",
     "open",
@@ -146,9 +155,12 @@ const LOG: [&str; 11] = [
     "strand",
     "waits_for",
     "due",
+    "due_is",
+    "source",
     "to",
     "ended",
     "quote",
+    "position",
     "at",
 ];
 
@@ -400,9 +412,17 @@ pub fn render_area_log(area: &str, notes: &[SessionNote], unreadable: usize) -> 
             }
             for (what, v) in [
                 ("waits for", &l.waits_for),
-                ("due", &l.due),
-                ("to", &l.to),
-                ("ended by the person's words", &l.quote),
+                (due_word(l.due_is), &l.due),
+                ("the day is on", &l.source),
+                ("for", &l.to),
+                (
+                    if l.ended == Some(true) {
+                        "ended by the person's words"
+                    } else {
+                        "the day by the person's words"
+                    },
+                    &l.quote,
+                ),
             ] {
                 if let Some(v) = v {
                     let v = if v.is_empty() { "(cleared)" } else { v };

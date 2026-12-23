@@ -26,7 +26,7 @@ fn row(id: &str, up: &str, n: u32, more: Value) -> String {
     o.to_string()
 }
 
-fn typed(id: &str, up: &str, n: u32, words: Value) -> String {
+pub(crate) fn typed(id: &str, up: &str, n: u32, words: Value) -> String {
     let more = json!({"type": "user", "promptSource": "typed", "origin": {"kind": "human"},
         "message": {"role": "user", "content": words}});
     row(id, up, n, more)
@@ -44,14 +44,14 @@ fn done(id: &str, up: &str, n: u32) -> String {
 }
 
 /// The client's line with the first message after a rewind.
-fn rewound() -> String {
+pub(crate) fn rewound() -> String {
     json!({"type": "last-prompt", "explicit": true, "sessionId": ID,
         "leafUuid": "00000000-0000-0000-0000-000000000000"})
     .to_string()
 }
 
 /// Two turns, the second one about the car.
-fn chat() -> Vec<String> {
+pub(crate) fn chat() -> Vec<String> {
     vec![
         typed("m1", "", 1, json!(BOAT)),
         reply("a1", "m1", 2, "And the car?"),

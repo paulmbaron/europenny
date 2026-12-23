@@ -73,6 +73,19 @@ impl World {
         if d.get("stamp").is_none() {
             d["stamp"] = json!(self.stamp(id));
         }
+        // A strand's line rests on the last message, unless the test says.
+        let p = self.root.join("p").join(format!("{id}.jsonl"));
+        let last = std::fs::read_to_string(p).unwrap().lines().count();
+        for l in d
+            .get_mut("log")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            if l.get("strand").is_some() && l.get("position").is_none() {
+                l["position"] = json!(last);
+            }
+        }
         self.send(d, NOW, By::Full)
     }
 
@@ -159,17 +172,17 @@ fn a_strand_lives_until_the_person_ends_it() {
     let out = w
         .note("s-1", json!({"log": [
             {"area": AREA, "strand": "export-spec", "done": "Listed the fields.", "open": "Send the export spec.",
-             "waits_for": "Me", "to": "Jo", "due": "2027-01-09"},
+             "waits_for": "Me", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": said},
             {"area": AREA, "strand": "test-data", "done": "Asked for it.", "open": "Load the test data.", "waits_for": "Birch"},
             {"area": AREA, "done": "Tidied the folder."}]}))
         .unwrap();
     assert_eq!(
         out.strands[0],
-        "strand birch / export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, to Jo, waits for me]"
+        "strand birch / export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]"
     );
     let t = w.card("birch");
     assert!(
-        t.contains("open strands (2; the sessions' words):\n  export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, to Jo, waits for me]\n  test-data, 2026-12-10: Load the test data. [waits for Birch]\n"),
+        t.contains("open strands (2; the sessions' words):\n  export-spec, 2026-12-10: Send the export spec. [due 2027-01-09, for Jo, waits for me]\n  test-data, 2026-12-10: Load the test data. [waits for Birch]\n"),
         "{t}"
     );
     // A line without `open` leaves the text, the date and the promise.
@@ -185,10 +198,10 @@ fn a_strand_lives_until_the_person_ends_it() {
     assert_eq!(s.due.as_deref(), Some("2027-01-09"));
     assert!(s.line().ends_with("(last line 2026-12-12)"), "{}", s.line());
     // Ending: the person's words, checked, and never unattended.
-    chat.push(("Sent it to Jo. What is next?", "2026-12-14T09:00:00Z"));
+    chat.push(("Sent it to Jo this morning.", "2026-12-14T09:00:00Z"));
     w.chat("s-1", &chat);
     let end = |quote: Option<&str>| {
-        let mut l = json!({"area": AREA, "strand": "export-spec", "done": "Spec is in docs/export.md.", "ended": true});
+        let mut l = json!({"area": AREA, "strand": "export-spec", "done": "Spec is in docs/export.md.", "ended": true, "position": 3});
         if let Some(q) = quote {
             l["quote"] = json!(q);
         }
@@ -198,23 +211,35 @@ fn a_strand_lives_until_the_person_ends_it() {
         (None, "ended needs quote"),
         (
             Some("Done, the spec went out."),
-            "only the person ends a strand",
+            "not in the person's own words",
         ),
-        (Some("What is next?"), "question"),
+        (Some("Sent it"), "quote it whole"),
     ] {
         let e = w.send(end(quote), NOW, By::Full).unwrap_err().to_string();
         assert!(e.contains(why), "{why}: {e}");
     }
-    let e = w.send(end(Some("Sent it to Jo.")), NOW, By::Unattended);
+    let e = w.send(
+        end(Some("Sent it to Jo this morning.")),
+        NOW,
+        By::Unattended,
+    );
     assert!(e.unwrap_err().to_string().contains("only the person ends"));
     assert!(strand_of(&w, "export-spec").is_live());
-    let out = w.send(end(Some("Sent it to Jo.")), NOW, By::Full).unwrap();
+    let out = w
+        .send(end(Some("Sent it to Jo this morning.")), NOW, By::Full)
+        .unwrap();
     assert_eq!(
         out.strands[0],
-        "strand birch / export-spec ended: \"Sent it to Jo.\""
+        "strand birch / export-spec ended: \"Sent it to Jo this morning.\""
     );
     let t = w.card("birch");
-    assert!(t.contains("ended strands: export-spec 2026-12-14\n"), "{t}");
+    assert!(t.contains("  export-spec ended 2026-12-14 by \"Sent it to Jo this morning.\": Send the export spec. [due 2027-01-09, for Jo, waits for me]\n"), "{t}");
+    let later = europenny_facts::parse_iso_date("2026-12-29");
+    let c = project_card_cached(&w.data, "birch", later, &mut ViewCache::default()).unwrap();
+    assert!(
+        c.render_text()
+            .contains("ended strands: export-spec 2026-12-14\n")
+    );
     // A later line without `open` does not wake it; one with `open` does,
     // and the old promise is gone.
     chat.push(("The spec has a typo.", "2026-12-15T09:00:00Z"));
@@ -243,7 +268,7 @@ fn a_strand_lives_until_the_person_ends_it() {
     for want in [
         "- open (export-spec): Send the export spec.",
         "- due (export-spec): 2027-01-09",
-        "- ended by the person's words (export-spec): Sent it to Jo.",
+        "- ended by the person's words (export-spec): Sent it to Jo this morning.",
         "- done: Tidied the folder.",
     ] {
         assert!(log.contains(want), "{want}: {log}");
@@ -289,6 +314,7 @@ fn the_newest_line_is_the_one_said_last() {
     w.note("s-mid", line("Moved it.", "Prepare for April."))
         .unwrap();
     let mut d = line("Planned.", "Prepare for March.");
+    d["log"][0]["position"] = json!(1);
     d["stamp"] = json!(first);
     let out = w.note("s-long", d).unwrap();
     assert!(
@@ -366,7 +392,7 @@ fn a_strand_line_is_checked() {
     for (lines, why) in [
         (
             vec![l(json!({"strand": "audit-exports", "open": "y"}))],
-            "resembles `audit-export` of birch (live)",
+            "resembles `audit-export` of birch (live). Is it the same matter?",
         ),
         (
             vec![l(json!({"strand": "Go Live", "open": "y"}))],
@@ -393,7 +419,7 @@ fn a_strand_line_is_checked() {
             vec![l(
                 json!({"strand": "go-live", "open": "y", "quote": "Let us begin."}),
             )],
-            "quote goes with ended",
+            "quote goes with ended, or with due_is",
         ),
         (
             vec![
@@ -438,59 +464,49 @@ fn a_strand_line_is_checked() {
     let l = lines.iter().find(|l| l.area == "general").unwrap();
     assert_eq!(
         l.open.as_deref(),
-        Some("Write the offer.; due 2027-01-20; to Lin")
+        Some("Write the offer.; target 2027-01-20; for Lin")
     );
     assert!(l.strand.is_none());
 }
 
-/// A note names the strand of its project that is quiet longest, and says
-/// when there are many; a project set to done lists what is still open.
+/// A project that falls silent says what is still open in it: all when it
+/// is done, what someone waits for or a day binds when it is parked. So does
+/// a note into it.
 #[test]
-fn what_is_quiet_and_what_is_left_is_said() {
+fn what_falls_silent_is_said() {
     let w = World::new(&["birch"]);
-    w.chat("s-1", &[("Two things to do.", "2026-11-10T09:00:00Z")]);
-    w.note("s-1", json!({"log": [
-        {"area": AREA, "strand": "training", "done": "x", "open": "Plan the sessions.", "waits_for": "me"},
-        {"area": AREA, "strand": "handbook", "done": "x", "open": "Write it."}]}))
-        .unwrap();
-    w.chat("s-2", &[("Now the handbook.", "2026-12-19T09:00:00Z")]);
-    let d = json!({"log": [{"area": AREA, "strand": "handbook", "done": "Wrote a page."}]});
+    w.chat("s-1", &[("The report goes to Jo.", "2026-11-10T09:00:00Z")]);
+    w.note(
+        "s-1",
+        json!({"log": [
+        {"area": AREA, "strand": "report", "done": "x", "open": "Send it.", "to": "Jo"},
+        {"area": AREA, "strand": "handbook", "done": "x", "open": "Write it."}]}),
+    )
+    .unwrap();
+    let set = |state: &str| {
+        let d = json!({"action": "change", "slug": "birch", "state": state});
+        set_project(&w.data, &serde_json::from_value(d).unwrap(), NOW, By::Full)
+            .unwrap()
+            .notes
+    };
+    assert_eq!(
+        set("parked"),
+        ["still open in birch, which is silent from now on: report, 2026-11-10: Send it. [for Jo]"]
+    );
+    assert_eq!(set("done").len(), 2);
+    w.chat("s-2", &[("Alex gets a copy too.", "2026-12-19T09:00:00Z")]);
+    let d = json!({"log": [{"area": AREA, "strand": "copy", "done": "x", "open": "Send a copy.", "to": "Alex"}]});
     let out = w.note("s-2", d).unwrap();
     assert!(
-        out.strands.iter().any(|l| l.starts_with("quiet for 40 days in birch: training, 2026-11-10: Plan the sessions. [waits for me]. If it fits, ask")),
-        "{:?}", out.strands
-    );
-    w.chat("s-3", &[("And seven more.", "2026-12-20T09:00:00Z")]);
-    let names = ["roof", "cellar", "window", "garden", "kitchen", "stairs"];
-    let logs: Vec<Value> = names
-        .iter()
-        .map(|n| json!({"area": AREA, "strand": n, "done": "x", "open": "Do it."}))
-        .collect();
-    let out = w.note("s-3", json!({"log": logs})).unwrap();
-    assert!(
-        out.strands
-            .iter()
-            .any(|l| l.contains("birch has 8 live strands")),
+        out.strands[0].ends_with("; birch is done: nothing in it shows among what matters now"),
         "{:?}",
         out.strands
     );
-    let done = json!({"action": "change", "slug": "birch", "state": "done"});
-    let out = set_project(
-        &w.data,
-        &serde_json::from_value(done).unwrap(),
-        NOW,
-        By::Full,
-    )
-    .unwrap();
-    assert_eq!(out.notes.len(), 8, "{:?}", out.notes);
-    assert!(out.notes.iter().any(|n| {
-        n.starts_with("still open in birch, which is silent from now on: training, 2026-11-10")
-    }));
-    assert_eq!(project_card(&w.data, "birch").unwrap().strands.len(), 8);
 }
 
 /// One strand of the invented record: project, name, the day of its line,
-/// whose turn, to whom, the agreed day, what is open; empty for none.
+/// whose turn, for whom, the agreed day (`~`: a target), what is open;
+/// empty for none.
 type Row = (
     &'static str,
     &'static str,
@@ -528,7 +544,7 @@ const RECORD: [Row; 43] = [
     ("alder", "monitoring", "2026-12-11", "", "", "", "Choose the alarms"),
     ("alder", "pilot", "2026-12-01", "ENDED", "P. Novak", "2026-12-01", "Report on the pilot"),
     ("dahlia", "contract", "2026-11-30", "Dahlia", "", "", "Signed contract"),
-    ("dahlia", "sessions", "2026-11-26", "me", "", "", "Plan the training sessions"),
+    ("dahlia", "sessions", "2026-11-26", "me", "", "~2026-12-22", "Plan the training sessions"),
     ("dahlia", "firewall", "2026-12-16", "Dahlia", "", "", "Open the port"),
     ("dahlia", "reporting", "2026-12-17", "", "", "", "Add the monthly view"),
     ("dahlia", "mailbox", "2026-12-09", "", "", "", "Sort the old mails"),
@@ -538,7 +554,7 @@ const RECORD: [Row; 43] = [
     ("elm", "licences", "2026-12-18", "Elm", "", "", "Number of licences"),
     ("elm", "discovery", "2026-12-18", "", "", "", "Read the process map"),
     ("elm", "offer", "2026-12-18", "me", "", "", "Price the second phase"),
-    ("elm", "glossary", "2026-12-07", "", "", "", "Collect the terms"),
+    ("elm", "glossary", "2026-12-07", "", "", "~2026-12-15", "Collect the terms"),
     ("internal", "laptop-order", "2026-12-10", "the IT desk", "", "", "Delivery date"),
     ("internal", "demo", "2026-12-16", "", "", "", "Shorten the demo"),
     ("internal", "onboarding", "2026-12-14", "", "", "", "Finish the last course"),
@@ -552,16 +568,16 @@ const RECORD: [Row; 43] = [
 
 /// The answer key: written from the rules of the view before it was run.
 const KEY: [&str; 7] = [
-    "overdue 3 days  birch / audit-export: Send the export spec, to J. Okafor [me]",
+    "overdue 3 days  birch / audit-export: Send the export spec, for J. Okafor [me]",
     "overdue 1 day  cedar / invoice-data: Sample of the invoice data [waits for Cedar]",
     "due 2026-12-22  certification / exam: Sit the exam [me]",
-    "due 2026-12-23  alder / go-live: Confirm the date, to M. Lindqvist [me]",
+    "due 2026-12-23  alder / go-live: Confirm the date, for M. Lindqvist [me]",
     "due 2026-12-24  birch / workshop: Send the agenda [me]",
     "due 2026-12-27  birch / access-list: Names of the test users [waits for Birch]",
     // Birch has its three lines: its older promise is counted.
-    "owed  alder / rate-limit: Answer on the call limits, to P. Novak [me, since 2026-12-12]",
+    "awaited  alder / rate-limit: Answer on the call limits, for P. Novak [me, since 2026-12-12]",
 ];
-const KEY_COUNTS: &str = "not shown: 2 owed to someone, 2 waiting for others over 14 days, 1 waiting for the person, quiet 21 days or more, 4 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 16 moving";
+const KEY_COUNTS: &str = "not shown: 2 meant for someone, no day agreed, 2 waiting for others over 14 days, 1 waiting for the person, quiet 21 days or more, 4 due later, 6 waiting for others up to 14 days, 2 untouched over 60 days, 16 moving";
 
 /// Writes `rows` as the notes of one chat each.
 fn record(w: &World, rows: &[Row]) {
@@ -576,7 +592,11 @@ fn record(w: &World, rows: &[Row]) {
             open: some(open),
             strand: some(name),
             waits_for: some(turn).filter(|t| t != "ENDED"),
-            due: some(due),
+            due: some(due.trim_start_matches('~')),
+            due_is: match due.is_empty() || due.starts_with('~') {
+                true => DueIs::Proposed,
+                false => DueIs::Agreed,
+            },
             to: some(to),
             at: some(&at),
             ..NoteLog::default()
@@ -586,9 +606,11 @@ fn record(w: &World, rows: &[Row]) {
             log.push(NoteLog {
                 open: None,
                 due: None,
+                due_is: DueIs::Proposed,
                 to: None,
-                ended: true,
+                ended: Some(true),
                 quote: Some("That is done.".into()),
+                at: some(&format!("{day}T10:00:00.000Z")),
                 ..log[0].clone()
             });
         }
@@ -688,6 +710,7 @@ fn a_new_strand_asks_to_look_elsewhere_once() {
     w.chat("s-3", &[("The login fails.", "2026-12-12T09:00:00Z")]);
     let mut d = line(json!({"strand": "login", "open": "y"}));
     d["session"] = json!("s-3");
+    d["log"][0]["position"] = json!(1);
     d["stamp"] = json!(w.stamp("s-3"));
     assert_eq!(said(w.send(d, NOW, By::Unattended).unwrap()), 0);
     let alone = World::new(&["birch"]);
@@ -695,5 +718,468 @@ fn a_new_strand_asks_to_look_elsewhere_once() {
     assert_eq!(
         said(alone.note("s-1", line(json!({"open": "y"}))).unwrap()),
         0
+    );
+}
+
+/// A line counts from the message it rests on, not from the end of the part
+/// the note covers: a chat that goes on later does not make its old words
+/// new, whichever note is written first.
+#[test]
+fn a_line_counts_from_its_message() {
+    let line = |pos: usize, open: &str| json!({"log": [{"area": AREA, "strand": "go-live", "done": "x", "open": open, "position": pos}]});
+    let march = [
+        ("We go live in March.", "2026-12-01T09:00:00Z"),
+        ("Good morning again.", "2026-12-07T09:00:00Z"),
+    ];
+    let april = [("We go live in April after all.", "2026-12-04T09:00:00Z")];
+    let open = |w: &World| strand_of(w, "go-live").open;
+    for late in [true, false] {
+        let w = World::new(&["birch"]);
+        w.chat("s-a", &march);
+        w.chat("s-b", &april);
+        if late {
+            w.note("s-b", line(1, "Prepare for April.")).unwrap();
+        }
+        w.note("s-a", line(1, "Prepare for March.")).unwrap();
+        if !late {
+            w.note("s-b", line(1, "Prepare for April.")).unwrap();
+        }
+        assert_eq!(open(&w).as_deref(), Some("Prepare for April."), "{late}");
+        // Read again as a whole: the same.
+        let mut d = line(1, "Prepare for the first of March.");
+        d["reread"] = json!(true);
+        w.note("s-a", d).unwrap();
+        assert_eq!(open(&w).as_deref(), Some("Prepare for April."), "{late}");
+    }
+    // Two lines of one strand in a note, each at its message.
+    let w = World::new(&["birch"]);
+    w.chat("s-a", &march);
+    let mut d = line(2, "Book the room.");
+    d["log"]
+        .as_array_mut()
+        .unwrap()
+        .push(line(1, "Prepare for March.")["log"][0].clone());
+    let out = w.note("s-a", d).unwrap();
+    assert_eq!(
+        out.strands
+            .iter()
+            .filter(|l| l.starts_with("strand "))
+            .count(),
+        1
+    );
+    assert_eq!(open(&w).as_deref(), Some("Book the room."));
+    // The message must be there, typed, and in the part read.
+    w.chat("s-b", &april);
+    let send = |pos: Value, by: By| {
+        let mut l = line(1, "y")["log"][0].clone();
+        l["position"] = pos;
+        w.send(
+            json!({"session": "s-b", "stamp": w.stamp("s-b"), "log": [l]}),
+            NOW,
+            by,
+        )
+        .map_err(|e| e.to_string())
+    };
+    assert!(
+        send(Value::Null, By::Full)
+            .unwrap_err()
+            .contains("needs position")
+    );
+    assert!(
+        send(json!(2), By::Full)
+            .unwrap_err()
+            .contains("no typed message at position 2")
+    );
+}
+
+/// An end is as old as the words it quotes: what was opened after them stays
+/// open.
+#[test]
+fn an_older_end_does_not_close_newer_work() {
+    let sent = [
+        ("I sent the draft to Alex.", "2026-12-02T09:00:00Z"),
+        ("Good morning again.", "2026-12-07T09:00:00Z"),
+    ];
+    let wants = [("Alex wants a revision.", "2026-12-04T09:00:00Z")];
+    let line = |more: Value| {
+        let mut l = json!({"area": AREA, "strand": "draft", "done": "x", "position": 1});
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"log": [l]})
+    };
+    let end = || line(json!({"ended": true, "quote": sent[0].0}));
+    for end_first in [true, false] {
+        let w = World::new(&["birch"]);
+        w.chat(
+            "s-0",
+            &[("Alex gets a draft from me.", "2026-12-01T09:00:00Z")],
+        );
+        w.note("s-0", line(json!({"open": "Send the draft."})))
+            .unwrap();
+        w.chat("s-a", &sent);
+        w.chat("s-b", &wants);
+        if end_first {
+            w.note("s-a", end()).unwrap();
+            assert!(!strand_of(&w, "draft").is_live());
+        }
+        w.note("s-b", line(json!({"open": "Revise the draft."})))
+            .unwrap();
+        if !end_first {
+            let e = w.note("s-a", end()).unwrap_err().to_string();
+            assert!(
+                e.contains("2026-12-04") && e.contains("Revise the draft."),
+                "{e}"
+            );
+            w.note("s-a", line(json!({}))).unwrap();
+        }
+        let s = strand_of(&w, "draft");
+        assert!(s.is_live(), "{end_first}");
+        assert_eq!(s.open.as_deref(), Some("Revise the draft."));
+    }
+}
+
+/// The person rewinds the chat past a noted message: the line that rests on
+/// it no longer counts, and the strand stands as the lines before left it.
+#[test]
+fn a_line_on_words_taken_back_does_not_count() {
+    use crate::rewind_tests::{chat, rewound, typed};
+    let w = World::new(&["birch"]);
+    let put = |lines: &[String]| {
+        let p = w.root.join("p/s-rewound.jsonl");
+        std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+        sweep(&w.data, NOW, false).unwrap();
+    };
+    let line = |name: &str, pos: usize, open: &str| json!({"area": AREA, "strand": name, "done": format!("Did {open}"), "open": open, "position": pos});
+    let mut lines = chat();
+    put(&lines);
+    w.note("s-rewound", json!({"log": [line("sale", 1, "Sell the boat."), line("sale", 2, "Sell the car."), line("papers", 2, "Find the papers.")]}))
+        .unwrap();
+    assert_eq!(strand_of(&w, "sale").open.as_deref(), Some("Sell the car."));
+    lines.push(typed("m3", "d1", 5, json!("Not under 4000.")));
+    lines.push(rewound());
+    put(&lines);
+    assert_eq!(
+        strand_of(&w, "sale").open.as_deref(),
+        Some("Sell the boat.")
+    );
+    let card = project_card(&w.data, "birch").unwrap();
+    assert_eq!((card.strands.len(), card.ended_strands.len()), (1, 0));
+    // The line itself is kept and says so.
+    let (all, _) = log_lines(&w.data).unwrap();
+    let l = all.iter().find(|l| l.done == "Did Sell the car.").unwrap();
+    assert_eq!(
+        l.strand_state.as_deref(),
+        Some("line not counted: its message was taken back")
+    );
+    let e = w.note("s-rewound", json!({"log": [line("sale", 2, "Sell it.")]}));
+    assert!(
+        e.unwrap_err()
+            .to_string()
+            .contains("message 2 was taken back")
+    );
+}
+
+/// What does not end a strand: a word with nothing before it, a sentence a
+/// question follows, one out of a long text that may be a paste, and words
+/// of an earlier part of the chat, whatever they were about.
+#[test]
+fn a_doubtful_end_is_asked_about() {
+    let w = World::new(&["birch"]);
+    w.chat(
+        "s-0",
+        &[("Jo gets the export spec by Friday.", "2026-12-01T09:00:00Z")],
+    );
+    w.note("s-0", json!({"log": [{"area": AREA, "strand": "export-spec", "done": "x", "open": "Send it.", "to": "Jo"}]}))
+        .unwrap();
+    let long = format!(
+        "{} The spec went out last week. And so on.",
+        "Some notes of the call follow here. ".repeat(80)
+    );
+    let mut chat = vec![("Done.", "2026-12-02T09:00:00Z")];
+    w.chat("s-1", &chat);
+    w.note(
+        "s-1",
+        json!({"log": [{"area": "general", "done": "Booked the dentist."}]}),
+    )
+    .unwrap();
+    chat.push(("ok", "2026-12-03T09:00:00Z"));
+    chat.push((
+        "It went out I think. Can you check?",
+        "2026-12-04T09:00:00Z",
+    ));
+    chat.push((&long, "2026-12-05T09:00:00Z"));
+    w.chat("s-1", &chat);
+    for (pos, quote, why) in [
+        (1, "Done.", "was noted before"),
+        (2, "ok", "a short answer"),
+        (3, "It went out I think.", "a question follows it"),
+        (
+            4,
+            "The spec went out last week.",
+            "a paste the client did not mark",
+        ),
+    ] {
+        let d = json!({"log": [{"area": AREA, "strand": "export-spec", "done": "x", "ended": true, "quote": quote, "position": pos}]});
+        let e = w.note("s-1", d).unwrap_err().to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    assert!(strand_of(&w, "export-spec").is_live());
+}
+
+/// An unattended run that reads an old chat opens nothing that ended since.
+#[test]
+fn an_old_line_does_not_reopen_unattended() {
+    let w = World::new(&["birch"]);
+    let line = |more: Value| {
+        let mut l = json!({"area": AREA, "strand": "draft", "done": "x", "position": 1});
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"log": [l]})
+    };
+    w.chat(
+        "s-old",
+        &[
+            ("Alex gets a draft.", "2026-12-01T09:00:00Z"),
+            ("Hello again.", "2026-12-08T09:00:00Z"),
+        ],
+    );
+    w.chat(
+        "s-new",
+        &[("The draft is with Alex.", "2026-12-04T09:00:00Z")],
+    );
+    w.note(
+        "s-new",
+        line(json!({"ended": true, "quote": "The draft is with Alex."})),
+    )
+    .unwrap();
+    let mut d = line(json!({"open": "Send the draft."}));
+    (d["session"], d["stamp"]) = (json!("s-old"), json!(w.stamp("s-old")));
+    w.send(d, NOW, By::Unattended).unwrap();
+    let s = strand_of(&w, "draft");
+    assert_eq!(s.ended_on.as_deref(), Some("2026-12-04"));
+}
+
+/// A target is no agreed day: it is never due or late, and only the
+/// person's plain statement or a filed paper makes a day bind.
+#[test]
+fn a_target_is_no_agreed_day() {
+    let w = World::new(&["birch"]);
+    let chat = [
+        (
+            "Could we try for Friday the eleventh with Jo? It is only a goal, nothing is fixed yet.",
+            "2026-12-01T09:00:00Z",
+        ),
+        (
+            "Jo and I agreed on the ninth of January.",
+            "2026-12-02T09:00:00Z",
+        ),
+        (
+            "Maybe we manage it before Christmas.",
+            "2026-12-03T09:00:00Z",
+        ),
+    ];
+    w.chat("s-1", &chat);
+    let line = |pos: usize, more: Value| {
+        let mut l = json!({"area": AREA, "strand": "spec", "done": "x", "position": pos});
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        l
+    };
+    let day = europenny_facts::parse_iso_date("2026-12-20").unwrap();
+    for (more, why) in [
+        (
+            json!({"open": "Send it.", "due": "2026-12-11", "due_is": "agreed"}),
+            "needs quote",
+        ),
+        (
+            json!({"open": "Send it.", "due_is": "agreed", "quote": chat[0].0}),
+            "due_is goes with due",
+        ),
+        (
+            json!({"open": "Send it.", "due": "2026-12-11", "due_is": "agreed", "quote": "Could we try for Friday the eleventh with Jo?"}),
+            "question",
+        ),
+        (
+            json!({"open": "Send it.", "due": "2026-12-11", "due_is": "set", "source": "exam-letter"}),
+            "source: ",
+        ),
+    ] {
+        let e = w
+            .note("s-1", json!({"log": [line(1, more)]}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains(why), "{why}: {e}");
+    }
+    let target = line(
+        1,
+        json!({"open": "Send it.", "due": "2026-12-11", "to": "Jo", "waits_for": "me"}),
+    );
+    w.note("s-1", json!({"log": [target]})).unwrap();
+    let t = w.card("birch");
+    assert!(
+        t.contains("spec, 2026-12-01: Send it. [target 2026-12-11, for Jo, waits for me]"),
+        "{t}"
+    );
+    let now = projects_view(&w.data, false, day).unwrap().render_text();
+    assert!(
+        now.contains("  awaited  birch / spec: Send it., for Jo [me, since 2026-12-01]"),
+        "{now}"
+    );
+    assert!(!now.contains("overdue"), "{now}");
+    // Agreed, with the words it rests on; a later wish does not undo it.
+    w.chat("s-2", &chat);
+    let agreed = line(
+        2,
+        json!({"due": "2027-01-09", "due_is": "agreed", "quote": chat[1].0}),
+    );
+    w.note(
+        "s-2",
+        json!({"log": [agreed, line(3, json!({"due": "2026-12-23"}))]}),
+    )
+    .unwrap();
+    let s = strand_of(&w, "spec");
+    assert_eq!(
+        (s.due.as_deref(), s.due_is),
+        (Some("2027-01-09"), DueIs::Agreed)
+    );
+    assert_eq!(s.due_rests_on.as_deref(), Some(chat[1].0));
+    let v = serde_json::to_value(project_card(&w.data, "birch").unwrap()).unwrap();
+    assert_eq!(v["strands"][0]["due_rests_on"], chat[1].0);
+}
+
+/// A decision whose quote is a bare "yes" shows what the session made of it.
+#[test]
+fn a_bare_yes_shows_the_summary() {
+    let w = World::new(&["birch"]);
+    w.chat(
+        "s-1",
+        &[
+            ("Yes.", "2026-12-01T09:00:00Z"),
+            ("We keep the weekly call on Monday.", "2026-12-02T09:00:00Z"),
+        ],
+    );
+    let r = |topic: &str, text: &str, quote: &str, pos: usize| json!({"area": AREA, "kind": "decision", "topic": topic, "text": text, "quote": quote, "position": pos});
+    w.note("s-1", json!({"resolutions": [r("format", "Takes CSV.", "Yes.", 1), r("call", "Monday stays.", "We keep the weekly call on Monday.", 2)]}))
+        .unwrap();
+    let t = w.card("birch");
+    assert!(
+        t.contains(": \"Yes.\" (the session's summary: Takes CSV.)\n"),
+        "{t}"
+    );
+    assert!(!t.contains("Monday stays."), "{t}");
+}
+
+/// What is on record is not lost without a word: an unattended run cannot
+/// clear it, an attended one is told what went, a reread cannot leave a
+/// strand out, and a wrong end is taken back whole.
+#[test]
+fn nothing_is_lost_without_a_word() {
+    let w = World::new(&["birch"]);
+    let line = |more: Value| {
+        let mut l = json!({"area": AREA, "strand": "spec", "done": "x"});
+        l.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!({"log": [l]})
+    };
+    let agreed = "Jo and I agreed on the ninth of January.";
+    w.chat("s-1", &[(agreed, "2026-12-01T09:00:00Z")]);
+    let first = line(
+        json!({"open": "Send it.", "waits_for": "me", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": agreed}),
+    );
+    w.note("s-1", first).unwrap();
+    // Unattended.
+    let mut chat = vec![("Jo is away until March.", "2026-12-02T09:00:00Z")];
+    w.chat("s-2", &chat);
+    for f in ["waits_for", "due", "to"] {
+        let mut d = line(json!({f: "", "position": 1}));
+        (d["session"], d["stamp"]) = (json!("s-2"), json!(w.stamp("s-2")));
+        let e = w.send(d, NOW, By::Unattended).unwrap_err().to_string();
+        assert!(e.contains("takes back what is on record"), "{e}");
+    }
+    // A wrong end, taken back: day and promise are there again.
+    let end = "The spec is with Jo now.";
+    chat.push((end, "2026-12-03T09:00:00Z"));
+    w.chat("s-2", &chat);
+    w.note("s-2", line(json!({"ended": true, "quote": end})))
+        .unwrap();
+    chat.push(("No, that was another paper.", "2026-12-04T09:00:00Z"));
+    w.chat("s-2", &chat);
+    w.note("s-2", line(json!({"ended": false}))).unwrap();
+    let s = strand_of(&w, "spec");
+    assert_eq!(
+        (s.is_live(), s.due.as_deref(), s.to.as_deref()),
+        (true, Some("2027-01-09"), Some("Jo"))
+    );
+    // Opened again as new work: what fell away is named. So when cleared.
+    let gone =
+        "; no longer: due 2027-01-09, for Jo, waits for me (give it again if it still holds)";
+    let more = [
+        ("Now it is with Jo for good.", "2026-12-05T09:00:00Z"),
+        ("Jo wants another chapter.", "2026-12-06T09:00:00Z"),
+    ];
+    chat.push(more[0]);
+    w.chat("s-2", &chat);
+    w.note("s-2", line(json!({"ended": true, "quote": more[0].0})))
+        .unwrap();
+    chat.push(more[1]);
+    w.chat("s-2", &chat);
+    let out = w
+        .note(
+            "s-2",
+            line(json!({"open": "Write the chapter.", "to": "Jo"})),
+        )
+        .unwrap();
+    assert!(
+        out.strands[0].contains("; no longer: due 2027-01-09, waits for me (give"),
+        "{:?}",
+        out.strands
+    );
+    let clear = World::new(&["birch"]);
+    clear.chat("s-1", &[(agreed, "2026-12-01T09:00:00Z")]);
+    let first = line(
+        json!({"open": "Send it.", "waits_for": "me", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": agreed}),
+    );
+    clear.note("s-1", first).unwrap();
+    clear.chat("s-2", &[("No date any more.", "2026-12-02T09:00:00Z")]);
+    let out = clear
+        .note("s-2", line(json!({"waits_for": "", "due": "", "to": ""})))
+        .unwrap();
+    assert!(out.strands[0].ends_with(gone), "{:?}", out.strands);
+    // A reread that forgets the strand.
+    let e = w.note(
+        "s-1",
+        json!({"reread": true, "log": [{"area": AREA, "done": "Read again."}]}),
+    );
+    let e = e.unwrap_err().to_string();
+    assert!(
+        e.contains("leaves out the strands spec (projects/birch)"),
+        "{e}"
+    );
+}
+
+/// What someone waits for does not fade, whoever's turn it is, and open
+/// lines without a strand are counted.
+#[test]
+fn the_view_leaves_nothing_uncounted() {
+    let w = World::new(&["birch"]);
+    w.chat("s-1", &[("Three things are open.", "2026-08-01T09:00:00Z")]);
+    w.note("s-1", json!({"log": [
+        {"area": AREA, "strand": "report", "done": "x", "open": "Send it.", "to": "Jo"},
+        {"area": AREA, "strand": "licence", "done": "x", "open": "Get the key.", "to": "Alex", "waits_for": "Birch"},
+        {"area": AREA, "strand": "archive", "done": "x", "open": "Look at it."},
+        {"area": AREA, "done": "x", "open": "Tidy the folder."}]}))
+        .unwrap();
+    assert_eq!(
+        view(&w, "2026-12-20").lines().take(4).collect::<Vec<_>>(),
+        [
+            "now (2 of 3 live strands; the sessions' words):",
+            "  awaited  birch / report: Send it., for Jo [since 2026-08-01]",
+            "  chase  birch / licence: Get the key., for Alex [waits for Birch, 141 days]",
+            "not shown: 1 untouched over 60 days, 1 open lines without a strand (project)",
+        ]
     );
 }

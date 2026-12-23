@@ -32,7 +32,7 @@ Only when the person asks for it in this chat, never in an unattended run.
    The first two install into `~/.local/bin` and `%LOCALAPPDATA%\Programs\europenny`. When step 1 names another folder, give them that one, so that no second copy is made: `| EUROPENNY_INSTALL_DIR="<folder>" sh`; Windows, from bash: `powershell -NoProfile -ExecutionPolicy Bypass -Command '$env:EUROPENNY_INSTALL_DIR = "<folder>"; irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex'` (in PowerShell only what is between the single quotes).
 3. Say which version `europenny --version` names now. If step 2 failed, say so and stop here.
 4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`. When the install line ran and `europenny --version` is still older than the plugin's version (`claude plugin list`), compare its line `Installed <path>` with step 1. Another path: say that a second copy lies there and the old one is still used, and offer step 2 with the folder of step 1. The same path: say that the new version is not ready for download yet, that nothing is broken and to try again later; do not retry or look for other sources.
-5. Tell the person that every open chat needs a restart, this one too.
+5. Tell the person to restart every open chat; older ones may refuse to note.
 
 ## Weekly check
 1. `bank_status`: last import older than a week: ask for a fresh CSV export and import it (`statement_guide`).
