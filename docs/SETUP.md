@@ -76,7 +76,7 @@ claude plugin marketplace update europenny
 claude plugin update europenny@europenny
 ```
 
-Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote. It says so, and changes nothing. If the version is still the old one after the install line, the new program is not ready for download yet: nothing is broken, try again later. Your folder, your settings and your records stay as they are.
+Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote (after 0.1.3 an older chat no longer notes anything once open work is on record). It says so, and changes nothing. If the version is still the old one after the install line, the new program is not ready for download yet: nothing is broken, try again later. Your folder, your settings and your records stay as they are.
 
 **To hear of a new version,** turn on automatic updates for the plugin once: type `/plugin` in a chat, choose Marketplaces, then europenny, and turn auto-update on. Claude Code then fetches a new plugin by itself, and the next chat tells you that a new europenny is available, and once more after two weeks if you have not updated. europenny itself never looks on the internet, and it updates the program only when you say so.
 
