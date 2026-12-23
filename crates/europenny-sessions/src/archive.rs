@@ -624,6 +624,30 @@ pub fn read_archive(data: &Path, session: &str) -> Result<Option<Archive>, Sessi
     Ok(read_archive_print(data, session)?.map(|(a, _)| a))
 }
 
+/// The messages of `sessions` that the person took back by what their
+/// archives know, with their time. An archive that cannot be read, or none,
+/// says nothing.
+pub(crate) fn taken_back(
+    data: &Path,
+    sessions: &std::collections::BTreeSet<&str>,
+) -> crate::strand::TakenBack {
+    let mut out = crate::strand::TakenBack::new();
+    for s in sessions {
+        let text = read_own_file(&archive_path(data, s)).ok().flatten();
+        // Most chats have none: their archives are not parsed.
+        let Some(a) = text
+            .filter(|t| t.contains("\"withdrawn\"") || t.contains("\"taken_back\":true"))
+            .and_then(|t| parse_archive(&t, s).ok())
+        else {
+            continue;
+        };
+        let last = a.latest().map_or(&[][..], |x| &x.messages);
+        let back = last.iter().filter(|m| m.taken_back);
+        out.extend(back.filter_map(|m| Some((s.to_string(), m.time.clone()?))));
+    }
+    out
+}
+
 /// The length and hash (20 hex digits of SHA-256) of an archive file's
 /// bytes: how a read outside the lock sees that the archive moved on
 /// before the lock was taken. A pure function.

@@ -46,7 +46,7 @@ use crate::record::{
     current_topics, earlier_version, live_for, parse, record_id, render, settle, version_id,
     words_digest,
 };
-use crate::strand::strands;
+use crate::strand::{TakenBack, end_problem, is_gone, line_time, strands_without};
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
 };
@@ -129,6 +129,10 @@ pub struct LogDraft {
     /// To whom it is owed.
     #[serde(default)]
     pub to: Option<String>,
+    /// The typed message the line rests on: the person's words, or those
+    /// that led to the work. It gives the line its time.
+    #[serde(default)]
+    pub position: Option<usize>,
     /// The strand is over, by the person's words in `quote`.
     #[serde(default)]
     pub ended: bool,
@@ -512,9 +516,9 @@ pub fn draft_problems(d: &NoteDraft) -> Vec<String> {
     }
     let mut seen = BTreeSet::new();
     for l in &d.log {
-        if !seen.insert((&l.area, &l.strand)) {
+        if !seen.insert((&l.area, &l.strand, l.position)) {
             p.push(format!(
-                "log: the area {}{} appears twice; give one entry per area, and one per strand of a project",
+                "log: the area {}{} appears twice; give one entry per area, and one per strand of a project and message",
                 europenny_facts::one_line(&l.area),
                 l.strand
                     .as_ref()
@@ -652,6 +656,14 @@ pub(crate) fn read_notes(data: &Path) -> Result<(Vec<SessionNote>, usize), Sessi
     Ok((out, bad))
 }
 
+/// The messages the strand lines of `notes` rest on that were taken back
+/// since ([`crate::archive::taken_back`]).
+pub(crate) fn taken_back_in(data: &Path, notes: &[SessionNote]) -> TakenBack {
+    let with = |n: &&SessionNote| n.log.iter().any(|l| l.strand.is_some());
+    let sessions = notes.iter().filter(with).map(|n| n.session.as_str());
+    crate::archive::taken_back(data, &sessions.collect())
+}
+
 /// One log line of a session note: what a chat did in an area and what it
 /// left open. The session's words, never the person's.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -674,17 +686,21 @@ pub struct LogLine {
 /// could not be read.
 pub fn log_lines(data: &Path) -> Result<(Vec<LogLine>, usize), SessionError> {
     let (notes, unreadable) = read_notes(data)?;
-    let all = strands(&notes);
-    let state = |l: &NoteLog, at: &str| {
+    let gone = taken_back_in(data, &notes);
+    let all = strands_without(&notes, &gone);
+    let state = |n: &SessionNote, l: &NoteLog, at: &str| {
+        if l.strand.is_some() && is_gone(&gone, n, l) {
+            return Some("line not counted: its message was taken back".to_string());
+        }
         let project = l.area.strip_prefix(PROJECT_AREA_PREFIX)?;
         let s = all
             .iter()
             .find(|s| s.project == project && Some(&s.name) == l.strand.as_ref())?;
         let day = crate::strand::day(&s.last);
-        Some(match (s.is_live(), s.last == at) {
-            (false, _) => format!("ended {day}"),
-            (true, true) => "open".to_string(),
-            (true, false) => format!("open, newest line {day}"),
+        Some(match (&s.ended_on, s.last == at) {
+            (Some(on), _) => format!("ended {on}"),
+            (None, true) => "open".to_string(),
+            (None, false) => format!("open, newest line {day}"),
         })
     };
     let lines = notes.iter().flat_map(|n| {
@@ -698,7 +714,7 @@ pub fn log_lines(data: &Path) -> Result<(Vec<LogLine>, usize), SessionError> {
                 done: l.done.clone(),
                 open: l.open.clone(),
                 strand: l.strand.clone(),
-                strand_state: state(l, at),
+                strand_state: state(n, l, at),
             }
         })
     });
@@ -979,32 +995,6 @@ pub(crate) fn statement_holds(
         true => Ok(()),
         false => Err(reasons.join("; ")),
     }
-}
-
-/// Whether `quote` stands in the person's own words in some typed message of
-/// the part read, by the rules of a decision's quote. That it is short or
-/// that a question follows does not matter here: a strand ended by mistake
-/// is opened again by the next line that says what is open.
-fn ending_holds(
-    t: &crate::transcript::Transcript,
-    bound: u64,
-    client: Client,
-    quote: &str,
-) -> Result<(), String> {
-    let mut why = None;
-    let read = t.messages.iter().rev();
-    for m in read.filter(|m| m.end <= bound && !m.taken_back) {
-        match quote_problem(m, client, quote, &mut Vec::new()) {
-            Ok(_) => return Ok(()),
-            Err(e) if m.check_quote(quote) != QuoteCheck::NotFound => {
-                why.get_or_insert(e);
-            }
-            Err(_) => {}
-        }
-    }
-    Err(why.unwrap_or_else(|| {
-        "only the person ends a strand: quote is not in the words they typed in this chat (the assistant's text and pasted text do not count)".to_string()
-    }))
 }
 
 /// [`statement_holds`] for a `project_set` call: the typed message of the
@@ -1922,6 +1912,7 @@ pub fn note_session(
                 }),
                 files: x.files.clone(),
                 strand: None,
+                position: None,
                 waits_for: None,
                 due: None,
                 to: None,
@@ -2148,11 +2139,26 @@ pub fn note_session(
         problems.extend(joining_replaces(&all, &records));
     }
     problems.extend(stale);
+    // When each strand line was said, by its place in `logs`.
+    let mut times: BTreeMap<usize, String> = BTreeMap::new();
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
-        if let (Some(name), Some(q)) = (&l.strand, &l.quote) {
-            let holds = ending_holds(&t, bound, client, q);
-            problems.extend(holds.err().map(|e| format!("log {} ({name}): {e}", i + 1)));
+        // draft_problems asks for a position with every strand.
+        let (Some(name), Some(pos)) = (&l.strand, l.position) else {
+            continue;
+        };
+        let at = format!("log {} ({name})", i + 1);
+        let m = t.message(pos).filter(|m| m.end <= bound);
+        match line_time(m, pos, after, l.ended, by) {
+            Ok(time) => {
+                times.insert(i, time);
+            }
+            Err(e) => problems.push(format!("{at}: {e}")),
+        }
+        if let Some(q) = l.quote.as_ref().filter(|_| m.is_some()) {
+            problems.extend(statement_holds(m, client, pos, q).err().map(|e| {
+                format!("{at}: only the person's plain statement ends a strand: {e}. If it is in doubt, leave ended out and ask them whether it is done")
+            }));
         }
     }
     // The area logs and the strands are made from every note: one that a
@@ -2160,11 +2166,27 @@ pub fn note_session(
     // under the lock, so two chats that write at once see each other.
     let (mut notes, unreadable) = read_notes(&data)?;
     // Without what this note replaces.
-    let strands_before = strands(
+    let mut gone = taken_back_in(&data, &notes);
+    // This chat as read now, which its archive may not know yet.
+    let back = t.messages.iter().filter(|m| m.taken_back);
+    gone.extend(back.filter_map(|m| Some((d.session.clone(), m.time.clone()?))));
+    let strands_before = strands_without(
         notes
             .iter()
             .filter(|n| n.session != d.session || (!d.reread && resent_block != Some(*n))),
+        &gone,
     );
+    for (i, l) in logs.iter().enumerate().filter(|(_, l)| l.ended) {
+        let known = strands_before.iter().find(|s| {
+            Some(s.project.as_str()) == l.area.strip_prefix(PROJECT_AREA_PREFIX)
+                && Some(&s.name) == l.strand.as_ref()
+        });
+        if let (Some(s), Some(pos), Some(at)) = (known, l.position, times.get(&i)) {
+            problems.extend(
+                end_problem(s, pos, at).map(|e| format!("log {} ({}): {e}", i + 1, s.name)),
+            );
+        }
+    }
     problems.extend(crate::strand::note_problems(&strands_before, &logs));
     if already && adding.is_empty() {
         problems.push(format!(
@@ -2352,7 +2374,8 @@ pub fn note_session(
     let with_own = own_earlier(&|r| new_ids.contains(&r.id) || resent_own(r));
     let log: Vec<NoteLog> = logs
         .iter()
-        .map(|x| NoteLog {
+        .enumerate()
+        .map(|(i, x)| NoteLog {
             area: x.area.clone(),
             done: europenny_facts::one_line(x.done.trim()),
             open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
@@ -2370,10 +2393,8 @@ pub fn note_session(
                 .quote
                 .as_ref()
                 .map(|q| europenny_facts::one_line(q.trim())),
-            at: x
-                .strand
-                .as_ref()
-                .and_then(|_| t.message(to).and_then(|m| m.time.clone())),
+            position: x.position,
+            at: times.get(&i).cloned(),
         })
         .collect();
     let noted_lines = log.clone();
@@ -2631,7 +2652,7 @@ pub fn note_session(
     );
     let told = crate::strand::told(
         &strands_before,
-        &strands(&notes),
+        &strands_without(&notes, &gone),
         &noted_lines,
         now.get(..10).and_then(europenny_facts::parse_iso_date),
         projects.len() > 1,

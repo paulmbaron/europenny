@@ -679,7 +679,7 @@ pub(crate) fn project_tool(ctx: &Ctx<'_>, a: ProjectArgs) -> Result<String, Stri
     let format = format_of(a.format.as_deref())?;
     let c = ctx
         .run
-        .with_views(|v| project_card_cached(&ctx.settings.data_dir, &a.slug, v))
+        .with_views(|v| project_card_cached(&ctx.settings.data_dir, &a.slug, Some(ctx.today), v))
         .map_err(|e| e.to_string())?;
     match format {
         Format::Json => to_json(&c),

@@ -4,6 +4,8 @@
 //! `ended`, which carries the person's words, ends one; silence never does.
 //! The text is the session's word, not the person's.
 
+use std::collections::BTreeSet;
+
 use chrono::NaiveDate;
 use serde::Serialize;
 
@@ -50,6 +52,12 @@ pub struct Strand {
     /// The person's words that ended it; `None` while it is live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
+    /// The day they said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended_on: Option<String>,
+    /// The time of the newest line that states what is open.
+    #[serde(skip)]
+    pub(crate) opened: String,
 }
 
 pub(crate) fn day(t: &str) -> &str {
@@ -60,8 +68,8 @@ fn date(t: &str) -> Option<NaiveDate> {
     NaiveDate::parse_from_str(day(t), "%Y-%m-%d").ok()
 }
 
-/// When a log line was said: the time of the last typed message its note
-/// covers, so that a chat noted late does not pass for a new one.
+/// When a log line was said: the time of the typed message it rests on, so
+/// that neither a chat noted late nor one that goes on makes it newer.
 pub(crate) fn said_at<'a>(n: &'a SessionNote, l: &'a NoteLog) -> &'a str {
     l.at.as_deref().unwrap_or(&n.ended)
 }
@@ -81,6 +89,8 @@ impl Strand {
             done: String::new(),
             session: String::new(),
             ended: None,
+            ended_on: None,
+            opened: String::new(),
         }
     }
 
@@ -148,12 +158,13 @@ impl Strand {
         // does not wake it.
         if self.ended.is_some() && l.open.is_some() {
             // Woken: nothing agreed before the end holds.
-            self.ended = None;
+            (self.ended, self.ended_on) = (None, None);
             (self.waits_for, self.due, self.to) = (None, None, None);
         }
         if let Some(o) = &l.open {
             self.open = Some(o.clone());
             self.open_since = Some(day(at).to_string());
+            self.opened = at.to_string();
         }
         // What a line leaves out stands, so that a date is never lost by
         // silence; an empty value clears it.
@@ -166,8 +177,10 @@ impl Strand {
                 *mine = (!v.is_empty()).then(|| v.clone());
             }
         }
-        if l.ended {
+        // Words from before what is open now do not end it.
+        if l.ended && at > self.opened.as_str() {
             self.ended = Some(l.quote.clone().unwrap_or_default());
+            self.ended_on = Some(day(at).to_string());
         }
         self.last = at.to_string();
         self.done = l.done.clone();
@@ -179,6 +192,24 @@ impl Strand {
 /// name. The order in which the notes were written does not matter: a line
 /// counts from when its chat said it, and at one time the later note wins.
 pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Strand> {
+    strands_without(notes, &TakenBack::new())
+}
+
+/// Messages the person took back: session and time.
+pub(crate) type TakenBack = BTreeSet<(String, String)>;
+
+/// Whether the message a line rests on was taken back.
+pub(crate) fn is_gone(gone: &TakenBack, n: &SessionNote, l: &NoteLog) -> bool {
+    let at = |at: &String| gone.contains(&(n.session.clone(), at.clone()));
+    !gone.is_empty() && l.at.as_ref().is_some_and(at)
+}
+
+/// [`strands`] without the lines that rest on a message in `gone`: each
+/// stands as the other lines leave it, and one without another line is none.
+pub(crate) fn strands_without<'a>(
+    notes: impl IntoIterator<Item = &'a SessionNote>,
+    gone: &TakenBack,
+) -> Vec<Strand> {
     let mut lines: Vec<(&SessionNote, &NoteLog, &str, &str)> = notes
         .into_iter()
         .flat_map(|n| n.log.iter().map(move |l| (n, l)))
@@ -186,6 +217,7 @@ pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Stra
             let project = l.area.strip_prefix(PROJECT_AREA_PREFIX)?;
             Some((n, l, project, l.strand.as_deref()?))
         })
+        .filter(|(n, l, ..)| !is_gone(gone, n, l))
         .collect();
     // Stable: the blocks of one chat keep the order of its file.
     lines.sort_by(|(a, x, ..), (b, y, ..)| {
@@ -254,7 +286,7 @@ pub(crate) fn told(
     elsewhere: bool,
     by: By,
 ) -> Vec<String> {
-    let mut out = Vec::new();
+    let mut out: Vec<(&str, &str, String)> = Vec::new();
     let mut new: Vec<&str> = Vec::new();
     let mut projects: Vec<&str> = Vec::new();
     let mine = |project: &str, name: &str| {
@@ -276,25 +308,32 @@ pub(crate) fn told(
         let Some(now) = find(after, project, name) else {
             continue;
         };
+        // Several lines of one strand: said once.
+        if out.iter().any(|(p, n, _)| (*p, *n) == (project, name)) {
+            continue;
+        }
         let was = find(before, project, name);
         if was.is_none() && now.is_live() {
             new.push(name);
         }
-        let newer = l.at.as_deref().is_some_and(|at| now.last.as_str() > at);
+        let counts = noted.iter().any(|x| {
+            x.strand.as_deref() == Some(name)
+                && x.area == l.area
+                && x.at.as_deref() == Some(now.last.as_str())
+        });
         let state = match (&now.ended, was.and_then(|w| w.ended.as_ref())) {
             (Some(q), _) => format!("{name} ended: \"{q}\""),
             (None, Some(q)) => format!("{} (open again; it had ended: \"{q}\")", now.line()),
             (None, None) => now.line(),
         };
-        out.push(format!(
-            "strand {project} / {state}{}",
-            if newer {
-                "; this note's line is older than the newest one, which counts"
-            } else {
-                ""
-            }
-        ));
+        let older = if counts {
+            ""
+        } else {
+            "; this note's line is older than the newest one, which counts"
+        };
+        out.push((project, name, format!("strand {project} / {state}{older}")));
     }
+    let mut out: Vec<String> = out.into_iter().map(|(_, _, line)| line).collect();
     // The program supplies the moment, the assistant the words: it knows
     // that two names mean one problem, a comparison of words does not.
     if !new.is_empty() && elsewhere && by == By::Full {
@@ -336,17 +375,21 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
     let mut p = Vec::new();
     let Some(name) = &l.strand else {
         if l.ended
+            || l.position.is_some()
             || [&l.waits_for, &l.due, &l.to, &l.quote]
                 .iter()
                 .any(|x| x.is_some())
         {
-            p.push("waits_for, due, to, ended and quote go with a strand".into());
+            p.push("position, waits_for, due, to, ended and quote go with a strand".into());
         }
         return p;
     };
     p.extend(crate::names::topic_problem(name).map(|e| e.replace("the topic", "the strand")));
     if !l.area.starts_with(PROJECT_AREA_PREFIX) {
         p.push("a strand belongs to a project (area projects/<slug>)".into());
+    }
+    if l.position.is_none() {
+        p.push("a strand's line needs position: the typed message it rests on, or the one that led to the work".into());
     }
     for (what, v) in [("waits_for", &l.waits_for), ("to", &l.to)] {
         if v.as_ref().is_some_and(|v| v.chars().count() > MAX_WHO) {
@@ -375,6 +418,54 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
         p.push("quote goes with ended: true".into());
     }
     p
+}
+
+/// Why the typed message `position` cannot carry a line that ends a strand
+/// (`ended`) or any other: `m` is that message of the part read, `after` the
+/// last one the earlier notes cover. An end needs a message of this note; a
+/// run of the full profile may give any other line an earlier one. The
+/// time of the message when it can. A pure decision.
+pub(crate) fn line_time(
+    m: Option<&crate::transcript::TypedMessage>,
+    position: usize,
+    after: usize,
+    ended: bool,
+    by: By,
+) -> Result<String, String> {
+    let m = m.ok_or_else(|| {
+        format!("there is no typed message at position {position} in the part read")
+    })?;
+    if m.taken_back {
+        return Err(format!(
+            "message {position} was taken back by the person: nothing rests on it"
+        ));
+    }
+    if position <= after && (ended || by == By::Unattended) {
+        return Err(format!(
+            "message {position} was noted before (up to message {after}): {}",
+            if ended {
+                "an end rests on a message this note covers"
+            } else {
+                "a line rests on a message after it"
+            }
+        ));
+    }
+    m.time.clone().ok_or_else(|| {
+        format!("message {position} has no time, so the line cannot be ordered: note it without a strand")
+    })
+}
+
+/// Why a strand is not ended by words said at `at`: what is open in it was
+/// stated since. A pure decision.
+pub(crate) fn end_problem(s: &Strand, position: usize, at: &str) -> Option<String> {
+    (s.is_live() && at <= s.opened.as_str()).then(|| {
+        format!(
+            "message {position} of {} is older than what is open now, stated on {}: \"{}\"; it ends nothing. Leave ended out, or ask the person whether that is done too",
+            day(at),
+            day(&s.opened),
+            europenny_facts::one_line(s.open.as_deref().unwrap_or("not stated"))
+        )
+    })
 }
 
 /// The checks of a note's strand lines against the strands there are: names

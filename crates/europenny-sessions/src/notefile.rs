@@ -103,8 +103,10 @@ pub struct NoteLog {
     /// The person's words that ended it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quote: Option<String>,
-    /// Written by the tool on a strand's line: the time of the last typed
-    /// message the note covers.
+    /// The typed message a strand's line rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    /// Written by the tool on a strand's line: the time of that message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub at: Option<String>,
 }
@@ -138,7 +140,7 @@ const RESOLUTION: [&str; 12] = [
     "unit",
     "proposal_reason",
 ];
-const LOG: [&str; 11] = [
+const LOG: [&str; 12] = [
     "area",
     "done",
     "open",
@@ -149,6 +151,7 @@ const LOG: [&str; 11] = [
     "to",
     "ended",
     "quote",
+    "position",
     "at",
 ];
 

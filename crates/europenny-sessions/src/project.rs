@@ -23,11 +23,12 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
+use crate::note::taken_back_in;
 use crate::note::{By, read_notes, read_records};
 use crate::proof::{ViewCache, records_for_view};
 use crate::queue::read_own_file;
 use crate::record::{Record, RecordState};
-use crate::strand::{Now, Strand, now_view, strands};
+use crate::strand::{Now, Strand, now_view, strands_without};
 
 /// The registry, relative to the data folder.
 pub const PROJECTS_FILE: &str = "_europenny/projects.md";
@@ -1794,7 +1795,7 @@ pub fn set_project(
     if finished {
         match read_notes(data) {
             Ok((notes, _)) => live.extend(
-                strands(&notes)
+                strands_without(&notes, &taken_back_in(data, &notes))
                     .iter()
                     .filter(|s| s.project == slug && s.is_live())
                     .map(|s| {
@@ -1943,7 +1944,11 @@ pub fn projects_view(
         .collect();
     let (now, now_missing) = match read_notes(data) {
         Ok((notes, bad)) => (
-            now_view(&strands(&notes), &active, today),
+            now_view(
+                &strands_without(&notes, &taken_back_in(data, &notes)),
+                &active,
+                today,
+            ),
             (bad > 0).then(|| {
                 format!("{bad} session notes could not be read; strands they hold are missing here")
             }),
@@ -2001,6 +2006,8 @@ pub const CARD_DECISIONS: usize = 5;
 const CARD_CHARS: usize = 2_500;
 /// The names of the other decisions keep at least this much.
 const CARD_NAMES: usize = 300;
+/// So long an ended promise stays on the card.
+const ENDED_DAYS: i64 = 14;
 /// The longest quote and the longest `done` on the card.
 const CARD_QUOTE: usize = 160;
 
@@ -2022,6 +2029,11 @@ pub struct ProjectCard {
     /// Its ended strands, the last one first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ended_strands: Vec<Strand>,
+    /// How many of them, from the first, were owed to someone or had a day
+    /// and ended in the last [`ENDED_DAYS`] days: shown with the words that
+    /// ended them, so that a wrong end is seen.
+    #[serde(skip)]
+    pub ended_lately: usize,
     /// The open lines without a strand of the newest [`CARD_OPEN_BLOCKS`]
     /// blocks, newest first, each text once.
     pub open: Vec<OpenLine>,
@@ -2048,13 +2060,15 @@ fn is_zero(n: &usize) -> bool {
 /// The card of `slug`: its fields, what is open, current decisions with
 /// quotes, proposals and the newest log blocks.
 pub fn project_card(data: &Path, slug: &str) -> Result<ProjectCard, SessionError> {
-    project_card_cached(data, slug, &mut ViewCache::default())
+    project_card_cached(data, slug, None, &mut ViewCache::default())
 }
 
-/// [`project_card`] with what a server run keeps ([`ViewCache`]).
+/// [`project_card`] on `today`, which lets promises that ended long ago go,
+/// with what a server run keeps ([`ViewCache`]).
 pub fn project_card_cached(
     data: &Path,
     slug: &str,
+    today: Option<chrono::NaiveDate>,
     cache: &mut ViewCache,
 ) -> Result<ProjectCard, SessionError> {
     let slug = slug.trim().trim_start_matches(PROJECT_AREA_PREFIX);
@@ -2109,15 +2123,25 @@ pub fn project_card_cached(
         }
     }
     let older_open = older.len();
-    let (mut live, mut ended): (Vec<Strand>, Vec<Strand>) = strands(&notes)
-        .into_iter()
-        .filter(|s| s.project == slug)
-        .partition(Strand::is_live);
+    let (mut live, mut ended): (Vec<Strand>, Vec<Strand>) =
+        strands_without(&notes, &taken_back_in(data, &notes))
+            .into_iter()
+            .filter(|s| s.project == slug)
+            .partition(Strand::is_live);
     live.sort_by(|a, b| {
         let day = |s: &Strand| s.due.clone().unwrap_or_else(|| "~".into());
         day(a).cmp(&day(b)).then_with(|| b.last.cmp(&a.last))
     });
-    ended.sort_by(|a, b| b.last.cmp(&a.last));
+    let lately = |s: &Strand| {
+        let on = s
+            .ended_on
+            .as_deref()
+            .and_then(europenny_facts::parse_iso_date);
+        let near = today.is_none_or(|t| on.is_some_and(|d| (t - d).num_days() <= ENDED_DAYS));
+        near && (s.to.is_some() || s.due.is_some())
+    };
+    ended.sort_by_key(|s| (!lately(s), std::cmp::Reverse(s.ended_on.clone())));
+    let ended_lately = ended.iter().filter(|s| lately(s)).count();
     let log = mine
         .into_iter()
         .take(CARD_LOG_BLOCKS)
@@ -2136,6 +2160,7 @@ pub fn project_card_cached(
     Ok(ProjectCard {
         strands: live,
         ended_strands: ended,
+        ended_lately,
         open,
         older_open,
         unreadable_notes,
@@ -2323,11 +2348,24 @@ impl ProjectCard {
         for x in &self.strands {
             let _ = writeln!(s, "  {}", x.line());
         }
-        if !self.ended_strands.is_empty() {
-            let ended: Vec<String> = self
-                .ended_strands
+        let (lately, before) = self
+            .ended_strands
+            .split_at(self.ended_lately.min(self.ended_strands.len()));
+        for x in lately {
+            let _ = writeln!(
+                s,
+                "  {} ended {} by \"{}\": {}{}",
+                x.name,
+                x.ended_on.as_deref().unwrap_or_default(),
+                x.ended.as_deref().unwrap_or_default(),
+                x.open.as_deref().unwrap_or("not stated"),
+                x.tag()
+            );
+        }
+        if !before.is_empty() {
+            let ended: Vec<String> = before
                 .iter()
-                .map(|x| format!("{} {}", x.name, day(&x.last)))
+                .map(|x| format!("{} {}", x.name, x.ended_on.as_deref().unwrap_or_default()))
                 .collect();
             let _ = writeln!(s, "ended strands: {}", names_within(&ended, CARD_QUOTE));
         }
@@ -2641,6 +2679,7 @@ mod tests {
             project: p.clone(),
             strands: Vec::new(),
             ended_strands: Vec::new(),
+            ended_lately: 0,
             open: Vec::new(),
             older_open: 0,
             unreadable_notes: 0,
