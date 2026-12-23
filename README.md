@@ -17,7 +17,15 @@ Penny doesn't give advice. She brings the paperwork.
 
 [Install](#install) · [What Penny remembers](#what-penny-remembers) · [Try it on invented data](docs/DEMO.md) · [How it works](#under-the-hood)
 
-## A month with Theo
+## A month with Theo, a week with Mara
+
+<table>
+<tr>
+<th width="50%">At home: Theo and the pottery course</th>
+<th width="50%">At work: Mara and three clients</th>
+</tr>
+<tr>
+<td valign="top">
 
 **Monday, Claude Code**
 
@@ -49,9 +57,48 @@ Penny had not. Nobody had mentioned the lease, so Claude had no reason to look f
 >
 > **Theo:** ...oh
 
-What you planned, what you decided and what actually happened are three different things. Penny keeps them apart.
+</td>
+<td valign="top">
 
-<sub>Theo is invented, and so are his chats. His lease and his bank export were added earlier. In [one small test](docs/EVAL.md) with the same bank exports, plain file search believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. In another test, file search caught a missing payment just as well.</sub>
+**Monday, Claude Code**
+
+> **Mara:** call with Birch went well. told Jo they get the export spec by the 14th
+>
+> **Claude:** Noted: the spec, for Jo, by the 14th. Your turn.
+
+**Thursday, Codex**
+
+> **Mara:** alder's import dies on big files, timeout after 30 seconds. ideas?
+>
+> **Codex:** You had the same thing at Cedar in spring. Sending the rows in batches of 500 fixed it. Want me to try that here?
+>
+> **Mara:** ha, forgot that was us. yes
+
+Another client, another assistant, months ago. Penny had it in her notes.
+
+**The next Monday, Claude Code**
+
+> **Mara:** three clients, no idea where to start. what matters now?
+>
+> **Claude:** The spec for Jo is due tomorrow, start there. Alder has owed you the test accounts for 16 days, so a short nudge is fair. Cedar would like the training in March, but nobody has agreed to a date. That can wait.
+>
+> **Mara:** tomorrow?? ok, spec first
+
+**Tuesday, Codex**
+
+> **Mara:** done with the spec for today, rest tomorrow morning
+>
+> **Codex:** Then it stays open. Jo is expecting it today, though. Shall I draft a short heads-up?
+>
+> **Mara:** ...no, i'll finish it
+
+</td>
+</tr>
+</table>
+
+What you planned, what you promised and what actually happened are three different things. Penny keeps them apart.
+
+<sub>Theo and Mara are invented, and so are their chats. Theo's lease and bank export were added earlier, and Mara's assistants had noted the work at Cedar and Alder. In [one small test](docs/EVAL.md) with the same bank exports, plain file search believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. In another test, file search caught a missing payment just as well.</sub>
 
 ## What is in her notes
 
@@ -186,7 +233,7 @@ The price: if the assistant does not think of the right word, europenny will not
 
 ### Nightly runs keep it fresh
 
-europenny calls no model, so it cannot catch up alone. A nightly run is an ordinary headless session of your own assistant, started by your own scheduler. It reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes. What it does not reach within its budget waits for the next night.
+europenny calls no model, so it cannot catch up alone. A nightly run is an ordinary headless session of your own assistant, started by your own scheduler. It reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next night.
 
 Approving sheets, answering findings or rejecting your decisions are not forbidden in its prompt; those tools are missing. [How to set it up](docs/UNATTENDED.md), [the prompt](docs/NIGHTLY-PROMPT.md).
 
@@ -221,13 +268,13 @@ All of them, with the alternatives and the price: [docs/DECISIONS.md](docs/DECIS
 
 ### How it was built
 
-I directed coding agents; the code was written by models. Every change went through a coder, an independent reviewer and a supervising session, measured against [one page of principles](docs/VISION.md). There are about 1,400 tests, with lints as errors and no `unsafe`. No human has read every line. [docs/BUILD-METHOD.md](docs/BUILD-METHOD.md) says what the method caught, and where it failed, including the test run that deleted real files.
+I directed coding agents; the code was written by models. Every change went through a coder, an independent reviewer and a supervising session, measured against [one page of principles](docs/VISION.md). There are nearly 1,500 tests, with lints as errors and no `unsafe`. No human has read every line. [docs/BUILD-METHOD.md](docs/BUILD-METHOD.md) says what the method caught, and where it failed, including the test run that deleted real files.
 
 ### What is not shown yet
 
 - **That a chat asks by itself when it should.** It does for facts and agreements, in a small test. It did not check how the person likes a mail or meeting notes to look.
 - **That the advice gets better.** More context should help, but one small test did not show it: on two advice questions, file search used more of the record. In a test on finding files, europenny did no better than plain file search and missed the bar set beforehand. What was measured, and how: [docs/EVAL.md](docs/EVAL.md).
-- **That open work is complete.** What a chat does not note is missing, and nothing says so. Showing what is open across projects is new and was tested on invented projects only.
+- **That open work is complete.** What a chat does not note is missing, and nothing says so. Showing what is open across projects is new: tested on invented projects and briefly on one real record, not over weeks.
 - **That it stays clean over months.** Housekeeping needs a run, in a chat or at night. Nightly runs have been tried a few times on one real record, not over weeks.
 - **That a paper was read correctly.** A fact marked `document` is the assistant's claim about the paper. europenny compares it with other papers and the bank, and a new sheet stays unreviewed until you approve it.
 - **That every quote still stands.** A message you take back does not count. But if you rewind a Claude Code chat and type nothing after it, there is no trace of that, and the message stays.
