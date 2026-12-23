@@ -478,6 +478,8 @@ pub struct FactBase {
     vocab_issue: Option<Finding>,
     /// What `with_settled` closed.
     pub(crate) closed: Vec<crate::Closed>,
+    /// What it was given and closes nothing by now.
+    pub(crate) lapsed: Vec<crate::Closed>,
 }
 
 /// The standard vocabulary, or an empty one if the embedded packs were broken
@@ -600,6 +602,7 @@ impl FactBase {
             vocab,
             vocab_issue,
             closed: Vec::new(),
+            lapsed: Vec::new(),
         })
     }
 
@@ -615,6 +618,7 @@ impl FactBase {
             vocab: standard_vocab(),
             vocab_issue: None,
             closed: Vec::new(),
+            lapsed: Vec::new(),
         }
     }
 

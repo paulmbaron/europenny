@@ -230,7 +230,7 @@ const ORDER: [&str; 33] = [
 ];
 
 /// The `key` of a record that settles deadlines; its `value` holds one
-/// [`europenny_facts::DeadlineRef`] per line. No field of its own: a program
+/// [`europenny_facts::DeadlineRef::stored`] per line. No field of its own: a program
 /// that does not know it reads the file as before.
 pub(crate) const SETTLES: &str = "settles";
 

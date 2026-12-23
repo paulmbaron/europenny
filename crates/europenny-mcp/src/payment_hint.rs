@@ -67,11 +67,7 @@ pub(crate) fn payment_hints(ctx: &Ctx<'_>, fb: &FactBase) -> Vec<(DeadlineRef, S
             continue;
         };
         if let Some(t) = payment(fb, s, &bank.data.txns) {
-            let at = DeadlineRef {
-                place: s.id.clone(),
-                date: d.date,
-                what: d.what.clone(),
-            };
+            let at = DeadlineRef::of(&s.id, d, Some(&s.subject));
             let line = format!(
                 "possible payment of {} {} on {}; ask the person",
                 money(-t.amount_minor),

@@ -3831,7 +3831,7 @@ fn what_a_statement_settles_is_kept_with_the_record() {
     let now = settled_deadlines(&w.data).unwrap();
     assert_eq!(
         now[0].0.to_string(),
-        format!("{paper} | 2026-12-01 | First rate due")
+        format!("{paper} | 2026-12-01 | First rate due | subject: lease-4711 | action: none")
     );
     assert!(now[0].1.contains(quote) && now[0].1.contains("2026-12-10, chat s-paid"));
     assert_eq!(w.records().len(), 1);
@@ -3929,7 +3929,7 @@ fn a_noted_record_gets_what_it_settles_and_the_rest_is_left_alone() {
         let out = note(json!([paid]), false, Some(done), By::Full).unwrap();
         assert_eq!(out.changes.len(), n, "{out:?}");
         assert!(out.changes.iter().all(|c| c.what == "completed"
-            && c.reason.as_deref() == Some("settles 2026-12-01-bill | 2026-12-10 | Bill due")));
+            && c.reason.as_deref() == Some("settles 2026-12-01-bill | 2026-12-10 | Bill due | subject: lease-4711 | action: none")));
         assert_eq!(settled_deadlines(&w.data).unwrap().len(), 1);
     }
     let mut now = w.records();

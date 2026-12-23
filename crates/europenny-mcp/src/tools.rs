@@ -2031,6 +2031,8 @@ pub(crate) struct DeadlineList {
     /// In the area and the window: what the person's words closed, and a
     /// line where a booking may be the payment.
     closed: Vec<Closed>,
+    /// What was said to be settled and closes nothing by now.
+    lapsed: Vec<Closed>,
     possible: Vec<(DeadlineRef, String)>,
     /// The area asked for, as named in the data folder.
     pub area: Option<String>,
@@ -2102,6 +2104,8 @@ pub(crate) fn deadline_list(
     let mut closed = fb.closed().to_vec();
     closed.retain(|c| in_scope(&c.deadline));
     closed.sort_by_key(|c| c.deadline.date);
+    let mut lapsed = fb.lapsed().to_vec();
+    lapsed.retain(|c| in_scope(&c.deadline));
     let mut possible = crate::payment_hint::payment_hints(ctx, &fb);
     possible.retain(|(d, _)| in_scope(d));
     let scope = answer::Scope {
@@ -2147,6 +2151,7 @@ pub(crate) fn deadline_list(
         indexed,
         items,
         closed,
+        lapsed,
         possible,
         area,
         behind,
@@ -2191,6 +2196,7 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
         ref report,
         ref indexed,
         ref closed,
+        ref lapsed,
         ref possible,
         ref behind,
         ref unknown,
@@ -2267,8 +2273,10 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
             m.insert("by_area".into(), json!(by_area));
             m.insert("ask".into(), json!(ask));
             m.insert("closed_count".into(), json!(closed.len()));
+            m.insert("no_longer_closed_count".into(), json!(lapsed.len()));
             if show_closed {
                 m.insert("closed".into(), json!(closed));
+                m.insert("no_longer_closed".into(), json!(lapsed));
             }
             m.insert("possible_payments".into(), json!(possible));
             m.insert(
@@ -2357,10 +2365,21 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
         for c in closed {
             let _ = writeln!(s, "closed: {} - {}", c.deadline, c.by);
         }
-    } else if !closed.is_empty() {
+        for c in lapsed {
+            let _ = writeln!(
+                s,
+                "no longer closed: {} - {}; the paper holds another document or states it otherwise now",
+                c.deadline, c.by
+            );
+        }
+    } else if !closed.is_empty() || !lapsed.is_empty() {
+        let no_longer = match lapsed.len() {
+            0 => String::new(),
+            n => format!(", no longer closed: {n}"),
+        };
         let _ = writeln!(
             s,
-            "closed by the person's words: {} (closed: true lists them)",
+            "closed by the person's words: {}{no_longer} (closed: true lists them)",
             closed.len()
         );
     }
