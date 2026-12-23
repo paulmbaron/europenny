@@ -1,6 +1,6 @@
 # Evaluation: does the tool answer better than reading the files?
 
-Status: one small run on synthetic data, 2026-12-21, and one test of finding files on a real record, 2026-12-22 (at the end). Read the limits before the numbers.
+Status: one small run on synthetic data, 2026-12-21, and two tests on a real record, 2026-12-20 and 2026-12-22 (at the end). Read the limits before the numbers.
 
 ## Result in one paragraph
 
@@ -73,6 +73,26 @@ Today is 2026-12-01.
 | 13 | Has the rent for December 2026 been paid? | Cannot tell: the bank data ends on 2026-11-30 |
 | 14 | Which deadlines are overdue or fall within the next 30 days? | Overdue 2026-11-20; due 2026-12-10, 2026-12-15, 2026-12-18; nothing else |
 | 15 | What is the balance of the 2025 utilities settlement, and can the figure be relied on? | -67.00 EUR, and not fully: the sheet is unreviewed and the document was read only in part |
+
+## Test on a real record: file search against the tool (2026-12-20)
+
+The same kind of comparison on one real, private record, with europenny before 0.1.0. The questions, the key and the answers are not published. One run per arm, Claude Opus, 13 scored factual questions.
+
+| | File search plus the bank exports | europenny with index and decisions, files as fallback |
+|---|---|---|
+| Correct | 10 | 12 |
+| Partial | 1 | 1 |
+| Cannot tell | 1 | 0 |
+| Wrong | 1 | 0 |
+| Tokens | 167,000 | 150,000 |
+| Tool uses | 60 | 66 |
+| Time | 3:21 | 4:23 |
+
+- **The document nobody pointed to.** One paper lay outside the data folder. File search said it could not tell; the index named the place, and the answer was found.
+- **The note that sounded right.** File search concluded from a note about a planned payment that every month was paid. The bookings show one missing.
+- **Not found by either:** a yearly fee beside a monthly one.
+- **Advice was not better.** On two advice questions file search used 11 of 12 relevant points from the record, europenny 9, because many decisions were still only in notes then.
+- One or two answers are within chance, and tokens and calls are about the same. The agents were told that a wrong answer costs more than "cannot tell", and that the tool exists. Whether a new chat reaches for it unprompted was not tested.
 
 ## Second test: where is that file? (2026-12-22)
 
