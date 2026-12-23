@@ -1258,7 +1258,7 @@ impl EntryChecker {
 /// `unchecked` for a link or junction on the way (or the file itself), for
 /// a name on the way that is not a folder, and for anything that cannot be
 /// read.
-fn path_meta(root: &Path, rel: &str) -> Result<std::fs::Metadata, EntryState> {
+pub fn path_meta(root: &Path, rel: &str) -> Result<std::fs::Metadata, EntryState> {
     let mut p = root.to_path_buf();
     let mut last: Option<std::fs::Metadata> = None;
     for name in rel.trim_end_matches('/').split('/') {

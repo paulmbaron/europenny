@@ -6,11 +6,16 @@
 //! not in the home folder or its Downloads, Desktop or Documents, not in a
 //! repository (it stands for its files), a hidden, tool, system or temporary
 //! folder. One thread reads the names, waited for until a deadline; no file
-//! is opened, no link or junction followed, nothing stored. What was left out is said.
+//! is opened, no link or junction followed, on the way to the folder either,
+//! nothing stored. What was left out is said, also a folder behind a link that
+//! was always there.
 
+use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+use europenny_facts::Unchecked;
+use europenny_intake::{EntryState, path_meta};
 use europenny_sessions::{is_network_or_device, parent};
 
 /// The most time for all folders, the most names taken of them all, and the
@@ -107,19 +112,28 @@ pub(crate) fn list(folders: Vec<String>, time: Duration) -> Listed {
     out
 }
 
-/// The names in one folder, and whether there are more.
+/// The names in one folder, and whether it was not read, or not to its end:
+/// a link or junction on the way to it leads elsewhere, and a folder that
+/// cannot be read may hold anything. One that went away holds nothing.
 fn names_in(folder: &str) -> (Vec<String>, bool) {
-    // A link or junction leads elsewhere.
-    if std::fs::symlink_metadata(folder).is_ok_and(|m| m.file_type().is_symlink()) {
-        return (Vec::new(), false);
+    let (root, rel) = below_root(folder);
+    match path_meta(Path::new(root), rel) {
+        Ok(m) if m.is_dir() => {}
+        Ok(_) | Err(EntryState::Gone | EntryState::Unchecked(Unchecked::PathNotFolder)) => {
+            return (Vec::new(), false);
+        }
+        Err(_) => return (Vec::new(), true),
     }
-    // A folder that went away since holds nothing.
-    let Ok(read) = std::fs::read_dir(folder) else {
-        return (Vec::new(), false);
+    let read = match std::fs::read_dir(folder) {
+        Ok(r) => r,
+        Err(e) => return (Vec::new(), e.kind() != std::io::ErrorKind::NotFound),
     };
     let (mut names, mut seen) = (Vec::new(), 0);
-    for e in read.filter_map(Result::ok) {
+    for e in read {
         seen += 1;
+        let Ok(e) = e else {
+            return (names, true);
+        };
         if seen > ENTRIES {
             return (names, true);
         }
@@ -131,6 +145,18 @@ fn names_in(folder: &str) -> (Vec<String>, bool) {
     }
     names.sort();
     (names, false)
+}
+
+/// `folder` as the place its names are looked at from, and the rest. That
+/// place is the drive; elsewhere the first folder, which only the system
+/// makes and which may be a link of its own (`/var` and `/tmp` on macOS).
+/// A pure decision.
+fn below_root(folder: &str) -> (&str, &str) {
+    let from = usize::from(folder.starts_with('/'));
+    match folder[from..].find('/') {
+        Some(i) => folder.split_at(from + i + 1),
+        None => (folder, ""),
+    }
 }
 
 /// [`may_list`] on this machine.
@@ -199,21 +225,92 @@ mod tests {
         let r = list(vec![at.clone(), format!("{at}/none")], long);
         assert_eq!(r.files, [format!("{at}/a.md"), format!("{at}/b.png")]);
         assert_eq!(r.cut, 0);
-        // Nothing through a link or a junction.
-        let link = tmp.path().join("link");
+        let r = list(vec![at], Duration::ZERO);
+        assert_eq!((r.files.len(), r.cut), (0, 1));
+    }
+
+    fn link(link: &Path, to: &Path) {
         #[cfg(windows)]
         let made = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J"])
-            .arg(&link)
-            .arg(tmp.path().join("below"))
+            .arg(link)
+            .arg(to)
             .output()
             .is_ok_and(|o| o.status.success());
         #[cfg(not(windows))]
-        let made = std::os::unix::fs::symlink(tmp.path().join("below"), &link).is_ok();
-        assert!(made && link.join("c.md").exists());
-        let r = list(vec![format!("{at}/link")], long);
-        assert!(r.files.is_empty(), "{r:?}");
-        let r = list(vec![at], Duration::ZERO);
-        assert_eq!((r.files.len(), r.cut), (0, 1));
+        let made = std::os::unix::fs::symlink(to, link).is_ok();
+        assert!(made);
+    }
+
+    /// Not through a link or junction, wherever on the way it is; such a
+    /// folder counts as not listed.
+    #[test]
+    fn a_folder_behind_a_link_is_not_listed_and_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().to_string_lossy().replace('\\', "/");
+        std::fs::create_dir_all(tmp.path().join("other/Reports")).unwrap();
+        std::fs::write(tmp.path().join("other/Reports/c.md"), "x").unwrap();
+        link(&tmp.path().join("Client"), &tmp.path().join("other"));
+        assert!(tmp.path().join("Client/Reports/c.md").exists());
+        for (folder, cut) in [("Client", 1), ("Client/Reports", 1), ("other/Reports", 0)] {
+            let r = list(vec![format!("{at}/{folder}")], Duration::from_secs(120));
+            assert_eq!((r.files.len(), r.cut), (1 - cut, cut), "{folder}");
+        }
+    }
+
+    /// A folder that is there and cannot be read is not an empty one; one
+    /// that is gone, or a file now, holds nothing.
+    #[test]
+    fn a_folder_that_cannot_be_read_is_counted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let at = tmp.path().to_string_lossy().replace('\\', "/");
+        let shut = tmp.path().join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(tmp.path().join("file"), "x").unwrap();
+        #[cfg(windows)]
+        let access = |how: &[&str]| {
+            let o = std::process::Command::new("icacls")
+                .arg(&shut)
+                .args(how)
+                .output();
+            assert!(o.is_ok_and(|o| o.status.success()));
+        };
+        // Everyone, by its number: its name differs by language.
+        #[cfg(windows)]
+        access(&["/deny", "*S-1-1-0:(RD)"]);
+        #[cfg(unix)]
+        let access = |mode: u32| {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        #[cfg(unix)]
+        access(0o000);
+        let refused = std::fs::read_dir(&shut).is_err();
+        let of = |n: &str| list(vec![format!("{at}/{n}")], Duration::from_secs(120)).cut;
+        let cut = of("shut");
+        #[cfg(windows)]
+        access(&["/remove:d", "*S-1-1-0"]);
+        #[cfg(unix)]
+        access(0o700);
+        if refused {
+            assert_eq!(cut, 1);
+        } else {
+            eprintln!("this user reads every folder; skipped");
+        }
+        assert_eq!(
+            (of("shut"), of("none"), of("file"), of("file/x")),
+            (0, 0, 0, 0)
+        );
+    }
+
+    #[test]
+    fn the_way_to_a_folder_is_looked_at_from_the_drive_or_the_first_folder() {
+        for (folder, root, rel) in [
+            ("C:/work/a", "C:/", "work/a"),
+            ("/var/folders/x", "/var/", "folders/x"),
+            ("/home/eva/plans", "/home/", "eva/plans"),
+        ] {
+            assert_eq!(below_root(folder), (root, rel));
+        }
     }
 }
