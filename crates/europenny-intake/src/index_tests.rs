@@ -51,7 +51,16 @@ fn stamped(cfg: &IntakeConfig, text: &str) -> String {
             }
         }
     }
-    out
+    // An update names the entry as it is now.
+    let now = check_entry(cfg, &out).ok().and_then(|c| c.entry_revision);
+    match now {
+        Some(r) => out.replacen(
+            "source_sha256:",
+            &format!("entry_revision: {r}\nsource_sha256:"),
+            1,
+        ),
+        None => out,
+    }
 }
 
 /// Write a draft stamped now.
@@ -1537,6 +1546,7 @@ fn an_entry_says_how_much_was_read() {
         ));
     }
     let at_limit = partial.replace("deadlines:\n  - { date: 2027-01-03, what: due }\n", &many);
+    let at_limit = stamped(&cfg, &at_limit);
     let c = check_entry(&cfg, &at_limit).unwrap();
     let blocking = c.blocking().join("\n");
     assert!(blocking.contains("more: true"), "{blocking}");
@@ -1776,6 +1786,89 @@ result: can be written; 0 warnings
     let idx = index(&cfg);
     assert_eq!(idx.get(LEDGER).unwrap().facts.len(), 123);
     assert!(idx.issues().is_empty(), "{:?}", idx.issues());
+}
+
+/// Two sessions read the same entry. One corrects a fact; what the other
+/// drafted from its older reading does not undo that, though the file is
+/// the same. The draft of a new entry names nothing more than before.
+#[test]
+fn an_update_made_from_an_older_entry_is_refused() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    let first = write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    let sha = index_stat(&cfg, LEDGER).unwrap().source_sha256;
+    let read = index(&cfg).get(LEDGER).unwrap().entry_revision.clone();
+    let read = read.unwrap();
+    assert_eq!(first.entry_revision, read);
+    let update = |revision: Option<&str>, rest: &str| {
+        let revision = revision.map_or(String::new(), |r| format!("entry_revision: {r}\n"));
+        format!(
+            "---\npath: {LEDGER}\nsource_sha256: {sha}\n{revision}read: {{extent: full, deadlines: checked}}\n{rest}---\n"
+        )
+    };
+    let odometer = |km: u32| {
+        format!("facts: [{{key: odometer, value: {km}, unit: km, level: user, where: Mileage}}]\n")
+    };
+    let code = |text: &str| {
+        let c = check_entry(&cfg, text).unwrap();
+        c.problems.iter().map(|p| p.code).collect::<Vec<_>>()
+    };
+    let stored = || std::fs::read_to_string(root.join(LEDGER_ENTRY)).unwrap();
+
+    let mine = update(Some(&read), &odometer(24300));
+    assert!(code(&mine).is_empty());
+    let w = write_entry(&cfg, &mine).unwrap();
+    let corrected = stored();
+    assert!(corrected.contains("24300") && !corrected.contains("entry_revision"));
+
+    // The other one, from what it read before.
+    let theirs = update(Some(&read), &odometer(23400));
+    assert_eq!(code(&theirs), ["entry_changed"]);
+    let why = write_entry(&cfg, &theirs).unwrap_err().to_string();
+    assert!(
+        why.contains("read the entry again") && why.contains(&w.entry_revision),
+        "{why}"
+    );
+    // Without saying what it was made from: the same, with what to give.
+    let unnamed = update(None, &odometer(23400));
+    assert_eq!(code(&unnamed), ["entry_unnamed"]);
+    let why = write_entry(&cfg, &unnamed).unwrap_err().to_string();
+    let give = format!("add `entry_revision: {}`", w.entry_revision);
+    assert!(why.contains(&give), "{why}");
+    assert_eq!(stored(), corrected);
+
+    // The first one sent again undoes nothing and is no error.
+    let again = write_entry(&cfg, &mine).unwrap();
+    assert_eq!(again.entry_revision, w.entry_revision);
+    // What a write answers serves the next draft; a touched file does not
+    // change it.
+    touch(&root.join(LEDGER), -7200);
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert_eq!(todo.restamped, [LEDGER]);
+    write_entry(&cfg, &update(Some(&w.entry_revision), &odometer(24400))).unwrap();
+    assert!(stored().contains("24400"));
+    // Sent again once another changed the entry, it would undo that.
+    assert_eq!(code(&mine), ["entry_changed"]);
+}
+
+/// The first draft of a path sent twice is no error, one of another session
+/// is an update, and there is no revision to name where no entry is.
+#[test]
+fn a_new_entry_needs_no_revision() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    let first = stamped(&cfg, &draft("index-car-ledger.md"));
+    assert!(!first.contains("entry_revision"));
+    let named = first.replace("read:", "entry_revision: e1-0\nread:");
+    let c = check_entry(&cfg, &named).unwrap();
+    assert!(c.problems.iter().any(|p| p.code == "no_entry"));
+    write_entry(&cfg, &first).unwrap();
+    assert!(write_entry(&cfg, &first).unwrap().replaced);
+    let other = first.replace("23400", "11");
+    let why = write_entry(&cfg, &other).unwrap_err().to_string();
+    assert!(why.contains("this path has an entry"), "{why}");
 }
 
 /// Only the person's own session replaces a whole entry; a path without an

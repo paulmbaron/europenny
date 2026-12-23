@@ -147,6 +147,10 @@ pub struct Entry {
     /// ([`IndexBase::with_filed`]), never written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub filed_as: Option<String>,
+    /// The revision of the entry as loaded ([`crate::entry_revision`]): a
+    /// draft that updates it gives it back. Never written; `None` for a draft.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entry_revision: Option<String>,
 }
 
 impl Entry {
@@ -534,6 +538,7 @@ fn parse_inner(
 
     Some(Entry {
         filed_as: None,
+        entry_revision: location.map(|_| crate::entry_revision(text)),
         path,
         kind,
         title,

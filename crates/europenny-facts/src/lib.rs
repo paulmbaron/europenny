@@ -54,7 +54,10 @@ pub use coverage::{
     ReadRecord,
 };
 pub use due::{Matter, same_deadlines};
-pub use entry_update::{ChangeKind, EntryChange, EntryUpdate, NEW_DOCUMENT, update_entry};
+pub use entry_update::{
+    ChangeKind, ENTRY_REVISION, EntryChange, EntryUpdate, NEW_DOCUMENT, entry_revision,
+    revision_given, update_entry,
+};
 pub use hash::{sha256_copy, sha256_file, sha256_hex};
 pub use index::{
     Entry, EntryDeadline, EntryFact, EntryFile, FOLDER_ENTRY_NAME, INDEX_DIR, IndexBase,

@@ -4,7 +4,7 @@
 //! See docs/INDEX.md, "Writing".
 //!
 //! Decided on the two texts alone. The result is an ordinary entry; the
-//! fields `drop` and `new_document` exist in a draft only.
+//! fields `drop`, `new_document` and `entry_revision` exist in a draft only.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
@@ -22,6 +22,37 @@ const DROP: &str = "drop";
 /// The draft field that replaces the whole entry: the file at the path is
 /// a different document now.
 pub const NEW_DOCUMENT: &str = "new_document";
+/// The draft field that names the entry the draft was made from: its
+/// [`entry_revision`]. Without it an update could undo another session's.
+pub const ENTRY_REVISION: &str = "entry_revision";
+
+/// The revision of an entry by its text: `e1-` and 16 hex digits of the
+/// SHA-256 of all but the stamps, which change also when a file was only
+/// touched. A pure function.
+pub fn entry_revision(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    let stamp = |l: &&str| {
+        l.split_once(':')
+            .is_some_and(|(name, _)| STAMP_FIELDS.contains(&name))
+    };
+    let said = match split_frontmatter(&text) {
+        Some((front, body)) => {
+            let front: Vec<&str> = front.lines().filter(|l| !stamp(l)).collect();
+            format!("{}\n---\n{body}", front.join("\n"))
+        }
+        None => text,
+    };
+    let hash = crate::hash::sha256_hex(said.as_bytes());
+    format!("e1-{}", hash.get(..16).unwrap_or(&hash))
+}
+
+/// The [`ENTRY_REVISION`] a draft gives; empty when the field has no value.
+pub fn revision_given(draft: &str) -> Option<String> {
+    let draft = draft.replace("\r\n", "\n");
+    let parts = Parts::of(&draft).ok()?;
+    let field = parts.field(ENTRY_REVISION).ok()??;
+    Some(scalar(field).unwrap_or_default().to_string())
+}
 
 /// What happened to one fact, deadline or header field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -436,7 +467,11 @@ fn apply(
     // stamp are the draft's own.
     let own = |f: &str| matches!(f, "source_sha256" | "read");
     let apart = |f: &str| {
-        STAMP_FIELDS.contains(&f) || matches!(f, "facts" | "deadlines" | DROP | NEW_DOCUMENT)
+        STAMP_FIELDS.contains(&f)
+            || matches!(
+                f,
+                "facts" | "deadlines" | DROP | NEW_DOCUMENT | ENTRY_REVISION
+            )
     };
     let given = new.header();
     let mut head: Vec<&str> = Vec::new();
@@ -858,6 +893,26 @@ facts: [{key: colour, value: red, level: user}]
             "replaced the skip: a duplicate -> nothing"
         );
         assert_eq!(entry(&u.text).skip, None);
+    }
+
+    /// The revision moves with what the entry says, not with its stamps, and
+    /// is no part of what is written.
+    #[test]
+    fn the_revision_is_of_what_the_entry_says() {
+        let r = entry_revision(OLD);
+        assert!(r.len() == 19 && r.starts_with("e1-"), "{r}");
+        assert_eq!(entry_revision(&OLD.replace("size: 3", "size: 4")), r);
+        assert_eq!(entry_revision(&OLD.replace('\n', "\r\n")), r);
+        assert_ne!(entry_revision(&OLD.replace("23400", "23500")), r);
+        assert_ne!(entry_revision(&OLD.replace("by hand", "by me")), r);
+        let given = format!("entry_revision: {r}\n");
+        assert_eq!(revision_given(&draft(&given)), Some(r));
+        assert_eq!(
+            revision_given(&draft("entry_revision:\n")).as_deref(),
+            Some("")
+        );
+        assert_eq!(revision_given(&draft("")), None);
+        assert!(!up(OLD, &given).text.contains(ENTRY_REVISION));
     }
 
     /// The limits are the draft's: an entry grows past them and still loads.

@@ -369,6 +369,12 @@ fn one_entry(
             .map(|t| t.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "never".to_string())
     );
+    if let Some(r) = &e.entry_revision {
+        let _ = writeln!(
+            s,
+            "entry_revision: {r} (a draft that updates the entry gives it)"
+        );
+    }
     // How much of the file the entry rests on (principle 5).
     let _ = writeln!(s, "read: {}", one_line(&e.coverage().describe()));
     if let Some(d) = e.doc_date {
