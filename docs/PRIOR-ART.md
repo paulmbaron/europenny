@@ -239,7 +239,7 @@ What this means for us:
 | Agent-written free-form memory files | Letta MemFS (https://docs.letta.com/letta-code/memfs), reference MCP memory server with free-string observations, no timestamps, no source field (https://github.com/modelcontextprotocol/servers/tree/main/src/memory) | No check, no firmness, no provenance. This is the "confidence exceeds evidence" failure in its pure form |
 | Inline observation and relation syntax in note bodies | basic-memory: `- [category] text #tag (context)` and `- relation [[Target]]` (https://github.com/basicmachines-co/basic-memory) | Our facts live in YAML for checking. A second syntax in the body would be a second, unchecked fact channel. AGPL as well |
 | Memory "decay" and scheduled forgetting | mcp-memory-service consolidation with "controlled forgetting" (https://github.com/doobidoo/mcp-memory-service) | Paperwork must not fade. A ten-year-old contract term is still the term. Staleness is a property of an index entry, not of a fact |
-| Collective or multi-user models | Docspell collectives, Monica vaults | One person's folder. Not needed |
+| Collective or multi-user models | Docspell collectives, Monica vaults | One person's folder. Not needed for that; a project shared by two people is planned, not built |
 
 ---
 

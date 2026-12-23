@@ -33,4 +33,4 @@ Agents optimise for the brief in front of them. Without a fixed yardstick each r
 
 ## What this does not prove
 
-No human has read every line. What stands in its place: about 1,000 tests named by behaviour, lints as errors, no `unsafe`, no `unwrap` outside tests, an independent review of every change, and use on one real household's paperwork. That is evidence, not proof, and the tool is built on the same assumption: it refuses and says "not covered" where it cannot check.
+No human has read every line. What stands in its place: about 1,400 tests named by behaviour, lints as errors, no `unsafe`, no `unwrap` outside tests, an independent review of every change, and use on one real household's paperwork. That is evidence, not proof, and the tool is built on the same assumption: it refuses and says "not covered" where it cannot check.

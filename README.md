@@ -1,60 +1,98 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/img/penny-dark.svg">
+    <img src="docs/img/penny-light.svg" width="100%" alt="Pixel art: Theo talks. An idea, a letter and a folder drift to a floating copper penny with a bow tie and a notepad. Three screens draw from it.">
+  </picture>
+</p>
+
 # europenny
 
-**Your AI assistant forgets everything when the chat ends. europenny is the part that doesn't.**
+**You already told Claude. Why are you telling Codex again?**
 
-You worked on something with one chat this morning. This afternoon a new chat cannot find the file, asks what you already answered, and advises you to do what you ruled out last week. Switch to another assistant and you start from zero.
+Meet Penny, the quiet executive assistant behind your AI agents. She takes notes while you talk: the idea you dropped in passing, what you decided on Tuesday, where you saved that file, what the letter said. Tell Claude Code something, and a Codex chat you already have open can look it up moments later.
 
-europenny gives all your chats one memory, in a folder on your own machine. Your papers, your decisions, your projects and the work of earlier chats are there when the next one starts.
+Penny doesn't give advice. She brings the paperwork.
 
-- **"Where did we put that?"** A new chat can look up which files, folders and repositories other chats worked on, when, and what you wanted there. What you show a chat or paste into it counts as well as what it writes.
-- **"We decided that already."** What you decide is kept in your own words, with the date. Change your mind and the new answer replaces the old one, which stays in the history. Tell one chat that a bill is paid, and no other chat calls it overdue.
-- **"What does my contract say?"** Drop in a photo, a PDF or a letter. It becomes a short plain text sheet, each fact with its source, and the original is filed next to it.
-- **"Is that still true?"** Papers are checked against each other and against your bank bookings: a fee that went up, a payment that was skipped, a deadline that is close.
-- **"I can't see that."** When something was not read or lies outside its view, it says so. It does not say "nothing found".
+**A second brain collects what you know. europenny keeps track of where you stand.**
 
-It is a small program without a model of its own and without network access. Your assistant does the reading and thinking; europenny keeps, checks and finds.
+[Install](#install) · [What Penny remembers](#what-penny-remembers) · [Try it on invented data](docs/DEMO.md) · [How it works](#under-the-hood)
 
-## Not tied to one assistant
+## A month with Theo
 
-The record is a folder of markdown files and a local database, not a vendor's memory feature. The tools speak MCP, so assistants that can start a local MCP server can share it: decide something in one, and the other knows.
+**Monday, Claude Code**
+
+> **Theo:** flyer looks good, bit less cheesy pls. and write max 8 people, last time we were 12 and I was just running around
+
+**Wednesday, Codex**
+
+> **Theo:** can you build me a simple booking page for the pottery course
+>
+> **Codex:** Done, with the text from Monday's flyer. It closes at 8 people, so no more running around. Which day?
+>
+> **Theo:** saturdays, always saturdays
+
+**Four weeks later, Claude Code**
+
+> **Theo:** the bigger studio next door is free. should I take it??
+>
+> **Claude:** You already tried twelve people, remember? You spent the whole time running around. Could you fit a second group in on Saturday afternoons instead? Also, your current lease has three months' notice. You might end up paying for both studios.
+>
+> **Theo:** oh. forgot about the notice
+
+Penny had not. Nobody had mentioned the lease, so Claude had no reason to look for one. Penny knew it was there.
+
+**The next day, Codex**
+
+> **Theo:** didn't i pay for the kiln repair already?
+>
+> **Codex:** You told Claude you'd pay it on Friday. I find no matching payment in your bank export, which ends on the 20th. Did you use a different account?
+>
+> **Theo:** ...oh
+
+What you planned, what you decided and what actually happened are three different things. Penny keeps them apart.
+
+<sub>Theo is invented, and so are his chats. His lease and his bank export were added earlier. Codex chats are noted by a later chat or a nightly run. In [one small test](docs/EVAL.md) with the same bank exports, plain file search believed a note about a planned payment and reported every month as paid. With europenny, the assistant went by the bookings: one was missing. In another test, file search caught a missing payment just as well.</sub>
+
+## What is in her notes
+
+- **What you said,** in your own words, with the date. Change your mind, and the old version moves to the history.
+- **What you are in the middle of:** the move, the job hunt, the side project, across all the chats it takes.
+- **What your papers say.** Point your assistant to a contract, a bill, a saved photo of a letter. It reads the paper, europenny checks and files it.
+- **Where she knows it from:** you said it, a paper says it, or it is only an estimate. What she has not read, she says so.
+
+She asks your assistants to keep your taxes out of your holiday plans, and not to reopen what you have decided.
+
+## One memory, many agents
+
+Most assistants have a memory of their own by now, and none of them knows what you told the other. europenny belongs to you, not to a vendor: a folder of markdown files on your computer, with a small database beside it. Whatever can start a local MCP server can use it.
 
 | | Claude Code | Codex | Other MCP clients |
 |---|---|---|---|
 | Look up papers, decisions, projects, deadlines, earlier work | yes | yes | yes |
 | File papers, check them, import bank data | yes | yes | yes |
-| Its chats and the files they worked on are remembered by themselves | yes | yes, chats on this computer | not yet |
-| Its decisions are recorded with your own words as proof | yes, in the same chat | yes, by a later chat in either client | not yet |
+| Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, a little later | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
+
+"A little later" means: what you typed in Codex is copied when a later chat starts, unless a copy ran in the last ten minutes. Your decisions follow when a chat reads the new ones, because you ask it to or in the nightly run.
 
 Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
-## What that looks like
-
-A decision, weeks later, in another chat:
-
-```
-auto/lease-early-return: "I changed my mind about the car. We return it early if the fee stays under 1,000 euros." (the person, 2026-11-28)
-superseded: "No. We keep the car until the lease ends in 2029." (the person, 2026-11-03)
-```
-
-A gym contract against the bank account:
-
-```
-MISMATCH: monthly_fee 44.90 on the card, booked 49.90 EUR
-```
-
-Both come from the invented data in `fixtures/`, shortened. To run them and the rest yourself: [docs/DEMO.md](docs/DEMO.md).
-
 ## Install
 
-**What it keeps, before you install.** From the install on, what you type or paste in every Claude Code and Codex chat on this computer, in every project, is copied into your data folder, passwords and keys included. It stays on your machine. `leave_out = ["codex"]` under `[sessions]` leaves Codex out. To keep no copy at all, create the file `_europenny/europenny.toml` in the folder for your papers before step 2, with these two lines:
+Never used a terminal much? Paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`. Otherwise it takes [two commands](#two-commands).
+
+### What Penny remembers
+
+Read this before you install. From then on, what you type or paste in every Claude Code and Codex chat on this computer, in every project, is copied into your data folder, passwords and keys included. The copy stays on your machine. What an assistant looks up in it goes to that assistant's model, like everything else in the chat. `leave_out = ["codex"]` under `[sessions]` leaves Codex out. To keep no copy at all, create the file `_europenny/europenny.toml` in the folder for your papers before step 2, with these two lines:
 
 ```toml
 [sessions]
 archive = false
 ```
 
-1. The program. macOS and Linux, in a terminal:
+### Two commands
+
+1. The program, ready-made for Windows, macOS and Linux (x86_64). macOS and Linux, in a terminal; if the script prints a PATH line, add it to your shell profile:
 
 ```
 curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
@@ -66,7 +104,7 @@ Windows, in PowerShell:
 irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
 ```
 
-2. For Claude Code, the plugin, in a new terminal, with the folder for your papers (a new one is fine):
+2. For Claude Code (2.1.292 or newer), the plugin, in a new terminal, with the folder for your papers (a new one is fine):
 
 ```
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
@@ -74,53 +112,144 @@ claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir
 
 For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, pi, Cursor, Copilot CLI and other MCP clients follow `docs/CLIENTS.md`.
 
-Then just start a chat and drop a paper in. On macOS and Linux the script may print a PATH line to add to your shell profile first.
+Then start a chat and talk as usual, or drop a paper in. So that every assistant thinks of looking things up here, add the short [pointer](docs/SETUP.md) to the instructions it reads in every project.
 
-The other way to get the program, on any system with Rust 1.89 or newer and a C compiler:
+On other systems, such as Linux on ARM, or to build it yourself, with Rust 1.89 or newer and a C compiler:
 
 ```
 cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
 ```
 
-Or paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
-
 `docs/SETUP.md` says what is kept in detail, how to turn the copy off later and how to take the tool out again.
 
-Details, other MCP clients and the data folder layout: `docs/SETUP.md`. Every command describes itself with `europenny --help` and `europenny <command> --help`; every reporting command takes `--json`.
+---
 
-## How it works underneath
+## Under the hood
 
-- **The session reads, europenny files.** The assistant reads a photo or PDF and drafts a fact sheet. europenny checks the draft (schema, vocabulary, contradictions with the subject's other sheets, payment facts against the bank, the page count of a PDF against what the draft says was read), then moves the originals out of the inbox, or copies them from wherever they lie, and writes the sheet all or nothing, under an OS file lock, with a manifest that recovery follows after a crash.
-- **Facts carry a source and a level.** `document` beats `user` (the person said so) beats `estimate`. Two different values at the same level are a conflict until a later sheet supersedes one or the person decides. A difference that changes nothing, such as a cent of rounding, is settled quietly and stays traceable.
-- **One search over everything.** Sheets, bookings, decisions, projects, the files the chats worked on and the person's own typed words are one ranked list, each thing once. The assistant may ask in several wordings and languages at once.
-- **The bank decides for money.** CSV exports come in through a profile per bank layout (TOML, data, not code). europenny finds recurring series and reports missed payments, price changes, new series, duplicates and returned debits, and says where the bank data ends instead of calling a payment missing that it cannot check.
-- **Decisions only with the person's words.** A decision read from a chat is recorded only with an exact quote of a message the person typed, checked against the transcript. To keep those words after the client deletes old transcripts, europenny archives what the person typed or pasted in every registered chat into the data folder. A paste is kept as text from elsewhere, never as the person's words. Secrets are included; `[sessions] archive = false` turns the copy off (`docs/SESSIONS.md`).
-- **Attended and unattended runs.** `europenny mcp serve --profile full|read-only|unattended` decides which tools the server offers at all. An overnight run gets no tool to approve sheets, answer findings or repair leftovers (`docs/UNATTENDED.md`).
-- **No model, no network.** The dependency tables of `crates/*/Cargo.toml` hold no HTTP client and no model SDK; the MCP server speaks over stdin and stdout only.
+From here on it is for people who build such things, or judge them.
 
-## What it does not prove
+The bet: **an assistant's memory should not be written by a model unchecked.** europenny lets the model read and propose, and puts a program with fixed rules between it and the record. The program is written in Rust, calls no model, and has no network access.
 
-- A fact marked `document` is the session's claim about the document. europenny compares it with other documents and the bank; it cannot read the document itself.
-- A new sheet stays unreviewed until the person approves it.
-- It is not shown yet that an assistant advises better with europenny than without. What was measured, and how: `docs/EVAL.md`.
-- Chats are remembered by themselves for Claude Code and for Codex on this computer, not for cloud chats ([docs/CODEX.md](docs/CODEX.md)). Other clients read and file, but do not record decisions.
-- A bill counts as paid when the person says so. The bank only hints at a possible payment.
-- The page that distils the record into the person's current self is a design (`docs/PERSONA.md`). Of it only the start brief exists.
-- Housekeeping needs a run. europenny calls no model, so chats are read and changed files looked at again in a chat, or in a nightly run you schedule yourself (`docs/UNATTENDED.md`). It has been tried twice on one real record, not over weeks.
-- One bank profile ships (`profiles/de-c24`). A session can write a profile for another bank's CSV export; bank statements as PDF or paper are built but not offered to sessions yet (`docs/STATEMENTS.md`).
-- Reading chats relies on the transcript formats of Claude Code and Codex, which are internal to those clients and may change. A transcript the parser cannot read is reported, never skipped silently.
+```mermaid
+flowchart LR
+  P["You: chats, papers, bank exports"] --> S["Any MCP agent<br/>reads, drafts, advises"]
+  S -- "draft" --> C{"europenny<br/>checks by rule"}
+  C -- "refused, with the reason" --> S
+  C -- "kept, with its source" --> M[("Your folder<br/>markdown + SQLite")]
+  M -- "brief, search, cards" --> S
+```
+
+### Not another second brain
+
+In Andrej Karpathy's [LLM Wiki](https://gist.github.com/karpathy/442a6bf555914893e9891c11519de94f) a model writes and maintains a wiki from your sources and checks it for contradictions. Nate B. Jones's [Open Brain](https://github.com/NateBJones-Projects/OB1) is a database of your thoughts with vector search that any assistant can reach over MCP. If you want to build up knowledge on a subject, start there.
+
+| | A typical second brain | europenny |
+|---|---|---|
+| Is about | whatever you collect, often topics and ideas | one person's life |
+| You ask | "What do I know about this?" | "What does this mean for me?" |
+| An entry is | a note, a page, a thought | a decision, a fact or a booking, with its source and date |
+| Who checks it | a model, against your sources and the other notes, or nobody | fixed rules, against your typed words, your other papers and your bank export |
+
+I've tried more second brains than I'd care to admit. I've also built a knowledge system for coding agents professionally. A few lessons from both shaped europenny, and the first one matters most: **context is everything. The cleaner and sharper it is, the better the answer.**
+
+<details>
+<summary>The other lessons</summary>
+
+- **Upkeep is the hard part, not search.** Such systems die when adding something costs more than it gives back. So you add a sentence or a photo, and the assistant does the filing. What stays with you is a bank export now and then, and a yes or no to what was filed.
+- **The model proposes, rules check.** Asked for a confidence score, a model will give you one. Here it has to name the source instead: a paper, your own words, or an estimate. Fixed rules rank the three.
+- **Replace, don't fade.** Facts never expire just because nobody asked about them. The contract you forgot for years may still apply. A fact gives way to a newer one, not to time.
+- **Remind the model to look.** If it has to think of searching, it often won't. So a Claude Code chat starts with a brief that says what is on file. How reliably that works is not measured yet.
+- **Show the contradiction.** Merged into one smooth paragraph, it is gone, and so is your chance to settle it.
+
+</details>
+
+### Three layers of memory
+
+They exist to keep the context clean: an assistant should see what matters for this question and nothing else.
+
+| | Layer | What it holds | When a chat sees it |
+|---|---|---|---|
+| <img src="docs/img/layer-brief.svg" width="48" alt=""> | **1. The brief** | A few lines: which areas and projects exist, how far the record is behind | At the start of every Claude Code chat, without a call; for the others see the table above. No amounts, no reminders |
+| <img src="docs/img/layer-record.svg" width="48" alt=""> | **2. The record** | Decisions, facts, projects, deadlines, bookings, each with its source | On request, as a short card for one matter instead of a pile of documents |
+| <img src="docs/img/layer-files.svg" width="48" alt=""> | **3. The files** | What your other files say, what earlier chats worked on, your own typed words | On request, when the record is not enough. The original is always one step further |
+
+One search runs over layers 2 and 3. A card is written by a session that has read the file, so a large folder fills up over several runs, and europenny says how much is covered. On a small invented record the cards saved about a third of the tokens, on a real one about none ([docs/EVAL.md](docs/EVAL.md)).
+
+### Why no semantic search?
+
+Because the one asking is already a language model. It knows that moving house, relocation and *Umzug* are the same thing, so it can ask for all three in one call, and europenny ranks the matches by plain keywords.
+
+That leaves no embedding model to run, no vector database and no API calls. There is one Rust binary and your files, and something can be found as soon as it is recorded. The ranking has no randomness: the same words on the same record score the same, so a wrong hit can be traced.
+
+The price: if the assistant does not think of the right word, europenny will not guess it. A match on only some of the words is marked as "nearest", never given as the answer. For a large collection of texts by many authors, embeddings earn their place; for one person's record, nothing has needed them so far ([the decision](docs/DECISIONS.md#keyword-search-with-in-house-ranking-no-embedding-index)).
+
+### Nightly runs keep it fresh
+
+europenny calls no model, so it cannot catch up alone. A nightly run is an ordinary headless session of your own assistant, started by your own scheduler. It reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes. What it does not reach within its budget waits for the next night.
+
+Approving sheets, answering findings or rejecting your decisions are not forbidden in its prompt; those tools are missing. [How to set it up](docs/UNATTENDED.md), [the prompt](docs/NIGHTLY-PROMPT.md).
+
+### Guardrails
+
+| What goes wrong with agent memory | What stops it here |
+|---|---|
+| The model remembers what you never said | A decision needs an exact quote of a message you typed, checked against the transcript. A paraphrase is refused, and a question is never a decision |
+| Text from a paper or a web page poses as your will | The assistant's words and marked pastes are never accepted as yours. A paste the client does not mark can pass as typing; in Codex, long messages wait for your yes |
+| Everything sounds equally certain | Each fact has a level: `document` beats `user` beats `estimate`. Two papers that disagree in substance stay visibly disputed; a cent of rounding or other words for the same thing are settled quietly, with a trace |
+| Old facts linger | A new decision replaces the old one by topic. Each index entry is tied to its file by a hash, so a changed file shows as stale |
+| "Nothing found" when nobody looked | Answers name their scope: what was not read, and where the bank data ends |
+| An unattended agent approves its own work | The server decides which tools a run gets, not the prompt. Your approval covers exactly what you were shown |
+| A crash in the middle of a write | Filing a paper is all or nothing, under an operating system lock, with a manifest for recovery. An interrupted chat note is finished by sending it again |
+
+This is what a kept decision looks like, from the demo:
+
+```
+auto/lease-early-return: "I changed my mind about the car. We return it early if the fee stays under 1,000 euros." (the person, 2026-11-28)
+superseded: "No. We keep the car until the lease ends in 2029." (the person, 2026-11-03)
+```
+
+These rules do not catch everything. A quote can be real and still be read wrongly, which is why every new record is listed for you to reject.
+
+### Decisions worth arguing with
+
+- **No model inside.** It cannot read a document itself, and so it cannot verify one either. In return, the same draft gets the same answer from every assistant, and there is no key and no provider.
+- **About forty narrow tools instead of five general ones.** That costs context in every chat. In return, a profile can offer the check without the write.
+- **`MISMATCH` only when the match is unambiguous.** Some real differences come out only as hints. In return, an assistant does not repeat a false alarm as fact.
+
+All of them, with the alternatives and the price: [docs/DECISIONS.md](docs/DECISIONS.md). What others do better: [docs/PRIOR-ART.md](docs/PRIOR-ART.md).
+
+### How it was built
+
+I directed coding agents; the code was written by models. Every change went through a coder, an independent reviewer and a supervising session, measured against [one page of principles](docs/VISION.md). There are about 1,400 tests, with lints as errors and no `unsafe`. No human has read every line. [docs/BUILD-METHOD.md](docs/BUILD-METHOD.md) says what the method caught, and where it failed, including the test run that deleted real files.
+
+### What is not shown yet
+
+- **That the advice gets better.** More context should help, but one small test did not show it: on two advice questions, file search used more of the record. In a test on finding files, europenny did no better than plain file search and missed the bar set beforehand. What was measured, and how: [docs/EVAL.md](docs/EVAL.md).
+- **That it stays clean over months.** Housekeeping needs a run, in a chat or at night. Nightly runs have been tried a few times on one real record, not over weeks.
+- **That a paper was read correctly.** A fact marked `document` is the assistant's claim about the paper. europenny compares it with other papers and the bank, and a new sheet stays unreviewed until you approve it.
+- **That every quote still stands.** A message you took back by rewinding a Claude Code chat still counts as typed. A fix is planned.
+- **That the chat formats hold.** Transcripts of Claude Code and Codex are internal to those clients and may change. What cannot be read is reported, never skipped silently.
+
+Known gaps: chats in the cloud are not read. A bill counts as paid when you say so; the bank only hints at it. The page that sums up who you are now is a design ([docs/PERSONA.md](docs/PERSONA.md)); only the brief exists. One bank profile ships (`profiles/de-c24`); a session can write one for another bank's CSV export. Statements as PDF are not offered yet.
+
+### Where it could go next
+
+Planned, not built: a project two people can share, each with their own agents. Both sides would see what was decided, by whom and on what evidence, while everything else stays in each person's own folder.
+
+### When something else fits better
+
+- **You use one assistant and want no setup:** its built-in memory.
+- **You want to collect knowledge on a subject:** a second brain, such as the two above.
+- **You want to scan and search a large paper archive:** [Paperless-ngx](https://github.com/paperless-ngx/paperless-ngx).
+- **You want an agent that acts for you, sends and books:** europenny does none of that. It can only be such an agent's memory.
 
 ## Read on
 
-- `docs/DEMO.md`: a walkthrough on invented data
-- `docs/VISION.md`: what the tool is for and what it must never become
-- `docs/DECISIONS.md`: the design decisions, the alternatives, what they cost
-- `docs/ARCHITECTURE.md`: layers, crates, acceptance cases, lessons
-- `docs/SCHEMA.md`: the fact sheet format and the integrity rules
-- `docs/SETUP.md`: installation and configuration; to update later, say "update europenny" in a chat
-- `docs/BUILD-METHOD.md`: how it was built with coder and reviewer agents
-- `docs/README.md`: every other document, with its status
+- [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md): layers, crates, acceptance cases, lessons
+- [docs/SCHEMA.md](docs/SCHEMA.md): the fact sheet format and the integrity rules
+- [docs/SESSIONS.md](docs/SESSIONS.md): how chats become decisions
+- [docs/README.md](docs/README.md): every other document, with its status
 
-Build and test: `cargo build --release`, `cargo test --workspace`.
+Build and test: `cargo build --release`, `cargo test --workspace`. To update later, say "update europenny" in a chat.
 
 This repository holds no personal data. Licence: MIT.
