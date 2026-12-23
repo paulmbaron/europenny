@@ -50,31 +50,22 @@ fn case3_rate_conflict_without_supersedes_is_error() {
     let (a, b) = (f.a.as_ref().unwrap(), f.b.as_ref().unwrap());
     assert_eq!(a.sheet, "2026-03-02-beispiel-leasing-antrag");
     assert_eq!(b.sheet, "2026-03-20-beispiel-leasing-bestaetigung");
-    assert_eq!(a.value.to_string(), "512.41");
+    assert_eq!(a.value.to_string(), "498.00");
     assert_eq!(b.value.to_string(), "512.40");
 }
 
 #[test]
-fn case3_under_two_key_names_is_a_conflict() {
-    let report = load(&Config::default()).check();
+fn case3_a_cent_under_two_key_names_is_no_conflict() {
+    // Filed sheets get no note on an alias; the check of a draft has it.
+    let filed = load(&Config::default()).check();
+    assert!(filed.findings.iter().all(|f| f.kind != FindingKind::Alias));
+    let report = load(&Config::default()).check_with_aliases();
     let f: Vec<_> = report
         .findings
         .iter()
         .filter(|f| f.subject.as_deref() == Some("lease-van-2026"))
         .collect();
-    let conflict = f
-        .iter()
-        .find(|f| f.kind == FindingKind::Conflict)
-        .expect("alias conflict");
-    assert_eq!(conflict.key.as_deref(), Some("monthly_rate"));
-    assert_eq!(conflict.severity, Severity::Error);
-    assert_eq!(conflict.a.as_ref().unwrap().value.to_string(), "512.41");
-    assert_eq!(conflict.b.as_ref().unwrap().value.to_string(), "512.40");
-    assert!(
-        conflict
-            .message
-            .ends_with("written as `leasingrate` and `monthly_rate`")
-    );
+    assert!(f.iter().all(|f| f.kind != FindingKind::Conflict), "{f:?}");
     // The alias is a warning naming the canonical key; `laufzeit_monate` reads as term_months.
     let aliases: Vec<&str> = f
         .iter()
@@ -107,14 +98,54 @@ fn case3_under_two_key_names_is_a_conflict() {
     let card = load(&Config::default()).card("lease-van-2026").unwrap();
     assert_eq!(card.subject_type.as_deref(), Some("lease"));
     let rate = card.facts.iter().find(|f| f.key == "monthly_rate").unwrap();
-    assert!(rate.disputed);
-    assert_eq!(card.conflicts.len(), 1);
+    assert!(!rate.disputed && card.conflicts.is_empty());
+    assert_eq!(rate.value.to_string(), "512.40");
+    assert_eq!(rate.also[0].value.to_string(), "512.41");
     assert!(card.facts.iter().all(|f| f.key != "leasingrate"));
+}
+
+/// The counter-case: another rate under the alias is a conflict.
+#[test]
+fn case3_another_rate_under_two_key_names_is_a_conflict() {
+    let fb = load(&Config::default());
+    let mut sheets: Vec<_> = fb
+        .sheets()
+        .iter()
+        .filter(|s| s.subject == "lease-van-2026")
+        .cloned()
+        .collect();
+    let rate = sheets
+        .iter_mut()
+        .flat_map(|s| &mut s.facts)
+        .find(|f| f.key == "leasingrate")
+        .unwrap();
+    rate.value = Value::Number("498.00".parse().unwrap());
+    let fb = FactBase::from_sheets(sheets, vec![]);
+    let found = fb.check().findings;
+    let conflicts: Vec<_> = found
+        .iter()
+        .filter(|f| f.kind == FindingKind::Conflict)
+        .collect();
+    assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+    assert_eq!(conflicts[0].key.as_deref(), Some("monthly_rate"));
+    let sides = [conflicts[0].a.as_ref(), conflicts[0].b.as_ref()];
+    assert!(
+        sides
+            .iter()
+            .any(|s| s.unwrap().value.to_string() == "498.00")
+    );
+    assert!(
+        fb.card("lease-van-2026")
+            .unwrap()
+            .facts
+            .iter()
+            .any(|f| f.key == "monthly_rate" && f.disputed)
+    );
 }
 
 #[test]
 fn case3_supersedes_variant_is_silent() {
-    let report = load(&Config::default()).check();
+    let report = load(&Config::default()).check_with_aliases();
     // No comparison finding: the amendment supersedes the earlier sheets.
     assert!(!report.findings.iter().any(|f| {
         f.subject.as_deref() == Some("liability-88")

@@ -75,7 +75,7 @@ sheets = \"{sheets}\"
             "# Settings of this europenny data folder.
 
 {table}
-# To keep no copy of what you type in Claude Code chats, remove the # from the
+# To keep no copy of what you type in your chats, remove the # from the
 # next two lines.
 # [sessions]
 # archive = false
@@ -557,9 +557,10 @@ pub struct IntakeConfig {
     /// System folders a drop folder may not be or lie in; from the
     /// environment by default.
     pub system_dirs: SystemDirs,
-    /// True when a write may copy originals from outside the inbox, named by
-    /// absolute path: only with the person present (the full profile).
-    pub outside_originals: bool,
+    /// True with the person present (the full profile, no reading run):
+    /// only then a write may copy originals from outside the inbox, named by
+    /// absolute path, or replace a whole index entry.
+    pub person_present: bool,
 }
 
 /// The default size limit per original, in megabytes (1024 * 1024 bytes).
@@ -575,7 +576,7 @@ impl IntakeConfig {
             facts: Config::default(),
             max_original_bytes: DEFAULT_MAX_ORIGINAL_MB * 1024 * 1024,
             system_dirs: SystemDirs::from_env(),
-            outside_originals: false,
+            person_present: false,
         }
     }
 
@@ -597,9 +598,9 @@ impl IntakeConfig {
         self
     }
 
-    /// Allow originals from outside the inbox.
-    pub fn with_outside_originals(mut self, on: bool) -> Self {
-        self.outside_originals = on;
+    /// The person is present ([`IntakeConfig::person_present`]).
+    pub fn with_person_present(mut self, on: bool) -> Self {
+        self.person_present = on;
         self
     }
 
@@ -1270,7 +1271,13 @@ mod tests {
                     .map(|_| {
                         s.spawn(|| {
                             gate.wait();
-                            usize::from(Folders::set_up_new(&d).unwrap())
+                            // A slow machine may outlast the wait for the lock: try again, as it says.
+                            loop {
+                                match Folders::set_up_new(&d) {
+                                    Err(IntakeError::Busy(_)) => {}
+                                    r => break usize::from(r.unwrap()),
+                                }
+                            }
                         })
                     })
                     .collect();

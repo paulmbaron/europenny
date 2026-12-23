@@ -47,6 +47,7 @@ The tool holds no model provider and no key. A scheduled run without a person is
   <vault>/sheets/<id>.md      (older folders: akten/) fact sheets, originals next to them or referenced
   _europenny/OPEN-ITEMS.md       deadlines and open items across vaults
   _europenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
+  _europenny/replaced/<id>-*.md   earlier versions of sheets corrected before their review
   _europenny/europenny.toml         configuration
   _europenny/folders.json        the folder names, recorded at set-up
   _europenny/europenny.db           derived store, never committed
@@ -66,7 +67,7 @@ The tool holds no model provider and no key. A scheduled run without a person is
 | `europenny-cli` | M1 | The `europenny` binary |
 | `europenny-mcp` | M2 | MCP server over facts, subjects, books, intake, index and sessions; the subject card and the bank cross-check; search |
 | `europenny-intake` | M3 | Inbox listing, subject suggestion, draft check, all-or-nothing filing with hashes, review, recovery. The reading model is the session; an unattended run is a headless session against the unattended profile |
-| `europenny-sessions` | D1 | Register chat sessions (hook spool, sweep), read transcripts line by line, check and store session notes; decisions with quotes, proposals, area logs (`docs/SESSIONS.md`) |
+| `europenny-sessions` | D1 | Register chat sessions (hook spool, sweep, clients without hooks found by the sweep), read the transcripts of each client (Claude Code, Codex) line by line into one form, check and store session notes; decisions with quotes, proposals, area logs (`docs/SESSIONS.md`) |
 
 Not crates: mail connectors (attachments into the inbox, noise sorted out by rule) are not built and are decided when a user needs them. The German pack is not a crate of its own; its vocabulary is `crates/europenny-facts/packs/de.toml`, compiled into `europenny-facts`.
 
@@ -75,12 +76,15 @@ The yardstick while building: would this have helped the first user? Each case b
 
 1. A rent paid by manual transfer was skipped for a month and nobody noticed for weeks. `europenny bank findings` must report a missing expected payment.
 2. A trial subscription at a token amount rolled into a much higher monthly price. Findings must report the amount change on a recurring series.
-3. A contract application stated one monthly rate and the later confirmation a rate one cent lower. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one.
+3. A contract application stated one monthly rate and the later confirmation another. `europenny facts check` must report the conflict unless the later sheet supersedes the earlier one. A rate one cent apart is rounding: it must not be put to the person at all.
 4. Notes said a contract ends on one day and the provider's letter says the next. A `document` fact must beat a `user` or `estimate` fact on the same key, and the check must say so.
 5. A settlement claimed a number of payments had been made. The bank store must be able to answer how many bookings went to that counterparty and their sum.
 6. A cancellation deadline was missed. `europenny facts deadlines` must list what is due within a window and what is overdue.
 7. A set of everyday questions was answered once with the tools and once with plain file search, and file search won on coverage: a handful of sheets against hundreds of files, and only a fraction of the deadlines the files held. With the index built, each question must be answerable from the tools alone, opening a file only where a tool pointed to it. Details in `docs/INDEX.md`.
 8. A session told the person that a paper was not on file and advised from memory, while the paper lay in a folder outside the data folder. Starting from the role it belongs to, the paper is expected: the hunt finds it, or the person is asked once and the answer is recorded. Details in `docs/PERSONA.md`.
+9. A session could not find a file or repository that another session had worked on a few hours before, and searched the disk. `recent_work` must name its path, the chat and what was asked there, also while that chat is still running; `search` must do so once the chat is archived, and point to `recent_work` before. Details in `docs/SESSIONS.md`.
+10. The person told one chat that a bill was paid. That chat updated a page, and every other chat went on calling two invoices overdue. The statement, noted once with what it settles, must close exactly those deadlines in every answer of every chat, with the quote on request; a third invoice of the same payee and date must stay open, and a later "no, that one is still open" must open it again.
+11. A nightly run refreshed the index entries of changed files and wrote each one anew: half of the facts that still held were gone, and a plan was reworded into something done. An update must keep word for word what the draft does not name, take nothing out without a reason, and show every old value beside its new one before the write and in the run log.
 
 Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (a token amount several times, then the full price), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
 

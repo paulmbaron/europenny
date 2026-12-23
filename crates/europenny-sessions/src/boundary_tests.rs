@@ -157,18 +157,10 @@ fn a_resumed_older_chat_keeps_nothing_typed_before_the_root_was_learned() {
     // Search does not find it.
     let chats = archived_chats(&w.data).unwrap();
     assert!(
-        chats
-            .messages
-            .iter()
-            .all(|m| !m.text.contains("Stromvertrag")),
+        chats.messages().all(|m| !m.text.contains("Stromvertrag")),
         "{chats:?}"
     );
-    assert!(
-        chats
-            .messages
-            .iter()
-            .any(|m| m.text.contains("neuen Tarif"))
-    );
+    assert!(chats.messages().any(|m| m.text.contains("neuen Tarif")));
 }
 
 #[test]
@@ -194,8 +186,7 @@ fn a_digest_of_an_older_session_by_id_reads_nothing_before_the_boundary() {
     assert!(
         archived_chats(&w.data)
             .unwrap()
-            .messages
-            .iter()
+            .messages()
             .all(|m| !m.text.contains("Stromvertrag"))
     );
     // A message without a readable time and nothing typed since before it
@@ -545,10 +536,7 @@ fn a_lost_roots_file_moves_no_boundary() {
         assert!(w.archive_text("s-kept").contains("neuen Tarif"), "{loss:?}");
         let found = archived_chats(&w.data).unwrap();
         assert!(
-            found
-                .messages
-                .iter()
-                .any(|m| m.text.contains("neuen Tarif")),
+            found.messages().any(|m| m.text.contains("neuen Tarif")),
             "{loss:?}"
         );
         let recs = read_records(&w.data).unwrap();
@@ -583,8 +571,7 @@ fn an_unreadable_roots_file_reads_no_new_chat() {
     assert!(
         !archived_chats(&w.data)
             .unwrap()
-            .messages
-            .iter()
+            .messages()
             .any(|m| m.session == "s-late")
     );
     // The chat registered before keeps its boundary meanwhile.
@@ -625,12 +612,7 @@ fn an_unreadable_configuration_hides_nothing_more() {
     // Read under a readable configuration it is hidden and counted.
     let found = archived_chats(&w.data).unwrap();
     assert_eq!(found.hidden, 1, "{found:?}");
-    assert!(
-        found
-            .messages
-            .iter()
-            .any(|m| m.text.contains("neuen Tarif"))
-    );
+    assert!(found.messages().any(|m| m.text.contains("neuen Tarif")));
     let q = w.transcript("p-old", "s-late", &resumed_lines());
     w.mark("s-late", &q);
     std::fs::write(
@@ -640,10 +622,7 @@ fn an_unreadable_configuration_hides_nothing_more() {
     .unwrap();
     let found = archived_chats(&w.data).unwrap();
     assert!(
-        found
-            .messages
-            .iter()
-            .all(|m| !m.text.contains("Stromvertrag")),
+        found.messages().all(|m| !m.text.contains("Stromvertrag")),
         "{found:?}"
     );
     let e = session_digest(&w.data, "s-late", DigestRequest::default()).unwrap_err();
@@ -779,7 +758,7 @@ impl Learned {
                 .unwrap()
                 .render_text(),
             serde_json::to_string(&list_decisions(&self.data, None, true).unwrap()).unwrap(),
-            serde_json::to_string(&archived_chats(&self.data).unwrap()).unwrap(),
+            format!("{:?}", archived_chats(&self.data).unwrap()),
         ]
         .join("\n")
     }

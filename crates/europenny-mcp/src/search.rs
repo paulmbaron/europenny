@@ -1,51 +1,32 @@
-//! Keyword search across fact sheets, bank bookings (payee, purpose,
-//! category) and index entries (path, title, summary, subjects, fact keys
-//! and values, deadlines). Each hit names its origin: `sheet` (checked),
-//! `index` (read by a session, not checked) or `bank`.
+//! What a search shows of a sheet, a payee, an index entry, a decision and a
+//! chat. What is found, and in which order, [`crate::items`] and
+//! [`crate::rank`] decide.
 //!
-//! An index hit (`index <path> [subjects]: snippet`) whose best line is a
+//! A sheet shows its best line. When that line is a fact, it says whether
+//! the value is current, in the card's notation: the level when it is not
+//! `document` (`[user]`, `[est]`), `DISPUTED`, or why it is not the current
+//! value (`[superseded]`, `(beaten by document 195.00 EUR)`, `DISPUTED (the
+//! card shows <sheet>)`, `(replaced by <newer sheet>)`, `(the card keeps the
+//! value from <sheet>)` for an `unknown` that does not erase a known value).
+//! A value equal to the card's says `(same value as <sheet>)` and counts as
+//! current.
+//!
+//! An index entry (`index <path> [subjects]: snippet`) whose best line is a
 //! fact reads it against the subject's checked card: `(same value as
-//! <sheet>)`, or `(differs from the checked <value> in <sheet>)`, which is
-//! not current. A stale, gone or out-of-scope entry says so and is not
-//! current. On a full tie index hits rank after sheets and payees.
-//!
-//! Case-insensitive, with umlauts folded both ways (`ä` and `ae`, `ö` and
-//! `oe`, `ü` and `ue`, `ß` and `ss` match each other). Every query word must
-//! occur somewhere in one item (a sheet, or on the bank side one booking:
-//! its payee, purpose, category and subcategory together); that decides
-//! what is a hit. The score only orders the hits: BM25 over the items of
-//! one group ([`crate::rank`]; sheets, payees with their bookings, index
-//! entries). Bookings are grouped by
-//! payee. A payee whose name holds every word is an exact payee hit; other
-//! payees with matching bookings give one purpose hit (`N bookings match via
-//! purpose (latest "sample"), range, sum`; `debits ..., credits ...` when both
-//! occur). An exact payee hit ranks ahead of a purpose hit whatever the
-//! score.
-//!
-//! A sheet hit shows its best line. When that line is a fact, it says
-//! whether the value is current, in the card's notation: the level when it
-//! is not `document` (`[user]`, `[est]`), `DISPUTED`, or why it is not the
-//! current value (`[superseded]`, `(beaten by document 195.00 EUR)`,
-//! `DISPUTED (the card shows <sheet>)`, `(replaced by <newer sheet>)`,
-//! `(the card keeps the value from <sheet>)` for an `unknown` that does not
-//! erase a known value). A value equal to the card's says
-//! `(same value as <sheet>)` and counts as current. Hits on values that are
-//! not current, and hits
-//! on superseded sheets, rank below all others; then by score, recency (the
-//! sheet's document date, the payee's latest booking) and name. There is
-//! no stored index: every search reads the items it ranks.
+//! <sheet>)`, `(other words than in <sheet>)` or `(differs from the checked
+//! <value> in <sheet>)`, which is not current. A stale, gone or
+//! out-of-scope entry says so and is not current.
 
 use std::collections::{BTreeMap, HashMap};
 
 use europenny_bank::Transaction;
 use europenny_facts::{
-    CardFact, Entry, EntryMark, FactBase, FindingKind, IndexBase, Sheet, Status, SubjectCard,
-    values_agree,
+    CardFact, Entry, EntryMark, FactBase, FindingKind, Sheet, Status, SubjectCard, compare,
 };
 use serde::Serialize;
 
 use crate::card::{level_note_tag, value_with_unit};
-use crate::rank::{Corpus, query_terms, shown_score, tokens};
+use crate::rank::stands;
 use crate::text::{fold, money, one_line, short};
 
 /// Longest snippet.
@@ -59,26 +40,17 @@ const SAMPLE_CHARS: usize = 50;
 /// One search hit.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct Hit {
-    /// The group it is ranked in: `sheets`, `bank` or `index`.
-    pub group: &'static str,
-    /// Its BM25 score within the group (three decimals shown).
-    #[serde(serialize_with = "score3")]
-    pub score: f64,
-    /// `sheet`, `payee` or `file` (an index entry).
-    pub kind: &'static str,
-    /// Where the hit comes from: `sheet` (checked), `index` (read by a
-    /// session, not checked) or `bank`.
-    pub origin: &'static str,
     /// The subject (sheets), the payee name or the described file's path.
     pub name: String,
     /// The subjects an index entry names (index hits only).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subjects: Vec<String>,
+    #[serde(skip)]
+    pub payee: bool,
     /// The sheet id (sheets only).
     pub sheet: Option<String>,
     /// Document date or latest booking date.
     pub date: Option<String>,
-    pub hits: usize,
     pub snippet: String,
     /// False when the snippet shows a value that is not current or the
     /// sheet is superseded.
@@ -87,9 +59,13 @@ pub(crate) struct Hit {
     /// looked and could not tell.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub unknown: bool,
-    /// A payee hit on the payee name itself; ranks above a purpose-only hit.
-    #[serde(skip)]
-    pub exact: bool,
+}
+
+/// The `queries` argument.
+pub(crate) fn queries_schema() -> serde_json::Value {
+    serde_json::json!({"type": "array", "maxItems": crate::rank::MAX_WORDINGS,
+        "items": {"type": "string", "maxLength": crate::tools::MAX_ARG_CHARS},
+        "description": "One to four wordings of the same question in one call: the person's word, the word a document would use, and the other language (German and English)."})
 }
 
 /// Split a query into folded words.
@@ -97,20 +73,19 @@ pub(crate) fn query_words(query: &str) -> Vec<String> {
     query.split_whitespace().map(fold).collect()
 }
 
-fn count(hay: &str, word: &str) -> usize {
-    hay.matches(word).count()
-}
-
 /// Whether a fact on a sheet is the value the subject's card shows.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct FactState {
+pub(crate) struct FactState {
     current: bool,
     /// Appended to the fact line, for example ` [user]` or ` (beaten by ...)`.
     tag: String,
 }
 
+/// Per `(sheet, key)`.
+pub(crate) type FactStates = HashMap<(String, String), FactState>;
+
 /// The state of every `(sheet, key)` fact, from the subjects' cards.
-fn fact_states(fb: &FactBase) -> HashMap<(String, String), FactState> {
+pub(crate) fn fact_states(fb: &FactBase) -> FactStates {
     let mut states: HashMap<(String, String), FactState> = HashMap::new();
     // The current fact per (subject, key): its sheet.
     // The current fact per (subject, key): its sheet and its value text.
@@ -230,6 +205,39 @@ struct Line {
     unknown: bool,
 }
 
+impl Line {
+    fn of(text: String, current: bool) -> Line {
+        Line {
+            shown: short(&text, SNIPPET_CHARS),
+            searched: text,
+            current,
+            unknown: false,
+        }
+    }
+
+    /// A deadline that is done, by the paper or the person's words, says so.
+    fn settled(mut self, done: bool) -> Line {
+        if done {
+            self.shown.push_str(" [settled]");
+        }
+        self
+    }
+
+    /// The one of `lines` that holds the most of `words`; a current one, the
+    /// one that holds them whole, then the earliest, on a tie.
+    fn best(lines: Vec<Line>, words: &[String]) -> Option<Line> {
+        let holds = |l: &Line| {
+            let text = fold(&l.searched);
+            let best = words.iter().map(|w| stands(&text, w).best);
+            let count = |least: f64| best.clone().filter(|q| *q >= least).count();
+            (count(0.1), l.current, count(1.0))
+        };
+        // Of equal ones `max_by_key` takes the last.
+        let from_last = lines.into_iter().rev();
+        from_last.max_by_key(holds)
+    }
+}
+
 /// The lines of a sheet, most specific first: facts, refs, deadlines,
 /// `title (counterparty)`, body lines. The subject key is searched with the
 /// title line but not shown: the hit line names it already.
@@ -257,12 +265,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
             unknown: f.value.is_unknown(),
         });
     }
-    let plain = |text: String| Line {
-        shown: short(&text, SNIPPET_CHARS),
-        searched: text,
-        current: !superseded,
-        unknown: false,
-    };
+    let plain = |text: String| Line::of(text, !superseded);
     for (k, v) in &s.refs {
         lines.push(plain(format!("{k} = {v}")));
     }
@@ -272,7 +275,7 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
             .as_deref()
             .map(|a| format!(" - {a}"))
             .unwrap_or_default();
-        lines.push(plain(format!("{} {}{action}", d.date, d.what)));
+        lines.push(plain(format!("{} {}{action}", d.date, d.what)).settled(d.done));
     }
     let title = format!("{} ({})", s.title, s.counterparty);
     lines.push(Line {
@@ -287,100 +290,46 @@ fn sheet_lines(s: &Sheet, states: &HashMap<(String, String), FactState>) -> Vec<
     lines
 }
 
-fn sheet_hit(
+/// The line of a sheet that shows most of `words`.
+pub(crate) fn sheet_hit(
     s: &Sheet,
     states: &HashMap<(String, String), FactState>,
     words: &[String],
-) -> Option<Hit> {
-    let lines = sheet_lines(s, states);
-    let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
-    let all = folded.join("\n");
-    if !words.iter().all(|w| all.contains(w.as_str())) {
-        return None;
+) -> Hit {
+    let best = Line::best(sheet_lines(s, states), words)
+        .unwrap_or_else(|| Line::of(s.title.clone(), true));
+    let mut snippet = best.shown;
+    // Of the whole sheet, whatever line is shown.
+    if let Some(status @ (Status::Superseded | Status::Closed)) = s.status {
+        let mark = format!(" [{}]", status.as_str());
+        if !snippet.contains(&mark) {
+            snippet.push_str(&mark);
+        }
     }
-    let hits = words.iter().map(|w| count(&all, w)).sum();
-    // The line that holds the most query words; a current one, then the
-    // earliest, on a tie.
-    let best = folded
-        .iter()
-        .enumerate()
-        .max_by_key(|(i, l)| {
-            (
-                words.iter().filter(|w| l.contains(w.as_str())).count(),
-                lines.get(*i).is_some_and(|x| x.current),
-                std::cmp::Reverse(*i),
-            )
-        })
-        .map_or(0, |(i, _)| i);
-    let (shown, current) = lines
-        .get(best)
-        .map_or((short(&s.title, SNIPPET_CHARS), true), |l| {
-            (l.shown.clone(), l.current)
-        });
-    let mut snippet = shown;
     if !s.reviewed.is_reviewed() {
         snippet.push_str(" [UNREVIEWED]");
     }
-    Some(Hit {
-        group: "sheets",
-        score: 0.0,
-        kind: "sheet",
-        origin: "sheet",
+    Hit {
         name: s.subject.clone(),
         subjects: Vec::new(),
+        payee: false,
         sheet: Some(s.id.clone()),
         date: s.doc_date.map(|d| d.to_string()),
-        hits,
         snippet,
-        current,
-        unknown: lines.get(best).is_some_and(|l| l.unknown),
-        exact: false,
-    })
-}
-
-/// Bookings grouped by payee name as exported.
-///
-/// "One item" on the bank side is one booking: all query words must occur in
-/// the booking's payee, purpose, category and subcategory taken together, so
-/// "mueller miete" finds the rent booked to Mueller. A single booking, not
-/// the whole payee group, because a group of years of bookings would match
-/// almost any pair of words spread over unrelated bookings. Matching
-/// bookings are then grouped by payee to keep the answer compact.
-///
-/// A payee whose name alone holds every word is an exact payee hit over all
-/// its bookings. Any other payee with matching bookings (also bookings
-/// without a payee, shown as `(no payee)`) is a purpose hit over the
-/// matching ones: it names the field that matched, the latest matching text,
-/// the count, the date range and the sum. The score is BM25 over the payees
-/// with their bookings; an exact payee hit ranks ahead of a purpose hit
-/// whatever the score ([`rank_group`]).
-fn payee_hits(txns: &[Transaction], words: &[String], terms: &[String]) -> Vec<Hit> {
-    let mut by_payee: BTreeMap<&str, Vec<&Transaction>> = BTreeMap::new();
-    for t in txns {
-        by_payee.entry(t.payee.as_str()).or_default().push(t);
+        current: best.current,
+        unknown: best.unknown,
     }
-    // Every payee with its bookings is a document of the bank group.
-    let corpus = Corpus::new(
-        by_payee
-            .iter()
-            .map(|(p, list)| tokens(&payee_text(p, list)))
-            .collect(),
-        terms,
-    );
-    by_payee
-        .into_iter()
-        .enumerate()
-        .filter_map(|(k, (payee, list))| {
-            payee_hit(payee, &list, words).map(|mut h| {
-                h.score = corpus.score(k);
-                h
-            })
-        })
-        .collect()
 }
 
-/// The hit of one payee and its bookings, when any matches.
-fn payee_hit(payee: &str, list: &[&Transaction], words: &[String]) -> Option<Hit> {
+/// A payee with the bookings that hold every word its name does not.
+///
+/// "One item" on the bank side is one booking: a group of years of bookings
+/// would match almost any pair of words spread over unrelated ones. A payee
+/// whose name alone holds every word stands for all its bookings. Any other
+/// (also bookings without a payee, shown as `(no payee)`) names the field
+/// that matched, the latest matching text, the count, the date range and
+/// the sum.
+pub(crate) fn payee_hit(payee: &str, list: &[&Transaction], words: &[String]) -> Option<Hit> {
     let folded = fold(payee);
     let nameless = payee.trim().is_empty();
     if !nameless && words.iter().all(|w| folded.contains(w.as_str())) {
@@ -388,15 +337,11 @@ fn payee_hit(payee: &str, list: &[&Transaction], words: &[String]) -> Option<Hit
             .iter()
             .max_by_key(|t| (t.booking_date, t.id.as_str()))?;
         return Some(Hit {
-            group: "bank",
-            score: 0.0,
-            kind: "payee",
-            origin: "bank",
             name: one_line(payee),
             subjects: Vec::new(),
+            payee: true,
             sheet: None,
             date: Some(last.booking_date.to_string()),
-            hits: words.len(),
             snippet: format!(
                 "{} bookings, last {} {} {}",
                 list.len(),
@@ -406,7 +351,6 @@ fn payee_hit(payee: &str, list: &[&Transaction], words: &[String]) -> Option<Hit
             ),
             current: true,
             unknown: false,
-            exact: true,
         });
     }
     let name = if nameless {
@@ -528,22 +472,17 @@ fn purpose_hit(
         format!("{oldest} to {}", newest.booking_date)
     };
     Some(Hit {
-        group: "bank",
-        score: 0.0,
-        kind: "payee",
-        origin: "bank",
         name,
         subjects: Vec::new(),
+        payee: true,
         sheet: None,
         date: Some(newest.booking_date.to_string()),
-        hits: words.len(),
         snippet: format!(
             "{} via {field}{sample}, {range}, sum {sum}",
             plural_bookings(matching.len())
         ),
         current: true,
         unknown: false,
-        exact: false,
     })
 }
 
@@ -555,21 +494,21 @@ fn plural_bookings(n: usize) -> String {
     }
 }
 
-/// The index side of a search: the entries and how each compares with its
-/// file (asked only for entries that match).
-pub(crate) struct IndexInput<'a> {
-    pub index: &'a IndexBase,
-    pub mark: &'a dyn Fn(&Entry) -> EntryMark,
-}
-
 /// The checked value of `(subject, key)` on the subject's card, the key
 /// read through the vocabulary's aliases; `None` when no sheet gives it.
-struct CheckedValues<'a> {
+pub(crate) struct CheckedValues<'a> {
     fb: &'a FactBase,
     cards: HashMap<String, Option<SubjectCard>>,
 }
 
-impl CheckedValues<'_> {
+impl<'a> CheckedValues<'a> {
+    pub(crate) fn new(fb: &'a FactBase) -> CheckedValues<'a> {
+        CheckedValues {
+            fb,
+            cards: HashMap::new(),
+        }
+    }
+
     fn get(&mut self, subject: &str, key: &str) -> Option<&CardFact> {
         let fb = self.fb;
         let card = self
@@ -592,6 +531,7 @@ impl CheckedValues<'_> {
 fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> Vec<Line> {
     let fresh = mark == EntryMark::Current;
     let mut lines = Vec::new();
+    let vocab = checked.fb.vocabulary();
     for f in &e.facts {
         let fact = &f.fact;
         let unit = fact
@@ -608,23 +548,26 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
         let mut current = fresh;
         let tag = match f.subject.as_deref().and_then(|s| checked.get(s, &fact.key)) {
             Some(c) if fact.value.is_unknown() || c.value.is_unknown() => String::new(),
-            Some(c)
-                if values_agree(
+            Some(c) => {
+                let how = compare(
+                    vocab.key(&c.key),
                     &fact.value,
                     fact.unit.as_deref(),
                     &c.value,
                     c.unit.as_deref(),
-                ) =>
-            {
-                format!(" (same value as {})", c.sheet)
-            }
-            Some(c) => {
-                current = false;
-                format!(
-                    " (differs from the checked {} in {})",
-                    value_with_unit(&c.value, c.unit.as_deref()),
-                    c.sheet
-                )
+                );
+                if how.same_value() {
+                    format!(" (same value as {})", c.sheet)
+                } else if how.agrees() {
+                    format!(" (other words than in {})", c.sheet)
+                } else {
+                    current = false;
+                    format!(
+                        " (differs from the checked {} in {})",
+                        value_with_unit(&c.value, c.unit.as_deref()),
+                        c.sheet
+                    )
+                }
             }
             None => String::new(),
         };
@@ -640,12 +583,7 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
             unknown: fact.value.is_unknown(),
         });
     }
-    let plain = |text: String| Line {
-        shown: short(&text, SNIPPET_CHARS),
-        searched: text,
-        current: fresh,
-        unknown: false,
-    };
+    let plain = |text: String| Line::of(text, fresh);
     for d in &e.deadlines {
         let action = d
             .deadline
@@ -653,10 +591,8 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
             .as_deref()
             .map(|a| format!(" - {a}"))
             .unwrap_or_default();
-        lines.push(plain(format!(
-            "{} {}{action}",
-            d.deadline.date, d.deadline.what
-        )));
+        let line = plain(format!("{} {}{action}", d.deadline.date, d.deadline.what));
+        lines.push(line.settled(d.deadline.done));
     }
     let subjects: Vec<&str> = e.all_subjects().into_iter().collect();
     lines.push(Line {
@@ -676,255 +612,46 @@ fn entry_lines(e: &Entry, mark: EntryMark, checked: &mut CheckedValues<'_>) -> V
     lines
 }
 
-fn entry_hit(
-    e: &Entry,
-    mark: &dyn Fn(&Entry) -> EntryMark,
-    checked: &mut CheckedValues<'_>,
-    words: &[String],
-) -> Option<Hit> {
-    // A cheap test first: the marks read the file system.
-    if !holds_all(&fold(&entry_text(e)), words) {
-        return None;
-    }
-    entry_hit_checked(e, mark, checked, words)
+/// Everything searched of an index entry, folded, as one text.
+pub(crate) fn entry_text(e: &Entry, checked: &mut CheckedValues<'_>) -> String {
+    joined(entry_lines(e, EntryMark::Current, checked))
 }
 
-/// True when the folded text holds every query word ([`query_words`]): how
-/// every group decides what matches (a folded substring, so a word inside
-/// a compound or an account number typed without spaces is found). The
-/// tokens of [`crate::rank`] only order. A pure decision.
-pub(crate) fn holds_all(folded: &str, words: &[String]) -> bool {
-    !words.is_empty() && words.iter().all(|w| folded.contains(w.as_str()))
-}
-
-/// Every searched field of an index entry, as one text.
-fn entry_text(e: &Entry) -> String {
-    format!(
-        "{} {} {} {} {} {} {}",
-        e.path,
-        e.title,
-        e.kind,
-        e.summary,
-        e.body,
-        e.all_subjects().into_iter().collect::<Vec<_>>().join(" "),
-        e.facts
-            .iter()
-            .map(|f| format!(
-                "{} {} {} {} {}",
-                f.fact.key,
-                f.fact.value,
-                f.fact.unit.as_deref().unwrap_or_default(),
-                f.fact.note.as_deref().unwrap_or_default(),
-                f.location.as_deref().unwrap_or_default()
-            ))
-            .chain(e.deadlines.iter().map(|d| format!(
-                "{} {} {}",
-                d.deadline.date,
-                d.deadline.what,
-                d.deadline.action.as_deref().unwrap_or_default()
-            )))
-            .collect::<Vec<_>>()
-            .join(" ")
-    )
-}
-
-/// [`entry_hit`] after the cheap test.
-fn entry_hit_checked(
-    e: &Entry,
-    mark: &dyn Fn(&Entry) -> EntryMark,
-    checked: &mut CheckedValues<'_>,
-    words: &[String],
-) -> Option<Hit> {
-    let m = mark(e);
-    let lines = entry_lines(e, m, checked);
+/// What is searched of `lines`, folded.
+fn joined(lines: Vec<Line>) -> String {
     let folded: Vec<String> = lines.iter().map(|l| fold(&l.searched)).collect();
-    let all = folded.join("\n");
-    if !words.iter().all(|w| all.contains(w.as_str())) {
-        return None;
-    }
-    let hits = words.iter().map(|w| count(&all, w)).sum();
-    let best = folded
-        .iter()
-        .enumerate()
-        .max_by_key(|(i, l)| {
-            (
-                words.iter().filter(|w| l.contains(w.as_str())).count(),
-                lines.get(*i).is_some_and(|x| x.current),
-                std::cmp::Reverse(*i),
-            )
-        })
-        .map_or(0, |(i, _)| i);
-    let (shown, current) = lines.get(best).map_or(
-        (short(&e.title, SNIPPET_CHARS), m == EntryMark::Current),
-        |l| (l.shown.clone(), l.current),
-    );
-    let mut snippet = shown;
+    folded.join("\n")
+}
+
+/// The line of an index entry that shows most of `words`; `m` is how it
+/// compares with its file.
+pub(crate) fn entry_hit(
+    e: &Entry,
+    m: EntryMark,
+    checked: &mut CheckedValues<'_>,
+    words: &[String],
+) -> Hit {
+    let best = Line::best(entry_lines(e, m, checked), words)
+        .unwrap_or_else(|| Line::of(e.title.clone(), m == EntryMark::Current));
+    let mut snippet = best.shown;
     if m != EntryMark::Current {
         let _ = std::fmt::Write::write_fmt(&mut snippet, format_args!(" [{}]", m.as_str()));
     }
-    Some(Hit {
-        group: "index",
-        score: 0.0,
-        kind: "file",
-        origin: "index",
+    Hit {
         name: e.path.clone(),
         subjects: e.all_subjects().into_iter().map(str::to_string).collect(),
+        payee: false,
         sheet: None,
         date: e.doc_date.map(|d| d.to_string()),
-        hits,
         snippet,
-        current,
-        unknown: lines.get(best).is_some_and(|l| l.unknown),
-        exact: false,
-    })
-}
-
-/// Ranked hits over sheets and bookings, at most `limit`, and the total
-/// number of matching items.
-pub(crate) fn search(
-    fb: &FactBase,
-    txns: &[Transaction],
-    words: &[String],
-    limit: usize,
-) -> (Vec<Hit>, usize) {
-    search_all(fb, txns, None, words, limit)
-}
-
-/// Ranked hits over sheets, bookings and index entries (`index`), at most
-/// `limit`, and the total number of matching items. Index hits rank with
-/// the others; on a full tie they come after sheets and payees.
-pub(crate) fn search_all(
-    fb: &FactBase,
-    txns: &[Transaction],
-    index: Option<IndexInput<'_>>,
-    words: &[String],
-    limit: usize,
-) -> (Vec<Hit>, usize) {
-    if words.is_empty() {
-        return (Vec::new(), 0);
+        current: best.current,
+        unknown: best.unknown,
     }
-    let terms = query_terms(&words.join(" "));
-    let states = fact_states(fb);
-    // Sheets: every sheet is a document of the group; what matches is
-    // decided as before, the score only orders.
-    let sheets = fb.sheets();
-    let corpus = Corpus::new(
-        sheets
-            .iter()
-            .map(|s| tokens(&sheet_text(s, &states)))
-            .collect(),
-        &terms,
-    );
-    let mut sheet_hits: Vec<Hit> = Vec::new();
-    for (i, s) in sheets.iter().enumerate() {
-        if let Some(mut h) = sheet_hit(s, &states, words) {
-            h.score = corpus.score(i);
-            sheet_hits.push(h);
-        }
-    }
-    let mut bank_hits = payee_hits(txns, words, &terms);
-    let mut index_hits: Vec<Hit> = Vec::new();
-    if let Some(i) = index {
-        let mut checked = CheckedValues {
-            fb,
-            cards: HashMap::new(),
-        };
-        let entries = i.index.entries();
-        let corpus = Corpus::new(
-            entries.iter().map(|e| tokens(&entry_text(e))).collect(),
-            &terms,
-        );
-        for (k, e) in entries.iter().enumerate() {
-            if let Some(mut h) = entry_hit(e, i.mark, &mut checked, words) {
-                h.score = corpus.score(k);
-                index_hits.push(h);
-            }
-        }
-    }
-    for g in [&mut sheet_hits, &mut bank_hits, &mut index_hits] {
-        rank_group(g);
-    }
-    let total = sheet_hits.len() + bank_hits.len() + index_hits.len();
-    (
-        take_in_turn([sheet_hits, bank_hits, index_hits], limit),
-        total,
-    )
 }
 
-/// Order one group: current hits first (a value that is not current, a
-/// superseded sheet, a stale entry last), an exact payee hit ahead of a
-/// purpose hit, then the BM25 score, then the date (newest first), then the
-/// name and the sheet id.
-fn rank_group(hits: &mut [Hit]) {
-    hits.sort_by(|a, b| {
-        b.current
-            .cmp(&a.current)
-            .then_with(|| b.exact.cmp(&a.exact))
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| b.date.cmp(&a.date))
-            .then_with(|| a.name.cmp(&b.name))
-            .then_with(|| a.sheet.cmp(&b.sheet))
-    });
-}
-
-/// At most `limit` hits, taken from the groups in turn (the best of each,
-/// then the second of each, ...), shown group by group in the order given:
-/// a large group never hides the best hit of another. A pure decision.
-fn take_in_turn<const N: usize>(groups: [Vec<Hit>; N], limit: usize) -> Vec<Hit> {
-    let mut take = [0usize; N];
-    let mut left = limit;
-    while left > 0 {
-        let mut any = false;
-        for (g, n) in groups.iter().zip(take.iter_mut()) {
-            if left > 0 && *n < g.len() {
-                *n += 1;
-                left -= 1;
-                any = true;
-            }
-        }
-        if !any {
-            break;
-        }
-    }
-    groups
-        .into_iter()
-        .zip(take)
-        .flat_map(|(g, n)| g.into_iter().take(n))
-        .collect()
-}
-
-/// Every searched line of a sheet, as one text.
-fn sheet_text(s: &Sheet, states: &HashMap<(String, String), FactState>) -> String {
-    sheet_lines(s, states)
-        .into_iter()
-        .map(|l| l.searched)
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// The searched fields of a payee's bookings, as one text: the name, then
-/// each booking's purpose, category and subcategory.
-fn payee_text(payee: &str, list: &[&Transaction]) -> String {
-    let mut s = payee.to_string();
-    for t in list {
-        for f in [
-            t.purpose.as_deref(),
-            t.category.as_deref(),
-            t.subcategory.as_deref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
-            s.push(' ');
-            s.push_str(f);
-        }
-    }
-    s
-}
-
-/// A score as JSON: three decimals.
-fn score3<S: serde::Serializer>(s: &f64, ser: S) -> Result<S::Ok, S::Error> {
-    ser.serialize_f64(shown_score(*s))
+/// Every searched line of a sheet, folded, as one text.
+pub(crate) fn sheet_text(s: &Sheet, states: &HashMap<(String, String), FactState>) -> String {
+    joined(sheet_lines(s, states))
 }
 
 /// The longest quote or message text shown in a hit line.
@@ -934,11 +661,11 @@ const CHAT_CHARS: usize = 160;
 /// person.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub(crate) struct DecisionHit {
-    pub group: &'static str,
     pub id: String,
     pub area: String,
     pub topic: String,
-    pub kind: String,
+    /// `decision`, `fact` or `answer`.
+    pub record: String,
     /// `current` or `proposed`.
     pub state: String,
     /// The day of the statement (else of the record).
@@ -951,8 +678,6 @@ pub(crate) struct DecisionHit {
     /// What to ask the person before relying on it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub review: Option<String>,
-    #[serde(serialize_with = "score3")]
-    pub score: f64,
 }
 
 impl DecisionHit {
@@ -980,145 +705,49 @@ impl DecisionHit {
     }
 }
 
-/// The current and proposed records whose area, topic, summary or quote
-/// hold every query word ([`holds_all`], as every group matches), ranked by
-/// BM25 over those records: current first, then score, date (newest
-/// first), id.
-pub(crate) fn decision_hits(
-    records: &[europenny_sessions::Record],
-    words: &[String],
-) -> Vec<DecisionHit> {
-    let terms = query_terms(&words.join(" "));
-    let text =
-        |r: &europenny_sessions::Record| format!("{} {} {} {}", r.area, r.topic, r.text, r.quote);
-    use europenny_sessions::RecordState;
-    let live: Vec<&europenny_sessions::Record> = records
-        .iter()
-        .filter(|r| matches!(r.state, RecordState::Current | RecordState::Proposed))
-        .collect();
-    let corpus = Corpus::new(live.iter().map(|r| tokens(&text(r))).collect(), &terms);
-    let mut out: Vec<DecisionHit> = live
-        .iter()
-        .enumerate()
-        .filter(|(_, r)| holds_all(&fold(&text(r)), words))
-        .map(|(i, r)| DecisionHit {
-            group: "decisions",
-            id: r.id.clone(),
-            area: r.area.clone(),
-            topic: r.topic.clone(),
-            kind: r.kind.as_str().to_string(),
-            state: r.state.as_str().to_string(),
-            date: r
-                .stated
-                .as_deref()
-                .unwrap_or(&r.recorded)
-                .get(..10)
-                .map(str::to_string),
-            quote: r.quote.clone(),
-            text: r.text.clone(),
-            session: r.session.clone(),
-            position: r.position,
-            review: r.review.clone(),
-            score: corpus.score(i),
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        (a.state != "current")
-            .cmp(&(b.state != "current"))
-            .then_with(|| b.score.total_cmp(&a.score))
-            .then_with(|| b.date.cmp(&a.date))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    out
-}
-
-/// A typed message of the person from the tool's archive that matches.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub(crate) struct ChatHit {
-    pub group: &'static str,
-    pub session: String,
-    pub position: usize,
-    pub date: Option<String>,
-    /// The words around the first match, shortened.
-    pub snippet: String,
-    #[serde(serialize_with = "score3")]
-    pub score: f64,
-}
-
-impl ChatHit {
-    /// `chat <session> message <n>, <date>: <snippet>`.
-    pub(crate) fn render_line(&self) -> String {
-        format!(
-            "chat {} message {}, {}: {}",
-            one_line(&self.session),
-            self.position,
-            self.date.as_deref().unwrap_or("undated"),
-            self.snippet
-        )
+/// A record as a search shows it.
+pub(crate) fn decision_hit(r: &europenny_sessions::Record) -> DecisionHit {
+    let day = r.stated.as_deref().unwrap_or(&r.recorded).get(..10);
+    DecisionHit {
+        id: r.id.clone(),
+        area: r.area.clone(),
+        topic: r.topic.clone(),
+        record: r.kind.as_str().to_string(),
+        state: r.state.as_str().to_string(),
+        date: day.map(str::to_string),
+        quote: r.quote.clone(),
+        text: r.text.clone(),
+        session: r.session.clone(),
+        position: r.position,
+        review: r.review.clone(),
     }
 }
 
 /// The words of `text` from a little before the first word that holds a
 /// query word, shortened.
-fn around(text: &str, query: &[String]) -> String {
+pub(crate) fn around(text: &str, query: &[String]) -> String {
     let words: Vec<&str> = text.split_whitespace().collect();
-    let first = words
-        .iter()
-        .position(|w| {
+    // The first whole one, else the first part.
+    let at = |least: f64| {
+        words.iter().position(|w| {
             let f = fold(w);
-            query.iter().any(|q| f.contains(q.as_str()))
+            query.iter().any(|q| stands(&f, q).best >= least)
         })
-        .unwrap_or(0);
+    };
+    let first = at(1.0).or_else(|| at(0.1)).unwrap_or(0);
     let from = first.saturating_sub(6);
     let body = words[from..].join(" ");
     let s = short(&body, CHAT_CHARS);
     if from > 0 { format!("...{s}") } else { s }
 }
 
-/// The person's archived typed messages that hold every query word
-/// ([`holds_all`], as every group matches), ranked by BM25 over all
-/// archived messages: score, then date (newest first), then session and
-/// position.
-pub(crate) fn chat_hits(
-    chats: &[europenny_sessions::ChatMessage],
-    words: &[String],
-) -> Vec<ChatHit> {
-    let terms = query_terms(&words.join(" "));
-    let corpus = Corpus::new(chats.iter().map(|m| tokens(&m.text)).collect(), &terms);
-    let mut out: Vec<ChatHit> = chats
-        .iter()
-        .enumerate()
-        .filter(|(_, m)| holds_all(&fold(&m.text), words))
-        .map(|(i, m)| ChatHit {
-            group: "chats",
-            session: m.session.clone(),
-            position: m.position,
-            date: m
-                .time
-                .as_deref()
-                .and_then(|t| t.get(..10))
-                .map(str::to_string),
-            snippet: around(&m.text, words),
-            score: corpus.score(i),
-        })
-        .collect();
-    out.sort_by(|a, b| {
-        b.score
-            .total_cmp(&a.score)
-            .then_with(|| b.date.cmp(&a.date))
-            .then_with(|| a.session.cmp(&b.session))
-            .then_with(|| a.position.cmp(&b.position))
-    });
-    out
-}
-
 impl Hit {
     /// One line: `sheet [subject] id: snippet`, `payee Name: snippet` or
     /// `index <path> [subjects]: snippet`.
     pub(crate) fn render_line(&self) -> String {
-        match (&self.sheet, self.kind) {
+        match (&self.sheet, self.payee) {
             (Some(id), _) => format!("sheet [{}] {id}: {}", self.name, self.snippet),
-            (None, "file") => {
+            (None, false) => {
                 let subjects = if self.subjects.is_empty() {
                     String::new()
                 } else {
@@ -1126,7 +755,7 @@ impl Hit {
                 };
                 format!("index {}{subjects}: {}", self.name, self.snippet)
             }
-            (None, _) => format!("payee {}: {}", self.name, self.snippet),
+            (None, true) => format!("payee {}: {}", self.name, self.snippet),
         }
     }
 }
@@ -1137,7 +766,36 @@ mod tests {
     use crate::context::BankState;
     use crate::context::testutil::*;
 
-    fn data() -> (FactBase, Vec<Transaction>) {
+    use crate::context::{Facts, ServerRun};
+    use crate::items::{Answered, Sources, answer};
+    use crate::rank::Asked;
+    use std::sync::Arc;
+
+    /// What a question finds in `src`.
+    fn ask(src: &Sources<'_>, q: &str, limit: usize) -> Answered {
+        let Some(asked) = Asked::of(Some(q), &[]).unwrap() else {
+            return Answered::default();
+        };
+        let mut disk = europenny_sessions::Disk::new(std::time::Duration::from_secs(120));
+        answer(src, &asked, limit, &mut disk)
+    }
+
+    /// The papers and payees that hold every word, and how many there are.
+    fn search(fb: &Facts, txns: &[Transaction], q: &str, limit: usize) -> (Vec<Hit>, usize) {
+        let run = ServerRun::new();
+        let src = Sources {
+            facts: Some(fb),
+            txns,
+            ..Sources::new(std::path::Path::new("none"), &run)
+        };
+        let a = ask(&src, q, limit);
+        (
+            a.hits.into_iter().filter_map(|h| h.paper).collect(),
+            a.total,
+        )
+    }
+
+    fn data() -> (Arc<Facts>, Vec<Transaction>) {
         let env = env();
         let ctx = env.ctx();
         let fb = ctx.facts().unwrap();
@@ -1150,12 +808,12 @@ mod tests {
     #[test]
     fn all_words_must_match_in_one_item() {
         let (fb, txns) = data();
-        let (hits, total) = search(&fb, &txns, &query_words("Leasing RATE"), 8);
+        let (hits, total) = search(&fb, &txns, "Leasing RATE", 8);
         assert!(total >= 2);
         // A payee shows up only through bookings that hold both words.
         let payees: Vec<String> = hits
             .iter()
-            .filter(|h| h.kind == "payee")
+            .filter(|h| h.payee)
             .map(Hit::render_line)
             .collect();
         assert_eq!(
@@ -1166,15 +824,15 @@ mod tests {
             "{hits:?}"
         );
         assert!(hits[0].snippet.starts_with("monthly_rate = "), "{hits:?}");
-        let (hits, _) = search(&fb, &txns, &query_words("leasing nothinglikethis"), 8);
+        let (hits, _) = search(&fb, &txns, "leasing nothinglikethis", 8);
         assert!(hits.is_empty());
     }
 
     #[test]
     fn payees_are_found_with_counts() {
         let (fb, txns) = data();
-        let (hits, _) = search(&fb, &txns, &query_words("fitness"), 8);
-        let payee = hits.iter().find(|h| h.kind == "payee").unwrap();
+        let (hits, _) = search(&fb, &txns, "fitness", 8);
+        let payee = hits.iter().find(|h| h.payee).unwrap();
         assert_eq!(payee.name, "Beispiel Fitness GmbH");
         assert!(
             payee
@@ -1187,37 +845,12 @@ mod tests {
                 .render_line()
                 .starts_with("payee Beispiel Fitness GmbH: ")
         );
-        let sheet = hits.iter().find(|h| h.kind == "sheet").unwrap();
+        let sheet = hits.iter().find(|h| !h.payee).unwrap();
         // The subject key matches, but the snippet shows title and counterparty.
         assert_eq!(sheet.snippet, "Gym membership (Beispiel Fitness GmbH)");
         assert!(sheet.render_line().starts_with(
             "sheet [gym-beispiel-fitness] 2025-09-20-beispiel-fitness-mitgliedschaft: "
         ));
-    }
-
-    #[test]
-    fn ranking_by_group_then_score_and_limit() {
-        let (fb, txns) = data();
-        let (hits, total) = search(&fb, &txns, &query_words("beispiel"), 3);
-        assert_eq!(hits.len(), 3);
-        assert!(total > 3);
-        // Shown group by group; within a group current first, then score.
-        let order = |g: &str| ["sheets", "bank", "index"].iter().position(|x| *x == g);
-        for w in hits.windows(2) {
-            assert!(order(w[0].group) <= order(w[1].group), "{hits:?}");
-            if w[0].group == w[1].group && w[0].current == w[1].current && w[0].exact == w[1].exact
-            {
-                assert!(w[0].score >= w[1].score, "{hits:?}");
-            }
-        }
-        // A limit takes from every group in turn: a large group of sheets
-        // does not hide the best payee.
-        let (all, _) = search(&fb, &txns, &query_words("beispiel"), 100);
-        if all.iter().any(|h| h.group == "bank") {
-            assert!(hits.iter().any(|h| h.group == "bank"), "{hits:?}");
-        }
-        let (hits, total) = search(&fb, &txns, &[], 3);
-        assert!(hits.is_empty() && total == 0);
     }
 
     /// Ranking changes the order only: the same query finds the same hits
@@ -1226,68 +859,18 @@ mod tests {
     fn ranking_never_changes_what_matches() {
         let (fb, txns) = data();
         for q in ["beispiel", "leasing rate", "miete", "EUR"] {
-            let (a, total) = search(&fb, &txns, &query_words(q), 1000);
-            let (b, _) = search(&fb, &txns, &query_words(q), 1000);
+            let (a, total) = search(&fb, &txns, q, 1000);
+            let (b, _) = search(&fb, &txns, q, 1000);
             assert_eq!(a, b, "{q}");
             assert_eq!(a.len(), total, "{q}");
             let mut found: Vec<String> = a.iter().map(Hit::render_line).collect();
             // A smaller limit shows a part of the same hits.
-            let (few, _) = search(&fb, &txns, &query_words(q), 2);
+            let (few, _) = search(&fb, &txns, q, 2);
             assert!(few.iter().all(|h| a.contains(h)), "{q}");
             found.sort();
             found.dedup();
             assert_eq!(found.len(), a.len(), "{q}");
         }
-    }
-
-    fn hit(group: &'static str, name: &str, score: f64, date: &str) -> Hit {
-        Hit {
-            group,
-            score,
-            kind: "sheet",
-            origin: "sheet",
-            name: name.to_string(),
-            subjects: Vec::new(),
-            sheet: None,
-            date: Some(date.to_string()),
-            hits: 1,
-            snippet: String::new(),
-            current: true,
-            unknown: false,
-            exact: false,
-        }
-    }
-
-    /// Ties go to the newer date, then to the smaller id; take_in_turn
-    /// shares the limit.
-    #[test]
-    fn ties_break_by_date_then_id() {
-        let mut g = vec![
-            hit("sheets", "b", 1.0, "2026-01-01"),
-            hit("sheets", "a", 1.0, "2026-01-01"),
-            hit("sheets", "c", 1.0, "2026-05-01"),
-            hit("sheets", "d", 2.0, "2025-01-01"),
-        ];
-        rank_group(&mut g);
-        let names: Vec<&str> = g.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, ["d", "c", "a", "b"]);
-        let bank = vec![hit("bank", "x", 0.5, "2026-01-01")];
-        let index = vec![hit("index", "y", 0.1, "2026-01-01")];
-        let shown = take_in_turn([g.clone(), bank.clone(), index.clone()], 3);
-        let names: Vec<&str> = shown.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, ["d", "x", "y"]);
-        let shown = take_in_turn([g, bank, Vec::new()], 4);
-        let names: Vec<&str> = shown.iter().map(|h| h.name.as_str()).collect();
-        assert_eq!(names, ["d", "c", "a", "x"]);
-        assert!(take_in_turn::<2>([Vec::new(), Vec::new()], 3).is_empty());
-    }
-
-    /// The score and the group are in the JSON, three decimals.
-    #[test]
-    fn json_carries_score_and_group() {
-        let v = serde_json::to_value(hit("index", "y", 1.23456, "2026-01-01")).unwrap();
-        assert_eq!(v["group"], "index");
-        assert_eq!(v["score"], 1.235);
     }
 
     fn record(
@@ -1309,132 +892,188 @@ mod tests {
         r
     }
 
+    fn lines(a: &Answered) -> Vec<&str> {
+        a.hits.iter().map(|h| h.line.as_str()).collect()
+    }
+
     #[test]
-    fn decisions_rank_current_first_and_mark_proposals() {
+    fn decisions_are_found_and_proposals_marked() {
         use europenny_sessions::RecordState as S;
-        let rs = vec![
-            record(
+        let of = |id, state, topic, quote| record(id, state, topic, quote, "2026-11-01");
+        let mut rs = vec![
+            of(
                 "d1",
                 S::Current,
                 "Mietvertrag",
                 "Wir verlängern den Mietvertrag.",
-                "2026-11-01",
             ),
-            record(
+            of(
                 "d2",
                 S::Proposed,
                 "Kaution",
                 "Die Kaution bleibt auf dem Konto.",
-                "2026-12-01",
             ),
-            record(
+            of(
                 "d3",
                 S::Superseded,
                 "Mietvertrag",
                 "Wir kündigen den Mietvertrag.",
-                "2026-10-01",
-            ),
-            record(
-                "d4",
-                S::Current,
-                "Kautionskonto",
-                "Kautionskonto bei der Bank.",
-                "2026-09-01",
             ),
         ];
-        // Umlauts fold both ways; a five-letter term finds the compound.
-        let hits = decision_hits(&rs, &query_words("verlaengern"));
-        assert_eq!(hits.len(), 1);
-        assert!(hits[0].render_line().starts_with(
-            "decision d1 [wohnen] Mietvertrag, 2026-11-01: \"Wir verlängern den Mietvertrag.\" (session s-1, message 3)"
-        ), "{}", hits[0].render_line());
-        let hits = decision_hits(&rs, &query_words("Kaution"));
-        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
-        assert_eq!(ids, ["d4", "d2"], "current first; superseded never");
-        assert!(
-            hits[1]
-                .render_line()
-                .ends_with("[proposal, waiting for the person]")
-        );
+        let run = ServerRun::new();
+        let find = |rs: &[europenny_sessions::Record], q: &str| {
+            let src = Sources {
+                records: rs,
+                ..Sources::new(std::path::Path::new("none"), &run)
+            };
+            ask(&src, q, 8)
+        };
+        // Umlauts fold both ways, a word inside a compound is found, and
+        // what was replaced is not shown.
+        for q in ["verlaengern", "vertrag"] {
+            let a = find(&rs, q);
+            assert_eq!(a.total, 1, "{q}");
+            assert!(lines(&a)[0].starts_with(
+                "decision d1 [wohnen] Mietvertrag, 2026-11-01: \"Wir verlängern den Mietvertrag.\" (session s-1, message 3)"
+            ), "{:?}", lines(&a));
+        }
+        let a = find(&rs, "Kaution");
+        assert!(lines(&a)[0].contains("[proposal, waiting for the person]"));
         // What the person is to be asked first is in the line and in JSON.
-        let mut lost = rs[0].clone();
-        lost.review = Some(europenny_sessions::MESSAGE_GONE.into());
-        let hits = decision_hits(&[lost], &query_words("verlaengern"));
-        assert!(hits[0].render_line().contains("ask the person"));
-        let json = serde_json::to_string(&hits).unwrap();
-        assert!(json.contains("ask the person"), "{json}");
-        // A word inside a compound is found, as in every group.
-        let ids: Vec<String> = decision_hits(&rs, &query_words("vertrag"))
-            .into_iter()
-            .map(|h| h.id)
-            .collect();
-        assert_eq!(ids, ["d1"]);
-        assert!(decision_hits(&rs, &query_words("zyxw")).is_empty());
+        rs[0].review = Some(europenny_sessions::MESSAGE_GONE.into());
+        let d = decision_hit(&rs[0]);
+        assert!(d.render_line().contains("ask the person"));
+        assert!(
+            serde_json::to_string(&d)
+                .unwrap()
+                .contains("ask the person")
+        );
     }
 
+    /// The decision comes before the message it quotes; a message whose
+    /// decision was replaced says so; neither passes for a checked fact.
     #[test]
-    fn chats_rank_by_score_and_show_the_words_around() {
+    fn a_decision_comes_before_its_message() {
+        use europenny_sessions::RecordState as S;
+        let message = |p: usize, text: &str| europenny_sessions::ChatMessage {
+            session: "s-1".into(),
+            position: p,
+            time: Some("2026-11-01T09:00:00Z".into()),
+            text: text.into(),
+            folded: fold(text),
+            ..Default::default()
+        };
+        // The message holds the word more plainly than the long record.
+        let long = "Boiler. ".to_string() + &"Und noch viele andere Worte dazu. ".repeat(40);
+        let mut records = [record(
+            "d1",
+            S::Current,
+            "heizung",
+            &long,
+            "2026-11-01T09:00:00Z",
+        )];
+        let turns = [message(3, "Boiler.")];
+        let run = ServerRun::new();
+        let find = |records: &[europenny_sessions::Record]| {
+            let src = Sources {
+                records,
+                turns: turns.iter().collect(),
+                ..Sources::new(std::path::Path::new("none"), &run)
+            };
+            ask(&src, "boiler", 8)
+        };
+        let a = find(&records);
+        assert_eq!(a.total, 1, "{:?}", lines(&a));
+        assert!(lines(&a)[0].starts_with("decision d1 "), "{:?}", lines(&a));
+        assert!(
+            a.render()
+                .ends_with("\nnot checked facts: the lines from chats and decisions\n")
+        );
+        records[0].state = S::Superseded;
+        assert_eq!(
+            lines(&find(&records)),
+            [
+                "chat s-1 message 3, 2026-11-01, the person's words: Boiler. [replaced since: heizung]"
+            ]
+        );
+    }
+
+    /// The whole sheet is marked, also when its title is what matched.
+    #[test]
+    fn a_sheet_that_is_closed_or_superseded_says_so() {
+        let words = ["lease".to_string()];
+        let mut s = sheet_with("", "Lease");
+        let hit = |s: &Sheet| sheet_hit(s, &HashMap::new(), &words).render_line();
+        assert!(!hit(&s).contains("closed"));
+        s.status = Some(Status::Closed);
+        assert!(hit(&s).contains(" [closed]"), "{}", hit(&s));
+        s.status = Some(Status::Superseded);
+        assert_eq!(hit(&s).matches("[superseded]").count(), 1, "{}", hit(&s));
+    }
+
+    /// A chat is one hit, with its best message and the words around it; a
+    /// word inside a compound and a part of an account number are found.
+    #[test]
+    fn a_chat_is_one_hit_with_its_best_message() {
         let m = |s: &str, p: usize, t: &str, text: &str| europenny_sessions::ChatMessage {
             session: s.to_string(),
             position: p,
             time: Some(t.to_string()),
             text: text.to_string(),
+            folded: fold(text),
+            ..Default::default()
         };
-        let chats = vec![
+        let chats = [
             m(
                 "s-a",
                 1,
                 "2026-11-01T09:00:00Z",
                 "eins zwei drei vier fünf sechs sieben acht neun zehn elf Kündigung jetzt",
             ),
-            m("s-b", 2, "2026-12-01T09:00:00Z", "Kündigung Kündigung"),
-            m("s-c", 3, "2026-12-02T09:00:00Z", "nichts davon"),
+            m(
+                "s-b",
+                1,
+                "2026-12-01T09:00:00Z",
+                "Die Hausratversicherung prüfen.",
+            ),
+            m(
+                "s-b",
+                2,
+                "2026-12-01T09:10:00Z",
+                "Überweisung an DE00123456780000000001.",
+            ),
+            m(
+                "s-b",
+                3,
+                "2026-12-01T09:20:00Z",
+                "Die Versicherung antwortet.",
+            ),
         ];
-        let hits = chat_hits(&chats, &query_words("kuendigung"));
-        assert_eq!(hits.len(), 2);
-        assert_eq!(hits[0].session, "s-b");
-        assert_eq!(
-            hits[1].render_line(),
-            "chat s-a message 1, 2026-11-01: ...sechs sieben acht neun zehn elf Kündigung jetzt"
-        );
-        assert_eq!(hits[0].group, "chats");
-    }
-
-    /// Chats match as the papers do: a folded substring, so a word inside a
-    /// compound and a fragment of an account number typed without spaces
-    /// are found.
-    #[test]
-    fn chats_match_inside_compounds_and_numbers() {
-        let m = |p: usize, text: &str| europenny_sessions::ChatMessage {
-            session: "s-z".to_string(),
-            position: p,
-            time: None,
-            text: text.to_string(),
+        let run = ServerRun::new();
+        let src = Sources {
+            turns: chats.iter().collect(),
+            ..Sources::new(std::path::Path::new("none"), &run)
         };
-        let chats = vec![
-            m(1, "Die Hausratversicherung kündigen wir."),
-            m(2, "Die Kaltmiete steigt."),
-            m(3, "Überweisung an DE00123456780000000001."),
-        ];
-        for (q, p) in [
-            ("versicherung", 1),
-            ("miete", 2),
-            ("12345678", 3),
-            ("UEBERWEISUNG", 3),
-        ] {
-            let hits = chat_hits(&chats, &query_words(q));
-            assert_eq!(hits.len(), 1, "{q}");
-            assert_eq!(hits[0].position, p, "{q}");
-        }
-        assert!(chat_hits(&chats, &[]).is_empty());
-        assert!(holds_all("abc", &query_words("b")));
-        assert!(!holds_all("abc", &[]));
+        assert_eq!(
+            lines(&ask(&src, "kuendigung", 8)),
+            [
+                "chat s-a message 1, 2026-11-01, the person's words: ...sechs sieben acht neun zehn elf Kündigung jetzt"
+            ]
+        );
+        assert_eq!(
+            lines(&ask(&src, "versicherung", 8)),
+            [
+                "chat s-b message 3, 2026-12-01, the person's words: Die Versicherung antwortet. (+1 more messages; session_digest)"
+            ]
+        );
+        assert_eq!(ask(&src, "12345678", 8).total, 1);
+        assert_eq!(ask(&src, "zyxw", 8).total, 0);
     }
 
     #[test]
     fn body_text_and_unreviewed_flag() {
         let (fb, txns) = data();
-        let (hits, _) = search(&fb, &txns, &query_words("counts in the check"), 8);
+        let (hits, _) = search(&fb, &txns, "counts in the check", 8);
         assert_eq!(hits.len(), 1);
         assert!(hits[0].snippet.ends_with("[UNREVIEWED]"), "{hits:?}");
         assert_eq!(hits[0].name, "rent-musterstr-5");
@@ -1443,7 +1082,7 @@ mod tests {
     #[test]
     fn values_that_are_not_current_say_so_and_rank_last() {
         let (fb, txns) = data();
-        let (hits, _) = search(&fb, &txns, &query_words("utilities_advance"), 8);
+        let (hits, _) = search(&fb, &txns, "utilities_advance", 8);
         let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
         eprintln!("{lines:#?}");
         assert_eq!(hits.len(), 2, "{lines:?}");
@@ -1461,16 +1100,17 @@ mod tests {
             "{lines:?}"
         );
         // A superseded sheet.
-        let (hits, _) = search(&fb, &txns, &query_words("premium_monthly"), 8);
+        let (hits, _) = search(&fb, &txns, "premium_monthly", 8);
         let antrag = hits
             .iter()
             .find(|h| h.sheet.as_deref() == Some("2026-01-10-muster-versicherung-antrag"))
             .unwrap();
         assert!(!antrag.current, "{hits:?}");
         assert!(antrag.snippet.contains(" [superseded]"), "{hits:?}");
-        assert!(hits.last() == Some(antrag), "{hits:?}");
+        let old = hits.iter().position(|h| !h.current).unwrap();
+        assert!(hits[old..].iter().all(|h| !h.current), "{hits:?}");
         // The disputed lease rate carries the tag.
-        let (hits, _) = search(&fb, &txns, &query_words("monthly_rate 512"), 8);
+        let (hits, _) = search(&fb, &txns, "monthly_rate 512", 8);
         assert!(
             hits.iter().any(|h| h.snippet.contains(" DISPUTED")),
             "{hits:?}"
@@ -1514,8 +1154,11 @@ mod tests {
         // the older hit names the newer sheet.
         let mut newer = dated_sheet("2026-06-10", num("12"));
         newer.supersedes = vec!["2026-01-10-water".into()];
-        let fb = FactBase::from_sheets(vec![dated_sheet("2026-01-10", num("10")), newer], vec![]);
-        let (hits, _) = search(&fb, &[], &query_words("fee"), 8);
+        let fb = Facts::of(FactBase::from_sheets(
+            vec![dated_sheet("2026-01-10", num("10")), newer],
+            vec![],
+        ));
+        let (hits, _) = search(&fb, &[], "fee", 8);
         let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
         assert_eq!(
             lines,
@@ -1526,14 +1169,14 @@ mod tests {
             "{lines:#?}"
         );
         // Without supersession the two values are disputed, not replaced.
-        let fb = FactBase::from_sheets(
+        let fb = Facts::of(FactBase::from_sheets(
             vec![
                 dated_sheet("2026-01-10", num("10")),
                 dated_sheet("2026-06-10", num("12")),
             ],
             vec![],
-        );
-        let (hits, _) = search(&fb, &[], &query_words("fee"), 8);
+        ));
+        let (hits, _) = search(&fb, &[], "fee", 8);
         let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
         assert!(
             lines.contains(&"sheet [water] 2026-01-10-water: fee = 10 EUR DISPUTED (the card shows 2026-06-10-water)".to_string()),
@@ -1541,14 +1184,14 @@ mod tests {
         );
         // A newer `unknown` does not replace the older value; the card keeps
         // it, and the newer hit says so instead of claiming a replacement.
-        let fb = FactBase::from_sheets(
+        let fb = Facts::of(FactBase::from_sheets(
             vec![
                 dated_sheet("2026-01-10", num("10")),
                 dated_sheet("2026-06-10", Value::Text("unknown".into())),
             ],
             vec![],
-        );
-        let (hits, _) = search(&fb, &[], &query_words("fee"), 8);
+        ));
+        let (hits, _) = search(&fb, &[], "fee", 8);
         let lines: Vec<String> = hits.iter().map(Hit::render_line).collect();
         eprintln!("{lines:#?}");
         assert!(
@@ -1614,8 +1257,8 @@ mod tests {
             ),
             booking_with("2026-11-07", -3000, "Anna Beispiel", "Geschenk", None),
         ];
-        let fb = FactBase::from_sheets(vec![], vec![]);
-        let (hits, total) = search(&fb, &txns, &query_words("miete"), 8);
+        let fb = Facts::of(FactBase::from_sheets(vec![], vec![]));
+        let (hits, total) = search(&fb, &txns, "miete", 8);
         assert_eq!(total, 2, "{hits:?}");
         let rent = hits.iter().find(|h| h.name == "Erika Mustermann").unwrap();
         assert_eq!(
@@ -1628,16 +1271,16 @@ mod tests {
             "1 booking matches via category (latest \"Wohnen / Miete und Nebenkosten\"), 2026-11-05, sum -12.00 EUR"
         );
         // Accents fold; words may be spread over payee and purpose of one booking.
-        let (_, total) = search(&fb, &txns, &query_words("BAECKEREI brötchen"), 8);
+        let (_, total) = search(&fb, &txns, "BAECKEREI brötchen", 8);
         assert_eq!(total, 1);
-        let (hits, _) = search(&fb, &txns, &query_words("mustermann oktober"), 8);
+        let (hits, _) = search(&fb, &txns, "mustermann oktober", 8);
         assert_eq!(hits.len(), 1);
         assert!(
             hits[0].snippet.starts_with("1 booking matches via purpose"),
             "{hits:?}"
         );
         // The words must meet in one booking, not across two.
-        let (hits, _) = search(&fb, &txns, &query_words("september oktober"), 8);
+        let (hits, _) = search(&fb, &txns, "september oktober", 8);
         assert!(hits.is_empty(), "{hits:?}");
     }
 
@@ -1650,8 +1293,8 @@ mod tests {
             "Kontofuehrungsentgelt 11/2026",
             None,
         )];
-        let fb = FactBase::from_sheets(vec![], vec![]);
-        let (hits, _) = search(&fb, &txns, &query_words("kontofuehrung"), 8);
+        let fb = Facts::of(FactBase::from_sheets(vec![], vec![]));
+        let (hits, _) = search(&fb, &txns, "kontofuehrung", 8);
         assert_eq!(
             hits.iter().map(Hit::render_line).collect::<Vec<_>>(),
             [
@@ -1685,8 +1328,8 @@ mod tests {
                 None,
             ),
         ];
-        let fb = FactBase::from_sheets(vec![], vec![]);
-        let (hits, _) = search(&fb, &txns, &query_words("vorauszahlung"), 8);
+        let fb = Facts::of(FactBase::from_sheets(vec![], vec![]));
+        let (hits, _) = search(&fb, &txns, "vorauszahlung", 8);
         assert_eq!(
             hits[0].snippet,
             "3 bookings match via purpose (latest \"Vorauszahlung Erstattung\"), 2026-09-01 to 2026-11-01, sum debits -400.00 EUR, credits 150.00 EUR"
@@ -1702,7 +1345,7 @@ mod tests {
         usd.currency = "USD".into();
         txns.remove(2);
         txns.push(usd);
-        let (hits, _) = search(&fb, &txns, &query_words("vorauszahlung"), 8);
+        let (hits, _) = search(&fb, &txns, "vorauszahlung", 8);
         assert_eq!(
             hits[0].snippet,
             "3 bookings match via purpose (latest \"Vorauszahlung\"), 2026-09-01 to 2026-11-02, sum -400.00 EUR; -10.00 USD"
@@ -1728,15 +1371,15 @@ mod tests {
                 Some(("Freizeit", "Abo")),
             ),
         ];
-        let fb = FactBase::from_sheets(vec![], vec![]);
-        let (hits, _) = search(&fb, &txns, &query_words("abo"), 8);
+        let fb = Facts::of(FactBase::from_sheets(vec![], vec![]));
+        let (hits, _) = search(&fb, &txns, "abo", 8);
         // Combined label, and the sample is not the newest booking's "Einkauf".
         assert_eq!(
             hits[0].snippet,
             "3 bookings match via purpose and category (latest \"Abo Oktober\"), 2026-10-01 to 2026-11-02, sum -3.00 EUR"
         );
         // Empty purposes: category only.
-        let (hits, _) = search(&fb, &txns[1..], &query_words("freizeit"), 8);
+        let (hits, _) = search(&fb, &txns[1..], "freizeit", 8);
         assert_eq!(
             hits[0].snippet,
             "2 bookings match via category (latest \"Freizeit / Abo\"), 2026-11-01 to 2026-11-02, sum -2.00 EUR"
@@ -1755,10 +1398,9 @@ mod tests {
             ),
             booking_with("2026-11-01", -6000, "Miete Service GmbH", "Rechnung", None),
         ];
-        let fb = FactBase::from_sheets(vec![], vec![]);
-        let (hits, _) = search(&fb, &txns, &query_words("miete"), 8);
+        let fb = Facts::of(FactBase::from_sheets(vec![], vec![]));
+        let (hits, _) = search(&fb, &txns, "miete", 8);
         assert_eq!(hits[0].name, "Miete Service GmbH", "{hits:?}");
-        assert_eq!(hits[0].hits, hits[1].hits);
     }
 
     #[test]
@@ -1767,11 +1409,10 @@ mod tests {
             booking_with("2026-11-01", -5000, "Zeta Handel", "Zahlung Miete", None),
             booking_with("2026-11-01", -6000, "Miete Service GmbH", "Rechnung", None),
         ];
-        let fb = FactBase::from_sheets(vec![], vec![]);
-        let (hits, _) = search(&fb, &txns, &query_words("miete"), 8);
+        let fb = Facts::of(FactBase::from_sheets(vec![], vec![]));
+        let (hits, _) = search(&fb, &txns, "miete", 8);
         assert_eq!(hits.len(), 2);
         assert_eq!(hits[0].name, "Miete Service GmbH", "{hits:?}");
-        assert!(hits[0].exact && !hits[1].exact);
         assert!(hits[0].snippet.starts_with("1 bookings, last 2026-11-01"));
     }
 
@@ -1781,12 +1422,12 @@ mod tests {
         let b = sheet_with("Die Praemie steigt.", "Haftpflicht Mueller");
         let mut b = b;
         b.id = "2026-05-02-x-umlaut".into();
-        let fb = FactBase::from_sheets(vec![a, b], vec![]);
+        let fb = Facts::of(FactBase::from_sheets(vec![a, b], vec![]));
         for q in ["prämie", "praemie", "PRAEMIE", "müller", "mueller"] {
-            let (hits, total) = search(&fb, &[], &query_words(q), 8);
+            let (hits, total) = search(&fb, &[], q, 8);
             assert_eq!(total, 2, "{q}: {hits:?}");
         }
-        let (_, total) = search(&fb, &[], &query_words("Straße strasse"), 8);
+        let (_, total) = search(&fb, &[], "Straße strasse", 8);
         assert_eq!(total, 0);
         assert_eq!(query_words("Größe"), ["groesse"]);
     }
@@ -1804,14 +1445,11 @@ mod tests {
         let e = parsed
             .entry
             .unwrap_or_else(|| panic!("{:?}", parsed.issues));
-        let mut checked = CheckedValues {
-            fb: &fb,
-            cards: HashMap::new(),
-        };
-        let mark = |_: &Entry| EntryMark::Unchecked(europenny_facts::Unchecked::BehindLink);
-        let hit = entry_hit(&e, &mark, &mut checked, &query_words("monthly_rate")).unwrap();
+        let mark = EntryMark::Unchecked(europenny_facts::Unchecked::BehindLink);
+        let words = query_words("monthly_rate");
+        let hit = entry_hit(&e, mark, &mut CheckedValues::new(&fb), &words);
         assert!(
-            hit.snippet.contains("(differs from the checked ")
+            hit.snippet.contains("(other words than in ")
                 && hit.snippet.ends_with(") [unchecked (behind a link)]"),
             "{}",
             hit.snippet

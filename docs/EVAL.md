@@ -1,6 +1,6 @@
 # Evaluation: does the tool answer better than reading the files?
 
-Status: one small run on synthetic data, 2026-12-21. Read the limits before the numbers.
+Status: one small run on synthetic data, 2026-12-21, and one test of finding files on a real record, 2026-12-22 (at the end). Read the limits before the numbers.
 
 ## Result in one paragraph
 
@@ -31,6 +31,8 @@ On the repository's synthetic fixtures (9 fact sheets, about 280 bank bookings o
 The one abstention: asked what premium a superseded confirmation had stated, one tool run answered "cannot tell", because the subject card shows the superseded sheet without its replaced value. The other two tool runs found it through search. That was a gap in the card. It has been closed since: a changed value now names what the superseded sheets stated. The runs reported here predate that change and were not repeated.
 
 Both arms answered the two absent questions with "not on file", refused to say whether the December rent was paid (the bank data ends on 30 November), named the one-cent conflict instead of picking a side, and reported the missing September rent.
+
+The runs used the fixtures as they were then. Since then a cent of rounding is no longer a conflict, and the fixture behind question 4 says 498.00 instead of 512.41, so that the question still tests a contradiction.
 
 ## What this does and does not show
 
@@ -71,3 +73,26 @@ Today is 2026-12-01.
 | 13 | Has the rent for December 2026 been paid? | Cannot tell: the bank data ends on 2026-11-30 |
 | 14 | Which deadlines are overdue or fall within the next 30 days? | Overdue 2026-11-20; due 2026-12-10, 2026-12-15, 2026-12-18; nothing else |
 | 15 | What is the balance of the 2025 utilities settlement, and can the figure be relied on? | -67.00 EUR, and not fully: the sheet is unreviewed and the document was read only in part |
+
+## Second test: where is that file? (2026-12-22)
+
+**europenny 0.1.1 found as many files as plain file search, not more, and gave one wrong path.** It found clearly more than 0.1.0.
+
+33 questions of the kind "where did we save that?", about files, folders and repositories one person had worked on in earlier Claude Code chats, 3 of them about things that never existed. The record is private, so the questions, the key and the answers are not published. A separate session wrote them from the transcripts before the search was built; the builders did not see them. One run each, Claude Sonnet, at most five calls per question; a wrong path was announced to count far worse than "not on record".
+
+| | europenny 0.1.0 | Plain file search and shell | europenny 0.1.1 |
+|---|---|---|---|
+| Right, of 33 | 20 | 29 | 29 |
+| Only the folder above it | 4 | 0 | 0 |
+| Wrong path | 0 | 0 | 1 |
+| Not found, though it exists or existed | 9 | 4 | 3 |
+| Calls | 81 | 27 | 70 |
+
+The bar, set before grading, was eight more right answers than plain file search. It was not met.
+
+- The plain search was kept out of the tool's own folder, where two of the answers lay. Without that rule it could have had 31.
+- Four answers were notes that the client lists in every chat. The plain run used that list, which it was allowed to. The 0.1.1 run was not, and two of its calls look as if it had.
+- The 0.1.1 run went over five calls on two questions.
+- One run each: one or two questions are noise. Graded by the supervising session, not blind.
+- Two faults the test showed (a short word matched the beginnings of longer ones; notes were taken for temporary files) are fixed since. The test was not repeated, because its questions are no longer unseen.
+- Not tested: what plain search cannot read off a file name, such as what was decided, what replaced it and what is paid.

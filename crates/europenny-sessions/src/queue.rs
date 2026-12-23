@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use europenny_intake::{JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
+use crate::client::{Client, ClientHomes, FoundClient, found_clients, list_transcripts};
 use crate::error::{SessionError, io_err};
 use crate::names::{root_problem, session_id_problem, transcript_path_problem};
 use crate::transcript::{Probe, probe, read_transcript_file_at};
@@ -193,23 +194,33 @@ pub struct Stat {
 /// else or when it cannot be read.
 pub fn stat(path: &Path) -> Option<Stat> {
     let m = std::fs::symlink_metadata(path).ok()?;
-    (m.is_file() && !m.file_type().is_symlink()).then(|| stat_of(&m))
+    (m.is_file() && !m.file_type().is_symlink()).then(|| stat_at(path, &m))
+}
+
+/// The stat of the transcript at `path` with its metadata read: of a packed
+/// one, what the plain file's was ([`crate::packed`]).
+pub(crate) fn stat_at(path: &Path, m: &std::fs::Metadata) -> Stat {
+    sized(m, crate::packed::content_size(path, m))
 }
 
 /// The stat of metadata already read.
 pub fn stat_of(m: &std::fs::Metadata) -> Stat {
+    sized(m, m.len())
+}
+
+fn sized(m: &std::fs::Metadata, size: u64) -> Stat {
     let t = m.modified().ok();
     let since = t.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
     Stat {
-        size: m.len(),
+        size,
         modified: t.map(|t| {
             chrono::DateTime::<chrono::Utc>::from(t)
                 .format("%Y-%m-%dT%H:%M:%SZ")
                 .to_string()
         }),
         stamp: match since {
-            Some(d) => format!("{}-{}.{:09}", m.len(), d.as_secs(), d.subsec_nanos()),
-            None => format!("{}-0", m.len()),
+            Some(d) => format!("{size}-{}.{:09}", d.as_secs(), d.subsec_nanos()),
+            None => format!("{size}-0"),
         },
     }
 }
@@ -534,7 +545,9 @@ pub fn start_refusal(input: &[u8], why: &str, own: bool) -> Option<String> {
     } else {
         "set the data folder of the europenny plugin to a folder that exists, or one whose parent exists, and that can be written"
     };
-    let fix = if why.contains(europenny_facts::NEWER_VERSION) {
+    let own_fix =
+        why.contains(europenny_facts::NEWER_VERSION) || why.contains(crate::client::CLIENTS_FILE);
+    let fix = if own_fix {
         String::new()
     } else {
         format!("; to fix it, {fix}")
@@ -899,6 +912,14 @@ fn fold(entries: &mut Vec<QueueEntry>, marks: &[(String, SpoolMark)]) -> usize {
             e.reason = Some(r.clone());
             changed += 1;
         }
+        // A compaction proves that something was typed; a chat that only
+        // began, or ended too, may hold nothing.
+        if e.stamp.is_none() && matches!(e.state, State::New | State::Gone) {
+            let compacted = m.event.as_deref() == Some("PreCompact")
+                || e.reason.as_deref() == Some(COMPACTED_UNSEEN);
+            e.state = if compacted { State::Gone } else { State::New };
+            e.reason = compacted.then(|| COMPACTED_UNSEEN.to_string());
+        }
     }
     changed
 }
@@ -917,11 +938,42 @@ pub struct QueueView {
     pub in_progress: usize,
     /// Files in `spool/bad/`: kept for a look, never read again.
     pub bad_kept: usize,
+    /// Chats that are in the queue and not open to any view, with why
+    /// ([`closed`]). Not among `entries`.
+    pub closed: Vec<(QueueEntry, String)>,
+    /// What keeps chats from being read: a line each ([`Coverage::notes`]).
+    pub notes: Vec<String>,
 }
 
+/// The characters of a session id an answer shows where they name one
+/// session.
+pub(crate) const SHORT_ID: usize = 8;
+
 impl QueueView {
+    /// The entry of a session, by its id or by a start of it, at least
+    /// [`SHORT_ID`] characters long, that no other session has.
     pub fn find(&self, id: &str) -> Option<&QueueEntry> {
-        self.entries.iter().find(|e| e.session_id == id)
+        let whole = self.entries.iter().find(|e| e.session_id == id);
+        let mut starts = self
+            .entries
+            .iter()
+            .filter(|e| id.len() >= SHORT_ID && e.session_id.starts_with(id));
+        whole.or_else(|| starts.next().filter(|_| starts.next().is_none()))
+    }
+
+    /// Why the chat `id` is not open, when it is in the queue and is not.
+    pub fn closed_why(&self, id: &str) -> Option<&str> {
+        let mut of = self.closed.iter().filter(|(e, _)| {
+            e.session_id == id || (id.len() >= SHORT_ID && e.session_id.starts_with(id))
+        });
+        of.next().map(|(_, why)| why.as_str())
+    }
+
+    /// Chats registered at their start that have not written a transcript:
+    /// running with nothing typed yet, or closed that way. Neither unread
+    /// nor gone, and after a day not among the entries any more.
+    pub fn not_started(&self) -> usize {
+        self.entries.iter().filter(|e| not_started(e)).count()
     }
 
     fn with_state(&self, s: State) -> Vec<&QueueEntry> {
@@ -935,7 +987,7 @@ impl QueueView {
         let mut v: Vec<&QueueEntry> = self
             .entries
             .iter()
-            .filter(|e| e.state.is_unread())
+            .filter(|e| e.state.is_unread() && !not_started(e))
             .collect();
         v.sort_by(|a, b| newest(b).cmp(newest(a)));
         v
@@ -978,6 +1030,7 @@ impl QueueView {
                 .count(),
             waiting: self.pending_marks,
             roots,
+            notes: self.notes.clone(),
         }
     }
 
@@ -1041,11 +1094,11 @@ pub fn noted_part(e: &QueueEntry) -> Option<(u64, String)> {
 }
 
 /// What lies beyond `n` bytes hashed `hash` in `t`, which was read with
-/// `n` among its marks.
+/// `n` among its marks. A message the person took back is nothing to note.
 pub fn beyond_noted(t: &crate::transcript::Transcript, n: u64, hash: &str) -> Beyond {
     if t.hash_at(n) != Some(hash) {
         Beyond::Rewritten
-    } else if t.messages.iter().any(|m| m.end > n) {
+    } else if t.messages.iter().any(|m| m.end > n && !m.taken_back) {
         Beyond::Typed
     } else {
         Beyond::Nothing
@@ -1080,13 +1133,14 @@ pub fn settle_beyond(e: &mut QueueEntry, t: &crate::transcript::Transcript, b: B
 }
 
 /// The transcript `<id>.jsonl` directly inside a project folder of one of
-/// `roots` (no deeper; links are not followed), with its stat.
-pub fn find_in_roots(roots: &[String], id: &str) -> Option<(PathBuf, Stat)> {
+/// the roots of `cfg` (no deeper; links are not followed), with its stat. No
+/// chat of a client left out is looked at.
+pub fn find_in_roots(cfg: &SessionsConfig, id: &str) -> Option<(PathBuf, Stat)> {
     if session_id_problem(id).is_some() {
         return None;
     }
     let name = format!("{id}.jsonl");
-    for root in roots {
+    for root in &cfg.all_roots() {
         if root_problem(root).is_some() {
             continue;
         }
@@ -1104,9 +1158,17 @@ pub fn find_in_roots(roots: &[String], id: &str) -> Option<(PathBuf, Stat)> {
                 continue;
             }
             let f = p.path().join(&name);
-            if let Some(st) = stat(&f) {
+            if closed(Ok(cfg), &f.to_string_lossy()).is_none()
+                && let Some(st) = stat(&f)
+            {
                 return Some((f, st));
             }
+        }
+        // Another client's file carries more than the id in its name.
+        let named = list_transcripts(Path::new(root), cfg)
+            .and_then(|l| l.files.into_iter().find(|(i, _, _)| i == id));
+        if let Some((_, f, st)) = named {
+            return Some((f, st));
         }
     }
     None
@@ -1122,12 +1184,16 @@ pub fn register_from_roots(
     id: &str,
     now: &str,
 ) -> Result<Option<QueueEntry>, SessionError> {
+    if let Some(why) = queue_view(data_dir)?.closed_why(id) {
+        return Err(SessionError::refused(why));
+    }
     let cfg = sessions_config(data_dir)?;
-    let Some((path, st)) = find_in_roots(&cfg.roots, id) else {
+    let roots = cfg.all_roots();
+    let Some((path, st)) = find_in_roots(&cfg, id) else {
         return Ok(None);
     };
     let shown = path.to_string_lossy().into_owned();
-    if let Some(l) = link_on_the_way(&shown, &cfg.roots) {
+    if let Some(l) = link_on_the_way(&shown, &roots) {
         return Err(SessionError::refused(format!(
             "the transcript path passes through a link ({l}); it is not read"
         )));
@@ -1181,6 +1247,117 @@ pub fn register_from_roots(
     Ok(l.queue.entries.into_iter().find(|e| e.session_id == id))
 }
 
+/// True for a chat a hook registered whose transcript nobody has seen yet: the client writes the file only with the first
+/// message, after the SessionStart hook ran.
+pub fn not_started(e: &QueueEntry) -> bool {
+    e.state == State::New && e.stamp.is_none()
+}
+
+/// A chat that has not started within a day of its last hook: a window opened
+/// and closed. No view lists it.
+fn never_started(e: &QueueEntry, now: &str) -> bool {
+    let time = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
+    not_started(e)
+        && time(now)
+            .zip(time(&e.last_marked))
+            .is_some_and(|(n, m)| n - m > chrono::TimeDelta::days(1))
+}
+
+/// Why a chat is gone that a hook reported as compacted, without a
+/// transcript.
+const COMPACTED_UNSEEN: &str = "it was compacted, and no transcript is at its path";
+
+/// Look again at the chats whose transcript was never seen: one that is
+/// there now is an ordinary new chat. Any other has not started, and is gone
+/// only when a hook reported a compaction. An entry an earlier version called
+/// gone too soon is set right. In memory; a sweep stores it. A chat that is
+/// not open ([`closed`]) is left as it is.
+fn look_for_unseen(entries: &mut [QueueEntry], cfg: Result<&SessionsConfig, &str>) {
+    for e in entries {
+        if e.stamp.is_some()
+            || closed(cfg, &e.transcript).is_some()
+            || !matches!(e.state, State::New | State::Gone)
+            || transcript_path_problem(&e.transcript).is_some()
+        {
+            continue;
+        }
+        let compacted = e.reason.as_deref() == Some(COMPACTED_UNSEEN);
+        (e.state, e.reason) = (State::New, None);
+        if let Some(s) = stat(Path::new(&e.transcript)) {
+            e.size = Some(s.size);
+            e.modified = s.modified;
+            e.stamp = Some(s.stamp);
+        } else if compacted {
+            e.state = State::Gone;
+            e.reason = Some(COMPACTED_UNSEEN.to_string());
+        }
+    }
+}
+
+/// A transcript its client packed or unpacked since is at its other name.
+/// In memory, and whether one was; a sweep stores it. Not looked for when the
+/// chat is not open ([`closed`]): telling its size opens the file.
+fn follow_packing(entries: &mut [QueueEntry], cfg: Result<&SessionsConfig, &str>) -> bool {
+    let mut moved = false;
+    for e in entries {
+        if Client::of(&e.transcript) == Client::Codex
+            && closed(cfg, &e.transcript).is_none()
+            && transcript_path_problem(&e.transcript).is_none()
+            && std::fs::symlink_metadata(&e.transcript).is_err()
+        {
+            let other = crate::packed::other_name(&e.transcript);
+            if stat(Path::new(&other)).is_some() {
+                e.transcript = other;
+                moved = true;
+            }
+        }
+    }
+    moved
+}
+
+/// True for a chat with user messages of which none could be taken.
+fn none_typed(e: &QueueEntry) -> bool {
+    e.state == State::Unreadable
+        && e.reason
+            .as_deref()
+            .is_some_and(|r| r.starts_with(crate::transcript::NONE_TYPED))
+}
+
+/// One line per reason why chats of `which` cannot be read, the most
+/// frequent first, at most [`MAX_REASONS`] and how many more.
+fn unreadable_lines(entries: &[QueueEntry], which: fn(&QueueEntry) -> bool) -> Vec<String> {
+    let mut by: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for e in entries
+        .iter()
+        .filter(|e| e.state == State::Unreadable && which(e))
+    {
+        *by.entry(e.reason.as_deref().unwrap_or("no reason was kept"))
+            .or_default() += 1;
+    }
+    let mut by: Vec<(&str, usize)> = by.into_iter().collect();
+    by.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    let more: usize = by.iter().skip(MAX_REASONS).map(|(_, n)| n).sum();
+    let mut out: Vec<String> = by
+        .into_iter()
+        .take(MAX_REASONS)
+        .map(|(why, n)| {
+            format!(
+                "{n} chat(s) cannot be read: {}",
+                europenny_facts::one_line(why)
+            )
+        })
+        .collect();
+    if more > 0 {
+        out.push(format!(
+            "{more} more chat(s) cannot be read; see session_queue"
+        ));
+    }
+    out
+}
+
+/// Reasons named at most where chats cannot be read.
+const MAX_REASONS: usize = 3;
+
 /// Sessions whose transcript went away before any note read them.
 fn gone_unread(entries: &[QueueEntry]) -> usize {
     entries.iter().filter(|e| gone_before_read(e)).count()
@@ -1215,6 +1392,10 @@ pub struct Coverage {
     pub waiting: usize,
     /// Transcript roots configured.
     pub roots: usize,
+    /// What keeps chats from being read, a line each: settings or a record
+    /// that cannot be read, chats that cannot be read and why, a sweep that failed.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
 }
 
 impl Coverage {
@@ -1291,6 +1472,7 @@ impl Coverage {
                 self.waiting
             ));
         }
+        out.extend(self.notes.iter().cloned());
         out
     }
 }
@@ -1304,12 +1486,14 @@ pub fn coverage(data_dir: &Path) -> Result<Coverage, SessionError> {
             data_dir,
         )));
     }
-    let q = read_queue(data_dir)?;
-    let roots = sessions_config(data_dir).map_or(0, |c| c.roots.len());
+    let mut q = read_queue(data_dir)?;
+    let cfg = sessions_config(data_dir).map_err(|e| e.to_string());
+    let cfg = cfg.as_ref().map_err(String::as_str);
+    look_for_unseen(&mut q.entries, cfg);
+    let roots = cfg.map_or(0, |c| c.all_roots().len());
     let view = QueueView {
-        entries: q.entries,
         pending_marks: spool_waiting(data_dir),
-        ..QueueView::default()
+        ..open_view(q.entries, cfg)
     };
     Ok(view.coverage(roots))
 }
@@ -1324,6 +1508,40 @@ fn bad_kept(data_dir: &Path) -> usize {
     std::fs::read_dir(spool_dir(data_dir).join(SPOOL_BAD_DIR)).map_or(0, |rd| rd.count())
 }
 
+/// The chats of `entries` that are open, the closed ones apart, and what
+/// keeps chats from being read.
+fn open_view(entries: Vec<QueueEntry>, cfg: Result<&SessionsConfig, &str>) -> QueueView {
+    let mut v = QueueView::default();
+    let now = now_text();
+    for e in entries {
+        if never_started(&e, &now) {
+            continue;
+        }
+        match closed(cfg, &e.transcript) {
+            Some(why) => v.closed.push((e, why)),
+            None => v.entries.push(e),
+        }
+    }
+    match cfg {
+        Err(why) => v.notes.push(format!(
+            "sessions: no sweep reads any chat, and no chat of a client without hooks is opened, until the settings can be read: {why}"
+        )),
+        Ok(c) => {
+            if let Some(why) = &c.clients_problem {
+                v.notes.push(format!(
+                    "sessions: chats of clients without hooks are not read: {why}"
+                ));
+            }
+        }
+    }
+    v.notes.extend(
+        unreadable_lines(&v.entries, |_| true)
+            .into_iter()
+            .map(|l| format!("sessions: {l}")),
+    );
+    v
+}
+
 /// The queue with the spool folded in, without writing anything.
 pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     if !data_dir.is_dir() {
@@ -1335,13 +1553,18 @@ pub fn queue_view(data_dir: &Path) -> Result<QueueView, SessionError> {
     let spool = read_spool(data_dir)?;
     let mut entries = q.entries;
     fold(&mut entries, &spool.marks);
+    // Which chats are open is known before any of their files is looked at.
+    let cfg = sessions_config(data_dir).map_err(|e| e.to_string());
+    let cfg = cfg.as_ref().map_err(String::as_str);
+    follow_packing(&mut entries, cfg);
+    look_for_unseen(&mut entries, cfg);
     Ok(QueueView {
-        entries,
         pending_marks: spool.marks.len(),
         bad_lines: q.bad_lines.len(),
         bad_spool: spool.bad.len() + spool.left,
         in_progress: spool.in_progress,
         bad_kept: bad_kept(data_dir),
+        ..open_view(entries, cfg)
     })
 }
 
@@ -1352,6 +1575,8 @@ pub(crate) struct Locked {
     pub consumed: Vec<String>,
     pub bad_spool: Vec<String>,
     pub folded: usize,
+    /// A transcript was found at its other name ([`follow_packing`]).
+    pub packed: bool,
     pub left: usize,
     pub in_progress: usize,
 }
@@ -1365,17 +1590,20 @@ fn load(data: &Path) -> Result<Locked, SessionError> {
     let mut queue = read_queue(data)?;
     let spool = read_spool(data)?;
     let folded = fold(&mut queue.entries, &spool.marks);
+    let cfg = sessions_config(data).map_err(|e| e.to_string());
+    let cfg = cfg.as_ref().map_err(String::as_str);
+    let packed = follow_packing(&mut queue.entries, cfg);
     // A chat's boundary is fixed at the first write after it was
     // registered; one that cannot be decided yet stays open (and unread).
-    let cfg = sessions_config(data).map_err(|e| e.to_string());
     for e in &mut queue.entries {
-        let _undecided = stamp_read_from(e, cfg.as_ref().map_err(String::as_str));
+        let _undecided = stamp_read_from(e, cfg);
     }
     Ok(Locked {
         queue,
         consumed: spool.marks.into_iter().map(|(n, _)| n).collect(),
         bad_spool: spool.bad,
         folded,
+        packed,
         left: spool.left,
         in_progress: spool.in_progress,
     })
@@ -1443,12 +1671,92 @@ pub struct SessionsConfig {
     /// chat not registered yet, and none is assumed.
     #[serde(skip)]
     pub learned_problem: Option<String>,
+    /// Clients never read, by name (`codex`).
+    #[serde(default)]
+    pub leave_out: Vec<String>,
+    /// The clients without hooks a sweep found, without the ones left out:
+    /// their folders are read beside `roots`, each from when it was found.
+    #[serde(skip)]
+    pub clients: Vec<FoundClient>,
+    /// Why the record of them cannot be read: then no boundary can be
+    /// decided for a new chat of one.
+    #[serde(skip)]
+    pub clients_problem: Option<String>,
 }
 
 impl SessionsConfig {
     /// True unless `archive = false`.
     pub fn archive_on(&self) -> bool {
         self.archive != Some(false)
+    }
+
+    /// True when the person leaves the client out.
+    pub fn left_out(&self, client: Client) -> bool {
+        self.leave_out.iter().any(|c| c == client.as_str())
+    }
+
+    /// Every transcript folder with the time its chats are read from:
+    /// configured or learned, then those of the found clients that no
+    /// configured one holds.
+    pub fn listed_roots(&self) -> Vec<(String, Option<String>)> {
+        let since = |k: usize| self.learned_since.get(k).filter(|_| self.learned).cloned();
+        let mut out: Vec<(String, Option<String>)> = self
+            .roots
+            .iter()
+            .enumerate()
+            .map(|(k, r)| (r.clone(), since(k)))
+            .collect();
+        for c in &self.clients {
+            for r in c.roots() {
+                if !self.roots.iter().any(|x| crate::setup::same_root(x, &r)) {
+                    out.push((r, Some(c.found.clone())));
+                }
+            }
+        }
+        out
+    }
+
+    fn take_clients(&mut self, found: Vec<FoundClient>) {
+        self.clients = found
+            .into_iter()
+            .filter(|c| !self.left_out(c.client))
+            .collect();
+    }
+
+    /// The folders of [`SessionsConfig::listed_roots`].
+    pub fn all_roots(&self) -> Vec<String> {
+        self.listed_roots().into_iter().map(|(r, _)| r).collect()
+    }
+
+    /// When the client without hooks that keeps `transcript` was found;
+    /// `None` below a configured root and for any other transcript.
+    fn found_since(&self, transcript: &str) -> Option<&str> {
+        if !self.learned && below_root(transcript, &self.roots) {
+            return None;
+        }
+        self.clients
+            .iter()
+            .find(|c| below_root(transcript, &c.roots()))
+            .map(|c| c.found.as_str())
+    }
+}
+
+/// Why nothing of the chat at `transcript` may be opened or shown: the
+/// person leaves its client out, or, for a client without hooks, the
+/// settings cannot be read, so that cannot be told. The one place that
+/// decides this. A pure decision.
+pub fn closed(cfg: Result<&SessionsConfig, &str>, transcript: &str) -> Option<String> {
+    let client = Client::of(transcript);
+    match cfg {
+        Ok(c) if c.left_out(client) => Some(format!(
+            "[sessions] leave_out names {}, so none of its chats is opened or shown",
+            client.as_str()
+        )),
+        Err(why) if !client.has_hooks() => Some(format!(
+            "whether {} is left out cannot be told, so none of its chats is opened: {why}",
+            client.label()
+        )),
+        _ => None,
     }
 }
 
@@ -1461,6 +1769,10 @@ pub fn sessions_config(data_dir: &Path) -> Result<SessionsConfig, SessionError> 
     let mut c = configured_sessions(data_dir)?;
     if c.roots.is_empty() {
         take_learned(&mut c, data_dir);
+    }
+    match found_clients(data_dir) {
+        Ok(l) => c.take_clients(l),
+        Err(why) => c.clients_problem = Some(why),
     }
     Ok(c)
 }
@@ -1554,9 +1866,17 @@ pub fn hide_before(t: &mut crate::transcript::Transcript, since: &str) -> Left {
         .filter(|(_, s)| **s == Seen::After)
         .map(|((p, _), _)| *p)
         .collect();
+    // What follows messages taken back answers what stands before them.
+    let back: BTreeSet<usize> = t
+        .messages
+        .iter()
+        .filter(|m| m.taken_back)
+        .map(|m| m.position)
+        .collect();
     t.messages.retain(|m| after.contains(&m.position));
     for m in &mut t.messages {
-        let follows = m.position > 1 && after.contains(&(m.position - 1));
+        let before = (1..m.position).rev().find(|p| !back.contains(p));
+        let follows = before.is_some_and(|p| after.contains(&p));
         bound_text(m, t.sources.entry(m.position).or_default(), follows, since);
     }
     left
@@ -1669,6 +1989,15 @@ fn undecided(why: &str) -> String {
 /// root. When the learned roots cannot be read, or none is known at all,
 /// none is assumed: the reason instead (fail closed). A pure decision.
 pub fn boundary_for_new(cfg: &SessionsConfig, transcript: &str) -> Result<ReadFrom, String> {
+    if let Some(t) = cfg.found_since(transcript) {
+        return Ok(ReadFrom::Since(t.to_string()));
+    }
+    if let Some(why) = &cfg.clients_problem
+        && Client::of(transcript) != Client::ClaudeCode
+        && (cfg.learned || !below_root(transcript, &cfg.roots))
+    {
+        return Err(undecided(why));
+    }
     if !cfg.learned && !cfg.roots.is_empty() {
         return Ok(ReadFrom::Whole);
     }
@@ -1728,7 +2057,7 @@ pub(crate) fn context_boundary(
         return Ok(Some(s.clone()));
     }
     let c = cfg.map_err(undecided)?;
-    if !configured(c) {
+    if !configured(c) || c.found_since(&e.transcript).is_some() {
         return boundary_for_new(c, &e.transcript).map(|r| r.since().map(str::to_string));
     }
     let mut learned = SessionsConfig::default();
@@ -1815,7 +2144,15 @@ fn configured_sessions(data_dir: &Path) -> Result<SessionsConfig, SessionError> 
             europenny_facts::one_line(why.trim())
         ))
     })?;
-    Ok(f.sessions.unwrap_or_default())
+    let c = f.sessions.unwrap_or_default();
+    if let Some(x) = c.leave_out.iter().find(|x| Client::named(x).is_none()) {
+        return Err(SessionError::refused(format!(
+            "_europenny/europenny.toml [sessions]: leave_out names `{}`, which is no client this europenny reads; clients: {}",
+            europenny_facts::one_line(x),
+            Client::ALL.map(Client::as_str).join(", ")
+        )));
+    }
+    Ok(c)
 }
 
 /// `[sessions]` without the keys this version does not know; `None` when
@@ -1827,7 +2164,7 @@ fn known_settings(data_dir: &Path) -> Option<SessionsConfig> {
     let toml::Value::Table(mut sessions) = file.remove("sessions")? else {
         return None;
     };
-    sessions.retain(|k, _| k == "roots" || k == "archive");
+    sessions.retain(|k, _| k == "roots" || k == "archive" || k == "leave_out");
     sessions.try_into().ok()
 }
 
@@ -1852,6 +2189,13 @@ pub struct SweepReport {
     /// Transcripts in a learned root older than the time it was learned
     /// and not in the queue: left out (no backfill of past chats).
     pub before_learned: usize,
+    /// Clients without hooks found by this sweep, by name.
+    pub found: Vec<&'static str>,
+    /// Threads the person did not type (a Codex subagent or script): never
+    /// read.
+    pub not_the_persons: usize,
+    /// Empty transcripts: nothing to read yet.
+    pub empty: usize,
     /// Roots that could not be listed, with the reason.
     pub warnings: Vec<String>,
     /// Queue lines that do not parse (kept), spool files that are not marks
@@ -1913,6 +2257,25 @@ impl SweepReport {
                 self.before_learned
             ));
         }
+        for c in &self.found {
+            s.push_str(&format!(
+                "  found {c} chats: read from now on, and what is typed in them is copied like in any other chat\n"
+            ));
+        }
+        for (n, what) in [
+            (
+                self.not_the_persons,
+                "threads the person did not type (a subagent or a script): not read",
+            ),
+            (
+                self.empty,
+                "transcripts are empty: looked at again when they grow",
+            ),
+        ] {
+            if n > 0 {
+                s.push_str(&format!("  {n} {what}\n"));
+            }
+        }
         if self.skipped_names > 0 {
             s.push_str(&format!(
                 "  {} files in the roots have no session id as their name and were left out\n",
@@ -1957,10 +2320,10 @@ impl SweepReport {
     }
 }
 
-/// List one root: each project folder directly in it, each `.jsonl` file
-/// directly in a project folder. Links are not followed.
-fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> {
-    let mut out = Vec::new();
+/// List one root ([`list_transcripts`]); why it cannot be listed goes into
+/// the report.
+fn list_root(root: &str, cfg: &SessionsConfig, rep: &mut SweepReport) -> crate::client::Listing {
+    let out = crate::client::Listing::default();
     if let Some(p) = root_problem(root) {
         rep.warnings.push(p);
         return out;
@@ -1985,46 +2348,39 @@ fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> 
         }
         Ok(_) => {}
     }
-    let Ok(projects) = std::fs::read_dir(path) else {
-        rep.warnings
-            .push(format!("the root {root} cannot be listed"));
-        return out;
-    };
-    for p in projects.filter_map(Result::ok) {
-        let plain_dir = std::fs::symlink_metadata(p.path())
-            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
-        if !plain_dir {
-            continue;
-        }
-        let Ok(files) = std::fs::read_dir(p.path()) else {
-            continue;
-        };
-        for f in files.filter_map(Result::ok) {
-            let fp = f.path();
-            let jsonl = fp
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("jsonl"));
-            if !jsonl {
-                continue;
-            }
-            let Ok(m) = std::fs::symlink_metadata(&fp) else {
-                continue;
-            };
-            if !m.is_file() || m.file_type().is_symlink() {
-                continue;
-            }
-            let stem = fp
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if session_id_problem(&stem).is_some() {
-                rep.skipped_names += 1;
-                continue;
-            }
-            out.push((stem, fp, stat_of(&m)));
+    match list_transcripts(path, cfg) {
+        Some(l) => l,
+        None => {
+            rep.warnings
+                .push(format!("the root {root} cannot be listed"));
+            out
         }
     }
-    out
+}
+
+/// How many transcripts of the roots a sweep would register: those the
+/// queue does not have, one from before a learned root apart.
+pub(crate) fn unregistered(cfg: &SessionsConfig, entries: &[QueueEntry]) -> usize {
+    let known: std::collections::HashSet<&str> =
+        entries.iter().map(|e| e.session_id.as_str()).collect();
+    let mut rep = SweepReport::default();
+    let mut n = 0;
+    for (root, since) in cfg.listed_roots() {
+        n += list_root(&root, cfg, &mut rep)
+            .files
+            .iter()
+            .filter(|(id, path, st)| {
+                let path = path.to_string_lossy();
+                !known.contains(id.as_str())
+                    && closed(Ok(cfg), &path).is_none()
+                    && (st.size > 0 || Client::of(&path).has_hooks())
+                    && since
+                        .as_deref()
+                        .is_none_or(|s| after_learned(st.modified.as_deref(), s))
+            })
+            .count();
+    }
+    n
 }
 
 /// Fold the spool into the queue, register transcripts in the configured
@@ -2037,16 +2393,54 @@ fn list_root(root: &str, rep: &mut SweepReport) -> Vec<(String, PathBuf, Stat)> 
 /// transcript is read once per sweep: the queue step's read is handed to
 /// the archive step.
 pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, SessionError> {
-    sweep_with(data_dir, now, dry_run, &mut || {})
+    sweep_with(data_dir, now, dry_run, &ClientHomes::none(), &mut || {})
 }
 
-/// [`sweep`], with `before_archive` run after the queue is written and the
+/// Find the clients that keep transcripts in `homes` and were not found
+/// before, remember them with the time and take them into `cfg`. In a dry
+/// run nothing is remembered.
+fn find_clients(
+    data_dir: &Path,
+    homes: &ClientHomes,
+    lock: Option<&JournalLock>,
+    entries: &[QueueEntry],
+    now: &str,
+    cfg: &mut SessionsConfig,
+    rep: &mut SweepReport,
+) -> Result<(), SessionError> {
+    if let Some(why) = &cfg.clients_problem {
+        rep.warnings.push(format!(
+            "chats of clients without hooks are not read: {why}"
+        ));
+        return Ok(());
+    }
+    let mut present = homes.present();
+    present.retain(|(c, _)| !cfg.left_out(*c));
+    let known = found_clients(data_dir).map_err(SessionError::refused)?;
+    let (next, new) = crate::client::next_clients(&known, &present, entries, now);
+    if new == 0 {
+        return Ok(());
+    }
+    if let Some(lock) = lock {
+        crate::client::store_clients(lock, &next)?;
+    }
+    rep.found = next[known.len()..]
+        .iter()
+        .map(|c| c.client.label())
+        .collect();
+    cfg.take_clients(next);
+    Ok(())
+}
+
+/// [`sweep`] that also looks for clients without hooks in `homes`, with
+/// `before_archive` run after the queue is written and the
 /// lock let go, before the archive step (the command line stores the start
 /// brief there, so a sweep cut off while archiving has refreshed it).
 pub fn sweep_with(
     data_dir: &Path,
     now: &str,
     dry_run: bool,
+    homes: &ClientHomes,
     before_archive: &mut dyn FnMut(),
 ) -> Result<SweepReport, SessionError> {
     if dry_run {
@@ -2059,32 +2453,72 @@ pub fn sweep_with(
         // The first sweep of a new data folder sets it up.
         crate::setup::ensure_data_dir(data_dir)?;
     }
-    let cfg = sessions_config(data_dir)?;
+    let mut cfg = sessions_config(data_dir)?;
+    let mut rep = SweepReport {
+        dry_run,
+        ..SweepReport::default()
+    };
+    let known = read_queue(data_dir)?.entries;
+    find_clients(data_dir, homes, None, &known, now, &mut cfg, &mut rep)?;
+    // The folders are listed before the lock is taken: a large or slow one
+    // never keeps another write waiting.
+    let own_roots = cfg.roots.len();
+    let mut listings = Vec::new();
+    for (k, (root, since)) in cfg.listed_roots().into_iter().enumerate() {
+        // One of a client's folders may not be there (nothing archived).
+        if k >= own_roots && std::fs::symlink_metadata(&root).is_err() {
+            continue;
+        }
+        listings.push((list_root(&root, &cfg, &mut rep), since));
+    }
     let lock = if dry_run {
         None
     } else {
         Some(JournalLock::acquire(data_dir)?)
     };
     let mut l = load(data_dir)?;
-    let mut rep = SweepReport {
-        folded: l.folded,
-        bad_queue_lines: l.queue.bad_lines.len(),
-        bad_spool: l.bad_spool.len(),
-        left_in_spool: l.left,
-        in_progress: l.in_progress,
-        dry_run,
-        ..SweepReport::default()
-    };
+    rep.folded = l.folded;
+    rep.bad_queue_lines = l.queue.bad_lines.len();
+    rep.bad_spool = l.bad_spool.len();
+    rep.left_in_spool = l.left;
+    rep.in_progress = l.in_progress;
     let before = l.queue.entries.clone();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    for (k, root) in cfg.roots.iter().enumerate() {
+    // Remembered under the lock, unless another sweep was first.
+    if let (false, Some(lock)) = (rep.found.is_empty(), &lock) {
+        cfg = sessions_config(data_dir)?;
+        find_clients(
+            data_dir,
+            homes,
+            Some(lock),
+            &l.queue.entries,
+            now,
+            &mut cfg,
+            &mut SweepReport::default(),
+        )?;
+    }
+    for (listing, since) in listings {
         // A learned root gives its chats from the time it was learned on;
         // a chat the hooks registered is always taken.
-        let since = cfg.learned_since.get(k).filter(|_| cfg.learned);
-        for (id, path, st) in list_root(root, &mut rep) {
-            if let Some(since) = since
+        rep.skipped_names += listing.skipped_names;
+        for (id, path, mut st) in listing.files {
+            let known = l.queue.entries.iter().find(|e| e.session_id == id);
+            if closed(Ok(&cfg), &path.to_string_lossy()).is_some() {
+                continue;
+            }
+            // It may have grown since it was listed.
+            if known.is_some_and(|e| e.stamp.as_deref() != Some(st.stamp.as_str()))
+                && let Some(s) = stat(&path)
+            {
+                st = s;
+            }
+            if st.size == 0 && !Client::of(&path.to_string_lossy()).has_hooks() {
+                rep.empty += 1;
+                continue;
+            }
+            if let Some(since) = &since
                 && !after_learned(st.modified.as_deref(), since)
-                && !l.queue.entries.iter().any(|e| e.session_id == id)
+                && known.is_none()
             {
                 rep.before_learned += 1;
                 continue;
@@ -2092,6 +2526,14 @@ pub fn sweep_with(
             rep.listed += 1;
             seen.insert(id.clone());
             let shown = path.to_string_lossy().into_owned();
+            // Moved as it is (Codex: a chat was archived there, or packed).
+            if let Some(e) = l.queue.entries.iter_mut().find(|e| e.session_id == id)
+                && e.transcript != shown
+                && e.stamp.as_deref() == Some(st.stamp.as_str())
+                && std::fs::symlink_metadata(&e.transcript).is_err()
+            {
+                e.transcript.clone_from(&shown);
+            }
             match register(
                 &mut l.queue.entries,
                 &id,
@@ -2111,7 +2553,9 @@ pub fn sweep_with(
     // a chat whose boundary cannot be decided is not read (fail closed).
     let mut undecided: (usize, Option<String>) = (0, None);
     for e in &mut l.queue.entries {
-        if let Err(why) = stamp_read_from(e, Ok(&cfg)) {
+        if closed(Ok(&cfg), &e.transcript).is_none()
+            && let Err(why) = stamp_read_from(e, Ok(&cfg))
+        {
             undecided.0 += 1;
             undecided.1.get_or_insert(why);
         }
@@ -2120,14 +2564,17 @@ pub fn sweep_with(
         rep.warnings
             .push(format!("{n} registered chat(s) are not read yet: {why}"));
     }
+    look_for_unseen(&mut l.queue.entries, Ok(&cfg));
     // The ones not listed: still there, grown, or gone.
     let mut budget = PROBE_TOTAL;
     let mut pre_reads = std::collections::HashMap::new();
     for e in &mut l.queue.entries {
-        if !matches!(
-            e.state,
-            State::New | State::Unreadable | State::Gone | State::Archived
-        ) {
+        if closed(Ok(&cfg), &e.transcript).is_some()
+            || !matches!(
+                e.state,
+                State::New | State::Unreadable | State::Gone | State::Archived
+            )
+        {
             continue;
         }
         if let Some(p) = transcript_path_problem(&e.transcript) {
@@ -2136,6 +2583,14 @@ pub fn sweep_with(
                 e.reason = Some(p);
             }
             continue;
+        }
+        if not_started(e) {
+            continue;
+        }
+        if none_typed(e) {
+            e.state = State::New;
+            e.reason = None;
+            e.probed = None;
         }
         let path = Path::new(&e.transcript);
         if !seen.contains(&e.session_id) {
@@ -2172,7 +2627,7 @@ pub fn sweep_with(
                     continue;
                 }
                 Ok(m) => {
-                    let st = stat_of(&m);
+                    let st = stat_at(path, &m);
                     if matches!(e.state, State::Gone | State::Archived)
                         || e.stamp.as_deref() != Some(st.stamp.as_str())
                     {
@@ -2258,6 +2713,11 @@ pub fn sweep_with(
                     e.state = State::Unreadable;
                     e.reason = Some(r);
                 }
+                Probe::NotThePersons(r) => {
+                    e.state = State::Own;
+                    e.reason = Some(r);
+                    rep.not_the_persons += 1;
+                }
             }
             // A chat never noted whose typed messages all lie before its
             // boundary needs no note: settled here when the archive step
@@ -2295,9 +2755,12 @@ pub fn sweep_with(
         .queue
         .entries
         .iter()
-        .filter(|e| e.state.is_unread())
+        .filter(|e| {
+            e.state.is_unread() && !not_started(e) && closed(Ok(&cfg), &e.transcript).is_none()
+        })
         .count();
-    rep.changed = l.queue.entries != before || !l.consumed.is_empty() || !l.bad_spool.is_empty();
+    rep.changed =
+        l.packed || l.queue.entries != before || !l.consumed.is_empty() || !l.bad_spool.is_empty();
     if let (true, Some(lock)) = (rep.changed, &lock) {
         rep.warnings.extend(store_locked(lock, &l)?);
         let entry = JournalEntry::new("session_sweep", "ok")
@@ -2336,6 +2799,20 @@ pub fn sweep_with(
     drop(lock);
     before_archive();
     crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep, &mut pre_reads)?;
+    crate::pointers::sweep_pointers(
+        data_dir,
+        &cfg,
+        now,
+        dry_run,
+        &mut rep,
+        crate::archive::SWEEP_ARCHIVE_BYTES,
+    )?;
+    let last = if dry_run {
+        l.queue.entries
+    } else {
+        read_queue(data_dir)?.entries
+    };
+    rep.warnings.extend(unreadable_lines(&last, none_typed));
     Ok(rep)
 }
 
@@ -2783,6 +3260,7 @@ mod tests {
             lost_end: 0,
             waiting: 3,
             roots: 1,
+            notes: Vec::new(),
         };
         let l = c.lines().join("\n");
         assert!(

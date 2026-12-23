@@ -1,4 +1,6 @@
-# Unattended inbox run
+# Unattended runs
+
+This page describes the inbox run; "Nightly housekeeping" below is the run that keeps chats and index current.
 
 A session runs on a schedule (overnight, say) with nobody to ask. It files what it can, leaves the rest, and ends with a digest the person reads later. europenny does the moving, checking and logging; the session reads the documents.
 
@@ -46,6 +48,24 @@ It refuses network and device paths, drive roots, the profiles folder and profil
 
 Check what a pull would do before the first run: `europenny intake pull --data <data-dir> --dry-run`. A first pull of more than 50 files needs `--max-files N` on the command line. The limits live in `[intake]` of `<data>/_europenny/europenny.toml`: `max_files` (default 50) and `max_placeholders` (cloud placeholders downloaded per run, default 25); an old `drop_folders = [...]` list there is refused with the hint to run `drop-init`.
 
+## Nightly housekeeping
+
+A second kind of unattended run keeps the record current: it notes the chats not read yet (`session_note`), then updates the index entries whose file changed, then writes entries for the files known only by name (both `index_write`). It reads files where they lie and moves none, so it needs no drop folder, and rules 7, 8 and 10 above do not apply to it: it ends with its own report. Rules 1 to 6 hold; it writes only through `session_note`, `project_set` and `index_write`. An update never rewrites an entry: what the draft does not name stays word for word, each value replaced or dropped is in the run log, and a whole replacement is refused (`docs/INDEX.md`, "Writing").
+
+With Claude Code, started in the data folder, with `EUROPENNY_SESSION_RUN=1` set so that the run does not queue its own chat:
+
+```
+claude -p "<prompt>" --model sonnet --restricted --tools "Read" --allowedTools "Read,mcp__europenny" --strict-mcp-config --mcp-config <file> --max-budget-usd <n> --no-session-persistence
+```
+
+`<prompt>` is the text of `docs/NIGHTLY-PROMPT.md`. `<file>` names one server, called `europenny`, with the unattended profile:
+
+```
+{"mcpServers": {"europenny": {"command": "europenny", "args": ["mcp", "serve", "--data", "<data-dir>", "--profile", "unattended"]}}}
+```
+
+The session can read files and call europenny, nothing else: no shell, no writing tool, no web. `<n>` caps the cost of one run; what it does not reach waits for the next one, and the files that changed come before those never read. The report says what was added or changed, what waits for the person's word, what was left and why. It names no deadlines or follow-ups of areas nobody asked about.
+
 ## What stays manual
 
 - **Originals.** Only inbox files are filed; a full path to a file elsewhere is refused, also for a reading run on the command line.
@@ -67,7 +87,7 @@ europenny mcp serve --data <data-dir> --profile unattended [--run-limit 20]
 | Profile | Offers |
 |---|---|
 | `full` (default) | every tool that is offered at all (41; five statement tools are held back in every profile, `docs/STATEMENTS.md`) |
-| `read-only` (also `--read-only`) | overview, subjects, subject, search, deadlines, findings, recurring, counterparty, files; inbox, intake_guide, subject_suggest, sheet_check; statement_guide, statement_probe, profile_check, bank_status; session_queue, session_digest, decisions, session_guide, projects, project; the digest without `mark_read`; index_todo as a report only (no stamp refreshed, no file read) |
+| `read-only` (also `--read-only`) | overview, subjects, subject, search, deadlines, findings, recurring, counterparty, files; inbox, intake_guide, subject_suggest, sheet_check; statement_guide, statement_probe, profile_check, bank_status; session_queue, recent_work, session_digest, decisions, session_guide, projects, project; the digest without `mark_read`; index_todo as a report only (no stamp refreshed, no file read) |
 | `unattended` | the read-only set, with index_todo in full, plus `sheet_write` (at most `--run-limit` sheets per server run, default 20, then "run limit reached"), `inbox_pull`, `inbox_note`, index_guide, index_stat, index_check, `index_write` (at most 400 entries per server run), `bank_import` (with an installed profile only), `session_note` and `project_set` (creates with evidence and fills empty fields; no parking, finishing or reopening); never `sheet_review`, `finding_state`, `account_closed`, `intake_recover`, `profile_write` or `decision_confirm`; the digest without `mark_read` |
 
 The table in the code is `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`; where this table and that one differ, the code is right. A tool outside the profile is missing from the tool list and refused by name if called anyway; nothing is changed. The person's review and the digest mark happen later in a session with the full profile, or on the command line.

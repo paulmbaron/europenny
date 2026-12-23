@@ -14,6 +14,11 @@ fn run(args: &[&str], stdin: &[u8], env: Option<(&str, &str)>) -> Output {
     let mut c = Command::new(europenny());
     c.args(args)
         .env_remove("EUROPENNY_SESSION_RUN")
+        // Never the chats of whoever runs the tests.
+        .env(
+            "CODEX_HOME",
+            std::env::temp_dir().join("europenny-no-codex"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -988,5 +993,116 @@ fn nothing_is_written_into_a_folder_that_cannot_be_set_up() {
     assert_eq!(
         std::fs::read_dir(data.join("_europenny")).unwrap().count(),
         1
+    );
+}
+
+#[test]
+fn recent_lists_what_a_chat_was_given() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    std::fs::write(
+        &w.transcript,
+        typed(
+            "Read https://example.org/parking/terms first.",
+            "2026-12-10T09:00:00Z",
+        ) + "\n",
+    )
+    .unwrap();
+    let o = run(&["session", "sweep", "--data", d], b"", None);
+    assert!(o.status.success());
+    let o = run(
+        &["session", "recent", "--data", d, "parking", "--limit", "3"],
+        b"",
+        None,
+    );
+    let out = String::from_utf8_lossy(&o.stdout);
+    assert!(o.status.success(), "{o:?}");
+    assert!(
+        out.contains("page https://example.org/parking/terms [given by the person]"),
+        "{out}"
+    );
+    let o = run(
+        &["session", "recent", "--data", d, "--json", "parking"],
+        b"",
+        None,
+    );
+    let v: serde_json::Value = serde_json::from_slice(&o.stdout).unwrap();
+    assert_eq!(v["hits"][0]["kind"], "page");
+    let o = run(
+        &["session", "recent", "--data", d, "--days", "0"],
+        b"",
+        None,
+    );
+    assert!(!o.status.success());
+}
+
+/// The command line replaces a whole index entry only for the person: a
+/// reading run is refused, an update is not.
+#[test]
+fn a_reading_run_replaces_no_index_entry() {
+    let w = world();
+    std::fs::write(w.data.join("wohnen/notes.md"), "synthetic\n").unwrap();
+    let data = w.data.to_str().unwrap();
+    let env = Some(("EUROPENNY_SESSION_RUN", "1"));
+    let stat = run(
+        &["index", "stat", "--data", data, "--json", "wohnen/notes.md"],
+        b"",
+        None,
+    );
+    let stat: serde_json::Value = serde_json::from_slice(&stat.stdout).unwrap();
+    let stamp = stat["source_sha256"].as_str().unwrap();
+    // What an update is made from, as the listing of the entry gives it.
+    let revision = || {
+        let args = [
+            "index",
+            "files",
+            "--data",
+            data,
+            "--path",
+            "wohnen/notes.md",
+        ];
+        let shown = String::from_utf8(run(&args, b"", None).stdout).unwrap();
+        let line = shown.lines().find(|l| l.starts_with("entry_revision: "));
+        line.and_then(|l| l.split(' ').nth(1))
+            .map_or(String::new(), |r| format!("entry_revision: {r}\n"))
+    };
+    let write = |rest: &str, env| {
+        let revision = revision();
+        let draft = format!(
+            "---\npath: wohnen/notes.md\nsource_sha256: {stamp}\n{revision}read: {{extent: full, deadlines: checked}}\n{rest}---\n"
+        );
+        let out = run(
+            &["index", "write", "--data", data, "-"],
+            draft.as_bytes(),
+            env,
+        );
+        (
+            out.status.code(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            ),
+        )
+    };
+    let head = "kind: note\ntitle: Notes\nsummary: Synthetic.\n";
+    let fact = "facts: [{key: colour, value: red, level: user, subject: flat-1}]\n";
+    let (code, text) = write(&format!("{head}{fact}"), env);
+    assert_ne!(code, Some(2), "{text}");
+    let whole = format!("{head}new_document: other notes\n");
+    let (code, text) = write(&whole, env);
+    assert!(
+        code == Some(2) && text.contains("person's own session"),
+        "{text}"
+    );
+    let (code, text) = write(&fact.replace("red", "blue"), env);
+    assert!(
+        code != Some(2) && text.contains("replaced colour [flat-1]: red -> blue"),
+        "{text}"
+    );
+    let (code, text) = write(&whole, None);
+    assert!(
+        code != Some(2) && text.contains("dropped colour [flat-1]: blue"),
+        "{text}"
     );
 }

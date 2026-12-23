@@ -11,7 +11,7 @@ The yardstick is a careless caller. Whatever it sends, the data folder stays con
 | `list_inbox` | The inbox with kind, size, date, SHA-256, `new` or `already filed as <sheet>`, guessed page groups | `src/inbox.rs` |
 | `suggest_subjects`, `payee_series` | Existing subjects for a sender and refs; bank series at that sender | `src/suggest.rs` |
 | `check_draft`, `plan_write` | The draft checked on the loaded base; everything a write would do and every reason it would refuse, without writing | `src/draft.rs`, `src/write.rs` |
-| `write_sheet` | File the sheet and its originals all or nothing: plan, staging folder with a manifest, copy and hash, commit | `src/write.rs` |
+| `write_sheet` | File the sheet and its originals all or nothing: plan, staging folder with a manifest, copy and hash, commit; or correct a sheet still unreviewed, keeping the old version | `src/write.rs`, `src/correct.rs` |
 | `recover` | Repair what an interrupted write or pull left behind, touching only what a manifest lists | `src/recover.rs` |
 | `review_sheet`, `review_all_clean`, `mark_deadline_done` | One-field edits of a filed sheet; bulk review bound to the digest's cut-off | `src/review.rs`, `docs/UNATTENDED.md` |
 | `drop_init`, `drop_path_refusal`, `pull`, `pull_configured` | Opt a folder in as a drop folder; the path rules as a pure function; move new files into the inbox | `src/drop.rs`, `src/pull.rs`, `docs/UNATTENDED.md` |

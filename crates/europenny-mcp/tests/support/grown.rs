@@ -221,3 +221,74 @@ pub fn build(root: &Path) {
         std::fs::write(inbox.join(name), bytes).unwrap();
     }
 }
+
+pub const CHATS: usize = 80;
+/// Typed messages of one chat: 9,040 in all.
+const TURNS: usize = 113;
+const NOW: &str = "2026-12-04T12:00:00.000Z";
+
+/// 80 synthetic chats with 9,040 typed messages below `root`, each turn with
+/// files written and a command, registered for `data` as the hooks do it and,
+/// with `archived`, taken in by sweeps.
+pub fn chats(data: &Path, root: &Path, archived: bool) {
+    use serde_json::json;
+    let project = root.join("projects/p");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(data.join("_europenny")).unwrap();
+    let shown = root.join("projects").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        data.join("_europenny/europenny.toml"),
+        format!("[sessions]\nroots = [\"{shown}\"]\n"),
+    )
+    .unwrap();
+    for c in 0..CHATS {
+        let mut s = String::new();
+        let cwd = format!("C:\\work\\repo{c}");
+        for t in 0..TURNS {
+            let ts = |sec: usize| {
+                format!(
+                    "2026-11-{:02}T{:02}:{:02}:{sec:02}Z",
+                    c % 28 + 1,
+                    t / 60,
+                    t % 60
+                )
+            };
+            let line = |v: serde_json::Value| v.to_string() + "\n";
+            s += &line(
+                json!({"type": "user", "timestamp": ts(0), "isSidechain": false, "cwd": cwd,
+                "origin": {"kind": "human", "promptSource": "typed"},
+                "message": {"role": "user", "content": format!(
+                    "Step {t} of chat {c}: please look at the module once more, compare the table with the plan of last week and write down what is still open for the boiler and the garden.")}}),
+            );
+            for f in 0..3 {
+                s += &line(
+                    json!({"type": "assistant", "timestamp": ts(10 + f), "isSidechain": false, "cwd": cwd,
+                    "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Edit",
+                        "input": {"file_path": format!("{cwd}\\src\\part{}\\module{}.rs", t % 9, (t + f) % 40)}}]}}),
+                );
+            }
+            s += &line(
+                json!({"type": "assistant", "timestamp": ts(20), "isSidechain": false, "cwd": cwd,
+                "message": {"role": "assistant", "content": [{"type": "tool_use", "name": "Bash",
+                    "input": {"command": format!("cargo test -p part{} > out/run{t}.txt 2>&1 && git status", t % 9)}}]}}),
+            );
+            s += &line(
+                json!({"type": "user", "timestamp": ts(25), "isSidechain": false, "cwd": cwd,
+                "message": {"role": "user", "content": [{"type": "tool_result", "content": "word ".repeat(300)}]}}),
+            );
+        }
+        let id = format!("chat-{c:03}");
+        let path = project.join(format!("{id}.jsonl"));
+        std::fs::write(&path, s).unwrap();
+        let input =
+            json!({"session_id": id, "transcript_path": path, "hook_event_name": "SessionStart"});
+        europenny_sessions::mark(data, input.to_string().as_bytes(), NOW, false).unwrap();
+    }
+    while archived
+        && europenny_sessions::sweep(data, NOW, false)
+            .unwrap()
+            .archive
+            .remaining
+            > 0
+    {}
+}

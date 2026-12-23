@@ -369,10 +369,22 @@ fn one_entry(
             .map(|t| t.format("%Y-%m-%d").to_string())
             .unwrap_or_else(|| "never".to_string())
     );
+    if let Some(r) = &e.entry_revision {
+        let _ = writeln!(
+            s,
+            "entry_revision: {r} (a draft that updates the entry gives it)"
+        );
+    }
     // How much of the file the entry rests on (principle 5).
     let _ = writeln!(s, "read: {}", one_line(&e.coverage().describe()));
     if let Some(d) = e.doc_date {
         let _ = writeln!(s, "date: {d}");
+    }
+    if let Some(sheet) = &e.filed_as {
+        let _ = writeln!(
+            s,
+            "filed as sheet {sheet}: what the sheet gives is read from there, the entry shows what is left"
+        );
     }
     let subjects: Vec<&str> = e.all_subjects().into_iter().collect();
     if !subjects.is_empty() {
@@ -421,11 +433,15 @@ fn one_entry(
                 .map(|a| format!(" - {a}"))
                 .unwrap_or_default();
             let done = if d.deadline.done { " [done]" } else { "" };
+            let subject = match (&d.subject, subjects.len()) {
+                (Some(x), n) if n > 1 => format!(" [{x}]"),
+                _ => String::new(),
+            };
             let _ = writeln!(
                 s,
                 "  {}",
                 one_line(&format!(
-                    "{} {}{action}{done}",
+                    "{} {}{action}{done}{subject}",
                     d.deadline.date, d.deadline.what
                 ))
             );

@@ -27,8 +27,8 @@ use crate::error::SessionError;
 use crate::note::{Change, note_path, read_records};
 use crate::notefile::{SessionNote, parse_note_file};
 use crate::queue::{
-    QueueEntry, SessionsConfig, State, context_boundary, entry_read_from, hide_before, queue_view,
-    read_own_file, sessions_config, stat, typed_after,
+    QueueEntry, QueueView, SessionsConfig, State, context_boundary, entry_read_from, hide_before,
+    queue_view, read_own_file, sessions_config, stat, typed_after,
 };
 use crate::record::{DECISIONS_NAME, Record, RecordState, render};
 use crate::transcript::{Transcript, TypedMessage, collapse};
@@ -247,7 +247,8 @@ pub struct ViewCache {
 pub(crate) struct ContextReader<'a> {
     data: &'a Path,
     cfg: Result<SessionsConfig, String>,
-    entries: Result<Vec<QueueEntry>, String>,
+    /// The open chats; a closed one says why ([`crate::closed`]).
+    view: Result<QueueView, String>,
     cache: Option<&'a mut ViewCache>,
     /// Per chat: its boundary, and its files' stamps before they were read.
     since: HashMap<String, Result<Option<String>, String>>,
@@ -263,9 +264,7 @@ impl<'a> ContextReader<'a> {
         ContextReader {
             data,
             cfg: sessions_config(data).map_err(|e| e.to_string()),
-            entries: queue_view(data)
-                .map(|q| q.entries)
-                .map_err(|e| format!("the queue cannot be read: {e}")),
+            view: queue_view(data).map_err(|e| format!("the queue cannot be read: {e}")),
             cache,
             since: HashMap::new(),
             stamps: HashMap::new(),
@@ -275,11 +274,14 @@ impl<'a> ContextReader<'a> {
     }
 
     fn entry(&self, session: &str) -> Result<&QueueEntry, String> {
-        let entries = self.entries.as_ref().map_err(String::clone)?;
-        entries
+        let view = self.view.as_ref().map_err(String::clone)?;
+        view.entries
             .iter()
             .find(|e| e.session_id == session)
-            .ok_or_else(|| "its chat is not in the queue".to_string())
+            .ok_or_else(|| {
+                let why = view.closed_why(session);
+                why.unwrap_or("its chat is not in the queue").to_string()
+            })
     }
 
     /// The boundary of the chat's stored context ([`context_boundary`]).

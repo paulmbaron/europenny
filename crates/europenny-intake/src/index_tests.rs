@@ -51,7 +51,18 @@ fn stamped(cfg: &IntakeConfig, text: &str) -> String {
             }
         }
     }
-    out
+    // An update names the entry as it is now.
+    let idx = index(cfg);
+    let mut entries = idx.entries().iter();
+    let now = entries.find(|e| e.path.to_lowercase() == path.to_lowercase());
+    match now.and_then(|e| e.entry_revision.clone()) {
+        Some(r) => out.replacen(
+            "source_sha256:",
+            &format!("entry_revision: {r}\nsource_sha256:"),
+            1,
+        ),
+        None => out,
+    }
 }
 
 /// Write a draft stamped now.
@@ -131,7 +142,7 @@ fn the_fixture_folder_has_known_counts_and_one_orphan() {
     assert!(todo.not_covered.is_empty(), "{:?}", todo.not_covered);
     let text = todo.render_text();
     assert!(
-        text.starts_with("index: 0 of 5 files covered, 0 stale, 1 orphans"),
+        text.starts_with("index: 0 of 5 files described, 0 stale, 1 orphans"),
         "{text}"
     );
     assert!(text.contains("auto/recherche/ (unindexed)"), "{text}");
@@ -572,13 +583,8 @@ fn refusals_change_nothing() {
     let with_path = |p: &str| good.replace("path: auto/CAR-LEDGER.md", &format!("path: {p}"));
     std::fs::write(root.join("auto/desktop.ini"), "[x]\n").unwrap();
     let before = tree_digest(root);
-    // Just under 16 KB: passes the parser, but not with the stamp lines.
-    let pad = MAX_ENTRY_BYTES - 100 - good.len();
-    let big = good.replace(
-        "Synthetic entry draft.",
-        &format!("Synthetic entry draft. {}", "x".repeat(pad)),
-    );
-    assert!(big.len() < MAX_ENTRY_BYTES);
+    // Over 16 KB.
+    let big = format!("{good}{}", "x".repeat(MAX_ENTRY_BYTES));
     let cases: Vec<(String, &str)> = vec![
         (
             with_path("eingang/2026-11-28-fitness-brief.jpg"),
@@ -608,7 +614,7 @@ fn refusals_change_nothing() {
             "stamp_given",
         ),
         (good.replace("kind: ledger\n", ""), ""),
-        (big, "too_large"),
+        (big, ""),
     ];
     for (text, code) in &cases {
         let check = check_now(&cfg, text).unwrap();
@@ -1542,6 +1548,7 @@ fn an_entry_says_how_much_was_read() {
         ));
     }
     let at_limit = partial.replace("deadlines:\n  - { date: 2027-01-03, what: due }\n", &many);
+    let at_limit = stamped(&cfg, &at_limit);
     let c = check_entry(&cfg, &at_limit).unwrap();
     let blocking = c.blocking().join("\n");
     assert!(blocking.contains("more: true"), "{blocking}");
@@ -1704,4 +1711,242 @@ fn the_own_folder_of_another_store_is_never_indexed() {
         );
         assert!(root.join(&old).is_file());
     }
+}
+
+/// A draft for a path that has an entry changes that entry: what it does
+/// not name stays, the check and the run log say what went, the file on
+/// disk is an ordinary entry.
+#[test]
+fn a_second_draft_updates_the_entry_and_loses_nothing_silently() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    std::fs::write(root.join(LEDGER), "31000 km\n").unwrap();
+    let small = "---
+path: auto/CAR-LEDGER.md
+facts:
+  - {key: odometer, value: 31000, unit: km, level: user, where: \"Mileage\"}
+  - {key: fuel_card, value: K-1, level: user}
+drop: [{date: 2027-03-01, what: Service due, why: done in the workshop}]
+---
+";
+    let c = check_now(&cfg, small).unwrap();
+    assert!(c.replaces && c.can_write(), "{}", c.render_text());
+    let text = c.render_text();
+    assert!(
+        text.starts_with(
+            "entry for auto/CAR-LEDGER.md (updates the existing entry)
+kept 1 fact, 0 deadlines
+replaced odometer: 23400 km -> 31000 km
+new fuel_card: K-1 (level: user)
+dropped 2027-03-01 \"Service due\": action: Book the workshop - done in the workshop
+result: can be written; 0 warnings
+"
+        ),
+        "{text}"
+    );
+    let w = write(&cfg, small).unwrap();
+    assert!(w.replaced && w.render_text().contains("kept 1 fact"));
+    let stored = std::fs::read_to_string(root.join(LEDGER_ENTRY)).unwrap();
+    assert!(stored.contains(
+        "  - {key: monthly_rate, value: 512.40, unit: EUR, level: user, where: \"Rates\"}\n"
+    ));
+    assert!(stored.contains("title: Car ledger\n") && !stored.contains("drop"));
+    let idx = index(&cfg);
+    let e = idx.get(LEDGER).unwrap();
+    assert_eq!((e.facts.len(), e.deadlines.len()), (3, 0));
+    assert_eq!(state_of(&cfg, LEDGER, true), IndexState::Indexed);
+    let log = read_journal(root).unwrap();
+    let detail = log.entries.last().unwrap().detail.clone().unwrap();
+    for part in [
+        "updated entry of auto/CAR-LEDGER.md",
+        "kept 1 fact, 0 deadlines",
+        "replaced odometer: 23400 km -> 31000 km",
+        "dropped 2027-03-01 \"Service due\": action: Book the workshop - done in the workshop",
+    ] {
+        assert!(detail.contains(part), "{part}: {detail}");
+    }
+    assert!(!detail.contains("fuel_card"), "{detail}");
+    // A drop of what is not there leaves the entry alone.
+    let again = write(&cfg, small).unwrap_err().to_string();
+    assert!(again.contains("does not hold"), "{again}");
+    assert_eq!(
+        std::fs::read_to_string(root.join(LEDGER_ENTRY)).unwrap(),
+        stored
+    );
+    // An entry over the limits of one draft goes on growing.
+    for from in [0, 60] {
+        let facts: String = (from..from + 60)
+            .map(|i| format!("  - {{key: k{i}, value: {i}, level: user}}\n"))
+            .collect();
+        let more = format!(
+            "---\npath: {LEDGER}\nread: {{extent: full, deadlines: checked, more: false}}\nfacts:\n{facts}---\n"
+        );
+        write(&cfg, &more).unwrap();
+    }
+    let idx = index(&cfg);
+    assert_eq!(idx.get(LEDGER).unwrap().facts.len(), 123);
+    assert!(idx.issues().is_empty(), "{:?}", idx.issues());
+}
+
+/// Two sessions read the same entry. One corrects a fact; what the other
+/// drafted from its older reading does not undo that, though the file is
+/// the same. The draft of a new entry names nothing more than before.
+#[test]
+fn an_update_made_from_an_older_entry_is_refused() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    let first = write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    let sha = index_stat(&cfg, LEDGER).unwrap().source_sha256;
+    let read = index(&cfg).get(LEDGER).unwrap().entry_revision.clone();
+    let read = read.unwrap();
+    assert_eq!(first.entry_revision, read);
+    let update = |revision: Option<&str>, rest: &str| {
+        let revision = revision.map_or(String::new(), |r| format!("entry_revision: {r}\n"));
+        format!(
+            "---\npath: {LEDGER}\nsource_sha256: {sha}\n{revision}read: {{extent: full, deadlines: checked}}\n{rest}---\n"
+        )
+    };
+    let odometer = |km: u32| {
+        format!("facts: [{{key: odometer, value: {km}, unit: km, level: user, where: Mileage}}]\n")
+    };
+    let code = |text: &str| {
+        let c = check_entry(&cfg, text).unwrap();
+        c.problems.iter().map(|p| p.code).collect::<Vec<_>>()
+    };
+    let stored = || std::fs::read_to_string(root.join(LEDGER_ENTRY)).unwrap();
+
+    let mine = update(Some(&read), &odometer(24300));
+    assert!(code(&mine).is_empty());
+    let w = write_entry(&cfg, &mine).unwrap();
+    let corrected = stored();
+    assert!(corrected.contains("24300") && !corrected.contains("entry_revision"));
+
+    // The other one, from what it read before.
+    let theirs = update(Some(&read), &odometer(23400));
+    assert_eq!(code(&theirs), ["entry_changed"]);
+    let why = write_entry(&cfg, &theirs).unwrap_err().to_string();
+    assert!(
+        why.contains("read the entry") && why.contains("take the `entry_revision`"),
+        "{why}"
+    );
+    // Without saying what it was made from: the same.
+    let unnamed = update(None, &odometer(23400));
+    assert_eq!(code(&unnamed), ["entry_unnamed"]);
+    let why = write_entry(&cfg, &unnamed).unwrap_err().to_string();
+    assert!(why.contains("take the `entry_revision`"), "{why}");
+    // Neither the refusals nor the check hand out the value: it comes with
+    // the entry, so nobody passes by copying it.
+    for draft in [&theirs, &unnamed] {
+        let c = check_entry(&cfg, draft).unwrap();
+        let said = [
+            c.render_text(),
+            serde_json::to_string(&c).unwrap(),
+            write_entry(&cfg, draft).unwrap_err().to_string(),
+        ];
+        for s in said {
+            assert!(!s.contains(&w.entry_revision), "{s}");
+        }
+        assert_eq!(c.entry.unwrap().entry_revision, None);
+    }
+    assert_eq!(stored(), corrected);
+
+    // The first one sent again undoes nothing and is no error.
+    let again = write_entry(&cfg, &mine).unwrap();
+    assert_eq!(again.entry_revision, w.entry_revision);
+    // What a write answers serves the next draft; a touched file does not
+    // change it.
+    touch(&root.join(LEDGER), -7200);
+    let todo = index_todo(&cfg, &TodoOptions::default()).unwrap();
+    assert_eq!(todo.restamped, [LEDGER]);
+    write_entry(&cfg, &update(Some(&w.entry_revision), &odometer(24400))).unwrap();
+    assert!(stored().contains("24400"));
+    // Sent again once another changed the entry, it would undo that.
+    assert_eq!(code(&mine), ["entry_changed"]);
+}
+
+/// The first draft of a path sent twice is no error, one of another session
+/// is an update, and there is no revision to name where no entry is.
+#[test]
+fn a_new_entry_needs_no_revision() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    let first = stamped(&cfg, &draft("index-car-ledger.md"));
+    assert!(!first.contains("entry_revision"));
+    let named = first.replace("read:", "entry_revision: e1-0\nread:");
+    let c = check_entry(&cfg, &named).unwrap();
+    assert!(c.problems.iter().any(|p| p.code == "no_entry"));
+    write_entry(&cfg, &first).unwrap();
+    assert!(write_entry(&cfg, &first).unwrap().replaced);
+    let other = first.replace("23400", "11");
+    let why = write_entry(&cfg, &other).unwrap_err().to_string();
+    assert!(why.contains("this path has an entry"), "{why}");
+}
+
+/// Only the person's own session replaces a whole entry; a path without an
+/// entry has nothing to drop.
+#[test]
+fn a_whole_replacement_needs_the_person() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let alone = cfg(root);
+    let person = cfg(root).with_person_present(true);
+    let other = "---
+path: auto/CAR-LEDGER.md
+new_document: the ledger of another car
+kind: ledger
+title: Van ledger
+summary: Synthetic.
+subjects: [van-1]
+---
+";
+    let code = |c: &EntryCheck| c.problems.iter().map(|p| p.code).collect::<Vec<_>>();
+    for text in [
+        other,
+        &other.replace(
+            "new_document: the ledger of another car",
+            "drop: [{key: a, why: b}]",
+        ),
+    ] {
+        let c = check_now(&person, text).unwrap();
+        assert!(
+            !c.can_write() && code(&c).contains(&"no_entry"),
+            "{:?}",
+            code(&c)
+        );
+    }
+    write(&alone, &draft("index-car-ledger.md")).unwrap();
+    let before = std::fs::read(root.join(LEDGER_ENTRY)).unwrap();
+    let c = check_now(&alone, other).unwrap();
+    assert!(code(&c).contains(&"person_only"), "{:?}", code(&c));
+    assert!(write(&alone, other).is_err());
+    assert_eq!(std::fs::read(root.join(LEDGER_ENTRY)).unwrap(), before);
+    write(&person, other).unwrap();
+    let idx = index(&person);
+    let e = idx.get(LEDGER).unwrap();
+    assert_eq!((e.title.as_str(), e.facts.len()), ("Van ledger", 0));
+    let log = read_journal(root).unwrap();
+    let detail = log.entries.last().unwrap().detail.clone().unwrap();
+    assert!(
+        detail.contains("dropped monthly_rate: 512.40 EUR") && detail.contains("another car"),
+        "{detail}"
+    );
+}
+
+/// The entry of a file whose folder was renamed in case is found under the
+/// old spelling, so an update keeps its facts.
+#[test]
+fn an_update_after_a_case_rename_keeps_the_facts() {
+    let tmp = data_copy();
+    let root = tmp.path();
+    let cfg = cfg(root);
+    write(&cfg, &draft("index-car-ledger.md")).unwrap();
+    rename_case(&root.join("auto"), &root.join("Auto"));
+    let c = check_now(&cfg, "---\npath: Auto/CAR-LEDGER.md\n---\n").unwrap();
+    assert!(c.can_write(), "{}", c.render_text());
+    let u = c.update.unwrap();
+    assert_eq!((u.kept_facts, u.kept_deadlines), (2, 1));
 }

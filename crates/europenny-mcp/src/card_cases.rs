@@ -85,6 +85,7 @@ pub fn monthly(
 
 pub fn fact(key: &str, value: &str, unit: &str) -> CardFact {
     CardFact {
+        also: vec![],
         key: key.into(),
         written_as: None,
         value: Value::Number(value.parse().unwrap()),

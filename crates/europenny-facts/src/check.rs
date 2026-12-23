@@ -2,9 +2,10 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::compare::{Agreement, compare};
 use crate::model::{Fact, Scope, Sheet};
 use crate::report::{Finding, FindingKind, Severity, Side};
-use crate::vocab::{KeyReading, Vocabulary};
+use crate::vocab::{KeyDef, KeyReading, Vocabulary};
 
 /// Transitive supersession over sheet ids. Sheets that sit in a supersession loop are
 /// never counted as replaced: a loop is an error, and nothing disappears because of it.
@@ -115,6 +116,9 @@ pub(crate) struct KeyNames {
     renamed: HashMap<String, String>,
     /// (sheet id, written key) of every document-scoped fact.
     document: HashSet<(String, String)>,
+    /// The vocabulary entry of each canonical key: it decides what counts
+    /// as a difference.
+    defs: HashMap<String, KeyDef>,
 }
 
 impl KeyNames {
@@ -122,6 +126,7 @@ impl KeyNames {
     pub(crate) fn new(sheets: &[&Sheet], vocab: &Vocabulary, subject_type: Option<&str>) -> Self {
         let mut renamed = HashMap::new();
         let mut document = HashSet::new();
+        let mut defs = HashMap::new();
         for s in sheets {
             for f in &s.facts {
                 let canonical = match vocab.read_key(&f.key, subject_type) {
@@ -134,9 +139,34 @@ impl KeyNames {
                 if vocab.scope_of(&canonical, f.scope, s.doc_type.as_deref()) == Scope::Document {
                     document.insert((s.id.clone(), f.key.clone()));
                 }
+                if let Some(d) = vocab.key(&canonical)
+                    && !defs.contains_key(&canonical)
+                {
+                    defs.insert(canonical, d.clone());
+                }
             }
         }
-        KeyNames { renamed, document }
+        KeyNames {
+            renamed,
+            document,
+            defs,
+        }
+    }
+
+    /// How two facts of one key relate (see [`compare`]).
+    pub(crate) fn compare(&self, x: &Fact, y: &Fact) -> Agreement {
+        compare(
+            self.defs.get(self.canonical(&x.key)),
+            &x.value,
+            x.unit.as_deref(),
+            &y.value,
+            y.unit.as_deref(),
+        )
+    }
+
+    /// True unless the two facts contradict each other.
+    pub(crate) fn agree(&self, x: &Fact, y: &Fact) -> bool {
+        self.compare(x, y).agrees()
     }
 
     pub(crate) fn canonical<'a>(&'a self, key: &'a str) -> &'a str {
@@ -186,16 +216,6 @@ pub(crate) fn side(c: &Candidate<'_>) -> Side {
     }
 }
 
-/// Two facts agree when the values are equal and the units do not contradict. A fact
-/// without unit does not contradict one with a unit.
-pub(crate) fn agree(x: &Fact, y: &Fact) -> bool {
-    x.value == y.value
-        && match (&x.unit, &y.unit) {
-            (Some(a), Some(b)) => a == b,
-            _ => true,
-        }
-}
-
 type Rank = (u8, Option<chrono::NaiveDate>, String);
 
 fn rank_of(c: &Candidate<'_>) -> Rank {
@@ -238,7 +258,7 @@ pub(crate) fn resolve_scoped<'a>(
         .copied()
         .collect();
     if !standing.is_empty() {
-        return resolve_key(&standing, sup);
+        return resolve_key(&standing, sup, names);
     }
     let replaced = |c: &Candidate<'_>| {
         cands
@@ -257,7 +277,7 @@ pub(crate) fn resolve_scoped<'a>(
     let mut earlier = Vec::new();
     for c in live.into_iter().skip(1) {
         match winner {
-            Some(w) if c.0.doc_date == w.0.doc_date && !agree(c.1, w.1) => same_date.push(c),
+            Some(w) if c.0.doc_date == w.0.doc_date && !names.agree(c.1, w.1) => same_date.push(c),
             _ => earlier.push(c),
         }
     }
@@ -279,6 +299,7 @@ pub(crate) fn resolve_scoped<'a>(
 pub(crate) fn resolve_key<'a>(
     cands: &[Candidate<'a>],
     sup: &Supersession<'_>,
+    names: &KeyNames,
 ) -> KeyResolution<'a> {
     let alive: Vec<Candidate<'a>> = cands
         .iter()
@@ -295,11 +316,18 @@ pub(crate) fn resolve_key<'a>(
         .copied()
         .collect();
     if let Some(w) = alive_known.iter().max_by_key(|c| rank_of(c)).copied() {
+        // Any two live values of the winner's level that contradict each
+        // other: of three papers a cent apart each, the first and the last
+        // may, though the newest agrees with one.
+        let conflict = |x: &Candidate<'_>, y: &Candidate<'_>| {
+            !std::ptr::eq(x.0, y.0)
+                && x.1.level.rank() == w.1.level.rank()
+                && y.1.level.rank() == w.1.level.rank()
+                && !names.agree(x.1, y.1)
+        };
         let competing = alive_known
             .iter()
-            .filter(|c| {
-                !std::ptr::eq(c.0, w.0) && c.1.level.rank() == w.1.level.rank() && !agree(c.1, w.1)
-            })
+            .filter(|c| !std::ptr::eq(c.0, w.0) && alive_known.iter().any(|o| conflict(c, o)))
             .copied()
             .collect();
         return KeyResolution {
@@ -375,7 +403,7 @@ pub(crate) fn subject_findings(
         if cands.is_empty() {
             continue;
         }
-        let res = resolve_key(&cands, sup);
+        let res = resolve_key(&cands, sup, names);
         let alive = &res.alive_known;
         for i in 0..alive.len() {
             for j in (i + 1)..alive.len() {
@@ -401,7 +429,7 @@ pub(crate) fn subject_findings(
                     });
                     continue;
                 }
-                if agree(x.1, y.1) {
+                if names.agree(x.1, y.1) {
                     continue;
                 }
                 let unit_only = x.1.value == y.1.value;
@@ -522,7 +550,7 @@ pub(crate) mod tests {
     #[test]
     fn equal_levels_conflict_is_error() {
         let s = [
-            sheet(A, &[], &[&rate("512.41")]),
+            sheet(A, &[], &[&rate("498.00")]),
             sheet(B, &[], &[&rate("512.40")]),
         ];
         let f = run(&s);
@@ -639,7 +667,7 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
         let g = group_by_key(&refs, &KeyNames::default());
-        let r = resolve_key(&g["rate"], &sup);
+        let r = resolve_key(&g["rate"], &sup, &KeyNames::default());
         let w = r.winner.unwrap();
         assert_eq!(w.0.id, B);
         assert_eq!(w.1.value.to_string(), "200");
@@ -682,7 +710,12 @@ pub(crate) mod tests {
         assert_eq!(f[0].kind, FindingKind::Conflict);
         let refs: Vec<&Sheet> = s.iter().collect();
         let g = group_by_key(&refs, &KeyNames::default());
-        assert_eq!(resolve_key(&g["rate"], &sup).alive_known.len(), 2);
+        assert_eq!(
+            resolve_key(&g["rate"], &sup, &KeyNames::default())
+                .alive_known
+                .len(),
+            2
+        );
         // Longer loop plus an outside sheet that replaces one of its members.
         let s = [
             sheet(A, &[C], &[&rate("1")]),
@@ -732,7 +765,7 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
         let g = group_by_key(&refs, &KeyNames::default());
-        let r = resolve_key(&g["rate"], &sup);
+        let r = resolve_key(&g["rate"], &sup, &KeyNames::default());
         assert_eq!(r.winner.unwrap().0.id, A);
         assert_eq!(r.newer_unknown.unwrap().0.id, B);
     }
@@ -747,7 +780,14 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s);
         let refs: Vec<&Sheet> = s.iter().collect();
         let g = group_by_key(&refs, &KeyNames::default());
-        assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
+        assert_eq!(
+            resolve_key(&g["k"], &sup, &KeyNames::default())
+                .winner
+                .unwrap()
+                .0
+                .id,
+            B
+        );
         let s2 = [
             sheet(A, &[], &["{key: k, value: 1, level: document}"]),
             sheet(B, &[A], &["{key: k, value: 2, level: user}"]),
@@ -755,7 +795,14 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s2);
         let refs: Vec<&Sheet> = s2.iter().collect();
         let g = group_by_key(&refs, &KeyNames::default());
-        assert_eq!(resolve_key(&g["k"], &sup).winner.unwrap().0.id, B);
+        assert_eq!(
+            resolve_key(&g["k"], &sup, &KeyNames::default())
+                .winner
+                .unwrap()
+                .0
+                .id,
+            B
+        );
         // Equal-level disagreement: latest wins and the other is competing.
         let s3 = [
             sheet(A, &[], &["{key: k, value: 1, level: document}"]),
@@ -764,7 +811,7 @@ pub(crate) mod tests {
         let sup = Supersession::new(&s3);
         let refs: Vec<&Sheet> = s3.iter().collect();
         let g = group_by_key(&refs, &KeyNames::default());
-        let r = resolve_key(&g["k"], &sup);
+        let r = resolve_key(&g["k"], &sup, &KeyNames::default());
         assert_eq!(r.winner.unwrap().0.id, B);
         assert_eq!(r.competing.len(), 1);
         assert_eq!(r.competing[0].0.id, A);

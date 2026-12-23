@@ -26,8 +26,11 @@
 
 mod base;
 mod check;
+mod compare;
 pub mod coverage;
+mod due;
 pub mod edit;
+mod entry_update;
 mod hash;
 pub mod index;
 pub mod index_card;
@@ -36,6 +39,7 @@ mod model;
 mod newer;
 mod parse;
 mod report;
+mod settled;
 pub mod vocab;
 mod vocab_check;
 mod yaml;
@@ -44,22 +48,27 @@ pub use base::{
     CardFact, CardRef, DeadlineEntry, DeadlineReport, DeadlineRisk, DueDeadline, FactBase,
     FactsError, LoadState, SheetRef, SubjectCard, SubjectSummary,
 };
+pub use compare::{Agreement, ROUNDING, compare, unit_currency, within_rounding};
 pub use coverage::{
     ContentGap, Coverage, DeadlineCheck, DeadlineGap, Extent, PageClaim, READ_FIELD_HELP, ReadFrom,
     ReadRecord,
+};
+pub use due::{Matter, same_deadlines};
+pub use entry_update::{
+    ChangeKind, ENTRY_REVISION, EntryChange, EntryUpdate, NEW_DOCUMENT, entry_revision,
+    revision_given, update_entry,
 };
 pub use hash::{sha256_copy, sha256_file, sha256_hex};
 pub use index::{
     Entry, EntryDeadline, EntryFact, EntryFile, FOLDER_ENTRY_NAME, INDEX_DIR, IndexBase,
     MAX_ENTRY_BYTES, MAX_ENTRY_DEADLINES, MAX_ENTRY_FACTS, MAX_FOLDER_DEPTH, MAX_SUMMARY_CHARS,
-    OPEN_ITEMS, ParsedEntry, STAMP_BYTES, STAMP_FIELDS, STANDARD_KINDS, TMP_SUFFIX,
-    entries_to_remove, entry_location, entry_target, entry_vocab_findings, folder_depth,
-    in_own_folder, index_dir_in_place, index_fingerprint, index_root_problem, parse_entry,
-    stamp_fields_given,
+    OPEN_ITEMS, ParsedEntry, STAMP_FIELDS, STANDARD_KINDS, TMP_SUFFIX, entries_to_remove,
+    entry_location, entry_target, entry_vocab_findings, folder_depth, in_own_folder,
+    index_dir_in_place, index_fingerprint, index_root_problem, parse_entry, stamp_fields_given,
 };
 pub use index_card::{
     EntryMark, IndexDeadline, IndexDiffers, IndexDue, IndexFile, IndexPicture, IndexedFact,
-    IndexedSide, Unchecked, values_agree,
+    IndexedSide, Unchecked,
 };
 pub use model::person_aliases;
 pub use model::{Config, Deadline, Fact, Level, Original, Reviewed, Scope, Sheet, Status, Value};
@@ -69,6 +78,7 @@ pub use parse::{
     split_frontmatter, valid_key,
 };
 pub use report::{Finding, FindingKind, Report, Severity, Side, UnreviewedSheet, one_line};
+pub use settled::{Closed, DeadlineRef, StatedDeadline, named_deadline, stated_deadlines};
 pub use vocab::{
     Cadence, KeyDef, KeyKind, KeyReading, TypeDef, TypeReading, VocabError, Vocabulary,
 };

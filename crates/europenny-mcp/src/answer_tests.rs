@@ -120,14 +120,15 @@ fn search_gives_each_of_the_four_answers() {
         assert!(v["scope"].as_str().unwrap().starts_with("scope: "), "{v}");
     }
     // The partly read sheet is named with what was read.
-    let text = call(&not_read(), "search", json!({"query": "kaution"}));
+    let v = json_of(&not_read(), "search", json!({"query": "kaution"}));
+    let text = v["scope"].as_str().unwrap();
     assert!(
         text.contains("1 source read in part (2026-11-01-beispiel-miete (page 1 of 5))"),
         "{text}"
     );
     let text = call(&not_covered(), "search", json!({"query": "kaution"}));
     assert!(
-        text.contains("not searched or behind: 1 files not indexed yet"),
+        text.contains("not complete: 1 files not indexed yet"),
         "{text}"
     );
     // A hit is found, and the search still ends with its scope.
@@ -270,7 +271,7 @@ fn an_old_sheet_read_in_part_answers_not_read() {
         json!({"subject": "miete-beispiel", "key": "deposit"}),
     );
     assert!(text.starts_with("deposit: not read"), "{text}");
-    assert!(text.contains("monthly_rent = 900.00 EUR"), "{text}");
+    assert!(text.contains("keys on file: monthly_rent\n"), "{text}");
     let text = call(&e, "search", json!({"query": "kaution"}));
     assert!(
         text.starts_with("0 hits for \"kaution\": not read"),

@@ -1,6 +1,6 @@
 # Setting europenny up with Claude Code
 
-**Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
+**Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. What you type in Codex on this computer is copied too; `leave_out = ["codex"]` under `[sessions]` leaves it out ([CODEX.md](CODEX.md)). It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
 
 ```toml
 [sessions]
@@ -28,6 +28,16 @@ macOS and Linux: if the script prints an `export PATH=...` line, add it to your 
 ```
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
 ```
+
+**3. A pointer in your instructions.** Claude Code reads `~/.claude/CLAUDE.md` at the start of every chat. The plugin works without a word there, but instructions of yours that send chats to other notes would win over it. Ask a chat to add this block, or paste it yourself:
+
+```markdown
+<!-- europenny -->
+My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+<!-- /europenny -->
+```
+
+An assistant that sets europenny up shows the block and adds it only on a yes, at the end of the file, once: a block between these two marks is replaced, not repeated. It also names the lines already there that send chats to older notes for the same things, and changes none of them unasked. europenny itself never touches this file.
 
 Then just start a chat and drop a paper in.
 
@@ -74,7 +84,7 @@ Then restart the chats that are open: they still work with the older version, an
 - **An error at each start of a chat that `europenny` is not found:** the program is not on the PATH Claude Code sees. Run `europenny --version` in a new terminal; when that works, restart Claude Code, else repeat step 1.
 
 ## What is kept from the moment you install it
-From then on, what you type in every Claude Code chat of this Claude Code configuration folder, in every project, is copied into the data folder (`_europenny/sessions/raw/`), secrets you type included, together with a shortened piece of the assistant's text per turn. The copy lets europenny read a chat after Claude Code has deleted its transcript. To keep no copy, add this to `_europenny/europenny.toml` in the data folder (leave what is in the file already); the chats are still registered and read while their transcripts exist:
+From then on, what you type in every Claude Code chat of this Claude Code configuration folder, in every project, is copied into the data folder (`_europenny/sessions/raw/`), secrets you type included, what you paste as well (up to 64 KB per block), together with a shortened piece of the assistant's text per turn. The copy lets europenny read a chat after Claude Code has deleted its transcript. To keep no copy, add this to `_europenny/europenny.toml` in the data folder (leave what is in the file already); the chats are still registered and read while their transcripts exist:
 
 ```toml
 [sessions]
@@ -87,6 +97,7 @@ archive = false
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped, and when it is learned again it gets its first time back where that is known. The moment each chat is read from is fixed on its queue entry when it is registered, so losing or rebuilding this file never shows a chat more or less of itself.
 - **Past chats are not read.** From a learned folder europenny takes what was typed from the moment it learned it on: neither the chats from before the install nor, in an older chat resumed later, the messages typed before the install are read, archived or searchable; what the assistant wrote before it is not kept either, also not as the question a later "Yes." answers. Such a chat's digest says how many earlier messages it leaves out. An archive file written by a europenny version from before this rule may still hold such earlier messages on disk: they are hidden whenever europenny reads it, and `europenny session forget <session id>` (try `--dry-run` first) removes that chat's archive file. A decision such a version recorded may hold the assistant's earlier words the same way: no view shows them, and `europenny session context --data <folder>` lists those records by id (`--remove` deletes the words from them).
+- **Codex is found.** The sweep also looks for Codex's folder, remembers it with the time in `_europenny/sessions/clients.json`, and reads its chats from then on ([CODEX.md](CODEX.md)).
 - **The MCP server** gives each chat the tools; the skill says when to use them.
 
 Nothing is written outside the data folder, and nothing goes over the network.
@@ -110,7 +121,7 @@ Name the transcripts folder in `_europenny/europenny.toml`. A folder named there
 roots = ["C:/Users/you/.claude/projects"]
 ```
 
-The next sweep (at the next chat's start, or `europenny session sweep --data <folder> --report`) queues every chat in it.
+The next sweep (at the next chat's start, or `europenny session sweep --data <folder> --report`) queues every chat in it. For Codex name `<codex home>/sessions`, and `<codex home>/archived_sessions` when you archive chats there.
 
 ## Check that it works
 - Start a new chat and ask it which session id europenny gave it. It answers with the id from its first line; a chat that is not registered names the reason and the fix instead.
@@ -124,7 +135,7 @@ claude plugin marketplace remove europenny
 
 On the route without the plugin, remove the europenny entries from the hooks in `~/.claude/settings.json` and run `claude mcp remove --scope user europenny`.
 
-Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
+Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
 
 ## Without the plugin
 Register the server for every project:

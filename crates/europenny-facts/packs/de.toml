@@ -60,9 +60,9 @@ staffelmiete = { kind = "text", types = ["rent"], meaning = "Agreed rent steps w
 selbstbeteiligung = { kind = "money", types = ["insurance"], meaning = "Deductible per claim", aliases = ["deductible", "eigenbeteiligung"] }
 selbstbeteiligung_teilkasko = { kind = "money", types = ["insurance"], meaning = "Deductible under partial car cover (Teilkasko)", aliases = ["sb_teilkasko", "tk_sb", "partial_cover_deductible"] }
 selbstbeteiligung_vollkasko = { kind = "money", types = ["insurance"], meaning = "Deductible under comprehensive car cover (Vollkasko)", aliases = ["sb_vollkasko", "vk_sb", "comprehensive_deductible"] }
-sf_klasse = { kind = "text", types = ["insurance"], meaning = "No-claims class of a car insurance, e.g. SF 12", aliases = ["sf", "schadenfreiheitsklasse", "sf_class", "no_claims_class"] }
-sf_klasse_haftpflicht = { kind = "text", types = ["insurance"], meaning = "No-claims class of the liability cover (Haftpflicht)", aliases = ["sf_haftpflicht", "sf_kh"] }
-sf_klasse_vollkasko = { kind = "text", types = ["insurance"], meaning = "No-claims class of the comprehensive cover (Vollkasko)", aliases = ["sf_vollkasko", "sf_vk"] }
+sf_klasse = { kind = "class", types = ["insurance"], meaning = "No-claims class of a car insurance, e.g. SF 12", aliases = ["sf", "schadenfreiheitsklasse", "sf_class", "no_claims_class"] }
+sf_klasse_haftpflicht = { kind = "class", types = ["insurance"], meaning = "No-claims class of the liability cover (Haftpflicht)", aliases = ["sf_haftpflicht", "sf_kh"] }
+sf_klasse_vollkasko = { kind = "class", types = ["insurance"], meaning = "No-claims class of the comprehensive cover (Vollkasko)", aliases = ["sf_vollkasko", "sf_vk"] }
 typklasse = { kind = "count", types = ["insurance"], meaning = "Type class of the car model", aliases = ["type_class"] }
 regionalklasse = { kind = "count", types = ["insurance"], meaning = "Regional class of the registration district", aliases = ["regional_class"] }
 hauptfaelligkeit = { kind = "date", types = ["insurance"], meaning = "Day the insurance year starts and the premium falls due", aliases = ["main_due_date"] }
@@ -84,7 +84,7 @@ weihnachtsgeld = { kind = "money", cadence = "yearly", types = ["employment"], m
 urlaubsgeld = { kind = "money", cadence = "yearly", types = ["employment"], meaning = "Holiday bonus per year (not pay during leave)", aliases = ["vacation_bonus"] }
 vermoegenswirksame_leistungen = { kind = "money", cadence = "monthly", types = ["employment"], meaning = "Capital-forming benefits per month (VL)", aliases = ["vl", "vwl", "capital_forming_benefits"] }
 lohnsteuer = { kind = "money", scope = "document", types = ["employment"], meaning = "Wage tax withheld, per payslip", aliases = ["wage_tax"] }
-steuerklasse = { kind = "text", types = ["employment", "tax"], meaning = "Tax class I to VI", aliases = ["tax_class", "stkl"] }
+steuerklasse = { kind = "class", types = ["employment", "tax"], meaning = "Tax class I to VI", aliases = ["tax_class", "stkl"] }
 kirchensteuer = { kind = "money", scope = "document", types = ["employment", "tax"], meaning = "Church tax, per payslip or assessment", aliases = ["church_tax"] }
 solidaritaetszuschlag = { kind = "money", scope = "document", types = ["employment", "tax"], meaning = "Solidarity surcharge withheld or assessed", aliases = ["solidarity_surcharge", "solizuschlag"] }
 steuer_id = { kind = "identifier", types = ["tax"], meaning = "Personal tax identification number", aliases = ["idnr", "steuerliche_id"] }

@@ -1435,7 +1435,7 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
         &[
             typed("Kurz zur Wohnung.", &day(10, 8)),
             reply("Ja?", &day(10, 8), None),
-            typed("ja. oder doch nicht?", &day(10, 9)),
+            typed("ja - wann ist es fertig?", &day(10, 9)),
             reply("Gut.", &day(10, 9), None),
             typed(&long, &day(10, 10)),
             reply("Gut.", &day(10, 10), None),
@@ -1453,7 +1453,7 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
     let out = w
         .note_by(
             json!({"session": "s-ask", "stamp": w.stamp("s-ask"), "resolutions": [
-                r("answer", "ja.", 2),
+                r("answer", "ja", 2),
                 r("split", "so would have been y.", 3),
                 r(
                     "keep",
@@ -2069,8 +2069,9 @@ fn a_running_session_is_found_by_its_id() {
     );
     assert!(d.stamp.contains(':'));
     // Deeper or unknown: not found.
-    assert!(find_in_roots(&[w.root.to_string_lossy().into_owned()], "s-none").is_none());
-    assert!(find_in_roots(&[w.root.to_string_lossy().into_owned()], "../x").is_none());
+    let cfg = sessions_config(&w.data).unwrap();
+    assert!(find_in_roots(&cfg, "s-none").is_none());
+    assert!(find_in_roots(&cfg, "../x").is_none());
 }
 
 /// Item 4: a transcript rewritten or shrunk since its note is said so;
@@ -2332,12 +2333,12 @@ fn registry(w: &World) -> String {
     std::fs::read_to_string(w.data.join(PROJECTS_FILE)).unwrap()
 }
 
-/// Item 1: two notes prepared from the same digest, the second waiting for
-/// the lock: it decides on the queue the first stored, so it is refused;
-/// the first block stays, nothing is stored twice and the queue never
-/// moves back.
+/// Item 1: notes prepared from the same digest, each waiting for the lock:
+/// each decides on what the one before stored. A message that got a record
+/// is refused to the next, under another topic too; one without a record is
+/// added. The queue never moves back.
 #[test]
-fn two_notes_from_one_digest_race_for_the_lock() {
+fn notes_from_one_digest_race_for_the_lock() {
     let w = World::new();
     let p = w.transcript(
         "s-race",
@@ -2354,14 +2355,12 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .unwrap()
     };
     let a = draft("parking", "Wir behalten den Stellplatz.", 1);
-    // Another message than a: whichever comes second has no record for its
-    // message, but the first stored it from the same digest, so it is
-    // refused all the same.
+    let same = draft("parking-space", "Wir behalten den Stellplatz.", 1);
     let b = draft("cellar", "Und die Kellerbox geben wir zurueck.", 2);
-    // Both wait for the lock this test holds, then go one after the other.
+    // All wait for the lock this test holds, then go one after the other.
     let held = JournalLock::acquire(&w.data).unwrap();
     let outcomes: Vec<Result<NoteOutcome, SessionError>> = std::thread::scope(|s| {
-        let hs: Vec<_> = [a, b]
+        let hs: Vec<_> = [a, same, b]
             .into_iter()
             .map(|d| {
                 let cfg = w.cfg();
@@ -2377,18 +2376,17 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .iter()
         .filter_map(|o| o.as_ref().err().map(|e| e.to_string()))
         .collect();
-    assert_eq!((ok.len(), refused.len()), (1, 1), "{refused:?}");
-    assert!(
-        refused[0].contains("noted from the same digest")
-            && refused[0].contains("read session_digest again")
-            && refused[0].contains("noted already"),
-        "{refused:?}"
-    );
-    // Stored once: one block, one record, the queue at the stamp.
+    assert_eq!((ok.len(), refused.len()), (2, 1), "{refused:?}");
+    assert!(refused[0].contains("it has a record"), "{refused:?}");
+    // Each message stored once, the queue at the stamp.
     let blocks = note_file(&w, "s-race");
-    assert_eq!(blocks.len(), 1);
+    assert_eq!(blocks.len(), 2);
     assert_eq!(blocks[0].to_position, Some(2));
-    assert_eq!(w.records().len(), 1);
+    let at: Vec<usize> = w.records().iter().map(|r| r.position).collect();
+    assert!(
+        at.len() == 2 && at.contains(&1) && at.contains(&2),
+        "{at:?}"
+    );
     let e = queue_view(&w.data).unwrap().find("s-race").unwrap().clone();
     let (bound, _) = parse_stamp(&stamp).unwrap();
     assert_eq!((e.read_bytes, e.read_position), (Some(bound), Some(2)));
@@ -2411,14 +2409,62 @@ fn two_notes_from_one_digest_race_for_the_lock() {
         .note(json!({"session": "s-race", "stamp": newer, "nothing": true}))
         .unwrap();
     assert!(out.written.is_empty() && out.warnings[0].contains("noted already"));
-    assert_eq!(note_file(&w, "s-race").len(), 2);
+    assert_eq!(note_file(&w, "s-race").len(), 3);
+}
+
+/// A chat that has ended keeps its digest: what a note of `nothing` missed
+/// is added from that digest, message by message; sent again it changes
+/// nothing.
+#[test]
+fn a_missed_statement_is_added_from_the_same_digest() {
+    let w = World::new();
+    let p = w.transcript(
+        "s-end",
+        &[
+            typed("Ich bin 172 cm gross.", &day(18, 9)),
+            typed("Wir behalten den Stellplatz.", &day(18, 10)),
+        ],
+    );
+    w.mark("s-end", &p);
+    let stamp = w.stamp("s-end");
+    w.note(json!({"session": "s-end", "stamp": stamp, "nothing": true}))
+        .unwrap();
+    let add = |topic: &str, quote: &str, position: usize, by: By| {
+        w.note_by(
+            json!({"session": "s-end", "stamp": stamp, "resolutions": [
+                {"area": "general", "kind": "fact", "topic": topic, "text": "Said in passing.", "quote": quote, "position": position}],
+                "log": [{"area": "general", "done": format!("Added {topic}.")}]}),
+            by,
+        )
+    };
+    let height = |topic: &str, by: By| add(topic, "Ich bin 172 cm gross.", 1, by);
+    let e = height("height", By::Unattended).unwrap_err().to_string();
+    assert!(e.contains("message 1 was noted before"), "{e}");
+    assert!(w.records().is_empty());
+    assert_eq!(height("height", By::Full).unwrap().changes.len(), 1);
+    let once = w.records();
+    assert_eq!(height("height", By::Full).unwrap().changes.len(), 0);
+    assert_eq!(w.records(), once);
+    let e = height("body-size", By::Full).unwrap_err().to_string();
+    assert!(e.contains("it has a record"), "{e}");
+    add("parking", "Wir behalten den Stellplatz.", 2, By::Full).unwrap();
+    assert_eq!(w.records().len(), 2);
+    let adds: Vec<Vec<usize>> = note_file(&w, "s-end")
+        .into_iter()
+        .map(|b| b.adds_earlier)
+        .collect();
+    assert_eq!(adds, [vec![], vec![1], vec![2]]);
+    let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/general.md")).unwrap();
+    for line in ["Added height.", "Added parking."] {
+        assert_eq!(log.matches(line).count(), 1, "{log}");
+    }
 }
 
 /// A decision an earlier note missed: in the full profile a normal note
-/// adds its record, also with no new typed message since (from a later
-/// digest; one from the same digest is refused), and leaves every other
-/// record, mark and log line alone; a message that has a record is refused,
-/// and the unattended profile keeps the refusal.
+/// adds its record, also with no new typed message since and from the same
+/// digest, and leaves every other record, mark and log line alone; a
+/// message that has a record is refused, and the unattended profile keeps
+/// the refusal.
 #[test]
 fn a_note_adds_a_missed_decision_of_an_earlier_message() {
     let w = World::new();
@@ -2454,19 +2500,6 @@ fn a_note_adds_a_missed_decision_of_an_earlier_message() {
         std::fs::read_to_string(w.data.join(format!("_europenny/sessions/logs/{area}.md"))).unwrap()
     };
     let auto_before = log("auto");
-    // From the digest the first note came from, an addition is refused: that
-    // digest's note was stored, and the two would record one decision twice.
-    let e = w
-        .note(json!({"session": "s-miss", "stamp": stamp, "resolutions": [
-            {"area": "wohnen", "kind": "decision", "topic": "cellar", "text": "Returns the cellar box.", "quote": "Die Kellerbox geben wir zum Monatsende zurueck.", "position": 2}]}))
-        .unwrap_err()
-        .to_string();
-    assert!(
-        e.contains("message 2 was noted from the same digest")
-            && e.contains("read session_digest again"),
-        "{e}"
-    );
-    assert_eq!(note_file(&w, "s-miss").len(), 1);
     // The session goes on without a typed message (an answer of the
     // assistant): a later digest has a newer stamp.
     append(&p, &(reply("Notiert.", &day(18, 12), None) + "\n"));
@@ -3766,4 +3799,157 @@ fn a_rejected_record_asks_for_nothing() {
     assert!(w.asks());
     confirm(&w.data, &w.records()[0].id, false, NOW).unwrap();
     assert!(!w.asks(), "{}", w.shown().0);
+}
+
+/// "Paid" names the deadline it settles: kept in the fields every program
+/// knows, added to a record of the same words that lacked it, ended by a
+/// later statement.
+#[test]
+fn what_a_statement_settles_is_kept_with_the_record() {
+    let w = World::new();
+    let sheet = w
+        .data
+        .join("auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md");
+    let text = std::fs::read_to_string(&sheet).unwrap();
+    let due = "deadlines:\n  - {date: 2026-12-01, what: First rate due}\n---\nConfirmation.";
+    std::fs::write(&sheet, text.replace("---\nConfirmation.", due)).unwrap();
+    let paper = "2026-03-20-beispiel-leasing-bestaetigung";
+    let say = |id: &str, quote: &str, at: &str, reread: bool, more: serde_json::Value| {
+        let p = w.transcript(id, &[typed(quote, at)]);
+        w.mark(id, &p);
+        let mut r = json!({"area": "auto", "kind": "decision", "topic": "first-rate",
+            "text": "The first rate.", "quote": quote, "position": 1});
+        for (k, v) in more.as_object().unwrap() {
+            r[k] = v.clone();
+        }
+        w.note(json!({"session": id, "stamp": w.stamp(id), "reread": reread, "resolutions": [r]}))
+    };
+    let quote = "The first lease rate is paid.";
+    say("s-paid", quote, &day(10, 9), false, json!({})).unwrap();
+    assert!(settled_deadlines(&w.data).unwrap().is_empty());
+    let settles = json!({"settles": [paper]});
+    say("s-paid", quote, &day(10, 9), false, settles.clone()).unwrap();
+    let now = settled_deadlines(&w.data).unwrap();
+    assert_eq!(
+        now[0].0.to_string(),
+        format!("{paper} | 2026-12-01 | First rate due | subject: lease-4711 | action: none")
+    );
+    assert!(now[0].1.contains(quote) && now[0].1.contains("2026-12-10, chat s-paid"));
+    assert_eq!(w.records().len(), 1);
+    let file = std::fs::read_to_string(w.data.join(DECISIONS_FILE)).unwrap();
+    assert!(file.contains("- key: \"settles\"\n- value: \"2026-03-20-"));
+    // Not beside a fact's fields, and never by a name that fits nothing.
+    let both = json!({"settles": [paper], "kind": "fact", "subject": "lease-4711", "key": "x"});
+    for (more, why) in [
+        (both, "settles goes without subject"),
+        (
+            json!({"settles": ["2026"]}),
+            "no open deadline of such a sheet",
+        ),
+    ] {
+        let e = say(
+            "s-no",
+            "The second rate is paid too.",
+            &day(11, 9),
+            false,
+            more,
+        );
+        assert!(e.unwrap_err().to_string().contains(why), "{why}");
+    }
+    let back = "No, that rate was sent back, it is open.";
+    let out = say("s-back", back, &day(12, 9), false, json!({})).unwrap();
+    assert!(
+        out.warnings.iter().any(|x| x.starts_with("open again: ")),
+        "{out:?}"
+    );
+    assert!(settled_deadlines(&w.data).unwrap().is_empty());
+}
+
+/// `settles` is added to one record of a noted chat by a normal note; the
+/// other records and log lines stay, and only a re-read judges them.
+#[test]
+fn a_noted_record_gets_what_it_settles_and_the_rest_is_left_alone() {
+    let w = World::new();
+    let paper = "2026-12-01-bill";
+    std::fs::write(
+        w.data.join(format!("auto/akten/{paper}.md")),
+        format!("---\nid: {paper}\ntitle: Bill\nvault: auto\ntype: invoice\nsubject: lease-4711\ncounterparty: Beispiel Leasing GmbH\ndoc_date: 2026-12-01\nsource: mail:x\nstatus: open\nreviewed: 2026-12-02\nfacts:\n  - {{key: invoice_total, value: 80.00, unit: EUR, level: document}}\ndeadlines:\n  - {{date: 2026-12-10, what: Bill due}}\n---\nBill.\n"),
+    )
+    .unwrap();
+    let said = [
+        "The bill for the car is paid.",
+        "We keep the winter tyres on until April.",
+        "The garage rent stays as it is.",
+    ];
+    let lines: Vec<String> = (10..)
+        .zip(said)
+        .map(|(d, x)| typed(x, &day(d, 9)))
+        .collect();
+    w.mark("s-long", &w.transcript("s-long", &lines));
+    let res = |i: usize, topic: &str| {
+        json!({"area": "auto", "kind": "decision", "topic": topic,
+            "text": "What was said.", "quote": said[i], "position": i + 1})
+    };
+    let stamp = w.stamp("s-long");
+    let note = |resolutions: serde_json::Value, reread: bool, done: Option<&str>, by: By| {
+        let log: Vec<_> = done
+            .iter()
+            .map(|d| json!({"area": "auto", "done": d}))
+            .collect();
+        let d = json!({"session": "s-long", "stamp": stamp, "reread": reread,
+            "resolutions": resolutions, "log": log});
+        w.note_by(d, by)
+    };
+    let all = json!([res(0, "bill"), res(1, "tyres"), res(2, "garage")]);
+    note(all, false, Some("Went through the car."), By::Full).unwrap();
+    let was = w.records();
+    let queue = || std::fs::read_to_string(w.data.join("_europenny/sessions/queue.jsonl")).unwrap();
+    let read = queue().matches("\"read_position\":3").count();
+    let mut paid = res(0, "bill");
+    paid["settles"] = json!([paper]);
+    // Not by an unattended run, other words, another topic, or without
+    // anything to add; nothing is changed.
+    let e = note(json!([paid]), false, None, By::Unattended).unwrap_err();
+    assert!(e.to_string().contains("message 1 was noted before"), "{e}");
+    let mut other = paid.clone();
+    other["topic"] = json!("car-bill");
+    let e = note(json!([other]), false, None, By::Full).unwrap_err();
+    assert!(e.to_string().contains("topic bill: "), "{e}");
+    let mut words = paid.clone();
+    words["quote"] = json!("The bill is paid.");
+    assert!(note(json!([words]), false, None, By::Full).is_err());
+    assert!(note(json!([res(0, "bill")]), false, None, By::Full).is_err());
+    assert_eq!(w.records(), was);
+    // The same digest, one resolution: that record, and no other; sent
+    // again it changes nothing.
+    for (n, done) in [
+        (1, "Added the bill."),
+        (0, "Added the bill."),
+        (0, "Looked again."),
+    ] {
+        let out = note(json!([paid]), false, Some(done), By::Full).unwrap();
+        assert_eq!(out.changes.len(), n, "{out:?}");
+        assert!(out.changes.iter().all(|c| c.what == "completed"
+            && c.reason.as_deref() == Some("settles 2026-12-01-bill | 2026-12-10 | Bill due | subject: lease-4711 | action: none")));
+        assert_eq!(settled_deadlines(&w.data).unwrap().len(), 1);
+    }
+    let mut now = w.records();
+    for r in now.iter_mut().filter(|r| r.topic == "bill") {
+        assert!(!r.settles().is_empty());
+        (r.key, r.value) = (None, None);
+    }
+    assert_eq!(now, was);
+    assert_eq!(queue().matches("\"read_position\":3").count(), read);
+    let log = std::fs::read_to_string(w.data.join("_europenny/sessions/logs/auto.md")).unwrap();
+    for line in ["Went through the car.", "Added the bill.", "Looked again."] {
+        assert_eq!(log.matches(line).count(), 1, "{log}");
+    }
+    assert_eq!(log.matches("(tyres, current").count(), 1, "{log}");
+    // A real re-read marks what it no longer states.
+    let out = note(json!([paid]), true, None, By::Full).unwrap();
+    let gone = out
+        .changes
+        .iter()
+        .filter(|c| c.what == "not_in_latest_note");
+    assert_eq!(gone.count(), 2, "{out:?}");
 }

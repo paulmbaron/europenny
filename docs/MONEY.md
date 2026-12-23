@@ -51,3 +51,6 @@ A profile (TOML, `<data>/_europenny/profiles/<name>.toml`) maps one bank's expor
 
 ## (f) The reviewer's question
 Does this change put anything about one bank into the core, or make two sources report differently?
+
+## (g) Paper against bank
+The subject card compares payment facts with the booked amount by the rule for two papers (docs/SCHEMA.md, "Comparison"): up to 0.02 apart, from 5.00 on, agrees, and the line says so (`agrees: monthly_rate = booked 271.30 EUR (rounding: 271.31 on the card)`). An exact amount is always tried first, also as a sum or a competing value. Where several subjects share a payee, only an equal amount assigns a series, never a rounded one. The rounding is only in the comparison: bookings, balances, proofs, twins and the import itself stay exact to the cent, for every source alike.

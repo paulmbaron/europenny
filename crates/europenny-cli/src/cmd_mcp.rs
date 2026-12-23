@@ -8,6 +8,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand};
 use europenny_mcp::{DEFAULT_RUN_LIMIT, Settings, ToolProfile, serve_stdio};
+use europenny_sessions::ClientHomes;
 
 #[derive(Parser, Debug)]
 #[command(
@@ -115,6 +116,59 @@ fn set_up(s: &Settings) -> Option<Result<bool, europenny_sessions::SessionError>
     (s.profile == ToolProfile::Full).then(|| europenny_sessions::ensure_data_dir(&s.data_dir))
 }
 
+/// Whether the server sweeps when a client connects: only for a client without hooks
+/// (one of `homes` holds transcripts), so that a person who never opens
+/// Claude Code has their chats read too; only in the full profile and not
+/// in a reading run.
+fn sweeps_at_start(s: &Settings, homes: &ClientHomes) -> bool {
+    s.profile == ToolProfile::Full
+        && s.set_up_problem.is_none()
+        && !europenny_sessions::in_reading_run()
+        && !homes.present().is_empty()
+}
+
+/// A sweep less than this many minutes ago is enough.
+const SWEEP_AGAIN_MINUTES: i64 = 10;
+
+/// True when the sweep that stored the start brief at `built` ran less
+/// than [`SWEEP_AGAIN_MINUTES`] before `now`. A pure decision.
+fn just_swept(built: &str, now: &str) -> bool {
+    let t = |s: &str| chrono::DateTime::parse_from_rfc3339(s).ok();
+    matches!((t(built), t(now)), (Some(b), Some(n))
+        if n >= b && n - b < chrono::Duration::minutes(SWEEP_AGAIN_MINUTES))
+}
+
+/// How long a sweep that met another write waits before its one retry.
+const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// One quiet sweep, as the hooks run it, once a client without hooks is
+/// connected, on a thread of its own: the server answers meanwhile, and
+/// ends without waiting for it (a sweep cut off goes on at the next one).
+/// None when one ran minutes ago; one retry when another write runs.
+fn sweep_beside(s: &Settings) {
+    let s = s.clone();
+    let _ = std::thread::Builder::new()
+        .name("sweep".into())
+        .spawn(move || {
+            let homes = crate::cmd_session::client_homes();
+            let brief = europenny_mcp::read_stored_brief(&s.data_dir);
+            let now = europenny_sessions::now_text();
+            if !sweeps_at_start(&s, &homes) || brief.is_some_and(|b| just_swept(&b.built, &now)) {
+                return;
+            }
+            let sweep = || {
+                let now = europenny_sessions::now_text();
+                europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
+                    let _ = crate::cmd_session::refresh_brief(&s, &now);
+                })
+            };
+            if sweep().is_err_and(|e| e.is_busy()) {
+                std::thread::sleep(BUSY_WAIT);
+                let _ = sweep();
+            }
+        });
+}
+
 /// Entry point for `europenny mcp`; `args` are the arguments after `mcp`.
 pub fn run(args: &[String]) -> i32 {
     let argv = std::iter::once("europenny mcp".to_string()).chain(args.iter().cloned());
@@ -148,7 +202,7 @@ pub fn run(args: &[String]) -> i32 {
             }
         }
     }
-    match serve_stdio(settings) {
+    match serve_stdio(settings, sweep_beside) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("europenny mcp: {e}");
@@ -163,6 +217,15 @@ mod tests {
 
     fn args(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn a_sweep_of_minutes_ago_is_enough() {
+        let built = "2026-12-20T12:00:00.000Z";
+        assert!(just_swept(built, "2026-12-20T12:05:00.000Z"));
+        assert!(!just_swept(built, "2026-12-20T12:11:00.000Z"));
+        assert!(!just_swept(built, "2026-12-20T11:00:00.000Z"));
+        assert!(!just_swept("", built));
     }
 
     #[test]
@@ -257,6 +320,21 @@ mod tests {
         assert!(set_up(&s).unwrap().unwrap());
         assert!(tmp.path().join("full/_europenny").is_dir());
         assert!(!set_up(&s).unwrap().unwrap());
+    }
+
+    #[test]
+    fn a_sweep_at_the_start_needs_a_client_without_hooks_and_the_full_profile() {
+        let tmp = tempfile::tempdir().unwrap();
+        let homes = ClientHomes::none().with(europenny_sessions::Client::Codex, tmp.path());
+        let mut s = Settings::new(tmp.path().join("d"));
+        assert!(!sweeps_at_start(&s, &homes));
+        std::fs::create_dir(tmp.path().join("sessions")).unwrap();
+        assert!(sweeps_at_start(&s, &homes));
+        assert!(!sweeps_at_start(&s, &ClientHomes::none()));
+        for p in [ToolProfile::ReadOnly, ToolProfile::Unattended] {
+            s.profile = p;
+            assert!(!sweeps_at_start(&s, &homes));
+        }
     }
 
     #[test]

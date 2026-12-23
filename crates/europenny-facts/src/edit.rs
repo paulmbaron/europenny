@@ -37,7 +37,7 @@ pub enum EditError {
 }
 
 #[derive(Debug, Clone)]
-enum Kind {
+pub(crate) enum Kind {
     Scalar { text: String, style: ScalarStyle },
     Seq(Vec<SNode>),
     Map(Vec<(SNode, SNode)>),
@@ -48,24 +48,24 @@ enum Kind {
 /// `end` is where the parser saw the end (the closing bracket of a flow
 /// collection, the next token of a block one).
 #[derive(Debug, Clone)]
-struct SNode {
-    kind: Kind,
-    start: usize,
-    end: usize,
+pub(crate) struct SNode {
+    pub(crate) kind: Kind,
+    pub(crate) start: usize,
+    pub(crate) end: usize,
     start_line: usize,
     end_line: usize,
-    start_col: usize,
+    pub(crate) start_col: usize,
 }
 
 impl SNode {
-    fn map(&self) -> Option<&[(SNode, SNode)]> {
+    pub(crate) fn map(&self) -> Option<&[(SNode, SNode)]> {
         match &self.kind {
             Kind::Map(m) => Some(m),
             _ => None,
         }
     }
 
-    fn scalar(&self) -> Option<(&str, ScalarStyle)> {
+    pub(crate) fn scalar(&self) -> Option<(&str, ScalarStyle)> {
         match &self.kind {
             Kind::Scalar { text, style } => Some((text, *style)),
             _ => None,
@@ -96,7 +96,7 @@ enum Frame {
 const MAX_DEPTH: usize = 64;
 
 /// Parse the frontmatter into nodes with byte positions.
-fn parse_spans(front: &str) -> Result<SNode, EditError> {
+pub(crate) fn parse_spans(front: &str) -> Result<SNode, EditError> {
     // Character index to byte offset.
     let offsets: Vec<usize> = front
         .char_indices()
@@ -210,7 +210,7 @@ fn root_map(front: &Front<'_>) -> Result<SNode, EditError> {
 }
 
 /// The single header entry `name`, or why there is none.
-fn header_entry<'a>(
+pub(crate) fn header_entry<'a>(
     root: &'a SNode,
     name: &'a str,
 ) -> Result<Option<&'a (SNode, SNode)>, EditError> {

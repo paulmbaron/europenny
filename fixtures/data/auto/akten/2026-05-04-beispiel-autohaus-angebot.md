@@ -15,4 +15,4 @@ facts:
   - {key: leasingrate, value: 512.41, unit: EUR, level: document, note: "Page 1"}
   - {key: laufzeit_monate, value: 36, unit: months, level: document}
 ---
-Synthetic fixture for acceptance case 3 under two key names: the offer and the contract of one subject give the instalment under different names, and the amounts differ by one cent.
+Synthetic fixture for rounding under two key names: the offer and the contract of one subject give the instalment under different names, a cent apart. That is one rate, not a conflict.

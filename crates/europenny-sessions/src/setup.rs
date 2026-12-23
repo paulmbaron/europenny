@@ -51,7 +51,7 @@ pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> Strin
     );
     if copies {
         s.push_str(
-            "\nWhat you type in Claude Code chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
+            "\nWhat you type in Claude Code and Codex chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
         );
     }
     s
@@ -374,7 +374,7 @@ fn earliest(a: &str, b: &str) -> bool {
 }
 
 /// The same folder, compared part by part (case-insensitively on Windows).
-fn same_root(a: &str, b: &str) -> bool {
+pub(crate) fn same_root(a: &str, b: &str) -> bool {
     let parts = |p: &str| -> Vec<String> {
         Path::new(p)
             .components()

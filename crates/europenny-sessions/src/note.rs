@@ -21,6 +21,7 @@ use europenny_facts::{FactBase, Level, Value};
 use europenny_intake::{IntakeConfig, JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
+use crate::client::Client;
 use crate::digest::{not_registered, read_or_archive};
 use crate::error::SessionError;
 use crate::names::{session_id_problem, topic_problem};
@@ -41,8 +42,9 @@ use crate::queue::{
     noted_part, queue_view, read_own_file, register, register_from_roots, store_locked,
 };
 use crate::record::{
-    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, current_for, current_topics,
-    earlier_version, live_for, parse, record_id, render, settle, version_id, words_digest,
+    DECISIONS_FILE, DECISIONS_NAME, Kind, Record, RecordState, SETTLES, current_for,
+    current_topics, earlier_version, live_for, parse, record_id, render, settle, version_id,
+    words_digest,
 };
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
@@ -58,6 +60,9 @@ pub const MAX_ITEMS: usize = 20;
 pub const MAX_TEXT_CHARS: usize = 300;
 /// The longest quote.
 pub const MAX_QUOTE_CHARS: usize = 500;
+/// The longest reference in `settles`: a path, a date, the words, subject
+/// and action.
+const MAX_SETTLES_CHARS: usize = 1_000;
 pub(crate) const NOTES_DIR: &str = "notes";
 pub(crate) const LOGS_DIR: &str = "logs";
 
@@ -94,6 +99,10 @@ pub struct ResolutionDraft {
     /// topic: the same decision recorded under another topic name.
     #[serde(default)]
     pub replaces: Option<String>,
+    /// The open deadlines the quote settles (paid, cancelled, done), as
+    /// [`europenny_facts::named_deadline`] reads them.
+    #[serde(default)]
+    pub settles: Vec<String>,
 }
 
 /// One log entry of a draft.
@@ -141,7 +150,7 @@ pub struct NoteDraft {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Change {
     /// `recorded`, `superseded`, `superseded_on_arrival`, `proposed`,
-    /// `current_again`, `not_in_latest_note`, `message_gone`, `confirmed`,
+    /// `completed`, `current_again`, `not_in_latest_note`, `message_gone`, `confirmed`,
     /// `rejected`.
     pub what: String,
     pub id: String,
@@ -423,6 +432,17 @@ pub fn draft_problems(d: &NoteDraft) -> Vec<String> {
                 "{at}: subject, key, value and unit belong to a fact"
             ));
         }
+        if fact_fields && !r.settles.is_empty() {
+            p.push(format!(
+                "{at}: settles goes without subject, key, value and unit; note the fact as a resolution of its own"
+            ));
+        }
+        if r.settles.len() > MAX_ITEMS {
+            p.push(format!("{at}: settles names at most {MAX_ITEMS}"));
+        }
+        for x in &r.settles {
+            p.extend(text_problem("settles", x, MAX_SETTLES_CHARS).map(|e| format!("{at}: {e}")));
+        }
         if let Some(k) = &r.key
             && !europenny_facts::valid_key(k)
         {
@@ -487,6 +507,76 @@ pub fn read_records(data: &Path) -> Result<Vec<Record>, SessionError> {
             ))
         }),
     }
+}
+
+/// The deadlines the person's current words settle, each with the words, the
+/// date, the chat and the record: derived from the records on every read, so
+/// a later statement on the same matter ends it like any other.
+pub fn settled_deadlines(
+    data: &Path,
+) -> Result<Vec<(europenny_facts::DeadlineRef, String)>, SessionError> {
+    let mut out = Vec::new();
+    for r in read_records(data)? {
+        if r.state == RecordState::Current {
+            let when = r.stated.as_deref().unwrap_or("no time");
+            let by = format!(
+                "the person: \"{}\" ({}, chat {}, {})",
+                europenny_facts::one_line(&r.quote),
+                when.get(..10).unwrap_or(when),
+                r.session,
+                r.id
+            );
+            out.extend(r.settles().into_iter().map(|d| (d, by.clone())));
+        }
+    }
+    Ok(out)
+}
+
+/// What each reference of `settles` names among the deadlines the papers
+/// state as open, one per line; a reference that does not fit is a problem.
+fn settles_value(
+    cfg: &IntakeConfig,
+    fb: Result<&FactBase, &String>,
+    given: &[String],
+) -> Result<String, Vec<String>> {
+    let read = |e: String| vec![format!("settles cannot be checked: {e}")];
+    let fb = fb.map_err(|e| read(e.clone()))?;
+    let index = europenny_facts::IndexBase::load(&cfg.data_dir, &cfg.facts)
+        .map_err(|e| read(e.to_string()))?;
+    let stated = europenny_facts::stated_deadlines(fb, &index);
+    let (mut named, mut problems) = (Vec::new(), Vec::new());
+    for g in given {
+        match europenny_facts::named_deadline(&stated, g) {
+            Ok(d) => named.push(d.stored()),
+            Err(e) => problems.push(e),
+        }
+    }
+    let mut seen = BTreeSet::new();
+    named.retain(|d| seen.insert(d.clone()));
+    if problems.is_empty() {
+        Ok(named.join("\n"))
+    } else {
+        Err(problems)
+    }
+}
+
+/// One line per record superseded now whose deadlines no current record
+/// settles: they are open again.
+fn opened_again(all: &[Record], cs: &[Change]) -> Vec<String> {
+    let still: Vec<_> = all
+        .iter()
+        .filter(|r| r.state == RecordState::Current)
+        .flat_map(Record::settles)
+        .collect();
+    let gone = |c: &Change| all.iter().find(|r| r.id == c.id && c.what == "superseded");
+    cs.iter()
+        .filter_map(gone)
+        .flat_map(|r| r.settles().into_iter().map(move |d| (d, &r.id)))
+        .filter(|(d, _)| !still.iter().any(|s| s.is_one_with(d)))
+        .map(|(d, id)| {
+            format!("open again: {d} (settled by {id}, now superseded); if it is still settled, send the note again with it in settles")
+        })
+        .collect()
 }
 
 pub(crate) fn note_path(data: &Path, session: &str) -> std::path::PathBuf {
@@ -563,6 +653,9 @@ fn changes(
                 (RecordState::Superseded, RecordState::Current) => whats.push("current_again"),
                 _ => {}
             }
+            if o.settles() != r.settles() {
+                whats.push("completed");
+            }
             if o.confirmed.is_none() && r.confirmed.is_some() && !whats.contains(&"confirmed") {
                 whats.push("confirmed");
             }
@@ -577,7 +670,17 @@ fn changes(
                 whats.push("not_in_latest_note");
             }
         }
+        let list = |r: &Record| -> String {
+            let all: Vec<String> = r.settles().iter().map(ToString::to_string).collect();
+            all.join("; ")
+        };
         for what in whats {
+            // Which deadlines it closes, in full: the note may have named
+            // them by the file alone.
+            let closes = Some(list(r)).filter(|l| !l.is_empty()).map(|l| match what {
+                "proposed" => format!("would settle {l}"),
+                _ => format!("settles {l}"),
+            });
             out.push(Change {
                 what: what.into(),
                 id: r.id.clone(),
@@ -607,10 +710,24 @@ fn changes(
                                     .and_then(|p| version_reason(p, r)),
                             )
                             .chain(joined_reason(before, after, r))
+                            .chain(closes.filter(|_| what != "superseded_on_arrival"))
                             .collect();
                         (!reasons.is_empty()).then(|| reasons.join("; "))
                     }
-                    "superseded" | "confirmed" => joined_reason(before, after, r),
+                    "completed" => {
+                        let was = old.map(list).filter(|w| !w.is_empty());
+                        let was = was.map_or(String::new(), |w| format!(", before: {w}"));
+                        Some(format!("settles {}{was}", list(r)))
+                    }
+                    "confirmed" => {
+                        let closes = closes.filter(|_| r.state == RecordState::Current);
+                        let all: Vec<String> = joined_reason(before, after, r)
+                            .into_iter()
+                            .chain(closes)
+                            .collect();
+                        (!all.is_empty()).then(|| all.join("; "))
+                    }
+                    "superseded" => joined_reason(before, after, r),
                     "not_in_latest_note" => {
                         Some("the latest note of its session no longer states it; it stays".into())
                     }
@@ -664,10 +781,6 @@ impl By {
     }
 }
 
-/// A typed message with more own characters than this yields proposals:
-/// a paste the client did not mark cannot be told from typing.
-pub const LONG_MESSAGE_CHARS: usize = 2_000;
-
 /// Why a quote whose next sentence is a question waits for the person.
 pub const QUESTION_FOLLOWS: &str = "a question follows it";
 
@@ -679,6 +792,7 @@ type Context = (Option<String>, Option<String>);
 /// pure decision on the message.
 fn quote_problem(
     m: &crate::transcript::TypedMessage,
+    client: Client,
     quote: &str,
     reasons: &mut Vec<String>,
 ) -> Result<Context, String> {
@@ -733,9 +847,10 @@ fn quote_problem(
         ));
     }
     let own = m.own_chars();
-    if own > LONG_MESSAGE_CHARS {
+    let most = client.plain_chars();
+    if own > most {
         reasons.push(format!(
-                    "message {position} has {own} characters of the person's words (more than {LONG_MESSAGE_CHARS}); a paste the client did not mark cannot be told from typing"
+                    "message {position} has {own} characters of the person's words (more than {most}); a paste the client did not mark cannot be told from typing"
                 ));
     }
     Ok(context)
@@ -763,6 +878,7 @@ pub fn matter_topic(slug: &str, topic: &str) -> String {
 /// decision a proposal. A pure decision on the message.
 pub(crate) fn statement_holds(
     m: Option<&crate::transcript::TypedMessage>,
+    client: Client,
     position: usize,
     quote: &str,
 ) -> Result<(), String> {
@@ -772,7 +888,7 @@ pub(crate) fn statement_holds(
         ));
     };
     let mut reasons = Vec::new();
-    quote_problem(m, quote, &mut reasons)?;
+    quote_problem(m, client, quote, &mut reasons)?;
     match reasons.is_empty() {
         true => Ok(()),
         false => Err(reasons.join("; ")),
@@ -797,7 +913,12 @@ pub(crate) fn check_statement(
         .cloned()
         .ok_or_else(|| format!("session {session} is not registered"))?;
     let (t, _, _, _) = read_or_archive(data, &entry, &[]).map_err(|e| e.to_string())?;
-    statement_holds(t.message(position), position, quote)
+    statement_holds(
+        t.message(position),
+        Client::of(&entry.transcript),
+        position,
+        quote,
+    )
 }
 
 /// The message a resolution quotes as this read has it, and what bears on
@@ -1355,9 +1476,24 @@ pub fn note_session(
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
     }
-    // A running session no hook has reported yet is found by its id and
-    // registered (under the lock, which is let go again).
-    if queue_view(&data)?.find(&d.session).is_none() {
+    // The start of an id that names one session stands for it, as in the
+    // digest. A running session no hook has reported yet is found by its id
+    // and registered (under the lock, which is let go again).
+    let known = queue_view(&data)?
+        .find(&d.session)
+        .map(|e| e.session_id.clone());
+    let whole;
+    let d = match &known {
+        Some(id) if *id != d.session => {
+            whole = NoteDraft {
+                session: id.clone(),
+                ..d.clone()
+            };
+            &whole
+        }
+        _ => d,
+    };
+    if known.is_none() {
         register_from_roots(&data, &d.session, now)?
             .ok_or_else(|| not_registered(&d.session, true))?;
         if queue_view(&data)?.find(&d.session).is_none() {
@@ -1383,9 +1519,7 @@ pub fn note_session(
     let mut l = load_locked(&lock)?;
     let entry = match l.queue.entries.iter().find(|e| e.session_id == d.session) {
         Some(e) if e.state == State::Own => {
-            return Err(SessionError::refused(
-                "this is a reading run's own session; it is never noted",
-            ));
+            return Err(crate::digest::never_read(e));
         }
         Some(e) if e.state == State::Refused => {
             return Err(SessionError::refused(format!(
@@ -1398,6 +1532,7 @@ pub fn note_session(
         Some(e) => e.clone(),
         None => return Err(not_registered(&d.session, true)),
     };
+    let client = Client::of(&entry.transcript);
     let part = noted_part(&entry);
     let mut marks = vec![bound];
     marks.extend(part.as_ref().map(|(n, _)| *n));
@@ -1512,14 +1647,21 @@ pub fn note_session(
                 && !(resent_own(x) && topic.is_none_or(|t| x.id == record_id(&d.session, pos, t)))
         })
     };
-    // A note stored from the same digest (the same stamp) that covered the
-    // earlier message `pos`: another run read what this one read and was
-    // first. Its records are what that digest showed; adding to them would
-    // record a decision twice under two topics.
-    let same_digest = |pos: usize| {
-        earlier_blocks.iter().any(|b| {
-            b.stamp == stamp && b.after_position < pos && b.to_position.is_some_and(|t| pos <= t)
-        })
+    // The record of the same words under the same topic, which `settles` is
+    // added to: that touches no other record.
+    let completes = |r: &ResolutionDraft| {
+        let words = crate::transcript::collapse(&r.quote);
+        by == By::Full
+            && !r.settles.is_empty()
+            && all.iter().any(|x| {
+                x.session == d.session
+                    && x.position == r.position
+                    && x.topic == r.topic
+                    && crate::transcript::collapse(&x.quote) == words
+                    && x.rejected.is_none()
+                    && (x.key.is_none() || !x.settles().is_empty())
+                    && !all.iter().any(|y| y.previous.as_ref() == Some(&x.id))
+            })
     };
     // The earlier messages this note means to add a record for; which ones
     // got one is settled after the store.
@@ -1576,6 +1718,7 @@ pub fn note_session(
                         || (by == By::Full && in_the_way(r.position, None).is_none()))
                     && statement_holds(
                         t.message(r.position).filter(|m| m.end <= bound),
+                        client,
                         r.position,
                         &r.quote,
                     )
@@ -1592,6 +1735,7 @@ pub fn note_session(
         if let (Some(q), Some(pos)) = (&np.quote, np.position) {
             set.checked.quote = Some(statement_holds(
                 t.message(pos).filter(|m| m.end <= bound),
+                client,
                 pos,
                 q,
             ));
@@ -1722,28 +1866,24 @@ pub fn note_session(
         let msg = msg.as_ref();
         let mut context: Context = (None, None);
         let earlier = r.position <= after;
-        let blocked = if earlier {
+        let completed = earlier && completes(r);
+        let blocked = if earlier && !completed {
             in_the_way(r.position, Some(&r.topic))
         } else {
             None
         };
-        let raced = earlier && by == By::Full && blocked.is_none() && same_digest(r.position);
-        if earlier && by == By::Full && blocked.is_none() && !raced {
+        if earlier && by == By::Full && blocked.is_none() {
             adding.insert(r.position);
         }
         match msg {
-            _ if raced => problems.push(format!(
-                "{at}: message {} was noted from the same digest (stamp {stamp}) by another note, which came first; read session_digest again and note what it does not show yet",
-                r.position
-            )),
             _ if earlier && (by != By::Full || blocked.is_some()) => {
                 problems.push(format!(
                     "{at}: message {} was noted before: the notes of this session reach message {after}, and a note covers the messages after it; its records stay as they are{}",
                     r.position,
                     match blocked {
                         Some(x) if by == By::Full => format!(
-                            " (it has a record, {}: a note adds a record for an earlier message only when it has none)",
-                            x.id
+                            " (it has a record, {}, topic {}: a note adds a record for an earlier message only when it has none; settles is added to a record by its own words under its topic)",
+                            x.id, x.topic
                         ),
                         _ => String::new(),
                     }
@@ -1758,13 +1898,23 @@ pub fn note_session(
                 r.position,
                 t.messages.len()
             )),
-            Some(m) => match quote_problem(m, &r.quote, &mut reasons) {
+            Some(m) => match quote_problem(m, client, &r.quote, &mut reasons) {
                 Ok(c) if later.is_none_or(|x| x.is_some()) => context = c,
                 Ok(_) => {}
                 Err(e) => problems.push(format!("{at}: {e}")),
             },
         }
-        let value = r.value.as_ref().and_then(|v| scalar_text(v).ok());
+        let mut value = r.value.as_ref().and_then(|v| scalar_text(v).ok());
+        if !r.settles.is_empty() {
+            if by == By::Unattended {
+                reasons.push("it closes a deadline and was written unattended".into());
+            }
+            let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
+            match settles_value(cfg, fb.as_ref(), &r.settles) {
+                Ok(v) => value = Some(v),
+                Err(ps) => problems.extend(ps.into_iter().map(|e| format!("{at}: {e}"))),
+            }
+        }
         if let (Some(s), Some(k), Some(v)) = (&r.subject, &r.key, &value) {
             let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
             let why = match fb {
@@ -1805,7 +1955,11 @@ pub fn note_session(
             message_unchecked: None,
             from: from_archive.as_ref().map(|_| "archive".to_string()),
             subject: r.subject.clone(),
-            key: r.key.clone(),
+            key: if r.settles.is_empty() {
+                r.key.clone()
+            } else {
+                Some(SETTLES.to_string())
+            },
             value,
             unit: r.unit.clone(),
             previous: None,
@@ -1886,6 +2040,15 @@ pub fn note_session(
     let mut new_ids = BTreeSet::new();
     let mut not_added = Vec::new();
     for r in records {
+        if let Some(old) = all.iter_mut().find(|x| x.id == r.id)
+            && by == By::Full
+            && !r.settles().is_empty()
+            && (old.key.is_none() || !old.settles().is_empty())
+        {
+            // The same words, with what they settle as named now.
+            (old.key, old.value) = (r.key, r.value);
+            continue;
+        }
         if let Some(old) = before.get(&r.id) {
             not_added.extend(kept_as_is(old, &r));
             continue;
@@ -1934,7 +2097,12 @@ pub fn note_session(
     let mut reader = ContextReader::new(&data, None);
     let mut own_problem = None;
     let archived = if d.reread {
-        let a = archive_source(&data, &entry, &archive, hidden.since.as_deref());
+        // Without what was taken back since the archive took the chat in.
+        let known = match &archive {
+            Ok(Some(a)) => &Ok(Some(a.seen_with(&t))),
+            other => other,
+        };
+        let a = archive_source(&data, &entry, known, hidden.since.as_deref());
         own_problem = match &from_archive {
             // Read from the archive: is the transcript gone, or not readable?
             Some(_) => transcript_source(&entry, None).problem,
@@ -2008,6 +2176,7 @@ pub fn note_session(
     let mut cs = changes(&before, &all, &new_ids, by);
     hide_in_changes(&data, &mut cs, &all);
     let topics = topic_lines(&before, &all, &new_ids, &stated_now);
+    let opened = opened_again(&all, &cs);
     // The earlier messages this note added a record for: a record of this
     // session that it stored now, or that the block it replaces added (the
     // same note sent again). A statement found in another session's record
@@ -2028,8 +2197,25 @@ pub fn note_session(
     };
     let fresh = own_earlier(&|r| new_ids.contains(&r.id));
     let with_own = own_earlier(&|r| new_ids.contains(&r.id) || resent_own(r));
-    let resent = resent_block
-        .is_some_and(|b| to > after || b.adds_earlier.iter().all(|p| with_own.contains(p)));
+    let log: Vec<NoteLog> = logs
+        .iter()
+        .map(|x| NoteLog {
+            area: x.area.clone(),
+            done: europenny_facts::one_line(x.done.trim()),
+            open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
+            files: x
+                .files
+                .iter()
+                .map(|f| europenny_facts::one_line(f.trim()))
+                .collect(),
+        })
+        .collect();
+    // A block that added no record is this note's only with the same lines.
+    let resent = resent_block.is_some_and(|b| {
+        to > after
+            || b.adds_earlier.iter().all(|p| with_own.contains(p))
+                && (!b.adds_earlier.is_empty() || b.log == log)
+    });
     let adds_earlier = if resent { with_own } else { fresh };
     // A record an earlier block added stays that block's when this note does
     // not replace it: listed once, so its log line shows once.
@@ -2067,19 +2253,7 @@ pub fn note_session(
                 proposal_reason: r.proposal_reason.clone(),
             })
             .collect(),
-        log: logs
-            .iter()
-            .map(|x| NoteLog {
-                area: x.area.clone(),
-                done: europenny_facts::one_line(x.done.trim()),
-                open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
-                files: x
-                    .files
-                    .iter()
-                    .map(|f| europenny_facts::one_line(f.trim()))
-                    .collect(),
-            })
-            .collect(),
+        log,
     };
     // One block per note, appended; the same note sent again (its stage
     // failed before the queue moved on, or corrected) replaces its own
@@ -2129,6 +2303,7 @@ pub fn note_session(
             )
         })
         .collect();
+    warnings.extend(opened);
     // A failure names the stage in the answer and in the run log.
     let fail = |done: usize, e: SessionError| -> SessionError {
         let err = stage_err(&stages, done, e);
@@ -2187,7 +2362,7 @@ pub fn note_session(
         // Typed messages beyond the bound: the session keeps an unread
         // part. None (only the assistant's lines, or a line still being
         // written): it is read as far as it was read now.
-        let typed_beyond = t.messages.iter().any(|m| m.end > bound);
+        let typed_beyond = t.messages.iter().any(|m| m.end > bound && !m.taken_back);
         e.state = match (typed_beyond, &from_archive) {
             // A transcript that is there but cannot be read stays
             // unreadable with its reason: the note covered what the archive
@@ -2465,7 +2640,7 @@ pub fn list_decisions_cached(
     // Only what is listed is decided on.
     records.retain(|r| all || matches!(r.state, RecordState::Current | RecordState::Proposed));
     let mut records = records_for_view(data, records, cache);
-    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.all_roots().len());
     let coverage = queue_view(data)?.coverage(roots);
     // `general` first, then the areas in order.
     records.sort_by_key(|r| r.area != GENERAL_AREA);
@@ -2514,7 +2689,7 @@ pub fn decision_summary(data: &Path) -> Result<DecisionSummary, SessionError> {
         return Err(SessionError::DataNotFound(europenny_intake::shown(data)));
     }
     let records = read_records(data)?;
-    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.roots.len());
+    let roots = crate::queue::sessions_config(data).map_or(0, |c| c.all_roots().len());
     let coverage = queue_view(data)?.coverage(roots);
     let mut by: BTreeMap<(bool, String), AreaSummary> = BTreeMap::new();
     for r in &records {
@@ -2582,7 +2757,11 @@ fn record_lines(r: &Record, context: bool) -> Vec<String> {
         r.session.get(..8).unwrap_or(&r.session),
         when.get(..10).unwrap_or(when)
     );
-    if let (Some(k), Some(v)) = (&r.key, &r.value) {
+    let settles = r.settles();
+    if !settles.is_empty() {
+        let all: Vec<String> = settles.iter().map(ToString::to_string).collect();
+        let _ = write!(head, " settles {}", all.join("; "));
+    } else if let (Some(k), Some(v)) = (&r.key, &r.value) {
         let _ = write!(
             head,
             " {}.{k} = {v}{}",

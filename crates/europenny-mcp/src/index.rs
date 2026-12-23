@@ -5,6 +5,7 @@
 //! arguments, applies the unattended profile's limit on index writes and
 //! renders text or JSON. See docs/INDEX.md.
 
+use std::cell::OnceCell;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
@@ -19,7 +20,7 @@ use europenny_intake::{
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::context::{Ctx, INDEX_RUN_LIMIT, ToolProfile};
+use crate::context::{Ctx, Facts, INDEX_RUN_LIMIT, ToolProfile};
 use crate::intake::MAX_DRAFT_CHARS;
 use crate::text::{one_line, short, timing};
 use crate::tools::{Format, ToolDef, format_of, schema, to_json};
@@ -38,10 +39,14 @@ pub(crate) struct IndexView {
     /// compared with its file, and each is `unchecked`.
     pub checker: Option<EntryChecker>,
     /// `index: not read: <reason>`, `index: N entries could not be read`,
-    /// `index: files not compared with their entries: <reason>`.
+    /// `index: files not compared with their entries: <reason>`; and that
+    /// the person's statements could not be read.
     pub notes: Vec<String>,
     /// True when the index itself could not be read.
     pub not_read: bool,
+    /// The sheets this view was compared with.
+    pub facts: Result<Arc<Facts>, String>,
+    coverage: OnceCell<Result<Arc<IndexTodo>, String>>,
 }
 
 impl IndexView {
@@ -49,12 +54,22 @@ impl IndexView {
     pub(crate) fn mark(&self, e: &Entry) -> EntryMark {
         entry_mark(self.checker.as_ref(), &self.index, e)
     }
+
+    /// [`coverage_report`], asked once per call.
+    pub(crate) fn coverage(&self, ctx: &Ctx<'_>) -> Result<&IndexTodo, &str> {
+        let c = self.coverage.get_or_init(|| coverage_report(ctx));
+        c.as_deref().map_err(String::as_str)
+    }
 }
+
+/// The note on decision records that could not be read, on a line of its own.
+pub(crate) const STATEMENTS_NOT_READ: &str = "statements: _europenny/decisions.md could not be read, so a deadline the person said is settled shows as open";
 
 /// Read the index for one call; never fails, says what it could not read.
 pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
     let mut notes = Vec::new();
     let mut not_read = false;
+    let facts = ctx.facts();
     let index = match ctx.index() {
         Ok(i) => i,
         Err(e) => {
@@ -85,8 +100,8 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
         None
     } else {
         let cfg = ctx.settings.intake();
-        let made = match ctx.facts() {
-            Ok(fb) => EntryChecker::with_base(&cfg, &fb),
+        let made = match &facts {
+            Ok(fb) => EntryChecker::with_base(&cfg, fb),
             Err(_) => EntryChecker::new(&cfg),
         };
         match made {
@@ -100,11 +115,22 @@ pub(crate) fn index_view(ctx: &Ctx<'_>) -> IndexView {
             }
         }
     };
+    // An entry whose file has been filed gives way to its sheet, and what is
+    // settled is closed here too.
+    let index = match &facts {
+        Ok(fb) => index.with_filed(fb).with_closed(fb.closed()),
+        Err(_) => index,
+    };
+    if europenny_sessions::settled_deadlines(&ctx.settings.data_dir).is_err() {
+        notes.push(STATEMENTS_NOT_READ.to_string());
+    }
     IndexView {
         index,
         checker,
         notes,
         not_read,
+        facts,
+        coverage: OnceCell::new(),
     }
 }
 
@@ -158,12 +184,17 @@ pub(crate) fn coverage_report(ctx: &Ctx<'_>) -> Result<Arc<IndexTodo>, String> {
 /// looked at. With `area` (a root, as named in the data folder), the
 /// counts of that area only.
 pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView, area: Option<&str>) -> Vec<String> {
-    let mut parts: Vec<String> = view.notes.iter().map(|n| short(n, 160)).collect();
+    let mut parts: Vec<String> = view
+        .notes
+        .iter()
+        .filter(|n| *n != STATEMENTS_NOT_READ)
+        .map(|n| short(n, 160))
+        .collect();
     if view.not_read {
         return parts;
     }
     let in_area = |p: &str| area.is_none_or(|a| p.split('/').next() == Some(a));
-    match coverage_report(ctx) {
+    match view.coverage(ctx) {
         Ok(todo) => {
             let mut t = todo.total;
             if let Some(a) = area {
@@ -198,7 +229,7 @@ pub(crate) fn not_looked_at(ctx: &Ctx<'_>, view: &IndexView, area: Option<&str>)
                 ));
             }
         }
-        Err(e) => parts.push(format!("index coverage unknown: {}", short(&e, 120))),
+        Err(e) => parts.push(format!("index coverage unknown: {}", short(e, 120))),
     }
     parts
 }
@@ -261,8 +292,8 @@ pub(crate) fn index_dues(view: &IndexView, as_of: NaiveDate, within_days: i64) -
 }
 
 /// One line of an entry deadline: `<date> <timing> [<subject>] <what>`, the
-/// action when `full`, and `(indexed: <file>, stale)`.
-pub(crate) fn due_line(d: &MarkedDue, full: bool) -> String {
+/// action when `full`, and `(indexed: <file>, stale; also in <place>)`.
+pub(crate) fn due_line(d: &MarkedDue, also_in: &[String], full: bool) -> String {
     let e = &d.due;
     let mut s = format!(
         "{} {} [{}] {}",
@@ -279,13 +310,14 @@ pub(crate) fn due_line(d: &MarkedDue, full: bool) -> String {
     } else {
         format!(", {}", d.mark.as_str())
     };
-    let _ = write!(s, " (indexed: {}{mark})", e.file);
+    let also = crate::tools::also_text(if full { also_in } else { &[] });
+    let _ = write!(s, " (indexed: {}{mark}{also})", e.file);
     one_line(&s)
 }
 
 /// The index tools' definitions.
 pub(crate) fn definitions() -> Vec<ToolDef> {
-    let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted entry: markdown with YAML frontmatter (see index_guide)."});
+    let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted entry: markdown with YAML frontmatter (see index_guide); for a path that has an entry only what changed, with the entry_revision files shows."});
     vec![
         ToolDef {
             name: "index_guide",
@@ -295,7 +327,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_todo",
-            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first, then unindexed, grouped by folder with size, extension and the current stamp (source_sha256 for a draft; only for files up to 256 KB stored on this machine, for the others take index_stat); a stale folder entry with no stale file below it is listed too; what the walk could not see, and orphan entries whose file is gone (kept and shown as gone, never deleted). Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs from its stamps counts as stale, unread, and no stamps are given: a stamp comes from index_stat, which only a server with the full or unattended profile offers.",
+            description: "What is left to index: how many files of the data folder are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed, per root; then the next files to do, stale first (files with the path shows the old entry to compare with), then unindexed, grouped by folder with size, extension and the current stamp (source_sha256 for a draft; only for files up to 256 KB stored on this machine, for the others take index_stat); a stale folder entry with no stale file below it is listed too; what the walk could not see, and orphan entries whose file is gone (kept and shown as gone, never deleted). Changes only index stamps: an entry whose file was touched but whose content is unchanged gets its size, modified and indexed refreshed, with a run log line. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs from its stamps counts as stale, unread, and no stamps are given: a stamp comes from index_stat, which only a server with the full or unattended profile offers.",
             input_schema: schema(
                 json!({
                     "root": {"type": "string", "maxLength": 256, "description": "Only this top-level folder."},
@@ -318,13 +350,13 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_check",
-            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now, whether an entry would be replaced, and vocabulary notes on the facts.",
+            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now and its entry_revision that of the entry it updates, and vocabulary notes on the facts. When the path has an entry: how much of it is kept, and each value replaced (old -> new), dropped or new; read these lines before writing.",
             input_schema: schema(json!({"draft": draft}), &["draft"]),
             read_only: true,
         },
         ToolDef {
             name: "index_write",
-            description: "Write a checked index entry. Changes files: writes _europenny/index/<path>.md (a folder: <folder>/_folder.md) with sha256, size, modified and indexed added, replacing an older entry of the same path. The described file is only read, never changed. Refused on any error.",
+            description: "Write a checked index entry. Changes files: writes _europenny/index/<path>.md (a folder: <folder>/_folder.md) with sha256, size, modified and indexed added. When the path has an entry, updates it: what the draft does not name stays word for word, a fact with the same key is replaced, and only drop: [{key, why}] removes one; refused when the entry is not the one the draft names by entry_revision (another session wrote to it). The described file is only read, never changed. Refused on any error.",
             input_schema: schema(json!({"draft": draft}), &["draft"]),
             read_only: false,
         },
@@ -628,7 +660,7 @@ mod tests {
         let t = call_tool(&ctx, "index_todo", None);
         assert!(!t.is_error, "{}", t.text);
         assert!(
-            t.text.starts_with("index: 0 of 5 files covered"),
+            t.text.starts_with("index: 0 of 5 files described"),
             "{}",
             t.text
         );
@@ -722,6 +754,72 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&a, &c));
         assert!(c.get("auto/CAR-LEDGER.md").is_some());
         assert!(std::sync::Arc::ptr_eq(&c, &ctx.index().unwrap()));
+    }
+
+    /// `files` with the path gives the old entry to compare with; an update
+    /// may drop a fact with a reason in every writing profile, a whole
+    /// replacement only with the person.
+    #[test]
+    fn an_unattended_run_updates_an_entry_and_never_replaces_it() {
+        let mut e = env();
+        let first = args(serde_json::json!({"draft": draft("index-car-ledger.md")}));
+        assert!(!call_tool(&e.ctx(), "index_write", Some(&first)).is_error);
+        e.settings.profile = ToolProfile::Unattended;
+        let path = args(serde_json::json!({"path": "auto/CAR-LEDGER.md"}));
+        let old = call_tool(&e.ctx(), "files", Some(&path));
+        for shown in [
+            "odometer = 23400 km",
+            "monthly_rate = 512.40 EUR",
+            "2027-03-01 Service due - Book the workshop",
+        ] {
+            assert!(old.text.contains(shown), "{shown}: {}", old.text);
+        }
+        let head = draft("index-car-ledger.md");
+        let head: String = head
+            .lines()
+            .filter(|l| l.starts_with("path:") || l.starts_with("source") || l.starts_with("read"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let revision = |e: &crate::context::testutil::Env| {
+            let old = call_tool(&e.ctx(), "files", Some(&path)).text;
+            let l = old.lines().find(|l| l.starts_with("entry_revision: "));
+            l.unwrap().split(' ').nth(1).unwrap().to_string()
+        };
+        let with = |e: &crate::context::testutil::Env, rest: &str| {
+            let r = revision(e);
+            args(
+                serde_json::json!({"draft": format!("---\n{head}entry_revision: {r}\n{rest}---\n")}),
+            )
+        };
+        let whole = with(
+            &e,
+            "new_document: another car\nkind: note\ntitle: t\nsummary: s\n",
+        );
+        for tool in ["index_check", "index_write"] {
+            let out = call_tool(&e.ctx(), tool, Some(&whole));
+            assert!(
+                out.text.contains("the person's own session"),
+                "{}",
+                out.text
+            );
+        }
+        assert_eq!(e.run.index_written(), 0);
+        let drop = with(&e, "drop: [{key: odometer, why: no longer kept}]\n");
+        let out = call_tool(&e.ctx(), "index_write", Some(&drop));
+        assert!(
+            !out.is_error
+                && out.text.contains("kept 1 fact, 1 deadline\n")
+                && out.text.contains("- no longer kept"),
+            "{}",
+            out.text
+        );
+        e.settings.profile = ToolProfile::Full;
+        let whole = with(
+            &e,
+            "new_document: another car\nkind: note\ntitle: t\nsummary: s\n",
+        );
+        let out = call_tool(&e.ctx(), "index_write", Some(&whole));
+        assert!(!out.is_error, "{}", out.text);
     }
 
     #[test]

@@ -229,6 +229,11 @@ const ORDER: [&str; 33] = [
     "superseded_by",
 ];
 
+/// The `key` of a record that settles deadlines; its `value` holds one
+/// [`europenny_facts::DeadlineRef::stored`] per line. No field of its own: a program
+/// that does not know it reads the file as before.
+pub(crate) const SETTLES: &str = "settles";
+
 /// The id of a record: `d-` and ten hex digits over session, position and
 /// topic, so the same statement read again keeps its id.
 pub fn record_id(session: &str, position: usize, topic: &str) -> String {
@@ -280,6 +285,17 @@ impl Record {
             String::new()
         };
         [c(&self.before), c(&self.after), c(&self.words), asked].join("\n")
+    }
+
+    /// The deadlines the person's words settle; empty for any other record.
+    pub fn settles(&self) -> Vec<europenny_facts::DeadlineRef> {
+        if self.key.as_deref() != Some(SETTLES) || self.subject.is_some() {
+            return Vec::new();
+        }
+        let lines = self.value.as_deref().unwrap_or_default().lines();
+        lines
+            .filter_map(europenny_facts::DeadlineRef::parse)
+            .collect()
     }
 
     /// True when the quote is short enough that what it answers counts.

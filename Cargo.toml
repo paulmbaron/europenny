@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/europenny-facts", "crates/europenny-bank", "crates/europenny-intake", "crates/europenny-sessions", "crates/europenny-mcp", "crates/europenny-cli"]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 # File::try_lock and TryLockError (crates/europenny-intake/src/lock.rs) and
 # the locked rusqlite and uuid need 1.89.

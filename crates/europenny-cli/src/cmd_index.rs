@@ -115,6 +115,8 @@ enum Cmd {
         path: String,
     },
     /// Check an entry draft; writes nothing (exit 0 clean, 1 warnings, 2 not writable).
+    /// For a path that has an entry the draft names the entry_revision that
+    /// `index files --path` shows.
     Check {
         #[command(flatten)]
         common: Common,
@@ -122,7 +124,8 @@ enum Cmd {
         draft: String,
     },
     /// Write an entry draft with sha256, size and indexed added (exit 0 written,
-    /// 1 written with warnings to put to the person, 2 refused).
+    /// 1 written with warnings to put to the person, 2 refused). Refused when the
+    /// entry changed since the entry_revision the draft names.
     Write {
         #[command(flatten)]
         common: Common,
@@ -147,7 +150,8 @@ fn intake_cfg(c: &Common) -> Result<IntakeConfig> {
     let facts = facts.with_aliases_of(&c.data);
     Ok(IntakeConfig::new(&c.data)
         .with_inbox_dir(&names.inbox)
-        .with_facts(facts))
+        .with_facts(facts)
+        .with_person_present(!europenny_sessions::in_reading_run()))
 }
 
 /// Run the MCP `files` tool, so the CLI and the server give the same text

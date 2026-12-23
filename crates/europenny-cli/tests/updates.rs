@@ -25,6 +25,11 @@ fn run(args: &[&str], stdin: &str, reading_run: bool) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_europenny"));
     c.args(args)
         .env_remove("EUROPENNY_SESSION_RUN")
+        // Never the chats of whoever runs the tests.
+        .env(
+            "CODEX_HOME",
+            std::env::temp_dir().join("europenny-no-codex"),
+        )
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -599,13 +604,13 @@ fn the_first_message_tells_no_copy_that_is_off() {
 fn a_bank_store_and_a_profile_of_a_newer_version() {
     let w = World::used();
     newer_store(&w);
-    refuses(&w, &["bank", "findings"], "", "99");
+    refuses(&w, &["bank", "findings"], "", "version 99");
     let bank = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/bank");
     let csv = bank.join("musterbank-west-2025-10-to-2026-08.csv");
     let profile = std::fs::read_to_string(bank.join("profiles/musterbank-west.toml")).unwrap();
     w.write("_europenny/profiles/west.toml", &profile);
     let import = ["bank", "import", csv.to_str().unwrap(), "--profile", "west"];
-    refuses(&w, &import, "", "99");
+    refuses(&w, &import, "", "version 99");
     w.write(
         "_europenny/profiles/west.toml",
         &format!("later = 1\n{profile}"),

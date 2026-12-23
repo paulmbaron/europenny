@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
-    ToolAnnotations,
+    InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
+    ServerCapabilities, ServerConfig, Tool, ToolAnnotations,
 };
-use rmcp::service::RequestContext;
+use rmcp::service::{NotificationContext, RequestContext};
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::Value;
 
-use crate::context::{BankCache, Ctx, ServerRun, Settings};
+use crate::context::{BankCache, Ctx, ServerRun, Settings, ToolProfile};
 use crate::error::McpError;
 use crate::tools::{
     INSTRUCTIONS, ToolDef, ToolOutput, call_tool, listed_tool_definitions, tool_definitions,
@@ -28,6 +28,14 @@ pub struct EuropennyServer {
     settings: Arc<Settings>,
     cache: Arc<BankCache>,
     run: Arc<ServerRun>,
+    /// Called once a client without europenny's hooks is connected.
+    connected: fn(&Settings),
+}
+
+/// True for the client whose hooks sweep and tell the brief. A decision on
+/// the name the client gives.
+fn has_hooks(client: &str) -> bool {
+    client.starts_with("claude-code")
 }
 
 impl EuropennyServer {
@@ -37,7 +45,15 @@ impl EuropennyServer {
             settings: Arc::new(settings),
             cache: Arc::new(BankCache::new()),
             run: Arc::new(ServerRun::new()),
+            connected: |_| {},
         }
+    }
+
+    /// `f` runs, on the server's own thread, once a client without
+    /// europenny's hooks is connected: it returns at once.
+    pub fn on_connected(mut self, f: fn(&Settings)) -> Self {
+        self.connected = f;
+        self
     }
 
     /// All tools in rmcp's model, with read-only, destructive and
@@ -71,6 +87,23 @@ impl EuropennyServer {
             run: &self.run,
         };
         call_tool(&ctx, name, args)
+    }
+}
+
+impl EuropennyServer {
+    /// The start brief the last sweep stored (at most
+    /// [`crate::brief::BRIEF_CHARS`]), for a client without europenny's start
+    /// hook, in the full profile.
+    fn start_brief(&self, client: &str) -> Option<String> {
+        if self.settings.profile != ToolProfile::Full
+            || has_hooks(client)
+            || europenny_sessions::in_reading_run()
+        {
+            return None;
+        }
+        let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
+        let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+        Some(crate::brief::stored_brief_text(&b, &now, None))
     }
 }
 
@@ -120,6 +153,28 @@ impl ServerHandler for EuropennyServer {
             .with_instructions(INSTRUCTIONS)
     }
 
+    /// The answer to a client that connects; one that has no start hook gets
+    /// the start brief in it.
+    async fn initialize(
+        &self,
+        request: InitializeRequestParams,
+        context: RequestContext<RoleServer>,
+    ) -> Result<InitializeResult, ErrorData> {
+        context.peer.set_peer_info(request.clone());
+        let mut info = self.negotiate_initialize(&request)?;
+        if let Some(b) = self.start_brief(&request.client_info.name) {
+            info.instructions = Some(format!("{INSTRUCTIONS}\n\n{b}"));
+        }
+        Ok(info)
+    }
+
+    async fn on_initialized(&self, context: NotificationContext<RoleServer>) {
+        let named = context.peer.peer_info();
+        if named.is_some_and(|p| !has_hooks(&p.client_info.name)) {
+            (self.connected)(&self.settings);
+        }
+    }
+
     async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
@@ -152,13 +207,15 @@ impl ServerHandler for EuropennyServer {
 /// Serve MCP over stdin and stdout until the client closes the connection.
 /// Only protocol messages go to stdout. A missing data folder does not stop
 /// the server: every tool reports it, so the session can tell the person.
-pub fn serve_stdio(settings: Settings) -> Result<(), McpError> {
+/// `connected`: see [`EuropennyServer::on_connected`].
+pub fn serve_stdio(settings: Settings, connected: fn(&Settings)) -> Result<(), McpError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(McpError::Runtime)?;
     runtime.block_on(async move {
         let service = EuropennyServer::new(settings)
+            .on_connected(connected)
             .serve(rmcp::transport::stdio())
             .await
             .map_err(|e| McpError::Session(e.to_string()))?;
@@ -187,8 +244,8 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        // 35 and the 6 bank tools offered (5 are held back).
-        assert_eq!(tools.len(), 41);
+        // 36 and the 6 bank tools offered (5 are held back).
+        assert_eq!(tools.len(), 42);
         let ack = tools.iter().find(|t| t.name == "finding_state").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -210,26 +267,26 @@ mod tests {
             digest.annotations.as_ref().unwrap().destructive_hint,
             Some(false)
         );
-        // Read-only servers list 25 (21 and 4 reading bank tools):
+        // Read-only servers list 26 (22 and 4 reading bank tools):
         // the writing tools are hidden; index_todo is listed in its
         // report-only form, as read-only.
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            41
+            42
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();
-        assert_eq!(listed.len(), 25);
+        assert_eq!(listed.len(), 26);
         assert!(
             listed
                 .iter()
                 .all(|t| t.annotations.as_ref().unwrap().read_only_hint == Some(true))
         );
-        // Unattended servers list the 35 of the unattended run (30 and 5
+        // Unattended servers list the 36 of the unattended run (31 and 5
         // bank tools).
         settings.profile = crate::context::ToolProfile::Unattended;
-        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 35);
+        assert_eq!(EuropennyServer::new(settings).listed_tools().len(), 36);
         // The held-back tools keep their annotations for when they are
         // offered.
         let tools = to_tools(crate::tools::every_definition());
