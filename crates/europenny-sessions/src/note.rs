@@ -60,7 +60,8 @@ pub const MAX_ITEMS: usize = 20;
 pub const MAX_TEXT_CHARS: usize = 300;
 /// The longest quote.
 pub const MAX_QUOTE_CHARS: usize = 500;
-/// The longest reference in `settles`: a path, a date and the words.
+/// The longest reference in `settles`: a path, a date, the words, subject
+/// and action.
 const MAX_SETTLES_CHARS: usize = 1_000;
 pub(crate) const NOTES_DIR: &str = "notes";
 pub(crate) const LOGS_DIR: &str = "logs";
@@ -546,7 +547,7 @@ fn settles_value(
     let (mut named, mut problems) = (Vec::new(), Vec::new());
     for g in given {
         match europenny_facts::named_deadline(&open, g) {
-            Ok(d) => named.push(d.to_string()),
+            Ok(d) => named.push(d.stored()),
             Err(e) => problems.push(e),
         }
     }
@@ -571,7 +572,7 @@ fn opened_again(all: &[Record], cs: &[Change]) -> Vec<String> {
     cs.iter()
         .filter_map(gone)
         .flat_map(|r| r.settles().into_iter().map(move |d| (d, &r.id)))
-        .filter(|(d, _)| !still.contains(d))
+        .filter(|(d, _)| !still.iter().any(|s| s.is_one_with(d)))
         .map(|(d, id)| {
             format!("open again: {d} (settled by {id}, now superseded); if it is still settled, send the note again with it in settles")
         })

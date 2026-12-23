@@ -104,7 +104,9 @@ fn deadlines(e: &Env) -> String {
 
 /// The open and the closed lines that name `place`.
 fn state(text: &str, place: &str) -> (usize, usize) {
-    let has = |l: &&str| l.contains(place) && !l.starts_with("scope: ");
+    let has = |l: &&str| {
+        l.contains(place) && !l.starts_with("scope: ") && !l.starts_with("no longer closed: ")
+    };
     let (closed, open): (Vec<&str>, Vec<&str>) = text
         .lines()
         .filter(has)
@@ -135,7 +137,7 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     // The ledger's line fits all three: it stays, its named one is closed.
     assert_eq!(state(&text, "gesundheit/ledger.md"), (1, 1), "{text}");
     assert!(
-        text.contains("closed: bill-1 | 2026-12-01 | Invoice due - the person: \"the card is settled, practice settled\" (2026-12-10, chat chat-1, d-"),
+        text.contains("closed: bill-1 | 2026-12-01 | Invoice due | subject: praxis | action: none - the person: \"the card is settled, practice settled\" (2026-12-10, chat chat-1, d-"),
         "{text}"
     );
     // A search marks them, on the sheet and in the index.
@@ -172,7 +174,9 @@ fn what_the_person_says_is_paid_is_closed_in_every_answer() {
     assert!(!std::fs::read_to_string(paper).unwrap().contains("done"));
     let list = call(&e, "decisions", json!({"area": "gesundheit"})).unwrap();
     assert!(
-        list.contains("settles bill-1 | 2026-12-01 | Invoice due; bill-2"),
+        list.contains(
+            "settles bill-1 | 2026-12-01 | Invoice due | subject: praxis | action: none; bill-2"
+        ),
         "{list}"
     );
     // A later statement takes it back: what it does not name is open again.
@@ -290,7 +294,7 @@ fn a_reference_that_fits_nothing_or_two_refuses_the_note() {
             &e,
             "bill-1",
             "invoice",
-            "x: RE-10001",
+            &format!("invoice_number: RE-10001, iban: {IBAN}"),
             "81.00",
             &due(&format!("\"{what}\"")),
         );
@@ -421,4 +425,71 @@ fn a_booking_that_fits_is_a_hint_and_closes_nothing() {
     .unwrap();
     let text = deadlines(&e);
     assert!(!text.contains("possible payment"), "{text}");
+}
+
+/// The ledger `gesundheit/praxis.md` with `rows`, beside the three invoices.
+fn index_ledger(e: &Env, sha256: &str, rows: &str) {
+    let data = &e.settings.data_dir;
+    std::fs::write(data.join("gesundheit/praxis.md"), "praxis\n").unwrap();
+    std::fs::write(
+        data.join("_europenny/index/gesundheit/praxis.md.md"),
+        format!("---\npath: gesundheit/praxis.md\nkind: ledger\ntitle: Bills\nsummary: Open bills.\nsubjects: [dentist, insurance]\nsha256: {sha256}\ndeadlines:\n{rows}---\n"),
+    )
+    .unwrap();
+}
+
+fn row(subject: &str, more: &str) -> String {
+    format!("  - {{date: {DUE}, what: Invoice due, subject: {subject}{more}}}\n")
+}
+
+/// One ledger, one day, the same words, two payees: "the dentist is paid"
+/// must leave the insurance open.
+#[test]
+fn two_rows_of_one_ledger_that_differ_in_subject_are_two_deadlines() {
+    let e = practice();
+    let rows = row("dentist", "") + &row("insurance", "");
+    index_ledger(&e, &"a".repeat(64), &rows);
+    let ledger = format!("gesundheit/praxis.md | {DUE} | Invoice due");
+    let quote = "the invoice of the dentist is paid";
+    let err = say(&e, "chat-1", "10", quote, json!([ledger])).unwrap_err();
+    for part in ["more than one", "subject: dentist", "subject: insurance"] {
+        assert!(err.contains(part), "{part}: {err}");
+    }
+    let dentist = json!([format!("{ledger} | subject: dentist")]);
+    say(&e, "chat-1", "10", quote, dentist).unwrap();
+    let text = deadlines(&e);
+    assert_eq!(state(&text, "praxis.md"), (1, 1), "{text}");
+    let closed = text.lines().find(|l| l.starts_with("closed: ")).unwrap();
+    assert!(closed.contains("subject: dentist"), "{text}");
+    // The ledger is edited all the time; its rows keep what was said.
+    let more = rows + &row("dentist", ", action: Object");
+    index_ledger(&e, &"b".repeat(64), &more);
+    let text = deadlines(&e);
+    assert_eq!(state(&text, "praxis.md"), (2, 1), "{text}");
+    // Its row is gone, the other of the dentist is not taken for it; the
+    // answer says that the statement closes nothing by now.
+    let left = row("insurance", "") + &row("dentist", ", action: Object");
+    index_ledger(&e, &"c".repeat(64), &left);
+    let text = deadlines(&e);
+    assert_eq!(state(&text, "praxis.md"), (2, 0), "{text}");
+    let gone =
+        format!("no longer closed: {ledger} | subject: dentist | action: none - the person: ");
+    assert!(text.contains(&gone), "{text}");
+    let text = call(&e, "deadlines", json!({})).unwrap();
+    let line = "closed by the person's words: 0, no longer closed: 1";
+    assert!(text.contains(line), "{text}");
+}
+
+/// The sheet of an invoice that holds another invoice now is open again.
+#[test]
+fn another_invoice_on_the_same_sheet_is_open() {
+    let e = practice();
+    let quote = "the first of the bills is paid";
+    say(&e, "chat-1", "10", quote, json!(["bill-1"])).unwrap();
+    assert_eq!(state(&deadlines(&e), "bill-1"), (0, 1));
+    let refs = "invoice_number: RE-20001";
+    sheet(&e, "bill-1", "invoice", refs, "81.00", &due("Invoice due"));
+    let text = deadlines(&e);
+    assert_eq!(state(&text, "bill-1"), (1, 0), "{text}");
+    assert!(text.contains("no longer closed: bill-1 | "), "{text}");
 }
