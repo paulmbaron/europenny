@@ -1047,10 +1047,10 @@ pub struct Transcript {
     /// before the one it starts at.
     #[serde(skip)]
     pub prior: Vec<(usize, Option<String>)>,
-    /// How many user messages the person took back lie before the part read
-    /// ([`read_tail`]).
+    /// The person took turns back. Which ones only a read from the start of
+    /// the file tells ([`read_tail`]).
     #[serde(skip)]
-    pub(crate) taken_back_before: usize,
+    pub(crate) set_back: bool,
     /// What was touched before the first typed message read: in a read that
     /// starts in the middle ([`read_tail`]) the turn of a message before it.
     #[serde(skip)]
@@ -1083,7 +1083,7 @@ impl Transcript {
             stats_before: None,
             sources: BTreeMap::new(),
             prior: Vec::new(),
-            taken_back_before: 0,
+            set_back: false,
             before_first: Touched::default(),
             agents_unread: 0,
             agents_read: false,
@@ -2253,7 +2253,7 @@ impl Builder {
             stats_before: None,
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
-            taken_back_before: self.codex.taken_back_before,
+            set_back: self.codex.set_back,
             before_first,
             agents_unread: 0,
             agents_read: false,

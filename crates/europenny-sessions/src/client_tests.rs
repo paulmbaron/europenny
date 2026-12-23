@@ -884,3 +884,157 @@ fn a_set_back_opens_nothing_before_the_boundary() {
     let d = w.digest(THREAD).unwrap().render_text();
     assert!(d.contains(PRICE) && !d.contains("mast"), "{d}");
 }
+
+/// The words recent work shows, sorted.
+fn worked_on(w: &World, bytes: u64) -> Vec<String> {
+    let cache = &mut ChatCache::default();
+    let archive = archived_chats(&w.data).unwrap();
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let c = crate::recent::chat_work_within(&w.data, cache, archive, bytes, until).unwrap();
+    let mut t: Vec<String> = c.turns.into_iter().map(|m| m.text).collect();
+    t.retain(|t| !t.is_empty());
+    t.sort();
+    t
+}
+
+/// Codex takes back turns, not messages: what was typed while it worked
+/// goes with the message that started the turn.
+#[test]
+fn a_turn_of_two_messages_is_taken_back_whole() {
+    use crate::transcript::codex_tests::started;
+    let at = |m: u32| format!("2026-12-20T10:{m:02}:00.000Z");
+    let w = World::found();
+    let mut lines = vec![
+        head(&at(0), THREAD, json!({})),
+        started(&at(1), json!({})),
+        user(&at(1), THREAD, BOAT),
+        started(&at(3), json!({})),
+        user(&at(3), THREAD, CAR),
+        agent(&at(4), THREAD, "Looking for a buyer."),
+    ];
+    // The second message arrives after a sweep, in the middle of the turn.
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    lines.push(user(&at(5), THREAD, ANCHOR));
+    lines.push(back(&at(10), 1));
+    let p = w.put(THREAD, &lines);
+    assert_eq!(worked_on(&w, u64::MAX), [BOAT]);
+    // Too long to be read whole: nothing is shown that may be taken back.
+    assert!(worked_on(&w, 700).is_empty());
+    w.sweep(LATER);
+    assert_eq!(searched(&w), [BOAT]);
+    assert_eq!(worked_on(&w, u64::MAX), [BOAT]);
+    let t = live(&w);
+    assert_eq!((t.stats.taken_back, t.messages.len()), (2, 3));
+    std::fs::remove_file(p).unwrap();
+    w.sweep(LATER);
+    std::fs::create_dir_all(w.data.join("auto")).unwrap();
+    let d = w.digest(THREAD).unwrap();
+    for (n, q) in [(2, CAR), (3, ANCHOR)] {
+        assert!(w.note(&d.stamp, n, q, false).is_err());
+    }
+}
+
+/// A second set back goes on from what the first one left.
+#[test]
+fn recent_work_follows_a_second_set_back_before_a_sweep() {
+    let at = |m: u32| format!("2026-12-20T10:{m:02}:00.000Z");
+    let w = World::found();
+    let mut lines = vec![
+        head(&at(0), THREAD, json!({})),
+        user(&at(1), THREAD, BOAT),
+        user(&at(2), THREAD, CAR),
+        user(&at(3), THREAD, ANCHOR),
+        back(&at(4), 1),
+    ];
+    w.put(THREAD, &lines[..4]);
+    w.sweep(LATER);
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(worked_on(&w, u64::MAX), [CAR, BOAT]);
+    lines.push(back(&at(5), 1));
+    w.put(THREAD, &lines);
+    assert_eq!(worked_on(&w, u64::MAX), [BOAT]);
+    w.sweep(LATER);
+    assert_eq!(searched(&w), [BOAT]);
+}
+
+/// What counts as a turn, as Codex counts when it reads a thread again.
+#[test]
+fn turns_are_counted_as_codex_counts_them() {
+    use crate::transcript::codex_tests::{row, started};
+    let t = "2026-12-20T10:00:00.000Z";
+    let start = || started(t, json!({}));
+    let automation = || {
+        started(
+            t,
+            json!({"turn_attribution": {"turn_trigger": "automation"}}),
+        )
+    };
+    let say = |q: &str| user(t, THREAD, q);
+    let line = |kind: &str| row(t, kind, json!({}));
+    let old = |q: &str| {
+        row(
+            t,
+            "event_msg",
+            json!({"type": "user_message", "message": q}),
+        )
+    };
+    let cases = [
+        // A turn without a message is none.
+        (vec![start(), say("a"), start(), say("b"), start()], "a"),
+        // Nor is a compaction, in a turn of its own or not.
+        (
+            vec![
+                start(),
+                say("a"),
+                start(),
+                say("b"),
+                start(),
+                line("compacted"),
+            ],
+            "a",
+        ),
+        // An automation's turn is one, however many messages it has.
+        (
+            vec![
+                start(),
+                say("a"),
+                start(),
+                say("b"),
+                automation(),
+                say("x"),
+                say("y"),
+                back(t, 1),
+            ],
+            "a",
+        ),
+        // So is one that another agent's message started.
+        (
+            vec![
+                start(),
+                say("a"),
+                start(),
+                line("inter_agent_communication"),
+            ],
+            "a",
+        ),
+        // Without turn starts every message is one.
+        (vec![old("a"), old("b")], "a"),
+        // The turn being read ends where it is set back; what follows it
+        // without a start is one turn.
+        (
+            vec![start(), say("a"), say("b"), back(t, 1), say("c"), say("d")],
+            "",
+        ),
+    ];
+    let w = World::new();
+    for (i, (mut lines, left)) in cases.into_iter().enumerate() {
+        lines.insert(0, head(t, THREAD, json!({})));
+        lines.push(back(t, 1));
+        let p = w.put(THREAD, &lines);
+        let r = read_transcript_file(&p, u64::MAX, Some(THREAD)).unwrap();
+        let words: Vec<String> = r.messages.iter().map(TypedMessage::own_text).collect();
+        assert_eq!(words.concat(), left, "case {i}");
+    }
+}
