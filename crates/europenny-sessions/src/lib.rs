@@ -19,6 +19,7 @@
 
 mod agents;
 mod archive;
+mod background;
 mod client;
 mod closing;
 mod commands;
@@ -50,6 +51,11 @@ pub use archive::{
     ForgottenWith, FromArchive, RAW_DIR, RAW_FOLDER, SWEEP_ARCHIVE_BYTES, Stretch, Sums,
     archive_order, archive_path, archived_chats, archived_chats_cached, forget, holds_typed,
     lost_beyond, parse_archive, plan_append, read_archive,
+};
+pub use background::{
+    BACKGROUND_ITEM, Claim, EVERY_DAYS, LastRun, MAX_EVERY_DAYS, NotDue, RUN_SCRIPT, RunResult,
+    STATE_ENV, Switch, chat_started, claim, due, every, last_report, read_switch, session_variable,
+    start_failed, started_by_program, state_folder, switch_off, switch_on, waiting_for_run,
 };
 pub use client::{
     CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,
@@ -141,6 +147,8 @@ pub use update::{UPDATE_REMINDED_PREFIX, UPDATE_TOLD_PREFIX, newer_plugin, tell_
 mod acceptance;
 #[cfg(test)]
 mod archive_tests;
+#[cfg(test)]
+mod background_tests;
 #[cfg(test)]
 mod boundary_tests;
 #[cfg(test)]

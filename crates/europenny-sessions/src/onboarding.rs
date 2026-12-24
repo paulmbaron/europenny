@@ -41,6 +41,9 @@ pub struct Outside {
     pub claude: Option<PathBuf>,
     /// The folders of the clients without hooks.
     pub homes: ClientHomes,
+    /// The person's own state folder on this computer
+    /// ([`crate::state_folder`]).
+    pub state: Option<PathBuf>,
 }
 
 impl Outside {
@@ -53,6 +56,7 @@ impl Outside {
         Outside {
             claude: set("CLAUDE_CONFIG_DIR").or_else(|| home.map(|h| h.join(".claude"))),
             homes: ClientHomes::from_env(&var),
+            state: crate::background::state_folder(&var),
         }
     }
 }
@@ -408,65 +412,9 @@ fn chats(
     })
 }
 
-/// Whether the nightly run's folder is there, and its newest report's day.
-fn nightly(data: &Path) -> Check {
-    const ITEM: &str = "nightly run";
-    let dir = data.join("_europenny").join(NIGHTLY_DIR);
-    let at = format!("_europenny/{NIGHTLY_DIR}");
-    match folder(&dir) {
-        Err(why) => return Check::new(ITEM, Standing::NotKnown, why),
-        Ok(false) => {
-            return Check::new(ITEM, Standing::Missing, format!("{at} is not set up"));
-        }
-        Ok(true) => {}
-    }
-    let script = |n: &str| dir.join(n).try_exists();
-    match (script("run.ps1"), script("run.sh")) {
-        (Ok(true), _) | (_, Ok(true)) => {}
-        (Ok(false), Ok(false)) => {
-            return Check::new(
-                ITEM,
-                Standing::Missing,
-                format!("{at} holds no run.ps1 or run.sh"),
-            );
-        }
-        (Err(e), _) | (_, Err(e)) => {
-            return Check::new(
-                ITEM,
-                Standing::NotKnown,
-                format!("{at} cannot be read ({e})"),
-            );
-        }
-    }
-    let report = match std::fs::read_dir(dir.join(REPORTS_DIR)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "no report yet".to_string(),
-        Err(e) => format!("its reports cannot be read ({e})"),
-        Ok(list) => list
-            .filter_map(Result::ok)
-            .filter(|e| {
-                Path::new(&e.file_name())
-                    .extension()
-                    .is_some_and(|x| x != "log" && x != "tmp")
-            })
-            .filter_map(|e| e.metadata().ok().filter(|m| m.is_file())?.modified().ok())
-            .max()
-            .map_or("no report yet".to_string(), |t| {
-                format!(
-                    "newest report {}",
-                    DateTime::<chrono::Local>::from(t).format("%Y-%m-%d")
-                )
-            }),
-    };
-    Check::new(
-        ITEM,
-        Standing::Done,
-        format!("{at} is set up; {report}; whether the computer starts it is not looked at"),
-    )
-}
-
 /// How far the set-up of the data folder is, but for the record itself: one
 /// line each for the past chats of each client, the pointers, Codex's
-/// settings and the nightly run. Changes nothing.
+/// settings and the catching up in the background. Changes nothing.
 pub fn setup_checks(data_dir: &Path, outside: &Outside, now: &str) -> Vec<Check> {
     let mut out = Vec::new();
     match sessions_config(data_dir) {
@@ -514,7 +462,11 @@ pub fn setup_checks(data_dir: &Path, outside: &Outside, now: &str) -> Vec<Check>
         (_, Err(why)) => out.push(Check::new("Codex connected", Standing::NotKnown, why)),
         _ => {}
     }
-    out.push(nightly(data_dir));
+    out.push(crate::background::background_check(
+        data_dir,
+        outside.state.as_deref(),
+        now,
+    ));
     out
 }
 

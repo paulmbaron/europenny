@@ -75,6 +75,7 @@ impl World {
         Outside {
             claude: Some(self.claude.clone()),
             homes: ClientHomes::none().with(Client::Codex, &self.codex),
+            state: Some(self.tmp.path().join("state")),
         }
     }
 
@@ -433,30 +434,6 @@ fn codex_settings_are_read_for_one_entry() {
 }
 
 #[test]
-fn the_nightly_run_is_told_with_its_newest_report() {
-    let w = World::new();
-    let dir = w.data.join("_europenny/nightly");
-    let c = || w.check("nightly run");
-    assert_eq!(c().state, Standing::Missing);
-    std::fs::create_dir_all(dir.join("reports")).unwrap();
-    assert_eq!(c().state, Standing::Missing);
-    std::fs::write(dir.join("run.sh"), "x").unwrap();
-    assert!(c().state == Standing::Done && c().text.contains("no report yet"));
-    for (n, t) in [
-        ("a.json", "2026-12-18T12:00:00Z"),
-        ("b.json", "2026-12-17T12:00:00Z"),
-        ("c.log", "2026-12-19T12:00:00Z"),
-    ] {
-        std::fs::write(dir.join("reports").join(n), "x").unwrap();
-        set_time(&dir.join("reports").join(n), t);
-    }
-    assert!(c().text.contains("newest report 2026-12-18"), "{:?}", c());
-    std::fs::remove_dir_all(&dir).unwrap();
-    std::fs::write(&dir, "x").unwrap();
-    assert_eq!(c().state, Standing::Missing);
-}
-
-#[test]
 fn the_clients_folders_come_from_the_variables_given() {
     let home_var = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
     let o = Outside::from_env(|k| (k == home_var).then(|| "/none/h".into()));
@@ -492,6 +469,6 @@ fn only_a_chat_never_noted_moves_back() {
     }
     assert!(move_back(&mut e, since));
     assert!(!move_back(&mut e, since) && !move_back(&mut e, LEARNED));
-    let check = Check::new("nightly run", Standing::NotKnown, "a\nb");
-    assert_eq!(check.render(), "nightly run: not known: a / b");
+    let check = Check::new("background", Standing::NotKnown, "a\nb");
+    assert_eq!(check.render(), "background: not known: a / b");
 }
