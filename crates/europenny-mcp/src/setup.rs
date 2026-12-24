@@ -377,6 +377,41 @@ mod tests {
         }
     }
 
+    /// The guide sends the person to a new chat right after the first notes.
+    #[test]
+    fn the_next_chat_knows_what_was_just_noted() {
+        let w = World::new();
+        w.chats();
+        w.call(ToolProfile::Full, json!({"past_days": 30}));
+        let stored = || crate::brief::read_stored_brief(&w.data).unwrap().facts;
+        assert!(stored().is_empty());
+        let mut s = Settings::new(&w.data);
+        s.outside.homes = ClientHomes::none();
+        let server = EuropennyServer::new(s);
+        let call = |name: &str, args: Value| {
+            let out = server.call_now(name, args.as_object());
+            assert!(!out.is_error, "{}", out.text);
+            out.text
+        };
+        let d = call("session_digest", json!({"session": "s-old"}));
+        let stamp = d
+            .split_once("stamp: ")
+            .unwrap()
+            .1
+            .split(' ')
+            .next()
+            .unwrap();
+        call(
+            "session_note",
+            json!({"session": "s-old", "stamp": stamp, "resolutions": [{
+                "area": "general", "kind": "decision", "topic": "lamp",
+                "text": "The lamp stays green.", "quote": "The lamp stays green.",
+                "position": 1}]}),
+        );
+        assert_eq!(stored().decisions, 1);
+        assert_eq!(stored().unread_chats, 1);
+    }
+
     #[test]
     fn only_with_the_person() {
         let w = World::new();

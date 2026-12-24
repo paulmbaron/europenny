@@ -117,6 +117,9 @@ impl EuropennyServer {
             run: &self.run,
         };
         let mut out = call_tool(&ctx, name, args);
+        if !out.is_error && changes_brief(name) {
+            crate::brief::refresh_brief(&ctx);
+        }
         if let (Some(note), false) = (missing, out.is_error) {
             out.text = crate::fresh::say(out.text, &note);
         }
@@ -139,6 +142,12 @@ impl EuropennyServer {
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
         Some(crate::brief::stored_brief_text(&b, &now, None))
     }
+}
+
+/// True for a call after which the stored start brief no longer says what is
+/// held: the next chat may start before a sweep runs. A pure decision.
+fn changes_brief(name: &str) -> bool {
+    matches!(name, "session_note" | "project_set" | "sheet_write")
 }
 
 fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {

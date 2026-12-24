@@ -552,6 +552,15 @@ pub fn store_brief(data_dir: &std::path::Path, f: &BriefFacts, built: &str) -> R
     Ok(())
 }
 
+/// Store the brief again after a call that recorded something. Without it a
+/// chat opened right after the first notes is told that nothing is recorded.
+/// A failure leaves the stored brief as it was; the next sweep makes it anew.
+pub(crate) fn refresh_brief(ctx: &Ctx<'_>) {
+    if let Ok(f) = brief_facts(ctx) {
+        let _ = store_brief(&ctx.settings.data_dir, &f, &ctx.now);
+    }
+}
+
 /// The stored brief of `data_dir`, or `None` when there is none or the
 /// file is not one ([`parse_stored_brief`]): a link, a folder or a file
 /// larger than [`STORED_BRIEF_BYTES`] is not read. One small file, no
