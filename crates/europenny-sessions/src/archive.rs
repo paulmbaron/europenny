@@ -1452,7 +1452,7 @@ pub(crate) fn archive_one(
 /// Read the transcript of `e` for the archive, without the lock (or take the
 /// read the sweep's queue step made already: `pre`). `None` when it is not
 /// due, not there or not on this computer, or a newer version took it in.
-fn look(
+pub(crate) fn look(
     data: &Path,
     e: &QueueEntry,
     pre: Option<PreRead>,
@@ -1597,6 +1597,43 @@ fn count(a: &mut ArchiveSweep, id: &str, out: Result<Option<(ArchiveStep, u64)>,
     }
 }
 
+/// Put what was read into the archive, the lock taken anew after `hold`: at
+/// least one chat goes in each time, however long the queue takes to read.
+/// When the lock or the queue is not to be had, how many chats are left, and
+/// why.
+pub(crate) fn put_in(
+    data: &Path,
+    batch: Vec<PreRead>,
+    now: &str,
+    hold: std::time::Duration,
+    a: &mut ArchiveSweep,
+) -> Result<(), (usize, SessionError)> {
+    let mut batch = batch.into_iter();
+    while let Some(first) = batch.next() {
+        let left = batch.len() + 1;
+        let lock = JournalLock::acquire(data).map_err(|e| (left, e.into()))?;
+        let mut q = read_queue(data).map_err(|e| (left, e))?;
+        let held = std::time::Instant::now();
+        let mut changed = false;
+        let mut next = Some(first);
+        while let Some(p) = next {
+            let id = p.entry.session_id.clone();
+            let out = put(&lock, &mut q, p, now, &mut changed);
+            count(a, &id, out);
+            next = (held.elapsed() < hold).then(|| batch.next()).flatten();
+        }
+        if changed {
+            store_queue(&lock, &q).map_err(|e| (batch.len(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Why the rest of the chats is left for the next sweep.
+fn waits(e: &SessionError) -> String {
+    format!("the copy of the chats goes on with the next sweep: {e}")
+}
+
 /// The sweep's archive phase: every registered transcript that is new or
 /// changed since the archive took it in, oldest first, each under its own
 /// lock, at most [`SWEEP_ARCHIVE_BYTES`] parsed (the first always), with
@@ -1652,7 +1689,14 @@ fn sweep_archive_with(
     let mut at = 0;
     while at < order.len() {
         // Read without the lock.
-        let queue = read_queue(data)?.entries;
+        let queue = match read_queue(data) {
+            Ok(q) => q.entries,
+            Err(e) => {
+                a.warnings.push(waits(&e));
+                a.remaining += order.len() - at;
+                return Ok(());
+            }
+        };
         let mut batch: Vec<PreRead> = Vec::new();
         let mut parsed = 0;
         let first = at;
@@ -1675,29 +1719,10 @@ fn sweep_archive_with(
                 Err(e) => count(a, id, Err(e)),
             }
         }
-        // Put in under it, let go in between.
-        let mut batch = batch.into_iter().peekable();
-        while let Some(next) = batch.peek() {
-            let lock = match JournalLock::acquire(data) {
-                Ok(l) => l,
-                Err(e) => {
-                    let id = next.entry.session_id.clone();
-                    count(a, &id, Err(e.into()));
-                    a.remaining += batch.count() + order.len() - at;
-                    return Ok(());
-                }
-            };
-            let held = std::time::Instant::now();
-            let mut q = read_queue(data)?;
-            let mut changed = false;
-            while let Some(p) = batch.next_if(|_| held.elapsed() < HOLD) {
-                let id = p.entry.session_id.clone();
-                let out = put(&lock, &mut q, p, now, &mut changed);
-                count(a, &id, out);
-            }
-            if changed {
-                store_queue(&lock, &q)?;
-            }
+        if let Err((left, e)) = put_in(data, batch, now, HOLD, a) {
+            a.warnings.push(waits(&e));
+            a.remaining += left + order.len() - at;
+            return Ok(());
         }
         if a.bytes >= bound {
             a.remaining += order.len() - at;

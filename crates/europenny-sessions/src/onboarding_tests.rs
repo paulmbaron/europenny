@@ -604,3 +604,68 @@ fn a_first_look_at_many_chats_writes_the_queue_seldom() {
     assert_eq!((r.archive.sessions, r.archive.remaining), (120, 0));
     assert!(stored() - before <= 30, "{}", stored() - before);
 }
+
+/// Three chats read for the copy, not put in yet.
+fn read_for_copy() -> (World, Vec<crate::archive::PreRead>) {
+    let w = World::new();
+    w.settings("[sessions]\narchive = false\n");
+    for i in 0..3 {
+        w.codex_chat(&chat_id(i), NOW, "The lamp stays green.");
+    }
+    w.sweep();
+    w.settings("");
+    let q = read_queue(&w.data).unwrap().entries;
+    let read = |e| crate::archive::look(&w.data, e, None).unwrap().unwrap();
+    let batch: Vec<_> = q.iter().map(read).collect();
+    assert_eq!(batch.len(), 3);
+    (w, batch)
+}
+
+fn chat_id(i: usize) -> String {
+    format!("{}{i:06}", &THREAD[..30])
+}
+
+/// However long the queue takes to read, each time under the lock takes a
+/// chat in; what another chat wrote in between stands.
+#[test]
+fn a_slow_queue_still_takes_every_chat_in() {
+    let (w, batch) = read_for_copy();
+    forget(&w.data, &chat_id(1), NOW, false).unwrap();
+    let mut a = ArchiveSweep::default();
+    let none = std::time::Duration::ZERO;
+    let before = crate::queue::STORED.with(std::cell::Cell::get);
+    crate::archive::put_in(&w.data, batch, NOW, none, &mut a).unwrap();
+    let stored = crate::queue::STORED.with(std::cell::Cell::get) - before;
+    assert_eq!((a.sessions, a.remaining, stored), (2, 1, 2), "{a:?}");
+    assert!(w.entry(&chat_id(1)).forgotten.is_some());
+    assert!(w.entry(&chat_id(1)).archived.is_none());
+    assert!(w.entry(&chat_id(2)).archived.is_some());
+}
+
+/// A queue that cannot be read once costs the rest of the copy, not the
+/// sweep.
+#[test]
+fn a_queue_that_cannot_be_read_does_not_end_the_sweep() {
+    let (w, batch) = read_for_copy();
+    let file = w.data.join(QUEUE_FILE);
+    let bytes = std::fs::read(&file).unwrap();
+    let break_it = || {
+        std::fs::remove_file(&file).unwrap();
+        std::fs::create_dir(&file).unwrap();
+    };
+    break_it();
+    let mut a = ArchiveSweep::default();
+    let left = crate::archive::put_in(&w.data, batch, NOW, std::time::Duration::ZERO, &mut a);
+    assert_eq!(left.unwrap_err().0, 3);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::write(&file, bytes).unwrap();
+    let homes = w.outside().homes;
+    let r = sweep_with(&w.data, NOW, false, &homes, &mut || break_it()).unwrap();
+    assert!(
+        r.archive
+            .warnings
+            .iter()
+            .any(|w| w.contains("not complete")),
+        "{r:?}"
+    );
+}

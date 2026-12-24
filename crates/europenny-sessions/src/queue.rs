@@ -2858,19 +2858,27 @@ pub fn sweep_with(
     // it for long.
     drop(lock);
     before_archive();
-    crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep, &mut pre_reads)?;
-    crate::pointers::sweep_pointers(
-        data_dir,
-        &cfg,
-        now,
-        dry_run,
-        &mut rep,
-        crate::archive::SWEEP_ARCHIVE_BYTES,
-    )?;
-    let last = if dry_run {
-        l.queue.entries
-    } else {
-        read_queue(data_dir)?.entries
+    // The queue is written: what goes wrong with the copy is said, and the
+    // next sweep goes on with it.
+    let copied =
+        crate::archive::sweep_archive(data_dir, &cfg, now, dry_run, &mut rep, &mut pre_reads)
+            .and_then(|()| {
+                crate::pointers::sweep_pointers(
+                    data_dir,
+                    &cfg,
+                    now,
+                    dry_run,
+                    &mut rep,
+                    crate::archive::SWEEP_ARCHIVE_BYTES,
+                )
+            });
+    if let Err(e) = copied {
+        let w = format!("the copy of the chats is not complete: {e}");
+        rep.archive.warnings.push(w);
+    }
+    let last = match read_queue(data_dir) {
+        Ok(q) if !dry_run => q.entries,
+        _ => l.queue.entries,
     };
     rep.warnings.extend(unreadable_lines(&last, none_typed));
     Ok(rep)
