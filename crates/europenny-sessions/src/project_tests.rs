@@ -363,11 +363,16 @@ fn the_newest_line_is_the_one_said_last() {
         for i in (0..6).rev() {
             let (w, line) = (&w, &line);
             scope.spawn(move || {
-                w.note(
-                    &format!("s-par-{i}"),
-                    line(&format!("Step {i}."), &format!("Open {i}.")),
-                )
-                .unwrap()
+                // A writer waits only so long for the others, then is told that
+                // nothing was changed; on a slow machine it tries again.
+                for _ in 0..20 {
+                    let d = line(&format!("Step {i}."), &format!("Open {i}."));
+                    match w.note(&format!("s-par-{i}"), d) {
+                        Err(e) if e.is_busy() => {}
+                        out => return drop(out.unwrap()),
+                    }
+                }
+                panic!("chat {i} never got its turn");
             });
         }
     });
