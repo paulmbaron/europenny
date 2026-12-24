@@ -27,8 +27,55 @@ impl World {
             .env("HOME", &home)
             .env("USERPROFILE", &home)
             .env("CODEX_HOME", home.join("codex"))
-            .env("CLAUDE_CONFIG_DIR", home.join("claude"));
+            .env("CLAUDE_CONFIG_DIR", home.join("claude"))
+            .env("EUROPENNY_STATE_DIR", self.state())
+            // Whoever runs the tests may be a program themselves.
+            .env_remove("CI")
+            .env_remove("CLAUDE_CODE_ENTRYPOINT");
         c
+    }
+
+    fn state(&self) -> PathBuf {
+        self.tmp.path().join("state")
+    }
+
+    /// A stand-in for `claude` that waits, leaves a line in `ran.txt` and
+    /// reports what it was started with.
+    fn stand_in(&self, seconds: u32) {
+        let bin = self.tmp.path().join("bin");
+        std::fs::create_dir(&bin).unwrap();
+        let ran = self.tmp.path().join("ran.txt");
+        let report = "{\"is_error\":false,\"result\":\"";
+        if cfg!(windows) {
+            let text = format!(
+                "@echo off\r\npowershell -NoProfile -Command Start-Sleep {seconds}\r\n>>\"{}\" echo ran\r\necho {report}run=%EUROPENNY_SESSION_RUN% chat=%CLAUDE_CODE_SESSION_ID% token=%CLAUDE_CODE_OAUTH_TOKEN%\"}}\r\n",
+                ran.display()
+            );
+            std::fs::write(bin.join("claude.cmd"), text).unwrap();
+        } else {
+            let text = format!(
+                "#!/bin/sh\nsleep {seconds}\necho ran >>'{}'\nprintf '%s\\n' \"{}run=$EUROPENNY_SESSION_RUN chat=$CLAUDE_CODE_SESSION_ID token=$CLAUDE_CODE_OAUTH_TOKEN\\\"}}\"\n",
+                ran.display(),
+                report.replace('"', "\\\"")
+            );
+            let fake = bin.join("claude");
+            std::fs::write(&fake, text).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt as _;
+                std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+        }
+    }
+
+    /// The command as run from a chat, with the stand-in first on the PATH.
+    fn with_claude<'a>(&self, c: &'a mut Command) -> &'a mut Command {
+        let mut path = vec![self.tmp.path().join("bin")];
+        path.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+        c.env("PATH", std::env::join_paths(path).unwrap())
+            .env("CLAUDECODE", "1")
+            .env("CLAUDE_CODE_SESSION_ID", "s-new")
+            .env("CLAUDE_CODE_OAUTH_TOKEN", "kept")
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -54,9 +101,8 @@ fn names(d: &Path) -> Vec<String> {
 
 const ID: &str = "0199a1b2-0000-7000-8000-00000000000a";
 
-#[test]
-fn setup_shows_the_status_and_reads_past_codex_chats() {
-    let w = world();
+/// A chat of five days ago, in Codex.
+fn past_codex_chat(w: &World) {
     let day = w.tmp.path().join("home/codex/sessions/2026/12/10");
     std::fs::create_dir_all(&day).unwrap();
     let at = chrono::Utc::now() - chrono::TimeDelta::days(5);
@@ -79,12 +125,17 @@ fn setup_shows_the_status_and_reads_past_codex_chats() {
     std::fs::write(&file, head + &said).unwrap();
     let f = std::fs::File::options().write(true).open(&file).unwrap();
     f.set_modified(at.into()).unwrap();
+}
 
+#[test]
+fn setup_shows_the_status_and_reads_past_codex_chats() {
+    let w = world();
+    past_codex_chat(&w);
     // Without --past-days nothing is written, not even in a new folder.
     let s = text(&w.run(&["setup"]));
     assert!(s.contains("- record: missing: "), "{s}");
     assert!(s.contains("- past chats, Codex: missing: "), "{s}");
-    assert!(s.contains("- nightly run: missing: "), "{s}");
+    assert!(s.contains("- background: missing: "), "{s}");
     assert!(names(&w.data).is_empty(), "{:?}", names(&w.data));
 
     let s = text(&w.run(&["setup", "--past-days", "30"]));
@@ -127,7 +178,7 @@ fn nightly_writes_its_files_once_and_registers_nothing() {
     assert!(Path::new(server["args"][3].as_str().unwrap()).is_dir());
     let s = text(&w.run(&["setup"]));
     assert!(
-        s.contains("- nightly run: done: ") && s.contains("no report yet"),
+        s.contains("- background: not known: ") && s.contains("it has not run yet"),
         "{s}"
     );
 
@@ -208,4 +259,155 @@ fn the_run_script_starts_claude_in_the_data_folder() {
     }
     let log = std::fs::read_to_string(dir.join("reports").join(&reports[1])).unwrap();
     assert!(log.contains("oops"), "{log}");
+}
+
+/// The hook of a chat that starts or ends, as the client runs it: its input
+/// on a pipe, its output read until every holder of the pipe closed it.
+fn sweep_hook(w: &World, event: &str) -> Output {
+    use std::io::Write as _;
+    let mut c = w.command(&["session", "sweep", "--quiet"]);
+    let mut child = w
+        .with_claude(&mut c)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let input = serde_json::json!({"session_id": "s-new", "hook_event_name": event,
+        "transcript_path": "/none/projects/p/s-new.jsonl", "source": "startup"});
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(input.to_string().as_bytes()).unwrap();
+    drop(stdin);
+    child.wait_with_output().unwrap()
+}
+
+/// How often the stand-in ran.
+fn runs(w: &World) -> usize {
+    std::fs::read_to_string(w.tmp.path().join("ran.txt")).map_or(0, |s| s.matches("ran").count())
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let begun = std::time::Instant::now();
+    while !done() {
+        assert!(begun.elapsed().as_secs() < 90, "{what} did not come");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+#[test]
+fn a_chat_that_starts_starts_one_run_beside_it() {
+    let w = world();
+    past_codex_chat(&w);
+    w.stand_in(5);
+    text(&w.run(&["setup", "--past-days", "30"]));
+    // Not switched on: nothing starts.
+    assert!(sweep_hook(&w, "SessionStart").status.success());
+    let s = text(&w.run(&["nightly", "--at-start", "--dry-run"]));
+    assert!(s.contains("Dry run, nothing is switched on"), "{s}");
+    assert!(!w.state().exists());
+    let v: serde_json::Value =
+        serde_json::from_str(&text(&w.run(&["nightly", "--at-start", "--json"]))).unwrap();
+    assert_eq!(v["at_start"]["on"], true);
+    assert_eq!(v["at_start"]["every_days"], 2);
+    assert!(v.get("schedules").is_none());
+    let s = text(&w.run(&["setup"]));
+    assert!(s.contains("- background: done: on: catches up"), "{s}");
+
+    // Never when a chat ends.
+    text(&sweep_hook(&w, "SessionEnd"));
+    // The end of the hook's output came, and the run is still at its start.
+    let o = sweep_hook(&w, "SessionStart");
+    assert_eq!(runs(&w), 0, "the hook waited for the run");
+    assert!(text(&o).is_empty() && o.stderr.is_empty());
+    // A chat that starts while it runs starts no other.
+    text(&sweep_hook(&w, "SessionStart"));
+    let reports = w.data.join("_europenny/nightly/reports");
+    wait_for("the report", || {
+        names(&reports).iter().any(|n| n.ends_with(".json"))
+    });
+    assert_eq!(runs(&w), 1);
+    let report = names(&reports)
+        .into_iter()
+        .find(|n| n.ends_with(".json"))
+        .unwrap();
+    let said = std::fs::read_to_string(reports.join(report)).unwrap();
+    // The stand-in shows the environment of the run.
+    assert!(said.contains("run=1") && said.contains("chat= "), "{said}");
+    assert!(said.contains("token=kept"), "{said}");
+    text(&sweep_hook(&w, "SessionStart"));
+    std::thread::sleep(std::time::Duration::from_secs(2));
+    assert_eq!(names(&reports).len(), 1);
+    let s = text(&w.run(&["setup"]));
+    assert!(s.contains("last run 20") && s.contains(", ok"), "{s}");
+
+    let s = text(&w.run(&["nightly", "--at-start-off"]));
+    assert!(s.contains("Switched off"), "{s}");
+    let s = text(&w.run(&["nightly", "--at-start-off"]));
+    assert!(s.contains("was not switched on"), "{s}");
+    for bad in [
+        &["--every-days", "3"][..],
+        &["--at-start", "--every-days", "15"],
+        &["--at-start", "--at-start-off"],
+        &["--at-start", "--hour", "4"],
+    ] {
+        let args = [&["nightly"], bad].concat();
+        assert_eq!(w.run(&args).status.code(), Some(2), "{bad:?}");
+    }
+}
+
+/// A client without hooks: its server starts the run after its own sweep.
+#[test]
+fn a_server_for_codex_starts_the_run_too() {
+    use std::io::{BufRead as _, Write as _};
+    let w = world();
+    past_codex_chat(&w);
+    w.stand_in(0);
+    text(&w.run(&["setup", "--past-days", "30"]));
+    text(&w.run(&["nightly", "--at-start"]));
+    let mut c = w.command(&["mcp", "serve"]);
+    let mut child = w
+        .with_claude(&mut c)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let hello = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+        "params": {"protocolVersion": "2025-06-18", "capabilities": {},
+            "clientInfo": {"name": "codex", "version": "1"}}});
+    writeln!(stdin, "{hello}").unwrap();
+    let mut line = String::new();
+    std::io::BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    let ready = serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
+    writeln!(stdin, "{ready}").unwrap();
+    let reports = w.data.join("_europenny/nightly/reports");
+    wait_for("the report", || {
+        names(&reports).iter().any(|n| n.ends_with(".json"))
+    });
+    drop(stdin);
+    child.wait().unwrap();
+    assert_eq!(runs(&w), 1);
+}
+
+/// Without the unattended profile nothing would hold the run within bounds.
+#[test]
+fn a_server_file_of_somebodys_own_is_not_switched_on() {
+    let w = world();
+    let dir = w.data.join("_europenny/nightly");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    let o = w.run(&["nightly", "--at-start"]);
+    assert_eq!(o.status.code(), Some(1));
+    let e = String::from_utf8_lossy(&o.stderr).into_owned();
+    assert!(e.contains("--profile unattended"), "{e}");
+    assert_eq!(names(&dir), ["mcp.json"]);
+    assert!(!w.state().exists());
+    let s = text(&w.run(&["nightly"]));
+    assert!(
+        s.contains("The script uses the mcp.json that is there"),
+        "{s}"
+    );
+    assert!(s.contains("look for a schedule"), "{s}");
 }

@@ -2,7 +2,7 @@
 
 For Claude Code see [SETUP.md](SETUP.md), for Codex [CODEX.md](CODEX.md). Every other assistant that can start a local MCP server needs two things: the server, and a pointer in the instructions it reads in every project.
 
-**What works.** Looking things up, filing papers and importing bank data work through the tools. What does not work yet: europenny does not read the chats of these clients, so what you type there is not copied, and a decision made there is not recorded. Tell it to a Claude Code or Codex chat when it should last.
+**What works.** Looking things up, filing papers and importing bank data work through the tools. What does not work yet: europenny does not read the chats of these clients, so what you type there is not copied, and a decision made there is not recorded. Tell it to a Claude Code or Codex chat when it should last. Catching up in the background ([UNATTENDED.md](UNATTENDED.md)) starts with a chat in Claude Code, or with one in any client whose server has the full profile when Codex keeps its chats on this computer.
 
 ## 1. The server
 

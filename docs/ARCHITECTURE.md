@@ -33,7 +33,7 @@ The first user is one person in Germany. The design keeps the plumbing general a
 | The tool, by rule, no model | Check drafts against the schema, the vocabulary, the originals and the bank; file all or nothing; detect recurring payments and findings; index, search and serve; say what it could not check |
 | The session, whatever model drives it | Read documents and photos, draft fact sheets and index entries, read statements, summarise sessions, advise and converse |
 
-The tool holds no model provider and no key. A scheduled run without a person is still a session: a client started headless against the unattended profile (`docs/UNATTENDED.md`).
+The tool holds no model provider and no key. A run without a person is still a session: a client started headless against the unattended profile, by a scheduler or, once the person switched that on, by europenny when a chat starts; what it starts is the person's own script (`docs/UNATTENDED.md`).
 
 ## Bootstrap order
 1. Bank export first. Recurring bookings give the list of counterparties with exact amounts.

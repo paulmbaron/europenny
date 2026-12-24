@@ -119,7 +119,7 @@ Most assistants have a memory of their own by now, and none of them knows what y
 | Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, the same way | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
 
-What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup (with the full profile; one within ten seconds of another can miss the newest words), in Claude Code when a chat starts or ends, and a later chat or the nightly run notes what matters.
+What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup (with the full profile; one within ten seconds of another can miss the newest words), in Claude Code when a chat starts or ends, and a later chat, or a run in the background, notes what matters.
 
 Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
@@ -162,7 +162,7 @@ For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, p
 
 3. Open a new chat and say **"set up Penny"**.
 
-Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and prepare the nightly run. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
+Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and have her catch up in the background on chats that noted nothing. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
 
 On other systems, such as Linux on ARM, or to build it yourself, with Rust 1.89 or newer and a C compiler:
 
@@ -233,9 +233,9 @@ That leaves no embedding model to run, no vector database and no API calls. Ther
 
 The price: if the assistant does not think of the right word, europenny will not guess it. A match on only some of the words is marked as "nearest", never given as the answer. For a large collection of texts by many authors, embeddings earn their place; for one person's record, nothing has needed them so far ([the decision](docs/DECISIONS.md#keyword-search-with-in-house-ranking-no-embedding-index)).
 
-### Nightly runs keep it fresh
+### It catches up in the background
 
-europenny calls no model, so it cannot catch up alone. A nightly run is an ordinary headless session of your own assistant, started by your own scheduler. It reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next night.
+europenny itself calls no model and has no network access, so it cannot catch up alone. If you switch it on, it starts your own script when a chat starts, at most every two days: an ordinary headless session of your own assistant, on your plan, with a limit per run. A computer that is on at night can use its scheduler instead. The run reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next run.
 
 Approving sheets, answering findings or rejecting your decisions are not forbidden in its prompt; those tools are missing. [How to set it up](docs/UNATTENDED.md), [the prompt](docs/NIGHTLY-PROMPT.md).
 
@@ -277,7 +277,7 @@ I directed coding agents; the code was written by models. Every change went thro
 - **That a chat asks by itself when it should.** It does for facts and agreements, in a small test. It did not check how the person likes a mail or meeting notes to look.
 - **That the advice gets better.** More context should help, but one small test did not show it: on two advice questions, file search used more of the record. In a test on finding files, europenny did no better than plain file search and missed the bar set beforehand. What was measured, and how: [docs/EVAL.md](docs/EVAL.md).
 - **That open work is complete.** What a chat does not note is missing, and nothing says so. Showing what is open across projects is new: tested on invented projects and briefly on one real record, not over weeks.
-- **That it stays clean over months.** Housekeeping needs a run, in a chat or at night. Nightly runs have been tried a few times on one real record, not over weeks.
+- **That it stays clean over months.** Housekeeping needs a run, in a chat or in the background. Such runs have been tried a few times on one real record, not over weeks.
 - **That a paper was read correctly.** A fact marked `document` is the assistant's claim about the paper. europenny compares it with other papers and the bank, and a new sheet stays unreviewed until you approve it.
 - **That every quote still stands.** A message you take back does not count. But if you rewind a Claude Code chat and type nothing after it, there is no trace of that, and the message stays.
 - **That the chat formats hold.** Transcripts of Claude Code and Codex are internal to those clients and may change. What cannot be read is reported, never skipped silently.

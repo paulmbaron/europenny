@@ -7,6 +7,11 @@ The decisions that shape europenny, each with the alternative that was on the ta
 **Why:** whichever model drives the session, the folder must stay consistent. A rule can be tested and gives the same answer twice; a model call inside the tool would need a key, a provider and the network, and its mistakes could not be told from the session's. So the session reads and understands, the tool checks and keeps.
 **Cost:** the tool cannot read a document. A fact at level `document` is the session's claim about the paper; europenny checks it against other sheets, the bank, the hash of the original and, for a PDF, the page count, never against the words on the page.
 
+## europenny starts the catching up, the person's own assistant does it
+**Instead of:** a nightly job as the only way, a background service, or a model call inside the tool.
+**Why:** few computers are on at night, so a scheduled run never came. europenny itself still calls no model and has no network access; it starts the person's own script when a chat starts. The yes to that lies in the person's state folder on this computer, not in the data folder, because a folder that is copied, synced or shared must never start a program on another machine. It is bound to the hashes of the three files, so nobody can put another script in their place.
+**Cost:** a file outside the data folder, and a run that begins while the person works, on the same plan. At most one per interval, none when nothing waits.
+
 ## Fact sheets as markdown files; SQLite only for bank bookings
 **Instead of:** one database for everything, or a graph database.
 **Why:** what the person owns (sheets, index entries, decisions, projects) must stay readable without the tool and versioned with git. Bookings, coverage and held rows are the tool's working state: nobody reads them as text, and SQLite gives transactions, schema migrations and read-only opening for free.

@@ -288,6 +288,7 @@ mod tests {
             s.outside = Outside {
                 claude: Some(self.claude.clone()),
                 homes: ClientHomes::none(),
+                state: None,
             };
             EuropennyServer::new(s).call_now("setup", args.as_object())
         }
@@ -338,7 +339,7 @@ mod tests {
             "- past chats, Claude Code: missing: read from ",
             "; 1 chat file of the last 30 days lies before that\n",
             "- pointer, Claude Code: missing: ",
-            "- nightly run: missing: ",
+            "- background: missing: ",
         ] {
             assert!(out.text.contains(want), "{want}: {}", out.text);
         }

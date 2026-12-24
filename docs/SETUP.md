@@ -29,7 +29,7 @@ macOS and Linux: if the script prints an `export PATH=...` line, add it to your 
 claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
 ```
 
-**3. Open a new chat and say "set up Penny".** The assistant asks europenny how far things are and takes you through the rest, one step at a time. It can have the chats from before the install read, add the pointer described next, and prepare the nightly run. It asks before each of these, and you can stop at any point and say the same again later. Or just start a chat and talk as usual, or drop a paper in.
+**3. Open a new chat and say "set up Penny".** The assistant asks europenny how far things are and takes you through the rest, one step at a time. It can have the chats from before the install read, add the pointer described next, and have europenny catch up in the background. It asks before each of these, and you can stop at any point and say the same again later. Or just start a chat and talk as usual, or drop a paper in.
 
 ## What the guided start covers
 
@@ -45,7 +45,7 @@ An assistant that sets europenny up shows the block and adds it only on a yes, a
 
 **Your earlier chats.** Until you say so, nothing from before the install is read. Say how many days back you want, up to 365, and europenny reads the chats of that time too and copies what you typed in them, like in any other chat. "Reading the chats from before the install" below has the details.
 
-**The nightly run.** `europenny nightly --data <folder>` writes its files and prints the lines that switch it on ([UNATTENDED.md](UNATTENDED.md)). It uses your Claude plan or your API key.
+**Catching up in the background.** A chat that noted nothing waits until somebody reads it. With `europenny nightly --data <folder> --at-start` that happens in the background: when a chat starts and others wait, at most every two days, your own assistant is started once more without a window and brings the record up to date. europenny itself calls no model and has no network access; it starts your own script. The run uses your Claude plan or your API key, at most 3 US dollars each unless you set another limit. It is switched on for you on this computer only, `--at-start-off` ends it, and a computer that is on at night can use its scheduler instead ([UNATTENDED.md](UNATTENDED.md)).
 
 **How far it is.** `europenny setup --data <folder>` prints the status the assistant sees, and changes nothing.
 

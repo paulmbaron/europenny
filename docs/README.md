@@ -29,8 +29,8 @@ Each was written before its milestone and updated as it landed. Where a paper an
 | `PERSONA.md` | Roles first: the person's roles, expected papers, onboarding | Design; of it only the start brief is built (`SESSIONS.md`) |
 | `SESSIONS.md` | Registering chats, the archive of typed words, decisions with quotes, projects | Built; past chats are read on request |
 | `STATEMENTS.md` | Bank data from any bank: a CSV export through a session-written profile, or a booking list read from a statement | Built; the statement booking list is held back from sessions |
-| `UNATTENDED.md` | The overnight inbox run, its hard rules, drop folders, nightly housekeeping, the server profiles | Built |
-| `NIGHTLY-PROMPT.md` | The prompt of the nightly housekeeping run | Used as it stands |
+| `UNATTENDED.md` | The overnight inbox run, its hard rules, drop folders, housekeeping in the background or at night, the server profiles | Built |
+| `NIGHTLY-PROMPT.md` | The prompt of the housekeeping run | Used as it stands |
 | `PRIOR-ART.md` | Survey of related projects: what was taken, what was left out, and why | Research, not a specification |
 
 Per crate: `crates/europenny-mcp/README.md`, `crates/europenny-intake/README.md`, `crates/europenny-bank/README.md`. Bank profiles: `profiles/README.md`.

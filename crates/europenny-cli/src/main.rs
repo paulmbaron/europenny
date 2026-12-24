@@ -1,6 +1,7 @@
 //! The `europenny` binary. Subcommands live in one module per crate so that
 //! work on the facts side and the bank side does not collide.
 
+mod background;
 mod cmd_bank;
 mod cmd_facts;
 mod cmd_index;
@@ -81,7 +82,7 @@ const COMMANDS: [Command; 12] = [
     ),
     (
         "nightly",
-        "Write the files of the nightly run and print how to switch it on",
+        "Have chats caught up on without you: when a chat starts (--at-start) or by a scheduler",
         cmd_nightly::run,
     ),
     (

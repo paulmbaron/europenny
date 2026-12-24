@@ -523,6 +523,8 @@ fn exec(cli: Cli) -> Result<i32> {
                 return Ok(0);
             }
             let now = now_text();
+            // Only the hooks sweep quietly.
+            let starting = quiet.then(crate::background::hook_start).flatten();
             // Every sweep that writes also stores the start brief for the
             // next chats, before it archives: a sweep cut off by the hook's
             // timeout while archiving has refreshed it. A failure there
@@ -540,6 +542,9 @@ fn exec(cli: Cli) -> Result<i32> {
                 None => refresh_brief(&settings(&common), &now),
             };
             if quiet {
+                if let Some(id) = &starting {
+                    crate::background::start_if_due(&common.data, &outside(), Some(id));
+                }
                 return Ok(0);
             }
             if let Err(e) = &stored

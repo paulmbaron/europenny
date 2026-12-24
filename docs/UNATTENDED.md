@@ -1,6 +1,6 @@
 # Unattended runs
 
-This page describes the inbox run; "Nightly housekeeping" below is the run that keeps chats and index current.
+This page describes the inbox run; "Housekeeping" below is the run that keeps chats and index current.
 
 A session runs on a schedule (overnight, say) with nobody to ask. It files what it can, leaves the rest, and ends with a digest the person reads later. europenny does the moving, checking and logging; the session reads the documents.
 
@@ -48,17 +48,29 @@ It refuses network and device paths, drive roots, the profiles folder and profil
 
 Check what a pull would do before the first run: `europenny intake pull --data <data-dir> --dry-run`. A first pull of more than 50 files needs `--max-files N` on the command line. The limits live in `[intake]` of `<data>/_europenny/europenny.toml`: `max_files` (default 50) and `max_placeholders` (cloud placeholders downloaded per run, default 25); an old `drop_folders = [...]` list there is refused with the hint to run `drop-init`.
 
-## Nightly housekeeping
+## Housekeeping
 
 A second kind of unattended run keeps the record current: it notes the chats not read yet (`session_note`), then updates the index entries whose file changed, then writes entries for the files known only by name (both `index_write`). It reads files where they lie and moves none, so it needs no drop folder, and rules 7, 8 and 10 above do not apply to it: it ends with its own report. Rules 1 to 6 hold; it writes only through `session_note`, `project_set` and `index_write`. An update never rewrites an entry: what the draft does not name stays word for word, each value replaced or dropped is in the run log, and a whole replacement is refused (`docs/INDEX.md`, "Writing").
 
-One command writes what it needs and prints how to switch it on:
+One command writes what it needs and switches it on:
 
 ```
+europenny nightly --data <data-dir> --at-start [--every-days 2] [--budget-usd 3] [--dry-run] [--json]
+europenny nightly --data <data-dir> --at-start-off
 europenny nightly --data <data-dir> [--hour 3] [--budget-usd 3] [--dry-run] [--json]
 ```
 
-It writes `prompt.md`, `mcp.json` and the run script (`run.ps1` on Windows, else `run.sh`) into `<data-dir>/_europenny/nightly/`. A file that is there and differs is named and left as it is, so a version of your own is safe. It registers nothing with the system: it prints the exact lines that switch the run on, try it once and switch it off again, for the Task Scheduler on Windows, launchd on macOS, and a systemd user timer or cron on Linux. The run is a session of your own Claude Code, so it uses your Claude plan or your API key. Each report is a JSON file in `_europenny/nightly/reports/`, named after the time; errors go into a `.log` file beside it. The script uses no git; to keep a version of the record before each run, commit the folder yourself.
+The first has europenny catch up in the background when a chat starts, the second ends that, the third is for a computer that is on at night and prints the lines for its scheduler.
+
+It writes `prompt.md`, `mcp.json` and the run script (`run.ps1` on Windows, else `run.sh`) into `<data-dir>/_europenny/nightly/`. A file that is there and differs is named and left as it is, so a version of your own is safe. europenny registers nothing with the system: without `--at-start` it prints the exact lines that switch the run on, try it once and switch it off again, for the Task Scheduler on Windows, launchd on macOS, and a systemd user timer or cron on Linux. The run is a session of your own Claude Code, so it uses your Claude plan or your API key. Each report is a JSON file in `_europenny/nightly/reports/`, named after the time; errors go into a `.log` file beside it. The script uses no git; to keep a version of the record before each run, commit the folder yourself. The folder in which `claude` was found is written into the script, as a scheduler starts with a short PATH. An API key set only in your shell's profile is not seen by a scheduler.
+
+**When a chat starts.** europenny itself calls no model and has no network access; it starts your own script. After the sweep of a chat that starts (in Claude Code; in a client without hooks, of its server) it looks whether a run is due: it is switched on, none of the three files changed since, the last run started at least `--every-days` ago (1 to 14, by its own note or any report in `reports/`), and at least one chat waits that is not running now. Nothing waiting means no run and nothing used. A chat that ends or goes on after a compaction starts nothing, nor does one a program started (`CI` set, or Claude Code called with `-p` or through its SDK).
+
+- The run is started beside the chat, without a window, and outlives it. It does not inherit what ties a program to the running chat (`CLAUDECODE`, `CLAUDE_CODE_*` but for the sign-in), and its own chat is not queued.
+- Two chats that start at once start one run: the start is noted, under a lock, before it is made. A crash costs one interval. A run that failed before it used anything (claude not found, not signed in) is tried again after a day at the earliest; one that used your plan counts for the whole interval, also when it stopped at its limit.
+- The switch belongs to you on this computer. It lies in your own state folder, never in the data folder, so a copied, synced or shared folder starts nothing on another machine: `%LOCALAPPDATA%\europenny` on Windows, `~/Library/Application Support/europenny` on macOS, `$XDG_STATE_HOME/europenny` or `~/.local/state/europenny` on Linux, or the folder `EUROPENNY_STATE_DIR` names. It holds the data folder's path, the days, the time of the last start and the SHA-256 of `prompt.md`, `mcp.json` and the run script. When one of them changes, nothing starts until you switch it on again.
+- Files of your own are taken as they are. Only an `mcp.json` without a server `europenny` under `--profile unattended` is refused: nothing would hold the run within its bounds.
+- `europenny setup` says whether it is on and how the last run went.
 
 What the script runs, for those who set it up by hand: with Claude Code, started in the data folder, with `EUROPENNY_SESSION_RUN=1` set so that the run does not queue its own chat:
 
