@@ -181,12 +181,42 @@ From here on it is for people who build such things, or judge them.
 The bet: **an assistant's memory should not be written by a model unchecked.** europenny lets the model read and propose, and puts a program with fixed rules between it and the record. The program is written in Rust, calls no model, and has no network access.
 
 ```mermaid
-flowchart LR
-  P["You: chats, papers, bank exports"] --> S["Any MCP agent<br/>reads, drafts, advises"]
-  S -- "draft" --> C{"europenny<br/>checks by rule"}
-  C -- "refused, with the reason" --> S
-  C -- "kept, with its source" --> M[("Your folder<br/>markdown + SQLite")]
-  M -- "brief, search, cards" --> S
+%%{init: {"theme": "base", "themeVariables": {"fontSize": "15px", "lineColor": "#94a3b8", "edgeLabelBackground": "#f1f5f9", "primaryTextColor": "#1e293b", "textColor": "#334155"}, "flowchart": {"curve": "basis", "nodeSpacing": 28, "rankSpacing": 46, "wrappingWidth": 460}}}%%
+flowchart TB
+  accTitle: How europenny works
+  accDescr: Your agents read what you type and your papers and hand Penny drafts. Penny checks them by fixed rules, refuses with a reason or keeps them in your folder, and gives back only what a question needs.
+
+  T("<b>What you type</b><br/>decisions, plans, preferences"):::you
+  P("<b>Papers</b><br/>photos, PDFs, mails"):::you
+  B("<b>Bank exports</b><br/>CSV"):::you
+
+  A("<b>Your agents</b><br/>Claude Code, Codex, Cursor, any MCP client<br/>They read, draft and advise"):::agent
+
+  G("<b>Penny checks</b><br/>Is there a source? Did you say it? Do dates and sums hold?<br/>Does it contradict what is there?<br/><i>Fixed rules. No model, no network.</i>"):::gate
+
+  subgraph HOME[" "]
+    L1("<b>1. The brief</b><br/>a few lines when<br/>a chat starts"):::brief
+    L2("<b>2. The record</b><br/>decisions, facts, projects,<br/>deadlines, bookings"):::record
+    L3("<b>3. The files</b><br/>your papers, notes<br/>and own words"):::files
+  end
+
+  T --> A
+  P --> A
+  B -- "read by rule" --> G
+  A == "a draft with its source" ==> G
+  G -. "refused, with the reason" .-> A
+  G ~~~ L1
+  G == "kept in your folder,<br/>on your computer" ==> L2
+  G ~~~ L3
+  L3 -- "from all three, only<br/>what the question needs" --> A
+
+  classDef you fill:#fdebdc,stroke:#d98a55,stroke-width:1.5px,color:#5b3413
+  classDef agent fill:#dbeafe,stroke:#60a5fa,stroke-width:2px,color:#1e3a8a
+  classDef gate fill:#d98a55,stroke:#8f4a1f,stroke-width:3px,color:#2b1606
+  classDef brief fill:#fef3c7,stroke:#fbbf24,stroke-width:1.5px,color:#78350f
+  classDef record fill:#d1fae5,stroke:#34d399,stroke-width:1.5px,color:#064e3b
+  classDef files fill:#dbe4ff,stroke:#818cf8,stroke-width:1.5px,color:#312e81
+  style HOME fill:none,stroke:#94a3b8,stroke-width:1.5px,stroke-dasharray:5 5,color:#94a3b8
 ```
 
 ### Not another second brain
