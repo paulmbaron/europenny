@@ -1809,7 +1809,7 @@ mod project_tests {
             ov.text
         );
         // Tool counts per profile.
-        assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), 42);
+        assert_eq!(listed_tool_definitions(ToolProfile::Full).len(), 43);
         assert_eq!(listed_tool_definitions(ToolProfile::ReadOnly).len(), 26);
         assert_eq!(listed_tool_definitions(ToolProfile::Unattended).len(), 36);
     }

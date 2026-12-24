@@ -281,8 +281,8 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        // 36 and the 6 bank tools offered (5 are held back).
-        assert_eq!(tools.len(), 42);
+        // 37 and the 6 bank tools offered (5 are held back).
+        assert_eq!(tools.len(), 43);
         let ack = tools.iter().find(|t| t.name == "finding_state").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -310,7 +310,7 @@ mod tests {
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            42
+            43
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();

@@ -94,6 +94,7 @@ fn settings(cmd: Command) -> Settings {
     };
     s.run_limit = run_limit;
     s.max_original_mb = max_original_mb;
+    s.outside = crate::cmd_session::outside();
     s
 }
 

@@ -48,6 +48,8 @@ pub struct Settings {
     /// True when this server run made the data folder: the overview says
     /// so, so that a mistyped path is noticed.
     pub created_now: bool,
+    /// The clients' own folders, for `setup`: only the program knows them.
+    pub outside: europenny_sessions::Outside,
 }
 
 /// Sheets one unattended server run files at most, unless configured.
@@ -371,6 +373,7 @@ impl Settings {
             run_limit: DEFAULT_RUN_LIMIT,
             max_original_mb: europenny_intake::DEFAULT_MAX_ORIGINAL_MB,
             created_now: false,
+            outside: europenny_sessions::Outside::default(),
             reading_run: europenny_sessions::in_reading_run(),
         }
         .with_folders(None, None)

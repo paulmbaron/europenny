@@ -27,7 +27,7 @@ type Command = (&'static str, &'static str, fn(&[String]) -> i32);
 
 /// The commands. The help, the usage and the dispatch are all read from
 /// this one list, so they cannot drift apart.
-const COMMANDS: [Command; 10] = [
+const COMMANDS: [Command; 11] = [
     (
         "facts",
         "Fact sheets: check, subjects, cards, deadlines, vocabulary",
@@ -72,6 +72,11 @@ const COMMANDS: [Command; 10] = [
         "project",
         "The card of one project, or `project set` to create or change one",
         cmd_session::run_project,
+    ),
+    (
+        "setup",
+        "How far the set-up is, and past chats read with --past-days",
+        cmd_session::run_setup,
     ),
     (
         "mcp",

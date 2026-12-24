@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
-    ClientHomes, MAX_HOOK_INPUT, RUN_ENV, forget, in_reading_run, mark_start, now_text,
+    ClientHomes, MAX_HOOK_INPUT, Outside, RUN_ENV, forget, in_reading_run, mark_start, now_text,
     old_context, start_refusal, sweep_with, tell_update,
 };
 use serde_json::{Map, Value, json};
@@ -198,6 +198,7 @@ fn settings(c: &Common) -> Settings {
         s.profile = ToolProfile::Unattended;
     }
     s.user_aliases = c.user_alias.clone();
+    s.outside = outside();
     s
 }
 
@@ -210,7 +211,8 @@ fn via_tool(c: &Common, name: &str, mut args: Map<String, Value>) -> Result<i32>
         "decision_confirm",
         "project_set",
     ];
-    if writes.contains(&name) && !in_reading_run() {
+    let past = name == "setup" && args.contains_key("past_days");
+    if (writes.contains(&name) || past) && !in_reading_run() {
         crate::set_up(&c.data)?;
     }
     let settings = settings(c);
@@ -413,10 +415,15 @@ fn start_text(data: &std::path::Path, made: bool, now: &str) -> Option<String> {
     }
 }
 
-/// The folders of the clients without hooks, by this process's environment.
+/// The clients' own folders, by this process's environment.
 /// The one place the program looks them up.
+pub(crate) fn outside() -> Outside {
+    Outside::from_env(|k| std::env::var_os(k))
+}
+
+/// Those of the clients without hooks.
 pub(crate) fn client_homes() -> ClientHomes {
-    ClientHomes::from_env(|k| std::env::var_os(k))
+    outside().homes
 }
 
 /// Gather the start brief's facts with the sweep's settings and store
@@ -754,6 +761,35 @@ fn report(name: &str, result: Result<Result<i32>, clap::Error>) -> i32 {
             if e.use_stderr() { 2 } else { 0 }
         }
     }
+}
+
+#[derive(Parser)]
+#[command(
+    name = "europenny setup",
+    about = "How far the set-up is, with the guide a chat follows; have past chats read"
+)]
+struct SetupCli {
+    #[command(flatten)]
+    common: Common,
+    /// Read the chats of the last so many days too, from before the install
+    /// as well (1 to 365); chats already noted stay as they are
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(i64).range(1..=europenny_sessions::MAX_PAST_DAYS))]
+    past_days: Option<i64>,
+}
+
+/// `europenny setup [--past-days N]`.
+pub fn run_setup(args: &[String]) -> i32 {
+    let argv = std::iter::once("europenny setup".to_string()).chain(args.iter().cloned());
+    report(
+        "europenny setup",
+        SetupCli::try_parse_from(argv).map(|c| {
+            let mut a = Map::new();
+            if let Some(d) = c.past_days {
+                a.insert("past_days".into(), json!(d));
+            }
+            via_tool(&c.common, "setup", a)
+        }),
+    )
 }
 
 /// `europenny projects [--all]`.

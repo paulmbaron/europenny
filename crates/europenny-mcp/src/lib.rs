@@ -47,6 +47,7 @@ mod server;
 mod sessions;
 #[cfg(test)]
 mod settled_tests;
+mod setup;
 #[cfg(test)]
 mod stranger_tests;
 mod text;
@@ -70,6 +71,7 @@ pub use context::{
 };
 pub use error::McpError;
 pub use server::{EuropennyServer, serve_stdio};
+pub use setup::SETUP_GUIDE;
 pub use tools::{
     INSTRUCTIONS, Offer, PROFILE_TABLE, ToolDef, ToolOutput, call_sheet_check, call_tool,
     listed_tool_definitions, offer, tool_definitions,

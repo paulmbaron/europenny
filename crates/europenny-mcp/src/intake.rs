@@ -1462,6 +1462,7 @@ mod tests {
             "account_closed",
             "intake_recover",
             "decision_confirm",
+            "setup",
         ] {
             let out = call(&ctx, name, json!({}));
             assert!(out.is_error);

@@ -34,7 +34,7 @@ pub const WORK_RULE: &str =
     "A file or repo from another chat: ask recent_work before searching the disk.";
 
 /// The line for a data folder that holds nothing yet.
-pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. When the person decides something, states a lasting fact or preference or starts a project, at work or at home, note it (session_guide) and say so in one line. For a paper, a contract or a bank matter offer once what europenny can do (intake_guide). Otherwise do not mention europenny.";
+pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. Answer the first message, then offer once, in one line in their language, to set Penny up; on \"set up Penny\" or a like wish call setup and follow it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
 
 /// The line for a record a part of which could not be read: no error
 /// text and no path, only where the whole answer is.
@@ -710,6 +710,36 @@ mod tests {
         // Nothing recorded: one line saying how a session starts.
         assert_eq!(render_brief(&BriefFacts::default()), NOTHING_RECORDED);
         assert!(!NOTHING_RECORDED.contains('\n'));
+        // It offers to set Penny up once, and stands whole beside the
+        // longest line for a new folder.
+        for want in [
+            "offer once",
+            "in their language",
+            "call setup",
+            "session_guide",
+            "intake_guide",
+        ] {
+            assert!(NOTHING_RECORDED.contains(want), "{want}");
+        }
+        let new = render_brief(&BriefFacts {
+            created: Some("C:/papers/".repeat(30)),
+            ..BriefFacts::default()
+        });
+        assert!(new.ends_with(NOTHING_RECORDED), "{new}");
+        assert!(new.chars().count() <= BRIEF_CHARS);
+        // With the first record the offer is gone.
+        let first = render_brief(&BriefFacts {
+            held: Holdings {
+                records: 1,
+                ..Holdings::default()
+            },
+            decisions: 1,
+            ..BriefFacts::default()
+        });
+        assert!(
+            !first.contains("Penny") && !first.contains("setup"),
+            "{first}"
+        );
         let chats_only = BriefFacts {
             unread_chats: 1,
             ..BriefFacts::default()
