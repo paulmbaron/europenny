@@ -9,7 +9,7 @@ edition = "2024"
 # the locked rusqlite and uuid need 1.89.
 rust-version = "1.89"
 license = "MIT"
-repository = "https://github.com/pmb0ss/europenny"
+repository = "https://github.com/paulmbaron/europenny"
 description = "The memory of a personal assistant for one person's life: decisions, projects, chats, fact sheets, bank bookings and an MCP server, offline."
 # Nothing here is published to crates.io; the binary is built from source.
 publish = false

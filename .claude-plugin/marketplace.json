@@ -2,7 +2,7 @@
   "name": "europenny",
   "description": "europenny: the memory of a personal assistant for one person's life, as a Claude Code plugin.",
   "owner": {
-    "name": "pmb0ss"
+    "name": "paulmbaron"
   },
   "plugins": [
     {

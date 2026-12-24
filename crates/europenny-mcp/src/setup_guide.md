@@ -23,7 +23,7 @@ Name in one message what the status shows as missing, each in half a line with w
 - codex: the same memory in Codex (docs/CODEX.md, "Connect once" and "Teach Codex when to look"), with the same folder.
 - background: she catches up in the background when a chat starts, at most every two days, on their plan, with a limit per run. `europenny nightly --data <folder> --at-start`. Only for a computer that is on at night: the scheduler lines it prints without `--at-start` instead. Without either, chats that noted nothing wait until someone asks.
 Do them yourself, check each one, and report one line each. What fails: say so, with the one thing that fixes it.
-That document: https://github.com/pmb0ss/europenny/tree/main/docs
+That document: https://github.com/paulmbaron/europenny/tree/main/docs
 
 5. The first paper
 Ask for one paper they always have to look for: the lease, an insurance policy, the car contract. A photo is enough, saved as a file. File it (`intake_guide`) and tell them the one thing in it worth knowing, such as the day they can cancel. If they would rather start with money: an export from their bank (`statement_guide`).

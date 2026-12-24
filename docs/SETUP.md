@@ -12,13 +12,13 @@ An assistant that installs europenny for someone tells them this first and asks 
 **1. The program.** One line. macOS and Linux, in a terminal:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/paulmbaron/europenny/main/install.sh | sh
 ```
 
 Windows, in PowerShell:
 
 ```
-irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex
 ```
 
 macOS and Linux: if the script prints an `export PATH=...` line, add it to your shell profile (`~/.zshrc`, `~/.bashrc` or `~/.profile`); without it neither you nor Claude Code finds the program.
@@ -26,7 +26,7 @@ macOS and Linux: if the script prints an `export PATH=...` line, add it to your 
 **2. The plugin, with the folder for your papers.** One line in a new terminal; `papers` in your home folder is only an example:
 
 ```
-claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
+claude plugin install europenny --marketplace paulmbaron/europenny --config data_dir="$HOME/papers"
 ```
 
 **3. Open a new chat and say "set up Penny".** The assistant asks europenny how far things are and takes you through the rest, one step at a time. It can have the chats from before the install read, add the pointer described next, and have europenny catch up in the background. It asks before each of these, and you can stop at any point and say the same again later. Or just start a chat and talk as usual, or drop a paper in.
@@ -49,7 +49,7 @@ An assistant that sets europenny up shows the block and adds it only on a yes, a
 
 **How far it is.** `europenny setup --data <folder>` prints the status the assistant sees, and changes nothing.
 
-If you prefer, paste `https://github.com/pmb0ss/europenny` into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
+If you prefer, paste `https://github.com/paulmbaron/europenny` into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
 
 ## More about the two lines
 
@@ -58,15 +58,15 @@ If you prefer, paste `https://github.com/pmb0ss/europenny` into a Claude Code ch
 There are ready-made programs for Linux and macOS on x86_64, macOS on Apple silicon and Windows. On another system, before the first release, or to build it yourself (Rust 1.89 or newer and a C compiler):
 
 ```
-cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
+cargo install --locked --git https://github.com/paulmbaron/europenny europenny-cli
 ```
 
-You can also take the archive from the [releases page](https://github.com/pmb0ss/europenny/releases) in a browser. The program is not signed, so Windows or macOS may then warn and refuse to start it. Compare the archive with `SHA256SUMS` first; if it matches, on Windows choose "More info" and "Run anyway" (or tick "Unblock" in the file's properties), on macOS run `xattr -d com.apple.quarantine <path to europenny>`. The two scripts above normally cause no such warning.
+You can also take the archive from the [releases page](https://github.com/paulmbaron/europenny/releases) in a browser. The program is not signed, so Windows or macOS may then warn and refuse to start it. Compare the archive with `SHA256SUMS` first; if it matches, on Windows choose "More info" and "Run anyway" (or tick "Unblock" in the file's properties), on macOS run `xattr -d com.apple.quarantine <path to europenny>`. The two scripts above normally cause no such warning.
 
 **The plugin.** The one line needs Claude Code 2.1.292 or later. With an older one, take two steps and then name the folder in a chat:
 
 ```
-claude plugin marketplace add pmb0ss/europenny
+claude plugin marketplace add paulmbaron/europenny
 claude plugin install europenny@europenny
 ```
 

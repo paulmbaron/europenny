@@ -53,7 +53,7 @@ My decisions, preferences, projects, papers and the work of earlier chats, at wo
 
 The optional [europenny skill](../codex/skills/europenny/SKILL.md) helps Codex find the relevant project, tell a proposal from a decision and check how current the evidence is. The server works without it. Copy the folder `codex/skills/europenny` of this repository into your Codex home under `skills/` (normally `~/.codex/skills/europenny/SKILL.md`), or ask Codex:
 
-> Use $skill-installer to install https://github.com/pmb0ss/europenny/tree/main/codex/skills/europenny
+> Use $skill-installer to install https://github.com/paulmbaron/europenny/tree/main/codex/skills/europenny
 
 Restart Codex. Try a question about a subject already on file:
 

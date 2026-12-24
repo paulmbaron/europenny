@@ -26,13 +26,13 @@ Use the europenny MCP tools; the guides hold the detail: `intake_guide` (papers)
 Only when the person asks in this chat, never unattended.
 1. See where the program lies: `command -v europenny` (Windows: `where.exe europenny`).
 2. Run the line for the system and show its result:
-   - macOS, Linux: `curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh`
-   - Windows, in PowerShell: `irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex`; from bash, in single quotes: `powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex'`
-   - when it lies in `.cargo/bin`: `cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli`
+   - macOS, Linux: `curl -fsSL https://raw.githubusercontent.com/paulmbaron/europenny/main/install.sh | sh`
+   - Windows, in PowerShell: `irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex`; from bash, in single quotes: `powershell -NoProfile -ExecutionPolicy Bypass -Command 'irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex'`
+   - when it lies in `.cargo/bin`: `cargo install --locked --git https://github.com/paulmbaron/europenny europenny-cli`
 
-   The first two install into `~/.local/bin` and `%LOCALAPPDATA%\Programs\europenny`. When step 1 names another folder, give them that one: `| EUROPENNY_INSTALL_DIR="<folder>" sh`; Windows, from bash: `powershell -NoProfile -ExecutionPolicy Bypass -Command '$env:EUROPENNY_INSTALL_DIR = "<folder>"; irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex'` (in PowerShell only what is between the single quotes).
+   The first two install into `~/.local/bin` and `%LOCALAPPDATA%\Programs\europenny`. When step 1 names another folder, give them that one: `| EUROPENNY_INSTALL_DIR="<folder>" sh`; Windows, from bash: `powershell -NoProfile -ExecutionPolicy Bypass -Command '$env:EUROPENNY_INSTALL_DIR = "<folder>"; irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex'` (in PowerShell only what is between the single quotes).
 3. Say which version `europenny --version` names now. If step 2 failed, say so and stop.
-4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`. When the install line ran and `europenny --version` is still older than the plugin's version (`claude plugin list`), compare its line `Installed <path>` with step 1. Another path: say that a second copy lies there and the old one is still used, and offer step 2 with the folder of step 1. The same path: the new version is not ready for download yet; say so, that nothing is broken and to try again later; do not retry or look elsewhere.
+4. `claude plugin marketplace update europenny`, then `claude plugin update europenny@europenny`. When the install line ran and `europenny --version` is still older than the plugin's version (`claude plugin list`), compare its line `Installed <path>` with step 1. Another path: say that a second copy lies there and the old one is still used, and offer step 2 with the folder of step 1. The same path: the new version is not ready for download yet; say so, that nothing is broken and to try again later; do not look elsewhere.
 5. Tell the person to restart every open chat; older ones may refuse to note.
 
 ## Weekly check

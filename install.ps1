@@ -1,5 +1,5 @@
 # Installs europenny for the current user on Windows. No admin rights needed.
-#   irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
+#   irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex
 # Downloads the archive of the latest release, checks it against SHA256SUMS, puts
 # the program into %LOCALAPPDATA%\Programs\europenny and adds that folder to the
 # user's PATH when it is missing there.
@@ -28,7 +28,7 @@ if (-not (Get-Command Add-EuropennyUserPath -CommandType Function -ErrorAction S
 function Install-Europenny {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
-    $repo = 'https://github.com/pmb0ss/europenny'
+    $repo = 'https://github.com/paulmbaron/europenny'
     $target = 'x86_64-pc-windows-msvc'
     $base = if ($env:EUROPENNY_BASE_URL) { $env:EUROPENNY_BASE_URL } else { "$repo/releases/latest/download" }
     $dir = if ($env:EUROPENNY_INSTALL_DIR) { $env:EUROPENNY_INSTALL_DIR } else { Join-Path $env:LOCALAPPDATA 'Programs\europenny' }
@@ -135,7 +135,7 @@ function Install-Europenny {
             Write-Host "Added $dir to your PATH. Programs that are open now, Claude Code included, see it after a restart."
         }
         Write-Host 'Next, with a folder of your choice for your papers:'
-        Write-Host '  claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME\papers"'
+        Write-Host '  claude plugin install europenny --marketplace paulmbaron/europenny --config data_dir="$HOME\papers"'
     } finally {
         Remove-Item -LiteralPath $tmp -Recurse -Force -ErrorAction SilentlyContinue
         if ($new) { Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue }

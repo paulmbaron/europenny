@@ -143,19 +143,19 @@ archive = false
 1. The program, ready-made for Windows, macOS and Linux (x86_64). macOS and Linux, in a terminal; if the script prints a PATH line, add it to your shell profile:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/paulmbaron/europenny/main/install.sh | sh
 ```
 
 Windows, in PowerShell:
 
 ```
-irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex
 ```
 
 2. For Claude Code (2.1.292 or newer), the plugin, in a new terminal, with the folder for your papers (a new one is fine):
 
 ```
-claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
+claude plugin install europenny --marketplace paulmbaron/europenny --config data_dir="$HOME/papers"
 ```
 
 For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, pi, Cursor, Copilot CLI and other MCP clients follow `docs/CLIENTS.md`.
@@ -167,7 +167,7 @@ Your assistant looks at what is there already and takes you through the rest, on
 On other systems, such as Linux on ARM, or to build it yourself, with Rust 1.89 or newer and a C compiler:
 
 ```
-cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
+cargo install --locked --git https://github.com/paulmbaron/europenny europenny-cli
 ```
 
 `docs/SETUP.md` says what is kept in detail, how to turn the copy off later and how to take the tool out again.
