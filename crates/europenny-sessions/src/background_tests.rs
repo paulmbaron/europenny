@@ -35,9 +35,7 @@ fn world() -> World {
         tmp,
     };
     ensure_data_dir(&w.data).unwrap();
-    for n in ["prompt.md", "mcp.json", RUN_SCRIPT] {
-        w.file(n, n);
-    }
+    w.files();
     w.chat("s-old", "2026-12-20T08:00:00Z");
     w
 }
@@ -52,9 +50,26 @@ impl World {
         self.data.join("_europenny").join(NIGHTLY_DIR)
     }
 
-    fn file(&self, name: &str, text: &str) {
-        std::fs::create_dir_all(self.dir()).unwrap();
-        std::fs::write(self.dir().join(name), text).unwrap();
+    /// The folder the run's files are run from.
+    fn own(&self) -> PathBuf {
+        run_folder(&self.state, &self.data).unwrap()
+    }
+
+    fn mcp(&self, program: &Path) -> String {
+        json!({"mcpServers": {"europenny": {"command": program}}}).to_string()
+    }
+
+    /// The three files, with this very test as the program.
+    fn files(&self) {
+        std::fs::create_dir_all(self.own()).unwrap();
+        let server = self.mcp(&std::env::current_exe().unwrap());
+        for (n, text) in [
+            ("prompt.md", "p"),
+            ("mcp.json", &*server),
+            (RUN_SCRIPT, "r"),
+        ] {
+            std::fs::write(self.own().join(n), text).unwrap();
+        }
     }
 
     fn report(&self, name: &str, text: &str, at: &str) {
@@ -76,20 +91,29 @@ impl World {
         let input =
             json!({"session_id": id, "transcript_path": p, "hook_event_name": "SessionStart"});
         mark(&self.data, input.to_string().as_bytes(), NOW, false).unwrap();
-        sweep_with(&self.data, NOW, false, &ClientHomes::none(), &mut || {}).unwrap();
+        sweep_with(&self.data, NOW, false, &Outside::default(), &mut || {}).unwrap();
     }
 
     fn on(&self) -> Switch {
-        switch_on(&self.state, &self.data, 2, NOW).unwrap()
+        switch_on(&self.state, &self.data, 2, NOW, &usual()).unwrap()
     }
 
     fn claim(&self, now: &str) -> Result<Claim, NotDue> {
-        claim(&self.state, &self.data, None, now).unwrap()
+        claim(&self.state, &self.data, None, now, &usual()).unwrap()
     }
 
     fn check(&self, now: &str) -> Check {
         background_check(&self.data, Some(&self.state), now)
     }
+}
+
+fn vars(all: &[(&str, &str)]) -> SignIn {
+    SignIn::from_vars(all.iter().map(|(k, v)| (k.into(), v.into())))
+}
+
+/// How the person's chats are signed in.
+fn usual() -> SignIn {
+    vars(&[("PATH", "/bin"), ("ANTHROPIC_API_KEY", "a key")])
 }
 
 fn run(at: &str, result: RunResult) -> LastRun {
@@ -109,7 +133,6 @@ fn failed(used: bool) -> RunResult {
 
 #[test]
 fn when_a_run_is_due() {
-    let changed = ["prompt.md".to_string()];
     let now = time(NOW);
     let two = "2026-12-18T12:00:00Z";
     let short = "2026-12-18T12:00:01Z";
@@ -118,28 +141,28 @@ fn when_a_run_is_due() {
     type Case<'a> = (
         bool,
         u8,
-        &'a [String],
+        Option<&'a str>,
         Option<LastRun>,
         usize,
         Result<(), NotDue>,
     );
     let cases: Vec<Case<'_>> = vec![
-        (true, 2, &[], None, 1, Ok(())),
-        (false, 2, &[], None, 1, Err(NotDue::Off)),
+        (true, 2, None, None, 1, Ok(())),
+        (false, 2, None, None, 1, Err(NotDue::Off)),
         (
             true,
             2,
-            &changed,
+            Some("gone"),
             None,
             1,
-            Err(NotDue::Changed(changed.to_vec())),
+            Err(NotDue::Broken("gone".into())),
         ),
-        (true, 2, &[], None, 0, Err(NotDue::NothingWaits)),
-        (true, 2, &[], Some(run(two, RunResult::Ok)), 1, Ok(())),
+        (true, 2, None, None, 0, Err(NotDue::NothingWaits)),
+        (true, 2, None, Some(run(two, RunResult::Ok)), 1, Ok(())),
         (
             true,
             2,
-            &[],
+            None,
             Some(run(short, RunResult::Ok)),
             1,
             next(short, 2),
@@ -148,25 +171,25 @@ fn when_a_run_is_due() {
         (
             true,
             2,
-            &[],
-            Some(run(day, RunResult::NotKnown)),
+            None,
+            Some(run(day, RunResult::NoReport)),
             1,
             next(day, 2),
         ),
         // Failed before it used anything: after a day.
-        (true, 2, &[], Some(run(day, failed(false))), 1, Ok(())),
-        (true, 14, &[], Some(run(day, failed(false))), 1, Ok(())),
+        (true, 2, None, Some(run(day, failed(false))), 1, Ok(())),
+        (true, 14, None, Some(run(day, failed(false))), 1, Ok(())),
         (
             true,
             2,
-            &[],
+            None,
             Some(run("2026-12-19T12:01:00Z", failed(false))),
             1,
             next("2026-12-19T12:01:00Z", 1),
         ),
         // Failed at its limit, on the person's plan: the whole interval.
-        (true, 2, &[], Some(run(day, failed(true))), 1, next(day, 2)),
-        (true, 1, &[], Some(run(day, RunResult::Ok)), 1, Ok(())),
+        (true, 2, None, Some(run(day, failed(true))), 1, next(day, 2)),
+        (true, 1, None, Some(run(day, RunResult::Ok)), 1, Ok(())),
     ];
     for (i, (on, days, files, last, waiting, want)) in cases.into_iter().enumerate() {
         assert_eq!(
@@ -181,12 +204,15 @@ fn when_a_run_is_due() {
 fn one_start_per_interval_and_none_while_nothing_waits() {
     let w = world();
     assert_eq!(w.claim(NOW), Err(NotDue::Off));
-    assert!(!w.state.exists(), "a look leaves nothing behind");
+    assert!(
+        !w.own().with_extension("lock").exists(),
+        "a look leaves nothing behind"
+    );
     w.on();
     let c = w.claim(NOW).unwrap();
     assert!(c.script.ends_with(RUN_SCRIPT) && c.script.is_file());
     assert!(matches!(w.claim(&later(1, 0)), Err(NotDue::TooSoon(_))));
-    assert!(w.check(NOW).text.contains("its result is not known"));
+    assert!(w.check(NOW).text.contains("has not reported yet"));
     assert!(w.claim(&later(2, 0)).is_ok());
     // Switching it on again does not forget the last start.
     w.on();
@@ -218,34 +244,78 @@ fn a_running_chat_does_not_wait() {
     );
     w.on();
     assert_eq!(
-        claim(&w.state, &w.data, Some("s-old"), NOW).unwrap(),
+        claim(&w.state, &w.data, Some("s-old"), NOW, &usual()).unwrap(),
         Err(NotDue::NothingWaits)
     );
     w.chat("s-now", NOW);
     assert_eq!(waiting_for_run(&w.data, None, at).unwrap(), 1);
 }
 
+/// Whoever can write into the data folder cannot have anything started.
 #[test]
-fn a_changed_file_stops_it_until_it_is_switched_on_again() {
+fn nothing_in_the_data_folder_is_run() {
+    let w = world();
+    std::fs::create_dir_all(w.dir()).unwrap();
+    for n in ["prompt.md", "mcp.json", RUN_SCRIPT] {
+        std::fs::write(w.dir().join(n), "planted").unwrap();
+    }
+    std::fs::remove_dir_all(w.own()).unwrap();
+    let e = switch_on(&w.state, &w.data, 2, NOW, &usual()).unwrap_err();
+    assert!(e.to_string().contains("there is no prompt.md"), "{e}");
+    w.files();
+    w.on();
+    assert_eq!(w.claim(NOW).unwrap().script, w.own().join(RUN_SCRIPT));
+    let real = std::fs::canonicalize(&w.data).unwrap();
+    let state = std::fs::canonicalize(w.own()).unwrap();
+    assert!(!state.starts_with(real));
+}
+
+/// The state folder lies inside the data folder: what is there came with it.
+#[test]
+fn a_switch_inside_the_data_folder_starts_nothing() {
     let w = world();
     w.on();
-    for n in ["prompt.md", "mcp.json", RUN_SCRIPT] {
-        w.file(n, "changed");
-        assert_eq!(w.claim(NOW), Err(NotDue::Changed(vec![n.into()])));
-        let c = w.check(NOW);
-        assert_eq!(c.state, Standing::Missing);
-        assert!(c.text.contains(n) && c.text.contains("changed since you switched it on"));
-        w.file(n, n);
-    }
-    std::fs::remove_file(w.dir().join("mcp.json")).unwrap();
-    assert!(matches!(w.claim(NOW), Err(NotDue::Changed(_))));
+    let inside = w.data.join("state");
+    std::fs::rename(&w.state, &inside).unwrap();
+    assert!(claim(&inside, &w.data, None, NOW, &usual()).is_err());
+    assert!(switch_on(&inside, &w.data, 2, NOW, &usual()).is_err());
+    assert!(run_folder(&inside, &w.data).is_err());
+    assert!(read_switch(&inside, &w.data).is_err());
+    let c = background_check(&w.data, Some(&inside), NOW);
     assert!(
-        switch_on(&w.state, &w.data, 2, NOW).is_err(),
-        "a file is missing"
+        c.state == Standing::Missing && c.text.contains("inside the data folder"),
+        "{c:?}"
     );
-    w.file("mcp.json", "mine");
+}
+
+#[test]
+fn a_program_that_is_gone_starts_nothing_and_a_new_one_in_its_place_does() {
+    let w = world();
+    let program = w.tmp.path().join("europenny.exe");
+    std::fs::write(&program, "old").unwrap();
+    std::fs::write(w.own().join("mcp.json"), w.mcp(&program)).unwrap();
     w.on();
+    std::fs::remove_file(&program).unwrap();
+    assert!(matches!(w.claim(NOW), Err(NotDue::Broken(_))));
+    let c = w.check(NOW);
+    assert!(
+        c.state == Standing::Missing
+            && c.text.contains("europenny.exe")
+            && c.text.contains("not there"),
+        "{c:?}"
+    );
+    std::fs::write(&program, "new").unwrap();
+    assert_eq!(w.check(NOW).state, Standing::Done);
     assert!(w.claim(NOW).is_ok());
+    // A further server, and no program at all.
+    let two = r#"{"mcpServers":{"europenny":{"command":"/x"},"b":{"command":"/y"}}}"#;
+    assert!(server_command(two).unwrap_err().contains("another server"));
+    assert!(server_command(r#"{"mcpServers":{"europenny":{}}}"#).is_err());
+    assert!(server_command(r#"{"mcpServers":{"b":{"command":"/y"}}}"#).is_err());
+    assert_eq!(
+        server_command(r#"{"mcpServers":{"europenny":{"command":"/x"}}}"#).as_deref(),
+        Ok("/x")
+    );
 }
 
 #[test]
@@ -254,24 +324,171 @@ fn a_copied_folder_starts_nothing() {
     w.on();
     // On another computer: the same folder, another state folder.
     let other = w.tmp.path().join("other-state");
-    assert_eq!(claim(&other, &w.data, None, NOW).unwrap(), Err(NotDue::Off));
+    assert_eq!(
+        claim(&other, &w.data, None, NOW, &usual()).unwrap(),
+        Err(NotDue::Off)
+    );
     assert_eq!(read_switch(&other, &w.data).unwrap(), None);
     // Here: a copy beside it is another folder.
     let copy = w.tmp.path().join("copy");
     std::fs::rename(&w.data, &copy).unwrap();
-    assert_eq!(claim(&w.state, &copy, None, NOW).unwrap(), Err(NotDue::Off));
-    // Two folders on one computer have a switch each.
-    ensure_data_dir(&w.data).unwrap();
-    switch_on(&w.state, &copy, 3, NOW).unwrap();
-    assert_eq!(read_switch(&w.state, &copy).unwrap().unwrap().every_days, 3);
     assert_eq!(
-        read_switch(&w.state, &w.data).unwrap().unwrap().every_days,
-        2
+        claim(&w.state, &copy, None, NOW, &usual()).unwrap(),
+        Err(NotDue::Off)
     );
-    // Never inside the data folder, where it would be copied along.
-    let inside = copy.join("state");
-    assert!(switch_on(&inside, &copy, 2, NOW).is_err());
-    assert_eq!(read_switch(&inside, &copy).unwrap(), None);
+    assert_eq!(read_switch(&w.state, &copy).unwrap(), None);
+}
+
+/// A chat of a project with an endpoint or a key of its own starts nothing;
+/// the next usual one does.
+#[test]
+fn a_chat_signed_in_elsewhere_starts_nothing() {
+    let w = world();
+    let s = w.on();
+    let kept = serde_json::to_string(&s).unwrap();
+    assert!(
+        !kept.contains("a key") && !kept.contains("ANTHROPIC"),
+        "{kept}"
+    );
+    let other = vars(&[
+        ("ANTHROPIC_API_KEY", "a key"),
+        ("ANTHROPIC_BASE_URL", "http://elsewhere"),
+    ]);
+    let from = |v: &SignIn, now: &str| claim(&w.state, &w.data, None, now, v).unwrap();
+    assert_eq!(from(&other, NOW), Err(NotDue::OtherSignIn));
+    assert_eq!(w.check(NOW).state, Standing::Done, "no interval went by");
+    let c = w.check(&later(3, 0));
+    assert!(
+        c.state == Standing::Missing && c.text.contains("signed in elsewhere"),
+        "{c:?}"
+    );
+    assert!(from(&usual(), &later(3, 0)).is_ok());
+    assert_eq!(w.check(&later(3, 1)).state, Standing::Done);
+}
+
+#[test]
+fn what_counts_as_signed_in_elsewhere() {
+    let same = |a: &[(&str, &str)], b: &[(&str, &str)]| vars(a) == vars(b);
+    for k in [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "CLAUDE_CONFIG_DIR",
+        "CLAUDE_CODE_USE_BEDROCK",
+        "ANTHROPIC_BEDROCK_BASE_URL",
+        "anthropic_base_url",
+    ] {
+        assert!(
+            !same(&[(k, "1")], &[]) && !same(&[(k, "1")], &[(k, "2")]),
+            "{k}"
+        );
+        assert!(same(&[(k, "")], &[]), "{k}");
+    }
+    // Tokens are renewed: only that there is one counts.
+    for k in ["ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"] {
+        assert!(
+            !same(&[(k, "1")], &[]) && same(&[(k, "1")], &[(k, "2")]),
+            "{k}"
+        );
+    }
+    for k in [
+        "PATH",
+        "CLAUDE_CODE_SESSION_ID",
+        "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    ] {
+        assert!(same(&[(k, "1")], &[]), "{k}");
+    }
+    // Two switches with the same sign-in do not look the same.
+    let (a, b) = (world(), world());
+    assert_ne!(
+        serde_json::to_value(a.on()).unwrap()["sign_in"],
+        serde_json::to_value(b.on()).unwrap()["sign_in"]
+    );
+}
+
+/// What keeps it from working stands in the status, with the reason.
+#[test]
+fn the_status_says_why_it_does_not_work() {
+    let w = world();
+    w.on();
+    // The look itself fails.
+    let queue = w.data.join(QUEUE_FILE);
+    let bytes = std::fs::read(&queue).unwrap();
+    std::fs::remove_file(&queue).unwrap();
+    std::fs::create_dir(&queue).unwrap();
+    assert!(claim(&w.state, &w.data, None, NOW, &usual()).is_err());
+    std::fs::remove_dir(&queue).unwrap();
+    std::fs::write(&queue, bytes).unwrap();
+    let c = w.check(NOW);
+    assert!(
+        c.state == Standing::Missing && c.text.contains("could not look"),
+        "{c:?}"
+    );
+    // A start that left no report.
+    assert!(w.claim(NOW).is_ok());
+    assert_eq!(w.check(&later(0, 59)).state, Standing::Done);
+    let c = w.check(&later(0, 61));
+    assert!(
+        c.state == Standing::Missing && c.text.contains("left no report"),
+        "{c:?}"
+    );
+    w.report("a.json", r#"{"is_error":false}"#, &later(0, 5));
+    assert_eq!(w.check(&later(0, 61)).state, Standing::Done);
+    // The state folder cannot be written.
+    let new = w.own().with_extension("new");
+    std::fs::create_dir(&new).unwrap();
+    let c = w.check(NOW);
+    assert!(
+        c.state == Standing::Missing && c.text.contains("cannot be written"),
+        "{c:?}"
+    );
+    std::fs::remove_dir(&new).unwrap();
+    assert_eq!(w.check(&later(0, 61)).state, Standing::Done);
+    assert!(!new.exists());
+}
+
+#[test]
+fn a_failed_run_is_told_once_a_day() {
+    let w = world();
+    let tell = |now: &str| failure_to_tell(&w.state, &w.data, now);
+    let bad = r#"{"is_error":true,"result":"Please run /login","total_cost_usd":0}"#;
+    w.report("a.json", bad, "2026-12-20T10:00:00Z");
+    assert_eq!(tell(NOW), None, "not switched on");
+    w.on();
+    assert_eq!(tell(NOW).as_deref(), Some("2026-12-20"));
+    assert_eq!(tell(NOW), None);
+    assert_eq!(tell(&later(1, 0)).as_deref(), Some("2026-12-20"));
+    w.report("b.json", r#"{"is_error":false}"#, &later(1, 5));
+    assert_eq!(tell(&later(2, 0)), None);
+}
+
+/// Without a report the log says whether the plan was used.
+#[test]
+fn a_log_alone_counts_as_unused_only_when_claude_never_began() {
+    let w = world();
+    for (i, (log, used)) in [
+        ("claude was not found on the PATH of this run", false),
+        ("claude: command not found", false),
+        ("Not logged in", false),
+        ("Invalid API key. Please run /login", false),
+        ("the connection was lost", true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        w.report("a.log", log, &later(0, i as i64));
+        let r = last_report(&w.data).unwrap().unwrap().result;
+        assert!(
+            matches!(r, RunResult::Failed { used: u, .. } if u == used),
+            "{log}: {r:?}"
+        );
+    }
+}
+
+#[test]
+fn a_chat_dated_in_the_future_is_not_running() {
+    let w = world();
+    w.chat("s-ahead", "2027-12-20T08:00:00Z");
+    assert_eq!(waiting_for_run(&w.data, None, time(NOW)).unwrap(), 2);
 }
 
 #[test]
@@ -307,7 +524,7 @@ fn off_is_off() {
     let c = w.check(NOW);
     assert!(c.state == Standing::Missing && c.text.contains("switched off"));
     for bad in [0, 15] {
-        assert!(switch_on(&w.state, &w.data, bad, NOW).is_err());
+        assert!(switch_on(&w.state, &w.data, bad, NOW, &usual()).is_err());
     }
     // A switch that cannot be understood starts nothing, and can be reset.
     w.on();
@@ -318,8 +535,8 @@ fn off_is_off() {
         .find(|p| p.extension().is_some_and(|x| x == "json"))
         .unwrap();
     std::fs::write(&file, "{").unwrap();
-    assert!(claim(&w.state, &w.data, None, NOW).is_err());
-    assert_eq!(w.check(NOW).state, Standing::NotKnown);
+    assert!(claim(&w.state, &w.data, None, NOW, &usual()).is_err());
+    assert_eq!(w.check(NOW).state, Standing::Missing);
     assert!(switch_off(&w.state, &w.data, NOW).unwrap());
     assert_eq!(read_switch(&w.state, &w.data).unwrap(), None);
 }
@@ -327,6 +544,9 @@ fn off_is_off() {
 #[test]
 fn the_status_says_who_starts_it_and_how_it_went() {
     let w = world();
+    assert_eq!(w.check(NOW).state, Standing::Missing, "no switch");
+    std::fs::create_dir_all(w.dir()).unwrap();
+    std::fs::write(w.dir().join("run.sh"), "r").unwrap();
     assert_eq!(w.check(NOW).state, Standing::NotKnown, "files, no switch");
     // A run set up by hand that fails every night is not done.
     w.report(
@@ -421,7 +641,7 @@ fn a_report_named_after_a_time_started_then() {
     w.report("2026-12-19-030000.log", "", "2026-12-19T09:00:00Z");
     assert_eq!(
         last_report(&w.data).unwrap().unwrap().result,
-        RunResult::NotKnown
+        RunResult::NoReport
     );
 }
 

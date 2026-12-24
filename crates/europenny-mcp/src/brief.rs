@@ -130,6 +130,10 @@ pub struct BriefFacts {
     /// (a stored brief older than an hour). Never stored.
     #[serde(skip)]
     pub as_of: Option<String>,
+    /// The day of the last background run, when that failed and it is to be
+    /// said now ([`europenny_sessions::failure_to_tell`]). Never stored.
+    #[serde(skip)]
+    pub failed: Option<String>,
 }
 
 impl BriefFacts {
@@ -254,6 +258,11 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
     }
     if let Some(t) = &f.as_of {
         lines.push(as_of_line(t));
+    }
+    if let Some(day) = &f.failed {
+        lines.push(format!(
+            "The last background catch-up failed ({day}); setup says why."
+        ));
     }
     if f.held.incomplete {
         lines.push(NOT_READ_IN_FULL.to_string());
@@ -410,6 +419,7 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         bank_ends,
         created: None,
         as_of: None,
+        failed: None,
     })
 }
 
@@ -509,6 +519,7 @@ pub fn stored_brief_file(f: &BriefFacts, built: &str) -> Result<String, String> 
         facts: BriefFacts {
             created: None,
             as_of: None,
+            failed: None,
             ..f.clone()
         },
     };
@@ -611,8 +622,14 @@ fn as_of_line(built: &str) -> String {
 /// What a chat is told from a stored brief at `now`, with `created` the
 /// data folder made just now: the brief made from the stored facts, said
 /// as of when once they are an hour old or older, all within
-/// [`BRIEF_CHARS`]. A pure function.
-pub fn stored_brief_text(s: &StoredBrief, now: &str, created: Option<String>) -> String {
+/// [`BRIEF_CHARS`]. `failed` is the day of a failed background run to tell
+/// of. A pure function.
+pub fn stored_brief_text(
+    s: &StoredBrief,
+    now: &str,
+    created: Option<String>,
+    failed: Option<String>,
+) -> String {
     let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
     let old = match (parse(&s.built), parse(now)) {
         (Some(b), Some(n)) => (n - b).num_minutes() >= STORED_FRESH_MINUTES,
@@ -620,6 +637,7 @@ pub fn stored_brief_text(s: &StoredBrief, now: &str, created: Option<String>) ->
     };
     render_brief(&BriefFacts {
         created,
+        failed,
         as_of: old.then(|| s.built.clone()),
         ..s.facts.clone()
     })
@@ -717,6 +735,7 @@ mod tests {
             bank_ends: Some("2026-11-30".into()),
             created: None,
             as_of: None,
+            failed: None,
         };
         assert_eq!(
             render_brief(&f),
@@ -1048,6 +1067,7 @@ mod tests {
             bank_ends: Some("2026-11-30".into()),
             created: None,
             as_of: None,
+            failed: None,
         }
     }
 
@@ -1062,9 +1082,9 @@ mod tests {
         assert!(!file.contains("europenny holds"), "facts, not text: {file}");
         let s = parse_stored_brief(&file).unwrap();
         assert_eq!((s.built.as_str(), &s.facts), (built, &f));
-        let fresh = stored_brief_text(&s, "2026-12-20T08:59:00.000Z", None);
+        let fresh = stored_brief_text(&s, "2026-12-20T08:59:00.000Z", None, None);
         assert_eq!(fresh, render_brief(&f));
-        let old = stored_brief_text(&s, "2026-12-20T09:00:00.000Z", None);
+        let old = stored_brief_text(&s, "2026-12-20T09:00:00.000Z", None, None);
         assert!(
             old.starts_with("europenny: this summary is as of 2026-12-20 08:00 UTC;")
                 && old.ends_with(&fresh),
@@ -1080,6 +1100,11 @@ mod tests {
             &s,
             "2026-12-21T09:00:00.000Z",
             Some("C:/".to_string() + &"x".repeat(200)),
+            Some("2026-12-20".into()),
+        );
+        assert!(
+            text.contains("The last background catch-up failed (2026-12-20); setup says why."),
+            "{text}"
         );
         assert!(
             text.chars().count() <= BRIEF_CHARS,

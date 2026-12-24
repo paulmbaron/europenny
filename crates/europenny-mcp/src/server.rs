@@ -140,7 +140,10 @@ impl EuropennyServer {
         }
         let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        let text = crate::brief::stored_brief_text(&b, &now, None);
+        let state = self.settings.outside.state.as_deref();
+        let failed = state
+            .and_then(|s| europenny_sessions::failure_to_tell(s, &self.settings.data_dir, &now));
+        let text = crate::brief::stored_brief_text(&b, &now, None, failed);
         Some(crate::brief::offer_once(
             &self.settings.data_dir,
             text,

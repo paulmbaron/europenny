@@ -14,9 +14,10 @@ use std::path::{Path, PathBuf};
 use europenny_intake::{JournalEntry, JournalLock};
 use serde::{Deserialize, Serialize};
 
-use crate::client::{Client, ClientHomes, FoundClient, found_clients, list_transcripts};
+use crate::client::{Client, FoundClient, found_clients, list_transcripts};
 use crate::error::{SessionError, io_err};
 use crate::names::{root_problem, session_id_problem, transcript_path_problem};
+use crate::onboarding::Outside;
 use crate::transcript::{Probe, probe, read_transcript_file_at};
 
 /// The folder below `_europenny` that holds everything of this crate.
@@ -398,13 +399,26 @@ pub struct MarkStart {
     pub registered: bool,
 }
 
-/// [`mark`], with the line a starting session is told and whether the
-/// data folder was made just now.
+/// [`mark_start_with`] without a state folder.
 pub fn mark_start(
     data_dir: &Path,
     input: &[u8],
     now: &str,
     own: bool,
+) -> Result<MarkStart, SessionError> {
+    mark_start_with(data_dir, input, now, own, None)
+}
+
+/// [`mark`], with the line a starting session is told and whether the
+/// data folder was made just now. `state` is the person's state folder: a
+/// chat folder learned now is read from when they agreed to there
+/// ([`crate::read_past`]).
+pub fn mark_start_with(
+    data_dir: &Path,
+    input: &[u8],
+    now: &str,
+    own: bool,
+    state: Option<&Path>,
 ) -> Result<MarkStart, SessionError> {
     let mut m = parse_hook_input(input, now).map_err(SessionError::refused)?;
     // A data folder that does not exist yet is made (its parent must
@@ -438,7 +452,13 @@ pub fn mark_start(
                 }
             }
             Ok(_) => {
-                let h = crate::setup::learn_from_hook(data_dir, &m.transcript, &m.session_id, now);
+                let h = crate::setup::learn_from_hook(
+                    data_dir,
+                    &m.transcript,
+                    &m.session_id,
+                    now,
+                    state,
+                );
                 note = h.note;
                 h.roots
             }
@@ -2235,6 +2255,8 @@ pub struct SweepReport {
     pub before_learned: usize,
     /// Clients without hooks found by this sweep, by name.
     pub found: Vec<&'static str>,
+    /// From when on the chats of each of these are read (RFC 3339, UTC).
+    pub found_since: Vec<String>,
     /// Threads the person did not type (a Codex subagent or script): never
     /// read.
     pub not_the_persons: usize,
@@ -2301,9 +2323,10 @@ impl SweepReport {
                 self.before_learned
             ));
         }
-        for c in &self.found {
+        for (c, since) in self.found.iter().zip(&self.found_since) {
+            let at = since.get(..16).unwrap_or(since).replacen('T', " ", 1);
             s.push_str(&format!(
-                "  found {c} chats: read from now on, and what is typed in them is copied like in any other chat\n"
+                "  found {c} chats: what was typed in them since {at} UTC is read and copied, like in any other chat\n"
             ));
         }
         for (n, what) in [
@@ -2441,15 +2464,15 @@ pub(crate) fn unregistered(cfg: &SessionsConfig, entries: &[QueueEntry]) -> usiz
 /// transcript is read once per sweep: the queue step's read is handed to
 /// the archive step.
 pub fn sweep(data_dir: &Path, now: &str, dry_run: bool) -> Result<SweepReport, SessionError> {
-    sweep_with(data_dir, now, dry_run, &ClientHomes::none(), &mut || {})
+    sweep_with(data_dir, now, dry_run, &Outside::default(), &mut || {})
 }
 
-/// Find the clients that keep transcripts in `homes` and were not found
+/// Find the clients that keep transcripts in `outside.homes` and were not found
 /// before, remember them with the time and take them into `cfg`. In a dry
 /// run nothing is remembered.
 fn find_clients(
     data_dir: &Path,
-    homes: &ClientHomes,
+    outside: &Outside,
     lock: Option<&JournalLock>,
     entries: &[QueueEntry],
     now: &str,
@@ -2462,10 +2485,11 @@ fn find_clients(
         ));
         return Ok(());
     }
-    let mut present = homes.present();
+    let mut present = outside.homes.present();
     present.retain(|(c, _)| !cfg.left_out(*c));
     let known = found_clients(data_dir).map_err(SessionError::refused)?;
-    let agreed = crate::onboarding::agreed_since(data_dir).unwrap_or_default();
+    let state = outside.state.as_deref();
+    let agreed = crate::onboarding::agreed_since(state, data_dir).unwrap_or_default();
     let (next, new) =
         crate::client::next_clients(&known, &present, entries, agreed.as_deref(), now);
     if new == 0 {
@@ -2474,15 +2498,15 @@ fn find_clients(
     if let Some(lock) = lock {
         crate::client::store_clients(lock, &next)?;
     }
-    rep.found = next[known.len()..]
-        .iter()
-        .map(|c| c.client.label())
-        .collect();
+    for c in &next[known.len()..] {
+        rep.found.push(c.client.label());
+        rep.found_since.push(c.found.clone());
+    }
     cfg.take_clients(next);
     Ok(())
 }
 
-/// [`sweep`] that also looks for clients without hooks in `homes`, with
+/// [`sweep`] that also looks for clients without hooks in `outside.homes`, with
 /// `before_archive` run after the queue is written and the
 /// lock let go, before the archive step (the command line stores the start
 /// brief there, so a sweep cut off while archiving has refreshed it).
@@ -2490,7 +2514,7 @@ pub fn sweep_with(
     data_dir: &Path,
     now: &str,
     dry_run: bool,
-    homes: &ClientHomes,
+    outside: &Outside,
     before_archive: &mut dyn FnMut(),
 ) -> Result<SweepReport, SessionError> {
     if dry_run {
@@ -2509,7 +2533,7 @@ pub fn sweep_with(
         ..SweepReport::default()
     };
     let known = read_queue(data_dir)?.entries;
-    find_clients(data_dir, homes, None, &known, now, &mut cfg, &mut rep)?;
+    find_clients(data_dir, outside, None, &known, now, &mut cfg, &mut rep)?;
     // The folders are listed before the lock is taken: a large or slow one
     // never keeps another write waiting.
     let own_roots = cfg.roots.len();
@@ -2542,7 +2566,7 @@ pub fn sweep_with(
         cfg = sessions_config(data_dir)?;
         find_clients(
             data_dir,
-            homes,
+            outside,
             Some(lock),
             &l.queue.entries,
             now,

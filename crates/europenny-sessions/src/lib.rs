@@ -54,8 +54,9 @@ pub use archive::{
 };
 pub use background::{
     BACKGROUND_ITEM, Claim, EVERY_DAYS, LastRun, MAX_EVERY_DAYS, NotDue, RUN_SCRIPT, RunResult,
-    STATE_ENV, Switch, chat_started, claim, due, every, last_report, read_switch, session_variable,
-    start_failed, started_by_program, state_folder, switch_off, switch_on, waiting_for_run,
+    STATE_ENV, SignIn, Switch, chat_started, claim, due, every, failure_to_tell, last_report,
+    read_switch, run_folder, server_command, session_variable, start_failed, started_by_program,
+    state_folder, switch_off, switch_on, waiting_for_run,
 };
 pub use client::{
     CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,
@@ -86,9 +87,9 @@ pub use notefile::{
     render_note_file,
 };
 pub use onboarding::{
-    AGREED_FILE, Check, MAX_PAST_DAYS, NIGHTLY_DIR, Outside, POINTER_BLOCK, POINTER_END,
-    POINTER_ITEM, POINTER_START, Past, REPORTS_DIR, Standing, chats_waiting, codex_server,
-    move_back, read_past, setup_checks,
+    Check, MAX_PAST_DAYS, NIGHTLY_DIR, Outside, POINTER_BLOCK, POINTER_END, POINTER_ITEM,
+    POINTER_START, Past, REPORTS_DIR, Standing, chats_waiting, codex_server, move_back, read_past,
+    setup_checks,
 };
 pub use project::{
     CARD_DECISIONS, CARD_LOG_BLOCKS, CARD_OPEN_BLOCKS, Checked, DistinctFrom, FieldChange,
@@ -109,10 +110,10 @@ pub use queue::{
     SPOOL_TMP_PREFIX, Seen, SessionsConfig, Spool, SpoolMark, Stat, State, SweepReport,
     after_learned, below_root, beyond_noted, boundary_for_new, closed, content_boundary, coverage,
     entry_read_from, find_in_roots, gone_before_read, hide_before, in_reading_run, link_on_the_way,
-    mark, mark_start, newest, not_started, noted_part, now_text, parse_hook_input, partly_read,
-    queue_view, read_queue, read_spool, register, register_from_roots, sessions_config,
-    settle_beyond, spool_waiting, stamp_read_from, start_line, start_refusal, stat, stat_of, sweep,
-    sweep_with, tmp_is_young, visible,
+    mark, mark_start, mark_start_with, newest, not_started, noted_part, now_text, parse_hook_input,
+    partly_read, queue_view, read_queue, read_spool, register, register_from_roots,
+    sessions_config, settle_beyond, spool_waiting, stamp_read_from, start_line, start_refusal,
+    stat, stat_of, sweep, sweep_with, tmp_is_young, visible,
 };
 pub use recent::{
     ChatWork, LIVE_BYTES, LIVE_CHAT_BYTES, LIVE_TIME, Origins, Reach, RecentRequest, RecentWork,

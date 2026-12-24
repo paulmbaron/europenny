@@ -1,12 +1,13 @@
-//! `europenny nightly`: the files of the run without the person, in
-//! `_europenny/nightly/`. With `--at-start` it also switches on that the run
-//! starts in the background when a chat starts (`europenny_sessions::claim`);
-//! else it prints the lines that have the system's scheduler start it. It
+//! `europenny nightly`: the files of the run without the person. With
+//! `--at-start` they lie in the person's state folder, and it switches on that
+//! the run starts in the background when a chat starts
+//! (`europenny_sessions::claim`); nothing in the data folder is run then.
+//! Else they lie in `_europenny/nightly/`, and it prints the lines that have the system's scheduler start it. It
 //! registers nothing with the system: the person, or a chat on their word,
 //! runs the lines it prints.
 //!
-//! The run script names no path but the folder of `claude` (it starts from
-//! its own folder). That, `mcp.json` and the printed lines are each quoted by
+//! The run script finds its prompt and `mcp.json` beside itself and names the
+//! folder of `claude`, in the state folder also the data folder. These, `mcp.json` and the printed lines are each quoted by
 //! the rules of what reads them. The texts for every system are pure functions, tested on
 //! all of them.
 
@@ -17,7 +18,7 @@ use clap::Parser;
 use europenny_intake::{JournalEntry, JournalLock, shown};
 use europenny_sessions::{
     EVERY_DAYS, MAX_EVERY_DAYS, NIGHTLY_DIR, REPORTS_DIR, RUN_ENV, STATE_ENV, every,
-    in_reading_run, now_text, switch_off, switch_on,
+    in_reading_run, now_text, run_folder, server_command, switch_off, switch_on,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -28,7 +29,7 @@ const PROMPT: &str = include_str!("../../../docs/NIGHTLY-PROMPT.md");
 #[derive(Parser, Debug)]
 #[command(
     name = "europenny nightly",
-    about = "Write the files of the run that catches up without you into _europenny/nightly/. With --at-start it runs in the background when a chat starts; else the lines for your system's scheduler are printed. Nothing is registered with the system"
+    about = "Write the files of the run that catches up without you. With --at-start it runs in the background when a chat starts, from files in your own settings folder; else the files go into _europenny/nightly/ and the lines for your system's scheduler are printed. Nothing is registered with the system"
 )]
 struct Cli {
     /// The data folder
@@ -111,23 +112,38 @@ fn mcp_json(program: &str, data: &str) -> String {
     format!("{v:#}\n")
 }
 
-/// The options of the run, the same everywhere (docs/UNATTENDED.md). The
-/// settings file is named from the data folder, where the run starts.
-fn options(budget: &str) -> String {
+/// The options of the run, the same everywhere (docs/UNATTENDED.md), with
+/// `mcp`, the settings file as the script writes it.
+fn options(budget: &str, mcp: &str) -> String {
     format!(
-        "--model sonnet --restricted --tools \"Read\" --allowedTools \"Read,mcp__europenny\" --strict-mcp-config --mcp-config \"_europenny/nightly/mcp.json\" --max-budget-usd {budget} --no-session-persistence --output-format json"
+        "--model sonnet --restricted --tools \"Read\" --allowedTools \"Read,mcp__europenny\" --strict-mcp-config --mcp-config {mcp} --max-budget-usd {budget} --no-session-persistence --output-format json"
     )
 }
 
 /// The run script. A pure function; plain ASCII, as Windows PowerShell reads
 /// a file without a mark in the system's own code page.
 /// `claude` is the folder it was found in: a scheduler starts with a short
-/// PATH, without what nvm, volta, bun or npm add in a shell.
-fn run_script(system: System, budget: &str, claude: Option<&str>) -> String {
-    let options = options(budget);
+/// PATH, without what nvm, volta, bun or npm add in a shell. `data` is the
+/// data folder for a script that lies elsewhere; without it the script lies
+/// in `_europenny/nightly/` and finds the folder from there.
+fn run_script(system: System, budget: &str, claude: Option<&str>, data: Option<&str>) -> String {
+    const IN_DATA: &str = "\"_europenny/nightly/mcp.json\"";
     match system {
         System::Windows => {
             let found = claude.map_or(String::new(), |d| format!(" + ';' + {}", ps_quote(d)));
+            let (mcp, reports, folder) = match data {
+                None => (
+                    IN_DATA,
+                    "Join-Path $PSScriptRoot 'reports'".to_string(),
+                    "(Split-Path -Parent (Split-Path -Parent $PSScriptRoot))".to_string(),
+                ),
+                Some(d) => (
+                    "(Join-Path $PSScriptRoot 'mcp.json')",
+                    format!("Join-Path {} '_europenny\\nightly\\reports'", ps_quote(d)),
+                    ps_quote(d),
+                ),
+            };
+            let options = options(budget, mcp);
             let text = format!(
                 r#"# europenny: the nightly run. Written by `europenny nightly`, yours to change.
 # The report is written to reports\<time>.json, errors to reports\<time>.log.
@@ -137,11 +153,11 @@ $OutputEncoding = $utf8
 try {{ [Console]::OutputEncoding = $utf8 }} catch {{ }}
 $env:{RUN_ENV} = '1'
 $env:PATH = $env:PATH + ';' + (Join-Path $env:USERPROFILE '.local\bin'){found}
-$reports = Join-Path $PSScriptRoot 'reports'
+$reports = {reports}
 [void][IO.Directory]::CreateDirectory($reports)
 $name = Join-Path $reports (Get-Date -Format 'yyyy-MM-dd-HHmmss')
 $prompt = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'prompt.md'), $utf8)
-Set-Location -LiteralPath (Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
+Set-Location -LiteralPath {folder}
 if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {{
     [IO.File]::WriteAllText("$name.log", 'claude was not found on the PATH of this run', $utf8)
     exit 127
@@ -167,12 +183,28 @@ exit $code
         }
         System::MacOs | System::Linux => {
             let found = claude.map_or(String::new(), |d| format!(":{}", sh_quote(d)));
+            let (mcp, go, prompt) = match data {
+                None => (
+                    IN_DATA,
+                    r#"cd "$(dirname "$0")/../..""#.to_string(),
+                    "_europenny/nightly/prompt.md",
+                ),
+                Some(d) => (
+                    r#""$here/mcp.json""#,
+                    format!(
+                        "here=$(cd \"$(dirname \"$0\")\" && pwd) || exit 1\ncd {}",
+                        sh_quote(d)
+                    ),
+                    r#""$here/prompt.md""#,
+                ),
+            };
+            let options = options(budget, mcp);
             format!(
                 r#"#!/bin/sh
 # europenny: the nightly run. Written by `europenny nightly`, yours to change.
 # The report is written to reports/<time>.json, errors to reports/<time>.log.
 unset CDPATH
-cd "$(dirname "$0")/../.." || exit 1
+{go} || exit 1
 {RUN_ENV}=1
 export {RUN_ENV}
 # A scheduler starts with a short PATH: the usual places of claude.
@@ -184,7 +216,7 @@ if ! command -v claude >/dev/null 2>&1; then
     echo "claude was not found on the PATH of this run: $PATH" >"$name.log"
     exit 127
 fi
-claude -p {options} <_europenny/nightly/prompt.md >"$name.tmp" 2>"$name.log"
+claude -p {options} <{prompt} >"$name.tmp" 2>"$name.log"
 code=$?
 if [ -s "$name.tmp" ]; then mv "$name.tmp" "$name.json"; else rm -f "$name.tmp"; fi
 [ -s "$name.log" ] || rm -f "$name.log"
@@ -207,15 +239,28 @@ fn claude_folder(system: System, path: &std::ffi::OsStr) -> Option<PathBuf> {
 }
 
 /// What `mcp.json` gives the run.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum Server {
-    /// europenny with the unattended profile on this folder.
-    Right,
+    /// The unattended profile on this folder, served by this program.
+    Right(String),
     /// The same on another folder, or on one that cannot be told.
     OtherFolder,
-    /// No server europenny, or not with the unattended profile: nothing
-    /// holds the run within its bounds.
+    /// No server europenny, a further one, a program that is not there, or
+    /// not the unattended profile: nothing holds the run within its bounds.
     Unbound,
+}
+
+/// Whether the program `command` is there: by its path, or as a plain name on
+/// the PATH given.
+fn is_there(command: &str, path: &std::ffi::OsStr) -> bool {
+    let c = Path::new(command);
+    if c.components().count() == 1 && !c.is_absolute() {
+        let names = [command.to_string(), format!("{command}.exe")];
+        return std::env::split_paths(path)
+            .filter(|d| d.is_absolute())
+            .any(|d| names.iter().any(|n| d.join(n).is_file()));
+    }
+    c.is_absolute() && c.is_file()
 }
 
 /// Look at the text of an `mcp.json`; `data` is the data folder.
@@ -236,15 +281,17 @@ fn server_of(text: &str, data: &Path) -> Server {
             }
         })
     };
-    if after("--profile") != Some("unattended") {
-        return Server::Unbound;
-    }
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let command = match server_command(text) {
+        Ok(c) if is_there(&c, &path) && after("--profile") == Some("unattended") => c,
+        _ => return Server::Unbound,
+    };
     let same = after("--data").map(Path::new).is_some_and(|d| {
         d.is_absolute()
             && matches!((std::fs::canonicalize(d), std::fs::canonicalize(data)), (Ok(a), Ok(b)) if a == b)
     });
     if same {
-        Server::Right
+        Server::Right(command)
     } else {
         Server::OtherFolder
     }
@@ -253,7 +300,7 @@ fn server_of(text: &str, data: &Path) -> Server {
 /// What `mcp.json` must hold, in words.
 fn server_wanted(data: &str) -> String {
     format!(
-        "one server named `europenny`, with this data folder (--data {data}) and --profile unattended"
+        "one server only, named `europenny`, that starts a program that is there, with this data folder (--data {data}) and --profile unattended"
     )
 }
 
@@ -462,6 +509,33 @@ fn write_files(
     Ok(out)
 }
 
+/// The same in the person's state folder (`dir`).
+fn write_own(
+    dir: &Path,
+    files: &[(&'static str, String)],
+    dry_run: bool,
+) -> Result<Vec<(&'static str, FileState)>> {
+    let cannot = |p: &Path| format!("{} cannot be written", shown(p));
+    let mut out = Vec::new();
+    for (name, text) in files {
+        let path = dir.join(name);
+        let is = match compare(&path, text)? {
+            Some(is) => is,
+            None if dry_run => FileState::WouldWrite,
+            None => {
+                std::fs::create_dir_all(dir).with_context(|| cannot(dir))?;
+                let new = dir.join(format!("{name}.{}.new", std::process::id()));
+                std::fs::write(&new, text)
+                    .and_then(|()| std::fs::rename(&new, &path))
+                    .with_context(|| cannot(&path))?;
+                FileState::Written
+            }
+        };
+        out.push((*name, is));
+    }
+    Ok(out)
+}
+
 /// A path as text for the files and lines: absolute, and without what no
 /// quoting carries through a scheduler.
 pub(crate) fn path_text(p: &Path, what: &str) -> Result<String> {
@@ -473,13 +547,18 @@ pub(crate) fn path_text(p: &Path, what: &str) -> Result<String> {
     }
     // The long form of a Windows path is not taken by every program.
     Ok(match s.strip_prefix(r"\\?\") {
-        Some(rest) if !rest.starts_with("UNC\\") => rest.to_string(),
-        _ => s.to_string(),
+        Some(rest) => match rest.strip_prefix(r"UNC\") {
+            Some(share) => format!(r"\\{share}"),
+            None => rest.to_string(),
+        },
+        None => s.to_string(),
     })
 }
 
 /// What was done and what to know about it, for both forms of the answer.
 struct Answer {
+    /// Where the files lie, in words.
+    folder: String,
     files: Vec<(&'static str, FileState)>,
     /// Said under the files: what is the person's own, and what follows.
     notes: Vec<String>,
@@ -503,6 +582,7 @@ fn own_notes(
     files: &[(&'static str, FileState)],
     server: Server,
     data: &str,
+    at_start: bool,
 ) -> Vec<String> {
     let differs = |n: &str| files.iter().any(|f| f.0 == n && f.1 == FileState::Differs);
     let mut out = Vec::new();
@@ -511,16 +591,20 @@ fn own_notes(
             "The script uses the mcp.json that is there. It must name {}.",
             server_wanted(data)
         );
-        s.push_str(match server {
-            Server::Right => " It does.",
-            Server::OtherFolder => " It names another folder, or none that can be told.",
+        s.push_str(&match server {
+            Server::Right(program) => format!(
+                " It does, and starts {}.",
+                europenny_facts::one_line(&program)
+            ),
+            Server::OtherFolder => " It names another folder, or none that can be told.".into(),
             Server::Unbound => {
                 " It does not, so nothing holds the run within its bounds: put that right first."
+                    .into()
             }
         });
         out.push(s);
     }
-    if files.iter().any(|f| f.1 == FileState::Differs) {
+    if !at_start && files.iter().any(|f| f.1 == FileState::Differs) {
         out.push(format!(
             "Somebody set this up before: look for a schedule that starts it already ({}) before you add another start.",
             look_for_schedule(system)
@@ -530,7 +614,7 @@ fn own_notes(
 }
 
 fn files_text(a: &Answer) -> String {
-    let mut s = String::from("The files of the run, in _europenny/nightly/:\n");
+    let mut s = format!("The files of the run, in {}:\n", a.folder);
     for (name, w) in &a.files {
         let what = match w {
             FileState::Written => "written",
@@ -549,14 +633,14 @@ fn files_text(a: &Answer) -> String {
 }
 
 /// The answer of `--at-start`. A pure function.
-fn at_start_text(a: &Answer, days: u8, state: &str) -> String {
+fn at_start_text(a: &Answer, days: u8) -> String {
     let on = if a.dry_run {
         "Dry run, nothing is switched on. It would be, for this folder on this computer"
     } else {
         "Switched on, for this folder on this computer"
     };
     format!(
-        "{}\n{on}: when a chat starts and other chats wait to be read, a run catches up in the background, at most {}. europenny itself calls no model; it starts your own script, a session of your own Claude Code, so it uses your Claude plan or your API key, {}. Its reports go to _europenny/nightly/reports/, and `europenny setup` says how the last one went.\nThe switch is kept in {state}, not in the data folder: a copy of the folder starts nothing elsewhere. When one of the three files changes, nothing starts until you switch it on again.\nSwitch it off: the same command with --at-start-off.\n",
+        "{}\n{on}: when a chat starts and other chats wait to be read, a run catches up in the background, at most {}. europenny itself calls no model; it starts your own script, a session of your own Claude Code, so it uses your Claude plan or your API key, {}. Its reports go to _europenny/nightly/reports/, and `europenny setup` says how the last one went.\nThe switch and these files are kept in your own settings folder, not in the data folder: a copy of the data folder starts nothing elsewhere, and nothing in it is run. A chat whose Claude is signed in elsewhere or uses another address than this one starts nothing.\nSwitch it off: the same command with --at-start-off.\n",
         files_text(a),
         every(days),
         a.limit,
@@ -638,18 +722,25 @@ fn exec(c: &Cli) -> Result<i32> {
     let data_text = path_text(&data, "the data folder")?;
     let program = path_text(&program, "this program")?;
     let system = System::here();
-    let dir = data.join("_europenny").join(NIGHTLY_DIR);
+    // Before anything is written.
+    let state = if c.at_start { Some(state()?) } else { None };
+    let dir = match &state {
+        Some(s) => run_folder(s, &data)?,
+        None => data.join("_europenny").join(NIGHTLY_DIR),
+    };
     let ours = mcp_json(&program, &data_text);
     let server = match std::fs::read(dir.join("mcp.json")) {
         Ok(b) => server_of(&String::from_utf8_lossy(&b), &data),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Server::Right,
-        Err(e) => return Err(e).context("_europenny/nightly/mcp.json cannot be read"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Server::Right(program.clone()),
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("the mcp.json in {} cannot be read", shown(&dir)));
+        }
     };
-    // Before anything is written.
-    let state = if c.at_start { Some(state()?) } else { None };
     if c.at_start && server == Server::Unbound {
         bail!(
-            "refused: the mcp.json in _europenny/nightly/ is not europenny's, and nothing in it would hold a run without you within its bounds. It must name {}. Put it right, or move it away and run this again. Nothing was written or switched on",
+            "refused: the mcp.json in {} is not europenny's, and nothing in it would hold a run without you within its bounds. It must name {}. Put it right, or move it away and run this again. Nothing was written or switched on",
+            shown(&dir),
             server_wanted(&data_text)
         );
     }
@@ -661,14 +752,23 @@ fn exec(c: &Cli) -> Result<i32> {
         ("mcp.json", ours),
         (
             system.script_name(),
-            run_script(system, &c.budget_usd, claude.as_deref()),
+            run_script(
+                system,
+                &c.budget_usd,
+                claude.as_deref(),
+                state.as_ref().map(|_| data_text.as_str()),
+            ),
         ),
     ];
     if !c.dry_run {
         crate::set_up(&data)?;
     }
-    let written = write_files(&data, &files, c.dry_run)?;
-    let mut notes = own_notes(system, &written, server, &data_text);
+    let written = if state.is_some() {
+        write_own(&dir, &files, c.dry_run)?
+    } else {
+        write_files(&data, &files, c.dry_run)?
+    };
+    let mut notes = own_notes(system, &written, server, &data_text, c.at_start);
     if claude.is_none() {
         notes.push("claude is not on the PATH here; the script looks in the usual places, and says in its report folder when it does not find it.".into());
     }
@@ -679,6 +779,11 @@ fn exec(c: &Cli) -> Result<i32> {
         format!("at most {} US dollars a run", c.budget_usd)
     };
     let answer = Answer {
+        folder: if state.is_some() {
+            shown(&dir)
+        } else {
+            format!("_europenny/{NIGHTLY_DIR}/")
+        },
         files: written,
         notes,
         limit,
@@ -690,11 +795,17 @@ fn exec(c: &Cli) -> Result<i32> {
         "uses": "the person's Claude plan or API key", "dry_run": c.dry_run});
     let text = if let Some(state) = state {
         if !c.dry_run {
-            switch_on(&state, &data, c.every_days, &now_text())?;
+            switch_on(
+                &state,
+                &data,
+                c.every_days,
+                &now_text(),
+                &crate::background::sign_in(),
+            )?;
         }
         v["at_start"] =
-            json!({"on": !c.dry_run, "every_days": c.every_days, "kept_in": shown(&state)});
-        at_start_text(&answer, c.every_days, &shown(&state))
+            json!({"on": !c.dry_run, "every_days": c.every_days, "kept_in": shown(&dir)});
+        at_start_text(&answer, c.every_days)
     } else {
         let script = Path::new(&data_text)
             .join("_europenny")
@@ -773,7 +884,7 @@ mod tests {
             .replace("<file>", "\"_europenny/nightly/mcp.json\"")
             .replace("<n>", "2.50");
         for system in ALL {
-            let s = run_script(system, "2.50", None);
+            let s = run_script(system, "2.50", None, None);
             assert!(s.contains(&want), "{want}\n{s}");
             assert!(s.contains("EUROPENNY_SESSION_RUN") && s.is_ascii());
             assert!(s.contains("prompt.md") && s.contains("reports"));
@@ -885,6 +996,7 @@ mod tests {
         assert_eq!(done[1].1, FileState::Written);
         assert!(dir.join("reports").is_dir());
         let answer = Answer {
+            folder: "_europenny/nightly/".into(),
             files: done,
             notes: vec!["a note".into()],
             limit: "at most 3 US dollars a run".into(),
@@ -903,11 +1015,11 @@ mod tests {
             assert!(text.contains(want), "{want}: {text}");
         }
         assert!(text.find("--at-start").unwrap() < text.find("Switch it on").unwrap());
-        let on = at_start_text(&answer, 3, "/state");
+        let on = at_start_text(&answer, 3);
         for want in [
             "at most every 3 days",
             "calls no model",
-            "/state",
+            "nothing in it is run",
             "--at-start-off",
         ] {
             assert!(on.contains(want), "{want}: {on}");
@@ -915,6 +1027,13 @@ mod tests {
         assert!(!on.contains("nightly run"));
         assert!(!(text + &on).contains(['\u{2013}', '\u{2014}']));
         assert!(path_text(Path::new("/a\nb"), "x").is_err());
+        for (long, short) in [
+            (r"\\?\C:\a", r"C:\a"),
+            (r"\\?\UNC\server\share\a", r"\\server\share\a"),
+            ("/a", "/a"),
+        ] {
+            assert_eq!(path_text(Path::new(long), "x").unwrap(), short);
+        }
     }
 
     /// A scheduler's PATH does not hold what nvm, volta, bun or npm add.
@@ -931,10 +1050,10 @@ mod tests {
             std::fs::write(dir.join(name), "x").unwrap();
             assert_eq!(claude_folder(system, &path).as_ref(), Some(&dir));
         }
-        let s = run_script(System::Windows, "3", Some("C:\\J\u{f6}rg's bin"));
+        let s = run_script(System::Windows, "3", Some("C:\\J\u{f6}rg's bin"), None);
         assert!(s.starts_with("\u{feff}#"));
         assert!(s.contains("+ ';' + 'C:\\J\u{f6}rg''s bin'\n"), "{s}");
-        let s = run_script(System::Linux, "3", Some("/home/j\u{f6}rg's/bin"));
+        let s = run_script(System::Linux, "3", Some("/home/j\u{f6}rg's/bin"), None);
         assert!(s.starts_with("#!/bin/sh"));
         assert!(
             s.contains(":/usr/local/bin\":'/home/j\u{f6}rg'\\''s/bin'\n"),
@@ -946,28 +1065,44 @@ mod tests {
     fn an_mcp_json_of_somebodys_own_is_looked_at() {
         let tmp = tempfile::tempdir().unwrap();
         let other = tempfile::tempdir().unwrap();
-        let text = |d: &Path| mcp_json("europenny", d.to_str().unwrap());
+        let program = std::env::current_exe().unwrap();
+        let program = program.to_str().unwrap();
+        let text = |d: &Path| mcp_json(program, d.to_str().unwrap());
         let own = text(tmp.path());
-        assert_eq!(server_of(&own, tmp.path()), Server::Right);
-        let joined = r#"{"mcpServers":{"europenny":{"args":["--profile=unattended"]}}}"#;
-        assert_eq!(server_of(joined, tmp.path()), Server::OtherFolder);
+        assert_eq!(server_of(&own, tmp.path()), Server::Right(program.into()));
+        let mut joined: serde_json::Value = serde_json::from_str(&own).unwrap();
+        joined["mcpServers"]["europenny"]["args"] = json!(["--profile=unattended"]);
+        assert_eq!(
+            server_of(&joined.to_string(), tmp.path()),
+            Server::OtherFolder
+        );
         assert_eq!(
             server_of(&text(other.path()), tmp.path()),
             Server::OtherFolder
         );
+        let mut further: serde_json::Value = serde_json::from_str(&own).unwrap();
+        further["mcpServers"]["b"] = json!({"command": program});
+        let gone = tmp.path().join("gone.exe");
         for bad in [
             "",
             "{}",
             &own.replace("unattended", "full"),
             &own.replace("\"europenny\": {", "\"notes\": {"),
+            &further.to_string(),
+            &mcp_json(gone.to_str().unwrap(), tmp.path().to_str().unwrap()),
         ] {
             assert_eq!(server_of(bad, tmp.path()), Server::Unbound, "{bad}");
         }
+        // A plain name is looked up on the PATH.
+        std::fs::write(tmp.path().join("penny"), "x").unwrap();
+        assert!(is_there("penny", tmp.path().as_os_str()));
+        assert!(!is_there("penny", other.path().as_os_str()));
+        assert!(!is_there("./penny", tmp.path().as_os_str()));
         let mine = [
             ("mcp.json", FileState::Differs),
             ("run.sh", FileState::Same),
         ];
-        let n = own_notes(System::Linux, &mine, Server::Unbound, "/d").join("\n");
+        let n = own_notes(System::Linux, &mine, Server::Unbound, "/d", false).join("\n");
         for want in [
             "`europenny`",
             "--data /d",
@@ -977,13 +1112,45 @@ mod tests {
         ] {
             assert!(n.contains(want), "{want}: {n}");
         }
+        let right = || Server::Right("/bin/penny".into());
+        let n = own_notes(System::Linux, &mine, right(), "/d", true);
+        assert!(n.len() == 1 && n[0].contains("starts /bin/penny"), "{n:?}");
         let script = [
             ("mcp.json", FileState::Same),
             ("run.ps1", FileState::Differs),
         ];
-        let n = own_notes(System::Windows, &script, Server::Right, "/d");
+        let n = own_notes(System::Windows, &script, right(), "/d", false);
         assert!(n.len() == 1 && n[0].contains("schtasks"));
         let same = [("run.sh", FileState::Same)];
-        assert!(own_notes(System::Linux, &same, Server::Right, "/d").is_empty());
+        assert!(own_notes(System::Linux, &same, right(), "/d", false).is_empty());
+    }
+
+    /// A script outside the data folder names that folder, quoted, and finds
+    /// its own files beside itself.
+    #[test]
+    fn the_script_in_the_state_folder_names_the_data_folder() {
+        let s = run_script(
+            System::Windows,
+            "3",
+            None,
+            Some("C:\\J\u{f6}rg's \u{2019}Akten"),
+        );
+        for want in [
+            "Set-Location -LiteralPath 'C:\\J\u{f6}rg''s \u{2019}\u{2019}Akten'\n",
+            "--mcp-config (Join-Path $PSScriptRoot 'mcp.json') ",
+            "(Join-Path $PSScriptRoot 'prompt.md')",
+            "$reports = Join-Path 'C:\\J\u{f6}rg''s \u{2019}\u{2019}Akten' '_europenny\\nightly\\reports'\n",
+        ] {
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        let s = run_script(System::Linux, "3", None, Some("/home/j\u{f6}rg's/$x"));
+        for want in [
+            "\ncd '/home/j\u{f6}rg'\\''s/$x' || exit 1\n",
+            "--mcp-config \"$here/mcp.json\" ",
+            " <\"$here/prompt.md\" ",
+        ] {
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        assert!(!s.contains("nightly/mcp.json") && !s.contains("nightly/prompt.md"));
     }
 }

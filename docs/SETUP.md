@@ -45,7 +45,7 @@ An assistant that sets europenny up shows the block and adds it only on a yes, a
 
 **Your earlier chats.** Until you say so, nothing from before the install is read. Say how many days back you want, up to 365, and europenny reads the chats of that time too and copies what you typed in them, like in any other chat. "Reading the chats from before the install" below has the details.
 
-**Catching up in the background.** A chat that noted nothing waits until somebody reads it. With `europenny nightly --data <folder> --at-start` that happens in the background: when a chat starts and others wait, at most every two days, your own assistant is started once more without a window and brings the record up to date. europenny itself calls no model and has no network access; it starts your own script. The run uses your Claude plan or your API key, at most 3 US dollars each unless you set another limit. It is switched on for you on this computer only, `--at-start-off` ends it, and a computer that is on at night can use its scheduler instead ([UNATTENDED.md](UNATTENDED.md)).
+**Catching up in the background.** A chat that noted nothing waits until somebody reads it. With `europenny nightly --data <folder> --at-start` that happens in the background: when a chat starts and others wait, at most every two days, your own assistant is started once more without a window and brings the record up to date. europenny itself calls no model and has no network access; it starts a script that lies in your own settings folder on this computer, never one from the data folder. The run uses your Claude plan or your API key, at most 3 US dollars each unless you set another limit. It is switched on for you on this computer only, `--at-start-off` ends it, and a computer that is on at night can use its scheduler instead ([UNATTENDED.md](UNATTENDED.md)).
 
 **How far it is.** `europenny setup --data <folder>` prints the status the assistant sees, and changes nothing.
 
@@ -151,7 +151,7 @@ claude plugin marketplace remove europenny
 
 On the route without the plugin, remove the europenny entries from the hooks in `~/.claude/settings.json` and run `claude mcp remove --scope user europenny`.
 
-Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. If europenny catches up in the background, end that with `europenny nightly --data <folder> --at-start-off`; the small folder it was noted in ([UNATTENDED.md](UNATTENDED.md) says where) can go too. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
+Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. If europenny catches up in the background, end that with `europenny nightly --data <folder> --at-start-off`; the small folder it was kept in ([UNATTENDED.md](UNATTENDED.md) says where) can go too. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
 
 ## Without the plugin
 Register the server for every project:

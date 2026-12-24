@@ -15,7 +15,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, ToolProfile, call_tool};
 use europenny_sessions::{
-    ClientHomes, MAX_HOOK_INPUT, Outside, RUN_ENV, forget, in_reading_run, mark_start, now_text,
+    MAX_HOOK_INPUT, Outside, RUN_ENV, forget, in_reading_run, mark_start_with, now_text,
     old_context, start_refusal, sweep_with, tell_update,
 };
 use serde_json::{Map, Value, json};
@@ -341,7 +341,7 @@ pub fn run_mark(args: &[String]) -> i32 {
     }
     let now = now_text();
     let new = new_chat(&input);
-    match mark_start(&data, &input, &now, own) {
+    match mark_start_with(&data, &input, &now, own, outside().state.as_deref()) {
         Ok(m) => {
             // Registration first. A starting session learns its own id, or
             // that it is not registered, why and the fix: one line on
@@ -425,6 +425,11 @@ fn start_brief_text(data: &std::path::Path, made: bool, now: &str) -> Option<Str
             &s,
             now,
             made.then(|| europenny_intake::shown(data)),
+            // Not to a chat without a person: it would be told in vain.
+            outside()
+                .state
+                .filter(|_| !europenny_sessions::started_by_program(|k| std::env::var_os(k)))
+                .and_then(|state| europenny_sessions::failure_to_tell(&state, data, now)),
         )),
         None => brief_within(data, made, BRIEF_DEADLINE),
     }
@@ -434,11 +439,6 @@ fn start_brief_text(data: &std::path::Path, made: bool, now: &str) -> Option<Str
 /// The one place the program looks them up.
 pub(crate) fn outside() -> Outside {
     Outside::from_env(|k| std::env::var_os(k))
-}
-
-/// Those of the clients without hooks.
-pub(crate) fn client_homes() -> ClientHomes {
-    outside().homes
 }
 
 /// Gather the start brief's facts with the sweep's settings and store
@@ -546,7 +546,7 @@ fn exec(cli: Cli) -> Result<i32> {
             // never fails the sweep. The settings are read after the sweep has set the
             // data folder up: a new one gets its folder names there.
             let mut stored: Option<Result<(), String>> = None;
-            let rep = sweep_with(&common.data, &now, dry_run, &client_homes(), &mut || {
+            let rep = sweep_with(&common.data, &now, dry_run, &outside(), &mut || {
                 if !dry_run {
                     stored = Some(refresh_brief(&settings(&common), &now));
                 }

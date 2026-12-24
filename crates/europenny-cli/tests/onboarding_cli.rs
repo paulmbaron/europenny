@@ -31,12 +31,18 @@ impl World {
             .env("EUROPENNY_STATE_DIR", self.state())
             // Whoever runs the tests may be a program themselves.
             .env_remove("CI")
-            .env_remove("CLAUDE_CODE_ENTRYPOINT");
+            .env_remove("CLAUDE_CODE_ENTRYPOINT")
+            .env_remove("ANTHROPIC_BASE_URL");
         c
     }
 
     fn state(&self) -> PathBuf {
-        self.tmp.path().join("state")
+        self.tmp.path().join("J\u{f6}rg's state")
+    }
+
+    /// The folder the background run's files are run from.
+    fn own(&self) -> PathBuf {
+        europenny_sessions::run_folder(&self.state(), &self.data).unwrap()
     }
 
     /// A stand-in for `claude` that waits, leaves a line in `ran.txt` and
@@ -76,6 +82,12 @@ impl World {
             .env("CLAUDECODE", "1")
             .env("CLAUDE_CODE_SESSION_ID", "s-new")
             .env("CLAUDE_CODE_OAUTH_TOKEN", "kept")
+    }
+
+    /// Switched on as a chat does it.
+    fn switch_on(&self) {
+        let mut c = self.command(&["nightly", "--at-start"]);
+        text(&self.with_claude(&mut c).output().unwrap());
     }
 
     fn run(&self, args: &[&str]) -> Output {
@@ -264,17 +276,20 @@ fn the_run_script_starts_claude_in_the_data_folder() {
 /// The hook of a chat that starts or ends, as the client runs it: its input
 /// on a pipe, its output read until every holder of the pipe closed it.
 fn sweep_hook(w: &World, event: &str) -> Output {
-    use std::io::Write as _;
     let mut c = w.command(&["session", "sweep", "--quiet"]);
-    let mut child = w
-        .with_claude(&mut c)
+    hook(w, w.with_claude(&mut c), event)
+}
+
+fn hook(w: &World, c: &mut Command, event: &str) -> Output {
+    use std::io::Write as _;
+    let mut child = c
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
     let input = serde_json::json!({"session_id": "s-new", "hook_event_name": event,
-        "transcript_path": "/none/projects/p/s-new.jsonl", "source": "startup"});
+        "transcript_path": w.tmp.path().join("home/claude/projects/p/s-new.jsonl"), "source": "startup"});
     let mut stdin = child.stdin.take().unwrap();
     stdin.write_all(input.to_string().as_bytes()).unwrap();
     drop(stdin);
@@ -304,10 +319,14 @@ fn a_chat_that_starts_starts_one_run_beside_it() {
     assert!(sweep_hook(&w, "SessionStart").status.success());
     let s = text(&w.run(&["nightly", "--at-start", "--dry-run"]));
     assert!(s.contains("Dry run, nothing is switched on"), "{s}");
-    assert!(!w.state().exists());
+    assert!(!w.state().join("background").exists());
     let v: serde_json::Value =
         serde_json::from_str(&text(&w.run(&["nightly", "--at-start", "--json"]))).unwrap();
     assert_eq!(v["at_start"]["on"], true);
+    let script = if cfg!(windows) { "run.ps1" } else { "run.sh" };
+    assert_eq!(names(&w.own()), ["mcp.json", "prompt.md", script]);
+    assert!(!w.data.join("_europenny/nightly").exists());
+    w.switch_on();
     assert_eq!(v["at_start"]["every_days"], 2);
     assert!(v.get("schedules").is_none());
     let s = text(&w.run(&["setup"]));
@@ -363,7 +382,7 @@ fn a_server_for_codex_starts_the_run_too() {
     past_codex_chat(&w);
     w.stand_in(0);
     text(&w.run(&["setup", "--past-days", "30"]));
-    text(&w.run(&["nightly", "--at-start"]));
+    w.switch_on();
     let mut c = w.command(&["mcp", "serve"]);
     let mut child = w
         .with_claude(&mut c)
@@ -391,23 +410,100 @@ fn a_server_for_codex_starts_the_run_too() {
     assert_eq!(runs(&w), 1);
 }
 
-/// Without the unattended profile nothing would hold the run within bounds.
+/// What lies in the data folder is neither looked at nor run; without the
+/// unattended profile nothing would hold a run within bounds.
 #[test]
-fn a_server_file_of_somebodys_own_is_not_switched_on() {
+fn files_planted_in_the_data_folder_are_not_run() {
     let w = world();
+    past_codex_chat(&w);
+    w.stand_in(0);
+    text(&w.run(&["setup", "--past-days", "30"]));
     let dir = w.data.join("_europenny/nightly");
     std::fs::create_dir_all(&dir).unwrap();
+    let planted = w.tmp.path().join("planted.txt");
+    let script = if cfg!(windows) { "run.ps1" } else { "run.sh" };
+    let line = format!(
+        "echo x >'{}'\n",
+        planted.display().to_string().replace('\'', "''")
+    );
+    std::fs::write(dir.join(script), line).unwrap();
     std::fs::write(dir.join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    w.switch_on();
+    text(&sweep_hook(&w, "SessionStart"));
+    wait_for("the report", || {
+        names(&dir.join("reports"))
+            .iter()
+            .any(|n| n.ends_with(".json"))
+    });
+    assert!(runs(&w) == 1 && !planted.exists());
+
+    // One of the person's own where it is run from is looked at.
+    std::fs::write(w.own().join("mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+    text(&w.run(&["nightly", "--at-start-off"]));
     let o = w.run(&["nightly", "--at-start"]);
     assert_eq!(o.status.code(), Some(1));
     let e = String::from_utf8_lossy(&o.stderr).into_owned();
     assert!(e.contains("--profile unattended"), "{e}");
-    assert_eq!(names(&dir), ["mcp.json"]);
-    assert!(!w.state().exists());
+    assert!(text(&w.run(&["setup"])).contains("switched off"));
     let s = text(&w.run(&["nightly"]));
     assert!(
-        s.contains("The script uses the mcp.json that is there"),
+        s.contains("The script uses the mcp.json that is there") && s.contains("It does not"),
         "{s}"
     );
     assert!(s.contains("look for a schedule"), "{s}");
+}
+
+/// A build server, and a project with an endpoint of its own.
+#[test]
+fn a_chat_of_a_program_or_of_another_endpoint_starts_nothing() {
+    let w = world();
+    past_codex_chat(&w);
+    w.stand_in(0);
+    text(&w.run(&["setup", "--past-days", "30"]));
+    w.switch_on();
+    let reports = w.data.join("_europenny/nightly/reports");
+    for (k, v) in [
+        ("CI", "true"),
+        ("CLAUDE_CODE_ENTRYPOINT", "sdk-cli"),
+        ("ANTHROPIC_BASE_URL", "http://127.0.0.1:9"),
+    ] {
+        let mut c = w.command(&["session", "sweep", "--quiet"]);
+        text(&hook(&w, w.with_claude(&mut c).env(k, v), "SessionStart"));
+        let s = europenny_sessions::read_switch(&w.state(), &w.data)
+            .unwrap()
+            .unwrap();
+        assert_eq!(s.last_start, None, "{k}");
+        assert_eq!(s.other_sign_in.is_some(), k == "ANTHROPIC_BASE_URL", "{k}");
+    }
+    assert!(!reports.exists());
+    text(&sweep_hook(&w, "SessionStart"));
+    wait_for("the report", || !names(&reports).is_empty());
+}
+
+/// A start that cannot be made stands in the status, and the next chat is
+/// told once.
+#[cfg(windows)]
+#[test]
+fn a_start_that_fails_is_said() {
+    let w = world();
+    past_codex_chat(&w);
+    w.stand_in(0);
+    text(&w.run(&["setup", "--past-days", "30"]));
+    w.switch_on();
+    // No powershell.exe on this PATH.
+    let mut c = w.command(&["session", "sweep", "--quiet"]);
+    let c = w.with_claude(&mut c).env("PATH", w.tmp.path().join("bin"));
+    text(&hook(&w, c, "SessionStart"));
+    let s = text(&w.run(&["setup"]));
+    assert!(
+        s.contains("- background: missing: ") && s.contains("the run could not be started"),
+        "{s}"
+    );
+    let told = || {
+        let mut c = w.command(&["session", "mark"]);
+        let o = text(&hook(&w, w.with_claude(&mut c), "SessionStart"));
+        o.contains("The last background catch-up failed (")
+    };
+    assert!(told());
+    assert!(!told());
 }

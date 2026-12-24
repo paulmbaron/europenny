@@ -13,11 +13,12 @@ use chrono::{DateTime, SecondsFormat, TimeDelta, Utc};
 use europenny_intake::{JournalEntry, JournalLock, shown};
 use serde::Serialize;
 
+use crate::background::{place, store};
 use crate::client::{Client, ClientHomes, found_clients, list_by_name, next_clients};
 use crate::error::SessionError;
 use crate::queue::{
-    QUEUE_FILE, QueueEntry, ReadFrom, SESSIONS_DIR, SessionsConfig, State, after_learned, closed,
-    load_locked, not_started, queue_view, read_own_file, read_queue, sessions_config, store_locked,
+    QUEUE_FILE, QueueEntry, ReadFrom, SessionsConfig, State, after_learned, closed, load_locked,
+    not_started, queue_view, read_own_file, read_queue, sessions_config, store_locked,
 };
 
 /// The most days back [`read_past`] goes.
@@ -37,9 +38,6 @@ pub const POINTER_ITEM: &str = "pointer, ";
 /// The nightly run's folder below `_europenny`, and its reports' folder.
 pub const NIGHTLY_DIR: &str = "nightly";
 pub const REPORTS_DIR: &str = "reports";
-/// From when on the person agreed to have their chats read, relative to the
-/// data folder: used for a chat folder that is found later.
-pub const AGREED_FILE: &str = "_europenny/sessions/read-past.json";
 /// The largest instructions or settings file looked at.
 const MAX_LOOK_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -166,24 +164,33 @@ fn pointer(item: &str, path: &Path) -> Check {
     }
 }
 
+/// The folder of the kept times below the state folder.
+const AGREED: &str = "past-chats";
+
 #[derive(Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Agreed {
+    /// The data folder by its real path.
+    data: String,
     since: String,
 }
 
-/// From when on the person agreed to have their chats read
-/// ([`read_past`]), if they did; why it cannot be told.
-pub(crate) fn agreed_since(data_dir: &Path) -> Result<Option<String>, String> {
-    let text = read_own_file(&data_dir.join(AGREED_FILE)).map_err(|e| e.to_string())?;
-    let Some(text) = text else { return Ok(None) };
+/// From when on the person agreed, on this computer, to have their chats
+/// read ([`read_past`]), if they did; why it cannot be told. Kept in their
+/// state folder: the yes is about their chats, and a data folder that is
+/// copied to somebody else must not bring it along.
+pub(crate) fn agreed_since(state: Option<&Path>, data: &Path) -> Result<Option<String>, String> {
+    let Some(state) = state else { return Ok(None) };
+    let at = place(state, data, AGREED).map_err(|e| e.to_string())?;
+    let file = at.base.with_extension("json");
+    let Some(text) = read_own_file(&file).map_err(|e| e.to_string())? else {
+        return Ok(None);
+    };
     match serde_json::from_str::<Agreed>(&text) {
-        Ok(a) if parse(&a.since).is_some() => Ok(Some(a.since)),
-        Err(e) if europenny_facts::is_newer_data(&e.to_string()) => {
-            Err(europenny_facts::newer_version(AGREED_FILE, &e.to_string()))
-        }
+        Ok(a) if a.data == at.real && parse(&a.since).is_some() => Ok(Some(a.since)),
         _ => Err(format!(
-            "{AGREED_FILE} holds no time; remove it and say again how far back chats are read"
+            "{} holds no time for this folder; remove it and say again how far back chats are read",
+            shown(&file)
         )),
     }
 }
@@ -573,8 +580,10 @@ pub struct Past {
     /// Chats noted already that were read from a later time: they keep it.
     pub noted: usize,
     /// No folder with chats is known yet: the time is kept for the first one
-    /// found.
+    /// found, when `kept`.
     pub no_folder: bool,
+    /// The time is kept on this computer.
+    pub kept: bool,
     /// Clients the person leaves out, by name: left alone.
     pub left_out: Vec<&'static str>,
     /// Run log lines that could not be written and the like.
@@ -620,13 +629,13 @@ pub fn move_back(e: &mut QueueEntry, since: &str) -> bool {
 /// then, never forward, and with it that of the registered chats nobody
 /// noted yet ([`move_back`]). The time is kept, and a folder found later is
 /// read from it too. A client that keeps chats in `homes` and was
-/// not found yet is found. Under the write lock; the caller sweeps after it.
+/// not found yet is found. Without a state folder the time is not kept. Under the write lock; the caller sweeps after it.
 /// Doing it again changes nothing.
 pub fn read_past(
     data_dir: &Path,
     days: i64,
     now: &str,
-    homes: &ClientHomes,
+    outside: &Outside,
 ) -> Result<Past, SessionError> {
     if !(1..=MAX_PAST_DAYS).contains(&days) {
         return Err(SessionError::refused(format!(
@@ -657,22 +666,25 @@ pub fn read_past(
         return Err(SessionError::refused(format!("{why}; nothing was changed")));
     }
     let lock = JournalLock::acquire(data_dir)?;
-    let agreed = agreed_since(data_dir).map_err(SessionError::refused)?;
+    let state = outside.state.as_deref();
+    let agreed = agreed_since(state, data_dir).map_err(SessionError::refused)?;
     let wider = agreed.as_deref().is_none_or(|a| before(&since, a));
-    if wider {
-        let bytes = serde_json::to_vec(&Agreed {
-            since: since.clone(),
-        })
-        .map_err(|e| SessionError::refused(e.to_string()))?;
-        let name = AGREED_FILE.rsplit('/').next().unwrap_or(AGREED_FILE);
-        lock.replace_tool_file(&[SESSIONS_DIR], name, &bytes)?;
+    out.kept = agreed.is_some();
+    if let Some(state) = state.filter(|_| wider) {
+        let kept = place(state, data_dir, AGREED).and_then(|at| {
+            let data = at.real.clone();
+            let since = since.clone();
+            store(&at, &Agreed { data, since })
+        });
+        out.kept = kept.is_ok();
+        out.warnings.extend(kept.err().map(|e| e.to_string()));
     }
     // Never forward: what was agreed to before still stands.
     let since = agreed.filter(|_| !wider).unwrap_or(since);
     out.since.clone_from(&since);
     // The folders first: a registration folded in below is stamped by them.
     let known = found_clients(data_dir).map_err(SessionError::refused)?;
-    let mut present = homes.present();
+    let mut present = outside.homes.present();
     present.retain(|(c, _)| !cfg.left_out(*c));
     let (mut clients, _) =
         next_clients(&known, &present, &read_queue(data_dir)?.entries, None, now);
@@ -706,7 +718,7 @@ pub fn read_past(
     if out.chats > 0 {
         out.warnings.extend(store_locked(&lock, &l)?);
     }
-    if wider || out.chats + out.roots > 0 {
+    if (wider && out.kept) || out.chats + out.roots > 0 {
         let entry = JournalEntry::new("session_past", "ok")
             .path(QUEUE_FILE, "")
             .detail(format!(

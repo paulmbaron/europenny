@@ -2,16 +2,17 @@
 //! script, started at most every few days, once they switched that on.
 //!
 //! The switch belongs to one person on one computer. It is kept in their
-//! own state folder ([`state_folder`]), never in the data folder: a data
-//! folder that is copied, synced or shared starts nothing anywhere else. It
-//! names the data folder and what the three files of the run held when it
-//! was switched on; a file that changed since is not run.
+//! own state folder ([`state_folder`]), and with it the files that are run
+//! ([`run_folder`]), never in the data folder: a data folder that is copied,
+//! synced or shared starts nothing anywhere else, and whoever can write into
+//! it cannot have anything started.
 //!
 //! This module decides and records. Starting the script is the program's
 //! part. A start is recorded before it happens, under a lock: two chats
 //! that start at once start one run, and a crash costs one interval.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fs::{File, OpenOptions, TryLockError};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -41,6 +42,8 @@ const SWITCHES: &str = "background";
 const SWITCH_VERSION: u32 = 1;
 /// A chat written to within this time counts as running.
 const RUNNING_MINUTES: i64 = 30;
+/// A run that left no report after this time went wrong.
+const REPORT_MINUTES: i64 = 60;
 /// Reports this young show that something starts a run set up by hand.
 const RECENT_DAYS: i64 = 14;
 /// A log written this close to a report belongs to that run.
@@ -57,7 +60,7 @@ const REASON_CHARS: usize = 200;
 /// `europenny` below `$XDG_STATE_HOME`, else below `~/.local/state`. Asks no
 /// disk. A development build, and any build run by cargo, has none unless
 /// [`STATE_ENV`] names one, so no test can reach the person's by accident.
-pub fn state_folder(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+pub fn state_folder(var: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
     let development = cfg!(debug_assertions) || var("CARGO_MANIFEST_DIR").is_some();
     state_folder_on(std::env::consts::OS, development, var)
 }
@@ -66,7 +69,7 @@ pub fn state_folder(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<
 pub(crate) fn state_folder_on(
     os: &str,
     development: bool,
-    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+    var: impl Fn(&str) -> Option<OsString>,
 ) -> Option<PathBuf> {
     let set = |k: &str| {
         var(k)
@@ -91,7 +94,7 @@ pub(crate) fn state_folder_on(
 /// Whether the program that connected or started this chat is itself run by
 /// a program: a reading run, a build server, or a chat without a person.
 /// Such a chat starts nothing.
-pub fn started_by_program(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> bool {
+pub fn started_by_program(var: impl Fn(&str) -> Option<OsString>) -> bool {
     let text = |k: &str| var(k).map(|v| v.to_string_lossy().to_ascii_lowercase());
     let on = |k: &str| text(k).is_some_and(|v| !matches!(v.as_str(), "" | "0" | "false"));
     on(RUN_ENV)
@@ -144,15 +147,75 @@ pub struct Switch {
     pub data: String,
     pub on: bool,
     pub every_days: u8,
-    /// The SHA-256 of each file of the run when it was switched on.
-    pub files: BTreeMap<String, String>,
     pub changed: String,
+    /// Where the person's Claude was signed in to when it was switched on
+    /// ([`SignIn`]), as a hash with `salt`.
+    salt: String,
+    sign_in: String,
     /// When a chat last started a run, written before it was started.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_start: Option<String>,
     /// Why the script could not be started then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_problem: Option<String>,
+    /// Why the last chat that started could not look whether a run is due.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_problem: Option<String>,
+    /// Since when a run is due and only chats with another sign-in started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub other_sign_in: Option<String>,
+    /// The day a chat was last told that the last run failed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub told: Option<String>,
+}
+
+/// What decides which endpoint a run would talk to and on whose account, as
+/// the environment has it. A project can set these for its own chats: a run
+/// started from one would send what it reads there. Holds values, so it is
+/// never shown; what is kept of it is a salted hash.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct SignIn(Vec<(String, String)>);
+
+impl SignIn {
+    /// From the variables of the environment. Of the tokens only that there
+    /// is one: they are renewed.
+    pub fn from_vars(vars: impl Iterator<Item = (OsString, OsString)>) -> SignIn {
+        let mut out: Vec<_> = vars
+            .filter(|(_, v)| !v.is_empty())
+            .filter_map(|(k, v)| {
+                let k = k.to_string_lossy().to_ascii_uppercase();
+                let token = k == "ANTHROPIC_AUTH_TOKEN"
+                    || (k.starts_with("CLAUDE_CODE_OAUTH_") && !session_variable(&k));
+                let value = matches!(k.as_str(), "ANTHROPIC_API_KEY" | "CLAUDE_CONFIG_DIR")
+                    || (k.starts_with("ANTHROPIC_") && k.ends_with("_BASE_URL"))
+                    || k.starts_with("CLAUDE_CODE_USE_");
+                match (token, value) {
+                    (true, _) => Some((k, String::new())),
+                    (_, true) => Some((k, v.to_string_lossy().into_owned())),
+                    _ => None,
+                }
+            })
+            .collect();
+        out.sort();
+        SignIn(out)
+    }
+
+    fn hash(&self, salt: &str) -> String {
+        let each: String = self
+            .0
+            .iter()
+            .map(|(k, v)| format!("{k}={}:{v}\n", v.len()))
+            .collect();
+        sha256_hex(format!("{salt}\n{each}").as_bytes())
+    }
+}
+
+/// A salt nobody can guess, from the keys the standard library draws from
+/// the system for its hash maps.
+fn new_salt() -> String {
+    use std::hash::{BuildHasher as _, RandomState};
+    let drawn: Vec<u64> = (0..4u8).map(|n| RandomState::new().hash_one(n)).collect();
+    sha256_hex(format!("{drawn:?} {:?} {}", Utc::now(), std::process::id()).as_bytes())
 }
 
 fn refused(why: impl Into<String>) -> SessionError {
@@ -170,10 +233,37 @@ fn real(data: &Path) -> Result<(PathBuf, String), SessionError> {
     Ok((p, text))
 }
 
-/// The switch's file for the data folder `real`.
-fn switch_file(state: &Path, real: &str) -> PathBuf {
-    let id = sha256_hex(real.as_bytes());
-    state.join(SWITCHES).join(format!("{}.json", &id[..32]))
+/// What the state folder keeps of one data folder.
+pub(crate) struct Place {
+    /// The data folder by its real path, and that as text.
+    pub path: PathBuf,
+    pub real: String,
+    /// `<state>/<kind>/<id>`: a folder, and with an extension a file.
+    pub base: PathBuf,
+}
+
+/// Where the state folder keeps `kind` of the data folder. Refused when that
+/// lies inside the data folder: it would be copied and shared with it, and
+/// what lies there is anybody's word. Makes nothing.
+pub(crate) fn place(state: &Path, data: &Path, kind: &str) -> Result<Place, SessionError> {
+    let (path, real) = real(data)?;
+    let id = &sha256_hex(real.as_bytes())[..32];
+    let base = state.join(kind).join(id);
+    let there = base.ancestors().find_map(|a| std::fs::canonicalize(a).ok());
+    if there.is_none_or(|t| t.starts_with(&path)) {
+        return Err(refused(format!(
+            "{} lies inside the data folder; what is switched on is never kept there, as the folder can be copied to another computer",
+            shown(state)
+        )));
+    }
+    Ok(Place { path, real, base })
+}
+
+/// The folder in the person's state folder that holds the files of the
+/// background run of `data`; they are run from there and from nowhere else.
+/// Makes nothing; refused when it would lie inside the data folder.
+pub fn run_folder(state: &Path, data: &Path) -> Result<PathBuf, SessionError> {
+    Ok(place(state, data, SWITCHES)?.base)
 }
 
 fn small_file(p: &Path) -> Result<Option<Vec<u8>>, String> {
@@ -190,13 +280,14 @@ fn small_file(p: &Path) -> Result<Option<Vec<u8>>, String> {
         .map_err(|e| cannot(e.to_string()))
 }
 
-fn load(file: &Path, real: &str) -> Result<Option<Switch>, SessionError> {
+fn load(at: &Place) -> Result<Option<Switch>, SessionError> {
+    let file = &at.base.with_extension("json");
     let Some(bytes) = small_file(file).map_err(refused)? else {
         return Ok(None);
     };
     let s: Switch = serde_json::from_slice(&bytes)
         .map_err(|e| refused(format!("{} cannot be understood ({e})", shown(file))))?;
-    if s.v != SWITCH_VERSION || s.data != real {
+    if s.v != SWITCH_VERSION || s.data != at.real {
         return Err(refused(format!(
             "{} is not the switch of this folder",
             shown(file)
@@ -205,23 +296,28 @@ fn load(file: &Path, real: &str) -> Result<Option<Switch>, SessionError> {
     Ok(Some(s))
 }
 
-/// Written whole beside the old one and then put in its place.
-fn store(file: &Path, s: &Switch) -> Result<(), SessionError> {
-    let cannot = |e: std::io::Error| refused(format!("{} cannot be written ({e})", shown(file)));
+/// Written whole beside the old one and then put in its place, below the
+/// state folder.
+pub(crate) fn store(at: &Place, s: &impl Serialize) -> Result<(), SessionError> {
+    let file = at.base.with_extension("json");
+    let cannot = |e: std::io::Error| refused(format!("{} cannot be written ({e})", shown(&file)));
     let text = serde_json::to_string_pretty(s)
-        .map_err(|e| refused(format!("the switch cannot be written ({e})")))?;
+        .map_err(|e| refused(format!("{} cannot be written ({e})", shown(&file))))?;
+    if let Some(folder) = file.parent() {
+        std::fs::create_dir_all(folder).map_err(cannot)?;
+    }
     let new = file.with_extension("new");
     let mut f = File::create(&new).map_err(cannot)?;
     f.write_all(text.as_bytes()).map_err(cannot)?;
     f.sync_all().map_err(cannot)?;
     drop(f);
-    std::fs::rename(&new, file).map_err(cannot)
+    std::fs::rename(&new, &file).map_err(cannot)
 }
 
 /// Hold the switch's lock, released when the file closes or the process
 /// ends. `None` when another process holds it for longer than `wait`.
-fn hold(file: &Path, wait: Duration) -> Result<Option<File>, SessionError> {
-    let path = file.with_extension("lock");
+fn hold(at: &Place, wait: Duration) -> Result<Option<File>, SessionError> {
+    let path = at.base.with_extension("lock");
     let cannot = |e: std::io::Error| refused(format!("{} cannot be locked ({e})", shown(&path)));
     let f = OpenOptions::new()
         .create(true)
@@ -242,6 +338,21 @@ fn hold(file: &Path, wait: Duration) -> Result<Option<File>, SessionError> {
     }
 }
 
+/// Why a start could not be noted in the state folder, if so: found out by
+/// writing there, and nothing stays of it.
+fn not_writable(at: &Place) -> Option<String> {
+    let probe = || -> Result<(), SessionError> {
+        if hold(at, Duration::ZERO)?.is_some() {
+            let new = at.base.with_extension("new");
+            File::create(&new)
+                .and_then(|_| std::fs::remove_file(&new))
+                .map_err(|e| refused(format!("{} cannot be written ({e})", shown(&new))))?;
+        }
+        Ok(())
+    };
+    probe().err().map(|e| e.to_string())
+}
+
 const BUSY: &str =
     "another chat is looking at the switch right now; nothing was changed, try again";
 
@@ -250,81 +361,97 @@ fn run_files() -> [&'static str; 3] {
     ["prompt.md", "mcp.json", RUN_SCRIPT]
 }
 
-/// Which of the run's files are no longer what they were, or not there.
-fn changed_files(data: &Path, files: &BTreeMap<String, String>) -> Vec<String> {
-    let dir = data.join("_europenny").join(NIGHTLY_DIR);
-    run_files()
-        .into_iter()
-        .filter(|n| {
-            let now = small_file(&dir.join(n)).ok().flatten();
-            now.map(|b| sha256_hex(&b)).as_ref() != files.get(*n)
-        })
-        .map(String::from)
-        .collect()
+/// The command of the only server in the text of an `mcp.json`, which must be
+/// `europenny`; else why it is not that.
+pub fn server_command(text: &str) -> Result<String, String> {
+    let v: serde_json::Value = serde_json::from_str(text.trim_start_matches('\u{feff}'))
+        .map_err(|e| format!("it cannot be understood ({e})"))?;
+    let servers = v.get("mcpServers").and_then(serde_json::Value::as_object);
+    match servers.map(|s| (s.len(), s.get("europenny"))) {
+        Some((1, Some(own))) => own
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .map(String::from)
+            .ok_or_else(|| "its server names no program".into()),
+        Some((_, Some(_))) => Err("it names another server beside europenny".into()),
+        _ => Err("it names no server europenny".into()),
+    }
+}
+
+/// Why nothing can be run from `dir`, if so: a file is missing, or the
+/// program its server starts is.
+fn run_problem(dir: &Path) -> Option<String> {
+    let mut server = Vec::new();
+    for n in run_files() {
+        match small_file(&dir.join(n)) {
+            Err(why) => return Some(why),
+            Ok(None) => return Some(format!("there is no {n} in {}", shown(dir))),
+            Ok(Some(b)) if n == "mcp.json" => server = b,
+            Ok(Some(_)) => {}
+        }
+    }
+    match server_command(&String::from_utf8_lossy(&server)) {
+        Err(why) => Some(format!("the mcp.json in {}: {why}", shown(dir))),
+        Ok(c) if !Path::new(&c).is_absolute() || !Path::new(&c).is_file() => Some(format!(
+            "the program {} that the mcp.json in {} names is not there",
+            one_line(&c),
+            shown(dir)
+        )),
+        Ok(_) => None,
+    }
 }
 
 /// Switch the background start on for `data`, on this computer: on the
-/// person's word only. The run's files must be there; they are taken as they
-/// are, and a later change to one of them stops the start until it is
-/// switched on again. When a run last started is kept.
+/// person's word only. The run's files must lie in [`run_folder`] already.
+/// `sign_in` is that of the chat or terminal it is switched on from. When a
+/// run last started is kept.
 pub fn switch_on(
     state: &Path,
     data: &Path,
     every_days: u8,
     now: &str,
+    sign_in: &SignIn,
 ) -> Result<Switch, SessionError> {
     if !(1..=MAX_EVERY_DAYS).contains(&every_days) {
         return Err(refused(format!(
             "every {every_days} days is not possible: 1 to {MAX_EVERY_DAYS}"
         )));
     }
-    let (path, real) = real(data)?;
-    let dir = path.join("_europenny").join(NIGHTLY_DIR);
-    let mut files = BTreeMap::new();
-    for name in run_files() {
-        let bytes = small_file(&dir.join(name))
-            .map_err(refused)?
-            .ok_or_else(|| refused(format!("there is no _europenny/{NIGHTLY_DIR}/{name}")))?;
-        files.insert(name.to_string(), sha256_hex(&bytes));
+    let at = place(state, data, SWITCHES)?;
+    if let Some(why) = run_problem(&at.base) {
+        return Err(refused(why));
     }
-    let file = switch_file(state, &real);
-    let folder = state.join(SWITCHES);
-    std::fs::create_dir_all(&folder)
-        .map_err(|e| refused(format!("{} cannot be made ({e})", shown(&folder))))?;
-    let own = std::fs::canonicalize(&folder)
-        .map_err(|e| refused(format!("{} cannot be looked at ({e})", shown(&folder))))?;
-    if own.starts_with(&path) {
-        return Err(refused(format!(
-            "{} lies inside the data folder; the switch is never kept there, as the folder can be copied to another computer",
-            shown(state)
-        )));
-    }
-    let _held = hold(&file, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
+    let _held = hold(&at, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
     // One that cannot be read is replaced: this is the person's word.
-    let old = load(&file, &real).ok().flatten();
+    let old = load(&at).ok().flatten();
+    let salt = new_salt();
     let s = Switch {
         v: SWITCH_VERSION,
-        data: real,
+        data: at.real.clone(),
         on: true,
         every_days,
-        files,
         changed: now.to_string(),
+        sign_in: sign_in.hash(&salt),
+        salt,
         last_start: old.as_ref().and_then(|o| o.last_start.clone()),
-        start_problem: old.and_then(|o| o.start_problem),
+        start_problem: old.as_ref().and_then(|o| o.start_problem.clone()),
+        look_problem: None,
+        other_sign_in: None,
+        told: old.and_then(|o| o.told),
     };
-    store(&file, &s)?;
+    store(&at, &s)?;
     Ok(s)
 }
 
 /// Switch it off again. Whether it was on.
 pub fn switch_off(state: &Path, data: &Path, now: &str) -> Result<bool, SessionError> {
-    let (_, real) = real(data)?;
-    let file = switch_file(state, &real);
+    let at = place(state, data, SWITCHES)?;
+    let file = at.base.with_extension("json");
     if small_file(&file).is_ok_and(|b| b.is_none()) {
         return Ok(false);
     }
-    let _held = hold(&file, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
-    let Ok(Some(mut s)) = load(&file, &real) else {
+    let _held = hold(&at, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
+    let Ok(Some(mut s)) = load(&at) else {
         // Not to be understood: gone is as good as off.
         std::fs::remove_file(&file)
             .map_err(|e| refused(format!("{} cannot be removed ({e})", shown(&file))))?;
@@ -333,14 +460,13 @@ pub fn switch_off(state: &Path, data: &Path, now: &str) -> Result<bool, SessionE
     let was = s.on;
     s.on = false;
     s.changed = now.to_string();
-    store(&file, &s)?;
+    store(&at, &s)?;
     Ok(was)
 }
 
 /// The switch of `data` on this computer; `None` when it was never on.
 pub fn read_switch(state: &Path, data: &Path) -> Result<Option<Switch>, SessionError> {
-    let (_, real) = real(data)?;
-    load(&switch_file(state, &real), &real)
+    load(&place(state, data, SWITCHES)?)
 }
 
 /// How a run ended, by its report.
@@ -352,7 +478,9 @@ pub enum RunResult {
         /// It had used the person's plan before it failed.
         used: bool,
     },
-    /// Still running, stopped without a report, or a report of another form.
+    /// Started, and no report yet: still running, or stopped.
+    NoReport,
+    /// A report of another form.
     NotKnown,
 }
 
@@ -405,6 +533,17 @@ fn json_result(text: &str) -> RunResult {
             .and_then(serde_json::Value::as_f64)
             .is_some_and(|c| c > 0.0),
     }
+}
+
+/// Whether what a run left instead of a report says that it never came to use
+/// anything: `claude` was not there, or not signed in. A pure function.
+fn never_began(log: &str) -> bool {
+    let l = log.to_lowercase();
+    let says = |w: &str| l.contains(w);
+    (says("claude") && (says("not found") || says("not recognized")))
+        || says("/login")
+        || says("not logged in")
+        || says("invalid api key")
 }
 
 /// The newest run by the files in the run's reports folder. A `.log` beside
@@ -463,15 +602,16 @@ pub fn last_report(data: &Path) -> Result<Option<LastRun>, String> {
     };
     let result = if let Some(p) = of("json") {
         text(p).map_or(RunResult::NotKnown, |t| json_result(&t))
-    } else if files.iter().any(|f| f.0 != "log") {
+    } else if files.iter().any(|f| f.0 != "log" && f.0 != "tmp") {
         RunResult::NotKnown
     } else {
         match of("log").map(|p| text(p)) {
             Some(Ok(t)) if !t.trim().is_empty() => RunResult::Failed {
                 why: first_line(&t),
-                used: false,
+                used: !never_began(&t),
             },
-            _ => RunResult::NotKnown,
+            Some(Err(_)) => RunResult::NotKnown,
+            _ => RunResult::NoReport,
         }
     };
     Ok(Some(LastRun {
@@ -501,7 +641,7 @@ fn last_run(s: Option<&Switch>, report: Option<LastRun>, now: DateTime<Utc>) -> 
             written: t,
             result: match s.and_then(|s| s.start_problem.clone()) {
                 Some(why) => RunResult::Failed { why, used: false },
-                None => RunResult::NotKnown,
+                None => RunResult::NoReport,
             },
         }),
     }
@@ -516,12 +656,15 @@ fn parse(t: &str) -> Option<DateTime<Utc>> {
 pub enum NotDue {
     /// Not switched on for this folder on this computer.
     Off,
-    /// These files are not what they were when it was switched on.
-    Changed(Vec<String>),
+    /// Its files cannot be run, and why.
+    Broken(String),
     /// The last one was too short a time ago; the next can start then.
     TooSoon(DateTime<Utc>),
     /// No chat waits to be read.
     NothingWaits,
+    /// This chat's Claude is signed in elsewhere than when it was switched
+    /// on, or talks to another endpoint.
+    OtherSignIn,
     /// Another chat is starting one at this moment.
     Taken,
 }
@@ -532,7 +675,7 @@ pub enum NotDue {
 pub fn due(
     on: bool,
     every_days: u8,
-    changed: &[String],
+    broken: Option<&str>,
     last: Option<&LastRun>,
     waiting: usize,
     now: DateTime<Utc>,
@@ -540,8 +683,8 @@ pub fn due(
     if !on {
         return Err(NotDue::Off);
     }
-    if !changed.is_empty() {
-        return Err(NotDue::Changed(changed.to_vec()));
+    if let Some(why) = broken {
+        return Err(NotDue::Broken(why.into()));
     }
     if let Some(l) = last {
         let days = match l.result {
@@ -568,7 +711,8 @@ pub fn waiting_for_run(
     now: DateTime<Utc>,
 ) -> Result<usize, SessionError> {
     let running = |modified: &str| {
-        parse(modified).is_some_and(|t| now - t < TimeDelta::minutes(RUNNING_MINUTES))
+        // A time well ahead of the clock is a mistake, not a chat at work.
+        parse(modified).is_some_and(|t| (now - t).abs() < TimeDelta::minutes(RUNNING_MINUTES))
     };
     Ok(queue_view(data)?
         .entries
@@ -585,60 +729,114 @@ pub fn waiting_for_run(
 /// A run to be started now, already recorded as started.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Claim {
-    /// The data folder by its real path.
-    pub data: PathBuf,
-    /// The person's script.
+    /// The run's script, in [`run_folder`].
     pub script: PathBuf,
 }
 
 /// Decide whether a run starts now, and if so record the start before the
 /// caller makes it: of several chats asking at once one gets the claim.
 /// `starting` is the chat that is just starting, when it is known. A folder
-/// that was never switched on costs one look for a file.
+/// that was never switched on costs one look for a file. Why a look failed is
+/// kept for the status.
 pub fn claim(
     state: &Path,
     data: &Path,
     starting: Option<&str>,
     now: &str,
+    sign_in: &SignIn,
 ) -> Result<Result<Claim, NotDue>, SessionError> {
     let at = parse(now).ok_or_else(|| refused("the time now cannot be read"))?;
-    let (path, real) = real(data)?;
-    let file = switch_file(state, &real);
-    if !load(&file, &real)?.is_some_and(|s| s.on) {
+    let place = place(state, data, SWITCHES)?;
+    if !load(&place)?.is_some_and(|s| s.on) {
         return Ok(Err(NotDue::Off));
     }
-    let Some(_held) = hold(&file, Duration::ZERO)? else {
+    let Some(_held) = hold(&place, Duration::ZERO)? else {
         return Ok(Err(NotDue::Taken));
     };
     // As it is now that no one else can change it.
-    let Some(mut s) = load(&file, &real)? else {
+    let Some(was) = load(&place)? else {
         return Ok(Err(NotDue::Off));
     };
-    let report = last_report(&path).map_err(refused)?;
-    let last = last_run(Some(&s), report, at);
-    let changed = changed_files(&path, &s.files);
-    let waiting = waiting_for_run(&path, starting, at)?;
-    if let Err(why) = due(s.on, s.every_days, &changed, last.as_ref(), waiting, at) {
-        return Ok(Err(why));
+    let mut s = was.clone();
+    let same = s.sign_in == sign_in.hash(&s.salt);
+    if same {
+        s.other_sign_in = None;
     }
-    s.last_start = Some(at.to_rfc3339_opts(SecondsFormat::Millis, true));
-    s.start_problem = None;
-    store(&file, &s)?;
-    let script = path.join("_europenny").join(NIGHTLY_DIR).join(RUN_SCRIPT);
-    Ok(Ok(Claim { data: path, script }))
+    let look = || -> Result<Result<(), NotDue>, SessionError> {
+        let last = last_run(Some(&was), last_report(&place.path).map_err(refused)?, at);
+        let waiting = waiting_for_run(&place.path, starting, at)?;
+        let broken = run_problem(&place.base);
+        let due = due(
+            was.on,
+            was.every_days,
+            broken.as_deref(),
+            last.as_ref(),
+            waiting,
+            at,
+        );
+        Ok(due.and(if same {
+            Ok(())
+        } else {
+            Err(NotDue::OtherSignIn)
+        }))
+    };
+    let out = look();
+    let stamp = || at.to_rfc3339_opts(SecondsFormat::Millis, true);
+    s.look_problem = out.as_ref().err().map(|e| first_line(&e.to_string()));
+    match &out {
+        Ok(Ok(())) => {
+            s.last_start = Some(stamp());
+            s.start_problem = None;
+        }
+        Ok(Err(NotDue::OtherSignIn)) => {
+            s.other_sign_in.get_or_insert_with(stamp);
+        }
+        _ => {}
+    }
+    if s != was {
+        store(&place, &s)?;
+    }
+    let script = place.base.join(RUN_SCRIPT);
+    Ok(out?.map(|()| Claim { script }))
 }
 
 /// Keep why the claimed run could not be started, for the status. The
 /// claim stands: the next try is a day later.
 pub fn start_failed(state: &Path, data: &Path, why: &str) -> Result<(), SessionError> {
-    let (_, real) = real(data)?;
-    let file = switch_file(state, &real);
-    let _held = hold(&file, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
-    if let Some(mut s) = load(&file, &real)? {
+    let at = place(state, data, SWITCHES)?;
+    let _held = hold(&at, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
+    if let Some(mut s) = load(&at)? {
         s.start_problem = Some(first_line(why));
-        store(&file, &s)?;
+        store(&at, &s)?;
     }
     Ok(())
+}
+
+/// The day of the last background run when that failed and no chat was told
+/// today: for one line in the start brief. Noted as told; `None` when that
+/// cannot be noted, as every chat would be told then.
+pub fn failure_to_tell(state: &Path, data: &Path, now: &str) -> Option<String> {
+    let at = parse(now)?;
+    let today = day(at);
+    let place = place(state, data, SWITCHES).ok()?;
+    let news = |s: &Switch| s.on && s.told.as_ref() != Some(&today);
+    if !load(&place).ok()?.is_some_and(|s| news(&s)) {
+        return None;
+    }
+    let _held = hold(&place, Duration::ZERO).ok()??;
+    let mut s = load(&place).ok()?.filter(news)?;
+    let last = last_run(Some(&s), last_report(&place.path).ok()?, at)?;
+    if !matches!(last.result, RunResult::Failed { .. }) {
+        return None;
+    }
+    s.told = Some(today);
+    store(&place, &s).ok()?;
+    Some(day(last.at))
+}
+
+/// The day of `t` where the person is.
+fn day(t: DateTime<Utc>) -> String {
+    t.with_timezone(&Local).format("%Y-%m-%d").to_string()
 }
 
 /// `n` days as an interval, in words.
@@ -650,12 +848,25 @@ pub fn every(n: u8) -> String {
     }
 }
 
-fn last_text(last: Option<&LastRun>) -> String {
+/// Whether the last run went wrong: it failed, or left no report for long.
+fn went_wrong(l: &LastRun, now: DateTime<Utc>) -> bool {
+    match l.result {
+        RunResult::Failed { .. } => true,
+        RunResult::NoReport => now - l.at > TimeDelta::minutes(REPORT_MINUTES),
+        RunResult::Ok | RunResult::NotKnown => false,
+    }
+}
+
+fn last_text(last: Option<&LastRun>, now: DateTime<Utc>) -> String {
     let Some(l) = last else {
         return "it has not run yet".into();
     };
-    let day = l.at.with_timezone(&Local).format("%Y-%m-%d");
+    let day = day(l.at);
     match &l.result {
+        RunResult::NoReport if went_wrong(l, now) => {
+            format!("the last run, started on {day}, left no report")
+        }
+        RunResult::NoReport => format!("a run started on {day} and has not reported yet"),
         RunResult::Ok => format!("last run {day}, ok"),
         RunResult::Failed { why, .. } => format!("the last run on {day} failed: {why}"),
         RunResult::NotKnown => format!("last run {day}, its result is not known"),
@@ -668,37 +879,49 @@ fn last_text(last: Option<&LastRun>) -> String {
 pub(crate) fn background_check(data: &Path, state: Option<&Path>, now: &str) -> Check {
     let line = |s, t: String| Check::new(BACKGROUND_ITEM, s, t);
     let at = parse(now).unwrap_or_else(Utc::now);
+    let broken = |why: &str| line(Standing::Missing, format!("not working: {why}"));
     // A folder that is not there yet was never switched on.
-    let switch = match state
-        .filter(|_| data.is_dir())
-        .map(|s| read_switch(s, data))
-    {
-        Some(Err(e)) => return line(Standing::NotKnown, e.to_string()),
-        Some(Ok(s)) => s,
-        None => None,
+    let state = state.filter(|_| data.is_dir());
+    let own = match state.map(|s| place(s, data, SWITCHES)).transpose() {
+        Err(e) => return broken(&e.to_string()),
+        Ok(p) => p,
     };
+    let switch = match own.as_ref().map(load).transpose() {
+        Err(e) => return broken(&e.to_string()),
+        Ok(s) => s.flatten(),
+    };
+    let on = own.as_ref().zip(switch.as_ref().filter(|s| s.on));
     let report = match last_report(data) {
+        Err(why) if on.is_some() => return broken(&why),
         Err(why) => return line(Standing::NotKnown, why),
         Ok(r) => r,
     };
     let last = last_run(switch.as_ref(), report, at);
-    let told = last_text(last.as_ref());
-    let failed = |l: &LastRun| matches!(l.result, RunResult::Failed { .. });
-    let running = if last.as_ref().is_some_and(failed) {
+    let told = last_text(last.as_ref(), at);
+    let running = if last.as_ref().is_some_and(|l| went_wrong(l, at)) {
         Standing::Missing
     } else {
         Standing::Done
     };
-    if let Some(s) = switch.as_ref().filter(|s| s.on) {
-        let changed = changed_files(data, &s.files);
-        if !changed.is_empty() {
-            return line(
-                Standing::Missing,
-                format!(
-                    "{} in _europenny/{NIGHTLY_DIR} changed since you switched it on, so nothing starts; switch it on again; {told}",
-                    changed.join(", ")
-                ),
-            );
+    if let Some((own, s)) = on {
+        if let Some(why) = run_problem(&own.base) {
+            return broken(&format!("{why}; switch it on again; {told}"));
+        }
+        if let Some(why) = not_writable(own) {
+            return broken(&format!("{why}, so no start can be noted; {told}"));
+        }
+        if let Some(why) = &s.look_problem {
+            return broken(&format!(
+                "the last chat that started could not look whether a run is due: {why}; {told}"
+            ));
+        }
+        let since = last.as_ref().map(|l| l.at).max(parse(&s.changed));
+        let long = since.is_none_or(|t| at - t > TimeDelta::days(s.every_days.into()));
+        if let Some(t) = s.other_sign_in.as_deref().and_then(parse).filter(|_| long) {
+            return broken(&format!(
+                "every chat since {} is signed in elsewhere or uses another address than when it was switched on, and such a chat starts nothing; switch it on again from a chat as you usually open it; {told}",
+                day(t)
+            ));
         }
         return line(
             running,
@@ -708,9 +931,11 @@ pub(crate) fn background_check(data: &Path, state: Option<&Path>, now: &str) -> 
             ),
         );
     }
+    // A run from before it was switched off says nothing of what comes.
+    let off = switch.as_ref().and_then(|s| parse(&s.changed));
     let recent = last
         .as_ref()
-        .is_some_and(|l| at - l.at < TimeDelta::days(RECENT_DAYS));
+        .is_some_and(|l| at - l.at < TimeDelta::days(RECENT_DAYS) && off.is_none_or(|t| l.at > t));
     if recent {
         return line(
             running,

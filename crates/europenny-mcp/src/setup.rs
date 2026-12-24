@@ -138,6 +138,8 @@ fn past_text(
     let mut s = String::new();
     if p.configured {
         s.push_str("Nothing was changed: [sessions] roots in _europenny/europenny.toml names the folders whose chats are read, and these are read whole, past chats included. Chats in a folder not named there stay as the status says.\n");
+    } else if p.no_folder && !p.kept {
+        s.push_str("No chat folder is known yet, and the yes could not be kept. Open a Claude Code chat, then say it again.\n");
     } else if p.no_folder {
         s.push_str(&format!(
             "No chat folder is known yet. The yes is kept: the first one found is read from {} on. Open a new Claude Code or Codex chat, then its folder is found.\n",
@@ -200,7 +202,7 @@ fn past_text(
 fn sweep_now(ctx: &Ctx<'_>) -> Result<(ArchiveSweep, Vec<String>), String> {
     let s: &Settings = ctx.settings;
     let now = now_text();
-    let r = sweep_with(&s.data_dir, &now, false, &s.outside.homes, &mut || {
+    let r = sweep_with(&s.data_dir, &now, false, &s.outside, &mut || {
         if let Ok(f) = crate::brief::brief_facts(ctx) {
             let _ = crate::brief::store_brief(&s.data_dir, &f, &now);
         }
@@ -230,8 +232,7 @@ pub(crate) fn setup_tool(ctx: &Ctx<'_>, a: SetupArgs) -> Result<String, String> 
         };
     };
     let s = ctx.settings;
-    let past =
-        read_past(&s.data_dir, days, &now_text(), &s.outside.homes).map_err(|e| e.to_string())?;
+    let past = read_past(&s.data_dir, days, &now_text(), &s.outside).map_err(|e| e.to_string())?;
     let sweep = sweep_now(ctx);
     let waiting = chats_waiting(&s.data_dir).map_err(|e| e.to_string());
     let mut warnings = past.warnings.clone();

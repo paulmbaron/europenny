@@ -856,7 +856,7 @@ fn the_start_hook_prints_the_brief_the_sweep_stored() {
     assert!(!stored.facts.areas.iter().any(|a| a.starts_with('_')));
     // Made from the facts at a time the test chooses (`now` is the real
     // clock in mark): fresh, so no "as of" line.
-    let brief = europenny_mcp::stored_brief_text(&stored, &stored.built, None);
+    let brief = europenny_mcp::stored_brief_text(&stored, &stored.built, None, None);
     assert!(brief.starts_with("europenny holds: "), "{brief}");
     // A store that would fail to open: the hook does not open it, so the
     // brief does not say the record could not be read in full.

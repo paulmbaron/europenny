@@ -54,11 +54,28 @@ impl World {
         p
     }
 
+    /// No client without hooks keeps chats here.
+    fn no_homes(&self) -> Outside {
+        Outside {
+            homes: ClientHomes::none(),
+            ..self.outside()
+        }
+    }
+
     /// The start hook of a chat: teaches the root at [`LEARNED`].
     fn hook(&self, id: &str, transcript: &Path) {
         let input = json!({"session_id": id, "transcript_path": transcript,
             "hook_event_name": "SessionStart"});
-        mark(&self.data, input.to_string().as_bytes(), LEARNED, false).unwrap();
+        let state = self.outside().state;
+        let input = input.to_string();
+        mark_start_with(
+            &self.data,
+            input.as_bytes(),
+            LEARNED,
+            false,
+            state.as_deref(),
+        )
+        .unwrap();
     }
 
     fn codex_chat(&self, id: &str, at: &str, words: &str) -> PathBuf {
@@ -80,11 +97,11 @@ impl World {
     }
 
     fn past(&self, days: i64) -> Past {
-        read_past(&self.data, days, NOW, &self.outside().homes).unwrap()
+        read_past(&self.data, days, NOW, &self.outside()).unwrap()
     }
 
     fn sweep(&self) -> SweepReport {
-        sweep_with(&self.data, NOW, false, &self.outside().homes, &mut || {}).unwrap()
+        sweep_with(&self.data, NOW, false, &self.outside(), &mut || {}).unwrap()
     }
 
     fn entry(&self, id: &str) -> QueueEntry {
@@ -182,13 +199,7 @@ fn past_chats_are_read_on_a_yes_and_doing_it_again_changes_nothing() {
     // Again, later, and for fewer days: never forward.
     let before = w.files();
     for days in [30, 3] {
-        let p = read_past(
-            &w.data,
-            days,
-            "2026-12-20T13:00:00.000Z",
-            &w.outside().homes,
-        )
-        .unwrap();
+        let p = read_past(&w.data, days, "2026-12-20T13:00:00.000Z", &w.outside()).unwrap();
         assert_eq!((p.roots, p.chats), (0, 0));
     }
     assert_eq!(w.files(), before);
@@ -313,12 +324,12 @@ fn no_copy_is_kept_with_the_archive_off() {
 fn what_cannot_be_used_is_refused_before_anything_changes() {
     let w = three_chats();
     for days in [0, -1, 366] {
-        let e = read_past(&w.data, days, NOW, &ClientHomes::none()).unwrap_err();
+        let e = read_past(&w.data, days, NOW, &Outside::default()).unwrap_err();
         assert!(e.to_string().contains("1 to 365"), "{e}");
     }
     std::fs::write(w.data.join(LEARNED_ROOT_FILE), "nope").unwrap();
     let before = w.files();
-    let e = read_past(&w.data, 30, NOW, &ClientHomes::none()).unwrap_err();
+    let e = read_past(&w.data, 30, NOW, &Outside::default()).unwrap_err();
     assert!(e.to_string().contains("nothing was changed"), "{e}");
     assert_eq!(w.files(), before);
     // Damaged is not known, never missing or done.
@@ -483,8 +494,8 @@ fn only_a_chat_never_noted_moves_back() {
 #[test]
 fn a_yes_before_any_folder_is_known_is_kept() {
     let w = World::new();
-    let p = read_past(&w.data, 30, NOW, &ClientHomes::none()).unwrap();
-    assert!(p.no_folder && p.roots == 0, "{p:?}");
+    let p = read_past(&w.data, 30, NOW, &w.no_homes()).unwrap();
+    assert!(p.no_folder && p.kept && p.roots == 0, "{p:?}");
     let said = [typed("We sell the boat in May.", "2026-12-10T08:00:00Z")];
     let old = w.chat("s-old", &said, "2026-12-10T08:00:00Z");
     // Learned from the hook of a chat, after the yes.
@@ -502,15 +513,53 @@ fn a_yes_before_any_folder_is_known_is_kept() {
         2
     );
     // Never forward by a smaller number, and further back by a larger one.
-    let kept = |d| {
-        read_past(&w.data, d, NOW, &w.outside().homes)
-            .unwrap()
-            .since
-    };
+    let kept = |d| read_past(&w.data, d, NOW, &w.outside()).unwrap().since;
     assert_eq!(kept(3), p.since);
     assert!(kept(60) < p.since);
-    std::fs::write(w.data.join(AGREED_FILE), "{\"since\":\"soon\"}").unwrap();
-    assert!(read_past(&w.data, 3, NOW, &ClientHomes::none()).is_err());
+    let kept = w.tmp.path().join("state/past-chats");
+    let file = std::fs::read_dir(kept).unwrap().next().unwrap().unwrap();
+    std::fs::write(file.path(), "{\"since\":\"soon\"}").unwrap();
+    assert!(read_past(&w.data, 3, NOW, &w.no_homes()).is_err());
+}
+
+/// The yes is about this person's chats: a copy of the data folder does not
+/// bring it to another computer.
+#[test]
+fn a_yes_does_not_travel_with_the_folder() {
+    let w = World::new();
+    let p = read_past(&w.data, 30, NOW, &w.no_homes()).unwrap();
+    assert!(p.kept);
+    w.codex_chat(THREAD, "2026-12-15T08:00:00Z", "The lamp stays green.");
+    let other = |state: Option<PathBuf>| Outside {
+        state,
+        ..w.outside()
+    };
+    let there = other(Some(w.tmp.path().join("other-state")));
+    let r = sweep_with(&w.data, NOW, false, &there, &mut || {}).unwrap();
+    assert_eq!((r.added, r.archive.sessions), (0, 0), "{r:?}");
+    assert_eq!(found_clients(&w.data).unwrap()[0].found, NOW);
+    assert!(r.render_text().contains("since 2026-12-20 12:00 UTC"));
+    let before = chrono::DateTime::parse_from_rfc3339(&p.since).unwrap();
+    // On this computer it counts, and the sweep says from when.
+    std::fs::remove_file(w.data.join(CLIENTS_FILE)).unwrap();
+    let r = w.sweep();
+    let from = before.format("since %Y-%m-%d %H:%M UTC").to_string();
+    assert!(r.render_text().contains(&from), "{}", r.render_text());
+    assert_eq!(r.found_since, [p.since]);
+    // Without a state folder it cannot be kept, nor inside the data folder.
+    for state in [None, Some(w.data.join("state"))] {
+        let e = World::new();
+        let state = state.map(|_| e.data.join("state"));
+        let warned = state.is_some();
+        let nowhere = Outside {
+            state,
+            ..Outside::default()
+        };
+        match read_past(&e.data, 30, NOW, &nowhere) {
+            Ok(p) => assert!(p.no_folder && !p.kept && !warned, "{p:?}"),
+            Err(why) => assert!(warned && why.to_string().contains("inside"), "{why}"),
+        }
+    }
 }
 
 #[test]
@@ -659,7 +708,7 @@ fn a_queue_that_cannot_be_read_does_not_end_the_sweep() {
     assert_eq!(left.unwrap_err().0, 3);
     std::fs::remove_dir(&file).unwrap();
     std::fs::write(&file, bytes).unwrap();
-    let homes = w.outside().homes;
+    let homes = w.outside();
     let r = sweep_with(&w.data, NOW, false, &homes, &mut || break_it()).unwrap();
     assert!(
         r.archive

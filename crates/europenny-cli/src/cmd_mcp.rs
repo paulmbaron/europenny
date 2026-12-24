@@ -153,15 +153,14 @@ fn sweep_beside(s: &Settings) {
     let _ = std::thread::Builder::new()
         .name("sweep".into())
         .spawn(move || {
-            let homes = crate::cmd_session::client_homes();
             let brief = europenny_mcp::read_stored_brief(&s.data_dir);
             let now = europenny_sessions::now_text();
-            if !sweeps_at_start(&s, &homes) {
+            if !sweeps_at_start(&s, &s.outside.homes) {
                 return;
             }
             let sweep = || {
                 let now = europenny_sessions::now_text();
-                europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
+                europenny_sessions::sweep_with(&s.data_dir, &now, false, &s.outside, &mut || {
                     let _ = crate::cmd_session::refresh_brief(&s, &now);
                 })
             };

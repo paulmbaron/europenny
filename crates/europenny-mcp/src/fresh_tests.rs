@@ -41,7 +41,17 @@ impl World {
         std::fs::create_dir_all(&day).unwrap();
         europenny_sessions::ensure_data_dir(&data).unwrap();
         let homes = ClientHomes::none().with(Client::Codex, &codex);
-        sweep_with(&data, FOUND, false, &homes, &mut || {}).unwrap();
+        sweep_with(
+            &data,
+            FOUND,
+            false,
+            &europenny_sessions::Outside {
+                homes: homes.clone(),
+                ..Default::default()
+            },
+            &mut || {},
+        )
+        .unwrap();
         let file = day.join(format!("rollout-2026-12-20T09-00-00-{ID}.jsonl"));
         let head = row(
             "session_meta",

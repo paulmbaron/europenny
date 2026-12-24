@@ -9,8 +9,8 @@ The decisions that shape europenny, each with the alternative that was on the ta
 
 ## europenny starts the catching up, the person's own assistant does it
 **Instead of:** a nightly job as the only way, a background service, or a model call inside the tool.
-**Why:** few computers are on at night, so a scheduled run never came. europenny itself still calls no model and has no network access; it starts the person's own script when a chat starts. The yes to that lies in the person's state folder on this computer, not in the data folder, because a folder that is copied, synced or shared must never start a program on another machine. It is bound to the hashes of the three files, so nobody can put another script in their place.
-**Cost:** a file outside the data folder, and a run that begins while the person works, on the same plan. At most one per interval, none when nothing waits.
+**Why:** few computers are on at night, so a scheduled run never came. europenny itself still calls no model and has no network access; it starts a script of the person's when a chat starts. The yes to that lies in the person's state folder on this computer, and so do the script, its prompt and its server settings: a folder that is copied, synced or shared must never start a program on another machine, and whoever can write into it must not choose what is run on this one. Nothing in the data folder is executed. The first version kept the files there and compared their hashes; a file planted before the yes was vouched for, and one swapped after the look was run. The yes to past chats lies there too, as it is about one person's chats. A chat that talks to another endpoint or is signed in elsewhere than the one it was switched on from starts nothing, so a project's settings never decide where the record is read.
+**Cost:** a few files outside the data folder, to be made again on each computer, and a run that begins while the person works, on the same plan. At most one per interval, none when nothing waits.
 
 ## Fact sheets as markdown files; SQLite only for bank bookings
 **Instead of:** one database for everything, or a graph database.

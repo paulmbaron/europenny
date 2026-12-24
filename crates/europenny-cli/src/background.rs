@@ -1,8 +1,8 @@
 //! Starting the person's own run script when a chat starts, beside
 //! everything else: it outlives the hook and the chat, shows no window and
 //! holds none of their pipes. europenny itself calls no model here; what is
-//! started is the script the person switched on
-//! (`europenny nightly --at-start`). Whether it is due is decided in
+//! started is the script in their state folder, switched on with
+//! `europenny nightly --at-start`. Whether it is due is decided in
 //! `europenny_sessions::claim`.
 
 use std::io::{IsTerminal as _, Read as _};
@@ -11,7 +11,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use europenny_sessions::{
-    MAX_HOOK_INPUT, Outside, RUN_ENV, chat_started, claim, now_text, session_variable,
+    MAX_HOOK_INPUT, Outside, RUN_ENV, SignIn, chat_started, claim, now_text, session_variable,
     start_failed, started_by_program,
 };
 
@@ -47,6 +47,11 @@ pub(crate) fn hook_start() -> Option<String> {
     chat_started(&rx.recv_timeout(INPUT_WAIT).ok()?)
 }
 
+/// Where the person's Claude is signed in, by this process's environment.
+pub(crate) fn sign_in() -> SignIn {
+    SignIn::from_vars(std::env::vars_os())
+}
+
 /// Start the run if one is due, after the sweep of a chat that starts.
 /// `starting` is that chat, when it is known. Says nothing: the status
 /// (`europenny setup`) tells how it went.
@@ -55,10 +60,10 @@ pub(crate) fn start_if_due(data: &Path, outside: &Outside, starting: Option<&str
     if started_by_program(|k| std::env::var_os(k)) {
         return;
     }
-    let Ok(Ok(c)) = claim(state, data, starting, &now_text()) else {
+    let Ok(Ok(c)) = claim(state, data, starting, &now_text(), &sign_in()) else {
         return;
     };
-    if let Err(why) = start(&c.data, &c.script) {
+    if let Err(why) = start(&c.script) {
         let _ = start_failed(state, data, &why);
     }
 }
@@ -66,17 +71,18 @@ pub(crate) fn start_if_due(data: &Path, outside: &Outside, starting: Option<&str
 /// Start `script` through a starter that ends at once: the run belongs to no
 /// process of the chat, and on Windows the way through the shell is the one
 /// that hands on no open pipe.
-fn start(data: &Path, script: &Path) -> Result<(), String> {
-    let data = crate::cmd_nightly::path_text(data, "the data folder").map_err(|e| e.to_string())?;
+fn start(script: &Path) -> Result<(), String> {
     let script =
         crate::cmd_nightly::path_text(script, "the run script").map_err(|e| e.to_string())?;
     let mut c = starter(&script);
-    c.current_dir(data)
-        .stdin(Stdio::null())
+    c.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         // Also for a script somebody wrote: the run's own chat is not queued.
-        .env(RUN_ENV, "1");
+        .env(RUN_ENV, "1")
+        // The run works in the data folder; Windows' command shell, which
+        // some installs of claude go through, must take no program from there.
+        .env("NoDefaultCurrentDirectoryInExePath", "1");
     for (name, _) in std::env::vars_os() {
         if session_variable(&name.to_string_lossy()) {
             c.env_remove(name);

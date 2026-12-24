@@ -65,7 +65,14 @@ impl World {
 
     fn sweep(&self, now: &str) -> SweepReport {
         let homes = ClientHomes::none().with(Client::Codex, &self.codex);
-        sweep_with(&self.data, now, false, &homes, &mut || {}).unwrap()
+        sweep_with(
+            &self.data,
+            now,
+            false,
+            &crate::client_tests::outside(homes),
+            &mut || {},
+        )
+        .unwrap()
     }
 
     fn put(&self, id: &str, lines: &[String]) -> PathBuf {

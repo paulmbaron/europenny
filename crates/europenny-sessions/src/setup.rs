@@ -568,7 +568,13 @@ fn beside_newer(
 /// when it changed. Two hooks at the same moment may each write; the
 /// later list stands and a root it lacks is learned again at its next
 /// chat. Nothing outside the data folder is written.
-pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &str) -> HookRoots {
+pub fn learn_from_hook(
+    data_dir: &Path,
+    transcript: &str,
+    session: &str,
+    now: &str,
+    state: Option<&Path>,
+) -> HookRoots {
     const CONFIGURE: &str = "name the folder that holds this chat's project folder in [sessions] roots of _europenny/europenny.toml in the data folder";
     let start_over = format!(
         "remove {LEARNED_ROOT_FILE} from the data folder; the next chat learns the roots again"
@@ -635,7 +641,7 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
             .map_or(true, |c| c.left_out(crate::client::Client::ClaudeCode))
     };
     let agreed = || {
-        crate::onboarding::agreed_since(data_dir)
+        crate::onboarding::agreed_since(state, data_dir)
             .ok()
             .flatten()
             .filter(|_| !left_out())
@@ -1052,19 +1058,19 @@ mod tests {
         };
         assert!(read_learned_roots(&data).unwrap().is_empty());
         // The first chat teaches its root; a chat under another root adds it.
-        let h = learn_from_hook(&data, &tr(&first, "s1"), "s1", t1);
+        let h = learn_from_hook(&data, &tr(&first, "s1"), "s1", t1, None);
         assert_eq!(h.roots.unwrap(), [first.to_string_lossy().into_owned()]);
-        let h = learn_from_hook(&data, &tr(&second, "s2"), "s2", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s2"), "s2", t1, None);
         assert_eq!(h.roots.unwrap().len(), 2);
         assert_eq!(learned_roots(&data).len(), 2);
         // A root whose folder went is dropped at the next hook.
         std::fs::remove_dir_all(tmp.path().join("one")).unwrap();
-        let h = learn_from_hook(&data, &tr(&second, "s3"), "s3", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s3"), "s3", t1, None);
         assert_eq!(h.roots.unwrap(), [second.to_string_lossy().into_owned()]);
         assert_eq!(learned_roots(&data).len(), 1);
         // A transcript of another shape is refused, with the fix.
         let odd = tmp.path().join("odd").join("s4.jsonl");
-        let h = learn_from_hook(&data, &odd.to_string_lossy(), "s4", t1);
+        let h = learn_from_hook(&data, &odd.to_string_lossy(), "s4", t1, None);
         let why = h.roots.unwrap_err();
         assert!(
             why.contains("does not have the shape") && why.contains("to fix it, name the folder"),
@@ -1077,7 +1083,7 @@ mod tests {
             Err(RootsProblem::Damaged(_))
         ));
         assert!(learned_roots(&data).is_empty());
-        let h = learn_from_hook(&data, &tr(&second, "s5"), "s5", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s5"), "s5", t1, None);
         assert!(h.roots.is_ok());
         let note = h.note.unwrap();
         assert!(
@@ -1090,7 +1096,7 @@ mod tests {
         // A folder in the file's place is left alone and refused.
         std::fs::remove_file(data.join(LEARNED_ROOT_FILE)).unwrap();
         std::fs::create_dir(data.join(LEARNED_ROOT_FILE)).unwrap();
-        let h = learn_from_hook(&data, &tr(&second, "s6"), "s6", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s6"), "s6", t1, None);
         let why = h.roots.unwrap_err();
         assert!(
             why.contains("not a file of the tool") && why.contains("to fix it, remove"),
