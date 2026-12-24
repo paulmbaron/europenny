@@ -35,8 +35,8 @@ use crate::kinds::{Page, folded, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
 use crate::pointers::{POINTER_VERSION, TurnPointers};
 use crate::queue::{
-    QueueEntry, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest, noted_part,
-    read_own_file, read_queue, sessions_config, stat, store_queue,
+    QueueEntry, QueueFile, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest,
+    noted_part, read_own_file, read_queue, sessions_config, stat, store_queue,
 };
 use crate::recent::Reach;
 use crate::transcript::{
@@ -1420,13 +1420,10 @@ pub(crate) fn pre_read(
 }
 
 /// Archive one session: the transcript is read and hashed without the
-/// lock (or was read already by the sweep's queue step: `pre`); the lock
-/// is taken only to read the archive's end again, check that neither it
-/// nor the queue entry moved meanwhile, and append. When either moved,
-/// nothing is written: the next sweep takes it. `None` when it is no
-/// longer due or its transcript is not there; else the step (undecided
-/// when left for later) and the bytes read. `between` runs after the read,
-/// before the lock (tests write there).
+/// lock ([`look`]); the lock is taken only to put it in ([`put`]). `None`
+/// when it is no longer due or its transcript is not there; else the step
+/// (undecided when left for later) and the bytes read. `between` runs after
+/// the read, before the lock (tests write there).
 pub(crate) fn archive_one(
     data: &Path,
     session: &str,
@@ -1438,46 +1435,83 @@ pub(crate) fn archive_one(
     let Some(e) = q.entries.iter().find(|e| e.session_id == session) else {
         return Ok(None);
     };
-    if !archive_due(e) {
+    let Some(p) = look(data, e, pre)? else {
         return Ok(None);
-    }
-    let (stamp, size, before, read, entry_then) = match pre {
-        Some(p) if p.entry.session_id == session => (p.stamp, p.size, p.before, p.read, p.entry),
-        _ => {
-            let path = PathBuf::from(&e.transcript);
-            let Some(st): Option<Stat> = stat(&path) else {
-                return Ok(None);
-            };
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| europenny_intake::not_local(&m)) {
-                return Ok(None);
-            }
-            let before = read_archive_print(data, session)?;
-            if latest_by_newer(before.as_ref()) {
-                return Ok(None);
-            }
-            let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
-            let read = read_for_archive(
-                &path,
-                st.size,
-                session,
-                before.as_ref().map(|(a, _)| a),
-                &marks,
-                e.archived.as_deref(),
-            );
-            (st.stamp, st.size, before, read, e.clone())
-        }
     };
-    let read_bytes = read.as_ref().map_or(size, |(_, n)| *n);
     between();
     let lock = JournalLock::acquire(data)?;
     let mut q = read_queue(data)?;
-    let Some(e) = q.entries.iter_mut().find(|e| e.session_id == session) else {
+    let mut changed = false;
+    let out = put(&lock, &mut q, p, now, &mut changed);
+    if changed {
+        store_queue(&lock, &q)?;
+    }
+    out
+}
+
+/// Read the transcript of `e` for the archive, without the lock (or take the
+/// read the sweep's queue step made already: `pre`). `None` when it is not
+/// due, not there or not on this computer, or a newer version took it in.
+fn look(
+    data: &Path,
+    e: &QueueEntry,
+    pre: Option<PreRead>,
+) -> Result<Option<PreRead>, SessionError> {
+    if !archive_due(e) {
+        return Ok(None);
+    }
+    if let Some(p) = pre.filter(|p| p.entry.session_id == e.session_id) {
+        return Ok(Some(p));
+    }
+    let path = PathBuf::from(&e.transcript);
+    let Some(st): Option<Stat> = stat(&path) else {
         return Ok(None);
     };
-    let now_print = read_archive_print(data, session)?;
-    let moved = now_print.as_ref().map(|(_, p)| p) != before.as_ref().map(|(_, p)| p)
-        || e.archived != entry_then.archived
-        || e.forgotten != entry_then.forgotten;
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| europenny_intake::not_local(&m)) {
+        return Ok(None);
+    }
+    let before = read_archive_print(data, &e.session_id)?;
+    if latest_by_newer(before.as_ref()) {
+        return Ok(None);
+    }
+    let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
+    let read = read_for_archive(
+        &path,
+        st.size,
+        &e.session_id,
+        before.as_ref().map(|(a, _)| a),
+        &marks,
+        e.archived.as_deref(),
+    );
+    Ok(Some(PreRead {
+        stamp: st.stamp,
+        size: st.size,
+        before,
+        entry: e.clone(),
+        read,
+    }))
+}
+
+/// Put what was read into the archive under the held lock, `q` being the
+/// queue as read under it: the archive's end is read again, and when it or
+/// the queue entry moved meanwhile, nothing is written and the next sweep
+/// takes it. `changed` is set when `q` has to be stored.
+fn put(
+    lock: &JournalLock,
+    q: &mut QueueFile,
+    p: PreRead,
+    now: &str,
+    changed: &mut bool,
+) -> Result<Option<(ArchiveStep, u64)>, SessionError> {
+    let read_bytes = p.read.as_ref().map_or(p.size, |(_, n)| *n);
+    let session = &p.entry.session_id;
+    let Some(e) = q.entries.iter_mut().find(|e| e.session_id == *session) else {
+        return Ok(None);
+    };
+    let now_print = read_archive_print(lock.data_dir(), session)?;
+    let moved = now_print.as_ref().map(|(_, p)| p) != p.before.as_ref().map(|(_, p)| p)
+        || e.archived != p.entry.archived
+        || e.forgotten != p.entry.forgotten;
     if moved || !archive_due(e) {
         let step = ArchiveStep {
             undecided: true,
@@ -1485,7 +1519,7 @@ pub(crate) fn archive_one(
         };
         return Ok(Some((step, read_bytes)));
     }
-    let t = match read {
+    let t = match p.read {
         Ok((t, _)) => t,
         Err(err) => {
             if let TranscriptError::Unreadable(r) = &err
@@ -1498,12 +1532,12 @@ pub(crate) fn archive_one(
                 e.reason = Some(r.clone());
             } else {
                 // Looked at: tried again when the transcript changes.
-                e.archived = Some(stamp.clone());
+                e.archived = Some(p.stamp.clone());
                 e.archived_parser = Some(PARSER_VERSION);
             }
-            store_queue(&lock, &q)?;
+            *changed = true;
             return Err(SessionError::Unreadable {
-                session: session.to_string(),
+                session: session.clone(),
                 reason: match err {
                     TranscriptError::Unreadable(r) => r,
                     TranscriptError::Io(e) => format!("it cannot be read: {e}"),
@@ -1512,15 +1546,55 @@ pub(crate) fn archive_one(
         }
     };
     let step = take_in(
-        &lock,
+        lock,
         e,
         &t,
-        &stamp,
+        &p.stamp,
         now,
         now_print.as_ref().map(|(a, _)| a),
     )?;
-    store_queue(&lock, &q)?;
+    *changed = true;
     Ok(step.map(|s| (s, read_bytes)))
+}
+
+/// How many chats, and how many bytes of them, are read before the lock is
+/// taken once to put them in: the queue is written once for all of them. A
+/// crash before it is written loses nothing: the archive has the chats, and
+/// the next sweep finds them there.
+const BATCH_CHATS: usize = 50;
+const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// How long the lock is held for them at most, but for the chat at hand: a
+/// chat that notes something meanwhile waits up to two seconds.
+const HOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Count what became of one chat.
+fn count(a: &mut ArchiveSweep, id: &str, out: Result<Option<(ArchiveStep, u64)>, SessionError>) {
+    match out {
+        Ok(Some((step, parsed))) => {
+            a.bytes += parsed;
+            if step.agents_unread > 0 {
+                a.warnings.push(format!(
+                    "session {id}: {} subagent transcripts were not read to their end (at most {} MB per chat and sweep); files they wrote may be missing in recent_work",
+                    step.agents_unread,
+                    AGENT_BYTES / (1024 * 1024)
+                ));
+            }
+            if step.undecided {
+                // Moved meanwhile: the next sweep takes it.
+                a.remaining += 1;
+            } else if step.lines > 0 {
+                a.sessions += 1;
+                a.messages += step.messages;
+                a.stretches += usize::from(step.new_stretch);
+            }
+        }
+        Ok(None) => {}
+        // The sweep names all of these in one line.
+        Err(SessionError::Unreadable { reason, .. }) if reason.starts_with(NONE_TYPED) => {}
+        Err(e) => a
+            .warnings
+            .push(format!("session {id} was not archived: {e}")),
+    }
 }
 
 /// The sweep's archive phase: every registered transcript that is new or
@@ -1575,36 +1649,59 @@ fn sweep_archive_with(
         a.remaining = order.len();
         return Ok(());
     }
-    for (i, id) in order.iter().enumerate() {
-        if i > 0 && a.bytes >= bound {
-            a.remaining += order.len() - i;
-            break;
-        }
-        match archive_one(data, id, now, &mut || {}, pre.remove(id)) {
-            Ok(Some((step, parsed))) => {
-                a.bytes += parsed;
-                if step.agents_unread > 0 {
-                    a.warnings.push(format!(
-                        "session {id}: {} subagent transcripts were not read to their end (at most {} MB per chat and sweep); files they wrote may be missing in recent_work",
-                        step.agents_unread,
-                        AGENT_BYTES / (1024 * 1024)
-                    ));
+    let mut at = 0;
+    while at < order.len() {
+        // Read without the lock.
+        let queue = read_queue(data)?.entries;
+        let mut batch: Vec<PreRead> = Vec::new();
+        let mut parsed = 0;
+        let first = at;
+        while at < order.len()
+            && at - first < BATCH_CHATS
+            && parsed < BATCH_BYTES
+            && (at == 0 || a.bytes + parsed < bound)
+        {
+            let id = &order[at];
+            at += 1;
+            let Some(e) = queue.iter().find(|e| e.session_id == *id) else {
+                continue;
+            };
+            match look(data, e, pre.remove(id)) {
+                Ok(Some(p)) => {
+                    parsed += p.read.as_ref().map_or(p.size, |(_, n)| *n);
+                    batch.push(p);
                 }
-                if step.undecided {
-                    // Moved meanwhile: the next sweep takes it.
-                    a.remaining += 1;
-                } else if step.lines > 0 {
-                    a.sessions += 1;
-                    a.messages += step.messages;
-                    a.stretches += usize::from(step.new_stretch);
-                }
+                Ok(None) => {}
+                Err(e) => count(a, id, Err(e)),
             }
-            Ok(None) => {}
-            // The sweep names all of these in one line.
-            Err(SessionError::Unreadable { reason, .. }) if reason.starts_with(NONE_TYPED) => {}
-            Err(e) => a
-                .warnings
-                .push(format!("session {id} was not archived: {e}")),
+        }
+        // Put in under it, let go in between.
+        let mut batch = batch.into_iter().peekable();
+        while let Some(next) = batch.peek() {
+            let lock = match JournalLock::acquire(data) {
+                Ok(l) => l,
+                Err(e) => {
+                    let id = next.entry.session_id.clone();
+                    count(a, &id, Err(e.into()));
+                    a.remaining += batch.count() + order.len() - at;
+                    return Ok(());
+                }
+            };
+            let held = std::time::Instant::now();
+            let mut q = read_queue(data)?;
+            let mut changed = false;
+            while let Some(p) = batch.next_if(|_| held.elapsed() < HOLD) {
+                let id = p.entry.session_id.clone();
+                let out = put(&lock, &mut q, p, now, &mut changed);
+                count(a, &id, out);
+            }
+            if changed {
+                store_queue(&lock, &q)?;
+            }
+        }
+        if a.bytes >= bound {
+            a.remaining += order.len() - at;
+            break;
         }
     }
     if a.sessions > 0 {
