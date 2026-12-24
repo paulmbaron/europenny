@@ -49,7 +49,7 @@ My decisions, preferences, projects, papers and the work of earlier chats, at wo
 
 **opencode and `CLAUDE.md`.** Without an `AGENTS.md` of its own, opencode reads `~/.claude/CLAUDE.md`. Creating the file ends that, and your other instructions there no longer reach it. If you use a `CLAUDE.md` with the block from [SETUP.md](SETUP.md), leave opencode as it is.
 
-An assistant that does this for you follows the rules in step 3 of [SETUP.md](SETUP.md): show the block, add it only on a yes, at the end, once.
+An assistant that does this for you follows the rules under "What the guided start covers" in [SETUP.md](SETUP.md): show the block, add it only on a yes, at the end, once.
 
 ## How far this is checked
 

@@ -27,7 +27,7 @@ Each was written before its milestone and updated as it landed. Where a paper an
 | `INDEX.md` | One entry per knowledge file that is not a fact sheet, and how cards, search and deadlines use them | Built in part: the `index_differs` finding and the bank check of index facts are not built; there is no `setup` command |
 | `MONEY.md` | The booking every source is brought into, coverage and proof, the import report, what a profile may hold | Built |
 | `PERSONA.md` | Roles first: the person's roles, expected papers, onboarding | Design; of it only the start brief is built (`SESSIONS.md`) |
-| `SESSIONS.md` | Registering chats, the archive of typed words, decisions with quotes, projects | Built; backfill of old sessions is not |
+| `SESSIONS.md` | Registering chats, the archive of typed words, decisions with quotes, projects | Built; past chats are read on request |
 | `STATEMENTS.md` | Bank data from any bank: a CSV export through a session-written profile, or a booking list read from a statement | Built; the statement booking list is held back from sessions |
 | `UNATTENDED.md` | The overnight inbox run, its hard rules, drop folders, nightly housekeeping, the server profiles | Built |
 | `NIGHTLY-PROMPT.md` | The prompt of the nightly housekeeping run | Used as it stands |

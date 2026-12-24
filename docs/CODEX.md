@@ -33,6 +33,8 @@ If your Codex home is not `~/.codex`, add `--env CODEX_HOME="$CODEX_HOME"` befor
 
 This registers the server for all projects. Both profiles can return private information, including excerpts from chats in the folder. What a tool returns in a conversation goes to that client's model.
 
+Then open a new chat and say "set up Penny": Codex asks europenny how far things are, also whether this registration names the right folder, and takes you through the rest. This needs the full profile.
+
 Check the registration with `codex mcp get europenny`. If the desktop app cannot find the program, use the absolute path of the executable in place of the second `europenny`. Restart Codex, open a fresh chat and ask for a read:
 
 > Use europenny's overview. Tell me which areas are covered and whether any sources are behind. Change nothing.
@@ -41,7 +43,7 @@ If the record looks empty, compare the configured paths before filing anything. 
 
 ## Teach Codex when to look
 
-Codex runs no europenny hook, so a pointer in your own instructions matters more here than in Claude Code. Codex reads `AGENTS.md` in its home folder (normally `~/.codex/AGENTS.md`) in every project. Add this block at the end, or ask Codex to; the rules for an assistant that does it are in step 3 of [SETUP.md](SETUP.md):
+Codex runs no europenny hook, so a pointer in your own instructions matters more here than in Claude Code. Codex reads `AGENTS.md` in its home folder (normally `~/.codex/AGENTS.md`) in every project. Add this block at the end, or ask Codex to; the rules for an assistant that does it are under "What the guided start covers" in [SETUP.md](SETUP.md):
 
 ```markdown
 <!-- europenny -->
@@ -61,7 +63,7 @@ Restart Codex. Try a question about a subject already on file:
 
 - **Found, not configured.** A sweep looks for `sessions` and `archived_sessions` in the Codex home (`CODEX_HOME`, else `~/.codex`). When they are there it remembers the folder and the time. Codex's own files are only ever read.
 - **When.** Codex runs no europenny hook. A sweep runs beside the server when Codex has connected to it with the full profile, unless one ran in the last ten minutes, and with every Claude Code chat if you use the plugin. What you type after that is taken in when any open chat with the full profile, in Codex or Claude Code, next looks something up (at most every ten seconds); that answer already has it, or says that it may be missing. A second lookup within ten seconds can miss the newest words without saying so. Nothing runs in between. `europenny session sweep --data <folder> --report` runs one now.
-- **From when.** What you typed before europenny first found Codex is not read. To have the past read too, name the folder: `roots = ["C:/Users/you/.codex/sessions"]` under `[sessions]`. Naming roots switches the learning of Claude Code's folders off, so name those as well; they are then read whole too.
+- **From when.** What you typed before europenny first found Codex is not read until you say so. Say how many days back you want ("read my chats of the last 30 days"), or run `europenny setup --data <folder> --past-days 30`. This works without Claude Code too. To have everything read, however old, name the folder: `roots = ["C:/Users/you/.codex/sessions"]` under `[sessions]`. Naming roots switches the learning of Claude Code's folders off, so name those as well; they are then read whole too.
 - **Only what you typed can be quoted.** It is taken from what Codex marks as user input. The context an editor adds before your request, the quoted question before an answer, and tagged blocks are not your words. Turns an automation started are left out and counted, and so are turns copied from the chat a fork came from. Threads started by a subagent, by `codex exec` or by another program are not read. A decision quoted from a message of more than 1,000 characters waits for your yes, because Codex does not mark a paste; a shorter paste cannot be told from typing.
 - **What you take back does not count.** When you set a chat back, the words of those turns are no longer shown, found or quoted, also when they were copied before. They stay in the copy on your disk until you delete it with `europenny session forget`, which covers every file of the chat, also one it goes on in later. A decision already noted from them stays: say so if it no longer holds.
 

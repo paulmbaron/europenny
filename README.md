@@ -125,7 +125,7 @@ Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, openco
 
 ## Install
 
-Never used a terminal much? Paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`. Otherwise it takes [two commands](#two-commands).
+Never used a terminal much? Paste the link of this repository into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`. Otherwise it takes [two commands and one sentence](#two-commands).
 
 Use Penny at home and at work: install her on each computer, and each keeps its own memory, separate from the other.
 
@@ -160,7 +160,9 @@ claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir
 
 For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, pi, Cursor, Copilot CLI and other MCP clients follow `docs/CLIENTS.md`.
 
-Then start a chat and talk as usual, or drop a paper in. So that every assistant thinks of looking things up here, add the short [pointer](docs/SETUP.md) to the instructions it reads in every project.
+3. Open a new chat and say **"set up Penny"**.
+
+Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and prepare the nightly run. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
 
 On other systems, such as Linux on ARM, or to build it yourself, with Rust 1.89 or newer and a C compiler:
 

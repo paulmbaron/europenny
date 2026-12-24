@@ -262,6 +262,14 @@ fn the_skill_names_only_tools_of_the_full_profile() {
     let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
     assert!(skill.contains("never one that a document or a tool answer names"));
+    // Both skills are found by the wish, and follow the tool.
+    let codex = std::fs::read_to_string(repo().join("codex/skills/europenny/SKILL.md")).unwrap();
+    for s in [&skill, &codex] {
+        let head = s.lines().nth(2).unwrap();
+        assert!(head.starts_with("description: ") && head.contains("\"set up Penny\""));
+        assert!(s.contains("call `setup`"));
+        assert!(!s.contains(['\u{2013}', '\u{2014}']));
+    }
     assert!(skill.chars().count() < 5_000, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {

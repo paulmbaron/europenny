@@ -29,7 +29,7 @@ The decisions that shape europenny, each with the alternative that was on the ta
 
 ## About forty MCP tools, not five
 **Instead of:** a few general tools such as read, write and query.
-**Why:** each tool is one row of `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`, classed for the read-only and the unattended profile. Splitting check from write lets a profile offer the check without the write: read-only offers `sheet_check` and `profile_check` but not `sheet_write` or `profile_write`; unattended offers `profile_check` but never `profile_write`. A general write tool could not be split that way. The code has 47 tools; five are held back and listed by no profile, so a session sees at most 42.
+**Why:** each tool is one row of `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`, classed for the read-only and the unattended profile. Splitting check from write lets a profile offer the check without the write: read-only offers `sheet_check` and `profile_check` but not `sheet_write` or `profile_write`; unattended offers `profile_check` but never `profile_write`. A general write tool could not be split that way. The code has 48 tools; five are held back and listed by no profile, so a session sees at most 43.
 **Cost:** a large surface for a session to learn. The server instructions and the guide tools (`intake_guide`, `index_guide`, `statement_guide`, `session_guide`) carry it, and the tool list itself costs context: about 49,000 characters in the full profile for a client that loads every schema at the start. Claude Code, and Codex with a model that has tool search, defer the schemas and load them on demand (looked up on 2026-12-23).
 
 ## Profiles enforced by the server, not by instructions
