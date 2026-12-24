@@ -1714,9 +1714,11 @@ fn a_hint_of_a_night_run_is_shown_until_it_is_settled() {
     }
     assert!(!strand_of(&w, "draft").is_live());
     // Asked, the person says that the third holds and the draft is nothing.
+    let answer = "The third holds, the draft is nothing and the form goes out.";
+    w.chat("s-4", &[(answer, "2026-12-21T09:00:00Z")]);
     let moved =
-        json!({"hint_settled": true, "due": "2027-01-03", "due_is": "agreed", "quote": night});
-    let out = w.note("s-n", json!({"log": [a_line("spec", 1, moved), a_line("draft", 1, json!({"hint_settled": true})), a_line("form", 1, json!({"open": "Send the form.", "hint_settled": true}))]})).unwrap();
+        json!({"hint_settled": true, "due": "2027-01-03", "due_is": "agreed", "quote": answer});
+    let out = w.note("s-4", json!({"log": [a_line("spec", 1, moved), a_line("draft", 1, json!({"hint_settled": true})), a_line("form", 1, json!({"open": "Send the form.", "hint_settled": true}))]})).unwrap();
     assert!(
         out.strands
             .iter()
@@ -1839,8 +1841,8 @@ fn the_wait_for_someone_has_its_own_start() {
 }
 
 /// A hint stays through other work until an attended line says it is
-/// settled, or a later end; also when that line was noted before the night
-/// run read the chat.
+/// settled, or a later end. When the answer was noted does not matter, only
+/// that it was given after the night run noted the hint.
 #[test]
 fn a_hint_stays_until_it_is_settled() {
     let agreed = "Jo and I agreed on the twelfth of January.";
@@ -1858,7 +1860,10 @@ fn a_hint_stays_until_it_is_settled() {
                 ("That move was another paper.", "2026-12-10T09:00:00Z"),
             ],
         );
-        let read = || by_night(&w, "s-n", a_line("spec", 1, json!({"open": hint}))).unwrap();
+        let read = || {
+            let line = a_line("spec", 1, json!({"open": hint}));
+            by_night_at(&w, "s-n", "2026-12-09T03:00:00.000Z", line)
+        };
         let send = |l: Value| w.note("s-2", json!({"log": [l]})).unwrap().strands[0].clone();
         if !settled_first {
             read();
@@ -1868,7 +1873,7 @@ fn a_hint_stays_until_it_is_settled() {
         }
         let t = send(a_line("spec", 2, json!({"hint_settled": true})));
         assert_eq!(
-            t.contains("there is no hint to settle so far"),
+            t.contains("no hint was noted before this message"),
             settled_first,
             "{t}"
         );
@@ -1949,4 +1954,137 @@ fn a_wrong_agreed_day_is_taken_back_in_one_line() {
         );
         assert!(!view(&w, "2027-02-20").contains("overdue"));
     }
+}
+
+/// Notes one line for the chat `id` in an unattended run at `now`.
+fn by_night_at(w: &World, id: &str, now: &str, line: Value) {
+    let d = json!({"session": id, "stamp": w.stamp(id), "log": [line]});
+    w.send(d, now, By::Unattended).unwrap();
+}
+
+/// A suggestion of a night run that is all its strand rests on, answered
+/// with no: nothing is open there, on the card, in the view and in search.
+/// Its history stays, and a new suggestion or real work opens it again.
+#[test]
+fn a_rejected_suggestion_leaves_nothing_open() {
+    let hint = "Send Jo the payroll export.";
+    let w = World::new(&["birch"]);
+    w.chat("s-n", &[("Jo talked of payroll.", "2026-12-08T09:00:00Z")]);
+    let line = a_line("payroll", 1, json!({"open": hint}));
+    by_night_at(&w, "s-n", "2026-12-09T03:00:00.000Z", line);
+    assert!(strand_of(&w, "payroll").is_live());
+    w.chat(
+        "s-1",
+        &[
+            ("No, Jo needs no export.", "2026-12-10T09:00:00Z"),
+            ("Now we do send Jo an export.", "2026-12-14T09:00:00Z"),
+        ],
+    );
+    let no = a_line(
+        "payroll",
+        1,
+        json!({"done": "No export.", "hint_settled": true}),
+    );
+    let told = w.note("s-1", json!({"log": [no]})).unwrap().strands[0].clone();
+    assert!(
+        told.contains("payroll closed: nothing is open in it"),
+        "{told}"
+    );
+    let card = w.card("birch");
+    assert!(!card.contains(hint), "{card}");
+    assert!(card.contains("ended strands: payroll 2026-12-10"), "{card}");
+    let v = view(&w, "2026-12-20");
+    assert!(!v.contains("payroll") && !v.contains("live strands"), "{v}");
+    let states = || -> Vec<String> {
+        let (lines, _) = crate::note::log_lines(&w.data).unwrap();
+        lines.into_iter().filter_map(|l| l.strand_state).collect()
+    };
+    let is = states();
+    assert!(
+        is.len() == 2 && is.iter().all(|s| s.starts_with("ended 2026-12-10")),
+        "{is:?}"
+    );
+    // A later suggestion is asked about again.
+    w.chat("s-m", &[("Jo asked once more.", "2026-12-12T09:00:00Z")]);
+    let again = a_line("payroll", 1, json!({"open": "Ask Jo again."}));
+    by_night_at(&w, "s-m", "2026-12-13T03:00:00.000Z", again);
+    let s = strand_of(&w, "payroll");
+    assert_eq!(
+        (s.is_live(), s.open.as_deref()),
+        (true, Some("Ask Jo again."))
+    );
+    let yes = a_line(
+        "payroll",
+        2,
+        json!({"open": "Send it.", "hint_settled": true}),
+    );
+    w.note("s-1", json!({"log": [yes]})).unwrap();
+    let s = strand_of(&w, "payroll");
+    assert_eq!((s.is_live(), s.open.as_deref()), (true, Some("Send it.")));
+}
+
+/// An answer settles the suggestions there were when it was given, not one
+/// from an older chat that a night run reads afterwards.
+#[test]
+fn an_answer_does_not_settle_a_suggestion_not_yet_made() {
+    let w = World::new(&["birch"]);
+    w.chat("s-1", &[("A spec is needed.", "2026-12-01T09:00:00Z")]);
+    let open = a_line("spec", 1, json!({"open": "Write it."}));
+    w.note("s-1", json!({"log": [open]})).unwrap();
+    w.chat("s-a", &[("Is approval needed.", "2026-12-08T09:00:00Z")]);
+    w.chat("s-b", &[("Jo needs it sooner.", "2026-12-09T09:00:00Z")]);
+    w.chat("s-2", &[("No approval needed.", "2026-12-10T09:00:00Z")]);
+    let hint = |s: &str| a_line("spec", 1, json!({"open": s}));
+    by_night_at(
+        &w,
+        "s-a",
+        "2026-12-09T03:00:00.000Z",
+        hint("Check the approval."),
+    );
+    let no = a_line("spec", 1, json!({"hint_settled": true}));
+    let told = w.note("s-2", json!({"log": [no.clone()]})).unwrap();
+    assert!(told.strands[0].contains("settles what a night run noted: \"Check"));
+    by_night_at(
+        &w,
+        "s-b",
+        "2026-12-11T03:00:00.000Z",
+        hint("Jo needs it by 3 January."),
+    );
+    let card = w.card("birch");
+    assert!(!card.contains("Check the approval."), "{card}");
+    assert!(card.contains("Jo needs it by 3 January."), "{card}");
+    assert!(view(&w, "2026-12-20").contains("Jo needs it by 3 January."));
+    // The older answer cannot be used for it; one given afterwards can.
+    w.chat("s-3", &[("Yes, by the third.", "2026-12-12T09:00:00Z")]);
+    let told = w.note("s-3", json!({"log": [no]})).unwrap();
+    assert!(told.strands[0].contains("settles what a night run noted: \"Jo needs"));
+    assert!(!w.card("birch").contains("night run"));
+}
+
+/// Without an answer the day it closed is that of its last line, never empty.
+#[test]
+fn a_suggestion_covered_by_an_old_end_closes_on_a_day() {
+    let end = "The menu went out to everyone this morning.";
+    let day = "Jo and I agreed on the ninth of January.";
+    let w = World::new(&["birch"]);
+    w.chat("s-n", &[("A menu perhaps.", "2026-12-02T09:00:00Z")]);
+    let hint = a_line("menu", 1, json!({"open": "Write the menu."}));
+    by_night_at(&w, "s-n", "2026-12-03T03:00:00.000Z", hint);
+    w.chat(
+        "s-1",
+        &[
+            (end, "2026-12-04T09:00:00Z"),
+            (day, "2026-12-05T09:00:00Z"),
+            ("No day after all.", "2026-12-06T09:00:00Z"),
+        ],
+    );
+    let agreed = json!({"due": "2027-01-09", "due_is": "agreed", "quote": day});
+    let log = [
+        a_line("menu", 1, json!({"ended": true, "quote": end})),
+        a_line("menu", 2, agreed),
+        a_line("menu", 3, json!({"due": ""})),
+    ];
+    w.note("s-1", json!({"log": log})).unwrap();
+    let s = strand_of(&w, "menu");
+    assert_eq!(s.ended_on.as_deref(), Some("2026-12-06"));
 }

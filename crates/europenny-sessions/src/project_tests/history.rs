@@ -64,6 +64,15 @@ struct Event {
     s: usize,
     lines: Vec<(usize, Say)>,
     night: bool,
+    /// The night it was noted in, when by an unattended run.
+    noted: usize,
+}
+
+impl Event {
+    /// Before the day's messages.
+    fn noted_at(&self) -> String {
+        format!("{}T03:00:00Z", said_on(self.noted))
+    }
 }
 
 /// One strand by the rules.
@@ -176,13 +185,14 @@ fn words(t: usize) -> String {
 }
 
 /// Whether the attended lines on the strand `i` settle a hint of day `t`: one
-/// that says so on that day or later, or an end that is not taken back.
-fn is_settled(said: &[&Event], i: usize, t: usize) -> bool {
+/// that says so after the night it was `noted` in, or an end on its day or
+/// later that is not taken back.
+fn is_settled(said: &[&Event], i: usize, t: usize, noted: usize) -> bool {
     let mut by_end = false;
     for e in said.iter().filter(|e| !e.night && e.t >= t) {
         for (_, k) in e.lines.iter().filter(|l| l.0 == i) {
             let wakes = matches!(k, Open | OpenTo | OpenAgreed | Agreed | SetDay | To);
-            if *k == Settle || by_end && wakes {
+            if *k == Settle && e.t >= noted || by_end && wakes {
                 return true;
             }
             by_end = *k == End || by_end && *k != Undo;
@@ -209,7 +219,7 @@ fn model(said: &[Event], n: usize) -> Vec<Model> {
     for (i, (m, hint)) in out.iter_mut().zip(fold(true)).enumerate() {
         let mut hints = Vec::new();
         for e in said.iter().filter(|e| e.night) {
-            if e.lines.contains(&(i, Open)) && !is_settled(&said, i, e.t) {
+            if e.lines.contains(&(i, Open)) && !is_settled(&said, i, e.t, e.noted) {
                 hints.push((format!("open {}", e.t), said_on(e.t)));
             }
         }
@@ -221,6 +231,13 @@ fn model(said: &[Event], n: usize) -> Vec<Model> {
             };
         } else if m.open.is_none() && hint.open.is_some() {
             (m.open, m.since, m.night) = (hint.open, hint.since, true);
+            let said_more = m.to.is_some() || m.waits.is_some() || m.due.is_some();
+            if m.live && !said_more {
+                match hints.last() {
+                    Some((o, on)) => (m.open, m.since) = (Some(o.clone()), Some(on.clone())),
+                    None => m.live = false,
+                }
+            }
         }
         m.hints = hints;
     }
@@ -315,6 +332,7 @@ fn history(r: &mut Rng, len: usize, n: usize, night: bool) -> Vec<Event> {
             s: r.below(SESSIONS),
             lines,
             night: by_night,
+            noted: t + 1 + r.below(5),
         }
     };
     (0..len).map(&mut one).collect()
@@ -445,8 +463,10 @@ impl Chats {
         if e.lines.is_empty() {
             d["log"] = json!([{"area": AREA, "done": "Read it."}]);
         }
-        self.w
-            .send(d, NOW, if e.night { By::Unattended } else { By::Full })
+        match e.night {
+            true => self.w.send(d, &e.noted_at(), By::Unattended),
+            false => self.w.send(d, NOW, By::Full),
+        }
     }
 
     /// Notes the chat `s` again, with the lines of `said`: read up to the
@@ -488,7 +508,7 @@ fn nothing_lost(was: &[Model], now: &[Model], told: &[String], shown: &str) {
             assert!(gone.is_none_or(|g| lost.contains(g)), "{told}\n{shown}");
         }
         assert!(
-            now.live || !was.live || told.contains(" ended: "),
+            now.live || !was.live || told.contains(" ended: ") || told.contains(" closed: "),
             "{told}\n{shown}"
         );
     }
@@ -589,6 +609,9 @@ fn note_of(e: &Event, at: usize, noted: usize) -> SessionNote {
     let v = json!({"session": format!("s-{}", e.s), "transcript": "/t/x.jsonl", "stamp": "1:0",
         "format": "origin", "ended": NOW, "noted": format!("2026-12-20T10:{noted:02}:00Z"), "nothing": false});
     let mut n: SessionNote = serde_json::from_value(v).unwrap();
+    if e.night {
+        n.noted = e.noted_at();
+    }
     for (i, k) in &e.lines {
         let mut l = fields(*i, e.t, *k);
         l["at"] = json!(format!("{}T09:00:00.000Z", said_on(at)));

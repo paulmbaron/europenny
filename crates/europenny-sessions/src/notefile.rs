@@ -107,7 +107,8 @@ pub struct NoteLog {
     /// True ends the strand; false says that its end was wrong.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ended: Option<bool>,
-    /// What unattended runs noted as open up to this message is settled.
+    /// What unattended runs had noted as open before this message was typed
+    /// is settled.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hint_settled: bool,
     /// The person's words that ended it, or that the day rests on.

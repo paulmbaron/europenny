@@ -50,13 +50,16 @@ impl DueIs {
     }
 }
 
-/// What an unattended run says is open: a hint until an attended line on the
-/// same or a later message says that it is settled, or ends the strand.
+/// What an unattended run says is open: a hint until an attended line on a
+/// message typed after it was noted says that it is settled, or one on the
+/// same message or a later one ends the strand.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hint {
     pub open: String,
     /// The time of the message it rests on.
     pub at: String,
+    /// When the run noted it: an answer given before is not about it.
+    pub noted: String,
 }
 
 impl Hint {
@@ -113,7 +116,8 @@ pub struct Strand {
     /// The person's words that ended it; `None` while it is live.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended: Option<String>,
-    /// The day they said so.
+    /// The day they said so. Without `ended`: the day they turned down the
+    /// last suggestion of an unattended run on a strand that had nothing else.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ended_on: Option<String>,
     /// What is open is the word of an unattended run: no attended line says.
@@ -126,10 +130,13 @@ pub struct Strand {
     /// No attended line is on it.
     #[serde(skip)]
     night_only: bool,
-    /// The times up to which hints are settled: for good, and by its end,
-    /// which can be taken back.
+    /// The newest message that settles the hints noted before it.
     #[serde(skip)]
     settled: String,
+    /// The end up to which hints are over: one that new work followed, and
+    /// the last one, which can be taken back.
+    #[serde(skip)]
+    closed: String,
     #[serde(skip)]
     ended_at: String,
 }
@@ -177,13 +184,22 @@ impl Strand {
             hints: Vec::new(),
             night_only: false,
             settled: String::new(),
+            closed: String::new(),
             ended_at: String::new(),
             waits_since: None,
         }
     }
 
     pub fn is_live(&self) -> bool {
-        self.ended.is_none()
+        self.ended_on.is_none()
+    }
+
+    /// Whether an attended line settles `h`. An answer covers what was noted
+    /// when it was given, never what a run reads out of an older chat later;
+    /// an end covers all the matter was until then.
+    fn settles(&self, h: &Hint) -> bool {
+        let over = !self.is_live() && h.at <= self.ended_at;
+        h.noted <= self.settled || h.at <= self.closed || over
     }
 
     /// Whole days since its newest line.
@@ -294,7 +310,7 @@ impl Strand {
             // Woken as new work: nothing agreed before the end holds.
             (self.ended, self.ended_on) = (None, None);
             (self.waits_for, self.waits_since, self.to) = (None, None, None);
-            self.settled = std::cmp::max(&self.settled, &self.ended_at).clone();
+            self.closed = self.ended_at.clone();
             self.set_due(None, DueIs::Proposed, None);
         }
         if let Some(o) = &l.open {
@@ -345,6 +361,7 @@ impl Strand {
 /// the lines of one chat by message, then as its file has them. A line of an
 /// unattended run is a hint: it says what is open where no attended line does,
 /// stands beside the state until one says that it is settled, and changes nothing else.
+/// A strand that rests on hints alone is over when all of them are settled.
 pub fn strands<'a>(notes: impl IntoIterator<Item = &'a SessionNote>) -> Vec<Strand> {
     strands_without(notes, &TakenBack::new())
 }
@@ -384,21 +401,19 @@ pub(crate) fn strands_without<'a>(
         let known = out
             .iter_mut()
             .find(|s| s.project == hint.project && s.name == hint.name);
-        let settled = known.as_ref().map_or(String::new(), |s| match s.is_live() {
-            true => s.settled.clone(),
-            false => std::cmp::max(&s.settled, &s.ended_at).clone(),
-        });
-        let hints = lines
+        let hints: Vec<Hint> = lines
             .iter()
-            .filter(|(n, l, project, name)| {
-                l.unattended
-                    && (*project, *name) == (hint.project.as_str(), hint.name.as_str())
-                    && said_at(n, l) > settled.as_str()
+            .filter(|(_, l, project, name)| {
+                l.unattended && (*project, *name) == (hint.project.as_str(), hint.name.as_str())
             })
             .filter_map(|(n, l, ..)| {
-                let (open, at) = (l.open.clone()?, said_at(n, l).to_string());
-                Some(Hint { open, at })
+                Some(Hint {
+                    open: l.open.clone()?,
+                    at: said_at(n, l).to_string(),
+                    noted: n.noted.clone(),
+                })
             })
+            .filter(|h| known.as_ref().is_none_or(|s| !s.settles(h)))
             .collect();
         let Some(s) = known else {
             out.push(Strand {
@@ -409,10 +424,25 @@ pub(crate) fn strands_without<'a>(
             });
             continue;
         };
-        s.hints = hints;
         if s.open.is_none() && hint.open.is_some() {
+            // What the person's lines say beside it (a day, a name, an end)
+            // is about what was suggested. Without any, only a suggestion
+            // nobody has answered is open.
+            let bare = s.is_live() && [&s.waits_for, &s.due, &s.to].iter().all(|x| x.is_none());
             (s.open, s.open_since, s.unattended) = (hint.open, hint.open_since, unattended);
+            match hints.last() {
+                Some(h) if bare => {
+                    (s.open, s.open_since) = (Some(h.open.clone()), Some(day(&h.at).to_string()));
+                }
+                None if bare => {
+                    // Over by an older end, not by an answer: its last line.
+                    let on = [&s.settled, &s.last].into_iter().find(|t| !t.is_empty());
+                    s.ended_on = on.map(|t| day(t).to_string());
+                }
+                _ => {}
+            }
         }
+        s.hints = hints;
     }
     out.sort_by(|a, b| (&a.project, &a.name).cmp(&(&b.project, &b.name)));
     out
@@ -515,6 +545,9 @@ pub(crate) fn told(
         });
         let state = match (&now.ended, was.and_then(|w| w.ended.as_ref())) {
             (Some(q), _) => format!("{name} ended: \"{q}\""),
+            _ if !now.is_live() => format!(
+                "{name} closed: nothing is open in it, it rested on a night run's suggestion alone (if there is something to do: a line with open)"
+            ),
             (None, Some(q)) => format!("{} (open again; it had ended: \"{q}\")", now.line()),
             (None, None) => now.line(),
         };
@@ -563,14 +596,21 @@ pub(crate) fn told(
             .any(|x| x.strand.as_deref() == Some(name) && x.area == l.area && x.hint_settled);
         let mut hints = match (gone.is_empty(), says) {
             (false, _) => format!("; settles what a night run noted: {}", words(gone)),
-            (true, true) => "; hint_settled: there is no hint to settle so far; an older one a night run notes later is settled by it".into(),
+            (true, true) => {
+                "; hint_settled: no hint was noted before this message, so it settles none".into()
+            }
             (true, false) => String::new(),
         };
-        if let Some(newest) = now.hints.last().filter(|_| by == By::Full) {
+        if let Some(newest) = now
+            .hints
+            .iter()
+            .max_by_key(|h| &h.noted)
+            .filter(|_| by == By::Full)
+        {
             hints.push_str(&format!(
-                "; not confirmed: {}. Ask, then give a line with hint_settled = true on a message of {} or later: with the new due, to or open if it holds, with done alone if not",
+                "; not confirmed: {}. Ask, then give a line with hint_settled = true on their answer, a message typed after {}: with the new due, to or open if it holds, with done alone if not",
                 words(now.hints.iter().collect()),
-                day(&newest.at)
+                newest.noted
             ));
         }
         // An end is kept also before its opening: the queue gives the newest

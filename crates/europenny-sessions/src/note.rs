@@ -145,8 +145,8 @@ pub struct LogDraft {
     /// its end was wrong, it stands as before.
     #[serde(default)]
     pub ended: Option<bool>,
-    /// The person was asked about what unattended runs noted as open up to
-    /// this message: it is in this line if it holds.
+    /// The person was asked about what unattended runs had noted as open
+    /// when they typed this message: it is in this line if it holds.
     #[serde(default)]
     pub hint_settled: bool,
     #[serde(default)]
