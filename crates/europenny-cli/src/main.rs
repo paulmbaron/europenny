@@ -6,6 +6,7 @@ mod cmd_facts;
 mod cmd_index;
 mod cmd_intake;
 mod cmd_mcp;
+mod cmd_nightly;
 mod cmd_session;
 #[cfg(test)]
 mod plugin_tests;
@@ -27,7 +28,7 @@ type Command = (&'static str, &'static str, fn(&[String]) -> i32);
 
 /// The commands. The help, the usage and the dispatch are all read from
 /// this one list, so they cannot drift apart.
-const COMMANDS: [Command; 11] = [
+const COMMANDS: [Command; 12] = [
     (
         "facts",
         "Fact sheets: check, subjects, cards, deadlines, vocabulary",
@@ -77,6 +78,11 @@ const COMMANDS: [Command; 11] = [
         "setup",
         "How far the set-up is, and past chats read with --past-days",
         cmd_session::run_setup,
+    ),
+    (
+        "nightly",
+        "Write the files of the nightly run and print how to switch it on",
+        cmd_nightly::run,
     ),
     (
         "mcp",
