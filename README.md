@@ -304,3 +304,5 @@ Planned, not built: a project two people can share, each with their own agents. 
 Build and test: `cargo build --release`, `cargo test --workspace`. To update later, say "update europenny" in a chat.
 
 This repository holds no personal data. Licence: MIT.
+
+Penny works best in English and German. Other languages work too, with fewer of the safety checks.
