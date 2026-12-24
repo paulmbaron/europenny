@@ -306,6 +306,7 @@ mod tests {
         _tmp: tempfile::TempDir,
         data: PathBuf,
         claude: PathBuf,
+        state: Option<PathBuf>,
     }
 
     impl World {
@@ -315,6 +316,7 @@ mod tests {
             europenny_sessions::ensure_data_dir(&data).unwrap();
             World {
                 claude: tmp.path().join("claude"),
+                state: Some(tmp.path().join("state")),
                 data,
                 _tmp: tmp,
             }
@@ -326,7 +328,7 @@ mod tests {
             s.outside = Outside {
                 claude: Some(self.claude.clone()),
                 homes: ClientHomes::none(),
-                state: None,
+                state: self.state.clone(),
             };
             EuropennyServer::new(s).call_now("setup", args.as_object())
         }
@@ -412,6 +414,15 @@ mod tests {
             "{out}"
         );
         assert!(!out.contains("Nothing had to be changed"));
+        // Where it cannot be kept, that is said instead.
+        let mut none = World::new();
+        none.state = None;
+        let said = none.call(ToolProfile::Full, json!({"past_days": 30})).text;
+        assert!(
+            said.contains("Open a Claude Code chat, then say it again")
+                && !said.contains("The yes is kept"),
+            "{said}"
+        );
         w.chats();
         let out = w.call(ToolProfile::Full, json!({"past_days": 30})).text;
         assert!(!out.contains("No chat folder"), "{out}");
