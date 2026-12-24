@@ -16,8 +16,8 @@ use serde::Serialize;
 use crate::client::{Client, ClientHomes, found_clients, list_by_name, next_clients};
 use crate::error::SessionError;
 use crate::queue::{
-    QUEUE_FILE, QueueEntry, ReadFrom, SessionsConfig, State, after_learned, closed, load_locked,
-    not_started, queue_view, read_queue, sessions_config, store_locked,
+    QUEUE_FILE, QueueEntry, ReadFrom, SESSIONS_DIR, SessionsConfig, State, after_learned, closed,
+    load_locked, not_started, queue_view, read_own_file, read_queue, sessions_config, store_locked,
 };
 
 /// The most days back [`read_past`] goes.
@@ -27,9 +27,19 @@ const LOOK_BACK_DAYS: i64 = 30;
 /// The two marks around the pointer in a client's instructions.
 pub const POINTER_START: &str = "<!-- europenny -->";
 pub const POINTER_END: &str = "<!-- /europenny -->";
+/// The pointer as it goes into a client's instructions; docs/SETUP.md and
+/// docs/CODEX.md show the same.
+pub const POINTER_BLOCK: &str = "<!-- europenny -->
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+<!-- /europenny -->";
+/// How the status names the pointer of each client: this, then its name.
+pub const POINTER_ITEM: &str = "pointer, ";
 /// The nightly run's folder below `_europenny`, and its reports' folder.
 pub const NIGHTLY_DIR: &str = "nightly";
 pub const REPORTS_DIR: &str = "reports";
+/// From when on the person agreed to have their chats read, relative to the
+/// data folder: used for a chat folder that is found later.
+pub const AGREED_FILE: &str = "_europenny/sessions/read-past.json";
 /// The largest instructions or settings file looked at.
 const MAX_LOOK_BYTES: u64 = 4 * 1024 * 1024;
 
@@ -156,6 +166,28 @@ fn pointer(item: &str, path: &Path) -> Check {
     }
 }
 
+#[derive(Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Agreed {
+    since: String,
+}
+
+/// From when on the person agreed to have their chats read
+/// ([`read_past`]), if they did; why it cannot be told.
+pub(crate) fn agreed_since(data_dir: &Path) -> Result<Option<String>, String> {
+    let text = read_own_file(&data_dir.join(AGREED_FILE)).map_err(|e| e.to_string())?;
+    let Some(text) = text else { return Ok(None) };
+    match serde_json::from_str::<Agreed>(&text) {
+        Ok(a) if parse(&a.since).is_some() => Ok(Some(a.since)),
+        Err(e) if europenny_facts::is_newer_data(&e.to_string()) => {
+            Err(europenny_facts::newer_version(AGREED_FILE, &e.to_string()))
+        }
+        _ => Err(format!(
+            "{AGREED_FILE} holds no time; remove it and say again how far back chats are read"
+        )),
+    }
+}
+
 /// The same folder: by its real path when both are there, else as text.
 fn same_folder(a: &Path, b: &Path) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
@@ -279,6 +311,21 @@ fn written_before(
     Ok(n)
 }
 
+/// The line of `europenny.toml` that has the folders `more` read as well,
+/// with those named there already.
+fn roots_line(cfg: &SessionsConfig, more: &[String]) -> String {
+    let all: Vec<String> = cfg
+        .roots
+        .iter()
+        .chain(more)
+        .map(|r| toml::Value::from(r.as_str()).to_string())
+        .collect();
+    format!(
+        "to have them read whole, this is the line under [sessions] in _europenny/europenny.toml: roots = [{}]",
+        all.join(", ")
+    )
+}
+
 /// From when on the chats of one client are read. `None` for a client that
 /// is not used here.
 fn chats(
@@ -295,6 +342,9 @@ fn chats(
         ));
     }
     let configured = !cfg.learned && !cfg.roots.is_empty();
+    let named = |r: &str| cfg.roots.iter().any(|x| crate::setup::same_root(x, r));
+    // What the configured roots leave out, when they name another client's.
+    let mut unnamed: Vec<String> = Vec::new();
     let present: Vec<String> = outside
         .homes
         .present()
@@ -304,6 +354,30 @@ fn chats(
         .collect();
     let mut roots: Vec<(String, String)> = Vec::new();
     if client.has_hooks() {
+        let codex: Vec<String> = outside
+            .homes
+            .present()
+            .iter()
+            .flat_map(|(c, h)| c.roots_below(h))
+            .collect();
+        let of_codex = |r: &String| codex.iter().any(|c| crate::setup::same_root(c, r));
+        if configured && cfg.roots.iter().all(of_codex) {
+            let dir = outside
+                .claude
+                .as_ref()?
+                .join(crate::setup::TRANSCRIPT_ROOT_NAME);
+            return match folder(&dir) {
+                Ok(true) => Some((
+                    Missing,
+                    format!(
+                        "[sessions] roots names no folder of it, so none of its chats is read; {}",
+                        roots_line(cfg, &[dir.to_string_lossy().into_owned()])
+                    ),
+                )),
+                Ok(false) => None,
+                Err(why) => Some((NotKnown, why)),
+            };
+        }
         if configured {
             return Some((
                 Done,
@@ -327,13 +401,19 @@ fn chats(
         }
         for c in cfg.clients.iter().filter(|c| c.client == client) {
             for r in c.roots() {
-                let whole = configured && cfg.roots.iter().any(|x| crate::setup::same_root(x, &r));
-                if !whole {
+                if !(configured && named(&r)) {
+                    if configured && folder(Path::new(&r)) == Ok(true) {
+                        unnamed.push(r.clone());
+                    }
                     roots.push((r, c.found.clone()));
                 }
             }
         }
-        if roots.is_empty() && configured && !present.is_empty() {
+        let all_named = || {
+            let mut dirs = present.iter().flat_map(|h| client.roots_below(h));
+            dirs.any(|r| named(&r))
+        };
+        if roots.is_empty() && configured && !present.is_empty() && all_named() {
             return Some((
                 Done,
                 "the folders named in [sessions] roots are read whole, past chats included".into(),
@@ -403,9 +483,14 @@ fn chats(
             (
                 Missing,
                 format!(
-                    "{when}; {} of the last {LOOK_BACK_DAYS} days {} before that{by_name}",
+                    "{when}; {} of the last {LOOK_BACK_DAYS} days {} before that{by_name}{}",
                     files(n),
-                    if n == 1 { "lies" } else { "lie" }
+                    if n == 1 { "lies" } else { "lie" },
+                    if unnamed.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", roots_line(cfg, &unnamed))
+                    }
                 ),
             )
         }
@@ -437,20 +522,23 @@ pub fn setup_checks(data_dir: &Path, outside: &Outside, now: &str) -> Vec<Check>
     }
     let codex = outside.homes.home(Client::Codex);
     let codex_there = codex.map_or(Ok(false), folder);
-    const CLAUDE: &str = "pointer, Claude Code";
+    let claude = format!("{POINTER_ITEM}{}", Client::ClaudeCode.label());
     match &outside.claude {
         None => out.push(Check::new(
-            CLAUDE,
+            claude,
             Standing::NotKnown,
             "the home folder is not known",
         )),
         // Somebody who uses Codex only needs none.
         Some(dir) if codex_there == Ok(true) && folder(dir) == Ok(false) => {}
-        Some(dir) => out.push(pointer(CLAUDE, &dir.join("CLAUDE.md"))),
+        Some(dir) => out.push(pointer(&claude, &dir.join("CLAUDE.md"))),
     }
     match (codex, codex_there) {
         (Some(dir), Ok(true)) => {
-            out.push(pointer("pointer, Codex", &dir.join("AGENTS.md")));
+            out.push(pointer(
+                &format!("{POINTER_ITEM}{}", Client::Codex.label()),
+                &dir.join("AGENTS.md"),
+            ));
             let data = std::path::absolute(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
             let (state, text) = match look_at(&dir.join("config.toml")) {
                 Err(why) => (Standing::NotKnown, why),
@@ -482,6 +570,11 @@ pub struct Past {
     pub roots: usize,
     /// Registered chats, never noted, that are read from an earlier time now.
     pub chats: usize,
+    /// Chats noted already that were read from a later time: they keep it.
+    pub noted: usize,
+    /// No folder with chats is known yet: the time is kept for the first one
+    /// found.
+    pub no_folder: bool,
     /// Clients the person leaves out, by name: left alone.
     pub left_out: Vec<&'static str>,
     /// Run log lines that could not be written and the like.
@@ -489,7 +582,7 @@ pub struct Past {
 }
 
 /// True when `since` lies before `t`.
-fn before(since: &str, t: &str) -> bool {
+pub(crate) fn before(since: &str, t: &str) -> bool {
     match (crate::transcript::utc(since), crate::transcript::utc(t)) {
         (Some(a), Some(b)) => a < b,
         _ => false,
@@ -525,7 +618,8 @@ pub fn move_back(e: &mut QueueEntry, since: &str) -> bool {
 /// Have the chats of the last `days` days read, on the person's yes: the
 /// time every learned folder and found client is read from moves back to
 /// then, never forward, and with it that of the registered chats nobody
-/// noted yet ([`move_back`]). A client that keeps chats in `homes` and was
+/// noted yet ([`move_back`]). The time is kept, and a folder found later is
+/// read from it too. A client that keeps chats in `homes` and was
 /// not found yet is found. Under the write lock; the caller sweeps after it.
 /// Doing it again changes nothing.
 pub fn read_past(
@@ -562,19 +656,34 @@ pub fn read_past(
     {
         return Err(SessionError::refused(format!("{why}; nothing was changed")));
     }
-    out.since.clone_from(&since);
     let lock = JournalLock::acquire(data_dir)?;
+    let agreed = agreed_since(data_dir).map_err(SessionError::refused)?;
+    let wider = agreed.as_deref().is_none_or(|a| before(&since, a));
+    if wider {
+        let bytes = serde_json::to_vec(&Agreed {
+            since: since.clone(),
+        })
+        .map_err(|e| SessionError::refused(e.to_string()))?;
+        let name = AGREED_FILE.rsplit('/').next().unwrap_or(AGREED_FILE);
+        lock.replace_tool_file(&[SESSIONS_DIR], name, &bytes)?;
+    }
+    // Never forward: what was agreed to before still stands.
+    let since = agreed.filter(|_| !wider).unwrap_or(since);
+    out.since.clone_from(&since);
     // The folders first: a registration folded in below is stamped by them.
     let known = found_clients(data_dir).map_err(SessionError::refused)?;
     let mut present = homes.present();
     present.retain(|(c, _)| !cfg.left_out(*c));
-    let (mut clients, _) = next_clients(&known, &present, &read_queue(data_dir)?.entries, now);
+    let (mut clients, _) =
+        next_clients(&known, &present, &read_queue(data_dir)?.entries, None, now);
     for c in &mut clients {
         if !cfg.left_out(c.client) && before(&since, &c.found) {
             c.found.clone_from(&since);
             out.roots += 1;
         }
     }
+    let learned = !cfg.roots.is_empty() && !cfg.left_out(Client::ClaudeCode);
+    out.no_folder = !learned && !clients.iter().any(|c| !cfg.left_out(c.client));
     if clients != known {
         crate::client::store_clients(&lock, &clients)?;
     }
@@ -583,14 +692,21 @@ pub fn read_past(
     }
     let mut l = load_locked(&lock)?;
     for e in &mut l.queue.entries {
-        if closed(Ok(&cfg), &e.transcript).is_none() && move_back(e, &since) {
+        if closed(Ok(&cfg), &e.transcript).is_some() {
+            continue;
+        }
+        if move_back(e, &since) {
             out.chats += 1;
+        } else if e.noted.is_some()
+            && matches!(&e.read_from, Some(ReadFrom::Since(t)) if before(&since, t))
+        {
+            out.noted += 1;
         }
     }
     if out.chats > 0 {
         out.warnings.extend(store_locked(&lock, &l)?);
     }
-    if out.chats + out.roots > 0 {
+    if wider || out.chats + out.roots > 0 {
         let entry = JournalEntry::new("session_past", "ok")
             .path(QUEUE_FILE, "")
             .detail(format!(

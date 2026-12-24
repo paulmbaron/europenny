@@ -86,8 +86,9 @@ pub use notefile::{
     render_note_file,
 };
 pub use onboarding::{
-    Check, MAX_PAST_DAYS, NIGHTLY_DIR, Outside, POINTER_END, POINTER_START, Past, REPORTS_DIR,
-    Standing, chats_waiting, codex_server, move_back, read_past, setup_checks,
+    AGREED_FILE, Check, MAX_PAST_DAYS, NIGHTLY_DIR, Outside, POINTER_BLOCK, POINTER_END,
+    POINTER_ITEM, POINTER_START, Past, REPORTS_DIR, Standing, chats_waiting, codex_server,
+    move_back, read_past, setup_checks,
 };
 pub use project::{
     CARD_DECISIONS, CARD_LOG_BLOCKS, CARD_OPEN_BLOCKS, Checked, DistinctFrom, FieldChange,
@@ -124,10 +125,10 @@ pub use record::{
     topics_line, version_id, words_digest,
 };
 pub use setup::{
-    HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, RootsProblem,
-    TELL_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir, learn_from_hook,
-    learned_roots, next_learned_roots, parse_learned_roots, person_line, read_learned_roots,
-    root_of_transcript, salvage_roots, set_aside_name,
+    HookRoots, LEARNED_ROOT_FILE, LearnedRoot, MAX_LEARNED_ROOTS, NextRoots, OFFERED_FILE,
+    RootsProblem, TELL_FILE, TRANSCRIPT_ROOT_NAME, create_problem, ensure_data_dir,
+    learn_from_hook, learned_roots, next_learned_roots, offer_setup_once, parse_learned_roots,
+    person_line, read_learned_roots, root_of_transcript, salvage_roots, set_aside_name,
 };
 pub use strand::{
     DueIs, FADED_DAYS, Hint, ME, Matters, Now, NowLine, Strand, name_problem, now_view, strands,

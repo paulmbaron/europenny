@@ -1679,8 +1679,16 @@ pub(crate) fn store_locked(lock: &JournalLock, l: &Locked) -> Result<Vec<String>
 /// Write the queue alone under the held lock, the spool left for the next
 /// sweep: what the archive changes in an entry.
 pub(crate) fn store_queue(lock: &JournalLock, q: &QueueFile) -> Result<(), SessionError> {
+    #[cfg(test)]
+    STORED.with(|n| n.set(n.get() + 1));
     lock.replace_tool_file(&[SESSIONS_DIR], QUEUE_NAME, queue_text(q)?.as_bytes())?;
     Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How often this thread wrote the queue alone.
+    pub(crate) static STORED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// `[sessions]` of `europenny.toml`.
@@ -2457,7 +2465,9 @@ fn find_clients(
     let mut present = homes.present();
     present.retain(|(c, _)| !cfg.left_out(*c));
     let known = found_clients(data_dir).map_err(SessionError::refused)?;
-    let (next, new) = crate::client::next_clients(&known, &present, entries, now);
+    let agreed = crate::onboarding::agreed_since(data_dir).unwrap_or_default();
+    let (next, new) =
+        crate::client::next_clients(&known, &present, entries, agreed.as_deref(), now);
     if new == 0 {
         return Ok(());
     }
@@ -2509,7 +2519,8 @@ pub fn sweep_with(
         if k >= own_roots && std::fs::symlink_metadata(&root).is_err() {
             continue;
         }
-        listings.push((list_root(&root, &cfg, &mut rep), since));
+        let listing = list_root(&root, &cfg, &mut rep);
+        listings.push((root, listing, since));
     }
     let lock = if dry_run {
         None
@@ -2524,8 +2535,10 @@ pub fn sweep_with(
     rep.in_progress = l.in_progress;
     let before = l.queue.entries.clone();
     let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-    // Remembered under the lock, unless another sweep was first.
-    if let (false, Some(lock)) = (rep.found.is_empty(), &lock) {
+    // The settings as they are now that nobody else writes: a client left out
+    // or a time moved back while the folders were listed counts already. A
+    // client found is remembered, unless another sweep was first.
+    if let Some(lock) = &lock {
         cfg = sessions_config(data_dir)?;
         find_clients(
             data_dir,
@@ -2537,7 +2550,14 @@ pub fn sweep_with(
             &mut SweepReport::default(),
         )?;
     }
-    for (listing, since) in listings {
+    let current = cfg.listed_roots();
+    for (root, listing, listed_since) in listings {
+        // A folder that is no longer read is not looked at further.
+        let since = match current.iter().find(|(r, _)| *r == root) {
+            Some((_, since)) => since.clone(),
+            None if dry_run => listed_since,
+            None => continue,
+        };
         // A learned root gives its chats from the time it was learned on;
         // a chat the hooks registered is always taken.
         rep.skipped_names += listing.skipped_names;

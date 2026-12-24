@@ -340,6 +340,7 @@ pub fn run_mark(args: &[String]) -> i32 {
         return 0;
     }
     let now = now_text();
+    let new = new_chat(&input);
     match mark_start(&data, &input, &now, own) {
         Ok(m) => {
             // Registration first. A starting session learns its own id, or
@@ -351,7 +352,7 @@ pub fn run_mark(args: &[String]) -> i32 {
             // At the first start ever the person is told that europenny is
             // on: only the hook's JSON output reaches the person.
             if let (Some(l), Some(person)) = (&m.line, &m.person) {
-                let brief = start_text(&data, m.made, &now);
+                let brief = start_text(&data, m.made, &now, new);
                 let more: Vec<&str> = brief.iter().map(String::as_str).collect();
                 println!("{}", start_json(person, l, &more));
             } else if let Some(l) = m.line {
@@ -361,7 +362,7 @@ pub fn run_mark(args: &[String]) -> i32 {
                     .filter(|_| m.registered)
                     .and_then(|v| tell_update(&data, &v, env!("CARGO_PKG_VERSION"), &now));
                 if let Some((person, model)) = update {
-                    let brief = start_text(&data, m.made, &now);
+                    let brief = start_text(&data, m.made, &now, new);
                     let more: Vec<&str> =
                         brief.iter().map(String::as_str).chain([&*model]).collect();
                     println!("{}", start_json(&person, &l, &more));
@@ -369,7 +370,7 @@ pub fn run_mark(args: &[String]) -> i32 {
                 }
                 println!("{l}");
                 let _ = std::io::Write::flush(&mut std::io::stdout());
-                if let Some(brief) = start_text(&data, m.made, &now) {
+                if let Some(brief) = start_text(&data, m.made, &now, new) {
                     println!("{brief}");
                 }
             }
@@ -399,12 +400,26 @@ fn start_json(person: &str, line: &str, more: &[&str]) -> Value {
     })
 }
 
+/// Whether the hook's input reports a new chat, not one that goes on after a
+/// compaction or is taken up again.
+fn new_chat(input: &[u8]) -> bool {
+    let v: Option<Value> = serde_json::from_slice(input).ok();
+    let source = v.as_ref().and_then(|v| v.get("source")?.as_str());
+    !matches!(source, Some("compact" | "resume"))
+}
+
+/// [`start_brief_text`], with the offer to set Penny up only when it is due
+/// ([`europenny_mcp::offer_once`]).
+fn start_text(data: &std::path::Path, made: bool, now: &str, new: bool) -> Option<String> {
+    start_brief_text(data, made, now).map(|b| europenny_mcp::offer_once(data, b, new))
+}
+
 /// The brief a starting chat is told at `now`: made from the stored facts
 /// when there are some (said as of when once they are an hour old), else
 /// built now within [`BRIEF_DEADLINE`]. A data folder made by this very
 /// call (`made`) is said here, not taken from the store; the whole brief
 /// stays within its bound.
-fn start_text(data: &std::path::Path, made: bool, now: &str) -> Option<String> {
+fn start_brief_text(data: &std::path::Path, made: bool, now: &str) -> Option<String> {
     match europenny_mcp::read_stored_brief(data) {
         Some(s) => Some(europenny_mcp::stored_brief_text(
             &s,

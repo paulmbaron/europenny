@@ -223,7 +223,8 @@ fn a_noted_chat_stays_as_it_is_and_a_forgotten_one_too() {
     .unwrap();
     forget(&w.data, "s-settled", NOW, false).unwrap();
     let before = (w.entry("s-span"), w.entry("s-settled"));
-    assert_eq!(w.past(30).chats, 0);
+    let p = w.past(30);
+    assert_eq!((p.chats, p.noted), (0, 1));
     assert_eq!((w.entry("s-span"), w.entry("s-settled")), before);
     w.sweep();
     assert_eq!(w.entry("s-span").state, State::Read);
@@ -259,10 +260,14 @@ fn codex_alone_works_and_a_client_left_out_stays_out() {
     );
     w.sweep();
     w.settings("[sessions]\nleave_out = [\"codex\"]\n");
-    let before = w.files();
+    let found = found_clients(&w.data).unwrap();
     let p = w.past(30);
     assert_eq!((p.roots, p.chats, p.left_out), (0, 0, vec!["Codex"]));
-    assert_eq!(w.files(), before);
+    // The yes is kept for a client that is not left out, and only that.
+    assert!(p.no_folder);
+    assert_eq!(found_clients(&w.data).unwrap(), found);
+    w.sweep();
+    assert_eq!(found_clients(&w.data).unwrap(), found);
     assert!(w.check("past chats, Codex").text.contains("left out"));
 }
 
@@ -471,4 +476,131 @@ fn only_a_chat_never_noted_moves_back() {
     assert!(!move_back(&mut e, since) && !move_back(&mut e, LEARNED));
     let check = Check::new("background", Standing::NotKnown, "a\nb");
     assert_eq!(check.render(), "background: not known: a / b");
+}
+
+/// The yes comes before any chat folder is known: it is kept, and the first
+/// folder found is read from then on.
+#[test]
+fn a_yes_before_any_folder_is_known_is_kept() {
+    let w = World::new();
+    let p = read_past(&w.data, 30, NOW, &ClientHomes::none()).unwrap();
+    assert!(p.no_folder && p.roots == 0, "{p:?}");
+    let said = [typed("We sell the boat in May.", "2026-12-10T08:00:00Z")];
+    let old = w.chat("s-old", &said, "2026-12-10T08:00:00Z");
+    // Learned from the hook of a chat, after the yes.
+    w.hook("s-old", &old);
+    assert_eq!(learned_roots(&w.data)[0].learned, p.since);
+    w.codex_chat(THREAD, "2026-12-11T08:00:00Z", "The lamp stays green.");
+    w.sweep();
+    assert_eq!(found_clients(&w.data).unwrap()[0].found, p.since);
+    assert_eq!(
+        chats_waiting(&w.data)
+            .unwrap()
+            .iter()
+            .map(|c| c.1)
+            .sum::<usize>(),
+        2
+    );
+    // Never forward by a smaller number, and further back by a larger one.
+    let kept = |d| {
+        read_past(&w.data, d, NOW, &w.outside().homes)
+            .unwrap()
+            .since
+    };
+    assert_eq!(kept(3), p.since);
+    assert!(kept(60) < p.since);
+    std::fs::write(w.data.join(AGREED_FILE), "{\"since\":\"soon\"}").unwrap();
+    assert!(read_past(&w.data, 3, NOW, &ClientHomes::none()).is_err());
+}
+
+#[test]
+fn a_folder_found_later_respects_what_is_left_out() {
+    let w = World::new();
+    w.settings("[sessions]\nleave_out = [\"claude-code\", \"codex\"]\n");
+    w.past(30);
+    let said = [typed("We sell the boat in May.", "2026-12-10T08:00:00Z")];
+    let old = w.chat("s-old", &said, "2026-12-10T08:00:00Z");
+    w.hook("s-old", &old);
+    assert!(learned_roots(&w.data).iter().all(|r| r.learned == LEARNED));
+    w.codex_chat(THREAD, "2026-12-11T08:00:00Z", "The lamp stays green.");
+    w.sweep();
+    assert!(found_clients(&w.data).unwrap().is_empty());
+}
+
+/// Roots of one client only: the status of the other has the line to add.
+#[test]
+fn a_client_the_roots_do_not_name_gets_its_line() {
+    let w = World::new();
+    let said = [typed("We sell the boat in May.", "2026-12-10T08:00:00Z")];
+    w.chat("s-old", &said, "2026-12-10T08:00:00Z");
+    w.codex_chat(THREAD, "2026-12-11T08:00:00Z", "The lamp stays green.");
+    let quoted = |p: PathBuf| toml::Value::from(p.to_string_lossy().into_owned()).to_string();
+    let claude = quoted(w.claude.join("projects"));
+    let codex = quoted(w.codex.join("sessions"));
+    let take = |c: &Check| {
+        let line = c.text.split_once("europenny.toml: ").unwrap().1.to_string();
+        w.settings(&format!("[sessions]\n{line}\n"));
+    };
+    w.settings(&format!("[sessions]\nroots = [{claude}]\n"));
+    w.sweep();
+    assert_eq!(w.check("past chats, Claude Code").state, Standing::Done);
+    let c = w.check("past chats, Codex");
+    assert_eq!(c.state, Standing::Missing, "{c:?}");
+    // The line works as it stands.
+    take(&c);
+    assert_eq!(w.check("past chats, Codex").state, Standing::Done);
+    w.settings(&format!("[sessions]\nroots = [{codex}]\n"));
+    let c = w.check("past chats, Claude Code");
+    assert_eq!(c.state, Standing::Missing, "{c:?}");
+    take(&c);
+    assert_eq!(w.check("past chats, Claude Code").state, Standing::Done);
+    assert_eq!(w.check("past chats, Codex").state, Standing::Done);
+}
+
+/// The settings are read again once nobody else writes: a client left out
+/// and a time moved back while the sweep listed the folders count at once.
+#[test]
+fn a_sweep_goes_by_the_settings_under_its_lock() {
+    let w = World::new();
+    let said = [typed("We sell the boat in May.", "2026-12-10T08:00:00Z")];
+    let old = w.chat("s-old", &said, "2026-12-10T08:00:00Z");
+    w.hook("s-new", &old.with_file_name("s-new.jsonl"));
+    w.codex_chat(THREAD, NOW, "The lamp stays green.");
+    w.sweep();
+    w.chat("s-two", &said, "2026-12-10T08:00:00Z");
+    let other = THREAD.replace(&THREAD[30..], "00000f");
+    w.codex_chat(&other, NOW, "The lamp stays green.");
+    let lock = europenny_intake::JournalLock::acquire(&w.data).unwrap();
+    std::thread::scope(|s| {
+        let sweep = s.spawn(|| w.sweep());
+        // It has listed the folders by now and waits for the lock.
+        std::thread::sleep(std::time::Duration::from_millis(700));
+        w.settings("[sessions]\nleave_out = [\"codex\"]\n");
+        crate::setup::move_roots_back(&lock, |_| true, "2026-12-01T00:00:00.000Z").unwrap();
+        drop(lock);
+        sweep.join().unwrap();
+    });
+    let q = read_queue(&w.data).unwrap().entries;
+    let ids: Vec<&str> = q.iter().map(|e| e.session_id.as_str()).collect();
+    assert!(ids.contains(&"s-two"), "{ids:?}");
+    assert!(!ids.contains(&other.as_str()), "{ids:?}");
+}
+
+/// Many short chats at once: the queue is written once for a batch of them,
+/// not once for each.
+#[test]
+fn a_first_look_at_many_chats_writes_the_queue_seldom() {
+    let w = World::new();
+    for i in 0..120 {
+        w.codex_chat(
+            &format!("{}{i:06}", &THREAD[..30]),
+            NOW,
+            "The lamp stays green.",
+        );
+    }
+    let stored = || crate::queue::STORED.with(std::cell::Cell::get);
+    let before = stored();
+    let r = w.sweep();
+    assert_eq!((r.archive.sessions, r.archive.remaining), (120, 0));
+    assert!(stored() - before <= 30, "{}", stored() - before);
 }

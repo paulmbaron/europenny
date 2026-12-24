@@ -80,6 +80,25 @@ pub(crate) fn tell_person_once(data_dir: &Path, made: bool, copies: bool) -> Opt
     ))
 }
 
+/// There once a chat was told to offer to set Penny up; relative to the
+/// data folder.
+pub const OFFERED_FILE: &str = "_europenny/sessions/setup-offered";
+
+/// True once per data folder: whoever makes [`OFFERED_FILE`] offers, so two
+/// chats starting at once offer it once, and where it cannot be made nobody
+/// does.
+pub fn offer_setup_once(data_dir: &Path) -> bool {
+    let Ok(dir) = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]) else {
+        return false;
+    };
+    let name = OFFERED_FILE.rsplit('/').next().unwrap_or(OFFERED_FILE);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))
+        .is_ok()
+}
+
 /// One transcript root the tool learned from a hook.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -609,6 +628,22 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
             .filter_map(|e| e.read_from.as_ref()?.since().map(str::to_string))
             .min_by_key(|t| crate::transcript::utc(t))
     };
+    // Nor is one read from later than the person agreed to, unless they
+    // leave the client out.
+    let left_out = || {
+        crate::queue::sessions_config(data_dir)
+            .map_or(true, |c| c.left_out(crate::client::Client::ClaudeCode))
+    };
+    let agreed = || {
+        crate::onboarding::agreed_since(data_dir)
+            .ok()
+            .flatten()
+            .filter(|_| !left_out())
+    };
+    let from = |root: &str| {
+        let times = stamped(root).into_iter().chain(agreed());
+        times.min_by_key(|t| crate::transcript::utc(t))
+    };
     let mut next = next_learned_roots(
         &current,
         &history,
@@ -616,7 +651,7 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
         session,
         now,
         |r| !gone(r),
-        stamped,
+        from,
     );
     if (next.roots != current || next.dropped != history)
         && let Err(e) = write_learned_roots(data_dir, &next.roots, &next.dropped)

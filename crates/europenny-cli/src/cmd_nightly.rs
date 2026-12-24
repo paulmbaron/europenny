@@ -716,6 +716,15 @@ fn exec(c: &Cli) -> Result<i32> {
     Ok(0)
 }
 
+/// Whether `europenny nightly <args>` is a command line this binary takes.
+#[cfg(test)]
+pub(crate) fn parses(args: &[String]) -> Result<(), String> {
+    let argv = std::iter::once("europenny nightly".to_string()).chain(args.iter().cloned());
+    Cli::try_parse_from(argv)
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// `europenny nightly --data <folder>`.
 pub fn run(args: &[String]) -> i32 {
     let argv = std::iter::once("europenny nightly".to_string()).chain(args.iter().cloned());

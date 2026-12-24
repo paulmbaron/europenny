@@ -3,8 +3,8 @@
 //! person's yes, the chats of that many days back are read as well.
 
 use europenny_sessions::{
-    ArchiveSweep, Check, Client, MAX_PAST_DAYS, Past, SWEEP_ARCHIVE_BYTES, Standing, chats_waiting,
-    now_text, read_past, setup_checks, sweep_with,
+    ArchiveSweep, Check, Client, MAX_PAST_DAYS, POINTER_BLOCK, POINTER_ITEM, Past,
+    SWEEP_ARCHIVE_BYTES, Standing, chats_waiting, now_text, read_past, setup_checks, sweep_with,
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -97,6 +97,20 @@ fn checks(ctx: &Ctx<'_>) -> Vec<Check> {
     out
 }
 
+/// The data folder as the commands of the guide take it.
+fn data_folder(ctx: &Ctx<'_>) -> String {
+    let d = &ctx.settings.data_dir;
+    europenny_intake::shown(&std::path::absolute(d).unwrap_or_else(|_| d.clone()))
+}
+
+/// The pointer's text, when a client lacks it.
+fn missing_pointer(checks: &[Check]) -> Option<&'static str> {
+    checks
+        .iter()
+        .any(|c| c.item.starts_with(POINTER_ITEM) && c.state == Standing::Missing)
+        .then_some(POINTER_BLOCK)
+}
+
 /// What the sweep after [`read_past`] says of the copy it takes.
 fn copy_line(a: &ArchiveSweep) -> Option<String> {
     if a.off {
@@ -124,6 +138,11 @@ fn past_text(
     let mut s = String::new();
     if p.configured {
         s.push_str("Nothing was changed: [sessions] roots in _europenny/europenny.toml names the folders whose chats are read, and these are read whole, past chats included. Chats in a folder not named there stay as the status says.\n");
+    } else if p.no_folder {
+        s.push_str(&format!(
+            "No chat folder is known yet. The yes is kept: the first one found is read from {} on. Open a new Claude Code or Codex chat, then its folder is found.\n",
+            p.since.get(..10).unwrap_or(&p.since)
+        ));
     } else if p.roots + p.chats > 0 {
         s.push_str(&format!(
             "Chats of the last {days} days are read now, those from before the install too.\n"
@@ -131,6 +150,17 @@ fn past_text(
     } else {
         s.push_str(&format!(
             "Nothing had to be changed: every chat folder known here is read from {days} days ago or earlier already.\n"
+        ));
+    }
+    if p.noted > 0 {
+        s.push_str(&format!(
+            "{} already noted {} start.\n",
+            counted(p.noted, "chat", "chats"),
+            if p.noted == 1 {
+                "keeps its"
+            } else {
+                "keep their"
+            }
         ));
     }
     if !p.left_out.is_empty() {
@@ -189,11 +219,13 @@ pub(crate) fn setup_tool(ctx: &Ctx<'_>, a: SetupArgs) -> Result<String, String> 
     let Some(days) = a.past_days else {
         let checks = checks(ctx);
         return match format {
-            Format::Json => to_json(&json!({"guide": SETUP_GUIDE, "status": checks})),
+            Format::Json => to_json(&json!({"guide": SETUP_GUIDE,
+                "data_folder": data_folder(ctx), "status": checks,
+                "pointer_block": missing_pointer(&checks)})),
             Format::Text => Ok(format!(
                 "{}\n\n{}",
                 SETUP_GUIDE.trim_end(),
-                status_text(&checks)
+                status_text(&data_folder(ctx), &checks)
             )),
         };
     };
@@ -223,7 +255,9 @@ pub(crate) fn setup_tool(ctx: &Ctx<'_>, a: SetupArgs) -> Result<String, String> 
             "sweep_error": archive.err(),
             "still_to_copy": archive.ok().map(|a| a.remaining),
             "warnings": warnings,
+            "data_folder": data_folder(ctx),
             "status": checks,
+            "pointer_block": missing_pointer(&checks),
         }));
     }
     let mut out = past_text(
@@ -242,14 +276,17 @@ pub(crate) fn setup_tool(ctx: &Ctx<'_>, a: SetupArgs) -> Result<String, String> 
         ));
     }
     out.push('\n');
-    out.push_str(&status_text(&checks));
+    out.push_str(&status_text(&data_folder(ctx), &checks));
     Ok(out)
 }
 
-fn status_text(checks: &[Check]) -> String {
-    let mut s = String::from("Status:\n");
+fn status_text(folder: &str, checks: &[Check]) -> String {
+    let mut s = format!("Status:\n- data folder: {folder}\n");
     for c in checks {
         s.push_str(&format!("- {}\n", c.render()));
+    }
+    if let Some(block) = missing_pointer(checks) {
+        s.push_str(&format!("\nThe block for the pointer:\n{block}\n"));
     }
     s
 }
@@ -348,6 +385,75 @@ mod tests {
         let v: Value = serde_json::from_str(&v).unwrap();
         assert_eq!(v["guide"], SETUP_GUIDE);
         assert_eq!(v["status"][0]["state"], "missing");
+        // The guide sends the chat to the block under the status, and to
+        // commands that take the folder.
+        assert!(SETUP_GUIDE.contains("the block under the status"));
+        let folder = v["data_folder"].as_str().unwrap();
+        assert!(Path::new(folder).is_absolute());
+        assert!(
+            out.text
+                .contains(&format!("Status:\n- data folder: {folder}\n"))
+        );
+        assert!(out.text.trim_end().ends_with(POINTER_BLOCK));
+        assert_eq!(v["pointer_block"], POINTER_BLOCK);
+        std::fs::write(w.claude.join("CLAUDE.md"), POINTER_BLOCK).unwrap();
+        let out = w.call(ToolProfile::Full, json!({}));
+        assert!(!out.text.contains(POINTER_BLOCK), "{}", out.text);
+    }
+
+    /// Nobody has a chat yet: the yes is kept and said to be.
+    #[test]
+    fn a_yes_without_a_chat_folder_is_not_lost() {
+        let w = World::new();
+        let out = w.call(ToolProfile::Full, json!({"past_days": 30})).text;
+        assert!(
+            out.contains("No chat folder is known yet. The yes is kept"),
+            "{out}"
+        );
+        assert!(!out.contains("Nothing had to be changed"));
+        w.chats();
+        let out = w.call(ToolProfile::Full, json!({"past_days": 30})).text;
+        assert!(!out.contains("No chat folder"), "{out}");
+        assert!(out.contains("Claude Code 2 "), "{out}");
+    }
+
+    #[test]
+    fn noted_chats_are_said_to_keep_their_start() {
+        let p = |noted| {
+            past_text(
+                30,
+                &Past {
+                    noted,
+                    ..Past::default()
+                },
+                Ok(&[]),
+                Err("x"),
+            )
+        };
+        assert!(p(1).contains("1 chat already noted keeps its start."));
+        assert!(p(2).contains("2 chats already noted keep their start."));
+        assert!(!p(0).contains("already noted"));
+    }
+
+    /// A server that does not offer the tool does not name it.
+    #[test]
+    fn only_the_full_profile_names_setup() {
+        use rmcp::ServerHandler as _;
+        let w = World::new();
+        for (profile, named) in [
+            (ToolProfile::Full, true),
+            (ToolProfile::ReadOnly, false),
+            (ToolProfile::Unattended, false),
+        ] {
+            let mut s = Settings::new(&w.data);
+            s.profile = profile;
+            let server = EuropennyServer::new(s);
+            let o = server.call_now("overview", None).text;
+            assert!(o.contains("nothing is on file yet"), "{o}");
+            assert_eq!(o.contains("(setup)"), named, "{profile:?}: {o}");
+            let i = server.get_info().instructions.unwrap();
+            assert_eq!(i.contains("setup"), named, "{profile:?}");
+        }
     }
 
     #[test]

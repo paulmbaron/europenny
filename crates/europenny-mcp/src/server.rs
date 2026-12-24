@@ -140,9 +140,26 @@ impl EuropennyServer {
         }
         let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        Some(crate::brief::stored_brief_text(&b, &now, None))
+        let text = crate::brief::stored_brief_text(&b, &now, None);
+        Some(crate::brief::offer_once(
+            &self.settings.data_dir,
+            text,
+            true,
+        ))
+    }
+
+    /// [`INSTRUCTIONS`], naming `setup` only where it is offered.
+    fn instructions(&self) -> String {
+        if self.settings.profile == ToolProfile::Full {
+            INSTRUCTIONS.to_string()
+        } else {
+            INSTRUCTIONS.replace(SET_UP_LINE, "")
+        }
     }
 }
+
+/// The part of [`INSTRUCTIONS`] that names `setup`.
+const SET_UP_LINE: &str = " Set up Penny: setup.";
 
 /// True for a call after which the stored start brief no longer says what is
 /// held: the next chat may start before a sweep runs. A pure decision.
@@ -193,7 +210,7 @@ impl ServerHandler for EuropennyServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("europenny", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.instructions())
     }
 
     /// The answer to a client that connects; one that has no start hook gets
@@ -206,7 +223,7 @@ impl ServerHandler for EuropennyServer {
         context.peer.set_peer_info(request.clone());
         let mut info = self.negotiate_initialize(&request)?;
         if let Some(b) = self.start_brief(&request.client_info.name) {
-            info.instructions = Some(format!("{INSTRUCTIONS}\n\n{b}"));
+            info.instructions = Some(format!("{}\n\n{b}", self.instructions()));
         }
         Ok(info)
     }

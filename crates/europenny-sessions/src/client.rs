@@ -374,11 +374,13 @@ pub fn found_clients(data_dir: &Path) -> Result<Vec<FoundClient>, String> {
 
 /// `known` with the clients present now added, each found `now`; one whose
 /// chats are in the queue already keeps the earliest time stamped on them
-/// (the record was lost). How many are new. A pure decision.
+/// (the record was lost), and none is found later than `agreed`, from when on
+/// the person wants their chats read. How many are new. A pure decision.
 pub fn next_clients(
     known: &[FoundClient],
     present: &[(Client, String)],
     entries: &[QueueEntry],
+    agreed: Option<&str>,
     now: &str,
 ) -> (Vec<FoundClient>, usize) {
     let mut out = known.to_vec();
@@ -399,6 +401,7 @@ pub fn next_clients(
             .iter()
             .filter(|e| below_root(&e.transcript, &roots))
             .filter_map(|e| e.read_from.as_ref()?.since())
+            .chain(agreed.filter(|a| crate::onboarding::before(a, now)))
             .filter_map(crate::transcript::utc)
             .min()
         {
@@ -526,10 +529,10 @@ mod tests {
     fn a_client_is_remembered_from_when_it_was_found() {
         let home = abs("codex");
         let present = [(Client::Codex, home.clone())];
-        let (l, new) = next_clients(&[], &present, &[], "2026-12-20T09:00:00.000Z");
+        let (l, new) = next_clients(&[], &present, &[], None, "2026-12-20T09:00:00.000Z");
         assert_eq!((l.len(), new), (1, 1));
         assert_eq!(l[0].roots().len(), 2);
-        let (again, new) = next_clients(&l, &present, &[], "2026-12-21T09:00:00.000Z");
+        let (again, new) = next_clients(&l, &present, &[], None, "2026-12-21T09:00:00.000Z");
         assert_eq!((again.as_slice(), new), (l.as_slice(), 0));
         // The record was lost: the time stamped on its chats stands.
         let mut entries = Vec::new();
@@ -547,7 +550,7 @@ mod tests {
             "sweep",
         );
         entries[0].read_from = Some(crate::queue::ReadFrom::Since(l[0].found.clone()));
-        let (back, _) = next_clients(&[], &present, &entries, "2026-12-22T09:00:00.000Z");
+        let (back, _) = next_clients(&[], &present, &entries, None, "2026-12-22T09:00:00.000Z");
         assert_eq!(back, l);
         assert_eq!(Client::named("codex"), Some(Client::Codex));
         assert_eq!(Client::named("Codex"), None);

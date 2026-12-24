@@ -36,6 +36,21 @@ pub const WORK_RULE: &str =
 /// The line for a data folder that holds nothing yet.
 pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. Answer the first message, then offer once, in one line in their language, to set Penny up; on \"set up Penny\" or a like wish call setup and follow it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
 
+/// The same without the offer: for a chat that goes on, and once it was
+/// offered. The wish itself still works.
+pub const NOTHING_RECORDED_QUIET: &str = "europenny: nothing is recorded yet. On \"set up Penny\" or a like wish call setup and follow it; do not offer it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
+
+/// `brief` as the chat gets it: the offer to set Penny up stays in it once
+/// per data folder, and only when the chat is a new one (`new_chat`).
+pub fn offer_once(data_dir: &std::path::Path, brief: String, new_chat: bool) -> String {
+    if !brief.contains(NOTHING_RECORDED)
+        || (new_chat && europenny_sessions::offer_setup_once(data_dir))
+    {
+        return brief;
+    }
+    brief.replace(NOTHING_RECORDED, NOTHING_RECORDED_QUIET)
+}
+
 /// The line for a record a part of which could not be read: no error
 /// text and no path, only where the whole answer is.
 pub const NOT_READ_IN_FULL: &str =
@@ -624,6 +639,22 @@ mod tests {
             sheets,
             ..Holdings::default()
         }
+    }
+
+    #[test]
+    fn the_offer_is_made_once_and_only_to_a_new_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        europenny_sessions::ensure_data_dir(tmp.path()).unwrap();
+        let brief = |new| offer_once(tmp.path(), NOTHING_RECORDED.to_string(), new);
+        assert_eq!(brief(false), NOTHING_RECORDED_QUIET);
+        assert_eq!(brief(true), NOTHING_RECORDED);
+        assert_eq!(brief(true), NOTHING_RECORDED_QUIET);
+        assert!(NOTHING_RECORDED_QUIET.contains("\"set up Penny\" or a like wish call setup"));
+        assert!(NOTHING_RECORDED_QUIET.len() < NOTHING_RECORDED.len());
+        // A record that holds something is not touched.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(offer_once(other.path(), "x".into(), true), "x");
+        assert!(!other.path().join("_europenny").exists());
     }
 
     #[test]

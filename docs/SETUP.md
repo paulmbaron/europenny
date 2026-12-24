@@ -128,7 +128,7 @@ Say in a chat how far back you want it, for example "read my chats of the last 3
 europenny setup --data <folder> --past-days 30
 ```
 
-This moves back the time from which chats are read, in Claude Code and in Codex, and never forward: a smaller number later takes nothing away. A chat that was already noted stays as it is, and a client you leave out stays out. Then europenny looks for the chats and says how many wait. It reads about 32 MB per sweep, so with many chats the rest follows when the next chats start. An assistant, or the nightly run, then notes what matters in them.
+This moves back the time from which chats are read, in Claude Code and in Codex, and never forward: a smaller number later takes nothing away. A chat that was already noted stays as it is, and a client you leave out stays out. Then europenny looks for the chats and says how many wait. It reads about 32 MB per sweep, so with many chats the rest follows when the next chats start. An assistant, or a run in the background, then notes what matters in them.
 
 To have everything read, however old, name the transcripts folder in `_europenny/europenny.toml`. A folder named there is read whole, past chats included, and learning stops: name every folder you want read.
 
@@ -151,7 +151,7 @@ claude plugin marketplace remove europenny
 
 On the route without the plugin, remove the europenny entries from the hooks in `~/.claude/settings.json` and run `claude mcp remove --scope user europenny`.
 
-Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
+Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. If europenny catches up in the background, end that with `europenny nightly --data <folder> --at-start-off`; the small folder it was noted in ([UNATTENDED.md](UNATTENDED.md) says where) can go too. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
 
 ## Without the plugin
 Register the server for every project:

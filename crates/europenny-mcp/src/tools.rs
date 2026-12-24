@@ -1159,7 +1159,12 @@ fn overview(ctx: &Ctx<'_>, a: OverviewArgs) -> Result<String, String> {
         if cov.registered + cov.waiting + cov.roots == 0 {
             s.push_str("No chat is registered, so decisions from chats are not being collected.\n");
         }
-        s.push_str("To be shown around, the person says \"set up Penny\" (setup). Or just start: tell this chat about a project or a decision, at work or at home (session_guide), give it a paper (intake_guide) or a CSV export from their bank (statement_guide).\n");
+        // Only where the tool is offered.
+        s.push_str(if ctx.settings.profile == ToolProfile::Full {
+            "To be shown around, the person says \"set up Penny\" (setup). Or just start: tell this chat about a project or a decision, at work or at home (session_guide), give it a paper (intake_guide) or a CSV export from their bank (statement_guide).\n"
+        } else {
+            "To get started, the person opens a chat whose server has the full profile.\n"
+        });
         return Ok(s);
     }
     let mut out: Vec<OvLine> = vec![OvLine::keep(format!("as of {as_of}"))];
