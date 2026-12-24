@@ -2141,7 +2141,7 @@ pub(crate) fn before_boundary_line(n: usize, since: Option<&str>) -> String {
         format!(" (before {})", s.get(..16).unwrap_or(s).replace('T', " "))
     });
     format!(
-        "{n} earlier typed message{} of this chat lie{} before europenny began reading this client's chats{when}: not shown, archived, quotable or searchable; to have them read, name the transcripts folder in [sessions] roots of _europenny/europenny.toml",
+        "{n} earlier typed message{} of this chat lie{} before europenny began reading this client's chats{when}: not shown, archived, quotable or searchable; to have them read, the person can ask for the last so many days (setup, past_days; not for a chat already noted) or name the transcripts folder in [sessions] roots of _europenny/europenny.toml",
         if n == 1 { "" } else { "s" },
         if n == 1 { "s" } else { "" }
     )
@@ -2289,7 +2289,7 @@ impl SweepReport {
         s.push_str(&self.archive.render_text(self.dry_run));
         if self.before_learned > 0 {
             s.push_str(&format!(
-                "  {} older transcripts in the learned roots were left out; name a root in [sessions] roots of _europenny/europenny.toml to read its past chats too\n",
+                "  {} older transcripts in the learned roots were left out; to read past chats too, `europenny setup --past-days N`, or for all of them name a root in [sessions] roots of _europenny/europenny.toml\n",
                 self.before_learned
             ));
         }

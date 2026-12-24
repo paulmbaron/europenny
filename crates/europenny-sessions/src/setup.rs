@@ -41,8 +41,8 @@ const MAX_LEARNED_BYTES: u64 = 64 * 1024;
 pub const TELL_FILE: &str = "_europenny/sessions/tell-person";
 
 /// What the person is told once: that europenny is on, where, which folder
-/// is the inbox, and what is copied there (`copies`: the archive of typed
-/// messages is on). A pure function.
+/// is the inbox, what is copied there (`copies`: the archive of typed
+/// messages is on), and how to be shown around. A pure function.
 pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> String {
     let new = if made { ", created just now" } else { "" };
     let mut s = format!(
@@ -54,6 +54,9 @@ pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> Strin
             "\nWhat you type in Claude Code and Codex chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
         );
     }
+    s.push_str(
+        "\nNew here? Say \"set up Penny\" and I will show you what I can do, in about five minutes.",
+    );
     s
 }
 
@@ -389,6 +392,34 @@ pub(crate) fn same_root(a: &str, b: &str) -> bool {
             .collect()
     };
     parts(a) == parts(b)
+}
+
+/// Give each learned root that `later` says is read from later than `since`
+/// that time instead, under the held lock. How many; why not, when the file
+/// cannot be used.
+pub(crate) fn move_roots_back(
+    lock: &europenny_intake::JournalLock,
+    later: impl Fn(&str) -> bool,
+    since: &str,
+) -> Result<usize, SessionError> {
+    let data = lock.data_dir();
+    let bytes = match read_roots_bytes(data) {
+        Ok(None) => return Ok(0),
+        Ok(Some(b)) => b,
+        Err(RootsProblem::Damaged(why) | RootsProblem::Unreadable(why)) => {
+            return Err(SessionError::refused(why));
+        }
+    };
+    let mut f = parse_roots_file(&bytes).map_err(SessionError::refused)?;
+    let mut n = 0;
+    for r in f.roots.iter_mut().filter(|r| later(&r.learned)) {
+        r.learned = since.to_string();
+        n += 1;
+    }
+    if n > 0 {
+        write_learned_roots(data, &f.roots, &f.dropped)?;
+    }
+    Ok(n)
 }
 
 /// Write the learned roots: a new file renamed over the old name, so the
@@ -805,8 +836,9 @@ mod tests {
         let off = person_line("C:/papers", "inbox", false, false);
         assert_eq!(
             off,
-            "europenny is on. It keeps what you decide and file in C:/papers; what waits to be filed goes into its folder inbox."
+            "europenny is on. It keeps what you decide and file in C:/papers; what waits to be filed goes into its folder inbox.\nNew here? Say \"set up Penny\" and I will show you what I can do, in about five minutes."
         );
+        assert_eq!(said.lines().count(), 3, "{said}");
     }
 
     fn at(p: &str) -> String {

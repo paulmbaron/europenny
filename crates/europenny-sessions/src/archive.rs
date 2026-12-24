@@ -65,6 +65,8 @@ const FIRST_READ: &str = "first read";
 const REWRITTEN_STRETCH: &str = "the transcript was rewritten or shrank since the archived part: positions may have changed; the earlier stretches are kept";
 const NO_MARK_STRETCH: &str =
     "the stretch before has no read mark, so the part read cannot be compared";
+const EARLIER_STRETCH: &str =
+    "the chat is read from an earlier time on: this stretch holds its earlier messages too";
 const NEW_RULES_STRETCH: &str =
     "the tool cuts typed messages by newer rules now: the earlier stretches keep the older cut";
 
@@ -756,6 +758,18 @@ fn points_of(t: &Transcript) -> Vec<(u64, String)> {
     out
 }
 
+/// True when `t` shows a message from before the last one of `s` that `s`
+/// does not hold: the chat is read from an earlier time on than it was.
+fn lacks_earlier(s: &Stretch, t: &Transcript) -> bool {
+    s.messages.last().is_some_and(|last| {
+        t.messages.iter().any(|m| {
+            m.position < last.position
+                && !m.taken_back
+                && !s.messages.iter().any(|x| x.position == m.position)
+        })
+    })
+}
+
 /// The lines that bring the archive up to `t`, the transcript as read now
 /// (with the archive's furthest point among its marks). A pure decision:
 /// - no archive: the header, the first stretch, every message, the points;
@@ -763,6 +777,8 @@ fn points_of(t: &Transcript) -> Vec<(u64, String)> {
 ///   point: what was taken back since of the archived ones, the messages
 ///   after the last archived one (the last one again when its turn went
 ///   on), and the new points;
+/// - they do, but `t` shows messages from before the archived ones: a new
+///   stretch, as next;
 /// - they do not: a new stretch with every message; the earlier stretches
 ///   stay. So does a transcript that is shorter than the archived part now
 ///   (`size_now`, taken under the lock), and a stretch read by older
@@ -793,6 +809,7 @@ pub fn plan_append(
         Some(s) => match s.reach() {
             None => Some(NO_MARK_STRETCH),
             Some((n, h)) => match known_hash(t, n) {
+                Some(x) if x == h && lacks_earlier(s, t) => Some(EARLIER_STRETCH),
                 Some(x) if x == h => None,
                 Some(_) => Some(REWRITTEN_STRETCH),
                 None if size_now.is_some_and(|s| s < n) => Some(REWRITTEN_STRETCH),
@@ -1178,8 +1195,10 @@ fn follows(m: &ArchivedMessage, earlier: &[ArchivedMessage]) -> bool {
 /// message on when the archive's furthest point still hashes the same (the
 /// bytes before are hashed, not parsed), else from the start; also from the
 /// start when the archive does not say since when the text is that the
-/// message answers (a line written before it kept that time), and when turns
-/// were taken back: which ones they were only the whole text tells. The
+/// message answers (a line written before it kept that time), when the queue
+/// does not say that it was archived (`archived`: it may be read from an
+/// earlier time on now), and when turns were taken back: which ones they were
+/// only the whole text tells. The
 /// transcript and the bytes parsed.
 fn read_for_archive(
     path: &Path,
@@ -1200,6 +1219,7 @@ fn read_for_archive(
     if let (Some(s), Some((n, h))) = (latest, reach)
         && s.parser == PARSER_VERSION
         && s.stats.taken_back == 0
+        && archived.is_some()
         && let Some((last, earlier)) = s.messages.split_last()
         && last.end <= n
         && !last.taken_back

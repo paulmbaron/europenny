@@ -31,6 +31,7 @@ mod live;
 mod names;
 mod note;
 mod notefile;
+mod onboarding;
 mod packed;
 mod pointers;
 mod project;
@@ -77,6 +78,10 @@ pub use note::{
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,
     render_note_file,
+};
+pub use onboarding::{
+    Check, MAX_PAST_DAYS, NIGHTLY_DIR, Outside, POINTER_END, POINTER_START, Past, REPORTS_DIR,
+    Standing, chats_waiting, codex_server, move_back, read_past, setup_checks,
 };
 pub use project::{
     CARD_DECISIONS, CARD_LOG_BLOCKS, CARD_OPEN_BLOCKS, Checked, DistinctFrom, FieldChange,
@@ -142,6 +147,8 @@ mod boundary_tests;
 mod client_tests;
 #[cfg(test)]
 mod live_tests;
+#[cfg(test)]
+mod onboarding_tests;
 #[cfg(test)]
 mod project_tests;
 #[cfg(test)]

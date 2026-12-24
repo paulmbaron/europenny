@@ -102,7 +102,7 @@ impl Client {
 
     /// The folders below the client's own folder `home` that hold its
     /// transcripts. Empty for a client whose hooks name them.
-    fn roots_below(self, home: &str) -> Vec<String> {
+    pub(crate) fn roots_below(self, home: &str) -> Vec<String> {
         match self {
             Client::ClaudeCode => Vec::new(),
             Client::Codex => ["sessions", "archived_sessions"]
@@ -169,6 +169,8 @@ pub(crate) struct Listing {
     pub files: Vec<(String, PathBuf, Stat)>,
     /// Files whose name is not a session id.
     pub skipped_names: usize,
+    /// Folders below the root that could not be listed.
+    pub not_listed: usize,
 }
 
 /// The transcripts below `root`, each client's where it keeps them: for
@@ -178,11 +180,26 @@ pub(crate) struct Listing {
 /// Those of a client `cfg` leaves out are passed over by their names. `None`
 /// when the root cannot be listed.
 pub(crate) fn list_transcripts(root: &Path, cfg: &SessionsConfig) -> Option<Listing> {
+    list_with(root, cfg, stat_at)
+}
+
+/// [`list_transcripts`] that opens no file at all: the size of a packed one
+/// is its own.
+pub(crate) fn list_by_name(root: &Path, cfg: &SessionsConfig) -> Option<Listing> {
+    list_with(root, cfg, |_, m| stat_of(m))
+}
+
+fn list_with(
+    root: &Path,
+    cfg: &SessionsConfig,
+    stat: impl Fn(&Path, &std::fs::Metadata) -> Stat,
+) -> Option<Listing> {
     let mut out = Listing::default();
     let mut dirs = vec![(root.to_path_buf(), 0usize, true)];
     std::fs::read_dir(root).ok()?;
     while let Some((dir, depth, dated)) = dirs.pop() {
         let Ok(list) = std::fs::read_dir(&dir) else {
+            out.not_listed += 1;
             continue;
         };
         for e in list.filter_map(Result::ok) {
@@ -206,7 +223,7 @@ pub(crate) fn list_transcripts(root: &Path, cfg: &SessionsConfig) -> Option<List
             }
             if let Some(id) = codex_session(&name) {
                 if depth == 0 || dated {
-                    out.files.push((id, path.clone(), stat_at(&path, &m)));
+                    out.files.push((id, path.clone(), stat(&path, &m)));
                 }
             } else if depth == 1
                 && path
@@ -252,6 +269,14 @@ impl ClientHomes {
     pub fn with(mut self, client: Client, home: impl Into<PathBuf>) -> ClientHomes {
         self.0.push((client, home.into()));
         self
+    }
+
+    /// The own folder of `client`, if it was given.
+    pub fn home(&self, client: Client) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(c, _)| *c == client)
+            .map(|(_, h)| h.as_path())
     }
 
     /// The folders by the environment (`var` reads a variable): for Codex
