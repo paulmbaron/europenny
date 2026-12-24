@@ -2,7 +2,7 @@
 
 A decision typed in Claude Code can guide the next Codex chat, and one typed in Codex the next Claude Code chat. A letter filed in one appears on the same subject card in the other. Both use the same local folder; each starts its own copy of the program.
 
-**Before you start: what it keeps.** Once europenny runs on a computer where Codex keeps its chats, what you type in every local Codex chat, in every project, is copied into your europenny folder, passwords and keys included if you type them. It stays on your machine. This needs no setup and happens also when you only installed europenny for Claude Code. To leave Codex out (none of its chats is then opened, listed or searched), put this into `_europenny/europenny.toml` in that folder:
+**What it remembers.** Potentially everything you type in local Codex chats, in every project, once europenny runs on the computer, also when you installed it only for Claude Code. The copy lies in your europenny folder, on your computer, and europenny sends it nowhere; [SETUP.md](SETUP.md), "What is kept", has the details. To leave Codex out (none of its chats is then opened, listed or searched), put this into `_europenny/europenny.toml` in that folder:
 
 ```toml
 [sessions]

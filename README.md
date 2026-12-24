@@ -131,7 +131,11 @@ Use Penny at home and at work: install her on each computer, and each keeps its 
 
 ### What Penny remembers
 
-Read this before you install. From then on, what you type or paste in every Claude Code and Codex chat on this computer, in every project, is copied into your data folder, passwords and keys included. The copy stays on your machine. What an assistant looks up in it goes to that assistant's model, like everything else in the chat. `leave_out = ["codex"]` under `[sessions]` leaves Codex out. To keep no copy at all, create the file `_europenny/europenny.toml` in the folder for your papers before step 2, with these two lines:
+Potentially everything you type to your assistants. That is the point: you say something once, in Claude Code or Codex, and every later chat can know it, in either one.
+
+Your words already go to the company behind your assistant. Penny sends them nowhere else: she keeps her copy in your folder, on your computer, and has no network access.
+
+You decide how much she keeps. `leave_out = ["codex"]` under `[sessions]` leaves Codex out. If you want no copy at all, put these two lines into `_europenny/europenny.toml` in the folder for your papers before step 2:
 
 ```toml
 [sessions]

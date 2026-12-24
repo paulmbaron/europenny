@@ -1,13 +1,13 @@
 # Setting europenny up with Claude Code
 
-**Before you start: what it keeps.** From the install on, what you type in every Claude Code chat, in every project, is copied into the folder you name below, passwords and keys included if you type them. What you type in Codex on this computer is copied too; `leave_out = ["codex"]` under `[sessions]` leaves it out ([CODEX.md](CODEX.md)). It stays on your machine. To keep no copy, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines; "What is kept" below has the details:
+**What it remembers.** Potentially everything you type to your assistants, in Claude Code and Codex, in every project. The copy lies in the folder you name below, on your computer, and europenny sends it nowhere. "What is kept" below has the details. `leave_out = ["codex"]` under `[sessions]` leaves Codex out ([CODEX.md](CODEX.md)). If you want no copy at all, create the file `_europenny/europenny.toml` in that folder before step 2, with these two lines:
 
 ```toml
 [sessions]
 archive = false
 ```
 
-An assistant that installs europenny for someone tells them this first and asks which they want.
+An assistant that installs europenny for someone says this in a sentence before it starts, and that the copy can be turned off.
 
 **1. The program.** One line. macOS and Linux, in a terminal:
 
