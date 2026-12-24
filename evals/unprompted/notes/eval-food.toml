@@ -1,0 +1,10 @@
+session = "eval-food"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "fact"
+topic = "food"
+text = "Lena is vegetarian; Theo cannot stand coriander or mushrooms."
+quote = "Lena is vegetarian, and I cannot stand coriander or mushrooms."
+position = 2

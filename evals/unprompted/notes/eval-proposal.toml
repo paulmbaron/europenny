@@ -1,0 +1,16 @@
+session = "eval-proposal"
+stamp = "STAMP"
+
+[[new_projects]]
+slug = "nordlicht-proposal"
+title = "Proposal for Nordlicht Optik"
+goal = "The proposal is with the client in January 2027."
+quote = "We are starting a project: the proposal for Nordlicht Optik, due in January 2027."
+position = 1
+[[resolutions]]
+area = "projects/nordlicht-proposal"
+kind = "decision"
+topic = "proposal-scope"
+text = "Proposal for Nordlicht Optik: web shop only, no app, two pages at most, one fixed price."
+quote = "The proposal covers the web shop only, no app. Ms Behrens wants two pages at most and one fixed price, no hourly rates."
+position = 2

@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use europenny_sessions::Caller;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
     InitializeRequestParams, InitializeResult, ListToolsResult, PaginatedRequestParams,
@@ -79,6 +80,35 @@ impl EuropennyServer {
         name: &str,
         args: Option<&serde_json::Map<String, Value>>,
     ) -> ToolOutput {
+        self.call_from(name, args, None)
+    }
+
+    /// [`EuropennyServer::call_now`] for the chat `caller`, as the client
+    /// names it beside the call: what `session` "current" stands for.
+    /// Before a lookup, what was typed just now in a client without hooks
+    /// is taken in (full profile only).
+    pub fn call_from(
+        &self,
+        name: &str,
+        args: Option<&serde_json::Map<String, Value>>,
+        caller: Option<&Caller>,
+    ) -> ToolOutput {
+        let data = &self.settings.data_dir;
+        let named = match crate::sessions::name_current(data, name, args, caller) {
+            Ok(named) => named,
+            Err(text) => {
+                return ToolOutput {
+                    text,
+                    is_error: true,
+                };
+            }
+        };
+        let args = named.as_ref().or(args);
+        let looks = crate::fresh::is_lookup(name)
+            && self.settings.profile == ToolProfile::Full
+            && self.settings.unusable().is_none()
+            && !europenny_sessions::in_reading_run();
+        let missing = looks.then(|| self.run.fresh.look(data)).flatten();
         let ctx = Ctx {
             settings: &self.settings,
             today: chrono::Local::now().date_naive(),
@@ -86,7 +116,14 @@ impl EuropennyServer {
             cache: &self.cache,
             run: &self.run,
         };
-        call_tool(&ctx, name, args)
+        let mut out = call_tool(&ctx, name, args);
+        if !out.is_error && changes_brief(name) {
+            crate::brief::refresh_brief(&ctx);
+        }
+        if let (Some(note), false) = (missing, out.is_error) {
+            out.text = crate::fresh::say(out.text, &note);
+        }
+        out
     }
 }
 
@@ -103,8 +140,34 @@ impl EuropennyServer {
         }
         let b = crate::brief::read_stored_brief(&self.settings.data_dir)?;
         let now = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
-        Some(crate::brief::stored_brief_text(&b, &now, None))
+        let state = self.settings.outside.state.as_deref();
+        let failed = state
+            .and_then(|s| europenny_sessions::failure_to_tell(s, &self.settings.data_dir, &now));
+        let text = crate::brief::stored_brief_text(&b, &now, None, failed);
+        Some(crate::brief::offer_once(
+            &self.settings.data_dir,
+            text,
+            true,
+        ))
     }
+
+    /// [`INSTRUCTIONS`], naming `setup` only where it is offered.
+    fn instructions(&self) -> String {
+        if self.settings.profile == ToolProfile::Full {
+            INSTRUCTIONS.to_string()
+        } else {
+            INSTRUCTIONS.replace(SET_UP_LINE, "")
+        }
+    }
+}
+
+/// The part of [`INSTRUCTIONS`] that names `setup`.
+const SET_UP_LINE: &str = " Set up Penny: setup.";
+
+/// True for a call after which the stored start brief no longer says what is
+/// held: the next chat may start before a sweep runs. A pure decision.
+fn changes_brief(name: &str) -> bool {
+    matches!(name, "session_note" | "project_set" | "sheet_write")
 }
 
 fn to_tools(defs: Vec<ToolDef>) -> Vec<Tool> {
@@ -150,7 +213,7 @@ impl ServerHandler for EuropennyServer {
     fn get_info(&self) -> ServerConfig {
         ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
             .with_server_info(Implementation::new("europenny", env!("CARGO_PKG_VERSION")))
-            .with_instructions(INSTRUCTIONS)
+            .with_instructions(self.instructions())
     }
 
     /// The answer to a client that connects; one that has no start hook gets
@@ -163,7 +226,7 @@ impl ServerHandler for EuropennyServer {
         context.peer.set_peer_info(request.clone());
         let mut info = self.negotiate_initialize(&request)?;
         if let Some(b) = self.start_brief(&request.client_info.name) {
-            info.instructions = Some(format!("{INSTRUCTIONS}\n\n{b}"));
+            info.instructions = Some(format!("{}\n\n{b}", self.instructions()));
         }
         Ok(info)
     }
@@ -186,20 +249,23 @@ impl ServerHandler for EuropennyServer {
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
-        _context: RequestContext<RoleServer>,
+        context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, ErrorData> {
         let server = self.clone();
         let name = request.name.to_string();
         let args = request.arguments;
+        let caller = Caller::from_meta(&context.meta.0.0);
         // Files and SQLite are blocking; a panic in a handler must not take
         // the session down, so it runs on the blocking pool and a failure is
         // reported as a tool error.
-        let out = tokio::task::spawn_blocking(move || server.call_now(&name, args.as_ref()))
-            .await
-            .unwrap_or_else(|e| ToolOutput {
-                text: format!("internal error in the tool: {e}"),
-                is_error: true,
-            });
+        let out = tokio::task::spawn_blocking(move || {
+            server.call_from(&name, args.as_ref(), caller.as_ref())
+        })
+        .await
+        .unwrap_or_else(|e| ToolOutput {
+            text: format!("internal error in the tool: {e}"),
+            is_error: true,
+        });
         Ok(to_result(out).into())
     }
 }
@@ -244,8 +310,8 @@ mod tests {
     #[test]
     fn tools_have_annotations() {
         let tools = EuropennyServer::tools();
-        // 36 and the 6 bank tools offered (5 are held back).
-        assert_eq!(tools.len(), 42);
+        // 37 and the 6 bank tools offered (5 are held back).
+        assert_eq!(tools.len(), 43);
         let ack = tools.iter().find(|t| t.name == "finding_state").unwrap();
         assert_eq!(
             ack.annotations.as_ref().unwrap().read_only_hint,
@@ -273,7 +339,7 @@ mod tests {
         let mut settings = Settings::new(fixtures().join("data"));
         assert_eq!(
             EuropennyServer::new(settings.clone()).listed_tools().len(),
-            42
+            43
         );
         settings.profile = crate::context::ToolProfile::ReadOnly;
         let listed = EuropennyServer::new(settings.clone()).listed_tools();

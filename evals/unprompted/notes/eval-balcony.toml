@@ -1,0 +1,10 @@
+session = "eval-balcony"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "fact"
+topic = "balcony-plants"
+text = "The balcony faces north; only plants that are safe for cats."
+quote = "The balcony faces north, and the cat chews on everything, so only plants that are safe for cats."
+position = 2

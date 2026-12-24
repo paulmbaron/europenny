@@ -2,7 +2,7 @@
 
 For Claude Code see [SETUP.md](SETUP.md), for Codex [CODEX.md](CODEX.md). Every other assistant that can start a local MCP server needs two things: the server, and a pointer in the instructions it reads in every project.
 
-**What works.** Looking things up, filing papers and importing bank data work through the tools. What does not work yet: europenny does not read the chats of these clients, so what you type there is not copied, and a decision made there is not recorded. Tell it to a Claude Code or Codex chat when it should last.
+**What works.** Looking things up, filing papers and importing bank data work through the tools. What does not work yet: europenny does not read the chats of these clients, so what you type there is not copied, and a decision made there is not recorded. Tell it to a Claude Code or Codex chat when it should last. Catching up in the background ([UNATTENDED.md](UNATTENDED.md)) starts with a chat in Claude Code, or with one in any client whose server has the full profile when Codex keeps its chats on this computer.
 
 ## 1. The server
 
@@ -35,7 +35,7 @@ Cursor reads `~/.cursor/mcp.json`. Add the entry to the servers already there, w
 
 ```markdown
 <!-- europenny -->
-My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. This chat cannot record a decision there: when I settle something that should last, remind me once to tell it to a Claude Code or Codex chat. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. This chat cannot record a decision there: when I settle something that should last, remind me once to tell it to a Claude Code or Codex chat. If its tools are missing in a chat, say so.
 <!-- /europenny -->
 ```
 
@@ -49,7 +49,7 @@ My papers, decisions, projects and the work of earlier chats are kept in europen
 
 **opencode and `CLAUDE.md`.** Without an `AGENTS.md` of its own, opencode reads `~/.claude/CLAUDE.md`. Creating the file ends that, and your other instructions there no longer reach it. If you use a `CLAUDE.md` with the block from [SETUP.md](SETUP.md), leave opencode as it is.
 
-An assistant that does this for you follows the rules in step 3 of [SETUP.md](SETUP.md): show the block, add it only on a yes, at the end, once.
+An assistant that does this for you follows the rules under "What the guided start covers" in [SETUP.md](SETUP.md): show the block, add it only on a yes, at the end, once.
 
 ## How far this is checked
 

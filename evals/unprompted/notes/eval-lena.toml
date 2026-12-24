@@ -1,0 +1,10 @@
+session = "eval-lena"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "gift-lena-birthday"
+text = "Birthday gift idea for Lena: a weekend pottery course; no jewellery (nickel allergy)."
+quote = "Yes, a weekend pottery course is my idea for her birthday. No jewellery, she is allergic to nickel."
+position = 2

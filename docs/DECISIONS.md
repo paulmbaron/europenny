@@ -7,6 +7,11 @@ The decisions that shape europenny, each with the alternative that was on the ta
 **Why:** whichever model drives the session, the folder must stay consistent. A rule can be tested and gives the same answer twice; a model call inside the tool would need a key, a provider and the network, and its mistakes could not be told from the session's. So the session reads and understands, the tool checks and keeps.
 **Cost:** the tool cannot read a document. A fact at level `document` is the session's claim about the paper; europenny checks it against other sheets, the bank, the hash of the original and, for a PDF, the page count, never against the words on the page.
 
+## europenny starts the catching up, the person's own assistant does it
+**Instead of:** a nightly job as the only way, a background service, or a model call inside the tool.
+**Why:** few computers are on at night, so a scheduled run never came. europenny itself still calls no model and has no network access; it starts a script of the person's when a chat starts. The yes to that lies in the person's state folder on this computer, and so do the script, its prompt and its server settings: a folder that is copied, synced or shared must never start a program on another machine, and whoever can write into it must not choose what is run on this one. Nothing in the data folder is executed. The first version kept the files there and compared their hashes; a file planted before the yes was vouched for, and one swapped after the look was run. The yes to past chats lies there too, as it is about one person's chats. A chat that talks to another endpoint or is signed in elsewhere than the one it was switched on from starts nothing, so a project's settings never decide where the record is read.
+**Cost:** a few files outside the data folder, to be made again on each computer, and a run that begins while the person works, on the same plan. At most one per interval, none when nothing waits.
+
 ## Fact sheets as markdown files; SQLite only for bank bookings
 **Instead of:** one database for everything, or a graph database.
 **Why:** what the person owns (sheets, index entries, decisions, projects) must stay readable without the tool and versioned with git. Bookings, coverage and held rows are the tool's working state: nobody reads them as text, and SQLite gives transactions, schema migrations and read-only opening for free.
@@ -29,8 +34,8 @@ The decisions that shape europenny, each with the alternative that was on the ta
 
 ## About forty MCP tools, not five
 **Instead of:** a few general tools such as read, write and query.
-**Why:** each tool is one row of `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`, classed for the read-only and the unattended profile. Splitting check from write lets a profile offer the check without the write: read-only offers `sheet_check` and `profile_check` but not `sheet_write` or `profile_write`; unattended offers `profile_check` but never `profile_write`. A general write tool could not be split that way. The code has 46 tools; five are held back and listed by no profile, so a session sees at most 41.
-**Cost:** a large surface for a session to learn. The server instructions and the guide tools (`intake_guide`, `index_guide`, `statement_guide`, `session_guide`) carry it, and the tool list itself costs context in every chat.
+**Why:** each tool is one row of `PROFILE_TABLE` in `crates/europenny-mcp/src/tools.rs`, classed for the read-only and the unattended profile. Splitting check from write lets a profile offer the check without the write: read-only offers `sheet_check` and `profile_check` but not `sheet_write` or `profile_write`; unattended offers `profile_check` but never `profile_write`. A general write tool could not be split that way. The code has 48 tools; five are held back and listed by no profile, so a session sees at most 43.
+**Cost:** a large surface for a session to learn. The server instructions and the guide tools (`intake_guide`, `index_guide`, `statement_guide`, `session_guide`) carry it, and the tool list itself costs context: about 49,000 characters in the full profile for a client that loads every schema at the start. Claude Code, and Codex with a model that has tool search, defer the schemas and load them on demand (looked up on 2026-12-23).
 
 ## Profiles enforced by the server, not by instructions
 **Instead of:** telling an unattended session in its prompt what not to do.
@@ -61,6 +66,11 @@ The decisions that shape europenny, each with the alternative that was on the ta
 **Instead of:** letting a session create a project whenever a topic looks large.
 **Why:** a list of projects that a session fills on a hunch is noise. A project is created only with decision records from two different sessions, or a checked quote in which the person calls it a project. The first version compared against a session id the caller supplied, so a session could vouch for itself; now only ids the tool stamped count.
 **Cost:** an undertaking mentioned once is noted in its area and waits. Synonyms between project names are not caught.
+
+## Strands on log lines, no tree of tasks
+**Instead of:** a tree under each project (engagement, workstream, task), a task list with statuses, or a store of open items of its own.
+**Why:** a tree has to be filed and moved, and nobody does that for a week. A strand is a name on a log line that the assistant writes anyway; its state is folded from the notes on every read, each line as old as the message it rests on, so there is no second place to keep right. The view over all projects is a fixed order by agreed day, who waits and silence, with no score. Only the person's quoted words end a strand or make a day bind; nothing closes by itself.
+**Cost:** it is as good as the lines the chats write: a chat that notes nothing leaves a strand standing, and an ended one stays in view until the person says so. The rules check that the person said the quoted words, not that they mean an end or a commitment. Strands have no order or dependency among them, and names that mean the same in other words are not caught. A chat still running 0.1.1 refuses to note once a strand is on record, until it is restarted; nothing is lost, the chat stays in the queue.
 
 ## What was built and removed again
 - **A tamper check and an undo,** built because reviewers asked. The next review found faults of their own, a false alarm after a crash among them. Removed; a separate reviewer now reads each round only for what can be left out (`docs/BUILD-METHOD.md`).

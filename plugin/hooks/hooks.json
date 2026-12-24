@@ -6,7 +6,7 @@
           {
             "type": "command",
             "command": "europenny",
-            "args": ["session", "mark", "--data", "${user_config.data_dir}", "--plugin-version", "0.1.1"],
+            "args": ["session", "mark", "--data", "${user_config.data_dir}", "--plugin-version", "0.1.3"],
             "timeout": 10
           },
           {

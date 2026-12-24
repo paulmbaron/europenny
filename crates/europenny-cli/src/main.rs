@@ -1,11 +1,13 @@
 //! The `europenny` binary. Subcommands live in one module per crate so that
 //! work on the facts side and the bank side does not collide.
 
+mod background;
 mod cmd_bank;
 mod cmd_facts;
 mod cmd_index;
 mod cmd_intake;
 mod cmd_mcp;
+mod cmd_nightly;
 mod cmd_session;
 #[cfg(test)]
 mod plugin_tests;
@@ -27,7 +29,7 @@ type Command = (&'static str, &'static str, fn(&[String]) -> i32);
 
 /// The commands. The help, the usage and the dispatch are all read from
 /// this one list, so they cannot drift apart.
-const COMMANDS: [Command; 10] = [
+const COMMANDS: [Command; 12] = [
     (
         "facts",
         "Fact sheets: check, subjects, cards, deadlines, vocabulary",
@@ -74,6 +76,16 @@ const COMMANDS: [Command; 10] = [
         cmd_session::run_project,
     ),
     (
+        "setup",
+        "How far the set-up is, and past chats read with --past-days",
+        cmd_session::run_setup,
+    ),
+    (
+        "nightly",
+        "Have chats caught up on without you: when a chat starts (--at-start) or by a scheduler",
+        cmd_nightly::run,
+    ),
+    (
         "mcp",
         "MCP server over fact sheets and the bank store",
         cmd_mcp::run,
@@ -115,7 +127,7 @@ fn usage() -> String {
 
 fn help() -> String {
     let mut s = format!(
-        "europenny {}: the memory of a personal assistant for one person's papers and money\n\nUsage: europenny <command> ...\n\nCommands:\n",
+        "europenny {}: the memory of a personal assistant for one person's life\n\nUsage: europenny <command> ...\n\nCommands:\n",
         env!("CARGO_PKG_VERSION")
     );
     for (n, what, _) in COMMANDS {

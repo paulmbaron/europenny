@@ -1,6 +1,6 @@
 #!/bin/sh
 # Installs europenny for the current user on Linux or macOS. No root needed.
-#   curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/paulmbaron/europenny/main/install.sh | sh
 # Downloads the archive of the latest release, checks it against SHA256SUMS and
 # puts the program into ~/.local/bin. It edits no shell profile.
 #   --dry-run              download and check, install nothing
@@ -8,7 +8,7 @@
 #   EUROPENNY_BASE_URL     where the release files are: a URL or a local folder
 set -eu
 
-REPO=https://github.com/pmb0ss/europenny
+REPO=https://github.com/paulmbaron/europenny
 
 fail() {
     echo "europenny install: $*" >&2
@@ -104,7 +104,7 @@ main() {
             ;;
     esac
     echo "Next, with a folder of your choice for your papers:"
-    echo "  claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir=\"\$HOME/papers\""
+    echo "  claude plugin install europenny --marketplace paulmbaron/europenny --config data_dir=\"\$HOME/papers\""
 }
 
 # Called at the end, so a download cut off half way runs nothing.

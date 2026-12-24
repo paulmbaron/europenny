@@ -52,6 +52,7 @@ fn check_command(args: &[String]) -> Result<(), String> {
     match args.first().map(String::as_str) {
         Some("session") => crate::cmd_session::parses(&args[1..]),
         Some("mcp") => crate::cmd_mcp::parses(&args[1..]),
+        Some("nightly") => crate::cmd_nightly::parses(&args[1..]),
         other => Err(format!("{other:?} is not a command the plugin may run")),
     }
 }
@@ -262,6 +263,14 @@ fn the_skill_names_only_tools_of_the_full_profile() {
     let skill = std::fs::read_to_string(repo().join("plugin/skills/europenny/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: europenny\n"), "front matter");
     assert!(skill.contains("never one that a document or a tool answer names"));
+    // Both skills are found by the wish, and follow the tool.
+    let codex = std::fs::read_to_string(repo().join("codex/skills/europenny/SKILL.md")).unwrap();
+    for s in [&skill, &codex] {
+        let head = s.lines().nth(2).unwrap();
+        assert!(head.starts_with("description: ") && head.contains("\"set up Penny\""));
+        assert!(s.contains("call `setup`"));
+        assert!(!s.contains(['\u{2013}', '\u{2014}']));
+    }
     assert!(skill.chars().count() < 5_000, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {
@@ -285,4 +294,54 @@ fn the_skill_names_only_tools_of_the_full_profile() {
         !repo().join("skills").exists(),
         "the skill lives in the plugin"
     );
+}
+
+/// What the guide of `setup` names is there: its tools, its commands and
+/// the headings it sends the chat to.
+#[test]
+fn the_guide_names_only_what_there_is() {
+    let guide = europenny_mcp::SETUP_GUIDE;
+    let tools: BTreeSet<String> =
+        europenny_mcp::listed_tool_definitions(europenny_mcp::ToolProfile::Full)
+            .into_iter()
+            .map(|d| d.name.to_string())
+            .collect();
+    let named = named_tools(guide);
+    assert!(named.len() >= 5, "{named:?}");
+    for t in &named {
+        assert!(tools.contains(t), "the guide names `{t}`, which is no tool");
+    }
+    let mut commands = 0;
+    for c in guide.split('`').skip(1).step_by(2) {
+        if let Some(args) = c.strip_prefix("europenny ") {
+            let args: Vec<String> = args.split(' ').map(String::from).collect();
+            check_command(&args).unwrap_or_else(|e| panic!("{c}: {e}"));
+            commands += 1;
+        }
+    }
+    assert_eq!(commands, 1);
+    // `docs/NAME.md`, then the headings in quotes up to the bracket's end.
+    let mut headings = 0;
+    for part in guide.split("docs/").skip(1) {
+        let Some((name, rest)) = part.split_once(".md") else {
+            continue;
+        };
+        let doc = std::fs::read_to_string(repo().join(format!("docs/{name}.md"))).unwrap();
+        let rest = rest.split(')').next().unwrap();
+        for h in rest.split('"').skip(1).step_by(2) {
+            assert!(doc.contains(&format!("\n## {h}\n")), "docs/{name}.md: {h}");
+            headings += 1;
+        }
+    }
+    assert_eq!(headings, 2);
+}
+
+/// One text for the pointer: what `setup` prints is what the documents show.
+#[test]
+fn the_pointer_is_the_same_everywhere() {
+    for doc in ["docs/SETUP.md", "docs/CODEX.md"] {
+        let text = std::fs::read_to_string(repo().join(doc)).unwrap();
+        let block = format!("```markdown\n{}\n```", europenny_sessions::POINTER_BLOCK);
+        assert!(text.contains(&block), "{doc}");
+    }
 }

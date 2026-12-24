@@ -576,6 +576,36 @@ fn the_first_start_ever_tells_the_person() {
     );
     let out = run(&["session", "mark", "--data", d], start.as_bytes(), None);
     assert!(out.stdout.starts_with(b"europenny: this chat is session"));
+    // Offered once: the next chat still knows the wish, and offers nothing.
+    let told = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        told.contains(europenny_mcp::NOTHING_RECORDED_QUIET),
+        "{told}"
+    );
+}
+
+/// A chat that goes on after a compaction, or is taken up again, does not
+/// offer to set Penny up, and does not use the offer up.
+#[test]
+fn a_chat_that_goes_on_makes_no_offer() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    let told = |source: &str| {
+        let mut start: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
+        start["hook_event_name"] = serde_json::json!("SessionStart");
+        start["source"] = serde_json::json!(source);
+        let o = run(
+            &["session", "mark", "--data", d],
+            start.to_string().as_bytes(),
+            None,
+        );
+        String::from_utf8_lossy(&o.stdout).into_owned()
+    };
+    for source in ["compact", "resume"] {
+        assert!(told(source).contains(europenny_mcp::NOTHING_RECORDED_QUIET));
+    }
+    assert!(told("startup").contains(europenny_mcp::NOTHING_RECORDED));
+    assert!(told("startup").contains(europenny_mcp::NOTHING_RECORDED_QUIET));
 }
 
 /// A reading run files nothing from outside the inbox: the variable is
@@ -826,7 +856,7 @@ fn the_start_hook_prints_the_brief_the_sweep_stored() {
     assert!(!stored.facts.areas.iter().any(|a| a.starts_with('_')));
     // Made from the facts at a time the test chooses (`now` is the real
     // clock in mark): fresh, so no "as of" line.
-    let brief = europenny_mcp::stored_brief_text(&stored, &stored.built, None);
+    let brief = europenny_mcp::stored_brief_text(&stored, &stored.built, None, None);
     assert!(brief.starts_with("europenny holds: "), "{brief}");
     // A store that would fail to open: the hook does not open it, so the
     // brief does not say the record could not be read in full.

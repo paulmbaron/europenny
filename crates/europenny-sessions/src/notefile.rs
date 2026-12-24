@@ -10,6 +10,7 @@
 //! value. The area logs are generated from all blocks, newest first, and
 //! only read by people and sessions, never parsed back.
 
+use crate::strand::{DueIs, due_word};
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
@@ -77,7 +78,7 @@ pub struct NoteResolution {
 }
 
 /// What the session did in one area.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NoteLog {
     pub area: String,
@@ -86,6 +87,42 @@ pub struct NoteLog {
     pub open: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<String>,
+    /// The strand of the project the line belongs to ([`crate::strand`]).
+    /// A version before 0.1.3 knows neither this nor the fields below and
+    /// says that the file was written by a newer one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strand: Option<String>,
+    /// Whose turn it is; here and in `due` and `to` an empty value clears.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waits_for: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    /// Whether that day binds, and the filed paper that states it.
+    #[serde(default, skip_serializing_if = "DueIs::is_unsaid")]
+    pub due_is: DueIs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<String>,
+    /// True ends the strand; false says that its end was wrong.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
+    /// What unattended runs had noted as open before this message was typed
+    /// is settled.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub hint_settled: bool,
+    /// The person's words that ended it, or that the day rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote: Option<String>,
+    /// The typed message a strand's line rests on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub position: Option<usize>,
+    /// Written by the tool on a strand's line: the time of that message.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at: Option<String>,
+    /// Written by the tool on a strand's line: an unattended run noted it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unattended: bool,
 }
 
 const HEADER: [&str; 13] = [
@@ -117,7 +154,24 @@ const RESOLUTION: [&str; 12] = [
     "unit",
     "proposal_reason",
 ];
-const LOG: [&str; 4] = ["area", "done", "open", "files"];
+const LOG: [&str; 16] = [
+    "area",
+    "done",
+    "open",
+    "files",
+    "strand",
+    "waits_for",
+    "due",
+    "due_is",
+    "source",
+    "to",
+    "ended",
+    "hint_settled",
+    "quote",
+    "position",
+    "at",
+    "unattended",
+];
 
 fn fields(s: &mut String, v: &impl Serialize, order: &[&str]) {
     let v = serde_json::to_value(v).unwrap_or_default();
@@ -357,9 +411,38 @@ pub fn render_area_log(area: &str, notes: &[SessionNote], unreadable: usize) -> 
             }
         );
         for l in n.log.iter().filter(|l| l.area == area) {
-            let _ = writeln!(s, "- done: {}", europenny_facts::one_line(&l.done));
+            let strand = l
+                .strand
+                .as_ref()
+                .map_or(String::new(), |x| match l.unattended {
+                    true => format!(" ({x}, unattended run)"),
+                    false => format!(" ({x})"),
+                });
+            let _ = writeln!(s, "- done{strand}: {}", europenny_facts::one_line(&l.done));
             if let Some(o) = &l.open {
-                let _ = writeln!(s, "- open: {}", europenny_facts::one_line(o));
+                let _ = writeln!(s, "- open{strand}: {}", europenny_facts::one_line(o));
+            }
+            for (what, v) in [
+                ("waits for", &l.waits_for),
+                (due_word(l.due_is), &l.due),
+                ("the day is on", &l.source),
+                ("for", &l.to),
+                (
+                    if l.ended == Some(true) {
+                        "ended by the person's words"
+                    } else {
+                        "the day by the person's words"
+                    },
+                    &l.quote,
+                ),
+            ] {
+                if let Some(v) = v {
+                    let v = if v.is_empty() { "(cleared)" } else { v };
+                    let _ = writeln!(s, "- {what}{strand}: {}", europenny_facts::one_line(v));
+                }
+            }
+            if l.hint_settled {
+                let _ = writeln!(s, "- hint settled{strand}");
             }
             if !l.files.is_empty() {
                 let _ = writeln!(
@@ -423,6 +506,7 @@ pub(crate) mod tests {
                 done: "Read the lease.".into(),
                 open: Some("Ask about the deposit.".into()),
                 files: vec!["wohnen/notes.md".into()],
+                ..NoteLog::default()
             }],
         }
     }
@@ -433,6 +517,18 @@ pub(crate) mod tests {
         let text = n.render();
         assert_eq!(SessionNote::parse(&text).unwrap(), n);
         assert_eq!(n.areas(), ["wohnen"]);
+        // Without a strand the block is what 0.1.1 writes and reads; with
+        // one it holds only fields that version does not know, so it says
+        // "newer" and leaves the file alone.
+        let log = text.split("## log wohnen\n").nth(1).unwrap();
+        assert_eq!(log.lines().count(), 4, "{log}");
+        let mut s = n.clone();
+        s.log[0].strand = Some("deposit".into());
+        s.log[0].waits_for = Some(String::new());
+        s.log[0].at = Some("2026-12-10T10:00:00.000Z".into());
+        let with = s.render();
+        assert_eq!(SessionNote::parse(&with).unwrap(), s);
+        assert!(with.starts_with(&text), "{with}");
         for (bad, why) in [
             (text.replace("- done: ", "done: "), "not a `- key"),
             (text.replace("## log", "## other"), "unknown block"),

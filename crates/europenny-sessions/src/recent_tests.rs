@@ -1219,7 +1219,7 @@ fn a_digest_leaves_the_subagents_to_the_sweep() {
     let cwd = w.path("work");
     w.chat("a", &[typed("Plan it.", "2026-12-20T08:00:00Z", &cwd)]);
     sweep(&w.data(), NOW, false).unwrap();
-    assert!(w.raw("a").contains("\"work\":2"));
+    assert!(w.raw("a").contains("\"work\":3"));
     w.more("a", &typed("Make it.", "2026-12-20T09:00:00Z", &cwd));
     let sub = w.tmp.path().join("client/projects/p/a/subagents");
     std::fs::create_dir_all(&sub).unwrap();

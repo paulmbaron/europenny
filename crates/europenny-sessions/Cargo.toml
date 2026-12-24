@@ -9,11 +9,13 @@ description.workspace = true
 publish.workspace = true
 
 # `ruzstd` (MIT, no dependency of its own as used here) unpacks the transcripts
-# Codex compresses; every other crate is already in the workspace.
+# Codex compresses; `memchr` (in the workspace through other crates) finds a mark
+# in the part of a transcript that was added; every other crate is already in the workspace.
 [dependencies]
 europenny-facts = { path = "../europenny-facts" }
 europenny-intake = { path = "../europenny-intake" }
 chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+memchr = "2"
 ruzstd = { version = "0.9.1", default-features = false, features = ["std"] }
 rust_decimal = "1.43"
 sha2 = "0.11"

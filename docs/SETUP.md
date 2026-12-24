@@ -12,13 +12,13 @@ An assistant that installs europenny for someone tells them this first and asks 
 **1. The program.** One line. macOS and Linux, in a terminal:
 
 ```
-curl -fsSL https://raw.githubusercontent.com/pmb0ss/europenny/main/install.sh | sh
+curl -fsSL https://raw.githubusercontent.com/paulmbaron/europenny/main/install.sh | sh
 ```
 
 Windows, in PowerShell:
 
 ```
-irm https://raw.githubusercontent.com/pmb0ss/europenny/main/install.ps1 | iex
+irm https://raw.githubusercontent.com/paulmbaron/europenny/main/install.ps1 | iex
 ```
 
 macOS and Linux: if the script prints an `export PATH=...` line, add it to your shell profile (`~/.zshrc`, `~/.bashrc` or `~/.profile`); without it neither you nor Claude Code finds the program.
@@ -26,22 +26,30 @@ macOS and Linux: if the script prints an `export PATH=...` line, add it to your 
 **2. The plugin, with the folder for your papers.** One line in a new terminal; `papers` in your home folder is only an example:
 
 ```
-claude plugin install europenny --marketplace pmb0ss/europenny --config data_dir="$HOME/papers"
+claude plugin install europenny --marketplace paulmbaron/europenny --config data_dir="$HOME/papers"
 ```
 
-**3. A pointer in your instructions.** Claude Code reads `~/.claude/CLAUDE.md` at the start of every chat. The plugin works without a word there, but instructions of yours that send chats to other notes would win over it. Ask a chat to add this block, or paste it yourself:
+**3. Open a new chat and say "set up Penny".** The assistant asks europenny how far things are and takes you through the rest, one step at a time. It can have the chats from before the install read, add the pointer described next, and have europenny catch up in the background. It asks before each of these, and you can stop at any point and say the same again later. Or just start a chat and talk as usual, or drop a paper in.
+
+## What the guided start covers
+
+**The pointer in your instructions.** Claude Code reads `~/.claude/CLAUDE.md` at the start of every chat. The plugin works without a word there, but instructions of yours that send chats to other notes would win over it. Ask a chat to add this block, or paste it yourself:
 
 ```markdown
 <!-- europenny -->
-My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
 <!-- /europenny -->
 ```
 
-An assistant that sets europenny up shows the block and adds it only on a yes, at the end of the file, once: a block between these two marks is replaced, not repeated. It also names the lines already there that send chats to older notes for the same things, and changes none of them unasked. europenny itself never touches this file.
+An assistant that sets europenny up shows the block and adds it only on a yes, at the end of the file, once: a block between these two marks is replaced, not repeated. It also names the lines already there that send chats to older notes for the same things, and changes none of them unasked. europenny itself never touches this file. It only looks whether the two marks are in it, when you ask how far the set-up is.
 
-Then just start a chat and drop a paper in.
+**Your earlier chats.** Until you say so, nothing from before the install is read. Say how many days back you want, up to 365, and europenny reads the chats of that time too and copies what you typed in them, like in any other chat. "Reading the chats from before the install" below has the details.
 
-If you prefer, paste `https://github.com/pmb0ss/europenny` into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
+**Catching up in the background.** A chat that noted nothing waits until somebody reads it. With `europenny nightly --data <folder> --at-start` that happens in the background: when a chat starts and others wait, at most every two days, your own assistant is started once more without a window and brings the record up to date. europenny itself calls no model and has no network access; it starts a script that lies in your own settings folder on this computer, never one from the data folder. The run uses your Claude plan or your API key, at most 3 US dollars each unless you set another limit. It is switched on for you on this computer only, `--at-start-off` ends it, and a computer that is on at night can use its scheduler instead ([UNATTENDED.md](UNATTENDED.md)).
+
+**How far it is.** `europenny setup --data <folder>` prints the status the assistant sees, and changes nothing.
+
+If you prefer, paste `https://github.com/paulmbaron/europenny` into a Claude Code chat and ask it to install europenny with `docs/SETUP.md`.
 
 ## More about the two lines
 
@@ -50,15 +58,15 @@ If you prefer, paste `https://github.com/pmb0ss/europenny` into a Claude Code ch
 There are ready-made programs for Linux and macOS on x86_64, macOS on Apple silicon and Windows. On another system, before the first release, or to build it yourself (Rust 1.89 or newer and a C compiler):
 
 ```
-cargo install --locked --git https://github.com/pmb0ss/europenny europenny-cli
+cargo install --locked --git https://github.com/paulmbaron/europenny europenny-cli
 ```
 
-You can also take the archive from the [releases page](https://github.com/pmb0ss/europenny/releases) in a browser. The program is not signed, so Windows or macOS may then warn and refuse to start it. Compare the archive with `SHA256SUMS` first; if it matches, on Windows choose "More info" and "Run anyway" (or tick "Unblock" in the file's properties), on macOS run `xattr -d com.apple.quarantine <path to europenny>`. The two scripts above normally cause no such warning.
+You can also take the archive from the [releases page](https://github.com/paulmbaron/europenny/releases) in a browser. The program is not signed, so Windows or macOS may then warn and refuse to start it. Compare the archive with `SHA256SUMS` first; if it matches, on Windows choose "More info" and "Run anyway" (or tick "Unblock" in the file's properties), on macOS run `xattr -d com.apple.quarantine <path to europenny>`. The two scripts above normally cause no such warning.
 
 **The plugin.** The one line needs Claude Code 2.1.292 or later. With an older one, take two steps and then name the folder in a chat:
 
 ```
-claude plugin marketplace add pmb0ss/europenny
+claude plugin marketplace add paulmbaron/europenny
 claude plugin install europenny@europenny
 ```
 
@@ -76,7 +84,7 @@ claude plugin marketplace update europenny
 claude plugin update europenny@europenny
 ```
 
-Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote. It says so, and changes nothing. If the version is still the old one after the install line, the new program is not ready for download yet: nothing is broken, try again later. Your folder, your settings and your records stay as they are.
+Then restart the chats that are open: they still work with the older version, and it may refuse files the newer one wrote (after 0.1.3 an older chat no longer notes anything once open work is on record). It says so, and changes nothing. If the version is still the old one after the install line, the new program is not ready for download yet: nothing is broken, try again later. Your folder, your settings and your records stay as they are.
 
 **To hear of a new version,** turn on automatic updates for the plugin once: type `/plugin` in a chat, choose Marketplaces, then europenny, and turn auto-update on. Claude Code then fetches a new plugin by itself, and the next chat tells you that a new europenny is available, and once more after two weeks if you have not updated. europenny itself never looks on the internet, and it updates the program only when you say so.
 
@@ -96,7 +104,7 @@ archive = false
 - **The chat archive fills.** A quiet background sweep at each start and at each end folds the registrations into the queue, finds chats no hook reported and keeps the copy described above; the end sweep leaves the next chat a brief that is up to date.
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped, and when it is learned again it gets its first time back where that is known. The moment each chat is read from is fixed on its queue entry when it is registered, so losing or rebuilding this file never shows a chat more or less of itself.
-- **Past chats are not read.** From a learned folder europenny takes what was typed from the moment it learned it on: neither the chats from before the install nor, in an older chat resumed later, the messages typed before the install are read, archived or searchable; what the assistant wrote before it is not kept either, also not as the question a later "Yes." answers. Such a chat's digest says how many earlier messages it leaves out. An archive file written by a europenny version from before this rule may still hold such earlier messages on disk: they are hidden whenever europenny reads it, and `europenny session forget <session id>` (try `--dry-run` first) removes that chat's archive file. A decision such a version recorded may hold the assistant's earlier words the same way: no view shows them, and `europenny session context --data <folder>` lists those records by id (`--remove` deletes the words from them).
+- **Past chats are not read until you say so.** From a learned folder europenny takes what was typed from the moment it learned it on: neither the chats from before the install nor, in an older chat resumed later, the messages typed before the install are read, archived or searchable; what the assistant wrote before it is not kept either, also not as the question a later "Yes." answers. Such a chat's digest says how many earlier messages it leaves out. An archive file written by a europenny version from before this rule may still hold such earlier messages on disk: they are hidden whenever europenny reads it, and `europenny session forget <session id>` (try `--dry-run` first) removes that chat's archive file. A decision such a version recorded may hold the assistant's earlier words the same way: no view shows them, and `europenny session context --data <folder>` lists those records by id (`--remove` deletes the words from them).
 - **Codex is found.** The sweep also looks for Codex's folder, remembers it with the time in `_europenny/sessions/clients.json`, and reads its chats from then on ([CODEX.md](CODEX.md)).
 - **The MCP server** gives each chat the tools; the skill says when to use them.
 
@@ -114,7 +122,15 @@ sheets = "sheets"
 Change a name only together with the folders on disk, and restart the open chats.
 
 ## Reading the chats from before the install
-Name the transcripts folder in `_europenny/europenny.toml`. A folder named there is read whole, past chats included, and learning stops: name every folder you want read.
+Say in a chat how far back you want it, for example "read my chats of the last 30 days". The assistant calls `setup` with `past_days`; in a terminal it is:
+
+```
+europenny setup --data <folder> --past-days 30
+```
+
+This moves back the time from which chats are read, in Claude Code and in Codex, and never forward: a smaller number later takes nothing away. A chat that was already noted stays as it is, and a client you leave out stays out. Then europenny looks for the chats and says how many wait. It reads about 32 MB per sweep, so with many chats the rest follows when the next chats start. An assistant, or a run in the background, then notes what matters in them.
+
+To have everything read, however old, name the transcripts folder in `_europenny/europenny.toml`. A folder named there is read whole, past chats included, and learning stops: name every folder you want read.
 
 ```toml
 [sessions]
@@ -135,7 +151,7 @@ claude plugin marketplace remove europenny
 
 On the route without the plugin, remove the europenny entries from the hooks in `~/.claude/settings.json` and run `claude mcp remove --scope user europenny`.
 
-Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
+Take the block between the two `europenny` marks out of `~/.claude/CLAUDE.md` if you added it. If europenny catches up in the background, end that with `europenny nightly --data <folder> --at-start-off`; the small folder it was kept in ([UNATTENDED.md](UNATTENDED.md) says where) can go too. Then delete the binary. The data folder stays as it is: plain files that are yours and readable without the tool. The copies of what you typed stay in `_europenny/sessions/raw/` until you delete them; `europenny session forget <session> --data <folder>` deletes the copy of one chat (with `--dry-run` it only says what it would remove).
 
 ## Without the plugin
 Register the server for every project:

@@ -1,0 +1,10 @@
+session = "eval-minutes"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "meeting-notes"
+text = "Meeting notes: decisions first, then open points with name and date, never who said what."
+quote = "Meeting notes start with the decisions, then the open points with a name and a date, and never who said what."
+position = 2

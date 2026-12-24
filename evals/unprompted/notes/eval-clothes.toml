@@ -1,0 +1,10 @@
+session = "eval-clothes"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "fact"
+topic = "height-trouser-size"
+text = "Height 1.94 m, trousers size 36/36, slim cuts do not fit."
+quote = "I am 1.94 m tall and wear trousers in 36/36. Slim cuts never fit me."
+position = 2

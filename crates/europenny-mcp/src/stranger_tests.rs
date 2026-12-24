@@ -196,7 +196,13 @@ fn a_strangers_first_two_chats() {
         ("inbox", "sheets")
     );
     assert_eq!(brief(&s), crate::NOTHING_RECORDED);
-    assert!(call(&s, "overview", json!({})).contains("nothing is on file yet"));
+    let empty = call(&s, "overview", json!({}));
+    assert!(empty.contains("nothing is on file yet"));
+    // The guided start first, then what a person can begin with.
+    let at = |w: &str| empty.find(w).unwrap_or_else(|| panic!("{w}: {empty}"));
+    assert!(at("(setup)") < at("a project or a decision, at work or at home"));
+    assert!(at("(session_guide)") < at("(intake_guide)"));
+    assert!(at("(intake_guide)") < at("(statement_guide)"));
 
     // A paper from Downloads: checked, filed, still in Downloads.
     let paper = tmp.path().join("Downloads").join("Contract (1).pdf");

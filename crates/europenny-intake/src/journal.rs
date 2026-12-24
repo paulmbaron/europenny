@@ -361,6 +361,20 @@ impl JournalLock {
         })
     }
 
+    /// [`JournalLock::acquire`] without waiting: [`IntakeError::Busy`] at
+    /// once while another write runs.
+    pub fn try_acquire(data_dir: &Path) -> Result<JournalLock, IntakeError> {
+        if !data_dir.is_dir() {
+            return Err(IntakeError::DataNotFound(data_dir.to_path_buf()));
+        }
+        let lock = WriteLock::acquire_within(data_dir, None, std::time::Duration::ZERO)
+            .map_err(IntakeError::from_lock)?;
+        Ok(JournalLock {
+            lock,
+            data_dir: data_dir.to_path_buf(),
+        })
+    }
+
     /// The write lock of a folder that is no data folder: a bank store that
     /// lies elsewhere. Nothing is logged there.
     pub fn beside_store(dir: &Path) -> Result<JournalLock, IntakeError> {

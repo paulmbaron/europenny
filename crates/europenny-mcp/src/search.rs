@@ -723,6 +723,59 @@ pub(crate) fn decision_hit(r: &europenny_sessions::Record) -> DecisionHit {
     }
 }
 
+/// A line of a session log that matches.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct LogHit {
+    /// The area: a role, `projects/<slug>` or `general`.
+    pub area: String,
+    pub date: String,
+    pub session: String,
+    pub done: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+    /// The strand it belongs to, and how that stands now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strand_state: Option<String>,
+}
+
+impl LogHit {
+    /// `log [area / strand], date, the session's words: done: ...; open: ...
+    /// (session s) [strand ended <day>]`, each part around the words asked
+    /// for.
+    pub(crate) fn render_line(&self, words: &[String]) -> String {
+        let open = self.open.as_deref();
+        format!(
+            "log [{}{}], {}, the session's words: done: {}{} (session {}){}",
+            one_line(&self.area),
+            self.strand
+                .as_ref()
+                .map_or(String::new(), |s| format!(" / {}", one_line(s))),
+            self.date,
+            around(&self.done, words),
+            open.map_or(String::new(), |o| format!("; open: {}", around(o, words))),
+            one_line(&self.session),
+            self.strand_state
+                .as_ref()
+                .map_or(String::new(), |s| format!(" [strand {s}]"))
+        )
+    }
+}
+
+/// A log line as a search shows it.
+pub(crate) fn log_hit(l: &europenny_sessions::LogLine) -> LogHit {
+    LogHit {
+        area: l.area.clone(),
+        date: l.at.get(..10).unwrap_or(&l.at).to_string(),
+        session: l.session.clone(),
+        done: l.done.clone(),
+        open: l.open.clone(),
+        strand: l.strand.clone(),
+        strand_state: l.strand_state.clone(),
+    }
+}
+
 /// The words of `text` from a little before the first word that holds a
 /// query word, shortened.
 pub(crate) fn around(text: &str, query: &[String]) -> String {

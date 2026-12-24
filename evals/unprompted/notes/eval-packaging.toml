@@ -1,0 +1,10 @@
+session = "eval-packaging"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "packaging-supplier"
+text = "Falkenpack is ruled out for the packaging: minimum 5,000 pieces, needed are 300."
+quote = "No, Falkenpack is out for the packaging, because they only deliver from 5,000 pieces and we need 300."
+position = 2

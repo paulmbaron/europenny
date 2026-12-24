@@ -164,7 +164,7 @@ fn stdio_session_round_trips() {
     assert_eq!(result["serverInfo"]["name"], "europenny");
     assert!(result["capabilities"]["tools"].is_object(), "{init}");
     let instructions = result["instructions"].as_str().expect("instructions");
-    assert!(instructions.contains("document (read from the paper) beats user"));
+    assert!(instructions.contains("document beats user (the person said it)"));
     s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
 
     let pong = s.request(2, "ping", json!({}));
@@ -173,9 +173,9 @@ fn stdio_session_round_trips() {
     let list = s.request(3, "tools/list", json!({}));
     let tools = list["result"]["tools"].as_array().expect("tools");
     let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-    // The 36 of sessions, projects and answers and the 6 bank tools
+    // The 37 of setup, sessions, projects and answers and the 6 bank tools
     // offered; 5 are held back.
-    assert_eq!(names.len(), 42, "{names:?}");
+    assert_eq!(names.len(), 43, "{names:?}");
     assert!(!names.contains(&"bookings_write"));
     for want in [
         "overview",
@@ -719,4 +719,266 @@ fn a_client_without_hooks_is_swept_and_briefed_by_the_server() {
     let (w, _) = s.call(4, "recent_work", json!({"query": "advert"}));
     assert!(w.contains("Codex chat 0199"), "{w}");
     end(s);
+}
+
+/// Two assistants open at once on one folder. What the person decides in
+/// the Codex chat is noted by it in the same turn and found through the
+/// other server; what they only type is shown by the first lookup there.
+#[test]
+fn what_is_typed_in_codex_is_found_through_another_running_server() {
+    use std::io::Write as _;
+    const ID: &str = "0199a1b2-0000-7000-8000-00000000000a";
+    const TURN: &str = "0199a1b2-0000-7000-8000-0000000000f1";
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("papers");
+    let db = tmp.path().join("none.db");
+    let codex = tmp.path().join("codex");
+    let day = codex.join("sessions/2026/12/20");
+    std::fs::create_dir_all(&day).unwrap();
+    let hello = |s: &mut Session, name: &str| {
+        let r = s.request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": "0"}}),
+        );
+        s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        r["result"]["instructions"].as_str().unwrap().to_string()
+    };
+    let wait = |what: &str, done: &mut dyn FnMut() -> bool| {
+        let start = std::time::Instant::now();
+        while !done() {
+            assert!(start.elapsed() < TIMEOUT, "{what}");
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        start.elapsed()
+    };
+    let mut first = Session::start_beside(&data, &db, &[], "", &codex);
+    hello(&mut first, "codex-mcp-client");
+    let found = data.join("_europenny/sessions/clients.json");
+    wait("Codex is found", &mut || found.exists());
+    let mut other = Session::start_beside(&data, &db, &[], "", &codex);
+    hello(&mut other, "claude-code");
+    let mut third = Session::start_beside(&data, &db, &[], "", &codex);
+    hello(&mut third, "claude-code");
+
+    let at = || {
+        let t = chrono::Utc::now() + chrono::Duration::seconds(2);
+        t.format("%Y-%m-%dT%H:%M:%S%.3fZ").to_string()
+    };
+    let line = |kind: &str, payload: Value| {
+        json!({"timestamp": at(), "type": kind, "payload": payload}).to_string() + "\n"
+    };
+    let typed = |words: &str| {
+        line(
+            "event_msg",
+            json!({"type": "item_completed", "thread_id": ID, "turn_id": TURN,
+                "item": {"type": "UserMessage", "id": "u", "content": [{"type": "text", "text": words}]}}),
+        )
+    };
+    let file = day.join(format!("rollout-2026-12-20T09-00-00-{ID}.jsonl"));
+    let head = line(
+        "session_meta",
+        json!({"id": ID, "cwd": "/w/boat", "source": "cli"}),
+    );
+    std::fs::write(&file, head + &typed("We sell the boat in May.")).unwrap();
+
+    // As Codex sends a call: the thread and the turn beside the arguments.
+    let ask = |s: &mut Session, id: u64, tool: &str, args: Value, thread: Option<&str>| {
+        let mut params = json!({"name": tool, "arguments": args});
+        if let Some(t) = thread {
+            params["_meta"] =
+                json!({"threadId": t, "x-codex-turn-metadata": {"turn_id": TURN, "thread_id": t}});
+        }
+        let v = s.request(id, "tools/call", params);
+        let r = &v["result"];
+        let text = r["content"][0]["text"].as_str().unwrap().to_string();
+        (text, r["isError"] == json!(true))
+    };
+    let current = json!({"session": "current", "format": "json"});
+    // Without a thread, and from a thread that has no transcript: refused.
+    let (t, err) = ask(&mut first, 2, "session_digest", current.clone(), None);
+    assert!(err && t.contains("did not say which chat"), "{t}");
+    let stray = "0199a1b2-0000-7000-8000-00000000000b";
+    let (t, err) = ask(
+        &mut first,
+        3,
+        "session_digest",
+        current.clone(),
+        Some(stray),
+    );
+    assert!(err && t.contains("no transcript of this chat"), "{t}");
+    let (t, err) = ask(&mut first, 4, "session_digest", current, Some(ID));
+    assert!(!err, "{t}");
+    let d: Value = serde_json::from_str(&t).unwrap();
+    assert_eq!(d["session"], json!(ID));
+    let note = |quote: &str| {
+        json!({"session": "current", "stamp": d["stamp"], "resolutions": [{
+            "area": "general", "kind": "decision", "topic": "boat-sale",
+            "text": "The person sells the boat in May.", "quote": quote, "position": 1}]})
+    };
+    let (t, err) = ask(
+        &mut first,
+        5,
+        "session_note",
+        note("We keep the boat."),
+        Some(ID),
+    );
+    assert!(err, "words nobody typed: {t}");
+    let (t, err) = ask(
+        &mut first,
+        6,
+        "session_note",
+        note("We sell the boat in May."),
+        Some(ID),
+    );
+    assert!(!err, "{t}");
+    // The other server has it with its next answer.
+    let (t, err) = other.call(2, "decisions", json!({"area": "general"}));
+    assert!(!err && t.contains("We sell the boat in May."), "{t}");
+
+    // Typed only: no tool is called in that chat, and no chat starts.
+    let mut f = std::fs::File::options().append(true).open(&file).unwrap();
+    f.write_all(typed("Not under 4000 for the trailer.").as_bytes())
+        .unwrap();
+    drop(f);
+    let (t, _) = third.call(2, "search", json!({"query": "trailer"}));
+    assert!(t.contains("Not under 4000 for the trailer."), "{t}");
+    for mut s in [first, other, third] {
+        drop(s.stdin.take());
+        let _ = s.child.wait();
+    }
+}
+
+/// Run by hand for the numbers in docs/SESSIONS.md (Windows):
+/// `cargo test --release -p europenny-cli --test mcp_stdio lookup_costs -- --ignored --nocapture`.
+#[test]
+#[ignore = "a measurement"]
+fn lookup_costs() {
+    use std::io::Write as _;
+    use std::time::Instant;
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("papers");
+    let db = tmp.path().join("none.db");
+    let codex = tmp.path().join("codex");
+    std::fs::create_dir_all(codex.join("sessions")).unwrap();
+    let hello = |s: &mut Session, name: &str| {
+        s.request(
+            1,
+            "initialize",
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": name, "version": "0"}}),
+        );
+        s.send(&json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+    };
+    let mut first = Session::start_beside(&data, &db, &[], "", &codex);
+    hello(&mut first, "codex-mcp-client");
+    while !data.join("_europenny/sessions/clients.json").exists() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let id = |i: usize| format!("0199a1b2-0000-7000-8000-{i:012x}");
+    let at = (chrono::Utc::now() + chrono::Duration::seconds(2))
+        .format("%Y-%m-%dT%H:%M:%S%.3fZ")
+        .to_string();
+    let typed = |id: &str, words: &str| {
+        json!({"timestamp": at, "type": "event_msg", "payload": {"type": "item_completed",
+            "thread_id": id, "turn_id": "t", "item": {"type": "UserMessage", "id": "u",
+            "content": [{"type": "text", "text": words}]}}})
+        .to_string()
+            + "\n"
+    };
+    let file = |i: usize| {
+        let day = codex.join(format!("sessions/2026/12/{:02}", 1 + i % 20));
+        std::fs::create_dir_all(&day).unwrap();
+        day.join(format!("rollout-2026-12-20T09-00-00-{}.jsonl", id(i)))
+    };
+    // 20 chats typed since Codex was found, the others from before.
+    let old = std::time::SystemTime::now() - Duration::from_secs(40 * 86_400);
+    for i in 0..2_000 {
+        let head = json!({"timestamp": at, "type": "session_meta",
+            "payload": {"id": id(i), "cwd": "/w/boat", "source": "cli"}});
+        std::fs::write(
+            file(i),
+            format!("{head}\n{}", typed(&id(i), "We sell the boat in May.")),
+        )
+        .unwrap();
+        if i >= 20 {
+            let f = std::fs::File::options().write(true).open(file(i)).unwrap();
+            f.set_modified(old).unwrap();
+        }
+    }
+    let out = Command::new(europenny())
+        .env("EUROPENNY_SESSION_RUN", "")
+        .env("CODEX_HOME", &codex)
+        .args(["session", "sweep", "--data"])
+        .arg(&data)
+        .output()
+        .unwrap();
+    assert!(out.status.success());
+    let mut all = vec![first];
+    for _ in 1..6 {
+        let mut s = Session::start_beside(&data, &db, &[], "", &codex);
+        hello(&mut s, "claude-code");
+        all.push(s);
+    }
+    let search = |s: &mut Session, words: &str| {
+        let start = Instant::now();
+        let (t, _) = s.call(9, "search", json!({"query": words}));
+        (t, start.elapsed().as_millis())
+    };
+    // A look comes at most every 10 s: outside it, and with one.
+    let rest = || std::thread::sleep(Duration::from_millis(10_500));
+    for s in &mut all {
+        search(s, "boat");
+    }
+    let cpu = |all: &[Session]| -> f64 {
+        let ids: Vec<String> = all.iter().map(|s| s.child.id().to_string()).collect();
+        let ask = format!(
+            "(Get-Process -Id {} | ForEach-Object {{ $_.TotalProcessorTime.TotalMilliseconds }} | Measure-Object -Sum).Sum.ToString([cultureinfo]::InvariantCulture)",
+            ids.join(",")
+        );
+        let o = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &ask])
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&o.stdout).trim().parse().unwrap()
+    };
+    rest();
+    let before = cpu(&all);
+    std::thread::sleep(Duration::from_secs(60));
+    println!(
+        "six servers, 60 s idle: {:.0} ms of CPU",
+        cpu(&all) - before
+    );
+    for _ in 0..3 {
+        let with = search(&mut all[1], "boat").1;
+        println!(
+            "nothing new: {with} ms with a look, {} ms without",
+            search(&mut all[1], "boat").1
+        );
+        rest();
+    }
+    let say = |words: &str| {
+        let mut f = std::fs::File::options().append(true).open(file(7)).unwrap();
+        f.write_all(typed(&id(7), words).as_bytes()).unwrap();
+    };
+    for word in ["trailer", "anchor", "rudder"] {
+        say(&format!("Not under 4000 for the {word}."));
+        let (t, ms) = search(&mut all[2], word);
+        println!(
+            "one new message: {ms} ms, shown: {}",
+            t.contains("Not under")
+        );
+        rest();
+    }
+    let lock = europenny_intake::JournalLock::acquire(&data).unwrap();
+    say("Not under 4000 for the engine.");
+    let (t, ms) = search(&mut all[3], "engine");
+    println!("busy lock: {ms} ms, said: {}", t.contains("typed just now"));
+    drop(lock);
+    rest();
+    let (t, ms) = search(&mut all[3], "engine");
+    println!("after it: {ms} ms, shown: {}", t.contains("Not under"));
+    for mut s in all {
+        drop(s.stdin.take());
+        let _ = s.child.wait();
+    }
 }

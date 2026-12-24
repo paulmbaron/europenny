@@ -14,6 +14,14 @@ use crate::*;
 const FOUND: &str = "2026-12-20T09:00:00.000Z";
 const LATER: &str = "2026-12-20T12:00:00.000Z";
 
+/// Only these client folders are known.
+pub(crate) fn outside(homes: ClientHomes) -> Outside {
+    Outside {
+        homes,
+        ..Outside::default()
+    }
+}
+
 struct World {
     _tmp: tempfile::TempDir,
     data: PathBuf,
@@ -57,7 +65,7 @@ impl World {
 
     fn sweep(&self, now: &str) -> SweepReport {
         let homes = ClientHomes::none().with(Client::Codex, &self.codex);
-        sweep_with(&self.data, now, false, &homes, &mut || {}).unwrap()
+        sweep_with(&self.data, now, false, &outside(homes), &mut || {}).unwrap()
     }
 
     /// Pack a transcript as Codex does: the same time, the plain file gone.
@@ -138,7 +146,7 @@ fn a_codex_chat_is_found_archived_and_read_from_when_it_was_found() {
     set_time(&old, "2026-12-19T09:00:00Z");
     // A dry run says so and remembers nothing.
     let homes = ClientHomes::none().with(Client::Codex, &w.codex);
-    let dry = sweep_with(&w.data, FOUND, true, &homes, &mut || {}).unwrap();
+    let dry = sweep_with(&w.data, FOUND, true, &outside(homes), &mut || {}).unwrap();
     assert_eq!(dry.found, ["Codex"]);
     assert!(!w.data.join(CLIENTS_FILE).exists());
     let rep = w.sweep(FOUND);
@@ -465,7 +473,7 @@ fn settings_that_cannot_be_read_open_nothing() {
     ] {
         w.settings(bad);
         let homes = ClientHomes::none().with(Client::Codex, &w.codex);
-        let r = sweep_with(&w.data, LATER, false, &homes, &mut || {});
+        let r = sweep_with(&w.data, LATER, false, &outside(homes), &mut || {});
         assert!(r.is_err());
         assert!(w.digest(THREAD).is_err());
         assert!(archived_chats(&w.data).unwrap().messages().next().is_none());
@@ -686,7 +694,9 @@ fn a_chat_with_nothing_taken_back_is_archived_as_before() {
     let text = text
         .replace(&path, "\"T\"")
         .replace(&format!("\"buffer_peak\":{peak}"), "\"buffer_peak\":0");
-    // The bytes the archive held before it knew of turns taken back.
+    // The bytes the archive held before it knew of turns taken back, but for
+    // the version of what it keeps of a turn.
+    let text = text.replace("\"work\":3", "\"work\":2");
     let (n, hash) = crate::archive::fingerprint(text.as_bytes());
     assert_eq!((n, hash.as_str()), (1636, "cc18b1ee2fed9211f241"), "{text}");
 }

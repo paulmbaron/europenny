@@ -46,6 +46,10 @@ use crate::record::{
     current_topics, earlier_version, live_for, parse, record_id, render, settle, version_id,
     words_digest,
 };
+use crate::strand::{
+    DueIs, END_AND_OPEN, TakenBack, due_word, is_gone, left_out, line_time, opened_at,
+    strands_without, unattended_problem,
+};
 use crate::transcript::{
     QuoteCheck, SHORT_QUOTE_CHARS, TranscriptFormat, TypedMessage, parse_stamp,
 };
@@ -115,6 +119,38 @@ pub struct LogDraft {
     pub open: Option<String>,
     #[serde(default)]
     pub files: Vec<String>,
+    /// The strand of the project this line belongs to: a short name.
+    #[serde(default)]
+    pub strand: Option<String>,
+    /// Whose turn it is: `me` for the person, else a name. What a later line
+    /// leaves out stands; an empty value clears it. So for `due` and `to`.
+    #[serde(default)]
+    pub waits_for: Option<String>,
+    /// A day: a target unless `due_is` says that it binds, which rests on
+    /// `quote` or on `source`, a filed paper that states it as a deadline.
+    #[serde(default)]
+    pub due: Option<String>,
+    #[serde(default)]
+    pub due_is: DueIs,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// Who it is for.
+    #[serde(default)]
+    pub to: Option<String>,
+    /// The typed message the line rests on: the person's words, or those
+    /// that led to the work. It gives the line its time.
+    #[serde(default)]
+    pub position: Option<usize>,
+    /// True: the strand is over, by the person's words in `quote`. False:
+    /// its end was wrong, it stands as before.
+    #[serde(default)]
+    pub ended: Option<bool>,
+    /// The person was asked about what unattended runs had noted as open
+    /// when they typed this message: it is in this line if it holds.
+    #[serde(default)]
+    pub hint_settled: bool,
+    #[serde(default)]
+    pub quote: Option<String>,
 }
 
 /// What a session hands over for one session: the same fields over MCP
@@ -257,6 +293,9 @@ pub struct NoteOutcome {
     /// area, and a line for each topic it opened beside current ones.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub topics: Vec<String>,
+    /// How the strands the note wrote to stand now, one line each.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub strands: Vec<String>,
 }
 
 impl NoteOutcome {
@@ -299,7 +338,7 @@ impl NoteOutcome {
         for p in &self.created_projects {
             let _ = writeln!(s, "{}", tell_line(p));
         }
-        for l in &self.topics {
+        for l in self.topics.iter().chain(&self.strands) {
             let _ = writeln!(s, "{}", europenny_facts::one_line(l));
         }
         s
@@ -479,12 +518,30 @@ pub fn draft_problems(d: &NoteDraft) -> Vec<String> {
         for f in &l.files {
             p.extend(text_problem("a file", f, 256).map(|e| format!("{at}: {e}")));
         }
+        if let Some(q) = &l.quote {
+            p.extend(text_problem("quote", q, MAX_QUOTE_CHARS).map(|e| format!("{at}: {e}")));
+        }
+        p.extend(
+            crate::strand::line_problems(l)
+                .into_iter()
+                .map(|e| format!("{at}: {e}")),
+        );
     }
     let mut seen = BTreeSet::new();
     for l in &d.log {
-        if !seen.insert(l.area.clone()) {
+        if !seen.insert((&l.area, &l.strand, l.position)) {
+            // Said apart: the two lines are most often an end and new work.
+            if l.strand.is_some() {
+                p.push(format!(
+                    "log: the strand {} of {} has two lines on one message; give one: {}",
+                    europenny_facts::one_line(l.strand.as_deref().unwrap_or_default()),
+                    europenny_facts::one_line(&l.area),
+                    crate::strand::END_AND_OPEN
+                ));
+                continue;
+            }
             p.push(format!(
-                "log: the area {} appears twice; give one entry per area",
+                "log: the area {} appears twice; give one entry per area, and one per strand of a project and message",
                 europenny_facts::one_line(&l.area)
             ));
         }
@@ -617,6 +674,75 @@ pub(crate) fn read_notes(data: &Path) -> Result<(Vec<SessionNote>, usize), Sessi
         }
     }
     Ok((out, bad))
+}
+
+/// The messages the strand lines of `notes` rest on that were taken back
+/// since ([`crate::archive::taken_back`]).
+pub(crate) fn taken_back_in(data: &Path, notes: &[SessionNote]) -> TakenBack {
+    let with = |n: &&SessionNote| n.log.iter().any(|l| l.strand.is_some());
+    let sessions = notes.iter().filter(with).map(|n| n.session.as_str());
+    crate::archive::taken_back(data, &sessions.collect())
+}
+
+/// One log line of a session note: what a chat did in an area and what it
+/// left open. The session's words, never the person's.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LogLine {
+    pub area: String,
+    /// When it was said: the time of the chat.
+    pub at: String,
+    pub session: String,
+    pub done: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub open: Option<String>,
+    /// The strand of the project it belongs to, and how that stands now.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strand: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub strand_state: Option<String>,
+}
+
+/// Every log line of the notes that still speak, and how many note files
+/// could not be read.
+pub fn log_lines(data: &Path) -> Result<(Vec<LogLine>, usize), SessionError> {
+    let (notes, unreadable) = read_notes(data)?;
+    let gone = taken_back_in(data, &notes);
+    let all = strands_without(&notes, &gone);
+    let state = |n: &SessionNote, l: &NoteLog, at: &str| {
+        if l.strand.is_some() && is_gone(&gone, n, l) {
+            return Some("line not counted: its message was taken back".to_string());
+        }
+        let project = l.area.strip_prefix(PROJECT_AREA_PREFIX)?;
+        let s = all
+            .iter()
+            .find(|s| s.project == project && Some(&s.name) == l.strand.as_ref())?;
+        let day = crate::strand::day(&s.last);
+        let state = match (&s.ended_on, s.last == at) {
+            (Some(on), _) => format!("ended {on}"),
+            (None, true) => "open".to_string(),
+            (None, false) => format!("open, newest line {day}"),
+        };
+        Some(match l.unattended {
+            true => format!("{state}; line of an unattended run"),
+            false => state,
+        })
+    };
+    let lines = notes.iter().flat_map(|n| {
+        let state = &state;
+        n.log.iter().map(move |l| {
+            let at = crate::strand::said_at(n, l);
+            LogLine {
+                area: l.area.clone(),
+                at: at.to_string(),
+                session: n.session.clone(),
+                done: l.done.clone(),
+                open: l.open.clone(),
+                strand: l.strand.clone(),
+                strand_state: state(n, l, at),
+            }
+        })
+    });
+    Ok((lines.collect(), unreadable))
 }
 
 /// A note file as it is named to the person.
@@ -854,6 +980,45 @@ fn quote_problem(
                 ));
     }
     Ok(context)
+}
+
+/// `slug / strand`, or the slug alone.
+fn of_strand(slug: &str, x: &LogDraft) -> String {
+    x.strand
+        .as_ref()
+        .map_or(slug.to_string(), |n| format!("{slug} / {n}"))
+}
+
+/// The strand fields of a log line as words, for a line that goes where no
+/// strand can be. A pure decision.
+fn in_words(x: &LogDraft) -> String {
+    let mut out = String::new();
+    let kind = match x.due_is {
+        DueIs::Unsaid | DueIs::Proposed => "",
+        DueIs::Agreed => " (agreed)",
+        DueIs::Set => " (set)",
+    };
+    let quote = x.quote.as_ref().map(|q| format!("\"{}\"", q.trim()));
+    for (what, v, after) in [
+        (due_word(x.due_is), &x.due, kind),
+        ("for", &x.to, ""),
+        ("waits for", &x.waits_for, ""),
+        ("by the paper", &x.source, ""),
+        (
+            if x.ended == Some(true) {
+                "ended by the person:"
+            } else {
+                "the person:"
+            },
+            &quote,
+            "",
+        ),
+    ] {
+        if let Some(v) = v.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+            out.push_str(&format!("; {what} {v}{after}"));
+        }
+    }
+    out
 }
 
 /// The topic a resolution about a project that was not set up gets in the
@@ -1472,6 +1637,11 @@ pub fn note_session(
             "reread: true replaces the session's note and may mark records: only a run of the full profile sends it".into(),
         );
     }
+    if by == By::Unattended {
+        for (i, l) in d.log.iter().enumerate() {
+            problems.extend(unattended_problem(l).map(|e| format!("log {}: {e}", i + 1)));
+        }
+    }
     if !problems.is_empty() {
         problems.push(GUIDE_HINT.to_string());
         return Err(SessionError::Refused(problems));
@@ -1597,6 +1767,7 @@ pub fn note_session(
             not_created: Vec::new(),
             project_notes: Vec::new(),
             topics: Vec::new(),
+            strands: Vec::new(),
         });
     }
     // The range this note covers: after what earlier notes read, up to
@@ -1785,10 +1956,28 @@ pub fn note_session(
         .log
         .iter()
         .map(|x| match instead(&x.area) {
+            // No project, no strand: all it says goes on as words.
             Some((slug, area)) => LogDraft {
                 area,
-                done: format!("[{slug}] {}", x.done.trim()),
-                ..x.clone()
+                done: match &x.open {
+                    Some(_) => format!("[{}] {}", of_strand(&slug, x), x.done.trim()),
+                    None => format!("[{}] {}{}", of_strand(&slug, x), x.done.trim(), in_words(x)),
+                },
+                open: x
+                    .open
+                    .as_ref()
+                    .map(|o| format!("{}{}", o.trim(), in_words(x))),
+                files: x.files.clone(),
+                strand: None,
+                position: None,
+                waits_for: None,
+                due: None,
+                due_is: DueIs::Unsaid,
+                hint_settled: false,
+                source: None,
+                to: None,
+                ended: None,
+                quote: None,
             },
             None => x.clone(),
         })
@@ -2010,10 +2199,126 @@ pub fn note_session(
         problems.extend(joining_replaces(&all, &records));
     }
     problems.extend(stale);
+    // When each strand line was said, by its place in `logs`.
+    let mut times: BTreeMap<usize, String> = BTreeMap::new();
     for (i, l) in logs.iter().enumerate() {
         problems.extend(area_problem(&l.area).map(|e| format!("log {}: {e}", i + 1)));
+        // As it was sent: a line whose project is not set up is checked too.
+        // draft_problems asks for a position with every strand.
+        let l = d.log.get(i).unwrap_or(l);
+        let (Some(name), Some(pos)) = (&l.strand, l.position) else {
+            continue;
+        };
+        let at = format!("log {} ({name})", i + 1);
+        let m = t.message(pos).filter(|m| m.end <= bound);
+        match line_time(m, pos, after, by) {
+            Ok(time) => {
+                times.insert(i, time);
+            }
+            Err(e) => problems.push(format!("{at}: {e}")),
+        }
+        if let Some(q) = l.quote.as_ref().filter(|_| m.is_some()) {
+            problems.extend(statement_holds(m, client, pos, q).err().map(|e| {
+                if l.ended == Some(true) {
+                    format!("{at}: only the person's plain statement ends a strand: {e}. If it is in doubt, leave ended out and ask them whether it is done")
+                } else {
+                    format!("{at}: a day binds only by the person's plain statement: {e}. Without one it is a target: leave due_is and quote out")
+                }
+            }));
+            if let Some(w) = crate::strand::part_word(q).filter(|_| l.ended == Some(true)) {
+                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over: leave ended out and ask them whether it is done"));
+            }
+        }
     }
-    if already && adding.is_empty() {
+    // A day a filed paper states: found among its deadlines.
+    for (i, l) in d.log.iter().enumerate() {
+        if let (Some(src), Some(due)) = (&l.source, &l.due) {
+            let fb = base.get_or_insert_with(|| cfg.load_base().map_err(|e| e.to_string()));
+            let named = format!("{} | {}", src.trim(), due.trim());
+            if let Err(ps) = settles_value(cfg, fb.as_ref(), &[named]) {
+                problems.extend(
+                    ps.into_iter()
+                        .map(|e| format!("log {}: source: {e}", i + 1)),
+                );
+            }
+        }
+    }
+    // The area logs and the strands are made from every note: one that a
+    // newer version wrote stops this note before anything is written. Read
+    // under the lock, so two chats that write at once see each other.
+    let (mut notes, unreadable) = read_notes(&data)?;
+    // Without what this note replaces.
+    let mut gone = taken_back_in(&data, &notes);
+    // This chat as read now, which its archive may not know yet.
+    let back = t.messages.iter().filter(|m| m.taken_back);
+    gone.extend(back.filter_map(|m| Some((d.session.clone(), m.time.clone()?))));
+    let strands_were = strands_without(&notes, &gone);
+    if d.reread {
+        problems.extend(left_out(&notes, &d.session, &gone, &logs));
+    }
+    let others: Vec<&SessionNote> = notes
+        .iter()
+        .filter(|n| n.session != d.session || (!d.reread && resent_block != Some(*n)))
+        .collect();
+    let strands_before = strands_without(others.iter().copied(), &gone);
+    for (i, l) in logs.iter().enumerate() {
+        let Some(name) = &l.strand else { continue };
+        let at = format!("log {} ({name})", i + 1);
+        let same_time = times.get(&i).is_some_and(|t| {
+            let of = (l.area.as_str(), name.as_str());
+            opened_at(others.iter().copied(), &gone, of, t)
+        });
+        if l.ended == Some(true) && same_time {
+            problems.push(format!(
+                "{at}: what is open was stated at the same message; {END_AND_OPEN}"
+            ));
+        }
+    }
+    problems.extend(crate::strand::note_problems(&strands_before, &logs));
+    let log: Vec<NoteLog> = logs
+        .iter()
+        .enumerate()
+        .map(|(i, x)| NoteLog {
+            area: x.area.clone(),
+            done: europenny_facts::one_line(x.done.trim()),
+            open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
+            files: x
+                .files
+                .iter()
+                .map(|f| europenny_facts::one_line(f.trim()))
+                .collect(),
+            strand: x.strand.clone(),
+            waits_for: x.waits_for.as_deref().map(crate::strand::whose_turn),
+            due: x.due.as_ref().map(|v| v.trim().to_string()),
+            due_is: x.due_is,
+            source: x
+                .source
+                .as_ref()
+                .map(|v| europenny_facts::one_line(v.trim())),
+            to: x.to.as_ref().map(|v| europenny_facts::one_line(v.trim())),
+            ended: x.ended,
+            hint_settled: x.hint_settled,
+            quote: x
+                .quote
+                .as_ref()
+                .map(|q| europenny_facts::one_line(q.trim())),
+            position: x.position,
+            at: x.strand.as_ref().and_then(|_| times.get(&i).cloned()),
+            unattended: by == By::Unattended && x.strand.is_some(),
+        })
+        .collect();
+    // What a night run read an attended note may still end or date, and what
+    // it said of a message it may correct: a line that differs from the last
+    // one on its message is new.
+    let new_line = |l: &NoteLog| {
+        let mut all = earlier_blocks.iter().rev().flat_map(|b| &b.log);
+        let same = |x: &&NoteLog| {
+            !x.unattended && (&x.area, &x.strand, x.position) == (&l.area, &l.strand, l.position)
+        };
+        l.strand.is_some() && all.find(same) != Some(l)
+    };
+    let more = by == By::Full && log.iter().any(new_line);
+    if already && adding.is_empty() && !more {
         problems.push(format!(
             "this part of the transcript is noted already (up to message {}, stamp {stamp}): nothing new to note. Read session_digest again when the session has gone on",
             entry.read_position.unwrap_or(0)
@@ -2197,19 +2502,7 @@ pub fn note_session(
     };
     let fresh = own_earlier(&|r| new_ids.contains(&r.id));
     let with_own = own_earlier(&|r| new_ids.contains(&r.id) || resent_own(r));
-    let log: Vec<NoteLog> = logs
-        .iter()
-        .map(|x| NoteLog {
-            area: x.area.clone(),
-            done: europenny_facts::one_line(x.done.trim()),
-            open: x.open.as_ref().map(|o| europenny_facts::one_line(o.trim())),
-            files: x
-                .files
-                .iter()
-                .map(|f| europenny_facts::one_line(f.trim()))
-                .collect(),
-        })
-        .collect();
+    let noted_lines = log.clone();
     // A block that added no record is this note's only with the same lines.
     let resent = resent_block.is_some_and(|b| {
         to > after
@@ -2276,9 +2569,6 @@ pub fn note_session(
     }
     touched.retain(|a| known.contains(a));
 
-    // The area logs are made from every note: one that a newer version wrote
-    // stops this note before anything is written.
-    let (mut notes, unreadable) = read_notes(&data)?;
     notes.retain(|n| n.session != d.session);
     notes.extend(current_blocks(blocks.clone()));
 
@@ -2465,6 +2755,13 @@ pub fn note_session(
                 )),
         ),
     );
+    let told = crate::strand::told(
+        &strands_were,
+        &strands_without(&notes, &gone),
+        &noted_lines,
+        &projects,
+        by,
+    );
     Ok(NoteOutcome {
         session: d.session.clone(),
         nothing: d.nothing,
@@ -2476,6 +2773,7 @@ pub fn note_session(
         not_created: not_created_lines,
         project_notes,
         topics,
+        strands: told,
     })
 }
 

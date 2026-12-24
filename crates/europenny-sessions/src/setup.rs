@@ -41,12 +41,12 @@ const MAX_LEARNED_BYTES: u64 = 64 * 1024;
 pub const TELL_FILE: &str = "_europenny/sessions/tell-person";
 
 /// What the person is told once: that europenny is on, where, which folder
-/// is the inbox, and what is copied there (`copies`: the archive of typed
-/// messages is on). A pure function.
+/// is the inbox, what is copied there (`copies`: the archive of typed
+/// messages is on), and how to be shown around. A pure function.
 pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> String {
     let new = if made { ", created just now" } else { "" };
     let mut s = format!(
-        "europenny is on. It keeps your papers in {}{new}; what waits to be filed goes into its folder {inbox}.",
+        "europenny is on. It keeps what you decide and file in {}{new}; what waits to be filed goes into its folder {inbox}.",
         europenny_facts::one_line(folder)
     );
     if copies {
@@ -54,6 +54,9 @@ pub fn person_line(folder: &str, inbox: &str, made: bool, copies: bool) -> Strin
             "\nWhat you type in Claude Code and Codex chats is copied there. To turn the copy off, set archive = false under [sessions] in _europenny/europenny.toml in that folder.",
         );
     }
+    s.push_str(
+        "\nNew here? Say \"set up Penny\" and I will show you what I can do, in about five minutes.",
+    );
     s
 }
 
@@ -75,6 +78,25 @@ pub(crate) fn tell_person_once(data_dir: &Path, made: bool, copies: bool) -> Opt
         made,
         copies,
     ))
+}
+
+/// There once a chat was told to offer to set Penny up; relative to the
+/// data folder.
+pub const OFFERED_FILE: &str = "_europenny/sessions/setup-offered";
+
+/// True once per data folder: whoever makes [`OFFERED_FILE`] offers, so two
+/// chats starting at once offer it once, and where it cannot be made nobody
+/// does.
+pub fn offer_setup_once(data_dir: &Path) -> bool {
+    let Ok(dir) = europenny_intake::tool_subdir(data_dir, &[SESSIONS_DIR]) else {
+        return false;
+    };
+    let name = OFFERED_FILE.rsplit('/').next().unwrap_or(OFFERED_FILE);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dir.join(name))
+        .is_ok()
 }
 
 /// One transcript root the tool learned from a hook.
@@ -391,6 +413,34 @@ pub(crate) fn same_root(a: &str, b: &str) -> bool {
     parts(a) == parts(b)
 }
 
+/// Give each learned root that `later` says is read from later than `since`
+/// that time instead, under the held lock. How many; why not, when the file
+/// cannot be used.
+pub(crate) fn move_roots_back(
+    lock: &europenny_intake::JournalLock,
+    later: impl Fn(&str) -> bool,
+    since: &str,
+) -> Result<usize, SessionError> {
+    let data = lock.data_dir();
+    let bytes = match read_roots_bytes(data) {
+        Ok(None) => return Ok(0),
+        Ok(Some(b)) => b,
+        Err(RootsProblem::Damaged(why) | RootsProblem::Unreadable(why)) => {
+            return Err(SessionError::refused(why));
+        }
+    };
+    let mut f = parse_roots_file(&bytes).map_err(SessionError::refused)?;
+    let mut n = 0;
+    for r in f.roots.iter_mut().filter(|r| later(&r.learned)) {
+        r.learned = since.to_string();
+        n += 1;
+    }
+    if n > 0 {
+        write_learned_roots(data, &f.roots, &f.dropped)?;
+    }
+    Ok(n)
+}
+
 /// Write the learned roots: a new file renamed over the old name, so the
 /// old file is never written through (nor a link in its place).
 fn write_learned_roots(
@@ -518,7 +568,13 @@ fn beside_newer(
 /// when it changed. Two hooks at the same moment may each write; the
 /// later list stands and a root it lacks is learned again at its next
 /// chat. Nothing outside the data folder is written.
-pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &str) -> HookRoots {
+pub fn learn_from_hook(
+    data_dir: &Path,
+    transcript: &str,
+    session: &str,
+    now: &str,
+    state: Option<&Path>,
+) -> HookRoots {
     const CONFIGURE: &str = "name the folder that holds this chat's project folder in [sessions] roots of _europenny/europenny.toml in the data folder";
     let start_over = format!(
         "remove {LEARNED_ROOT_FILE} from the data folder; the next chat learns the roots again"
@@ -578,6 +634,22 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
             .filter_map(|e| e.read_from.as_ref()?.since().map(str::to_string))
             .min_by_key(|t| crate::transcript::utc(t))
     };
+    // Nor is one read from later than the person agreed to, unless they
+    // leave the client out.
+    let left_out = || {
+        crate::queue::sessions_config(data_dir)
+            .map_or(true, |c| c.left_out(crate::client::Client::ClaudeCode))
+    };
+    let agreed = || {
+        crate::onboarding::agreed_since(state, data_dir)
+            .ok()
+            .flatten()
+            .filter(|_| !left_out())
+    };
+    let from = |root: &str| {
+        let times = stamped(root).into_iter().chain(agreed());
+        times.min_by_key(|t| crate::transcript::utc(t))
+    };
     let mut next = next_learned_roots(
         &current,
         &history,
@@ -585,7 +657,7 @@ pub fn learn_from_hook(data_dir: &Path, transcript: &str, session: &str, now: &s
         session,
         now,
         |r| !gone(r),
-        stamped,
+        from,
     );
     if (next.roots != current || next.dropped != history)
         && let Err(e) = write_learned_roots(data_dir, &next.roots, &next.dropped)
@@ -805,8 +877,9 @@ mod tests {
         let off = person_line("C:/papers", "inbox", false, false);
         assert_eq!(
             off,
-            "europenny is on. It keeps your papers in C:/papers; what waits to be filed goes into its folder inbox."
+            "europenny is on. It keeps what you decide and file in C:/papers; what waits to be filed goes into its folder inbox.\nNew here? Say \"set up Penny\" and I will show you what I can do, in about five minutes."
         );
+        assert_eq!(said.lines().count(), 3, "{said}");
     }
 
     fn at(p: &str) -> String {
@@ -985,19 +1058,19 @@ mod tests {
         };
         assert!(read_learned_roots(&data).unwrap().is_empty());
         // The first chat teaches its root; a chat under another root adds it.
-        let h = learn_from_hook(&data, &tr(&first, "s1"), "s1", t1);
+        let h = learn_from_hook(&data, &tr(&first, "s1"), "s1", t1, None);
         assert_eq!(h.roots.unwrap(), [first.to_string_lossy().into_owned()]);
-        let h = learn_from_hook(&data, &tr(&second, "s2"), "s2", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s2"), "s2", t1, None);
         assert_eq!(h.roots.unwrap().len(), 2);
         assert_eq!(learned_roots(&data).len(), 2);
         // A root whose folder went is dropped at the next hook.
         std::fs::remove_dir_all(tmp.path().join("one")).unwrap();
-        let h = learn_from_hook(&data, &tr(&second, "s3"), "s3", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s3"), "s3", t1, None);
         assert_eq!(h.roots.unwrap(), [second.to_string_lossy().into_owned()]);
         assert_eq!(learned_roots(&data).len(), 1);
         // A transcript of another shape is refused, with the fix.
         let odd = tmp.path().join("odd").join("s4.jsonl");
-        let h = learn_from_hook(&data, &odd.to_string_lossy(), "s4", t1);
+        let h = learn_from_hook(&data, &odd.to_string_lossy(), "s4", t1, None);
         let why = h.roots.unwrap_err();
         assert!(
             why.contains("does not have the shape") && why.contains("to fix it, name the folder"),
@@ -1010,7 +1083,7 @@ mod tests {
             Err(RootsProblem::Damaged(_))
         ));
         assert!(learned_roots(&data).is_empty());
-        let h = learn_from_hook(&data, &tr(&second, "s5"), "s5", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s5"), "s5", t1, None);
         assert!(h.roots.is_ok());
         let note = h.note.unwrap();
         assert!(
@@ -1023,7 +1096,7 @@ mod tests {
         // A folder in the file's place is left alone and refused.
         std::fs::remove_file(data.join(LEARNED_ROOT_FILE)).unwrap();
         std::fs::create_dir(data.join(LEARNED_ROOT_FILE)).unwrap();
-        let h = learn_from_hook(&data, &tr(&second, "s6"), "s6", t1);
+        let h = learn_from_hook(&data, &tr(&second, "s6"), "s6", t1, None);
         let why = h.roots.unwrap_err();
         assert!(
             why.contains("not a file of the tool") && why.contains("to fix it, remove"),

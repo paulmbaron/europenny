@@ -29,6 +29,9 @@ mod card_cases;
 mod context;
 mod error;
 mod files;
+mod fresh;
+#[cfg(test)]
+mod fresh_tests;
 mod index;
 #[cfg(test)]
 mod index_reading_tests;
@@ -44,6 +47,7 @@ mod server;
 mod sessions;
 #[cfg(test)]
 mod settled_tests;
+mod setup;
 #[cfg(test)]
 mod stranger_tests;
 mod text;
@@ -56,10 +60,10 @@ pub use bank_tools::{
 };
 pub use brief::{
     BRIEF_CHARS, BRIEF_RULE, BriefFacts, Holdings, NOT_READ_IN_FULL, NOTHING_RECORDED,
-    STORED_BRIEF_BYTES, STORED_BRIEF_FILE, StoredBrief, WORK_RULE, brief_area_ok, brief_clean,
-    brief_facts, brief_leftover_name, created_line, fit_list, parse_stored_brief,
-    read_stored_brief, render_brief, start_brief, store_brief, stored_brief_file,
-    stored_brief_problem, stored_brief_text, unsafe_char,
+    NOTHING_RECORDED_QUIET, STORED_BRIEF_BYTES, STORED_BRIEF_FILE, StoredBrief, WORK_RULE,
+    brief_area_ok, brief_clean, brief_facts, brief_leftover_name, created_line, fit_list,
+    offer_once, parse_stored_brief, read_stored_brief, render_brief, start_brief, store_brief,
+    stored_brief_file, stored_brief_problem, stored_brief_text, unsafe_char,
 };
 pub use context::{
     BankCache, Ctx, DEFAULT_RUN_LIMIT, Facts, INDEX_RUN_LIMIT, IndexCache, ServerRun, Settings,
@@ -67,6 +71,7 @@ pub use context::{
 };
 pub use error::McpError;
 pub use server::{EuropennyServer, serve_stdio};
+pub use setup::SETUP_GUIDE;
 pub use tools::{
     INSTRUCTIONS, Offer, PROFILE_TABLE, ToolDef, ToolOutput, call_sheet_check, call_tool,
     listed_tool_definitions, offer, tool_definitions,

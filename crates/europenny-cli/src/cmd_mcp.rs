@@ -94,6 +94,7 @@ fn settings(cmd: Command) -> Settings {
     };
     s.run_limit = run_limit;
     s.max_original_mb = max_original_mb;
+    s.outside = crate::cmd_session::outside();
     s
 }
 
@@ -144,28 +145,32 @@ const BUSY_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 /// One quiet sweep, as the hooks run it, once a client without hooks is
 /// connected, on a thread of its own: the server answers meanwhile, and
 /// ends without waiting for it (a sweep cut off goes on at the next one).
-/// None when one ran minutes ago; one retry when another write runs.
+/// None when one ran minutes ago; one retry when another write runs. After
+/// it a run in the background is started if one is due, as after the sweep
+/// of a chat that starts in Claude Code.
 fn sweep_beside(s: &Settings) {
     let s = s.clone();
     let _ = std::thread::Builder::new()
         .name("sweep".into())
         .spawn(move || {
-            let homes = crate::cmd_session::client_homes();
             let brief = europenny_mcp::read_stored_brief(&s.data_dir);
             let now = europenny_sessions::now_text();
-            if !sweeps_at_start(&s, &homes) || brief.is_some_and(|b| just_swept(&b.built, &now)) {
+            if !sweeps_at_start(&s, &s.outside.homes) {
                 return;
             }
             let sweep = || {
                 let now = europenny_sessions::now_text();
-                europenny_sessions::sweep_with(&s.data_dir, &now, false, &homes, &mut || {
+                europenny_sessions::sweep_with(&s.data_dir, &now, false, &s.outside, &mut || {
                     let _ = crate::cmd_session::refresh_brief(&s, &now);
                 })
             };
-            if sweep().is_err_and(|e| e.is_busy()) {
+            if !brief.is_some_and(|b| just_swept(&b.built, &now))
+                && sweep().is_err_and(|e| e.is_busy())
+            {
                 std::thread::sleep(BUSY_WAIT);
                 let _ = sweep();
             }
+            crate::background::start_if_due(&s.data_dir, &s.outside, None);
         });
 }
 

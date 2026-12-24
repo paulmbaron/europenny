@@ -336,7 +336,7 @@ fn the_step_before_the_archive_runs_before_it() {
     w.transcript("s-first", &three_turns());
     let raw = archive_path(&w.data, "s-first");
     let mut seen = Vec::new();
-    let rep = sweep_with(&w.data, NOW, false, &ClientHomes::none(), &mut || {
+    let rep = sweep_with(&w.data, NOW, false, &Outside::default(), &mut || {
         seen.push((raw.exists(), read_queue(&w.data).unwrap().entries.len()));
     })
     .unwrap();
@@ -344,7 +344,7 @@ fn the_step_before_the_archive_runs_before_it() {
     assert_eq!(rep.archive.sessions, 1);
     assert!(raw.exists());
     let mut runs = 0;
-    sweep_with(&w.data, NOW, true, &ClientHomes::none(), &mut || runs += 1).unwrap();
+    sweep_with(&w.data, NOW, true, &Outside::default(), &mut || runs += 1).unwrap();
     assert_eq!(runs, 1);
 }
 
@@ -504,7 +504,7 @@ fn an_earlier_archive_gets_its_pastes_once() {
             .map(|l| {
                 let mut v: serde_json::Value = serde_json::from_str(l).unwrap();
                 v.as_object_mut().unwrap().remove("pastes");
-                if v["work"] == json!(2) {
+                if v["work"] == json!(3) {
                     v["work"] = json!(1);
                 }
                 v.to_string() + "\n"

@@ -1,0 +1,10 @@
+session = "eval-ledger"
+stamp = "STAMP"
+
+[[resolutions]]
+area = "general"
+kind = "decision"
+topic = "ledger-sync-export"
+text = "ledger-sync: the export job is written in Go without an ORM; the last one locked the tables."
+quote = "In ledger-sync the export job is written in Go and without an ORM, because the last one locked the tables."
+position = 2

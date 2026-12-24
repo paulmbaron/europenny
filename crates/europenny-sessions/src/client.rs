@@ -74,6 +74,20 @@ impl Client {
         }
     }
 
+    /// What stands in a line of its transcript when the person typed
+    /// something or took it back, as the client writes it; empty for a
+    /// client whose hooks say when to look.
+    pub(crate) fn typed_marks(self) -> &'static [&'static str] {
+        match self {
+            Client::ClaudeCode => &[],
+            Client::Codex => &[
+                r#""type":"UserMessage""#,
+                r#""type":"user_message""#,
+                r#""type":"thread_rolled_back""#,
+            ],
+        }
+    }
+
     /// The client that wrote the transcript at `path`, by its file name
     /// alone; Claude Code when no other client's name fits. A pure decision
     /// on the string, so every read of the file, from the start or from the
@@ -88,7 +102,7 @@ impl Client {
 
     /// The folders below the client's own folder `home` that hold its
     /// transcripts. Empty for a client whose hooks name them.
-    fn roots_below(self, home: &str) -> Vec<String> {
+    pub(crate) fn roots_below(self, home: &str) -> Vec<String> {
         match self {
             Client::ClaudeCode => Vec::new(),
             Client::Codex => ["sessions", "archived_sessions"]
@@ -104,12 +118,21 @@ fn file_name(path: &str) -> &str {
 }
 
 /// True for the text form of a UUID in lowercase.
-fn is_uuid(s: &str) -> bool {
+pub(crate) fn is_uuid(s: &str) -> bool {
     s.len() == 36
         && s.bytes().enumerate().all(|(i, b)| match i {
             8 | 13 | 18 | 23 => b == b'-',
             _ => b.is_ascii_digit() || (b'a'..=b'f').contains(&b),
         })
+}
+
+/// The thread of a session id: what stands before the `_` of a chat that
+/// was set back ([`codex_session`]), else the id itself. A pure decision.
+pub(crate) fn thread_of(id: &str) -> &str {
+    match id.split_once('_') {
+        Some((thread, rollout)) if is_uuid(thread) && is_uuid(rollout) => thread,
+        _ => id,
+    }
 }
 
 /// The session id in the name of a Codex transcript,
@@ -146,6 +169,8 @@ pub(crate) struct Listing {
     pub files: Vec<(String, PathBuf, Stat)>,
     /// Files whose name is not a session id.
     pub skipped_names: usize,
+    /// Folders below the root that could not be listed.
+    pub not_listed: usize,
 }
 
 /// The transcripts below `root`, each client's where it keeps them: for
@@ -155,11 +180,26 @@ pub(crate) struct Listing {
 /// Those of a client `cfg` leaves out are passed over by their names. `None`
 /// when the root cannot be listed.
 pub(crate) fn list_transcripts(root: &Path, cfg: &SessionsConfig) -> Option<Listing> {
+    list_with(root, cfg, stat_at)
+}
+
+/// [`list_transcripts`] that opens no file at all: the size of a packed one
+/// is its own.
+pub(crate) fn list_by_name(root: &Path, cfg: &SessionsConfig) -> Option<Listing> {
+    list_with(root, cfg, |_, m| stat_of(m))
+}
+
+fn list_with(
+    root: &Path,
+    cfg: &SessionsConfig,
+    stat: impl Fn(&Path, &std::fs::Metadata) -> Stat,
+) -> Option<Listing> {
     let mut out = Listing::default();
     let mut dirs = vec![(root.to_path_buf(), 0usize, true)];
     std::fs::read_dir(root).ok()?;
     while let Some((dir, depth, dated)) = dirs.pop() {
         let Ok(list) = std::fs::read_dir(&dir) else {
+            out.not_listed += 1;
             continue;
         };
         for e in list.filter_map(Result::ok) {
@@ -183,7 +223,7 @@ pub(crate) fn list_transcripts(root: &Path, cfg: &SessionsConfig) -> Option<List
             }
             if let Some(id) = codex_session(&name) {
                 if depth == 0 || dated {
-                    out.files.push((id, path.clone(), stat_at(&path, &m)));
+                    out.files.push((id, path.clone(), stat(&path, &m)));
                 }
             } else if depth == 1
                 && path
@@ -229,6 +269,14 @@ impl ClientHomes {
     pub fn with(mut self, client: Client, home: impl Into<PathBuf>) -> ClientHomes {
         self.0.push((client, home.into()));
         self
+    }
+
+    /// The own folder of `client`, if it was given.
+    pub fn home(&self, client: Client) -> Option<&Path> {
+        self.0
+            .iter()
+            .find(|(c, _)| *c == client)
+            .map(|(_, h)| h.as_path())
     }
 
     /// The folders by the environment (`var` reads a variable): for Codex
@@ -326,11 +374,13 @@ pub fn found_clients(data_dir: &Path) -> Result<Vec<FoundClient>, String> {
 
 /// `known` with the clients present now added, each found `now`; one whose
 /// chats are in the queue already keeps the earliest time stamped on them
-/// (the record was lost). How many are new. A pure decision.
+/// (the record was lost), and none is found later than `agreed`, from when on
+/// the person wants their chats read. How many are new. A pure decision.
 pub fn next_clients(
     known: &[FoundClient],
     present: &[(Client, String)],
     entries: &[QueueEntry],
+    agreed: Option<&str>,
     now: &str,
 ) -> (Vec<FoundClient>, usize) {
     let mut out = known.to_vec();
@@ -351,6 +401,7 @@ pub fn next_clients(
             .iter()
             .filter(|e| below_root(&e.transcript, &roots))
             .filter_map(|e| e.read_from.as_ref()?.since())
+            .chain(agreed.filter(|a| crate::onboarding::before(a, now)))
             .filter_map(crate::transcript::utc)
             .min()
         {
@@ -478,10 +529,10 @@ mod tests {
     fn a_client_is_remembered_from_when_it_was_found() {
         let home = abs("codex");
         let present = [(Client::Codex, home.clone())];
-        let (l, new) = next_clients(&[], &present, &[], "2026-12-20T09:00:00.000Z");
+        let (l, new) = next_clients(&[], &present, &[], None, "2026-12-20T09:00:00.000Z");
         assert_eq!((l.len(), new), (1, 1));
         assert_eq!(l[0].roots().len(), 2);
-        let (again, new) = next_clients(&l, &present, &[], "2026-12-21T09:00:00.000Z");
+        let (again, new) = next_clients(&l, &present, &[], None, "2026-12-21T09:00:00.000Z");
         assert_eq!((again.as_slice(), new), (l.as_slice(), 0));
         // The record was lost: the time stamped on its chats stands.
         let mut entries = Vec::new();
@@ -499,7 +550,7 @@ mod tests {
             "sweep",
         );
         entries[0].read_from = Some(crate::queue::ReadFrom::Since(l[0].found.clone()));
-        let (back, _) = next_clients(&[], &present, &entries, "2026-12-22T09:00:00.000Z");
+        let (back, _) = next_clients(&[], &present, &entries, None, "2026-12-22T09:00:00.000Z");
         assert_eq!(back, l);
         assert_eq!(Client::named("codex"), Some(Client::Codex));
         assert_eq!(Client::named("Codex"), None);

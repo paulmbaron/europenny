@@ -34,7 +34,22 @@ pub const WORK_RULE: &str =
     "A file or repo from another chat: ask recent_work before searching the disk.";
 
 /// The line for a data folder that holds nothing yet.
-pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. If the person brings a paper, a contract or a bank matter, offer once, in one sentence, what europenny can do with it (intake_guide); otherwise do not mention europenny.";
+pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. Answer the first message, then offer once, in one line in their language, to set Penny up; on \"set up Penny\" or a like wish call setup and follow it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
+
+/// The same without the offer: for a chat that goes on, and once it was
+/// offered. The wish itself still works.
+pub const NOTHING_RECORDED_QUIET: &str = "europenny: nothing is recorded yet. On \"set up Penny\" or a like wish call setup and follow it; do not offer it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
+
+/// `brief` as the chat gets it: the offer to set Penny up stays in it once
+/// per data folder, and only when the chat is a new one (`new_chat`).
+pub fn offer_once(data_dir: &std::path::Path, brief: String, new_chat: bool) -> String {
+    if !brief.contains(NOTHING_RECORDED)
+        || (new_chat && europenny_sessions::offer_setup_once(data_dir))
+    {
+        return brief;
+    }
+    brief.replace(NOTHING_RECORDED, NOTHING_RECORDED_QUIET)
+}
 
 /// The line for a record a part of which could not be read: no error
 /// text and no path, only where the whole answer is.
@@ -93,6 +108,11 @@ pub struct BriefFacts {
     pub subjects: usize,
     /// Active projects by slug.
     pub projects: Vec<String>,
+    /// Current decisions, facts and answers the person stated: a count, never
+    /// what they say. Without it the brief reads like a full list of what is
+    /// held, and a chat does not look for them (`docs/EVAL.md`).
+    #[serde(default)]
+    pub decisions: usize,
     /// Chats never read plus chats with unread parts.
     pub unread_chats: usize,
     /// The oldest of them (RFC 3339; the date is shown).
@@ -110,6 +130,10 @@ pub struct BriefFacts {
     /// (a stored brief older than an hour). Never stored.
     #[serde(skip)]
     pub as_of: Option<String>,
+    /// The day of the last background run, when that failed and it is to be
+    /// said now ([`europenny_sessions::failure_to_tell`]). Never stored.
+    #[serde(skip)]
+    pub failed: Option<String>,
 }
 
 impl BriefFacts {
@@ -235,15 +259,27 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
     if let Some(t) = &f.as_of {
         lines.push(as_of_line(t));
     }
+    if let Some(day) = &f.failed {
+        lines.push(format!(
+            "The last background catch-up failed ({day}); setup says why."
+        ));
+    }
     if f.held.incomplete {
         lines.push(NOT_READ_IN_FULL.to_string());
     }
     let anything = f.subjects > 0 || !f.areas.is_empty() || !f.projects.is_empty();
+    // Short on space, the count stays and its explanation goes first.
+    let decided = match f.decisions {
+        0 => String::new(),
+        n if names < NAMES_CHARS => format!("{n} decisions; "),
+        1 => "1 decision or fact from earlier chats, at work or at home (search); ".to_string(),
+        n => format!("{n} decisions and facts from earlier chats, at work and at home (search); "),
+    };
     if f.is_empty() {
         lines.push(NOTHING_RECORDED.to_string());
     } else if anything {
         let mut held = format!(
-            "europenny holds: {} subject{} in {} area{}",
+            "europenny holds: {decided}{} subject{} in {} area{}",
             f.subjects,
             if f.subjects == 1 { "" } else { "s" },
             f.areas.len(),
@@ -260,6 +296,8 @@ fn render_with(f: &BriefFacts, names: usize) -> String {
         }
         held.push('.');
         lines.push(held);
+    } else if f.decisions > 0 {
+        lines.push(format!("europenny holds: {decided}no papers yet."));
     } else if f.held.records > 0 {
         lines.push("europenny holds: noted decisions, no papers yet.".to_string());
     }
@@ -336,8 +374,15 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         }
     };
     held.projects = projects.len();
+    let mut decisions = 0;
     match europenny_sessions::read_records(data) {
-        Ok(r) => held.records = r.len(),
+        Ok(r) => {
+            held.records = r.len();
+            decisions = r
+                .iter()
+                .filter(|r| r.state == europenny_sessions::RecordState::Current)
+                .count();
+        }
         Err(_) => held.incomplete = true,
     }
     let (unread_chats, unread_since, refused_chats) = match europenny_sessions::coverage(data) {
@@ -367,12 +412,14 @@ pub fn brief_facts(ctx: &Ctx<'_>) -> Result<BriefFacts, String> {
         areas: areas.into_iter().collect(),
         subjects,
         projects,
+        decisions,
         unread_chats,
         unread_since,
         refused_chats,
         bank_ends,
         created: None,
         as_of: None,
+        failed: None,
     })
 }
 
@@ -472,6 +519,7 @@ pub fn stored_brief_file(f: &BriefFacts, built: &str) -> Result<String, String> 
         facts: BriefFacts {
             created: None,
             as_of: None,
+            failed: None,
             ..f.clone()
         },
     };
@@ -530,6 +578,15 @@ pub fn store_brief(data_dir: &std::path::Path, f: &BriefFacts, built: &str) -> R
     Ok(())
 }
 
+/// Store the brief again after a call that recorded something. Without it a
+/// chat opened right after the first notes is told that nothing is recorded.
+/// A failure leaves the stored brief as it was; the next sweep makes it anew.
+pub(crate) fn refresh_brief(ctx: &Ctx<'_>) {
+    if let Ok(f) = brief_facts(ctx) {
+        let _ = store_brief(&ctx.settings.data_dir, &f, &ctx.now);
+    }
+}
+
 /// The stored brief of `data_dir`, or `None` when there is none or the
 /// file is not one ([`parse_stored_brief`]): a link, a folder or a file
 /// larger than [`STORED_BRIEF_BYTES`] is not read. One small file, no
@@ -565,8 +622,14 @@ fn as_of_line(built: &str) -> String {
 /// What a chat is told from a stored brief at `now`, with `created` the
 /// data folder made just now: the brief made from the stored facts, said
 /// as of when once they are an hour old or older, all within
-/// [`BRIEF_CHARS`]. A pure function.
-pub fn stored_brief_text(s: &StoredBrief, now: &str, created: Option<String>) -> String {
+/// [`BRIEF_CHARS`]. `failed` is the day of a failed background run to tell
+/// of. A pure function.
+pub fn stored_brief_text(
+    s: &StoredBrief,
+    now: &str,
+    created: Option<String>,
+    failed: Option<String>,
+) -> String {
     let parse = |t: &str| chrono::DateTime::parse_from_rfc3339(t).ok();
     let old = match (parse(&s.built), parse(now)) {
         (Some(b), Some(n)) => (n - b).num_minutes() >= STORED_FRESH_MINUTES,
@@ -574,6 +637,7 @@ pub fn stored_brief_text(s: &StoredBrief, now: &str, created: Option<String>) ->
     };
     render_brief(&BriefFacts {
         created,
+        failed,
         as_of: old.then(|| s.built.clone()),
         ..s.facts.clone()
     })
@@ -593,6 +657,22 @@ mod tests {
             sheets,
             ..Holdings::default()
         }
+    }
+
+    #[test]
+    fn the_offer_is_made_once_and_only_to_a_new_chat() {
+        let tmp = tempfile::tempdir().unwrap();
+        europenny_sessions::ensure_data_dir(tmp.path()).unwrap();
+        let brief = |new| offer_once(tmp.path(), NOTHING_RECORDED.to_string(), new);
+        assert_eq!(brief(false), NOTHING_RECORDED_QUIET);
+        assert_eq!(brief(true), NOTHING_RECORDED);
+        assert_eq!(brief(true), NOTHING_RECORDED_QUIET);
+        assert!(NOTHING_RECORDED_QUIET.contains("\"set up Penny\" or a like wish call setup"));
+        assert!(NOTHING_RECORDED_QUIET.len() < NOTHING_RECORDED.len());
+        // A record that holds something is not touched.
+        let other = tempfile::tempdir().unwrap();
+        assert_eq!(offer_once(other.path(), "x".into(), true), "x");
+        assert!(!other.path().join("_europenny").exists());
     }
 
     #[test]
@@ -648,17 +728,19 @@ mod tests {
             areas: names(&["auto", "wohnen"]),
             subjects: 1,
             projects: names(&["move-2027"]),
+            decisions: 12,
             unread_chats: 2,
             unread_since: Some("2026-12-01T08:00:00Z".into()),
             refused_chats: 1,
             bank_ends: Some("2026-11-30".into()),
             created: None,
             as_of: None,
+            failed: None,
         };
         assert_eq!(
             render_brief(&f),
             format!(
-                "europenny holds: 1 subject in 2 areas (auto, wohnen); active projects: move-2027.\nBehind: 2 chats not yet read since 2026-12-01 (session_queue); 1 chat not registered (session_queue); bank data ends 2026-11-30.\n{WORK_RULE}\n{BRIEF_RULE}"
+                "europenny holds: 12 decisions and facts from earlier chats, at work and at home (search); 1 subject in 2 areas (auto, wohnen); active projects: move-2027.\nBehind: 2 chats not yet read since 2026-12-01 (session_queue); 1 chat not registered (session_queue); bank data ends 2026-11-30.\n{WORK_RULE}\n{BRIEF_RULE}"
             )
         );
         // Many long names: still within the budget, the rest counted.
@@ -683,9 +765,40 @@ mod tests {
             "{text}"
         );
         assert!(text.contains("12 chats not yet read"), "{text}");
+        assert!(text.contains("12 decisions; 900"), "{text}");
         // Nothing recorded: one line saying how a session starts.
         assert_eq!(render_brief(&BriefFacts::default()), NOTHING_RECORDED);
         assert!(!NOTHING_RECORDED.contains('\n'));
+        // It offers to set Penny up once, and stands whole beside the
+        // longest line for a new folder.
+        for want in [
+            "offer once",
+            "in their language",
+            "call setup",
+            "session_guide",
+            "intake_guide",
+        ] {
+            assert!(NOTHING_RECORDED.contains(want), "{want}");
+        }
+        let new = render_brief(&BriefFacts {
+            created: Some("C:/papers/".repeat(30)),
+            ..BriefFacts::default()
+        });
+        assert!(new.ends_with(NOTHING_RECORDED), "{new}");
+        assert!(new.chars().count() <= BRIEF_CHARS);
+        // With the first record the offer is gone.
+        let first = render_brief(&BriefFacts {
+            held: Holdings {
+                records: 1,
+                ..Holdings::default()
+            },
+            decisions: 1,
+            ..BriefFacts::default()
+        });
+        assert!(
+            !first.contains("Penny") && !first.contains("setup"),
+            "{first}"
+        );
         let chats_only = BriefFacts {
             unread_chats: 1,
             ..BriefFacts::default()
@@ -711,6 +824,17 @@ mod tests {
         let t = render_brief(&decided);
         assert!(
             t.contains("noted decisions") && t.contains("1 chat not yet read"),
+            "{t}"
+        );
+        // Decisions without a paper are counted, never quoted.
+        let t = render_brief(&BriefFacts {
+            decisions: 1,
+            ..decided.clone()
+        });
+        assert!(
+            t.starts_with(
+                "europenny holds: 1 decision or fact from earlier chats, at work or at home (search); no papers yet."
+            ),
             "{t}"
         );
         // A part that could not be read is never "nothing recorded".
@@ -936,12 +1060,14 @@ mod tests {
             areas: names(&["auto", "wohnen"]),
             subjects: 1,
             projects: names(&["move-2027"]),
+            decisions: 12,
             unread_chats: 2,
             unread_since: Some("2026-12-01T09:00:00.000Z".into()),
             refused_chats: 0,
             bank_ends: Some("2026-11-30".into()),
             created: None,
             as_of: None,
+            failed: None,
         }
     }
 
@@ -956,9 +1082,9 @@ mod tests {
         assert!(!file.contains("europenny holds"), "facts, not text: {file}");
         let s = parse_stored_brief(&file).unwrap();
         assert_eq!((s.built.as_str(), &s.facts), (built, &f));
-        let fresh = stored_brief_text(&s, "2026-12-20T08:59:00.000Z", None);
+        let fresh = stored_brief_text(&s, "2026-12-20T08:59:00.000Z", None, None);
         assert_eq!(fresh, render_brief(&f));
-        let old = stored_brief_text(&s, "2026-12-20T09:00:00.000Z", None);
+        let old = stored_brief_text(&s, "2026-12-20T09:00:00.000Z", None, None);
         assert!(
             old.starts_with("europenny: this summary is as of 2026-12-20 08:00 UTC;")
                 && old.ends_with(&fresh),
@@ -974,6 +1100,11 @@ mod tests {
             &s,
             "2026-12-21T09:00:00.000Z",
             Some("C:/".to_string() + &"x".repeat(200)),
+            Some("2026-12-20".into()),
+        );
+        assert!(
+            text.contains("The last background catch-up failed (2026-12-20); setup says why."),
+            "{text}"
         );
         assert!(
             text.chars().count() <= BRIEF_CHARS,

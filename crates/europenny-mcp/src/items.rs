@@ -1,6 +1,6 @@
 //! Everything a search can find, each thing once, for the one ranking of
 //! [`crate::rank`]: papers (sheets and index entries), payees, decisions,
-//! projects, chats, and the files, repositories, folders and pages the chats
+//! log lines of the session notes, projects, chats, and the files, repositories, folders and pages the chats
 //! worked on. Built in memory from what is there at each call; nothing is
 //! stored.
 //!
@@ -15,8 +15,8 @@ use std::time::Duration;
 
 use europenny_bank::Transaction;
 use europenny_sessions::{
-    ChatMessage, ChatWork, Disk, FileKind, Origins, Project, Reach, Record, RecordState, Skip,
-    Trace, key_of, kind_of, normal_path, parent, traces,
+    ChatMessage, ChatWork, Disk, FileKind, LogLine, Origins, Project, Reach, Record, RecordState,
+    Skip, Trace, key_of, kind_of, normal_path, parent, traces,
 };
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -25,7 +25,7 @@ use crate::context::{Facts, ServerRun};
 use crate::index::IndexView;
 use crate::rank::{Asked, Doc, Kind, Match, fold_name, rank, short, shown_score, stands};
 use crate::search::{
-    CheckedValues, Hit, around, decision_hit, entry_hit, entry_text, payee_hit, sheet_hit,
+    CheckedValues, Hit, around, decision_hit, entry_hit, entry_text, log_hit, payee_hit, sheet_hit,
 };
 use crate::text::{fold, one_line};
 
@@ -43,6 +43,9 @@ const FILES_ASKED: usize = 40;
 const NOT_CURRENT: f64 = 0.4;
 const GONE: f64 = 0.5;
 const NOISE: f64 = 0.02;
+/// A log line says what a session did, and there are many: what the person
+/// decided comes before it where both hold the words.
+const LOG: f64 = 0.5;
 /// And what is known by its name only, not read.
 const NAME_ONLY: f64 = 0.5;
 
@@ -54,6 +57,8 @@ pub(crate) struct Sources<'a> {
     pub index: Option<&'a IndexView>,
     pub txns: &'a [Transaction],
     pub records: &'a [Record],
+    /// What the session notes say was done and is open.
+    pub logs: &'a [LogLine],
     pub projects: &'a [Project],
     /// What is known of the chats, and their messages.
     pub work: Option<&'a ChatWork>,
@@ -75,6 +80,7 @@ impl<'a> Sources<'a> {
             index: None,
             txns: &[],
             records: &[],
+            logs: &[],
             projects: &[],
             work: None,
             turns: Vec::new(),
@@ -180,9 +186,15 @@ impl Answered {
             );
             put(h, note);
         }
-        let own_words = |h: &Shown| matches!(h.kind, Kind::Chat | Kind::Decision);
-        if self.hits.iter().chain(&self.nearest).any(own_words) {
+        let any = |of: fn(Kind) -> bool| {
+            let mut all = self.hits.iter().chain(&self.nearest);
+            all.any(|h| of(h.kind))
+        };
+        if any(|k| matches!(k, Kind::Chat | Kind::Decision)) {
             s.push_str("not checked facts: the lines from chats and decisions\n");
+        }
+        if any(|k| k == Kind::Log) {
+            s.push_str("log lines are a session's words of that day, not the person's: no decision, and what was open may be done\n");
         }
         s
     }
@@ -191,8 +203,8 @@ impl Answered {
 impl Shown {
     /// No sheet, entry or file: it does not answer where a file is.
     pub(crate) fn no_file(&self) -> bool {
-        use Kind::{Chat, Decision, Page, Pasted, Payee};
-        matches!(self.kind, Chat | Decision | Page | Pasted | Payee)
+        use Kind::{Chat, Decision, Log, Page, Pasted, Payee};
+        matches!(self.kind, Chat | Decision | Log | Page | Pasted | Payee)
     }
 
     /// Shows a fact stored as `unknown`.
@@ -223,6 +235,7 @@ enum Of<'a> {
     Entry(usize),
     Payee(&'a str),
     Decision(usize),
+    Log(usize),
     Project(usize),
     Chat,
     /// Its pasted blocks: number among the typed texts, turn, block.
@@ -393,6 +406,20 @@ fn recorded<'a>(
             doc: Doc {
                 date: day(Some(r.stated.as_deref().unwrap_or(&r.recorded))),
                 ..doc(Kind::Decision, &name, &format!("{} {}", r.text, r.quote))
+            },
+            ..Item::default()
+        };
+        items.add(item, []);
+    }
+    for (i, l) in src.logs.iter().enumerate() {
+        // The area is text, not name: it is on every line of a project.
+        let text = format!("{} {} {}", l.done, l.open.as_deref().unwrap_or(""), l.area);
+        let item = Item {
+            of: Of::Log(i),
+            doc: Doc {
+                factor: LOG,
+                date: day(Some(&l.at)),
+                ..doc(Kind::Log, l.strand.as_deref().unwrap_or(""), &text)
             },
             ..Item::default()
         };
@@ -839,6 +866,11 @@ impl Show<'_, '_> {
                     return (h, less, vec![(d.session, Some(d.position))]);
                 }
             }
+            &Of::Log(i) => {
+                let l = log_hit(&self.src.logs[i]);
+                h.line = l.render_line(&words);
+                h.item = json!(l);
+            }
             &Of::Project(i) => {
                 let p = crate::sessions::project_hit(&self.src.projects[i], self.src.data);
                 h.line = p.render_line();
@@ -1267,6 +1299,132 @@ mod tests {
             kinds.contains(&"chat") && kinds.contains(&"file"),
             "{lines:#?}"
         );
+    }
+
+    /// 120 decisions beside 360 log lines of six invented engagements: 24
+    /// questions about a decision find it at the same place with and without
+    /// the log lines; what only a log line holds is found first.
+    #[test]
+    fn log_lines_do_not_drown_decisions() {
+        const CLIENTS: [&str; 6] = ["alder", "birch", "cedar", "dahlia", "elm", "fir"];
+        const THINGS: [&str; 20] = [
+            "connector",
+            "export",
+            "login",
+            "archive",
+            "training",
+            "backup",
+            "report",
+            "gateway",
+            "schema",
+            "mailbox",
+            "calendar",
+            "licence",
+            "sandbox",
+            "firewall",
+            "dashboard",
+            "invoice",
+            "webhook",
+            "migration",
+            "glossary",
+            "scheduler",
+        ];
+        const HOW: [&str; 4] = ["weekly", "encrypted", "manual", "shared"];
+        let mut records: Vec<Record> = Vec::new();
+        let mut logs: Vec<LogLine> = Vec::new();
+        for (c, client) in CLIENTS.iter().enumerate() {
+            for (t, thing) in THINGS.iter().enumerate() {
+                let how = HOW[(c + t) % 4];
+                // Half of them name the thing in the quote only.
+                let topic = match t % 2 {
+                    0 => format!("{thing}-choice"),
+                    _ => format!("choice-{t}"),
+                };
+                let mut r: Record = serde_json::from_value(json!({
+                    "area": format!("projects/{client}"), "topic": topic,
+                    "kind": "decision", "state": "current", "text": format!("The {thing} is {how}."),
+                    "quote": format!("At {client} we want the {thing} to be {how}, that is settled."),
+                    "session": format!("d-{c}-{t}"), "position": 1, "stated": "2026-11-10T09:00:00Z",
+                    "recorded": "2026-11-10T09:00:00Z", "by": "full", "format": "origin"}))
+                .unwrap();
+                r.id = format!("d-{c:02}{t:02}");
+                records.push(r);
+                for n in 0..3 {
+                    logs.push(LogLine {
+                        area: format!("projects/{client}"),
+                        at: format!("2026-12-{:02}T09:00:00Z", 1 + (t + n) % 20),
+                        session: format!("l-{c}-{t}-{n}"),
+                        done: format!(
+                            "Worked on the {thing} at {client}, step {n}: {how} variant tried, {thing} settings compared."
+                        ),
+                        open: (n == 2).then(|| format!("Show the {how} {thing} to the team.")),
+                        strand: (n > 0).then(|| thing.to_string()),
+                        strand_state: (n > 0).then(|| "open".to_string()),
+                    });
+                }
+            }
+        }
+        logs[200].done = "Throttling solved by batching forty calls per request.".into();
+        let run = ServerRun::new();
+        let place = |logs: &[LogLine], q: &str, want: &dyn Fn(&Shown) -> bool| {
+            let src = Sources {
+                records: &records,
+                logs,
+                ..Sources::new(Path::new("none"), &run)
+            };
+            let asked = Asked::of(Some(q), &[]).unwrap().unwrap();
+            let mut disk = Disk::new(Duration::from_secs(120));
+            let a = answer(&src, &asked, 8, &mut disk);
+            a.hits.iter().position(want)
+        };
+        let (mut same, mut lower, mut lost) = (0, 0, 0);
+        for i in 0..24 {
+            let (c, t) = (i % 6, (i * 7) % 20);
+            let id = format!("d-{c:02}{t:02}");
+            let q = format!("{} {}", CLIENTS[c], THINGS[t]);
+            let is = |h: &Shown| h.item["id"] == id.as_str();
+            match (place(&[], &q, &is), place(&logs, &q, &is)) {
+                (Some(a), Some(b)) if a == b => same += 1,
+                (Some(_), Some(_)) => lower += 1,
+                _ => lost += 1,
+            }
+        }
+        eprintln!("decision asked for: same place {same}, lower {lower}, lost {lost} of 24");
+        assert_eq!((same, lower, lost), (24, 0, 0));
+        // One word all share: still the decisions first.
+        let is_log = |h: &Shown| h.kind == Kind::Log;
+        assert_eq!(place(&logs, "connector", &is_log), Some(6));
+        // What only the log holds.
+        assert_eq!(place(&[], "throttling batching", &is_log), None);
+        assert_eq!(place(&logs, "throttling batching", &is_log), Some(0));
+    }
+
+    /// A log line is labelled as the session's words of its day.
+    #[test]
+    fn a_log_line_is_no_decision() {
+        let logs = [LogLine {
+            area: "projects/alder".into(),
+            at: "2026-12-19T09:00:00Z".into(),
+            session: "s-1".into(),
+            done: "Limit solved by batching.".into(),
+            open: Some("Tell Alder about the batching.".into()),
+            strand: Some("rate-limit".into()),
+            strand_state: Some("ended 2026-12-20".into()),
+        }];
+        let run = ServerRun::new();
+        let src = Sources {
+            logs: &logs,
+            ..Sources::new(Path::new("none"), &run)
+        };
+        let asked = Asked::of(Some("batching"), &[]).unwrap().unwrap();
+        let a = answer(&src, &asked, 8, &mut Disk::new(Duration::from_secs(120)));
+        let t = a.render();
+        assert!(
+            t.starts_with("log [projects/alder / rate-limit], 2026-12-19, the session's words: done: Limit solved by batching.; open: Tell Alder about the batching. (session s-1) [strand ended 2026-12-20]\n"),
+            "{t}"
+        );
+        assert!(t.contains("not the person's: no decision"), "{t}");
+        assert!(a.hits[0].no_file());
     }
 
     /// Whatever number of turns and chats touched a path, it is one hit.

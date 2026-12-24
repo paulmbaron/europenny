@@ -35,8 +35,8 @@ use crate::kinds::{Page, folded, given_in};
 use crate::names::{session_id_problem, transcript_path_problem};
 use crate::pointers::{POINTER_VERSION, TurnPointers};
 use crate::queue::{
-    QueueEntry, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest, noted_part,
-    read_own_file, read_queue, sessions_config, stat, store_queue,
+    QueueEntry, QueueFile, SESSIONS_DIR, SessionsConfig, Stat, State, SweepReport, newest,
+    noted_part, read_own_file, read_queue, sessions_config, stat, store_queue,
 };
 use crate::recent::Reach;
 use crate::transcript::{
@@ -65,6 +65,8 @@ const FIRST_READ: &str = "first read";
 const REWRITTEN_STRETCH: &str = "the transcript was rewritten or shrank since the archived part: positions may have changed; the earlier stretches are kept";
 const NO_MARK_STRETCH: &str =
     "the stretch before has no read mark, so the part read cannot be compared";
+const EARLIER_STRETCH: &str =
+    "the chat is read from an earlier time on: this stretch holds its earlier messages too";
 const NEW_RULES_STRETCH: &str =
     "the tool cuts typed messages by newer rules now: the earlier stretches keep the older cut";
 
@@ -201,11 +203,14 @@ impl ArchivedMessage {
     /// Take the person's words out, as a read of the transcript does.
     fn take_back(&mut self) {
         self.taken_back = true;
+        self.pastes.clear();
         without_words(&mut self.segments);
     }
 
+    /// Holds words of the person, or what they pasted.
     fn has_words(&self) -> bool {
-        self.segments.iter().any(|s| matches!(s, Segment::Own(_)))
+        let words = |s: &Segment| matches!(s, Segment::Own(_) | Segment::Pasted(_));
+        self.segments.iter().any(words)
     }
 }
 
@@ -242,6 +247,13 @@ pub enum ArchiveLine {
         stretch: usize,
         position: usize,
         at: String,
+    },
+    /// The person went back to the branch of a message that was taken out:
+    /// it is theirs again, with its words, in place of its line.
+    Restored {
+        stretch: usize,
+        at: String,
+        message: Box<ArchivedMessage>,
     },
     /// The stretch was read up to `bytes` of the transcript, whose first
     /// `bytes` hash to `hash` (a stamp, `<bytes>:<hash>`).
@@ -352,7 +364,7 @@ impl Archive {
     /// stretch, when `t` goes on from it (`continues`), by their place in the
     /// transcript; in a stretch of an earlier text by their time, unless a
     /// message of that time still says the same. A pure decision.
-    fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
+    pub(crate) fn withdrawn_by(&self, t: &Transcript, continues: bool) -> Vec<(usize, usize)> {
         let back: Vec<&TypedMessage> = t.messages.iter().filter(|m| m.taken_back).collect();
         if back.is_empty() {
             return Vec::new();
@@ -380,7 +392,28 @@ impl Archive {
         out
     }
 
-    /// The archive without the words taken back by `t`, which it may not
+    /// The messages of the latest stretch without words that are the
+    /// person's again by `t`, which goes on from it, as they are to be kept.
+    /// A pure decision.
+    pub(crate) fn restored_by(&self, t: &Transcript) -> Vec<ArchivedMessage> {
+        let of = |l: &ArchivedMessage| {
+            let m = t.message(l.position)?;
+            (m.start == l.start && !m.taken_back).then(|| ArchivedMessage {
+                segments: m.segments.clone(),
+                pastes: m.pastes.clone(),
+                cut: m.cut,
+                asked: m.asked.clone(),
+                asked_from: m.asked_from.clone(),
+                taken_back: false,
+                ..l.clone()
+            })
+        };
+        let kept = self.latest().map_or(&[][..], |s| &s.messages);
+        let out = kept.iter().filter(|l| l.taken_back);
+        out.filter_map(of).collect()
+    }
+
+    /// The archive with what `t` took back or restored, which it may not
     /// have taken in yet.
     pub(crate) fn seen_with(&self, t: &Transcript) -> Archive {
         let reach = self.latest().and_then(Stretch::reach);
@@ -388,6 +421,11 @@ impl Archive {
         let mut a = self.clone();
         for (stretch, position) in self.withdrawn_by(t, continues) {
             take_back(&mut a.stretches, stretch, position);
+        }
+        if let (true, Some(n)) = (continues, self.latest().map(|s| s.number)) {
+            for m in self.restored_by(t) {
+                restore(&mut a.stretches, n, m);
+            }
         }
         a
     }
@@ -398,6 +436,16 @@ fn take_back(stretches: &mut [Stretch], stretch: usize, position: usize) -> bool
     let of = stretches.iter_mut().find(|s| s.number == stretch);
     let m = of.and_then(|s| s.messages.iter_mut().find(|m| m.position == position));
     m.map(ArchivedMessage::take_back).is_some()
+}
+
+/// Put a restored message in the place of its line; false when there is none.
+fn restore(stretches: &mut [Stretch], stretch: usize, by: ArchivedMessage) -> bool {
+    let of = stretches.iter_mut().find(|s| s.number == stretch);
+    let m = of.and_then(|s| {
+        let mut all = s.messages.iter_mut();
+        all.find(|m| m.position == by.position && m.start == by.start)
+    });
+    m.map(|m| *m = by).is_some()
 }
 
 /// Read an archive's text. A line that does not parse, a message whose
@@ -510,6 +558,9 @@ pub fn parse_archive(text: &str, session: &str) -> Result<Archive, String> {
             ArchiveLine::Withdrawn {
                 stretch, position, ..
             } => skipped += usize::from(!take_back(&mut stretches, stretch, position)),
+            ArchiveLine::Restored {
+                stretch, message, ..
+            } => skipped += usize::from(!restore(&mut stretches, stretch, *message)),
             ArchiveLine::Read {
                 bytes,
                 hash,
@@ -573,6 +624,30 @@ pub fn archive_path(data: &Path, session: &str) -> PathBuf {
 /// refused; a file of another shape is refused with the reason.
 pub fn read_archive(data: &Path, session: &str) -> Result<Option<Archive>, SessionError> {
     Ok(read_archive_print(data, session)?.map(|(a, _)| a))
+}
+
+/// The messages of `sessions` that the person took back by what their
+/// archives know, with their time. An archive that cannot be read, or none,
+/// says nothing.
+pub(crate) fn taken_back(
+    data: &Path,
+    sessions: &std::collections::BTreeSet<&str>,
+) -> crate::strand::TakenBack {
+    let mut out = crate::strand::TakenBack::new();
+    for s in sessions {
+        let text = read_own_file(&archive_path(data, s)).ok().flatten();
+        // Most chats have none: their archives are not parsed.
+        let Some(a) = text
+            .filter(|t| t.contains("\"withdrawn\"") || t.contains("\"taken_back\":true"))
+            .and_then(|t| parse_archive(&t, s).ok())
+        else {
+            continue;
+        };
+        let last = a.latest().map_or(&[][..], |x| &x.messages);
+        let back = last.iter().filter(|m| m.taken_back);
+        out.extend(back.filter_map(|m| Some((s.to_string(), m.time.clone()?))));
+    }
+    out
 }
 
 /// The length and hash (20 hex digits of SHA-256) of an archive file's
@@ -683,6 +758,18 @@ fn points_of(t: &Transcript) -> Vec<(u64, String)> {
     out
 }
 
+/// True when `t` shows a message from before the last one of `s` that `s`
+/// does not hold: the chat is read from an earlier time on than it was.
+fn lacks_earlier(s: &Stretch, t: &Transcript) -> bool {
+    s.messages.last().is_some_and(|last| {
+        t.messages.iter().any(|m| {
+            m.position < last.position
+                && !m.taken_back
+                && !s.messages.iter().any(|x| x.position == m.position)
+        })
+    })
+}
+
 /// The lines that bring the archive up to `t`, the transcript as read now
 /// (with the archive's furthest point among its marks). A pure decision:
 /// - no archive: the header, the first stretch, every message, the points;
@@ -690,6 +777,8 @@ fn points_of(t: &Transcript) -> Vec<(u64, String)> {
 ///   point: what was taken back since of the archived ones, the messages
 ///   after the last archived one (the last one again when its turn went
 ///   on), and the new points;
+/// - they do, but `t` shows messages from before the archived ones: a new
+///   stretch, as next;
 /// - they do not: a new stretch with every message; the earlier stretches
 ///   stay. So does a transcript that is shorter than the archived part now
 ///   (`size_now`, taken under the lock), and a stretch read by older
@@ -720,6 +809,7 @@ pub fn plan_append(
         Some(s) => match s.reach() {
             None => Some(NO_MARK_STRETCH),
             Some((n, h)) => match known_hash(t, n) {
+                Some(x) if x == h && lacks_earlier(s, t) => Some(EARLIER_STRETCH),
                 Some(x) if x == h => None,
                 Some(_) => Some(REWRITTEN_STRETCH),
                 None if size_now.is_some_and(|s| s < n) => Some(REWRITTEN_STRETCH),
@@ -764,13 +854,22 @@ pub fn plan_append(
     match (restart, latest) {
         (None, Some(s)) => {
             lines.extend(back);
+            let restored = archive.map_or(Vec::new(), |a| a.restored_by(t));
             let last = s.messages.last().cloned().map(|mut l| {
+                if let Some(r) = restored.last().filter(|r| r.position == l.position) {
+                    return r.clone();
+                }
                 let taken = |m: &TypedMessage| m.taken_back && m.position == l.position;
                 if t.messages.iter().any(taken) {
                     l.take_back();
                 }
                 l
             });
+            lines.extend(restored.into_iter().map(|m| ArchiveLine::Restored {
+                stretch: s.number,
+                at: now.to_string(),
+                message: Box::new(m),
+            }));
             for m in &t.messages {
                 match &last {
                     Some(l) if m.position < l.position => {}
@@ -1096,8 +1195,10 @@ fn follows(m: &ArchivedMessage, earlier: &[ArchivedMessage]) -> bool {
 /// message on when the archive's furthest point still hashes the same (the
 /// bytes before are hashed, not parsed), else from the start; also from the
 /// start when the archive does not say since when the text is that the
-/// message answers (a line written before it kept that time), and when turns
-/// were taken back: which ones they were only the whole text tells. The
+/// message answers (a line written before it kept that time), when the queue
+/// does not say that it was archived (`archived`: it may be read from an
+/// earlier time on now), and when turns were taken back: which ones they were
+/// only the whole text tells. The
 /// transcript and the bytes parsed.
 fn read_for_archive(
     path: &Path,
@@ -1118,8 +1219,10 @@ fn read_for_archive(
     if let (Some(s), Some((n, h))) = (latest, reach)
         && s.parser == PARSER_VERSION
         && s.stats.taken_back == 0
+        && archived.is_some()
         && let Some((last, earlier)) = s.messages.split_last()
         && last.end <= n
+        && !last.taken_back
         && (last.asked.is_none() || last.asked_from.is_some() || follows(last, earlier))
     {
         let resume = Resume {
@@ -1317,13 +1420,10 @@ pub(crate) fn pre_read(
 }
 
 /// Archive one session: the transcript is read and hashed without the
-/// lock (or was read already by the sweep's queue step: `pre`); the lock
-/// is taken only to read the archive's end again, check that neither it
-/// nor the queue entry moved meanwhile, and append. When either moved,
-/// nothing is written: the next sweep takes it. `None` when it is no
-/// longer due or its transcript is not there; else the step (undecided
-/// when left for later) and the bytes read. `between` runs after the read,
-/// before the lock (tests write there).
+/// lock ([`look`]); the lock is taken only to put it in ([`put`]). `None`
+/// when it is no longer due or its transcript is not there; else the step
+/// (undecided when left for later) and the bytes read. `between` runs after
+/// the read, before the lock (tests write there).
 pub(crate) fn archive_one(
     data: &Path,
     session: &str,
@@ -1335,46 +1435,83 @@ pub(crate) fn archive_one(
     let Some(e) = q.entries.iter().find(|e| e.session_id == session) else {
         return Ok(None);
     };
-    if !archive_due(e) {
+    let Some(p) = look(data, e, pre)? else {
         return Ok(None);
-    }
-    let (stamp, size, before, read, entry_then) = match pre {
-        Some(p) if p.entry.session_id == session => (p.stamp, p.size, p.before, p.read, p.entry),
-        _ => {
-            let path = PathBuf::from(&e.transcript);
-            let Some(st): Option<Stat> = stat(&path) else {
-                return Ok(None);
-            };
-            if std::fs::symlink_metadata(&path).is_ok_and(|m| europenny_intake::not_local(&m)) {
-                return Ok(None);
-            }
-            let before = read_archive_print(data, session)?;
-            if latest_by_newer(before.as_ref()) {
-                return Ok(None);
-            }
-            let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
-            let read = read_for_archive(
-                &path,
-                st.size,
-                session,
-                before.as_ref().map(|(a, _)| a),
-                &marks,
-                e.archived.as_deref(),
-            );
-            (st.stamp, st.size, before, read, e.clone())
-        }
     };
-    let read_bytes = read.as_ref().map_or(size, |(_, n)| *n);
     between();
     let lock = JournalLock::acquire(data)?;
     let mut q = read_queue(data)?;
-    let Some(e) = q.entries.iter_mut().find(|e| e.session_id == session) else {
+    let mut changed = false;
+    let out = put(&lock, &mut q, p, now, &mut changed);
+    if changed {
+        store_queue(&lock, &q)?;
+    }
+    out
+}
+
+/// Read the transcript of `e` for the archive, without the lock (or take the
+/// read the sweep's queue step made already: `pre`). `None` when it is not
+/// due, not there or not on this computer, or a newer version took it in.
+pub(crate) fn look(
+    data: &Path,
+    e: &QueueEntry,
+    pre: Option<PreRead>,
+) -> Result<Option<PreRead>, SessionError> {
+    if !archive_due(e) {
+        return Ok(None);
+    }
+    if let Some(p) = pre.filter(|p| p.entry.session_id == e.session_id) {
+        return Ok(Some(p));
+    }
+    let path = PathBuf::from(&e.transcript);
+    let Some(st): Option<Stat> = stat(&path) else {
         return Ok(None);
     };
-    let now_print = read_archive_print(data, session)?;
-    let moved = now_print.as_ref().map(|(_, p)| p) != before.as_ref().map(|(_, p)| p)
-        || e.archived != entry_then.archived
-        || e.forgotten != entry_then.forgotten;
+    if std::fs::symlink_metadata(&path).is_ok_and(|m| europenny_intake::not_local(&m)) {
+        return Ok(None);
+    }
+    let before = read_archive_print(data, &e.session_id)?;
+    if latest_by_newer(before.as_ref()) {
+        return Ok(None);
+    }
+    let marks: Vec<u64> = noted_part(e).map(|(n, _)| n).into_iter().collect();
+    let read = read_for_archive(
+        &path,
+        st.size,
+        &e.session_id,
+        before.as_ref().map(|(a, _)| a),
+        &marks,
+        e.archived.as_deref(),
+    );
+    Ok(Some(PreRead {
+        stamp: st.stamp,
+        size: st.size,
+        before,
+        entry: e.clone(),
+        read,
+    }))
+}
+
+/// Put what was read into the archive under the held lock, `q` being the
+/// queue as read under it: the archive's end is read again, and when it or
+/// the queue entry moved meanwhile, nothing is written and the next sweep
+/// takes it. `changed` is set when `q` has to be stored.
+fn put(
+    lock: &JournalLock,
+    q: &mut QueueFile,
+    p: PreRead,
+    now: &str,
+    changed: &mut bool,
+) -> Result<Option<(ArchiveStep, u64)>, SessionError> {
+    let read_bytes = p.read.as_ref().map_or(p.size, |(_, n)| *n);
+    let session = &p.entry.session_id;
+    let Some(e) = q.entries.iter_mut().find(|e| e.session_id == *session) else {
+        return Ok(None);
+    };
+    let now_print = read_archive_print(lock.data_dir(), session)?;
+    let moved = now_print.as_ref().map(|(_, p)| p) != p.before.as_ref().map(|(_, p)| p)
+        || e.archived != p.entry.archived
+        || e.forgotten != p.entry.forgotten;
     if moved || !archive_due(e) {
         let step = ArchiveStep {
             undecided: true,
@@ -1382,7 +1519,7 @@ pub(crate) fn archive_one(
         };
         return Ok(Some((step, read_bytes)));
     }
-    let t = match read {
+    let t = match p.read {
         Ok((t, _)) => t,
         Err(err) => {
             if let TranscriptError::Unreadable(r) = &err
@@ -1395,12 +1532,12 @@ pub(crate) fn archive_one(
                 e.reason = Some(r.clone());
             } else {
                 // Looked at: tried again when the transcript changes.
-                e.archived = Some(stamp.clone());
+                e.archived = Some(p.stamp.clone());
                 e.archived_parser = Some(PARSER_VERSION);
             }
-            store_queue(&lock, &q)?;
+            *changed = true;
             return Err(SessionError::Unreadable {
-                session: session.to_string(),
+                session: session.clone(),
                 reason: match err {
                     TranscriptError::Unreadable(r) => r,
                     TranscriptError::Io(e) => format!("it cannot be read: {e}"),
@@ -1409,15 +1546,92 @@ pub(crate) fn archive_one(
         }
     };
     let step = take_in(
-        &lock,
+        lock,
         e,
         &t,
-        &stamp,
+        &p.stamp,
         now,
         now_print.as_ref().map(|(a, _)| a),
     )?;
-    store_queue(&lock, &q)?;
+    *changed = true;
     Ok(step.map(|s| (s, read_bytes)))
+}
+
+/// How many chats, and how many bytes of them, are read before the lock is
+/// taken once to put them in: the queue is written once for all of them. A
+/// crash before it is written loses nothing: the archive has the chats, and
+/// the next sweep finds them there.
+const BATCH_CHATS: usize = 50;
+const BATCH_BYTES: u64 = 8 * 1024 * 1024;
+/// How long the lock is held for them at most, but for the chat at hand: a
+/// chat that notes something meanwhile waits up to two seconds.
+const HOLD: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// Count what became of one chat.
+fn count(a: &mut ArchiveSweep, id: &str, out: Result<Option<(ArchiveStep, u64)>, SessionError>) {
+    match out {
+        Ok(Some((step, parsed))) => {
+            a.bytes += parsed;
+            if step.agents_unread > 0 {
+                a.warnings.push(format!(
+                    "session {id}: {} subagent transcripts were not read to their end (at most {} MB per chat and sweep); files they wrote may be missing in recent_work",
+                    step.agents_unread,
+                    AGENT_BYTES / (1024 * 1024)
+                ));
+            }
+            if step.undecided {
+                // Moved meanwhile: the next sweep takes it.
+                a.remaining += 1;
+            } else if step.lines > 0 {
+                a.sessions += 1;
+                a.messages += step.messages;
+                a.stretches += usize::from(step.new_stretch);
+            }
+        }
+        Ok(None) => {}
+        // The sweep names all of these in one line.
+        Err(SessionError::Unreadable { reason, .. }) if reason.starts_with(NONE_TYPED) => {}
+        Err(e) => a
+            .warnings
+            .push(format!("session {id} was not archived: {e}")),
+    }
+}
+
+/// Put what was read into the archive, the lock taken anew after `hold`: at
+/// least one chat goes in each time, however long the queue takes to read.
+/// When the lock or the queue is not to be had, how many chats are left, and
+/// why.
+pub(crate) fn put_in(
+    data: &Path,
+    batch: Vec<PreRead>,
+    now: &str,
+    hold: std::time::Duration,
+    a: &mut ArchiveSweep,
+) -> Result<(), (usize, SessionError)> {
+    let mut batch = batch.into_iter();
+    while let Some(first) = batch.next() {
+        let left = batch.len() + 1;
+        let lock = JournalLock::acquire(data).map_err(|e| (left, e.into()))?;
+        let mut q = read_queue(data).map_err(|e| (left, e))?;
+        let held = std::time::Instant::now();
+        let mut changed = false;
+        let mut next = Some(first);
+        while let Some(p) = next {
+            let id = p.entry.session_id.clone();
+            let out = put(&lock, &mut q, p, now, &mut changed);
+            count(a, &id, out);
+            next = (held.elapsed() < hold).then(|| batch.next()).flatten();
+        }
+        if changed {
+            store_queue(&lock, &q).map_err(|e| (batch.len(), e))?;
+        }
+    }
+    Ok(())
+}
+
+/// Why the rest of the chats is left for the next sweep.
+fn waits(e: &SessionError) -> String {
+    format!("the copy of the chats goes on with the next sweep: {e}")
 }
 
 /// The sweep's archive phase: every registered transcript that is new or
@@ -1472,36 +1686,47 @@ fn sweep_archive_with(
         a.remaining = order.len();
         return Ok(());
     }
-    for (i, id) in order.iter().enumerate() {
-        if i > 0 && a.bytes >= bound {
-            a.remaining += order.len() - i;
-            break;
-        }
-        match archive_one(data, id, now, &mut || {}, pre.remove(id)) {
-            Ok(Some((step, parsed))) => {
-                a.bytes += parsed;
-                if step.agents_unread > 0 {
-                    a.warnings.push(format!(
-                        "session {id}: {} subagent transcripts were not read to their end (at most {} MB per chat and sweep); files they wrote may be missing in recent_work",
-                        step.agents_unread,
-                        AGENT_BYTES / (1024 * 1024)
-                    ));
-                }
-                if step.undecided {
-                    // Moved meanwhile: the next sweep takes it.
-                    a.remaining += 1;
-                } else if step.lines > 0 {
-                    a.sessions += 1;
-                    a.messages += step.messages;
-                    a.stretches += usize::from(step.new_stretch);
-                }
+    let mut at = 0;
+    while at < order.len() {
+        // Read without the lock.
+        let queue = match read_queue(data) {
+            Ok(q) => q.entries,
+            Err(e) => {
+                a.warnings.push(waits(&e));
+                a.remaining += order.len() - at;
+                return Ok(());
             }
-            Ok(None) => {}
-            // The sweep names all of these in one line.
-            Err(SessionError::Unreadable { reason, .. }) if reason.starts_with(NONE_TYPED) => {}
-            Err(e) => a
-                .warnings
-                .push(format!("session {id} was not archived: {e}")),
+        };
+        let mut batch: Vec<PreRead> = Vec::new();
+        let mut parsed = 0;
+        let first = at;
+        while at < order.len()
+            && at - first < BATCH_CHATS
+            && parsed < BATCH_BYTES
+            && (at == 0 || a.bytes + parsed < bound)
+        {
+            let id = &order[at];
+            at += 1;
+            let Some(e) = queue.iter().find(|e| e.session_id == *id) else {
+                continue;
+            };
+            match look(data, e, pre.remove(id)) {
+                Ok(Some(p)) => {
+                    parsed += p.read.as_ref().map_or(p.size, |(_, n)| *n);
+                    batch.push(p);
+                }
+                Ok(None) => {}
+                Err(e) => count(a, id, Err(e)),
+            }
+        }
+        if let Err((left, e)) = put_in(data, batch, now, HOLD, a) {
+            a.warnings.push(waits(&e));
+            a.remaining += left + order.len() - at;
+            return Ok(());
+        }
+        if a.bytes >= bound {
+            a.remaining += order.len() - at;
+            break;
         }
     }
     if a.sessions > 0 {
@@ -1534,6 +1759,20 @@ pub struct ForgetReport {
     pub queue_marked: bool,
     /// The entry's state afterwards.
     pub state: Option<State>,
+    /// The other chats of its thread (Codex: it was set back and goes on in
+    /// another file, which can hold the same words): forgotten with it.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub with: Vec<ForgottenWith>,
+}
+
+/// Another chat of a forgotten thread.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForgottenWith {
+    pub session: String,
+    /// Its archive file, relative to the data folder, when there is one,
+    /// and its size.
+    pub archive: Option<String>,
+    pub bytes: u64,
 }
 
 impl ForgetReport {
@@ -1569,13 +1808,93 @@ impl ForgetReport {
                     .unwrap_or_default()
             ));
         }
+        if !self.with.is_empty() {
+            let each = self.with.iter().map(|w| match &w.archive {
+                Some(p) => format!(
+                    "{} {p} ({} bytes)",
+                    if self.dry_run {
+                        "would remove"
+                    } else {
+                        "removed"
+                    },
+                    w.bytes
+                ),
+                None => format!("{} (no archive file)", w.session),
+            });
+            s.push_str(&format!(
+                "; with it the other chats of its thread: {}",
+                each.collect::<Vec<_>>().join(", ")
+            ));
+        }
         s.push_str("; records already noted stay\n");
         s
     }
 }
 
-/// Delete a session's archive at the person's word: remove the file (only
-/// a regular file below the tool's folder; a link is refused) and mark the
+/// Mark an entry as forgotten; its state afterwards.
+fn forget_entry(e: &mut QueueEntry, now: &str) -> State {
+    e.forgotten = Some(now.to_string());
+    e.archived = None;
+    e.archived_parser = None;
+    e.archived_position = None;
+    if e.state == State::Archived {
+        e.state = State::Gone;
+        e.reason = Some(
+            "the transcript is gone and the person deleted its archive (session forget)".into(),
+        );
+    }
+    e.state
+}
+
+/// The size of a session's archive file, `None` when there is none; a link
+/// or anything but a regular file is refused.
+fn removable(data: &Path, session: &str) -> Result<Option<u64>, SessionError> {
+    let path = archive_path(data, session);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => Ok(Some(m.len())),
+        Ok(_) => Err(SessionError::refused(format!(
+            "{} is a link or not a regular file; it is not removed",
+            europenny_intake::shown(&path)
+        ))),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(SessionError::refused(format!(
+            "{} cannot be looked at: {e}",
+            europenny_intake::shown(&path)
+        ))),
+    }
+}
+
+/// The sessions that have an archive file, by the names in its folder.
+fn archived_names(data: &Path) -> Result<Vec<String>, SessionError> {
+    let dir = data.join("_europenny").join(SESSIONS_DIR).join(RAW_DIR);
+    let unread = |e: std::io::Error| {
+        SessionError::refused(format!(
+            "{} cannot be listed: {e}",
+            europenny_intake::shown(&dir)
+        ))
+    };
+    let files = match std::fs::read_dir(&dir) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(unread(e)),
+    };
+    let mut out = Vec::new();
+    for f in files {
+        let name = f.map_err(unread)?.file_name();
+        out.extend(
+            name.to_str()
+                .and_then(|n| n.strip_suffix(".jsonl"))
+                .map(str::to_string),
+        );
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// Delete a session's archive at the person's word, and with it those of the
+/// other chats of its thread, also one the queue has no line for: remove the
+/// files (only regular files below the tool's folder; with a link among them
+/// nothing is removed) and mark the
 /// queue entry, so it is never archived again; a session kept only there is
 /// gone then. Records already noted stay. There is no undo. Under the write lock with a run
 /// log line; `dry_run` reads only. The caller refuses it under
@@ -1597,18 +1916,8 @@ pub fn forget(
     } else {
         Some(JournalLock::acquire(data)?)
     };
-    let path = archive_path(data, session);
-    let meta = std::fs::symlink_metadata(&path).ok();
-    if meta
-        .as_ref()
-        .is_some_and(|m| m.file_type().is_symlink() || !m.is_file())
-    {
-        return Err(SessionError::refused(format!(
-            "{} is a link or not a regular file; it is not removed",
-            europenny_intake::shown(&path)
-        )));
-    }
-    let messages = match meta {
+    let size = removable(data, session)?;
+    let messages = match size {
         Some(_) => read_archive(data, session)
             .ok()
             .flatten()
@@ -1616,8 +1925,25 @@ pub fn forget(
         None => 0,
     };
     let mut q = read_queue(data)?;
+    let thread = crate::client::thread_of(session);
+    let mut others = archived_names(data)?;
+    others.extend(q.entries.iter().map(|e| e.session_id.clone()));
+    others.retain(|id| id != session && crate::client::thread_of(id) == thread);
+    others.sort();
+    others.dedup();
+    let with = others
+        .into_iter()
+        .map(|id| {
+            let size = removable(data, &id)?;
+            Ok(ForgottenWith {
+                archive: size.map(|_| format!("{RAW_FOLDER}/{}", archive_name(&id))),
+                bytes: size.unwrap_or(0),
+                session: id,
+            })
+        })
+        .collect::<Result<Vec<_>, SessionError>>()?;
     let entry = q.entries.iter_mut().find(|e| e.session_id == session);
-    if meta.is_none() && entry.is_none() {
+    if size.is_none() && entry.is_none() && with.is_empty() {
         return Err(SessionError::refused(format!(
             "the session `{session}` has no archive and is not in the queue"
         )));
@@ -1625,44 +1951,49 @@ pub fn forget(
     let mut rep = ForgetReport {
         session: session.to_string(),
         dry_run,
-        archive: meta
-            .as_ref()
-            .map(|_| format!("{RAW_FOLDER}/{}", archive_name(session))),
-        bytes: meta.as_ref().map_or(0, std::fs::Metadata::len),
+        archive: size.map(|_| format!("{RAW_FOLDER}/{}", archive_name(session))),
+        bytes: size.unwrap_or(0),
         messages,
         queue_marked: entry.is_some(),
         state: None,
+        with,
     };
     if let Some(e) = entry {
-        e.forgotten = Some(now.to_string());
-        e.archived = None;
-        e.archived_parser = None;
-        e.archived_position = None;
-        if e.state == State::Archived {
-            e.state = State::Gone;
-            e.reason = Some(
-                "the transcript is gone and the person deleted its archive (session forget)".into(),
-            );
+        rep.state = Some(forget_entry(e, now));
+    }
+    let mut marked = rep.queue_marked;
+    for e in &mut q.entries {
+        if rep.with.iter().any(|w| w.session == e.session_id) {
+            forget_entry(e, now);
+            marked = true;
         }
-        rep.state = Some(e.state);
     }
     let Some(lock) = lock else {
         return Ok(rep);
     };
     // The mark first: should the removal fail, the session is still never
     // archived or read from its archive again.
-    if rep.queue_marked {
+    if marked {
         store_queue(&lock, &q)?;
+    }
+    for w in rep.with.iter().filter(|w| w.archive.is_some()) {
+        lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(&w.session))?;
     }
     if rep.archive.is_some() {
         lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(session))?;
     }
+    let others: String = rep
+        .with
+        .iter()
+        .filter(|w| w.archive.is_some())
+        .map(|w| format!(", and of {} ({} bytes)", w.session, w.bytes))
+        .collect();
     let _ = lock.note(
         &JournalEntry::new("session_forget", "ok")
             .id(session.to_string())
             .path(RAW_FOLDER, "")
             .detail(format!(
-                "the person deleted the archive of session {session} ({} bytes, {} typed messages); records already noted stay",
+                "the person deleted the archive of session {session} ({} bytes, {} typed messages){others}; records already noted stay",
                 rep.bytes, rep.messages
             )),
     );
@@ -1733,11 +2064,14 @@ impl ChatMessage {
         paths.chain(pages)
     }
 
-    /// Leave out the person's words, and what they name in them.
+    /// Leave out the person's words, what they name in them and what they
+    /// pasted.
     pub(crate) fn take_back(&mut self) {
         self.text.clear();
         self.folded.clear();
         self.given.clear();
+        self.pasted = 0;
+        self.pastes = Arc::default();
     }
 
     /// The message with what its turn touched; relative paths the person
@@ -1975,7 +2309,13 @@ pub fn archived_chats_cached(
         if view.closed.iter().any(|(e, _)| e.session_id == id) {
             continue;
         }
-        let boundary = search_boundary(entries.iter().find(|e| e.session_id == id), cfg);
+        // The copy of a set-back chat whose thread was forgotten before
+        // that went for all its files.
+        let entry = entries.iter().find(|e| e.session_id == id);
+        if entry.is_some_and(|e| e.forgotten.is_some()) {
+            continue;
+        }
+        let boundary = search_boundary(entry, cfg);
         let cached = cache
             .files
             .get(&name)

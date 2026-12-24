@@ -20,6 +20,7 @@ use std::io::{BufRead, BufReader, Read as _};
 use std::path::Path;
 
 mod codex;
+mod tree;
 #[cfg(test)]
 pub(crate) use codex::tests as codex_tests;
 
@@ -276,11 +277,13 @@ pub struct TypedMessage {
 }
 
 /// The blocks of a message the person took back: the length of each block
-/// of their words in place of it.
+/// of their words, and of what they pasted, in place of it.
 pub(crate) fn without_words(segments: &mut [Segment]) {
     for s in segments {
-        if let Segment::Own(t) = s {
-            *s = Segment::Injected(t.chars().count());
+        match s {
+            Segment::Own(t) => *s = Segment::Injected(t.chars().count()),
+            Segment::Pasted(n) => *s = Segment::Injected(*n),
+            Segment::Injected(_) | Segment::Image => {}
         }
     }
 }
@@ -323,6 +326,7 @@ impl TypedMessage {
     /// stays, as of text that is not theirs.
     pub(crate) fn take_back(&mut self) {
         self.taken_back = true;
+        self.pastes.clear();
         without_words(&mut self.segments);
     }
 
@@ -438,11 +442,7 @@ impl TypedMessage {
         if whole.chars().count() <= WHOLE_MESSAGE_CHARS {
             // Whole, or whole but for the questions it closes with: a
             // question states nothing, and it is kept as the sentence after.
-            let own = self.segments.iter().filter_map(|s| match s {
-                Segment::Own(t) => Some(t.as_str()),
-                _ => None,
-            });
-            let statement = statement_of(&own.collect::<Vec<_>>().join(" "));
+            let statement = statement_of(&self.own_lines());
             if let Some((head, question)) = &statement
                 && *head == q
             {
@@ -508,9 +508,33 @@ impl TypedMessage {
                 }
             }
         }
+        // The statement before a closing question in the same sentence.
+        if let Some((head, question)) = statement_of(&self.own_lines()) {
+            let b = Sentences::of(&head, true, true, (true, true));
+            if let Some(s) = b.text.len().checked_sub(q.len())
+                && b.text.ends_with(q.as_str())
+                && let Some((first, _)) = b.whole_sentences(s, b.text.len())
+            {
+                let before = first.checked_sub(1).map(|k| b.piece(k));
+                return QuoteCheck::Sentences {
+                    before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
+                    after: head_chars(&question, CONTEXT_CHARS),
+                    asks: true,
+                };
+            }
+        }
         QuoteCheck::NotWholeSentences {
             enclosing: around.unwrap_or_default(),
         }
+    }
+
+    /// The person's own words with their line breaks.
+    fn own_lines(&self) -> String {
+        let own = self.segments.iter().filter_map(|s| match s {
+            Segment::Own(t) => Some(t.as_str()),
+            _ => None,
+        });
+        own.collect::<Vec<_>>().join(" ")
     }
 }
 
@@ -917,9 +941,13 @@ pub struct ReadStats {
     /// the reader knows, by what started them (the client's name for it).
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub not_typed: BTreeMap<String, u64>,
-    /// Codex: messages of turns the person took back, kept without words.
+    /// Messages the person took back, kept without words.
     #[serde(skip_serializing_if = "none")]
     pub taken_back: u64,
+    /// Claude Code: messages on a branch the chat did not go on from, with
+    /// no proof that the person took them back: kept with their words.
+    #[serde(skip_serializing_if = "none")]
+    pub branched: u64,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
@@ -973,6 +1001,7 @@ impl ReadStats {
                 all
             },
             taken_back: f(base.taken_back, self.taken_back, before.taken_back),
+            branched: f(base.branched, self.branched, before.branched),
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
             unfinished_tail: self.unfinished_tail,
@@ -1424,6 +1453,44 @@ struct RawLine {
     /// An `attachment` line's payload; read only when it is a
     /// `queued_command`.
     attachment: Option<serde_json::Value>,
+    uuid: Option<String>,
+    #[serde(rename = "parentUuid")]
+    parent: Option<String>,
+    #[serde(rename = "logicalParentUuid")]
+    logical_parent: Option<String>,
+}
+
+/// A `last-prompt` line: `explicit` when the person set the chat back.
+#[derive(Debug, Deserialize)]
+struct LastPrompt {
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    explicit: Option<bool>,
+    #[serde(rename = "sessionId")]
+    session_id: Option<String>,
+}
+
+/// What a line is for the shape of a branch. A pure decision.
+fn role_of(raw: &RawLine) -> tree::Role {
+    use tree::Role;
+    let result = |c: &RawContent| matches!(c, RawContent::Blocks(b) if b.iter().any(|b| b.kind.as_deref() == Some("tool_result")));
+    let content = raw.message.as_ref().and_then(|m| m.content.as_ref());
+    match raw.kind.as_deref() {
+        Some("assistant") => Role::Work,
+        Some("user")
+            if raw.is_sidechain == Some(true)
+                || raw.is_compact_summary == Some(true)
+                || content.is_some_and(result) =>
+        {
+            Role::Work
+        }
+        Some("user") if raw.is_meta != Some(true) => Role::Prompt,
+        Some("attachment") => match &raw.attachment {
+            Some(a) if queued_prompt(a, &mut Vec::new()).is_some() => Role::Work,
+            _ => Role::Other,
+        },
+        _ => Role::Other,
+    }
 }
 
 /// A `user` line that may be a typed message under one of the two rules.
@@ -1742,6 +1809,11 @@ struct Builder {
     /// A read that starts in the middle: the format known from elsewhere
     /// and the typed messages before it.
     tail: Option<(TranscriptFormat, usize)>,
+    /// Claude Code: how the lines hang together.
+    tree: tree::Tree,
+    /// What the assistant says in the line being read, as much as an answer
+    /// to it needs.
+    said_here: Vec<(Option<String>, String)>,
 }
 
 impl Builder {
@@ -1772,6 +1844,7 @@ impl Builder {
             return codex::line(self, bytes);
         }
         if !may_matter(bytes) {
+            self.place(bytes);
             // Bookkeeping. The first few are parsed to learn their types
             // and that the file is JSON at all; the rest are only counted.
             if self.stats.skipped < 50 {
@@ -1797,6 +1870,7 @@ impl Builder {
             Err(_) => {
                 // A known type with fields of an unexpected shape: not a
                 // line the reader can trust.
+                self.place(bytes);
                 self.stats.unparsable += 1;
                 return;
             }
@@ -1816,6 +1890,14 @@ impl Builder {
             until: raw.timestamp.as_deref().and_then(utc),
             ..Touched::default()
         });
+        let mut raw = raw;
+        let link = tree::Link {
+            uuid: raw.uuid.take(),
+            parent: raw.parent.take(),
+            logical_parent: raw.logical_parent.take(),
+        };
+        let role = role_of(&raw);
+        let candidates = self.candidates.len();
         match raw.kind.as_deref() {
             Some("user" | "assistant") if foreign => {
                 // Another session's line in this file: counted, never read
@@ -1842,8 +1924,29 @@ impl Builder {
             Some("attachment") => self.attachment(raw),
             _ => self.stats.skipped += 1,
         }
+        let typed = (self.candidates.len() > candidates).then_some(candidates);
+        let said = std::mem::take(&mut self.said_here);
+        self.tree.add(link, role, typed, said);
         if let Some(here) = here {
             self.turn().merge(here);
+        }
+    }
+
+    /// The place of a line that is not read further: the next message may go
+    /// on from it. And the client's line that the person set the chat back.
+    fn place(&mut self, bytes: &[u8]) {
+        if contains(bytes, b"\"parentUuid\"") {
+            if let Ok(link) = serde_json::from_slice(bytes) {
+                self.tree.add(link, tree::Role::Other, None, Vec::new());
+            }
+        } else if bytes.len() < 4096
+            && contains(bytes, b"\"explicit\"")
+            && let Ok(l) = serde_json::from_slice::<LastPrompt>(bytes)
+            && l.kind.as_deref() == Some("last-prompt")
+            && l.explicit == Some(true)
+            && (self.expected.is_none() || l.session_id == self.expected)
+        {
+            self.tree.set_back();
         }
     }
 
@@ -2048,6 +2151,11 @@ impl Builder {
         }
         for b in blocks {
             if b.kind.as_deref() == Some("text") {
+                let mut t = b.text.as_deref().unwrap_or_default().trim().to_string();
+                keep_tail(&mut t, MAX_ASKED_CHARS + 1);
+                if !t.is_empty() {
+                    self.said_here.push((time.clone(), t));
+                }
                 self.said(time.as_ref(), b.text.as_deref().unwrap_or_default());
             }
         }
@@ -2069,7 +2177,7 @@ impl Builder {
         }
     }
 
-    fn finish(self) -> Result<Transcript, TranscriptError> {
+    fn finish(mut self) -> Result<Transcript, TranscriptError> {
         if let Some(r) = &self.resume {
             // Resumed at an archived message: the format is the archive's.
             // An older-format stretch whose new lines carry the marker has
@@ -2084,7 +2192,10 @@ impl Builder {
                     "the archived message is not where it was; read from the start".into(),
                 ));
             }
-            if self.codex.set_back {
+            // Of Claude Code, also when a line goes on from one of the part
+            // not read, or the new part branches: that may be a rewind.
+            let t = &self.tree;
+            if self.codex.set_back || t.said || t.unknown_parent || t.forked {
                 return Err(TranscriptError::Unreadable(
                     "turns were taken back since the archived part; read from the start".into(),
                 ));
@@ -2173,16 +2284,45 @@ impl Builder {
         let mut since = AssistantText::default();
         let mut sources: BTreeMap<usize, AssistantText> = BTreeMap::new();
         let first_from = self.resume.as_ref().and_then(|r| r.asked_from.clone());
-        for c in self.candidates {
-            let typed = match format {
-                TranscriptFormat::Origin => c.by_origin,
-                TranscriptFormat::NoTypedMarker => c.by_shape,
-            };
+        // In a part of the file the branches are not known: only that the
+        // chat was set back.
+        let said = self.tree.said && self.tail.is_some();
+        let (back, aside) = match whole {
+            true => self.tree.finish(),
+            false => Default::default(),
+        };
+        // What the first message taken back answered: what the next one that
+        // counts answers.
+        let mut answered: Option<AssistantText> = None;
+        let counts = |c: &Candidate| match format {
+            TranscriptFormat::Origin => c.by_origin,
+            TranscriptFormat::NoTypedMarker => c.by_shape,
+        };
+        let typed: Vec<bool> = self.candidates.iter().map(counts).collect();
+        let mut answers = match whole {
+            true => self.tree.answers(&typed),
+            false => Default::default(),
+        };
+        for (i, mut c) in self.candidates.into_iter().enumerate() {
+            let typed = counts(&c);
             if format == TranscriptFormat::Origin && c.by_shape && !c.by_origin {
                 stats.without_origin += 1;
             }
             for (time, text) in c.asked.asked {
                 since.push(time, &text);
+            }
+            if back.contains(&i) {
+                answered.get_or_insert_with(|| since.clone());
+                stats.taken_back += u64::from(typed);
+                c.taken_back = true;
+                c.pastes.clear();
+                without_words(&mut c.segments);
+            } else {
+                since = answered.take().unwrap_or(since);
+                stats.branched += u64::from(typed && aside.contains(&i));
+            }
+            if let Some(a) = answers.remove(&i) {
+                since = a;
             }
             if typed {
                 let position = base + messages.len() + 1;
@@ -2253,7 +2393,7 @@ impl Builder {
             stats_before: None,
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
-            set_back: self.codex.set_back,
+            set_back: self.codex.set_back || said || !back.is_empty(),
             before_first,
             agents_unread: 0,
             agents_read: false,
@@ -3405,7 +3545,7 @@ pub(crate) mod tests {
                 "wann ist es live?",
             ),
             (
-                "We cancel. no, we keep it, what does it cost? And when?",
+                "We cancel. no, we keep it - what does it cost? And when?",
                 "We cancel. no, we keep it",
                 "what does it cost? And when?",
             ),
@@ -3434,6 +3574,67 @@ pub(crate) mod tests {
             assert!(matches!(
                 msg(text).check_quote(part),
                 QuoteCheck::QuoteWhole { message } if message == text
+            ));
+        }
+        // The message as it was typed, and half of it that says more.
+        let real = msg("yes to all - what makes it live from the codex pr?");
+        assert!(matches!(
+            real.check_quote("yes to all"),
+            QuoteCheck::Sentences { asks: true, .. }
+        ));
+        for text in [
+            "yes, but only if the rent stays, ok?",
+            "yes - but what does it cost?",
+            "ja, aber nur wenn die Miete bleibt, ok?",
+            "yes, can we do it only if he pays?",
+            "yes - is that fine unless he objects?",
+            "ja - geht das auch, wenn er nicht zahlt?",
+        ] {
+            for q in ["yes", "yes.", "ja", "yes, but only if the rent stays"] {
+                let c = msg(text).check_quote(q);
+                assert!(
+                    matches!(c, QuoteCheck::NotFound | QuoteCheck::QuoteWhole { .. }),
+                    "{text}: {q}: {c:?}"
+                );
+            }
+        }
+        // A question in a sentence of its own: the statement is proposed.
+        for (text, q) in [
+            (
+                "Yes, cancel the contract. Do you know if I need to sign?",
+                "Yes, cancel the contract.",
+            ),
+            ("Ja, passt. Aber wann kommt die Rechnung?", "Ja, passt."),
+            ("yes - what does it cost? And if it rains?", "yes"),
+        ] {
+            let c = msg(text).check_quote(q);
+            assert!(
+                matches!(c, QuoteCheck::Sentences { asks: true, .. }),
+                "{c:?}"
+            );
+        }
+        let limited = msg("yes, but only if the rent stays - what does it cost?");
+        assert!(matches!(
+            limited.check_quote("yes"),
+            QuoteCheck::QuoteWhole { .. }
+        ));
+        // In a long message too, where the statement is long enough.
+        let filler = "Wir haben lange ueber die Wohnung, den Keller und den Garten gesprochen, und ueber das Treppenhaus. ".repeat(2);
+        let long = msg(&format!(
+            "{filler}Morgen mehr. We keep the car for a year - what does the insurance cost?"
+        ));
+        assert_eq!(
+            long.check_quote("We keep the car for a year"),
+            QuoteCheck::Sentences {
+                before: "Morgen mehr.".into(),
+                after: "what does the insurance cost?".into(),
+                asks: true
+            }
+        );
+        for part in ["keep the car for a year", "We keep the car for a"] {
+            assert!(matches!(
+                long.check_quote(part),
+                QuoteCheck::NotWholeSentences { .. }
             ));
         }
         // In a long message, each lowercase sentence stands alone.
