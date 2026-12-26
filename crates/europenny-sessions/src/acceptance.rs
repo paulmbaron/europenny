@@ -1420,8 +1420,153 @@ fn a_long_typed_message_yields_a_proposal() {
     );
 }
 
-/// A statement followed by a question may ask for agreement: it is
-/// proposed, in a short message and a long one, attended or not.
+/// A statement is proposed when a question after it asks for agreement or
+/// takes it back, and recorded when the question is a matter of its own: in
+/// a short message and a long one, English and German, attended or not.
+#[test]
+fn a_statement_waits_only_for_a_question_about_it() {
+    let filler =
+        "Wir haben lange ueber die Aufteilung der Arbeit geredet, ueber Umfang und Reihenfolge. "
+            .repeat(3);
+    // Topic, the statement, what follows it, whether it waits.
+    let cases = [
+        (
+            "basil",
+            "sam likes basil, so do i.",
+            "put some more in there?",
+            false,
+        ),
+        (
+            "dock",
+            "We take the wide dock.",
+            "does it fit the desk? what does it cost?",
+            false,
+        ),
+        (
+            "umzug",
+            "Wir ziehen im Mai um.",
+            "was kostet der Transporter?",
+            false,
+        ),
+        ("nod", "We take the oak table.", "right?", true),
+        (
+            "second",
+            "We take the small lamp.",
+            "what does it cost? or not?",
+            true,
+        ),
+        (
+            "view",
+            "We paint the hall green.",
+            "what do you think about that?",
+            true,
+        ),
+        (
+            "turn",
+            "Wir nehmen den Stellplatz.",
+            "oder doch nicht?",
+            true,
+        ),
+        (
+            "urteil",
+            "Wir streichen die Decke.",
+            "ist das sinnvoll?",
+            true,
+        ),
+    ];
+    for by in [By::Full, By::Unattended] {
+        let w = World::new();
+        let mut lines = Vec::new();
+        let mut resolutions = Vec::new();
+        for (i, (topic, statement, next, _)) in cases.iter().enumerate() {
+            for (k, before) in ["", filler.as_str()].into_iter().enumerate() {
+                let text = format!("{before}{statement} {next}");
+                lines.push(typed(&text, &day(10, 2 * i as u32 + k as u32)));
+                lines.push(reply("Gut.", &day(10, 2 * i as u32 + k as u32), None));
+                resolutions.push(json!({"area": "wohnen", "kind": "decision",
+                    "topic": format!("{topic}-{k}"), "text": "Decided.",
+                    "quote": statement, "position": 2 * i + k + 1}));
+            }
+        }
+        let p = w.transcript("s-next", &lines);
+        w.mark("s-next", &p);
+        let out = w
+            .note_by(
+                json!({"session": "s-next", "stamp": w.stamp("s-next"), "resolutions": resolutions}),
+                by,
+            )
+            .unwrap();
+        for (topic, _, next, held) in cases {
+            for k in 0..2 {
+                let name = format!("{topic}-{k}");
+                let c = out.changes.iter().find(|c| c.topic == name).unwrap();
+                let (what, why) = match held {
+                    true => ("proposed", Some(QUESTION_FOLLOWS)),
+                    false => ("recorded", None),
+                };
+                assert_eq!((c.what.as_str(), c.reason.as_deref()), (what, why), "{c:?}");
+                // The question stays beside the quote.
+                let after = c.after.as_deref().unwrap();
+                assert!(next.starts_with(after), "{after}");
+            }
+        }
+    }
+}
+
+/// A record an older version proposed because any question followed stays a
+/// proposal with its reason on a re-read, which changes nothing; the
+/// person's yes makes it count.
+#[test]
+fn an_older_proposal_waits_through_a_reread() {
+    let w = World::new();
+    let said = "We take the wide dock.";
+    let p = w.transcript(
+        "s-old",
+        &[typed(&format!("{said} what does it cost?"), &day(10, 9))],
+    );
+    w.mark("s-old", &p);
+    w.decide("s-old", "dock", said, 1).unwrap();
+    let mut rs = w.records();
+    assert!(rs[0].proposal_reason.is_none());
+    rs[0].proposal_reason = Some("a question follows it".into());
+    rs[0].state = RecordState::Proposed;
+    let path = w.data.join(crate::record::DECISIONS_FILE);
+    std::fs::write(&path, crate::record::render(&rs)).unwrap();
+    let out = w.decide_again("s-old", "dock", said, 1).unwrap();
+    assert!(
+        out.changes.is_empty() && out.not_added.is_empty(),
+        "{out:?}"
+    );
+    let now = w.records();
+    assert_eq!(now.len(), 1);
+    assert_eq!(now[0].state, RecordState::Proposed);
+    assert_eq!(
+        now[0].proposal_reason.as_deref(),
+        Some("a question follows it")
+    );
+    confirm(&w.data, &now[0].id, true, NOW).unwrap();
+    assert_eq!(w.records()[0].state, RecordState::Current);
+}
+
+/// A short message that is one question: the refusal names nothing to quote.
+#[test]
+fn one_question_gives_nothing_to_quote() {
+    let w = World::new();
+    let p = w.transcript("s-one", &[typed("keep the car - or not?", &day(10, 9))]);
+    w.mark("s-one", &p);
+    let e = w
+        .decide("s-one", "car", "keep the car", 1)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("message 1 is one question") && e.contains("nothing in it can be quoted"),
+        "{e}"
+    );
+    assert!(!e.contains("quote it whole"), "{e}");
+}
+
+/// A bare answer before a question of its own is recorded, a statement that
+/// asks for agreement is not.
 #[test]
 fn a_statement_followed_by_a_question_is_a_proposal() {
     let w = World::new();
@@ -1469,7 +1614,7 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
         (c.what.clone(), c.reason.clone())
     };
     let asks = ("proposed".to_string(), Some(QUESTION_FOLLOWS.to_string()));
-    assert_eq!(what("answer"), asks, "{out:?}");
+    assert_eq!(what("answer").0, "recorded", "{out:?}");
     assert_eq!(what("split"), asks);
     // A statement with no question after it is applied.
     assert_eq!(what("keep").0, "recorded");

@@ -37,7 +37,7 @@ Starting work: search other projects by problem, technique, product; name at mos
 Quotes:
 - whole sentences of the typed message at position, copied exactly;
 - a message up to 200 characters is quoted whole, a closing question aside;
-- never a question; a quote before one is proposed;
+- no question; \"right?\", \"or not?\" after: proposed;
 - never pasted or injected text.
 
 The tool decides what is proposed; only the person answers it (decision_confirm).

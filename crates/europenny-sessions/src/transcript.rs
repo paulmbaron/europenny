@@ -439,93 +439,83 @@ impl TypedMessage {
         if q == whole {
             return QuoteCheck::Whole;
         }
+        let closing = statement_of(&self.own_lines());
         if whole.chars().count() <= WHOLE_MESSAGE_CHARS {
             // Whole, or whole but for the questions it closes with: a
             // question states nothing, and it is kept as the sentence after.
-            let statement = statement_of(&self.own_lines());
-            if let Some((head, question)) = &statement
+            if let Some((head, questions)) = &closing
                 && *head == q
             {
                 return QuoteCheck::Sentences {
                     before: String::new(),
-                    after: head_chars(question, CONTEXT_CHARS),
-                    asks: true,
+                    after: head_chars(&questions.join(" "), CONTEXT_CHARS),
+                    asks: hold_back(questions),
                 };
             }
-            return QuoteCheck::QuoteWhole {
-                message: statement.map_or(whole, |(head, _)| head),
+            // Only what the check above takes is named to be quoted.
+            let message = closing.map_or(whole, |(head, _)| head);
+            return if is_question(&message) {
+                QuoteCheck::PartOfQuestion {
+                    question: message,
+                    whole: true,
+                }
+            } else if self.holds_quote(&message) {
+                QuoteCheck::QuoteWhole { message }
+            } else {
+                QuoteCheck::Interrupted { around: message }
             };
         }
         if q.chars().count() < SHORT_QUOTE_CHARS {
             return QuoteCheck::TooShort;
         }
-        // Every own segment, split into sentences, in message order: the
-        // sentence before or after a quote may sit in a neighbouring one.
+        let all = self.own_sentences();
+        if let Some(found) = standing(&all, closing.as_ref(), &q) {
+            return found;
+        }
+        // The sentences around it, also the statement before a closing
+        // question: the first that may be quoted, else why none may.
+        let mut around: Vec<String> = Vec::new();
+        for b in &all {
+            for (s, _) in b.text.match_indices(q.as_str()) {
+                around.push(b.enclosing(s, s + q.len()));
+            }
+        }
+        if let Some((head, _)) = &closing {
+            let b = Sentences::of(head, true, true, None);
+            for (s, _) in b.text.match_indices(q.as_str()) {
+                around.push(b.enclosing(s, s + q.len()));
+            }
+        }
+        let quotable = |c: &&String| {
+            !is_question(c) && self.holds_quote(c) && standing(&all, closing.as_ref(), c).is_some()
+        };
+        if let Some(enclosing) = around.iter().find(quotable) {
+            return QuoteCheck::NotWholeSentences {
+                enclosing: enclosing.clone(),
+            };
+        }
+        let around = around.into_iter().next().unwrap_or(q);
+        if is_question(&around) {
+            QuoteCheck::PartOfQuestion {
+                question: around,
+                whole: false,
+            }
+        } else {
+            QuoteCheck::Interrupted { around }
+        }
+    }
+
+    /// Every own segment, split into sentences, in message order.
+    fn own_sentences(&self) -> Vec<Sentences> {
         let last = self.segments.len().saturating_sub(1);
         let mut all: Vec<Sentences> = Vec::new();
-        let mut prev_end = (true, true);
         for (i, s) in self.segments.iter().enumerate() {
             if let Segment::Own(t) = s {
-                let b = Sentences::of(t, i == 0, i == last, prev_end);
-                prev_end = (b.end_ok, b.end_ok && b.end_cut);
+                let b = Sentences::of(t, i == 0, i == last, all.last());
                 all.push(b);
             }
         }
-        let mut around: Option<String> = None;
-        for (k, b) in all.iter().enumerate() {
-            for (s, _) in b.text.match_indices(q.as_str()) {
-                let e = s + q.len();
-                match b.whole_sentences(s, e) {
-                    Some((first, lastp)) => {
-                        let before = if first > 0 {
-                            b.piece(first - 1)
-                        } else {
-                            all[..k]
-                                .iter()
-                                .rev()
-                                .find_map(|x| x.pieces.len().checked_sub(1).map(|n| x.piece(n)))
-                                .unwrap_or_default()
-                        };
-                        let after = if lastp + 1 < b.pieces.len() {
-                            b.piece(lastp + 1)
-                        } else {
-                            all[k + 1..]
-                                .iter()
-                                .find_map(|x| (!x.pieces.is_empty()).then(|| x.piece(0)))
-                                .unwrap_or_default()
-                        };
-                        return QuoteCheck::Sentences {
-                            before: tail_chars(&before, CONTEXT_CHARS),
-                            after: head_chars(&after, CONTEXT_CHARS),
-                            asks: is_question(&after),
-                        };
-                    }
-                    None => {
-                        if around.is_none() {
-                            around = Some(b.enclosing(s, e));
-                        }
-                    }
-                }
-            }
-        }
-        // The statement before a closing question in the same sentence.
-        if let Some((head, question)) = statement_of(&self.own_lines()) {
-            let b = Sentences::of(&head, true, true, (true, true));
-            if let Some(s) = b.text.len().checked_sub(q.len())
-                && b.text.ends_with(q.as_str())
-                && let Some((first, _)) = b.whole_sentences(s, b.text.len())
-            {
-                let before = first.checked_sub(1).map(|k| b.piece(k));
-                return QuoteCheck::Sentences {
-                    before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
-                    after: head_chars(&question, CONTEXT_CHARS),
-                    asks: true,
-                };
-            }
-        }
-        QuoteCheck::NotWholeSentences {
-            enclosing: around.unwrap_or_default(),
-        }
+        all
     }
 
     /// The person's own words with their line breaks.
@@ -560,8 +550,8 @@ pub enum QuoteCheck {
     Whole,
     /// The quote is whole sentences of a longer message; the sentence
     /// directly before and after it in the message (empty when none), and
-    /// whether the sentence after it is a question: then the person may be
-    /// asking for agreement, and the record waits for their word.
+    /// whether one of the questions directly after it asks for a yes to it
+    /// or takes it back: then the record waits for the person's word.
     Sentences {
         before: String,
         after: String,
@@ -576,8 +566,15 @@ pub enum QuoteCheck {
     QuoteWhole { message: String },
     /// Found, but shorter than [`SHORT_QUOTE_CHARS`] in a longer message.
     TooShort,
-    /// Found, but not whole sentences: the sentences around it.
+    /// Found, but not whole sentences: the sentences around it, which may be
+    /// quoted.
     NotWholeSentences { enclosing: String },
+    /// Found, but only inside a question, no part of which may be quoted;
+    /// `whole` when the message is nothing else.
+    PartOfQuestion { question: String, whole: bool },
+    /// Found, but a pasted or tagged block interrupts the sentences around
+    /// it, so no quote of them can stand.
+    Interrupted { around: String },
 }
 
 /// True when `q` ends with a question mark (closing quotes or brackets and
@@ -588,13 +585,73 @@ fn is_question(q: &str) -> bool {
         .ends_with(['?', '\u{ff1f}'])
 }
 
+/// True when one of the questions directly after a statement asks for a yes
+/// to it or takes it back ([`crate::closing::asks_for_a_nod`]).
+fn hold_back(questions: &[String]) -> bool {
+    questions.iter().any(|q| crate::closing::asks_for_a_nod(q))
+}
+
+/// `q` as whole sentences of the own segments `all`, or as the statement
+/// before the closing questions of the message (`closing`, see
+/// [`statement_of`]): the sentences around it and whether it waits. The
+/// sentence before or after a quote may sit in a neighbouring segment.
+fn standing(
+    all: &[Sentences],
+    closing: Option<&(String, Vec<String>)>,
+    q: &str,
+) -> Option<QuoteCheck> {
+    for (k, b) in all.iter().enumerate() {
+        for (s, _) in b.text.match_indices(q) {
+            let Some((first, last)) = b.whole_sentences(s, s + q.len()) else {
+                continue;
+            };
+            let before = if first > 0 {
+                b.piece(first - 1)
+            } else {
+                all[..k]
+                    .iter()
+                    .rev()
+                    .find_map(|x| x.pieces.len().checked_sub(1).map(|n| x.piece(n)))
+                    .unwrap_or_default()
+            };
+            let here = (last + 1..b.pieces.len()).map(|n| b.piece(n));
+            let later = all[k + 1..]
+                .iter()
+                .flat_map(|x| (0..x.pieces.len()).map(|n| x.piece(n)));
+            let mut next = here.chain(later).peekable();
+            let after = next.peek().cloned().unwrap_or_default();
+            let questions: Vec<String> = next.take_while(|p| is_question(p)).collect();
+            return Some(QuoteCheck::Sentences {
+                before: tail_chars(&before, CONTEXT_CHARS),
+                after: head_chars(&after, CONTEXT_CHARS),
+                asks: hold_back(&questions),
+            });
+        }
+    }
+    // The statement before a closing question in the same sentence.
+    let (head, questions) = closing?;
+    let b = Sentences::of(head, true, true, None);
+    let s = b.text.len().checked_sub(q.len())?;
+    if !b.text.ends_with(q) {
+        return None;
+    }
+    let (first, _) = b.whole_sentences(s, b.text.len())?;
+    let before = first.checked_sub(1).map(|k| b.piece(k));
+    Some(QuoteCheck::Sentences {
+        before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
+        after: head_chars(&questions.join(" "), CONTEXT_CHARS),
+        asks: hold_back(questions),
+    })
+}
+
 /// A text that closes with one or more questions after something that is
-/// none: what stands before them and the questions, whitespace collapsed.
+/// none: what stands before them (whitespace collapsed) and each question.
 /// The first of them may be set off within its sentence ("yes to all - what
 /// makes it live?", see [`crate::closing`]). `None` otherwise. A pure
 /// decision on the string.
-fn statement_of(text: &str) -> Option<(String, String)> {
-    let ps = sentences(&collapse(text));
+fn statement_of(text: &str) -> Option<(String, Vec<String>)> {
+    // With its line breaks: a blank line ends a sentence here too.
+    let ps = sentences(text);
     let k = ps.len() - ps.iter().rev().take_while(|p| is_question(p)).count();
     let first: Vec<&str> = ps.get(k)?.split(' ').collect();
     // The words a line break stands before, counted over the whole text.
@@ -606,15 +663,14 @@ fn statement_of(text: &str) -> Option<(String, String)> {
     }
     let before: usize = ps[..k].iter().map(|p| p.split(' ').count()).sum();
     let mut head = ps[..k].join(" ");
-    let mut question = ps[k..].join(" ");
+    let mut questions = ps[k..].to_vec();
     let cut = crate::closing::closing_question(&first, |i| broken.contains(&(before + i)));
     if let Some((end, at)) = cut {
         let said = first[..end].join(" ");
         head = format!("{head} {}", said.trim_end_matches([',', ':']));
-        let rest = std::iter::once(first[at..].join(" ")).chain(ps[k + 1..].iter().cloned());
-        question = rest.collect::<Vec<_>>().join(" ");
+        questions[0] = first[at..].join(" ");
     }
-    (!head.is_empty()).then(|| (head.trim_start().to_string(), question))
+    (!head.is_empty()).then(|| (head.trim_start().to_string(), questions))
 }
 
 /// One own segment, whitespace collapsed, cut into sentences.
@@ -630,8 +686,6 @@ struct Sentences {
     /// last piece ends one.
     start_ok: bool,
     end_ok: bool,
-    /// Whether its last piece ends a sentence also before a lowercase word.
-    end_cut: bool,
 }
 
 /// Characters that may close a sentence after its end mark.
@@ -734,16 +788,18 @@ pub const LOWERCASE_ABBREVIATIONS: [&str; 44] = [
 
 /// Single lowercase letters that start a spaced abbreviation or abbreviate
 /// a word themselves (s. siehe, u. a., o. oder, f. folgende, v. von,
-/// z. b., d. h., i. d. r.).
-const LETTER_ABBREVIATIONS: [char; 8] = ['s', 'u', 'o', 'f', 'v', 'z', 'd', 'i'];
+/// z. b., d. h.). `i` is none of them: "so do i." ends a sentence, and
+/// [`cut_before_lowercase`] tells "i. d. r." by its next word.
+const LETTER_ABBREVIATIONS: [char; 7] = ['s', 'u', 'o', 'f', 'v', 'z', 'd'];
 
 /// True when the end mark of `prev` (which [`ends_with_mark`]) also ends a
 /// sentence before a word that starts lowercase: it is `!` or `?`, or a dot
 /// after a word that is not one of [`LOWERCASE_ABBREVIATIONS`] and not a
 /// single letter that abbreviates: an initial (an uppercase letter, "M."),
-/// one of `s u o f v z d i`, or a letter after another single letter with
+/// one of `s u o f v z d`, or a letter after another single letter with
 /// a dot ("z. b.", "u. a."). Any other lowercase letter may end a sentence
-/// ("so would have been y. would you agree"). A pure decision on the text.
+/// ("so would have been y. would you agree"); after `i` the next word
+/// decides too ([`boundary`]). A pure decision on the text.
 pub fn ends_before_lowercase(prev: &str) -> bool {
     let t = strip_symbol_tokens(prev).trim_end_matches(CLOSERS);
     let Some(body) = t.strip_suffix('.') else {
@@ -772,13 +828,27 @@ pub fn ends_before_lowercase(prev: &str) -> bool {
             .any(|a| a.eq_ignore_ascii_case(word))
 }
 
+/// [`ends_before_lowercase`] with the word that follows: `i.` before another
+/// single letter with a dot is a spaced abbreviation ("i. d. r.",
+/// "i. h. v."), before any other word the English "i" ("so do i. put ...").
+fn cut_before_lowercase(prev: &str, next: &str) -> bool {
+    let mut word = next.split(' ').next().unwrap_or("").chars();
+    let dotted_letter = word.next().is_some_and(char::is_alphabetic) && word.next() == Some('.');
+    let i = prev.rsplit(' ').next().is_some_and(|w| {
+        w.trim_start_matches(|c: char| !c.is_alphanumeric())
+            .eq_ignore_ascii_case("i.")
+    });
+    ends_before_lowercase(prev) && !(i && dotted_letter && word.all(|c| !c.is_alphanumeric()))
+}
+
 /// Whether a space between `prev` and `next` that stood for `newlines` line
 /// breaks ends a sentence. The rule: a blank line always does; a line
 /// break before a list marker does; otherwise only an end mark (see
 /// [`ends_with_mark`]) followed by a token with a letter or digit: before a
 /// word whose first letter is not lowercase always, before a lowercase one
-/// unless the dot follows a single letter or a word of
-/// [`LOWERCASE_ABBREVIATIONS`] ([`ends_before_lowercase`]). So a person who
+/// unless the dot follows a single letter that abbreviates or a word of
+/// [`LOWERCASE_ABBREVIATIONS`] ([`ends_before_lowercase`]; `i.` only before
+/// another dotted letter, "i. d. r."). So a person who
 /// writes without capitals is cut into sentences too, and every cut of the
 /// earlier rule (capitals only) stays. A pure decision on the text.
 pub fn boundary(prev: &str, next: &str, newlines: usize) -> bool {
@@ -786,22 +856,23 @@ pub fn boundary(prev: &str, next: &str, newlines: usize) -> bool {
         return true;
     }
     let token = next.split(' ').next().unwrap_or("");
-    !symbol_only(token) && ends_with_mark(prev) && (may_start(next) || ends_before_lowercase(prev))
+    !symbol_only(token)
+        && ends_with_mark(prev)
+        && (may_start(next) || cut_before_lowercase(prev, next))
 }
 
 /// The sentences of a text, whitespace collapsed, by the rule of
 /// [`boundary`]. A pure function.
 pub fn sentences(text: &str) -> Vec<String> {
-    let b = Sentences::of(text, true, true, (true, true));
+    let b = Sentences::of(text, true, true, None);
     (0..b.pieces.len()).map(|k| b.piece(k)).collect()
 }
 
 impl Sentences {
     /// `raw` is one own segment; `msg_start` and `msg_end` say whether it
-    /// begins or ends the message, `after_end` whether the own words before
-    /// it (across a block) ended a sentence, and whether they ended one also
-    /// before a lowercase word.
-    fn of(raw: &str, msg_start: bool, msg_end: bool, after_end: (bool, bool)) -> Sentences {
+    /// begins or ends the message, `prev` is the own segment before it
+    /// (across a block): when that ended a sentence, one starts here.
+    fn of(raw: &str, msg_start: bool, msg_end: bool, prev: Option<&Sentences>) -> Sentences {
         let mut text = String::new();
         // How many line breaks each space stood for.
         let mut breaks: BTreeMap<usize, usize> = BTreeMap::new();
@@ -856,17 +927,16 @@ impl Sentences {
         let start_ok = msg_start
             || lead_newlines >= 2
             || (lead_newlines == 1 && list_marker(&text) > 0)
-            || (after_end.0 && may_start(&text))
-            || after_end.1;
+            || prev.is_none_or(|p| {
+                p.end_ok && (may_start(&text) || cut_before_lowercase(&p.text, &text))
+            });
         let end_ok = msg_end || trail_newlines >= 2 || ends_with_mark(&text);
-        let end_cut = ends_before_lowercase(&text);
         Sentences {
             text,
             pieces,
             starts,
             start_ok,
             end_ok,
-            end_cut,
         }
     }
 
@@ -3551,10 +3621,11 @@ pub(crate) mod tests {
             ),
         ] {
             let after = question.to_string();
+            // Each question is a matter of its own.
             let asked = QuoteCheck::Sentences {
                 before: String::new(),
                 after,
-                asks: true,
+                asks: false,
             };
             assert_eq!(msg(text).check_quote(statement), asked);
             assert_eq!(msg(text).check_quote(text), QuoteCheck::Question);
@@ -3573,14 +3644,14 @@ pub(crate) mod tests {
         ] {
             assert!(matches!(
                 msg(text).check_quote(part),
-                QuoteCheck::QuoteWhole { message } if message == text
+                QuoteCheck::PartOfQuestion { question, whole: true } if question == text
             ));
         }
         // The message as it was typed, and half of it that says more.
         let real = msg("yes to all - what makes it live from the codex pr?");
         assert!(matches!(
             real.check_quote("yes to all"),
-            QuoteCheck::Sentences { asks: true, .. }
+            QuoteCheck::Sentences { asks: false, .. }
         ));
         for text in [
             "yes, but only if the rent stays, ok?",
@@ -3593,23 +3664,29 @@ pub(crate) mod tests {
             for q in ["yes", "yes.", "ja", "yes, but only if the rent stays"] {
                 let c = msg(text).check_quote(q);
                 assert!(
-                    matches!(c, QuoteCheck::NotFound | QuoteCheck::QuoteWhole { .. }),
+                    matches!(c, QuoteCheck::NotFound | QuoteCheck::PartOfQuestion { .. }),
                     "{text}: {q}: {c:?}"
                 );
             }
         }
-        // A question in a sentence of its own: the statement is proposed.
-        for (text, q) in [
+        // A question in a sentence of its own: the statement waits only when
+        // the question limits it.
+        for (text, q, held) in [
             (
                 "Yes, cancel the contract. Do you know if I need to sign?",
                 "Yes, cancel the contract.",
+                false,
             ),
-            ("Ja, passt. Aber wann kommt die Rechnung?", "Ja, passt."),
-            ("yes - what does it cost? And if it rains?", "yes"),
+            (
+                "Ja, passt. Aber wann kommt die Rechnung?",
+                "Ja, passt.",
+                true,
+            ),
+            ("yes - what does it cost? And if it rains?", "yes", true),
         ] {
             let c = msg(text).check_quote(q);
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks: true, .. }),
+                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
                 "{c:?}"
             );
         }
@@ -3628,14 +3705,16 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Morgen mehr.".into(),
                 after: "what does the insurance cost?".into(),
-                asks: true
+                asks: false
             }
         );
         for part in ["keep the car for a year", "We keep the car for a"] {
-            assert!(matches!(
+            assert_eq!(
                 long.check_quote(part),
-                QuoteCheck::NotWholeSentences { .. }
-            ));
+                QuoteCheck::NotWholeSentences {
+                    enclosing: "We keep the car for a year".into()
+                }
+            );
         }
         // In a long message, each lowercase sentence stands alone.
         let filler = "wir haben lange ueber die wohnung, den keller, den garten und die nachbarn im zweiten stock gesprochen, und ueber das treppenhaus. ".repeat(2);
@@ -3676,6 +3755,21 @@ pub(crate) mod tests {
         assert!(ends_before_lowercase("gut.") && ends_before_lowercase("wirklich?"));
         assert!(ends_before_lowercase("ja! :-)") && ends_before_lowercase("so.\""));
         assert!(!ends_before_lowercase("X.") && !ends_before_lowercase("siehe vs."));
+        // "i." only before another dotted letter; elsewhere the English "i".
+        assert_eq!(
+            sentences("sam likes basil, so do i. put some more in there?"),
+            ["sam likes basil, so do i.", "put some more in there?"]
+        );
+        for s in [
+            "wir zahlen i. d. r. am ersten.",
+            "herr weber i. h. v. zwanzig euro.",
+            "das gilt (i. d. r.) nicht.",
+        ] {
+            assert_eq!(sentences(s), [s], "{s}");
+        }
+        assert!(!boundary("wir zahlen i.", "d. r. am ersten", 0));
+        assert!(boundary("so do i.", "put it in", 0) && ends_before_lowercase("so do i."));
+        assert!(boundary("so do i.", "a pot is there", 0));
         assert!(!ends_before_lowercase("siehe s.") && ends_before_lowercase("been y."));
         assert!(!ends_before_lowercase("am 5.") && !ends_before_lowercase("nicht"));
         assert!(boundary("gut.", "und weiter", 0) && !boundary("plan B.", "wird", 0));
@@ -3684,7 +3778,7 @@ pub(crate) mod tests {
         assert!(boundary("Wir fragen Dr.", "Meier sagt nein.", 0));
         assert!(boundary("Das sind max.", "Mehr nicht.", 0));
         assert_eq!(LOWERCASE_ABBREVIATIONS.len(), 44);
-        // A statement whose next sentence is a question says so.
+        // A statement whose next sentence takes it back says so.
         assert_eq!(
             msg("ja. oder doch nicht?").check_quote("ja."),
             QuoteCheck::Sentences {
@@ -3695,8 +3789,183 @@ pub(crate) mod tests {
         );
         assert!(matches!(
             long.check_quote("den stellplatz behalten wir."),
-            QuoteCheck::Sentences { asks: true, .. }
+            QuoteCheck::Sentences { asks: false, .. }
         ));
+    }
+
+    /// A statement is held back by a question directly after it that asks
+    /// for a yes or takes it back, in a short message and in a long one, also
+    /// when it is not the first question; never by another question.
+    #[test]
+    fn a_question_after_a_statement_holds_it_back_only_when_about_it() {
+        let filler = "we talked about the balcony and the two old chairs for a long while. ";
+        let statement = "sam likes basil, so do i.";
+        for (questions, held) in [
+            ("put some more in there?", false),
+            ("does it need sun? is there any dish that needs it?", false),
+            ("was kostet ein topf davon?", false),
+            ("does it need sun? right?", true),
+            ("does it need sun? how much water? or not?", true),
+            ("wie viel wasser braucht es? oder doch nicht?", true),
+            ("would you agree?", true),
+            ("unless it rains?", true),
+            // What stands behind a sentence that is no question is not about
+            // it.
+            ("does it need sun? it is cloudy. right?", false),
+        ] {
+            let short = format!("{statement} {questions}");
+            let long = format!("{}{short}", filler.repeat(3));
+            for text in [&short, &long] {
+                if text == &short && questions.contains("cloudy") {
+                    continue;
+                }
+                let c = msg(text).check_quote(statement);
+                assert!(
+                    matches!(&c, QuoteCheck::Sentences { asks, after, .. }
+                        if *asks == held && !after.is_empty()),
+                    "{text}: {c:?}"
+                );
+            }
+        }
+        // The whole question decides, not what is stored of it.
+        let far = format!(
+            "{}{statement} does the shop{} have pots, right?",
+            filler.repeat(3),
+            " on the corner".repeat(20)
+        );
+        let c = msg(&far).check_quote(statement);
+        assert!(
+            matches!(&c, QuoteCheck::Sentences { asks: true, after, .. } if after.ends_with("...")),
+            "{c:?}"
+        );
+        // A blank line ends the statement of a short message too.
+        for (next, held) in [("put some more in there?", false), ("or not?", true)] {
+            let c = msg(&format!("sam likes basil\n\n{next}")).check_quote("sam likes basil");
+            assert!(
+                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                "{next}: {c:?}"
+            );
+        }
+        // Across a pasted block: the next question is found there.
+        for (next, held) in [("how big is it? right?", true), ("how big is it?", false)] {
+            let text = format!(
+                "{}{statement}\n<pasted_content>a label</pasted_content>\n{next}",
+                filler.repeat(3)
+            );
+            let c = msg(&text).check_quote(statement);
+            assert!(
+                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                "{next}: {c:?}"
+            );
+        }
+        // "so do i." before a block ends a sentence, "i." before "d." none.
+        for (next, quote, whole) in [
+            (
+                "put some more of it in there.",
+                "put some more of it in there.",
+                true,
+            ),
+            (
+                "d. r. put some more of it in there.",
+                "d. r. put some more of it in there.",
+                false,
+            ),
+        ] {
+            let text = format!(
+                "{}{statement}\n<pasted_content>a label</pasted_content>\n{next}",
+                filler.repeat(3)
+            );
+            let c = msg(&text).check_quote(quote);
+            assert_eq!(matches!(c, QuoteCheck::Sentences { .. }), whole, "{c:?}");
+        }
+    }
+
+    /// What a refusal names to be quoted instead is taken; where nothing can
+    /// be quoted, none is named.
+    #[test]
+    fn a_proposed_quote_is_one_that_is_taken() {
+        let filler = "we talked about the balcony and the two old chairs for a long while. ";
+        let paste = "<pasted_content>a label</pasted_content>";
+        let texts = [
+            "keep the car - or not?".to_string(),
+            "keep the car".into(),
+            "keep the car. it runs well.".into(),
+            "keep the car. what does it cost?".into(),
+            "keep the car - what does it cost? and when?".into(),
+            "should we keep the car? yes. right?".into(),
+            "keep the car? or the van?".into(),
+            "should we keep the car: yes or no?".into(),
+            "keep the car :-) ok? :-)".into(),
+            format!("keep the car\n{paste}\nfor a year."),
+            format!("keep the car for a year.\n{paste}\nwhat is that?"),
+            format!("{filler}{filler}{filler}we keep the car for a year. it runs well."),
+            format!("{filler}{filler}{filler}we keep the car for a year - what does it cost?"),
+            format!("{filler}{filler}{filler}should we keep the car for a year or sell it?"),
+            format!("{filler}{filler}{filler}we keep the car for a year - or not?"),
+            format!(
+                "{filler}{filler}{filler}do we keep the car for a year? we keep the car for a year or two."
+            ),
+            format!(
+                "{filler}{filler}{filler}we will not\n{paste}\nkeep the car for a year or two."
+            ),
+            format!("{filler}{filler}{filler}we keep the car for a year or\n{paste}\ntwo at most."),
+            format!("{filler}{filler}{filler}\n- we keep the car for a year or two\n- ok?"),
+            "keep the car\n\nput it in the garage?\n- or sell it?".into(),
+        ];
+        let (mut named, mut none) = (0, 0);
+        for text in &texts {
+            let m = msg(text);
+            let own = m.own_text();
+            let words: Vec<&str> = own.split(' ').collect();
+            for a in 0..words.len() {
+                for b in a + 1..=words.len() {
+                    let quote = words[a..b].join(" ");
+                    let to_send = match m.check_quote(&quote) {
+                        QuoteCheck::QuoteWhole { message } => message,
+                        QuoteCheck::NotWholeSentences { enclosing } => enclosing,
+                        QuoteCheck::PartOfQuestion { .. } | QuoteCheck::Interrupted { .. } => {
+                            none += 1;
+                            continue;
+                        }
+                        _ => continue,
+                    };
+                    named += 1;
+                    let c = m.check_quote(&to_send);
+                    assert!(
+                        matches!(c, QuoteCheck::Whole | QuoteCheck::Sentences { .. }),
+                        "{text}: {quote}: {to_send}: {c:?}"
+                    );
+                }
+            }
+        }
+        assert!(named > 100 && none > 100, "{named} {none}");
+        assert_eq!(
+            msg("keep the car - or not?").check_quote("keep the car"),
+            QuoteCheck::PartOfQuestion {
+                question: "keep the car - or not?".into(),
+                whole: true
+            }
+        );
+        assert_eq!(
+            msg(&texts[13]).check_quote("we keep the car for a year"),
+            QuoteCheck::PartOfQuestion {
+                question: "should we keep the car for a year or sell it?".into(),
+                whole: false
+            }
+        );
+        // The statement is named, not the question that holds the same words.
+        assert_eq!(
+            msg(&texts[15]).check_quote("keep the car for a year"),
+            QuoteCheck::NotWholeSentences {
+                enclosing: "we keep the car for a year or two.".into()
+            }
+        );
+        assert_eq!(
+            msg(&texts[16]).check_quote("keep the car for a year"),
+            QuoteCheck::Interrupted {
+                around: "keep the car for a year or two.".into()
+            }
+        );
     }
 
     /// Item 4 of the review: every tagged block at block level is not the
