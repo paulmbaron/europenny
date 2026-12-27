@@ -813,11 +813,11 @@ pub(crate) fn opened_at<'a>(
 /// How to note a message that ends a piece of work and names the next.
 pub(crate) const END_AND_OPEN: &str = "when one message ends a piece of work and names the next, give one line without ended: open = the new work, due = \"\" and to = \"\" (or the new ones), so that the old day and person do not stand";
 
-/// The word in a quote that says that something is not over, as it is
-/// written folded. Not "not" or "today": plain ends hold them as often. A
+/// The word in a quote that says that something is not over, or that the
+/// person is not sure of it, as it is written folded. Not "not" or "today": plain ends hold them as often. A
 /// pure decision.
 pub(crate) fn part_word(quote: &str) -> Option<&'static str> {
-    const WORDS: [&str; 7] = [
+    const WORDS: [&str; 13] = [
         "yet",
         "still",
         "partly",
@@ -825,8 +825,26 @@ pub(crate) fn part_word(quote: &str) -> Option<&'static str> {
         "noch",
         "fast",
         "teilweise",
+        "maybe",
+        "probably",
+        "perhaps",
+        "vielleicht",
+        "wahrscheinlich",
+        "vermutlich",
     ];
-    const PAIRS: [&str; 2] = ["for today", "fuer heute"];
+    const PAIRS: [&str; 11] = [
+        "for today",
+        "fuer heute",
+        "i think",
+        "i guess",
+        "i believe",
+        "ich glaube",
+        "glaube ich",
+        "glaub ich",
+        "ich glaub",
+        "ich denke",
+        "denke ich",
+    ];
     let folded = europenny_facts::matching::fold(quote);
     let words: Vec<&str> = folded
         .split(|c: char| !c.is_alphanumeric())

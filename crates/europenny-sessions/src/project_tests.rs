@@ -897,9 +897,9 @@ fn a_line_on_words_taken_back_does_not_count() {
     );
 }
 
-/// What does not end a strand: a word with nothing before it, a sentence a
-/// question follows, one out of a long text that may be a paste; also in an
-/// earlier part of the chat.
+/// What does not end a strand: a word with nothing before it, a sentence
+/// the person is not sure of, one out of a long text that may
+/// be a paste; also in an earlier part of the chat.
 #[test]
 fn a_doubtful_end_is_asked_about() {
     let w = World::new(&["birch"]);
@@ -930,7 +930,7 @@ fn a_doubtful_end_is_asked_about() {
     for (pos, quote, why) in [
         (1, "Done.", "a short answer"),
         (2, "ok", "a short answer"),
-        (3, "It went out I think.", "a question follows it"),
+        (3, "It went out I think.", "\"i think\" in the quote"),
         (
             4,
             "The spec went out last week.",
@@ -942,6 +942,37 @@ fn a_doubtful_end_is_asked_about() {
         assert!(e.contains(why), "{why}: {e}");
     }
     assert!(strand_of(&w, "export-spec").is_live());
+}
+
+/// A question of its own after the person's words changes nothing: they end
+/// a strand and make a day bind.
+#[test]
+fn an_end_and_a_day_stand_before_another_question() {
+    let w = World::new(&["birch"]);
+    let agreed = "Jo and I agreed on the ninth of January.";
+    let sent = "The export spec went out to Jo today.";
+    let day_said = format!("{agreed} what is still missing in it?");
+    let sent_said = format!("{sent} what does the next one need?");
+    let chat = [
+        (day_said.as_str(), "2026-12-01T09:00:00Z"),
+        (sent_said.as_str(), "2026-12-04T09:00:00Z"),
+    ];
+    w.chat("s-1", &chat[..1]);
+    w.note(
+        "s-1",
+        json!({"log": [a_line("export-spec", 1, json!({"open": "Send it.", "to": "Jo",
+            "due": "2027-01-09", "due_is": "agreed", "quote": agreed}))]}),
+    )
+    .unwrap();
+    let s = strand_of(&w, "export-spec");
+    assert!(s.line().contains("[due 2027-01-09"), "{}", s.line());
+    w.chat("s-1", &chat);
+    w.note(
+        "s-1",
+        json!({"log": [a_line("export-spec", 2, json!({"ended": true, "quote": sent}))]}),
+    )
+    .unwrap();
+    assert!(!strand_of(&w, "export-spec").is_live());
 }
 
 /// An unattended line is a hint: noted before or after the attended ones,
@@ -1593,6 +1624,17 @@ fn words_of_a_part_end_nothing() {
         "Das ist noch nicht fertig.",
         "Fast fertig, es fehlt die Unterschrift.",
         "Das ist teilweise erledigt.",
+        "It went out, I think.",
+        "I guess the report is out.",
+        "I believe it was sent.",
+        "Maybe it is done.",
+        "It is probably done.",
+        "Perhaps it was sent.",
+        "Ich glaube, das ist raus.",
+        "Das ist raus, denke ich.",
+        "Das ist vielleicht erledigt.",
+        "Das ist wahrscheinlich raus.",
+        "Vermutlich ist das erledigt.",
     ];
     let whole = [
         "The report went out today.",

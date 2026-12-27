@@ -907,8 +907,11 @@ impl By {
     }
 }
 
-/// Why a quote whose next sentence is a question waits for the person.
-pub const QUESTION_FOLLOWS: &str = "a question follows it";
+/// Why a quote waits for the person when a question directly after it asks
+/// for a yes to it or takes it back. Only shown, never compared with a stored
+/// reason: records of versions up to 0.1.3 say "a question follows it", for
+/// any question.
+pub const QUESTION_FOLLOWS: &str = "the question after it asks for a yes or takes it back";
 
 /// The sentences directly before and after a quote, taken by the tool.
 type Context = (Option<String>, Option<String>);
@@ -938,9 +941,30 @@ fn quote_problem(
         QuoteCheck::TooShort => Err(format!(
             "a quote under {SHORT_QUOTE_CHARS} characters is accepted only as a whole message; quote the whole sentences of message {position}"
         )),
+        QuoteCheck::NotWholeSentences { enclosing }
+            if enclosing.chars().count() > MAX_QUOTE_CHARS =>
+        {
+            Err(format!(
+                "the quote is not whole sentences of message {position}, and the sentences around it have {} characters: too long for a quote (at most {MAX_QUOTE_CHARS}). Ask the person, and quote their answer",
+                enclosing.chars().count()
+            ))
+        }
         QuoteCheck::NotWholeSentences { enclosing } => Err(format!(
             "the quote is not whole sentences of message {position}; a part of a sentence can say the opposite of the whole. The sentences around it: \"{}\" - send that",
             europenny_facts::one_line(&enclosing)
+        )),
+        QuoteCheck::PartOfQuestion { question, whole } => Err(format!(
+            "{}, and a question is not a decision: nothing in it can be quoted. Ask the person, and quote their answer: \"{}\"",
+            if whole {
+                format!("message {position} is one question")
+            } else {
+                format!("the quote is part of a question in message {position}")
+            },
+            europenny_facts::one_line(&question)
+        )),
+        QuoteCheck::Interrupted { around } => Err(format!(
+            "a pasted or tagged block stands between the person's words in message {position}, so they cannot be quoted whole. Ask the person, and quote their answer: \"{}\"",
+            europenny_facts::one_line(&around)
         )),
         QuoteCheck::Whole => Ok((None, None)),
         QuoteCheck::Sentences {
@@ -948,9 +972,9 @@ fn quote_problem(
             after,
             asks,
         } => {
-            // A statement followed by a question may ask for agreement
-            // ("..., so would have been y. would you agree?"): it waits for
-            // the person's word, in every profile.
+            // A question after it that asks for agreement ("..., so would
+            // have been y. would you agree?") makes it wait for the person's
+            // word, in every profile. Any other question does not.
             if asks {
                 reasons.push(QUESTION_FOLLOWS.to_string());
             }
@@ -2226,7 +2250,7 @@ pub fn note_session(
                 }
             }));
             if let Some(w) = crate::strand::part_word(q).filter(|_| l.ended == Some(true)) {
-                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over: leave ended out and ask them whether it is done"));
+                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over, or not sure: leave ended out and ask them whether it is done"));
             }
         }
     }
