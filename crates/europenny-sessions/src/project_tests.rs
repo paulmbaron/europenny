@@ -898,7 +898,7 @@ fn a_line_on_words_taken_back_does_not_count() {
 }
 
 /// What does not end a strand: a word with nothing before it, a sentence
-/// whose next question asks for a yes to it, one out of a long text that may
+/// the person is not sure of, one out of a long text that may
 /// be a paste; also in an earlier part of the chat.
 #[test]
 fn a_doubtful_end_is_asked_about() {
@@ -922,7 +922,7 @@ fn a_doubtful_end_is_asked_about() {
     .unwrap();
     chat.push(("ok", "2026-12-03T09:00:00Z"));
     chat.push((
-        "It went out I think. When was the call? That was it, right?",
+        "It went out I think. Can you check?",
         "2026-12-04T09:00:00Z",
     ));
     chat.push((&long, "2026-12-05T09:00:00Z"));
@@ -930,7 +930,7 @@ fn a_doubtful_end_is_asked_about() {
     for (pos, quote, why) in [
         (1, "Done.", "a short answer"),
         (2, "ok", "a short answer"),
-        (3, "It went out I think.", "asks for a yes"),
+        (3, "It went out I think.", "\"i think\" in the quote"),
         (
             4,
             "The spec went out last week.",
@@ -1624,6 +1624,17 @@ fn words_of_a_part_end_nothing() {
         "Das ist noch nicht fertig.",
         "Fast fertig, es fehlt die Unterschrift.",
         "Das ist teilweise erledigt.",
+        "It went out, I think.",
+        "I guess the report is out.",
+        "I believe it was sent.",
+        "Maybe it is done.",
+        "It is probably done.",
+        "Perhaps it was sent.",
+        "Ich glaube, das ist raus.",
+        "Das ist raus, denke ich.",
+        "Das ist vielleicht erledigt.",
+        "Das ist wahrscheinlich raus.",
+        "Vermutlich ist das erledigt.",
     ];
     let whole = [
         "The report went out today.",

@@ -448,7 +448,7 @@ impl TypedMessage {
             {
                 return QuoteCheck::Sentences {
                     before: String::new(),
-                    after: head_chars(&questions.join(" "), CONTEXT_CHARS),
+                    after: shown_questions(questions),
                     asks: hold_back(questions),
                 };
             }
@@ -549,7 +549,8 @@ pub enum QuoteCheck {
     /// The quote is the whole message (its own words).
     Whole,
     /// The quote is whole sentences of a longer message; the sentence
-    /// directly before and after it in the message (empty when none), and
+    /// directly before and after it in the message (empty when none; of
+    /// questions after it all, or the one that holds it back), and
     /// whether one of the questions directly after it asks for a yes to it
     /// or takes it back: then the record waits for the person's word.
     Sentences {
@@ -591,6 +592,30 @@ fn hold_back(questions: &[String]) -> bool {
     questions.iter().any(|q| crate::closing::asks_for_a_nod(q))
 }
 
+/// The questions after a statement as they are stored with it: all of them,
+/// or the one that holds it back when that lies past [`CONTEXT_CHARS`]; of
+/// one that is longer itself, its beginning and its end.
+fn shown_questions(questions: &[String]) -> String {
+    let mut end = 0;
+    for q in questions {
+        let n = q.chars().count();
+        end += n + usize::from(end > 0);
+        if !crate::closing::asks_for_a_nod(q) {
+            continue;
+        }
+        if n > CONTEXT_CHARS {
+            let half = CONTEXT_CHARS / 2;
+            let head: String = q.chars().take(half).collect();
+            return format!("{head}{}", tail_chars(q, half));
+        }
+        if end > CONTEXT_CHARS {
+            return q.clone();
+        }
+        break;
+    }
+    head_chars(&questions.join(" "), CONTEXT_CHARS)
+}
+
 /// `q` as whole sentences of the own segments `all`, or as the statement
 /// before the closing questions of the message (`closing`, see
 /// [`statement_of`]): the sentences around it and whether it waits. The
@@ -623,7 +648,10 @@ fn standing(
             let questions: Vec<String> = next.take_while(|p| is_question(p)).collect();
             return Some(QuoteCheck::Sentences {
                 before: tail_chars(&before, CONTEXT_CHARS),
-                after: head_chars(&after, CONTEXT_CHARS),
+                after: match questions.is_empty() {
+                    true => head_chars(&after, CONTEXT_CHARS),
+                    false => shown_questions(&questions),
+                },
                 asks: hold_back(&questions),
             });
         }
@@ -639,7 +667,7 @@ fn standing(
     let before = first.checked_sub(1).map(|k| b.piece(k));
     Some(QuoteCheck::Sentences {
         before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
-        after: head_chars(&questions.join(" "), CONTEXT_CHARS),
+        after: shown_questions(questions),
         asks: hold_back(questions),
     })
 }
@@ -841,6 +869,41 @@ fn cut_before_lowercase(prev: &str, next: &str) -> bool {
     ends_before_lowercase(prev) && !(i && dotted_letter && word.all(|c| !c.is_alphanumeric()))
 }
 
+/// Units and currencies: after a number, a dot behind them ends a sentence
+/// before a question ([`question_after_amount`]).
+const UNITS: [&str; 29] = [
+    "eur", "usd", "chf", "gbp", "sek", "sec", "secs", "min", "mins", "std", "hrs", "wk", "wks",
+    "kg", "km", "cm", "mm", "ml", "qm", "stk", "pcs", "pct", "mio", "mrd", "tsd", "\u{20ac}", "$",
+    "\u{a3}", "%",
+];
+
+/// Where [`boundary`] sees no end: `prev` ends with a dot after an amount and
+/// a question opens behind it ("the rent is 950. can you add it?"). An
+/// amount is a number with a unit or currency, or a number that can be no
+/// ordinal or day: it holds `:` or `,`, or what stands after its last dot is
+/// over 31. "am 5. was ist da?" and "am 3.10. was ist da?" stay whole. A pure
+/// decision on the text.
+fn question_after_amount(prev: &str, next: &str) -> bool {
+    let Some(body) = prev.trim_end_matches(CLOSERS).strip_suffix('.') else {
+        return false;
+    };
+    let mut tokens = body.rsplit(' ');
+    let word = tokens.next().unwrap_or("").to_lowercase();
+    let digit = |w: &str| w.contains(|c: char| c.is_ascii_digit());
+    let unit = UNITS.contains(&word.as_str()) && tokens.next().is_some_and(digit);
+    let number = word.trim_start_matches(|c: char| !c.is_alphanumeric());
+    let amount = number.ends_with(|c: char| c.is_ascii_digit())
+        && number
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | ':'))
+        && (number.contains([',', ':'])
+            || number
+                .rsplit('.')
+                .next()
+                .is_some_and(|n| n.parse::<u64>().map_or(n.len() > 2, |n| n > 31)));
+    (unit || amount) && crate::closing::opens_a_question(next)
+}
+
 /// Whether a space between `prev` and `next` that stood for `newlines` line
 /// breaks ends a sentence. The rule: a blank line always does; a line
 /// break before a list marker does; otherwise only an end mark (see
@@ -862,7 +925,8 @@ pub fn boundary(prev: &str, next: &str, newlines: usize) -> bool {
 }
 
 /// The sentences of a text, whitespace collapsed, by the rule of
-/// [`boundary`]. A pure function.
+/// [`boundary`], and before a question after an amount
+/// ([`question_after_amount`]). A pure function.
 pub fn sentences(text: &str) -> Vec<String> {
     let b = Sentences::of(text, true, true, None);
     (0..b.pieces.len()).map(|k| b.piece(k)).collect()
@@ -905,7 +969,8 @@ impl Sentences {
             if i < piece_start + list_marker(&text[piece_start..]) {
                 continue;
             }
-            if boundary(&text[..i], &text[i + 1..], n) {
+            let (prev, next) = (&text[..i], &text[i + 1..]);
+            if boundary(prev, next, n) || question_after_amount(prev, next) {
                 cuts.push(i);
                 piece_start = i + 1;
             }
@@ -3680,8 +3745,9 @@ pub(crate) mod tests {
             (
                 "Ja, passt. Aber wann kommt die Rechnung?",
                 "Ja, passt.",
-                true,
+                false,
             ),
+            ("Ja, passt. Aber was wenn es regnet?", "Ja, passt.", true),
             ("yes - what does it cost? And if it rains?", "yes", true),
         ] {
             let c = msg(text).check_quote(q);
@@ -3835,7 +3901,8 @@ pub(crate) mod tests {
         );
         let c = msg(&far).check_quote(statement);
         assert!(
-            matches!(&c, QuoteCheck::Sentences { asks: true, after, .. } if after.ends_with("...")),
+            matches!(&c, QuoteCheck::Sentences { asks: true, after, .. }
+                if after.starts_with("does the shop") && after.ends_with("have pots, right?")),
             "{c:?}"
         );
         // A blank line ends the statement of a short message too.
@@ -3877,6 +3944,85 @@ pub(crate) mod tests {
             );
             let c = msg(&text).check_quote(quote);
             assert_eq!(matches!(c, QuoteCheck::Sentences { .. }), whole, "{c:?}");
+        }
+    }
+
+    /// A dot after an amount ends the statement before a question, in a short
+    /// message and in a long one; a day, an ordinal or a statement behind it
+    /// leaves the sentence whole.
+    #[test]
+    fn a_question_after_an_amount_starts_a_sentence() {
+        let filler = "we talked about the balcony and the two old chairs for a long while. ";
+        for (statement, question) in [
+            ("the rent for it is 950.", "can you add it?"),
+            ("die miete ist jetzt 950.", "Kannst du das eintragen?"),
+            ("the rent for it is 950 eur.", "can you add it?"),
+            ("the rent for it is 950 \u{20ac}.", "can you add it?"),
+            ("the rent for it is 9.50.", "can you add it?"),
+            ("the rent for it is 1.200.", "can you add it?"),
+            ("the rent for it is 12,5.", "can you add it?"),
+            ("i started there in 2019.", "what do i need for the form?"),
+            ("the flight is at 18:30.", "when do we leave?"),
+            ("der hund wiegt 82 kg.", "wie viel futter braucht er?"),
+        ] {
+            for before in [String::new(), filler.repeat(3)] {
+                let text = format!("{before}{statement} {question}");
+                assert_eq!(
+                    msg(&text).check_quote(statement),
+                    QuoteCheck::Sentences {
+                        before: before
+                            .split_inclusive(". ")
+                            .last()
+                            .unwrap_or("")
+                            .trim()
+                            .into(),
+                        after: question.into(),
+                        asks: false
+                    },
+                    "{text}"
+                );
+            }
+        }
+        for s in [
+            "we meet on the 5. what is there to do?",
+            "wir kommen am 5. was ist da?",
+            "wir kommen am 3.10. was ist da?",
+            "wir kommen am 31. wann geht es los?",
+            "it costs 950 eur. per year, is that all of it?",
+            "it costs 950. will he pay. who knows?",
+            "wait a min. can you check the oven?",
+        ] {
+            assert_ne!(
+                sentences(s)[0],
+                s.split_inclusive(". ").next().unwrap().trim(),
+                "{s}"
+            );
+        }
+        assert!(!boundary("the rent is 950.", "can you add it?", 0));
+    }
+
+    /// The question that holds a statement back is among what is stored
+    /// after it, also when it is not the first or lies past the cut.
+    #[test]
+    fn the_question_that_holds_a_statement_back_is_shown() {
+        let filler = "we talked about the balcony and the two old chairs for a long while. ";
+        let far = format!("does it come{}?", " in a big box".repeat(16));
+        for before in ["", &filler.repeat(3)] {
+            for (questions, shown) in [
+                (
+                    "how big is it? or not?".to_string(),
+                    "how big is it? or not?",
+                ),
+                (format!("{far} or not?"), "or not?"),
+            ] {
+                let quote = "sam takes the wide desk.";
+                let c = msg(&format!("{before}{quote} {questions}")).check_quote(quote);
+                // A short message is no longer short with so long a question.
+                assert!(
+                    matches!(&c, QuoteCheck::Sentences { after, asks: true, .. } if after == shown),
+                    "{c:?}"
+                );
+            }
         }
     }
 

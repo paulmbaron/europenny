@@ -941,6 +941,14 @@ fn quote_problem(
         QuoteCheck::TooShort => Err(format!(
             "a quote under {SHORT_QUOTE_CHARS} characters is accepted only as a whole message; quote the whole sentences of message {position}"
         )),
+        QuoteCheck::NotWholeSentences { enclosing }
+            if enclosing.chars().count() > MAX_QUOTE_CHARS =>
+        {
+            Err(format!(
+                "the quote is not whole sentences of message {position}, and the sentences around it have {} characters: too long for a quote (at most {MAX_QUOTE_CHARS}). Ask the person, and quote their answer",
+                enclosing.chars().count()
+            ))
+        }
         QuoteCheck::NotWholeSentences { enclosing } => Err(format!(
             "the quote is not whole sentences of message {position}; a part of a sentence can say the opposite of the whole. The sentences around it: \"{}\" - send that",
             europenny_facts::one_line(&enclosing)
@@ -2242,7 +2250,7 @@ pub fn note_session(
                 }
             }));
             if let Some(w) = crate::strand::part_word(q).filter(|_| l.ended == Some(true)) {
-                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over: leave ended out and ask them whether it is done"));
+                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over, or not sure: leave ended out and ask them whether it is done"));
             }
         }
     }

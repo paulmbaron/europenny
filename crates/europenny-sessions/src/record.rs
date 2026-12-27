@@ -95,7 +95,9 @@ pub struct Record {
     /// taken by the tool (at most 200 characters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub before: Option<String>,
-    /// The sentence directly after the quote in the same typed message.
+    /// The sentence directly after the quote in the same typed message; when
+    /// questions follow it, all of them, or the one that holds it back when
+    /// that lies past the cut (at most 200 characters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after: Option<String>,
     /// The end of the assistant's text right before the message, taken

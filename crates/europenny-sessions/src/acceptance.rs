@@ -1507,7 +1507,7 @@ fn a_statement_waits_only_for_a_question_about_it() {
                 assert_eq!((c.what.as_str(), c.reason.as_deref()), (what, why), "{c:?}");
                 // The question stays beside the quote.
                 let after = c.after.as_deref().unwrap();
-                assert!(next.starts_with(after), "{after}");
+                assert_eq!(after, next);
             }
         }
     }
@@ -1522,12 +1522,21 @@ fn an_older_proposal_waits_through_a_reread() {
     let said = "We take the wide dock.";
     let p = w.transcript(
         "s-old",
-        &[typed(&format!("{said} what does it cost?"), &day(10, 9))],
+        &[typed(
+            &format!("{said} what does it cost? how wide is it?"),
+            &day(10, 9),
+        )],
     );
     w.mark("s-old", &p);
     w.decide("s-old", "dock", said, 1).unwrap();
     let mut rs = w.records();
     assert!(rs[0].proposal_reason.is_none());
+    // It stored only the first question.
+    assert_eq!(
+        rs[0].after.as_deref(),
+        Some("what does it cost? how wide is it?")
+    );
+    rs[0].after = Some("what does it cost?".into());
     rs[0].proposal_reason = Some("a question follows it".into());
     rs[0].state = RecordState::Proposed;
     let path = w.data.join(crate::record::DECISIONS_FILE);
@@ -1546,6 +1555,26 @@ fn an_older_proposal_waits_through_a_reread() {
     );
     confirm(&w.data, &now[0].id, true, NOW).unwrap();
     assert_eq!(w.records()[0].state, RecordState::Current);
+}
+
+/// Sentences too long for a quote are not named to be sent.
+#[test]
+fn a_sentence_too_long_for_a_quote_is_not_named() {
+    let w = World::new();
+    let text = format!(
+        "We take the wide dock{}.",
+        " and one more of the grey chairs".repeat(20)
+    );
+    let p = w.transcript("s-far", &[typed(&text, &day(10, 9))]);
+    w.mark("s-far", &p);
+    let e = w
+        .decide("s-far", "dock", "We take the wide dock and one more", 1)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        e.contains("too long for a quote (at most 500)") && !e.contains("send that"),
+        "{e}"
+    );
 }
 
 /// A short message that is one question: the refusal names nothing to quote.

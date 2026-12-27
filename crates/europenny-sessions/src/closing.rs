@@ -32,7 +32,7 @@ const VERBS: &str = " am is are was were do does did can could will would shall 
      won't ist sind war waren bin bist seid hat haben habe hast hatte hatten wird werden wirst \
      wuerde wuerden kann koennen kannst koennte koennten koenntest soll sollen sollst sollte \
      sollten darf duerfen muss muessen will wollen willst wollt mag moechte moechtest gibt geht \
-     macht reicht kostet kommt brauche brauchst braucht brauchen meinst weisst ";
+     macht reicht gibts gehts kostet kommt brauche brauchst braucht brauchen meinst weisst ";
 
 fn among(list: &str, word: &str) -> bool {
     !word.is_empty() && list.contains(&format!(" {word} "))
@@ -112,7 +112,25 @@ const NODS: &str = "|right|ok|okay|alright|all right|fine|good|yes|yeah|no|not|o
 const TAGS: &str = " right ok okay no yes correct ja ne gell richtig ";
 /// Openings, of the question or of a part of it, that ask what the other
 /// thinks of what was said.
-const OPINIONS: [&str; 44] = [
+const OPINIONS: [&str; 62] = [
+    "good idea",
+    "gute idee",
+    "wdyt",
+    "your thoughts",
+    "what would you do",
+    "does this work for",
+    "is this working for",
+    "is that working for",
+    "are we sure",
+    "sind wir sicher",
+    "sind wir uns sicher",
+    "was wuerdest du machen",
+    "was wuerdest du tun",
+    "wie siehst du das",
+    "spricht was dagegen",
+    "spricht etwas dagegen",
+    "hab ich recht",
+    "geht das klar",
     "would you agree",
     "do you agree",
     "don you agree",
@@ -175,11 +193,11 @@ const JUDGING: &str = " is isn isnt are aren arent was would wouldn wouldnt be d
 const BETWEEN: &str = " also all really still so then even not nicht auch wirklich denn dann doch \
      alles noch ";
 const JUDGEMENTS: &str = " ok okay right fine correct good alright agreed sensible reasonable wise \
-     wrong bad sure richtig korrekt gut sinnvoll vernuenftig einverstanden falsch schlecht sicher ";
+     wrong bad sure smart richtig korrekt gut sinnvoll vernuenftig einverstanden falsch schlecht sicher ";
 /// What is judged when an article stands before it ("a good idea"), so that
 /// "is that a good brand?" is no judgement of the statement.
 const ARTICLES: &str = " a an the ein eine der die das ";
-const JUDGED_THINGS: &str = " idea plan choice decision solution problem mistake idee entscheidung \
+const JUDGED_THINGS: &str = " idea plan choice decision solution mistake call move idee entscheidung \
      wahl loesung fehler ";
 /// Openings that limit, doubt or turn round what was said before.
 const TURNS: [&str; 33] = [
@@ -217,12 +235,47 @@ const TURNS: [&str; 33] = [
     "lieber doch",
     "lieber nicht",
 ];
+/// What after "but" or "aber" is a doubt, though it opens as a question.
+const DOUBTS: [&str; 11] = [
+    "what if",
+    "what about",
+    "what happens if",
+    "why",
+    "was wenn",
+    "was ist wenn",
+    "was ist mit",
+    "warum",
+    "wieso",
+    "weshalb",
+    "wozu",
+];
+/// Openings of a request to the assistant.
+const REQUESTS: [&str; 9] = [
+    "can you",
+    "could you",
+    "would you",
+    "will you",
+    "kannst du",
+    "koenntest du",
+    "wuerdest du",
+    "koennen sie",
+    "koennten sie",
+];
+const REQUEST_TAILS: &str = " ok okay yes yeah ja ";
+/// The words of a question that only takes up what was said ("do we really
+/// do that now").
+const ECHOES: &str = " it that this das dies es so do machen tun not nicht really wirklich \
+     actually even just still also auch denn dann doch then lieber now jetzt way or oder ";
+const ITS: &str = " it that this das dies es ";
+const SHOULDS: &str = " should shouldn shouldnt soll sollen sollte sollten ";
+const CONFIRMING: &str = " can could would will you me kannst koenntest wuerdest du mir that this \
+     it das dies es so please bitte confirm bestaetigen ";
 /// Words a question may begin with before what it really opens with.
 const LEAD_INS: &str = " and und so also then dann well na hm hmm oh ah wait warte ";
 const YES_OR_NO: &str = " yes yeah ok okay no ja nein ";
 const PRONOUNS: &str = " i we you he she it they this that ich wir du er sie es ihr man das ";
 /// Verbs of a tag beside [`VERBS`], also as typed without the apostrophe.
-const TAG_VERBS: &str = " shall machen isnt arent wasnt werent dont doesnt didnt cant wont \
+const TAG_VERBS: &str = " shall machen nehmen lassen isnt arent wasnt werent dont doesnt didnt cant wont \
      shouldnt wouldnt couldnt hasnt havent ";
 
 /// `words` without the leading ones of the lists `skip`.
@@ -273,14 +326,9 @@ fn judges(words: &[String]) -> bool {
     }
 }
 
-/// True when the question asks for a yes to the statement it follows, or
-/// takes it back: a nod ("right?", "..., oder?", "do we?"), a judgement of it
-/// ("would you agree on that?", "ist das ok?"), or an opening that limits or
-/// turns it round ("unless it rains?", "oder doch behalten?"). Any other
-/// question ("what does the insurance cost?", "does it fit?") is a matter of
-/// its own. A pure decision on the text of one question.
-pub(crate) fn asks_for_a_nod(question: &str) -> bool {
-    // Its parts, set off by a comma, a dash or the like.
+/// The words of a question in its parts, set off by a comma, a dash or the
+/// like; no part is empty.
+fn parts_of(question: &str) -> Vec<Vec<String>> {
     let spaced = question.replace(['\u{2013}', '\u{2014}'], " - ");
     let mut parts: Vec<Vec<String>> = vec![Vec::new()];
     for token in spaced.split_whitespace() {
@@ -298,8 +346,102 @@ pub(crate) fn asks_for_a_nod(question: &str) -> bool {
         }
     }
     parts.retain(|p| !p.is_empty());
+    parts
+}
+
+/// Take the leading [`LEAD_INS`] off, and parts that hold nothing else.
+fn trim_lead_ins(parts: &mut Vec<Vec<String>>) {
+    while let Some(first) = parts.first_mut() {
+        *first = after_words(first, &[LEAD_INS]).to_vec();
+        if !first.is_empty() {
+            break;
+        }
+        parts.remove(0);
+    }
+}
+
+/// "should we do that", "sollen wir das wirklich machen", and with one verb
+/// of its own after "should": "should we keep it".
+fn asks_to_do_it(words: &[String]) -> bool {
+    let [verb, who, rest @ ..] = words else {
+        return false;
+    };
+    let own = rest.iter().filter(|w| !among(ECHOES, w)).count();
+    (among(VERBS, verb) || among(TAG_VERBS, verb))
+        && matches!(who.as_str(), "we" | "i" | "wir" | "ich")
+        && (own == 0 || own == 1 && among(SHOULDS, verb) && rest.iter().any(|w| among(ITS, w)))
+}
+
+/// "can you confirm that", "kannst du das bestaetigen": nothing but that.
+fn asks_to_confirm(words: &[String]) -> bool {
+    words.iter().all(|w| among(CONFIRMING, w))
+        && words.iter().any(|w| w == "confirm" || w == "bestaetigen")
+}
+
+/// A request to the assistant: "can you add it", "trag das bitte ein".
+fn is_request(part: &[String]) -> bool {
+    behind(part, &REQUESTS).is_some()
+        || part.len() > 1
+            && !among(VERBS, &part[0])
+            && part.iter().any(|w| w == "please" || w == "bitte")
+}
+
+/// What follows a "but" is a request or a question of its own, not a doubt.
+fn goes_on(parts: &[Vec<String>]) -> bool {
+    parts.first().is_some_and(|p| {
+        is_request(p) || among(QUESTION_WORDS, &p[0]) && behind(p, &DOUBTS).is_none()
+    })
+}
+
+/// The most words looked at for the question mark of [`opens_a_question`].
+const QUESTION_WORDS_MOST: usize = 80;
+
+/// True when `text` runs up to a question mark as one sentence that opens
+/// like a question ([`asks`]), within [`QUESTION_WORDS_MOST`] words, so that
+/// a long list of numbers is not read to its end at each of them.
+pub(crate) fn opens_a_question(text: &str) -> bool {
+    let mut words = Vec::new();
+    for w in text.split(' ').take(QUESTION_WORDS_MOST) {
+        words.push(w);
+        if w.ends_with('?') {
+            return asks(&plain_words(&words));
+        }
+        if crate::transcript::ends_with_mark(w) {
+            return false;
+        }
+    }
+    false
+}
+
+/// True when the question asks for a yes to the statement it follows, or
+/// takes it back: a nod ("right?", "..., oder?", "do we?"), a judgement of it
+/// ("would you agree on that?", "ist das ok?"), or an opening that limits or
+/// turns it round ("unless it rains?", "oder doch behalten?"). Any other
+/// question ("what does the insurance cost?", "does it fit?") is a matter of
+/// its own. A pure decision on the text of one question.
+pub(crate) fn asks_for_a_nod(question: &str) -> bool {
+    let mut parts = parts_of(question);
+    trim_lead_ins(&mut parts);
+    // "but can you add the dates?" goes on to something else.
+    if let [first, ..] = parts.as_mut_slice()
+        && first.first().is_some_and(|w| w == "but" || w == "aber")
+    {
+        let but = first.remove(0);
+        trim_lead_ins(&mut parts);
+        if !goes_on(&parts) {
+            parts.insert(0, vec![but]);
+        }
+    }
+    // The "ok?" after a request asks for the request.
+    if parts.first().is_some_and(|p| is_request(p))
+        && let Some(last) = parts.last_mut()
+        && last.last().is_some_and(|w| among(REQUEST_TAILS, w))
+    {
+        last.pop();
+        parts.retain(|p| !p.is_empty());
+    }
     let all = parts.concat();
-    let Some(last) = parts.last() else {
+    let (Some(first), Some(last)) = (parts.first(), parts.last()) else {
         return false;
     };
     let nods = |w: &[String]| !w.is_empty() && NODS.contains(&format!("|{}|", w.join(" ")));
@@ -316,19 +458,27 @@ pub(crate) fn asks_for_a_nod(question: &str) -> bool {
         let thought = behind(w, &THINKS);
         behind(w, &OPINIONS).is_some()
             || judges(w)
+            || asks_to_do_it(w)
+            || asks_to_confirm(w)
             || thought.is_some_and(|t| t.is_empty() || nods(t) || t == ["so"] || judges(t))
     };
     // "no, we keep it?"
-    let denied = parts.len() > 1 && matches!(parts[0].join(" ").as_str(), "no" | "nein" | "nee");
-    let turned = |skip: &[&str]| behind(after_words(&all, skip), &TURNS).is_some();
+    let denied = parts.len() > 1 && matches!(first.join(" ").as_str(), "no" | "nein" | "nee");
+    // "wenn ich das Bett bestelle, wann kommt es?" limits its own question.
+    let own_condition = matches!(first[0].as_str(), "if" | "wenn" | "falls")
+        && parts[1..].iter().any(|p| {
+            among(QUESTION_WORDS, &p[0]) && !matches!(p[1..].concat().as_str(), "then" | "dann")
+        });
+    let turned = !own_condition && behind(&all, &TURNS).is_some()
+        || among(YES_OR_NO, &first[0])
+            && behind(after_words(&all, &[LEAD_INS, YES_OR_NO]), &TURNS).is_some();
     nods(last)
         || nods(tail)
         || is_tag(tail)
         || tagged
         || denied
         || parts.iter().any(asked_of_it)
-        || turned(&[LEAD_INS])
-        || turned(&[LEAD_INS, YES_OR_NO])
+        || turned
 }
 
 #[cfg(test)]
@@ -473,8 +623,50 @@ mod tests {
             "w\u{e4}re das in Ordnung?",
             "ist das eine gute Idee?",
             "macht das Sinn?",
+            "should we do that?",
+            "should we really do it now?",
+            "should we keep it?",
+            "can we do that?",
+            "do we do it that way or not?",
+            "sollen wir das wirklich machen?",
+            "machen wir das so?",
+            "kann ich das so machen?",
+            "can you confirm?",
+            "can you confirm that?",
+            "can you confirm that, yes?",
+            "kannst du das best\u{e4}tigen?",
+            "good idea?",
+            "gute Idee?",
+            "what would you do?",
+            "was w\u{fc}rdest du machen?",
+            "wdyt?",
+            "your thoughts?",
+            "is that smart?",
+            "is that the right call?",
+            "does this work for you?",
+            "are we sure?",
+            "wie siehst du das?",
+            "spricht was dagegen?",
+            "hab ich recht?",
+            "geht das klar?",
+            "can you note that, right?",
+            "would you agree, yes?",
+            "no, please keep it, ok?",
+            "put it in there, ok?",
             // limits it, doubts it or turns it round
             "but what about the deposit?",
+            "but what if he refuses?",
+            "but then, what if it rains?",
+            "but only if he pays?",
+            "but should we wait?",
+            "but why?",
+            "but what do you think?",
+            "but is it dry?",
+            "aber was wenn es regnet?",
+            "aber sollen wir warten?",
+            "if it rains, what then?",
+            "if it rains, do we go?",
+            "yes, if he pays, when do we start?",
             "unless it rains?",
             "only if he pays?",
             "except on Sundays?",
@@ -484,7 +676,6 @@ mod tests {
             "or should we wait?",
             "yes, but only if he pays?",
             "no, we keep it?",
-            "aber wann kommt die Rechnung?",
             "au\u{df}er im Mai?",
             "nur wenn er zahlt?",
             "es sei denn, es regnet?",
@@ -523,10 +714,39 @@ mod tests {
             "kannst du das eintragen?",
             "meinst du die Rechnung vom Mai?",
             "wer macht das?",
+            "is that a problem with this recipe?",
+            "gibts die auch in Schwarz?",
+            "can you do that?",
+            "can you check the next one?",
+            "can you confirm the appointment with the plumber?",
+            "how do we do that?",
+            "can we park there?",
+            "can you note that, yes?",
+            "can you note that ok?",
+            "trag das bitte ein, ok?",
+            "please add it, ok?",
+            "k\u{f6}nntest du das eintragen, ja?",
+            "wenn ich das Bett bestelle, wann kommt es?",
+            "if I order the bed, when does it come?",
+            "falls es regnet, wo stehen die Schirme?",
+            "but can you add the dates?",
+            "but how long does it take?",
+            "but please add it, ok?",
+            "aber wo finde ich die Best\u{e4}tigung?",
+            "aber wann kommt die Rechnung?",
             "?",
             "",
         ] {
             assert!(!asks_for_a_nod(q), "{q}");
         }
+    }
+
+    /// A long list of numbers is not read to its end at each of them.
+    #[test]
+    fn a_question_is_looked_for_only_so_far() {
+        assert!(opens_a_question("can you add it?"));
+        assert!(!opens_a_question("can you add it. or not?"));
+        let far = format!("is {}?", "it so ".repeat(QUESTION_WORDS_MOST).trim_end());
+        assert!(!opens_a_question(&far));
     }
 }
