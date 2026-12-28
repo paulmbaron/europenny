@@ -116,6 +116,10 @@ pub struct ArchivedMessage {
     pub read: Vec<String>,
     #[serde(default, skip_serializing_if = "crate::transcript::is_zero")]
     pub read_more: usize,
+    /// Files the person put into the message (Codex lists them beside the
+    /// words).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub handed: Vec<String>,
     /// Pages it published.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
@@ -157,6 +161,7 @@ impl ArchivedMessage {
             unresolved: m.unresolved,
             read: m.read.clone(),
             read_more: m.read_more,
+            handed: m.handed.clone(),
             pages: m.pages.clone(),
             folders: m.folders.clone(),
             until: m.until.clone(),
@@ -190,6 +195,7 @@ impl ArchivedMessage {
             unresolved: self.unresolved,
             read: self.read,
             read_more: self.read_more,
+            handed: self.handed,
             pages: self.pages,
             folders: self.folders,
             until: self.until,
@@ -204,6 +210,7 @@ impl ArchivedMessage {
     fn take_back(&mut self) {
         self.taken_back = true;
         self.pastes.clear();
+        self.handed.clear();
         without_words(&mut self.segments);
     }
 
@@ -331,6 +338,7 @@ impl Stretch {
             sources: Default::default(),
             prior: Vec::new(),
             set_back: false,
+            forked: false,
             before_first: Default::default(),
             agents_unread: 0,
             agents_read: false,
@@ -882,6 +890,7 @@ pub fn plan_append(
                         k.until.clone_from(&l.until);
                         k.named.clone_from(&l.named);
                         k.read.clone_from(&l.read);
+                        k.handed.clone_from(&l.handed);
                         k.pages.clone_from(&l.pages);
                         k.read_more = k.read_more.max(l.read_more);
                         k.files_more = k.files_more.max(l.files_more);
@@ -892,6 +901,7 @@ pub fn plan_append(
                             targets: m.named.clone(),
                             unresolved: 0,
                             read: m.read.clone(),
+                            handed: m.handed.clone(),
                             pages: m.pages.clone(),
                             folders: m.folders.clone(),
                             until: m.until.clone(),
@@ -2023,7 +2033,8 @@ pub struct ChatMessage {
     pub named_more: usize,
     /// Write targets of its commands whose path is not known.
     pub unresolved: usize,
-    /// Links and paths the person names in the message.
+    /// Files the person put into the message, and the links and paths they
+    /// name in it.
     pub given: Vec<String>,
     /// Documents the assistant read.
     pub read: Vec<String>,
@@ -2077,7 +2088,7 @@ impl ChatMessage {
     /// The message with what its turn touched; relative paths the person
     /// names lie below the first folder of the turn.
     pub(crate) fn of(session: &str, m: TypedMessage) -> ChatMessage {
-        let mut given = Vec::new();
+        let mut given = m.handed.clone();
         let mut pasted = 0;
         for s in &m.segments {
             match s {

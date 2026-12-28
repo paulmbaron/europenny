@@ -785,6 +785,7 @@ fn archive_lines_are_read_strictly_but_skipped_one_by_one() {
             unresolved: 0,
             read: vec![],
             read_more: 0,
+            handed: vec![],
             pages: vec![],
             folders: vec![],
             until: None,

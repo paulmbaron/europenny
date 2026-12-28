@@ -223,7 +223,7 @@ fn tokens(cmd: &str, ps: bool) -> Vec<Tok> {
     out
 }
 
-fn absolute(p: &str) -> bool {
+pub(crate) fn absolute(p: &str) -> bool {
     let b = p.as_bytes();
     (p.starts_with('/') && !p.starts_with("//"))
         || p == "~"
@@ -252,6 +252,11 @@ fn in_name(c: char) -> bool {
 /// `p` as a path with only plain characters in it, whole: relative ones
 /// below `base`. Never a network path, which must not become a local one.
 fn plain(p: &str, base: Option<&str>) -> Option<String> {
+    path_of(p, base, in_name)
+}
+
+/// [`plain`] with the signs `may` stand in a name.
+fn path_of(p: &str, base: Option<&str>, may: impl Fn(char) -> bool) -> Option<String> {
     let p = p.trim();
     let abs = absolute(p);
     let body = if abs && p.as_bytes().get(1) == Some(&b':') {
@@ -261,8 +266,8 @@ fn plain(p: &str, base: Option<&str>) -> Option<String> {
     };
     let ok = !body.is_empty()
         && p.len() <= MAX_PATH
-        && body.chars().all(in_name)
-        && !p.starts_with(['-', '@', '+', ',', '\\'])
+        && body.chars().all(may)
+        && !p.starts_with(['-', '@', '+', ',', '\\', '$', '%'])
         && !network(p);
     if !ok {
         return None;
@@ -294,14 +299,16 @@ pub(crate) fn has_extension(p: &str) -> bool {
 
 /// A path in typed words: a file with an extension, absolute, below `~`, or
 /// with a slash and relative to `base`; or a whole path of a folder at least
-/// two levels deep.
-pub(crate) fn typed_path(w: &str, base: Option<&str>) -> Option<String> {
+/// two levels deep. When its end is `marked`, by quotes say, its name may
+/// hold signs that mean something else in a text or a command.
+pub(crate) fn typed_path(w: &str, base: Option<&str>, marked: bool) -> Option<String> {
+    let may = |c| in_name(c) || (marked && "#;=%$^".contains(c));
     let w = w.trim_end_matches(['/', '\\']);
     let deep = w.matches(['/', '\\']).count() > 1;
     if absolute(w) && (deep || has_extension(w)) {
-        plain(w, None)
+        path_of(w, None, may)
     } else if has_extension(w) && w.contains(['/', '\\']) {
-        plain(w, base)
+        path_of(w, base, may)
     } else {
         None
     }

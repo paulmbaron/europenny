@@ -23,6 +23,7 @@ mod codex;
 mod tree;
 #[cfg(test)]
 pub(crate) use codex::tests as codex_tests;
+pub(crate) use codex::{decoded, plain_path as path_of_uri};
 
 use crate::client::Client;
 use crate::kinds::{FileKind, Page, kind_of, page_of, publishes};
@@ -35,7 +36,9 @@ pub const MAX_MESSAGE_CHARS: usize = 100_000;
 /// The version of the rules by which typed messages are cut into segments.
 /// The tool's archive records it per stretch: a new version starts a new
 /// stretch, so segments cut by an older rule are never mixed with newer ones.
-/// Version 2 counts the messages typed while the assistant was working.
+/// Version 2 counts the messages typed while the assistant was working. Not
+/// raised for where Codex' own text before the words ends: it concerns few
+/// messages, and archives stay as they are.
 pub const PARSER_VERSION: u32 = 2;
 /// The most characters kept of an assistant reply.
 pub const MAX_REPLY_CHARS: usize = 600;
@@ -62,6 +65,8 @@ pub(crate) struct Touched {
     pub unresolved: usize,
     /// Documents its file tool read.
     pub read: Vec<String>,
+    /// Files the person put into the message ([`TypedMessage::handed`]).
+    pub handed: Vec<String>,
     /// Pages it published.
     pub pages: Vec<Page>,
     pub folders: Vec<String>,
@@ -87,6 +92,9 @@ impl Touched {
         self.unresolved += o.unresolved;
         for f in &o.read {
             Self::add(&mut self.read, f);
+        }
+        for f in &o.handed {
+            Self::add(&mut self.handed, f);
         }
         for p in o.pages {
             match self.pages.iter_mut().find(|x| x.url == p.url) {
@@ -203,7 +211,7 @@ pub enum Segment {
 }
 
 /// One message the person typed, with what followed it until the next.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TypedMessage {
     /// 1 for the first typed message of the transcript.
     pub position: usize,
@@ -250,6 +258,10 @@ pub struct TypedMessage {
     pub read: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub read_more: usize,
+    /// Files the person put into the message, as the client lists them
+    /// beside the words (Codex); not what they name in their words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handed: Vec<String>,
     /// Pages it published in this turn.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
@@ -312,6 +324,7 @@ impl TypedMessage {
             unresolved: 0,
             read: Vec::new(),
             read_more: 0,
+            handed: Vec::new(),
             pages: Vec::new(),
             folders: Vec::new(),
             until: None,
@@ -327,6 +340,7 @@ impl TypedMessage {
     pub(crate) fn take_back(&mut self) {
         self.taken_back = true;
         self.pastes.clear();
+        self.handed.clear();
         without_words(&mut self.segments);
     }
 
@@ -338,6 +352,7 @@ impl TypedMessage {
             targets: std::mem::take(&mut self.named),
             unresolved: self.unresolved,
             read: std::mem::take(&mut self.read),
+            handed: std::mem::take(&mut self.handed),
             pages: std::mem::take(&mut self.pages),
             folders: std::mem::take(&mut self.folders),
             until: self.until.take(),
@@ -361,6 +376,7 @@ impl TypedMessage {
         self.read_more = self.read_more.max(read.len().saturating_sub(MAX_TURN_READ));
         read.truncate(MAX_TURN_READ);
         self.read = read;
+        self.handed = all.handed;
         self.pages = all.pages;
         self.files = all.files;
         self.folders = all.folders;
@@ -1096,6 +1112,10 @@ pub struct ReadStats {
     /// no proof that the person took them back: kept with their words.
     #[serde(skip_serializing_if = "none")]
     pub branched: u64,
+    /// Codex: messages of which only what the client puts before the words
+    /// was found.
+    #[serde(skip_serializing_if = "none")]
+    pub without_words: u64,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
@@ -1149,6 +1169,7 @@ impl ReadStats {
                 all
             },
             taken_back: f(base.taken_back, self.taken_back, before.taken_back),
+            without_words: f(base.without_words, self.without_words, before.without_words),
             branched: f(base.branched, self.branched, before.branched),
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
@@ -1228,6 +1249,10 @@ pub struct Transcript {
     /// the file tells ([`read_tail`]).
     #[serde(skip)]
     pub(crate) set_back: bool,
+    /// The chat was copied from another and goes on by itself; not known of
+    /// one read from the archive.
+    #[serde(skip)]
+    pub(crate) forked: bool,
     /// What was touched before the first typed message read: in a read that
     /// starts in the middle ([`read_tail`]) the turn of a message before it.
     #[serde(skip)]
@@ -1263,6 +1288,7 @@ impl Transcript {
             sources: BTreeMap::new(),
             prior: Vec::new(),
             set_back: false,
+            forked: false,
             before_first: Touched::default(),
             agents_unread: 0,
             agents_read: false,
@@ -1608,6 +1634,9 @@ struct RawLine {
     parent: Option<String>,
     #[serde(rename = "logicalParentUuid")]
     logical_parent: Option<String>,
+    /// On the lines a forked chat took over from the one before.
+    #[serde(rename = "forkedFrom")]
+    forked_from: Option<serde::de::IgnoredAny>,
 }
 
 /// A `last-prompt` line: `explicit` when the person set the chat back.
@@ -1781,7 +1810,7 @@ const ANYWHERE: [&str; 2] = ["pasted_content", "system-reminder"];
 
 /// The tag name at `s[i..]` when it is an opening tag `<name` followed by
 /// `>`, `/` or whitespace; a name starts with a letter and holds letters,
-/// digits, `-`, `_`, `.` and `:`.
+/// digits, `-`, `_`, `.` and, not at its end (`<C:/x y.pdf>`), `:`.
 fn open_tag_at(s: &str, i: usize) -> Option<&str> {
     let rest = s.get(i..)?.strip_prefix('<')?;
     let len = rest
@@ -1792,6 +1821,7 @@ fn open_tag_at(s: &str, i: usize) -> Option<&str> {
     let name = &rest[..len];
     let after = &rest[len..];
     (name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !name.ends_with(':')
         && (after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace)))
     .then_some(name)
 }
@@ -1998,6 +2028,8 @@ struct Builder {
     /// Whose lines these are: which reader takes them.
     client: Option<Client>,
     codex: codex::State,
+    /// Lines were taken over from another chat.
+    forked: bool,
     candidates: Vec<Candidate>,
     /// The byte offset just after the line being read.
     at: u64,
@@ -2110,6 +2142,7 @@ impl Builder {
             until: raw.timestamp.as_deref().and_then(utc),
             ..Touched::default()
         });
+        self.forked |= raw.forked_from.is_some();
         let mut raw = raw;
         let link = tree::Link {
             uuid: raw.uuid.take(),
@@ -2575,6 +2608,7 @@ impl Builder {
                     unresolved: 0,
                     read: Vec::new(),
                     read_more: 0,
+                    handed: Vec::new(),
                     pages: Vec::new(),
                     folders: Vec::new(),
                     until: None,
@@ -2584,6 +2618,9 @@ impl Builder {
                     end: c.end,
                 };
                 m.touch(c.touched);
+                if m.taken_back {
+                    m.handed.clear();
+                }
                 messages.push(m);
             } else if let Some(prev) = messages.last_mut() {
                 if c.reply.is_some() {
@@ -2614,6 +2651,7 @@ impl Builder {
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
             set_back: self.codex.set_back || said || !back.is_empty(),
+            forked: self.forked || self.codex.forked,
             before_first,
             agents_unread: 0,
             agents_read: false,
@@ -3396,6 +3434,7 @@ pub(crate) mod tests {
             unresolved: 0,
             read: Vec::new(),
             read_more: 0,
+            handed: Vec::new(),
             pages: Vec::new(),
             folders: vec![],
             until: None,
@@ -3532,6 +3571,7 @@ pub(crate) mod tests {
             unresolved: 0,
             read: Vec::new(),
             read_more: 0,
+            handed: Vec::new(),
             pages: Vec::new(),
             folders: vec![],
             until: None,
@@ -4320,6 +4360,9 @@ pub(crate) mod tests {
             vec![Segment::Own("Nimm <b>das</b> hier.".into())]
         );
         assert_eq!(segments_of("  <x-y:z a=1/>"), vec![Segment::Injected(0)]);
+        // A path in angle brackets is no tag.
+        let path = "<C:/papers/my lease.pdf> says what?";
+        assert_eq!(segments_of(path), vec![Segment::Own(path.into())]);
         assert_eq!(open_tag_at("<3", 0), None);
         assert_eq!(open_tag_at("<a.b c", 0), Some("a.b"));
         assert!(at_line_start("x\n  <", 4));
