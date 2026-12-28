@@ -143,6 +143,27 @@ impl Env {
         self.ok("index_todo", json!({}))
     }
 
+    /// What the assistant is told with `prompt` as the person sends it in
+    /// the chat whose transcript is `chat`.
+    fn sent_in(&self, chat: &str, prompt: &str) -> String {
+        self.sent_with(chat, prompt, "cli")
+    }
+
+    /// The same in a chat started by way of `entry`.
+    fn sent_with(&self, chat: &str, prompt: &str, entry: &str) -> String {
+        let input = json!({"session_id": "s1", "transcript_path": self.tmp.path().join(chat),
+            "cwd": self.tmp.path().join("out"), "hook_event_name": "UserPromptSubmit",
+            "prompt": prompt});
+        let input = input.to_string();
+        let var = |k: &str| (k == "CLAUDE_CODE_ENTRYPOINT").then(|| entry.into());
+        crate::with_message(&self.s.data_dir, input.as_bytes(), var).unwrap_or_default()
+    }
+
+    /// The same for a message that names the file at `path`.
+    fn sent(&self, path: &str) -> String {
+        self.sent_in("root/p/s1.jsonl", &format!("Read \"{path}\"."))
+    }
+
     /// Write an entry of a file of the data folder, with its stamp.
     fn describe(&self, rel: &str) {
         let args = json!({"path": rel, "format": "json"});
@@ -361,6 +382,131 @@ fn many_are_counted() {
     // can clear.
     let brief = e.ctx_do(|ctx| crate::start_brief(ctx, false)).unwrap();
     assert!(!brief.contains("handed-over"), "{brief}");
+}
+
+/// What is told with a message as the person sends it. Nothing is written.
+#[test]
+fn a_document_is_named_with_the_message_that_hands_it_over() {
+    let mut e = env();
+    e.says("Hello.");
+    let policy = e.out("my policy.pdf", "%PDF policy 88-1\n");
+    let letters = "in/letter-1.pdf in/letter-2.pdf in/letter-3.pdf in/letter-4.pdf";
+    let all: Vec<String> = letters.split(' ').map(|n| e.out(n, "%PDF\n")).collect();
+    let files = || {
+        let mut out = Vec::new();
+        let mut left = vec![e.tmp.path().to_path_buf()];
+        while let Some(d) = left.pop() {
+            for f in std::fs::read_dir(d).unwrap() {
+                let p = f.unwrap().path();
+                left.extend(p.is_dir().then(|| p.clone()));
+                out.push((std::fs::metadata(&p).unwrap().modified().unwrap(), p));
+            }
+        }
+        out.sort();
+        out
+    };
+    let before = files();
+    assert_eq!(
+        e.sent(&policy),
+        format!(
+            "europenny: handed over in this message, with no entry under this path: {policy}. Once read, it goes in this turn, before you answer, also when the question is about something else: index_guide, a formal paper intake_guide. Not if it is filed already (the check says so) or only input for a job (to convert, say)."
+        )
+    );
+    // By a path below the folder the chat works in; many are counted.
+    let said = e.sent_in("root/p/s1.jsonl", letters);
+    let three = format!(": {} and 1 more. Once", all[..3].join(", "));
+    assert!(said.contains(&three), "{said}");
+    assert!(files() == before, "something was written");
+}
+
+/// What a message names and needs nothing: it is told nothing of it.
+#[test]
+fn a_message_is_told_nothing_of_what_needs_no_entry() {
+    let mut e = env();
+    let policy = e.out("policy.pdf", "%PDF policy 88-1\n");
+    e.says(&format!("What does \"{policy}\" say?"));
+    assert!(e.sent(&policy).contains(&policy));
+    let elsewhere = e.sent_in("other/p/s1.jsonl", &format!("Read \"{policy}\"."));
+    assert_eq!(elsewhere, "", "a chat europenny does not read");
+    let run = e.sent_with("root/p/s1.jsonl", &format!("Read \"{policy}\"."), "sdk-cli");
+    assert_eq!(run, "", "a chat a program runs");
+    // No document, a repository, the inbox, the papers' folder, not there.
+    std::fs::create_dir_all(e.tmp.path().join("out/repo/.git")).unwrap();
+    let own = |rel: &str| {
+        std::fs::create_dir_all(e.data(rel).parent().unwrap()).unwrap();
+        std::fs::write(e.data(rel), "Text.\n").unwrap();
+        e.data(rel).to_string_lossy().replace('\\', "/")
+    };
+    for p in [
+        e.out("shot.png", "png"),
+        e.out("repo/README.md", "# A tool\n"),
+        own(&format!("{}/scan.pdf", e.s.inbox_dir)),
+        own(&format!("papers/{}/2026-10-01-policy.pdf", e.s.sheets_dir)),
+        policy.replace("policy", "gone"),
+    ] {
+        assert_eq!(e.sent(&p), "", "{p}");
+    }
+    // Described, also when it changed since.
+    let offer = own("papers/offer.txt");
+    assert!(e.sent(&offer).contains(&offer));
+    e.describe("papers/offer.txt");
+    assert_eq!(e.sent(&offer), "");
+    e.ok(
+        "index_write",
+        json!({"draft": draft(&policy), "session": "s1"}),
+    );
+    assert_eq!(e.sent(&policy), "");
+    std::fs::write(&policy, "%PDF policy 88-2, another\n").unwrap();
+    assert_eq!(e.sent(&policy), "");
+    // Not worth keeping: only while it is the same.
+    let flyer = e.out("flyer.pdf", "%PDF a flyer\n");
+    let skip = format!("---\npath: \"{flyer}\"\nskip: an advert\n---\n");
+    e.ok("index_write", json!({"draft": skip}));
+    let later = |p: &str| {
+        let f = std::fs::File::options().write(true).open(p).unwrap();
+        let at = std::time::SystemTime::now() + std::time::Duration::from_secs(60);
+        f.set_modified(at).unwrap();
+    };
+    later(&flyer);
+    assert_eq!(e.sent(&flyer), "");
+    std::fs::write(&flyer, "%PDF the new flyer\n").unwrap();
+    assert!(e.sent(&flyer).contains(&flyer));
+    // Imported or filed: no entry tells, but it is kept in mind.
+    let table = e.out("bank.csv", "a;b\n1;2\n");
+    assert!(e.sent(&table).contains(&table));
+    crate::described(&e.s.data_dir, &table, true);
+    assert_eq!(e.sent(&table), "");
+    later(&table);
+    assert!(e.sent(&table).contains(&table));
+}
+
+/// A paper filed before is handed over from its old place: the check says
+/// that it is filed, and it waits no longer.
+#[test]
+fn a_filed_paper_goes_off_the_list_when_it_is_checked() {
+    let mut e = env();
+    let text = "%PDF policy 88-1\n";
+    let paths = ["a.pdf", "b.pdf"].map(|n| e.out(n, text));
+    e.says(&format!("Compare \"{}\" and \"{}\".", paths[0], paths[1]));
+    assert!(e.digest().contains(&paths[0]) && e.sent(&paths[1]).contains(&paths[1]));
+    let id = "2026-10-01-insurer-policy";
+    let sheets = format!("papers/{}", e.s.sheets_dir);
+    std::fs::create_dir_all(e.data(&sheets)).unwrap();
+    std::fs::write(e.data(&format!("{sheets}/{id}.pdf")), text).unwrap();
+    let sha = europenny_facts::sha256_hex(text.as_bytes());
+    let sheet = format!(
+        "---\nid: {id}\ntitle: Policy\nvault: papers\ntype: policy\nsubject: policy-88\ncounterparty: Insurer\ndoc_date: 2026-10-01\nsource: x\nread: {{extent: full, deadlines: checked}}\nstatus: open\nreviewed: false\noriginals:\n  - {{file: {sheets}/{id}.pdf, sha256: {sha}}}\n---\n"
+    );
+    std::fs::write(e.data(&format!("{sheets}/{id}.md")), sheet).unwrap();
+    for (path, tool) in paths.iter().zip(["index_check", "index_write"]) {
+        assert!(e.digest().contains(path) && e.sent(path).contains(path));
+        let said = e.call(tool, json!({"draft": draft(path)})).text;
+        let filed = format!("filed already as {id}; nothing to do");
+        assert!(said.contains(&filed), "{tool}: {said}");
+        assert!(!e.digest().contains(&format!("{NET}: {path}")), "{tool}");
+        assert_eq!(e.sent(path), "", "{tool}");
+    }
+    assert!(!e.digest().contains(NET));
 }
 
 /// Nothing handed over, or nothing that is knowledge: no line anywhere.

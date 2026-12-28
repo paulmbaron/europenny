@@ -5,11 +5,14 @@
 //! `mark` and `sweep` call `europenny_sessions` directly. When
 //! `EUROPENNY_SESSION_RUN` is set, `mark` registers the session as the
 //! reading run's own (never queued) and `sweep` does nothing. `mark` never fails a hook: whatever goes wrong, it writes one
-//! line to stderr and exits 0. The other commands run the MCP tools'
-//! handlers, so the CLI and the server give the same text and JSON.
+//! line to stderr and exits 0. For a message the person sends it registers
+//! nothing and only names the documents handed over in it ([`at_prompt`]).
+//! The other commands run the MCP tools' handlers, so the CLI and the server
+//! give the same text and JSON.
 
-use std::io::{IsTerminal as _, Read as _};
+use std::io::{IsTerminal as _, Read as _, Write as _};
 use std::path::PathBuf;
+use std::sync::mpsc::RecvTimeoutError;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -331,12 +334,19 @@ pub fn run_mark(args: &[String]) -> i32 {
         return 0;
     }
     let mut input = Vec::new();
-    if let Err(e) = stdin
-        .lock()
-        .take(MAX_HOOK_INPUT as u64 + 1)
-        .read_to_end(&mut input)
-    {
+    let mut stdin = stdin.lock();
+    let limit = MAX_HOOK_INPUT as u64 + 1;
+    if let Err(e) = (&mut stdin).take(limit).read_to_end(&mut input) {
         eprintln!("europenny session mark: stdin could not be read ({e}); nothing was registered");
+        return 0;
+    }
+    // What is too long is read to its end all the same: the client writes it.
+    let _ = std::io::copy(&mut stdin, &mut std::io::sink());
+    if field(&input, "hook_event_name").as_deref() == Some(AT_PROMPT) {
+        if let Some(told) = at_prompt(data, input, own) {
+            // A client that is gone is no failure.
+            let _ = writeln!(std::io::stdout(), "{told}");
+        }
         return 0;
     }
     let now = now_text();
@@ -386,26 +396,55 @@ pub fn run_mark(args: &[String]) -> i32 {
     0
 }
 
+/// The event of a message the person sends. The client blocks the message
+/// when a hook of it ends with 2: never here.
+const AT_PROMPT: &str = "UserPromptSubmit";
+/// How long that message may wait for this hook; after it nothing is said.
+const PROMPT_DEADLINE: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// What the assistant is told with a message the person sends
+/// ([`europenny_mcp::with_message`]), as the hook's JSON output; `None` when
+/// there is nothing to say, in a chat a program runs, and when it is late or
+/// fails.
+/// Registers and writes nothing.
+fn at_prompt(data: PathBuf, input: Vec<u8>, own: bool) -> Option<Value> {
+    if own {
+        return None;
+    }
+    let told = within(PROMPT_DEADLINE, move || {
+        europenny_mcp::with_message(&data, &input, |k| std::env::var_os(k))
+    });
+    let told = context(AT_PROMPT, &told.ok()??);
+    Some(json!({ "hookSpecificOutput": told }))
+}
+
+/// A field of the hook's input that is text.
+fn field(input: &[u8], name: &str) -> Option<String> {
+    let v: Value = serde_json::from_slice(input).ok()?;
+    Some(v.get(name)?.as_str()?.to_string())
+}
+
+/// What a hook of `event` tells the assistant, in the client's form.
+fn context(event: &str, text: &str) -> Value {
+    json!({"hookEventName": event, "additionalContext": text})
+}
+
 /// The hook's JSON output for a start that tells the person something:
 /// `person` is shown to them, the start line and `more` (the brief and what
 /// else there is) go to the session. A pure function.
 fn start_json(person: &str, line: &str, more: &[&str]) -> Value {
-    let context: Vec<&str> = std::iter::once(line).chain(more.iter().copied()).collect();
+    let all: Vec<&str> = std::iter::once(line).chain(more.iter().copied()).collect();
     json!({
         "systemMessage": person,
-        "hookSpecificOutput": {
-            "hookEventName": "SessionStart",
-            "additionalContext": context.join("\n"),
-        },
+        "hookSpecificOutput": context("SessionStart", &all.join("\n")),
     })
 }
 
 /// Whether the hook's input reports a new chat, not one that goes on after a
 /// compaction or is taken up again.
 fn new_chat(input: &[u8]) -> bool {
-    let v: Option<Value> = serde_json::from_slice(input).ok();
-    let source = v.as_ref().and_then(|v| v.get("source")?.as_str());
-    !matches!(source, Some("compact" | "resume"))
+    let source = field(input, "source");
+    !matches!(source.as_deref(), Some("compact" | "resume"))
 }
 
 /// [`start_brief_text`], with the offer to set Penny up only when it is due
@@ -486,7 +525,7 @@ fn brief_within(
     deadline: std::time::Duration,
 ) -> Option<String> {
     let data = data.to_path_buf();
-    within(deadline, move || {
+    let built = within(deadline, move || {
         let settings = Settings::new(&data);
         let cache = BankCache::new();
         let run = ServerRun::new();
@@ -498,40 +537,30 @@ fn brief_within(
             run: &run,
         };
         europenny_mcp::start_brief(&ctx, made)
-    })
+    });
+    let why = match built {
+        Ok(Ok(b)) => return Some(b),
+        Err(RecvTimeoutError::Timeout) => return Some(BRIEF_LATE.to_string()),
+        Ok(Err(e)) => europenny_facts::one_line(&e),
+        Err(RecvTimeoutError::Disconnected) => "it failed".to_string(),
+    };
+    eprintln!("europenny session mark: no start brief ({why})");
+    None
 }
 
-/// Run `build` on its own thread and wait for it at most `deadline`; see
-/// [`brief_within`].
-fn within(
+/// Run `build` on its own thread and wait for it at most `deadline`;
+/// `Disconnected` when it panics or there is no thread.
+fn within<T: Send + 'static>(
     deadline: std::time::Duration,
-    build: impl FnOnce() -> Result<String, String> + Send + 'static,
-) -> Option<String> {
+    build: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, RecvTimeoutError> {
     let (tx, rx) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("start-brief".into())
-        .spawn(move || {
-            let _ = tx.send(build());
-        });
-    if let Err(e) = spawned {
-        eprintln!("europenny session mark: no start brief ({e})");
-        return None;
-    }
-    match rx.recv_timeout(deadline) {
-        Ok(Ok(b)) => Some(b),
-        Ok(Err(e)) => {
-            eprintln!(
-                "europenny session mark: no start brief ({})",
-                europenny_facts::one_line(&e)
-            );
-            None
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Some(BRIEF_LATE.to_string()),
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-            eprintln!("europenny session mark: no start brief (it failed)");
-            None
-        }
-    }
+    let named = std::thread::Builder::new().name("hook".into());
+    // Without a thread the sender is gone, which the wait below says.
+    let _ = named.spawn(move || {
+        let _ = tx.send(build());
+    });
+    rx.recv_timeout(deadline)
 }
 
 fn exec(cli: Cli) -> Result<i32> {
@@ -1014,17 +1043,28 @@ mod tests {
     }
 
     #[test]
+    fn a_message_is_told_in_the_clients_form() {
+        let v = context(AT_PROMPT, "line");
+        assert_eq!(v["hookEventName"], "UserPromptSubmit");
+        assert_eq!(v["additionalContext"], "line");
+        let of = |s: &str| field(s.as_bytes(), "hook_event_name");
+        let named = of("{\"hook_event_name\": \"UserPromptSubmit\"}");
+        assert_eq!(named.as_deref(), Some(AT_PROMPT));
+        for bad in ["", "{\"hook_event_name\": 1}", "{}"] {
+            assert_eq!(of(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
     fn the_brief_has_a_deadline() {
         use std::time::Duration;
         let late = within(Duration::from_millis(20), || {
             std::thread::sleep(Duration::from_millis(500));
-            Ok("brief".into())
         });
-        assert_eq!(late.as_deref(), Some(BRIEF_LATE));
-        let quick = within(Duration::from_secs(5), || Ok("brief".into()));
-        assert_eq!(quick.as_deref(), Some("brief"));
-        assert!(within(Duration::from_secs(5), || Err("no folder".into())).is_none());
-        assert!(within(Duration::from_secs(5), || panic!("in the brief")).is_none());
+        assert_eq!(late, Err(RecvTimeoutError::Timeout));
+        assert_eq!(within(Duration::from_secs(5), || "brief"), Ok("brief"));
+        let failed = within(Duration::from_secs(5), || panic!("in the brief"));
+        assert_eq!(failed, Err::<(), _>(RecvTimeoutError::Disconnected));
         // A folder that does not exist gives no brief.
         let tmp = tempfile::tempdir().unwrap();
         assert!(brief_within(&tmp.path().join("none"), false, BRIEF_DEADLINE).is_none());

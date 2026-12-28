@@ -1,6 +1,7 @@
 //! The net under what the person hands over: the documents they gave a chat
-//! that are not described or filed, so that none is lost silently. Named in
-//! the answers of `session_note` and `session_digest` for that chat, listed by `index_todo`;
+//! that are not described or filed, so that none is lost silently. Named with
+//! the message that hands them over ([`with_message`]) and in the answers of
+//! `session_note` and `session_digest` for that chat, listed by `index_todo`;
 //! the overview says how many.
 //!
 //! The chats keep the list ([`europenny_sessions::handed_waiting`]). Whether
@@ -9,6 +10,7 @@
 //! whether the files are there. A run without the person is told nothing: it
 //! cannot take one in.
 
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
@@ -16,7 +18,8 @@ use std::time::Duration;
 use chrono::{DateTime, Utc};
 use europenny_intake::{HeldCheck, IndexTodo, Standing};
 use europenny_sessions::{
-    Disk, Handed, Waiting, handed_waiting, normal_path, parent, settle_handed, take_off,
+    Disk, Handed, Waiting, done_since, handed_in_prompt, handed_waiting, normal_path, parent,
+    settle_handed, started_by_program, take_off,
 };
 
 use crate::context::{Ctx, Settings, ToolProfile};
@@ -151,6 +154,41 @@ pub(crate) fn overview_line(ctx: &Ctx<'_>) -> Option<String> {
 pub(crate) fn of_chat(ctx: &Ctx<'_>, session: &str) -> Option<(String, Waiting)> {
     let w = waiting_in(ctx.settings, Some(session)).ok()?;
     Some((line(&w)?, Waiting { chats_left: 0, ..w }))
+}
+
+/// What the assistant is told with a message in which the person hands over
+/// documents without an entry, for the hook that runs when they send it
+/// (`input`, its JSON); `None` when there is nothing to say, and in a chat
+/// a program runs (by the variables `var`). By the path alone: what is filed
+/// from there or described under another one the check finds. Reads only, and
+/// tells only paths the person typed in this very message, which is why it
+/// may say what to do.
+pub fn with_message(
+    data: &Path,
+    input: &[u8],
+    var: impl Fn(&str) -> Option<OsString>,
+) -> Option<String> {
+    if started_by_program(var) {
+        return None;
+    }
+    let mut paths = handed_in_prompt(data, input)?;
+    // Imported, filed or found to need nothing, and not changed since.
+    paths.retain(|p| {
+        let changed = std::fs::metadata(p).and_then(|m| m.modified());
+        let changed = changed.map(DateTime::<Utc>::from).ok();
+        !done_since(data, p)
+            .zip(changed)
+            .is_some_and(|(done, changed)| changed <= done)
+    });
+    let found = compared(&Settings::new(data), None, &paths, DISK).ok()?;
+    let mut found = found.into_iter();
+    paths.retain(|_| found.next() == Some(Standing::Open));
+    (!paths.is_empty()).then(|| {
+        format!(
+            "europenny: handed over in this message, with no entry under this path: {}. Once read, it goes in this turn, before you answer, also when the question is about something else: index_guide, a formal paper intake_guide. Not if it is filed already (the check says so) or only input for a job (to convert, say).",
+            named(paths.iter(), "")
+        )
+    })
 }
 
 /// `path` (relative to the data folder, or absolute) is described, filed or

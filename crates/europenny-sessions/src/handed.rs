@@ -8,6 +8,9 @@
 //! on and for [`KEPT_DAYS`] days; whether it is described already is decided
 //! by the caller, once ([`settle_handed`]); `index_write` and its like take a
 //! path off ([`take_off`]). Everything that says what waits only reads it.
+//!
+//! [`handed_in_prompt`] is the same decision on a message as it is sent: it
+//! puts nothing on the list.
 
 use std::cell::OnceCell;
 use std::collections::HashMap;
@@ -24,9 +27,12 @@ use crate::disk::key_of;
 use crate::error::SessionError;
 use crate::kinds::{FileKind, kind_of};
 use crate::live::written_within;
-use crate::queue::{SESSIONS_DIR, State, entry_from_roots, now_text, queue_view, read_own_file};
+use crate::queue::{
+    SESSIONS_DIR, State, below_root, closed, entry_from_roots, now_text, queue_view, read_own_file,
+    read_queue, sessions_config,
+};
 use crate::recent::{at_home, normal_path};
-use crate::transcript::{Transcript, TypedMessage};
+use crate::transcript::{Transcript, TypedMessage, segments_of};
 
 /// The list, relative to the data folder.
 pub const HANDED_FILE: &str = "_europenny/sessions/handed-over.json";
@@ -135,6 +141,51 @@ fn documents_in(client: Client, m: &TypedMessage, home: Option<&Path>) -> Vec<St
         }
     }
     out
+}
+
+/// The documents the person hands over in the message `prompt` as they send
+/// it in Claude Code, in a chat that works in the folder `cwd`: as
+/// [`documents_in`] finds them, of their own words only. A paste may come
+/// without a mark, so the length counts as for Codex; a slash command
+/// (`/review plan.md`) is no message. A pure decision.
+fn in_prompt(prompt: &str, cwd: Option<&str>, home: Option<&Path>) -> Vec<String> {
+    let m = TypedMessage {
+        segments: segments_of(prompt),
+        folders: cwd.map(str::to_string).into_iter().collect(),
+        ..TypedMessage::default()
+    };
+    let words = m.own_text();
+    let first = words.split_whitespace().next().unwrap_or_default();
+    if first.starts_with('/') && first.matches('/').count() == 1 {
+        return Vec::new();
+    }
+    documents_in(Client::Codex, &m, home)
+}
+
+/// The documents handed over in the message a `UserPromptSubmit` hook of
+/// Claude Code reports in `input`, with the chat's id: the client runs it
+/// when the person sends one, before the assistant sees it. `None` when there
+/// is none, and for a chat europenny does not read. Reads the settings and
+/// the queue, and those only for a message that names a document; writes
+/// nothing and takes no lock.
+pub fn handed_in_prompt(data: &Path, input: &[u8]) -> Option<Vec<String>> {
+    let v: serde_json::Value = serde_json::from_slice(input).ok()?;
+    let text = |k: &str| v.get(k).and_then(serde_json::Value::as_str);
+    let prompt = text("prompt").filter(|p| p.contains(['/', '\\']))?;
+    let found = in_prompt(prompt, text("cwd"), std::env::home_dir().as_deref());
+    if found.is_empty() {
+        return None;
+    }
+    let transcript = text("transcript_path")?;
+    let cfg = sessions_config(data).ok()?;
+    let read = below_root(transcript, &cfg.all_roots()) && closed(Ok(&cfg), transcript).is_none();
+    let queue = read_queue(data).ok().filter(|_| read)?;
+    let session = text("session_id")?;
+    let never = queue.entries.iter().any(|e| {
+        e.session_id == session
+            && (matches!(e.state, State::Own | State::Refused) || e.forgotten.is_some())
+    });
+    (!never).then_some(found)
 }
 
 /// When the file at the absolute `path` was taken off the list the last
@@ -553,6 +604,85 @@ mod tests {
         assert_eq!(w.waiting(later), Waiting::default());
         let list = std::fs::read_to_string(w.data.join(HANDED_FILE)).unwrap();
         assert!(!list.contains("a.pdf"), "{list}");
+    }
+
+    /// Strings only.
+    #[test]
+    fn what_a_message_hands_over_as_it_is_sent() {
+        let home = Path::new("/home/ann");
+        let long = format!("\"/w/a.pdf\" {}", "word ".repeat(200));
+        for (prompt, want) in [
+            (
+                "What does \"/w/in/my lease.pdf\" say?",
+                vec!["/w/in/my lease.pdf"],
+            ),
+            (
+                "~/In/a.pdf and docs/b.md",
+                vec!["/home/ann/In/a.pdf", "/w/docs/b.md"],
+            ),
+            ("/w/a.pdf C:\\In\\b.docx", vec!["/w/a.pdf", "C:/In/b.docx"]),
+            (
+                "/w/shot.png /w/main.rs https://example.org/a.pdf /w/dir",
+                vec![],
+            ),
+            // Not a message of theirs, or not their words.
+            ("/review docs/b.md", vec![]),
+            (
+                "<ide_opened_file>/w/a.pdf is open</ide_opened_file>\n/review docs/b.md",
+                vec![],
+            ),
+            (
+                "<pasted_content id=\"ab12\">/w/a.pdf</pasted_content id=\"ab12\"> See /w/b.pdf",
+                vec!["/w/b.pdf"],
+            ),
+            (
+                "<ide_opened_file>/w/a.pdf is open</ide_opened_file> Why?",
+                vec![],
+            ),
+            (
+                "<task-notification>\n/w/a.pdf\n</task-notification>",
+                vec![],
+            ),
+            (
+                "<ide_selection>/w/a.pdf</ide_selection>See /w/b.pdf",
+                vec!["/w/b.pdf"],
+            ),
+            (
+                "<ide_opened_file>x</ide_opened_file>\nLook.\n<pasted_content id=\"ab12\">A </ide_opened_file> /w/a.pdf holds it</pasted_content id=\"ab12\"> See /w/b.pdf",
+                vec!["/w/b.pdf"],
+            ),
+            (&long, vec![]),
+        ] {
+            assert_eq!(in_prompt(prompt, Some("/w"), Some(home)), want, "{prompt}");
+        }
+        assert!(in_prompt("docs/b.md ~/c.md", None, None).is_empty());
+    }
+
+    #[test]
+    fn a_message_of_a_chat_that_is_never_read_hands_nothing_over() {
+        let w = World::new();
+        let ask = |data: &Path, session: &str, root: &Path| {
+            let input = serde_json::json!({"session_id": session, "cwd": "/w",
+                "transcript_path": root.join("p/x.jsonl"),
+                "hook_event_name": "UserPromptSubmit", "prompt": "Read \"/w/a.pdf\"."});
+            handed_in_prompt(data, input.to_string().as_bytes())
+        };
+        assert_eq!(ask(&w.data, "s1", &w.root), Some(vec!["/w/a.pdf".into()]));
+        assert_eq!(ask(&w.data, "s1", &w.data), None);
+        assert_eq!(ask(&w.root, "s1", &w.root), None);
+        w.put("s1", &[(Some(T1), "Hello.")], &none());
+        w.sweep(T1);
+        assert!(ask(&w.data, "s1", &w.root).is_some());
+        crate::forget(&w.data, "s1", T1, false).unwrap();
+        assert_eq!(ask(&w.data, "s1", &w.root), None);
+        let off = w.data.join("_europenny/europenny.toml");
+        let mut text = std::fs::read_to_string(&off).unwrap();
+        text += "leave_out = [\"claude-code\"]\n";
+        std::fs::write(&off, text).unwrap();
+        assert_eq!(ask(&w.data, "s2", &w.root), None);
+        for bad in ["", "[]", "{\"prompt\": 3}"] {
+            assert_eq!(handed_in_prompt(&w.data, bad.as_bytes()), None);
+        }
     }
 
     #[test]

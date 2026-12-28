@@ -125,6 +125,49 @@ fn mark_with_broken_stdin_exits_zero_with_one_line() {
     assert_eq!(spool_count(&w.data), 0);
 }
 
+/// The hook of a message the person sends: it ends with 0 whatever comes in,
+/// says nothing where there is nothing to say, and writes nothing. What it
+/// says is tested where temporary folders count as a person's.
+#[test]
+fn a_message_sent_is_never_held_up_and_leaves_no_trace() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    std::fs::create_dir_all(w.data.join("_europenny")).unwrap();
+    let files = || {
+        let mut n = 0;
+        let mut left = vec![w.data.clone()];
+        while let Some(dir) = left.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                n += 1;
+                left.extend(p.is_dir().then_some(p));
+            }
+        }
+        n
+    };
+    let before = files();
+    let mut input: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
+    input["hook_event_name"] = serde_json::json!("UserPromptSubmit");
+    let missing = w.data.join("missing");
+    let long = "x/y ".repeat(40_000);
+    for prompt in ["Hello.", "Read \"C:/none/a.pdf\" and /none/b.pdf.", &long] {
+        input["prompt"] = serde_json::json!(prompt);
+        for data in [d, missing.to_str().unwrap()] {
+            for env in [None, Some(("EUROPENNY_SESSION_RUN", "1"))] {
+                let args = ["session", "mark", "--data", data];
+                let out = run(&args, input.to_string().as_bytes(), env);
+                assert_eq!(out.status.code(), Some(0));
+                assert!(out.stdout.is_empty());
+            }
+        }
+    }
+    let odd = b"{\"hook_event_name\": \"UserPromptSubmit\", \"prompt\": [\"/\"]}";
+    let out = run(&["session", "mark", "--data", d], odd, None);
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
+    assert_eq!(files(), before);
+    assert!(!missing.exists());
+}
+
 #[test]
 fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
     let w = world();
