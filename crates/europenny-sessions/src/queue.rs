@@ -1219,16 +1219,14 @@ pub fn find_in_roots(cfg: &SessionsConfig, id: &str) -> Option<(PathBuf, Stat)> 
     None
 }
 
-/// Register a session no hook has reported yet (a running one: its end
-/// hook has not run) from the configured roots, under the write lock with
-/// a run log line. `Ok(None)` when no root holds `<id>.jsonl`. Under a
-/// learned root, a chat with no typed message since the root was learned
-/// is not registered: the entry it would get is returned, not stored.
-pub fn register_from_roots(
+/// The entry of a session no hook has reported yet (a running one: its end
+/// hook has not run), from the configured roots, with the file as it is.
+/// `Ok(None)` when no root holds `<id>.jsonl`. Stores nothing.
+pub(crate) fn entry_from_roots(
     data_dir: &Path,
     id: &str,
     now: &str,
-) -> Result<Option<QueueEntry>, SessionError> {
+) -> Result<Option<(QueueEntry, Stat)>, SessionError> {
     if let Some(why) = queue_view(data_dir)?.closed_why(id) {
         return Err(SessionError::refused(why));
     }
@@ -1243,27 +1241,42 @@ pub fn register_from_roots(
             "the transcript path passes through a link ({l}); it is not read"
         )));
     }
+    // Its boundary is decided now and kept on its entry; when it cannot be
+    // decided, it is not registered (fail closed).
+    let from = boundary_for_new(&cfg, &shown).map_err(SessionError::refused)?;
+    let mut entries = Vec::new();
+    register(&mut entries, id, &shown, None, Some(&st), now, "lookup");
+    Ok(entries.pop().map(|mut e| {
+        e.read_from = Some(from);
+        (e, st)
+    }))
+}
+
+/// Register the session [`entry_from_roots`] finds, under the write lock
+/// with a run log line. Under a learned root, a chat with no typed message
+/// since the root was learned is not registered: the entry it would get is
+/// returned, not stored.
+pub fn register_from_roots(
+    data_dir: &Path,
+    id: &str,
+    now: &str,
+) -> Result<Option<QueueEntry>, SessionError> {
+    let Some((found, st)) = entry_from_roots(data_dir, id, now)? else {
+        return Ok(None);
+    };
     // Under a learned root, a chat with nothing typed since the root was
     // learned holds nothing the tool reads: it is not registered (so it is
     // neither archived nor counted as unread), and the entry is handed back
     // as it would be, for the digest to say so.
-    // Its boundary is decided now and kept on its entry; when it cannot be
-    // decided, it is not registered (fail closed).
-    let from = boundary_for_new(&cfg, &shown).map_err(SessionError::refused)?;
-    if let Some(since) = from.since() {
-        let typed_since = crate::digest::read_queued_at(id, &shown, &[])
+    if let Some(since) = found.read_from.as_ref().and_then(ReadFrom::since) {
+        let typed_since = crate::digest::read_queued_at(id, &found.transcript, &[])
             .map(|(mut t, _)| {
                 hide_before(&mut t, since);
                 !t.messages.is_empty()
             })
             .unwrap_or(true);
         if !typed_since {
-            let mut entries = Vec::new();
-            register(&mut entries, id, &shown, None, Some(&st), now, "lookup");
-            return Ok(entries.pop().map(|mut e| {
-                e.read_from = Some(from.clone());
-                e
-            }));
+            return Ok(Some(found));
         }
     }
     let lock = JournalLock::acquire(data_dir)?;
@@ -1272,14 +1285,14 @@ pub fn register_from_roots(
         register(
             &mut l.queue.entries,
             id,
-            &shown,
+            &found.transcript,
             None,
             Some(&st),
             now,
             "lookup",
         );
         if let Some(e) = l.queue.entries.iter_mut().find(|e| e.session_id == id) {
-            e.read_from = Some(from);
+            e.read_from = found.read_from;
         }
         store_locked(&lock, &l)?;
         let _ = lock.note(
@@ -2899,6 +2912,14 @@ pub fn sweep_with(
     if let Err(e) = copied {
         let w = format!("the copy of the chats is not complete: {e}");
         rep.archive.warnings.push(w);
+    }
+    if !dry_run
+        && !rep.archive.off
+        && let Err(e) = crate::handed::swept(data_dir, now, rep.archive.remaining)
+    {
+        rep.archive
+            .warnings
+            .push(format!("what was handed over is not kept: {e}"));
     }
     let last = match read_queue(data_dir) {
         Ok(q) if !dry_run => q.entries,

@@ -210,6 +210,9 @@ fn sweep_now(ctx: &Ctx<'_>) -> Result<(ArchiveSweep, Vec<String>), String> {
     .map_err(|e| e.to_string())?;
     let mut warnings = r.warnings;
     warnings.extend(r.archive.warnings.iter().cloned());
+    if let Err(e) = crate::handed::settle_handed_over(ctx) {
+        warnings.push(format!("documents handed over were not compared: {e}"));
+    }
     Ok((r.archive, warnings))
 }
 

@@ -221,7 +221,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "subject",
-            description: "The card of one subject: facts grouped by source sheet with level, disputes and review state; open deadlines; load issues; matching recurring bank series and whether payment facts agree with the booked amounts.",
+            description: "The card of one subject: facts grouped by source sheet with level, disputes and review state; open deadlines; load issues; matching recurring bank series and whether payment facts agree with the booked amounts: MISMATCH is firm, 'differs' and 'possible match' are leads.",
             input_schema: schema(
                 json!({
                     "subject": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Subject key, for example lease-4711 (see subjects)."},
@@ -1876,6 +1876,12 @@ fn due_items(fb: &FactBase, report: &DeadlineReport, indexed: &IndexDues) -> Vec
         .sheets()
         .iter()
         .map(|s| (s.id.as_str(), s.area()))
+        .chain(
+            indexed
+                .items
+                .iter()
+                .map(|d| (d.due.file.as_str(), d.due.area.as_str())),
+        )
         .collect();
     let mut out: Vec<DueItem> = groups
         .into_iter()
@@ -2109,8 +2115,11 @@ pub(crate) fn deadline_list(
     let limit = as_of + chrono::Duration::days(within);
     let in_scope = |d: &DeadlineRef| {
         let sheet = fb.sheets().iter().find(|s| s.id == d.place);
-        let root = d.place.split('/').next().unwrap_or_default();
-        let own = sheet.map_or(root, |s| s.area());
+        let own = match (sheet, view.index.get(&d.place)) {
+            (Some(s), _) => s.area(),
+            (None, Some(e)) => e.root(),
+            (None, None) => d.place.split('/').next().unwrap_or_default(),
+        };
         d.date <= limit && area.as_deref().is_none_or(|a| a == own)
     };
     let mut closed = fb.closed().to_vec();
@@ -2258,7 +2267,7 @@ fn deadlines(ctx: &Ctx<'_>, a: DeadlinesArgs) -> Result<String, String> {
             let entry_items: Vec<&crate::index::MarkedDue> = indexed
                 .items
                 .iter()
-                .filter(|d| in_area(d.due.file.split('/').next().unwrap_or_default()))
+                .filter(|d| in_area(&d.due.area))
                 .collect();
             v["items"] = serde_json::to_value(sheet_items).map_err(|e| e.to_string())?;
             ix["items"] = serde_json::to_value(entry_items).map_err(|e| e.to_string())?;

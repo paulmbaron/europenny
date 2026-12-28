@@ -1039,6 +1039,8 @@ pub(crate) fn take_in(
         return Ok(Some(step));
     }
     if !lines.is_empty() {
+        let client = crate::client::Client::of(&entry.transcript);
+        crate::handed::note_handed(lock, client, &entry.session_id, t, now)?;
         write_lines(lock, &entry.session_id, &lines)?;
     }
     entry.archived = Some(stamp.to_string());
@@ -1992,6 +1994,8 @@ pub fn forget(
     if rep.archive.is_some() {
         lock.remove_tool_file(&[SESSIONS_DIR, RAW_DIR], &archive_name(session))?;
     }
+    let gone = rep.with.iter().map(|w| w.session.as_str());
+    crate::handed::forget_handed(&lock, &gone.chain([session]).collect::<Vec<_>>(), now)?;
     let others: String = rep
         .with
         .iter()

@@ -441,22 +441,30 @@ pub(crate) fn outside() -> Outside {
     Outside::from_env(|k| std::env::var_os(k))
 }
 
+/// Run `f` with what the MCP tools work with.
+fn with_ctx<T>(settings: &Settings, now: &str, f: impl FnOnce(&Ctx<'_>) -> T) -> T {
+    f(&Ctx {
+        settings,
+        today: chrono::Local::now().date_naive(),
+        now: now.to_string(),
+        cache: &BankCache::new(),
+        run: &ServerRun::new(),
+    })
+}
+
 /// Gather the start brief's facts with the sweep's settings and store
 /// them for the next chats ([`europenny_mcp::STORED_BRIEF_FILE`]): the
 /// sweep's part, with the time it has. Why they could not be gathered or
 /// stored, if so.
 pub(crate) fn refresh_brief(settings: &Settings, now: &str) -> Result<(), String> {
-    let cache = BankCache::new();
-    let run = ServerRun::new();
-    let ctx = Ctx {
-        settings,
-        today: chrono::Local::now().date_naive(),
-        now: now.to_string(),
-        cache: &cache,
-        run: &run,
-    };
-    let facts = europenny_mcp::brief_facts(&ctx)?;
+    let facts = with_ctx(settings, now, europenny_mcp::brief_facts)?;
     europenny_mcp::store_brief(&settings.data_dir, &facts, now)
+}
+
+/// Compare the documents handed over in chats with what europenny has, once
+/// a sweep has read the chats ([`europenny_mcp::settle_handed_over`]).
+pub(crate) fn settle_handed_over(settings: &Settings, now: &str) -> Result<(), String> {
+    with_ctx(settings, now, europenny_mcp::settle_handed_over)
 }
 
 /// How long the start brief may take before the hook gives up on it.
@@ -556,6 +564,10 @@ fn exec(cli: Cli) -> Result<i32> {
                 None if dry_run => Ok(()),
                 None => refresh_brief(&settings(&common), &now),
             };
+            let compared = match &rep {
+                Ok(_) if !dry_run => settle_handed_over(&settings(&common), &now),
+                _ => Ok(()),
+            };
             if quiet {
                 if let Some(id) = &starting {
                     crate::background::start_if_due(&common.data, &outside(), Some(id));
@@ -567,6 +579,12 @@ fn exec(cli: Cli) -> Result<i32> {
             {
                 eprintln!(
                     "europenny session sweep: the start brief was not stored ({})",
+                    europenny_facts::one_line(e)
+                );
+            }
+            if let Err(e) = &compared {
+                eprintln!(
+                    "europenny session sweep: the documents handed over were not compared ({})",
                     europenny_facts::one_line(e)
                 );
             }

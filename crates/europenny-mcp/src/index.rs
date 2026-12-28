@@ -14,8 +14,8 @@ use europenny_facts::{
     Entry, EntryMark, IndexBase, IndexDue, Severity, Unchecked, index_root_problem,
 };
 use europenny_intake::{
-    DEFAULT_TODO_LIMIT, EntryChecker, EntryState, INDEX_GUIDE, IndexTodo, IntakeError, TodoOptions,
-    check_entry, coverage_fingerprint, index_stat, index_todo, write_entry,
+    DEFAULT_TODO_LIMIT, EntryChecker, EntryState, HadSince, INDEX_GUIDE, IndexTodo, IntakeError,
+    TodoOptions, check_entry_seen, coverage_fingerprint, index_stat, index_todo, write_entry_seen,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -244,7 +244,7 @@ pub(crate) struct MarkedDue {
 
 /// The index side of `deadlines` and `overview`: open entry deadlines
 /// overdue or due within the window, each marked; those of entries whose
-/// file is gone are counted, not listed.
+/// file is gone from the data folder are counted, not listed.
 #[derive(Debug, Clone, Default, PartialEq, Serialize)]
 pub(crate) struct IndexDues {
     pub items: Vec<MarkedDue>,
@@ -277,12 +277,15 @@ pub(crate) fn index_dues(view: &IndexView, as_of: NaiveDate, within_days: i64) -
         ..IndexDues::default()
     };
     // One mark per entry, however many deadlines it has.
-    let mut marks: std::collections::HashMap<String, EntryMark> = std::collections::HashMap::new();
+    let mut marks = std::collections::HashMap::new();
     for due in idx.due_deadlines(as_of, within_days) {
-        let mark = *marks
-            .entry(due.file.clone())
-            .or_insert_with(|| idx.get(&due.file).map_or(EntryMark::Gone, |e| view.mark(e)));
-        if mark == EntryMark::Gone {
+        let (mark, withheld) = *marks.entry(due.file.clone()).or_insert_with(|| {
+            idx.get(&due.file).map_or((EntryMark::Gone, true), |e| {
+                let m = view.mark(e);
+                (m, e.withheld(m))
+            })
+        });
+        if withheld {
             out.gone_not_shown += 1;
         } else {
             out.items.push(MarkedDue { due, mark });
@@ -318,16 +321,17 @@ pub(crate) fn due_line(d: &MarkedDue, also_in: &[String], full: bool) -> String 
 /// The index tools' definitions.
 pub(crate) fn definitions() -> Vec<ToolDef> {
     let draft = json!({"type": "string", "maxLength": MAX_DRAFT_CHARS, "description": "The drafted entry: markdown with YAML frontmatter (see index_guide); for a path that has an entry only what changed, with the entry_revision files shows."});
+    let session = json!({"type": "string", "maxLength": 100, "description": "The session id of this chat (in Codex \"current\"), for a file it read before a stamp was taken: a draft without source_sha256 is stamped now when the file was last changed before the person handed it over here, or before the chat began."});
     vec![
         ToolDef {
             name: "index_guide",
-            description: "How to index a file of the data folder that is not a fact sheet (a ledger, a note, a draft, a research folder): the procedure, the entry fields and an example. Read it once before the first index entry in a session.",
+            description: "How to describe a document the person handed over that is no formal paper, where it lies, and any other file of the data folder (a ledger, a note, a draft, a research folder): what goes in, the procedure, the entry fields and an example. Read it once before the first index entry in a session.",
             input_schema: schema(json!({}), &[]),
             read_only: true,
         },
         ToolDef {
             name: "index_todo",
-            description: "What is left to index: per root how many files are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed; then the next files to do, stale first (files with the path shows the old entry to compare with), by folder with size and the current stamp (source_sha256 for a draft; for files over 256 KB or not on this machine take index_stat); what the walk could not see, and entries whose file is gone (kept). Changes only index stamps: an entry whose file was touched but holds the same content is refreshed. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs counts as stale, and no stamps are given.",
+            description: "What europenny does not have yet: the files of the data folder left to index, and the documents the person handed over in chats that are not described yet. Per root how many files are indexed, covered by a folder entry, skipped, stale (changed since their entry was written) or unindexed; then the next files to do, stale first (files with the path shows the old entry to compare with), by folder with size and the current stamp (source_sha256 for a draft; for files over 256 KB or not on this machine take index_stat); what the walk could not see, and entries whose file is gone (kept); last the files outside the data folder that changed or whose entry has a problem, and the documents handed over, each with its chat. Changes only index stamps: an entry whose file was touched but holds the same content is refreshed. With report_only (always so on a read-only server) it writes nothing and reads no file: a file whose size or time differs counts as stale, and no stamps are given.",
             input_schema: schema(
                 json!({
                     "root": {"type": "string", "maxLength": 256, "description": "Only this top-level folder."},
@@ -341,23 +345,23 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "index_stat",
-            description: "The stamp of a file or folder of the data folder now: source_sha256 (of the content; of a folder, of the names, sizes and times of the files below it), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches. It shows only that the file did not change since, not that it was read.",
+            description: "The stamp of a file or folder of the data folder, or of a document the person handed over from elsewhere, now: source_sha256 (of the content; of a folder, of the names, sizes and times of the files below it), size and modification time. Take it before reading the file and give it as source_sha256 in the entry draft: index_check and index_write refuse a draft whose stamp no longer matches. It shows only that the file did not change since, not that it was read.",
             input_schema: schema(
-                json!({"path": {"type": "string", "maxLength": 1024, "description": "The path relative to the data folder, as the entry's path (a folder ends with /)."}}),
+                json!({"path": {"type": "string", "maxLength": 1024, "description": "The path relative to the data folder, as the entry's path (a folder ends with /); for a file outside it the absolute path, as the entry has it."}}),
                 &["path"],
             ),
             read_only: true,
         },
         ToolDef {
             name: "index_check",
-            description: "Check an index entry draft with the same text index_write will get; writes nothing. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now and its entry_revision that of the entry it updates, and vocabulary notes on the facts. When the path has an entry: how much of it is kept, and each value replaced (old -> new), dropped or new; read these lines before writing.",
-            input_schema: schema(json!({"draft": draft}), &["draft"]),
+            description: "Check an index entry draft with the same text index_write will get; writes no entry. Gives the verdict index_write will reach: field errors and limits, whether the path is in scope and exists, whether the draft's source_sha256 is the file's stamp now and its entry_revision that of the entry it updates, and vocabulary notes on the facts. When the path has an entry: how much of it is kept, and each value replaced (old -> new), dropped or new; read these lines before writing.",
+            input_schema: schema(json!({"draft": draft, "session": session}), &["draft"]),
             read_only: true,
         },
         ToolDef {
             name: "index_write",
-            description: "Write a checked index entry. Changes files: writes _europenny/index/<path>.md (a folder: <folder>/_folder.md) with sha256, size, modified and indexed added. When the path has an entry, updates it: what the draft does not name stays word for word, a fact with the same key is replaced, and only drop: [{key, why}] removes one; refused when the entry is not the one the draft names by entry_revision (another session wrote to it). The described file is only read, never changed. Refused on any error.",
-            input_schema: schema(json!({"draft": draft}), &["draft"]),
+            description: "Write a checked index entry. Changes files: writes _europenny/index/<path>.md (a folder: <folder>/_folder.md), for an absolute path a file in _europenny/outside/, with sha256, size, modified and indexed added. When the path has an entry, updates it: what the draft does not name stays word for word, a fact with the same key is replaced, and only drop: [{key, why}] removes one; refused when the entry is not the one the draft names by entry_revision (another session wrote to it). An entry of a file outside the data folder that is gone gives way to the new entry of the same content. A draft of only path and skip: <why> says that a file is not worth keeping; with entry_revision it replaces the entry of a described path, or removes that of a file outside that is gone (only with the person). An entry that goes is kept in _europenny/replaced/, and the answer names it. A document outside the data folder that is an original of a sheet is refused: filed already. The described file is only read, never copied, moved or changed. Refused on any error.",
+            input_schema: schema(json!({"draft": draft, "session": session}), &["draft"]),
             read_only: false,
         },
     ]
@@ -390,6 +394,7 @@ pub(crate) struct StatArgs {
 #[serde(deny_unknown_fields)]
 pub(crate) struct DraftArgs {
     draft: String,
+    session: Option<String>,
     format: Option<String>,
 }
 
@@ -406,7 +411,7 @@ pub(crate) fn index_todo_tool(ctx: &Ctx<'_>, a: TodoArgs) -> Result<String, Stri
         .limit
         .unwrap_or(DEFAULT_TODO_LIMIT)
         .clamp(1, MAX_TODO_LIMIT);
-    let todo = index_todo(
+    let mut todo = index_todo(
         &ctx.settings.intake(),
         &TodoOptions {
             root: a.root.as_deref().map(str::trim).filter(|r| !r.is_empty()),
@@ -419,9 +424,16 @@ pub(crate) fn index_todo_tool(ctx: &Ctx<'_>, a: TodoArgs) -> Result<String, Stri
         },
     )
     .map_err(|e| e.to_string())?;
+    let handed = crate::handed::beside(&mut todo, ctx.settings);
     match format {
-        Format::Json => to_json(&todo),
-        Format::Text => Ok(todo.render_text()),
+        Format::Json => {
+            let mut v = json!(todo);
+            if !handed.is_empty() {
+                v["handed_over"] = json!(handed);
+            }
+            to_json(&v)
+        }
+        Format::Text => Ok(todo.render_text() + &crate::handed::waiting_text(&handed, limit)),
     }
 }
 
@@ -443,9 +455,34 @@ pub(crate) fn index_stat_tool(ctx: &Ctx<'_>, a: StatArgs) -> Result<String, Stri
     }
 }
 
+/// Run `f` with since when the chat `session` can have read a file, for a
+/// draft without a stamp; without a session with nothing.
+fn seen_by<T>(
+    ctx: &Ctx<'_>,
+    session: Option<&str>,
+    f: impl FnOnce(Option<HadSince<'_>>) -> T,
+) -> T {
+    let session = session.map(str::trim).filter(|s| !s.is_empty());
+    let now = chrono::DateTime::parse_from_rfc3339(&ctx.now).map(|t| t.to_utc());
+    match (session, now) {
+        (Some(id), Ok(now)) => {
+            let had = europenny_sessions::had_since(&ctx.settings.data_dir, id, now);
+            f(Some(&had))
+        }
+        _ => f(None),
+    }
+}
+
 pub(crate) fn index_check(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
-    let check = check_entry(&ctx.settings.intake(), &a.draft).map_err(|e| e.to_string())?;
+    let cfg = ctx.settings.intake();
+    let check = seen_by(ctx, a.session.as_deref(), |seen| {
+        check_entry_seen(&cfg, &a.draft, seen)
+    })
+    .map_err(|e| e.to_string())?;
+    if let (Some(path), Some(_)) = (&check.path, &check.filed) {
+        crate::handed::described(&ctx.settings.data_dir, path, true);
+    }
     match format {
         Format::Json => to_json(&json!({
             "can_write": check.can_write(),
@@ -458,6 +495,7 @@ pub(crate) fn index_check(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, String>
 
 pub(crate) fn index_write(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, String> {
     let format = format_of(a.format.as_deref())?;
+    let cfg = ctx.settings.intake();
     // The unattended run limit: reserved before the write, given back when
     // it does not happen, so concurrent calls never pass it.
     let limited = ctx.settings.profile == ToolProfile::Unattended;
@@ -467,14 +505,23 @@ pub(crate) fn index_write(ctx: &Ctx<'_>, a: DraftArgs) -> Result<String, String>
             ctx.run.index_written()
         ));
     }
-    match write_entry(&ctx.settings.intake(), &a.draft) {
-        Ok(out) => match format {
-            Format::Json => to_json(&out),
-            Format::Text => Ok(out.render_text()),
-        },
+    let written = seen_by(ctx, a.session.as_deref(), |seen| {
+        write_entry_seen(&cfg, &a.draft, seen)
+    });
+    match written {
+        Ok(out) => {
+            crate::handed::described(&ctx.settings.data_dir, &out.path, false);
+            match format {
+                Format::Json => to_json(&out),
+                Format::Text => Ok(out.render_text()),
+            }
+        }
         Err(e) => {
             if limited {
                 ctx.run.release_index();
+            }
+            if let IntakeError::Filed { path, .. } = &e {
+                crate::handed::described(&ctx.settings.data_dir, path, true);
             }
             Err(match e {
                 IntakeError::Refused(r) => format!(

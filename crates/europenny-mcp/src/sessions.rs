@@ -6,10 +6,10 @@ use std::fmt::Write as _;
 
 use europenny_sessions::{
     By, CURRENT, Caller, ChatWork, Client, DISK_TIME, DigestRequest, Disk, LogDraft, NewProject,
-    NoteDraft, ProjectSet, RecentRequest, ResolutionDraft, SetAction, Skip, archived_work, confirm,
-    coverage, current_session, decision_summary, list_decisions_cached, list_projects, normal_path,
-    note_session, project_card_cached, projects_view, queue_view, recent_work, session_digest,
-    session_guide, sessions_config, set_project,
+    NoteDraft, ProjectSet, Reach, RecentRequest, ResolutionDraft, SetAction, Skip, archived_work,
+    confirm, coverage, current_session, decision_summary, list_decisions_cached, list_projects,
+    normal_path, note_session, project_card_cached, projects_view, queue_view, recent_work,
+    session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -300,19 +300,23 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
             .iter()
             .map(|e| e.path.to_lowercase())
             .collect();
-        r.mark_indexed(|p| {
-            data.as_deref()
+        r.mark_indexed(|p, how| {
+            let rel = data
+                .as_deref()
                 .and_then(|d| {
                     let head = p.get(..d.len())?;
-                    let rel = p[d.len()..].strip_prefix('/')?.to_lowercase();
+                    let rel = p[d.len()..].strip_prefix('/')?;
                     head.eq_ignore_ascii_case(d).then_some(rel)
                 })
-                .is_some_and(|rel| {
-                    entries.contains(&rel)
-                        || rel
-                            .match_indices('/')
-                            .any(|(i, _)| entries.contains(&rel[..=i]))
-                })
+                .unwrap_or(p)
+                .to_lowercase();
+            // An entry of its folder does not describe what the person
+            // handed over.
+            entries.contains(&rel)
+                || how != Reach::Given
+                    && rel
+                        .match_indices('/')
+                        .any(|(i, _)| entries.contains(&rel[..=i]))
         });
     }
     match format {
@@ -519,7 +523,10 @@ pub(crate) fn name_current(
         a.get(k).and_then(|s| s.as_str()).map(str::trim) == Some(CURRENT)
     };
     let keys = ["session", "reader_session"];
-    let takes = matches!(tool, "session_digest" | "session_note" | "project_set");
+    let takes = matches!(
+        tool,
+        "session_digest" | "session_note" | "project_set" | "index_check" | "index_write"
+    );
     let named = args.filter(|a| takes && keys.iter().any(|k| is(a, k)));
     let Some(args) = named.filter(|_| data.is_dir()) else {
         return Ok(None);
@@ -572,10 +579,15 @@ pub(crate) fn session_digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String
         },
     )
     .map_err(|e| e.to_string())?;
-    match format {
-        Format::Json => to_json(&d),
-        Format::Text => Ok(d.render_text()),
-    }
+    // Once, not on every page.
+    let first = d.position.is_none() && d.page <= 1;
+    with_handed(
+        ctx,
+        format,
+        &d,
+        d.render_text(),
+        first.then_some(&d.session),
+    )
 }
 
 pub(crate) fn session_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String> {
@@ -596,10 +608,32 @@ pub(crate) fn session_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String>
     };
     let out =
         note_session(&ctx.settings.intake(), &draft, &ctx.now, by).map_err(|e| e.to_string())?;
-    match format {
-        Format::Json => to_json(&out),
-        Format::Text => Ok(out.render_text()),
+    // What stands is said also when it could not be compared again.
+    let _ = crate::handed::settle_handed_over(ctx);
+    with_handed(ctx, format, &out, out.render_text(), Some(&out.session))
+}
+
+/// An answer about the chat `session` with what the person handed over in it
+/// and is not described yet: a last line, or `handed_over` in JSON.
+fn with_handed(
+    ctx: &Ctx<'_>,
+    format: Format,
+    v: &impl serde::Serialize,
+    mut text: String,
+    session: Option<&String>,
+) -> Result<String, String> {
+    let found = session.and_then(|s| crate::handed::of_chat(ctx, s));
+    if format == Format::Json {
+        let mut v = json!(v);
+        if let Some((_, n)) = found {
+            v["handed_over"] = json!(n);
+        }
+        return to_json(&v);
     }
+    if let Some((line, _)) = found {
+        let _ = writeln!(text, "{line}");
+    }
+    Ok(text)
 }
 
 pub(crate) fn decisions(ctx: &Ctx<'_>, a: DecisionsArgs) -> Result<String, String> {
@@ -779,17 +813,20 @@ pub(crate) fn fit_names(names: &[&str], max: usize) -> String {
 }
 
 /// The overview's lines about chat sessions: not collected, not yet read,
-/// gone before read, refused, waiting for a sweep. Cheap: the queue file,
-/// the number of spool entries and the settings; no spool file is read.
+/// gone before read, refused, waiting for a sweep (the queue file, the
+/// number of spool entries and the settings; no spool file is read), and
+/// what was handed over in them and is not described yet.
 pub(crate) fn overview_lines(ctx: &Ctx<'_>) -> Vec<String> {
-    match coverage(&ctx.settings.data_dir) {
+    let mut lines = match coverage(&ctx.settings.data_dir) {
         Ok(c) => c.lines(),
         Err(e) => vec![format!("sessions: the queue cannot be read: {e}")],
-    }
+    };
+    lines.extend(crate::handed::overview_line(ctx));
+    lines
 }
 
 /// The folders whose files are nobody's work.
-fn skipped(client: &[String]) -> Skip {
+pub(crate) fn skipped(client: &[String]) -> Skip {
     // Tests put their folders in the temporary folder.
     if cfg!(test) {
         Skip::default().with_client(client)

@@ -1149,3 +1149,51 @@ fn turns_are_counted_as_codex_counts_them() {
         assert_eq!(words.concat(), left, "case {i}");
     }
 }
+
+/// A file put into a message in Codex is handed over like a path typed
+/// anywhere, not once taken back; and nothing by a message that may be a
+/// paste.
+#[test]
+fn a_file_put_into_a_codex_message_is_handed_over() {
+    let w = World::found();
+    let words = "# Files mentioned by the user:\n\n## policy.pdf: /w/in/policy.pdf\n\n## My request for Codex:\nWhat does it cost?";
+    let typed = "Compare it with \"/w/in/offer.pdf\" and look at \"/w/in/shot.png\".";
+    let mut lines = vec![
+        head("2026-12-20T10:00:00.000Z", THREAD, json!({})),
+        user("2026-12-20T10:00:01.000Z", THREAD, words),
+        user("2026-12-20T10:00:02.000Z", THREAD, typed),
+    ];
+    w.put(THREAD, &lines);
+    let now = chrono::DateTime::parse_from_rfc3339(LATER)
+        .unwrap()
+        .to_utc();
+    let new = || -> Vec<String> {
+        let l = handed_waiting(&w.data, Some(THREAD), now).unwrap();
+        l.files.into_iter().map(|h| h.path).collect()
+    };
+    w.sweep(LATER);
+    assert_eq!(new(), ["/w/in/offer.pdf", "/w/in/policy.pdf"]);
+    let archive = read_archive(&w.data, THREAD).unwrap().unwrap();
+    let kept = &archive.stretches[0].messages;
+    assert_eq!(kept[0].handed, ["/w/in/policy.pdf"]);
+    // The last message is taken back, then both.
+    lines.push(back("2026-12-20T10:00:03.000Z", 1));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(new(), ["/w/in/policy.pdf"]);
+    lines.push(back("2026-12-20T10:00:04.000Z", 1));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert!(new().is_empty());
+    // As long as a paste may be: only what was put into it.
+    let long = format!("{typed} {}", "word ".repeat(200));
+    lines.push(user("2026-12-20T10:00:05.000Z", THREAD, &long));
+    lines.push(user(
+        "2026-12-20T10:00:06.000Z",
+        THREAD,
+        &words.replace("What", &long),
+    ));
+    w.put(THREAD, &lines);
+    w.sweep(LATER);
+    assert_eq!(new(), ["/w/in/policy.pdf"]);
+}

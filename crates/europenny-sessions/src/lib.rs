@@ -27,6 +27,7 @@ mod digest;
 mod disk;
 mod error;
 mod guide;
+mod handed;
 mod kinds;
 mod live;
 mod names;
@@ -69,6 +70,10 @@ pub use digest::{
 pub use disk::{DISK_TIME, Disk, key_of, parent};
 pub use error::SessionError;
 pub use guide::{SESSION_GUIDE, session_guide};
+pub use handed::{
+    HANDED_FILE, Handed, KEPT_DAYS, Waiting, done_since, had_since, handed_waiting, settle_handed,
+    take_off,
+};
 pub use kinds::{FileKind, kind_of};
 pub use live::{CURRENT, Caller, Watch, current_session};
 pub use names::{

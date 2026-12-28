@@ -49,7 +49,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "intake_guide",
-            description: "How to file a new document: the procedure, the sheet fields, the three levels, the subject types and an example. Read it once before the first filing in a session. With subject_type: the standard fact keys for that kind of matter, with kind and meaning.",
+            description: "How to file a formal paper (a contract, an invoice, a policy, an official letter) as a fact sheet; any other document the person hands over: index_guide. The procedure, the sheet fields, the three levels, the subject types and an example. Read it once before the first filing in a session. With subject_type: the standard fact keys for that kind of matter, with kind and meaning.",
             input_schema: schema(
                 json!({
                     "subject_type": {"type": "string", "maxLength": MAX_ARG, "description": "A subject type such as lease or insurance; any other value gives the generic keys."},
@@ -663,10 +663,20 @@ pub(crate) fn sheet_write(ctx: &Ctx<'_>, a: WriteArgs) -> Result<String, String>
         return Err(RECEIPT_MISSING.to_string());
     };
     match write_sheet_checked(&cfg, &req, ctx.today, Some(receipt)) {
-        Ok(out) => match format {
-            Format::Json => to_json(&out),
-            Format::Text => Ok(out.render_text()),
-        },
+        Ok(out) => {
+            // One that lay elsewhere stays there.
+            for o in a
+                .originals
+                .iter()
+                .filter(|o| europenny_facts::is_outside(o))
+            {
+                crate::handed::described(&ctx.settings.data_dir, o, true);
+            }
+            match format {
+                Format::Json => to_json(&out),
+                Format::Text => Ok(out.render_text()),
+            }
+        }
         Err(e @ WriteError::Refused { .. }) => Err(e.render_text()),
         Err(e) => Err(e.to_string()),
     }
