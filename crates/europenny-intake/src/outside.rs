@@ -1,21 +1,24 @@
-//! Originals filed from where they lie: Downloads, the Desktop, an
-//! attachment saved to disk, another folder of the data folder. Such a file
-//! is only ever read; the write copies it into the vault and never moves,
-//! changes or deletes it.
+//! Files used from where they lie: Downloads, the Desktop, an attachment
+//! saved to disk, another folder of the data folder. Such a file is only ever
+//! read, never moved, changed or deleted: a sheet copies its original into
+//! the vault, an index entry says where the file lies ([`entry_file`]).
 //!
-//! Images, PDF and mail only. The places refused are those of the drop
-//! folders ([`crate::drop`]: network and device paths, system folders,
-//! AppData), and, as a session names the file, everything below a hidden
-//! folder or one whose name starts with a dot (keys, credentials, the
-//! client's own configuration), other people's homes, another europenny data
-//! folder, links and junctions on the way, and cloud files that are not on
-//! this machine. In the data folder itself, europenny's own folder is
-//! refused, and by the write what is filed already or belongs to a sheet.
+//! As an original of a sheet: images, PDF and mail only; for an index entry
+//! any document. The places refused are those of the drop folders
+//! ([`crate::drop`]: network and device paths, system folders, AppData), and,
+//! as a session names the file, everything below a hidden folder or one whose
+//! name starts with a dot (keys, credentials, the client's own
+//! configuration), other people's homes, another europenny data folder, links
+//! and junctions on the way, and cloud files that are not on this machine. In
+//! the data folder itself, europenny's own folder is refused, and by the
+//! write what is filed already or belongs to a sheet.
 //!
 //! Every refusal ends with a next step for the session that asks the
 //! person and never says how to get round the rule.
 
 use std::path::{Path, PathBuf};
+
+use europenny_facts::entry_location;
 
 use crate::config::IntakeConfig;
 use crate::drop::{
@@ -29,15 +32,58 @@ use crate::safety::{InboxPath, file_name_rules, is_link, same_place, shown, spel
 /// The next step for a place that is off limits.
 const ASK: &str = "ask the person to save it to Downloads or the Desktop and say where";
 
-/// Why the file name `name` is of no kind filed from outside the inbox.
-fn kind_refusal(name: &str) -> Option<String> {
-    (!matches!(
-        FileKind::of(name),
-        FileKind::Image | FileKind::Pdf | FileKind::Mail
-    ))
-    .then(|| {
-        "is not an image, PDF or mail file (jpg, jpeg, png, webp, heic, heif, tif, tiff, pdf, eml, msg); ask the person for the paper as a PDF or a photo".to_string()
-    })
+/// Extensions of documents: what holds knowledge by itself. The one list,
+/// also for what the chats worked on.
+const DOCUMENTS: [&str; 32] = [
+    "pdf", "md", "markdown", "txt", "rtf", "doc", "docx", "docm", "odt", "pages", "tex", "epub",
+    "xls", "xlsx", "xlsm", "xlsb", "ods", "numbers", "csv", "tsv", "ppt", "pptx", "odp", "html",
+    "htm", "eml", "msg", "ics", "vcf", "ipynb", "rst", "org",
+];
+/// Extensions of pictures.
+const PICTURES: [&str; 11] = [
+    "png", "jpg", "jpeg", "gif", "bmp", "webp", "heic", "heif", "tif", "tiff", "ico",
+];
+
+/// The extension of the file at `path`, in lower case; `None` without one.
+pub(crate) fn extension(path: &str) -> Option<String> {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    name.rsplit_once('.').map(|(_, x)| x.to_lowercase())
+}
+
+/// True for the name of a document (a letter, a note, a table, a mail). A
+/// pure decision on the extension.
+pub fn is_document(path: &str) -> bool {
+    extension(path).is_some_and(|x| DOCUMENTS.contains(&x.as_str()))
+}
+
+/// True for the name of a picture. A pure decision on the extension.
+pub fn is_picture(path: &str) -> bool {
+    extension(path).is_some_and(|x| PICTURES.contains(&x.as_str()))
+}
+
+/// What a file is taken for, which decides on the kinds let in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TakenFor {
+    /// An original of a sheet.
+    Sheet,
+    /// A file an index entry describes where it lies.
+    Entry,
+}
+
+/// Why the file name `name` is of no kind taken from outside the inbox.
+fn kind_refusal(name: &str, what: TakenFor) -> Option<String> {
+    match what {
+        TakenFor::Sheet => (!matches!(
+            FileKind::of(name),
+            FileKind::Image | FileKind::Pdf | FileKind::Mail
+        ))
+        .then(|| {
+            "is not an image, PDF or mail file (jpg, jpeg, png, webp, heic, heif, tif, tiff, pdf, eml, msg); ask the person for the paper as a PDF or a photo".to_string()
+        }),
+        TakenFor::Entry => (!is_document(name) && !is_picture(name)).then(|| {
+            "is no document (pdf, docx, xlsx, csv, md, txt, html, eml, a picture and the like); programs, archives, keys and settings are not described".to_string()
+        }),
+    }
 }
 
 /// Why a path with these folder and file names is hidden by a dot.
@@ -77,6 +123,16 @@ pub(crate) fn is_absolute_text(given: &str) -> bool {
 /// canonical form with `canonical`); `None` when they allow it. No file
 /// system access.
 pub fn outside_path_refusal(path: &str, canonical: bool, dirs: &SystemDirs) -> Option<String> {
+    path_refusal(path, canonical, dirs, TakenFor::Sheet)
+}
+
+/// [`outside_path_refusal`] for a file taken for `what`. A pure decision.
+pub(crate) fn path_refusal(
+    path: &str,
+    canonical: bool,
+    dirs: &SystemDirs,
+    what: TakenFor,
+) -> Option<String> {
     let network = || Some(format!("is a network (UNC) or device path; {ASK}"));
     let p = if canonical {
         match strip_verbatim(path) {
@@ -111,7 +167,7 @@ pub fn outside_path_refusal(path: &str, canonical: bool, dirs: &SystemDirs) -> O
     if let Some(why) = system_refusal(&seg, &for_path(&seg, dirs)) {
         return Some(format!("{why}; {ASK}"));
     }
-    dot_refusal(rest).or_else(|| kind_refusal(name))
+    dot_refusal(rest).or_else(|| kind_refusal(name, what))
 }
 
 /// Why the canonical `path` lies in another person's home: a folder beside
@@ -135,7 +191,7 @@ pub(crate) fn other_home_refusal(path: &str, dirs: &SystemDirs) -> Option<String
 
 /// Why the file at `rel` (relative to the data folder, `/` between parts)
 /// is not filed from there. A pure decision.
-fn in_data_refusal(rel: &str) -> Option<String> {
+fn in_data_refusal(rel: &str, what: TakenFor) -> Option<String> {
     let seg: Vec<String> = rel.split('/').map(str::to_string).collect();
     if seg[0].eq_ignore_ascii_case("_europenny") {
         return Some(
@@ -147,7 +203,7 @@ fn in_data_refusal(rel: &str) -> Option<String> {
     {
         return Some(format!("is not a plain path: {why}; {ASK}"));
     }
-    dot_refusal(&seg).or_else(|| kind_refusal(seg.last().map_or("", String::as_str)))
+    dot_refusal(&seg).or_else(|| kind_refusal(seg.last().map_or("", String::as_str), what))
 }
 
 /// Where an absolute path leads.
@@ -159,11 +215,78 @@ pub(crate) enum Place {
     Outside(PathBuf),
 }
 
-/// Check the absolute path `given` against every rule. Reads names and
-/// attributes only, never content, and changes nothing.
+/// Check the absolute path `given` of an original of a sheet against every
+/// rule. Reads names and attributes only, never content, and changes nothing.
 pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
+    locate_for(cfg, given, TakenFor::Sheet)
+}
+
+/// The file outside the data folder that an entry at the absolute path
+/// `given` describes, as the disk spells its path (forward slashes), by the
+/// rules of [`locate`]; or why it may not have one. It needs the person: a
+/// run without them neither names such files nor reads them.
+pub(crate) fn entry_file(cfg: &IntakeConfig, given: &str) -> Result<String, String> {
+    if !cfg.person_present {
+        return Err(format!(
+            "`{given}` lies outside the data folder; such a file is described only in a chat with the person (this is a read-only or unattended server, or a reading run): leave it for one"
+        ));
+    }
+    let at = match locate_for(cfg, given, TakenFor::Entry)? {
+        Place::Inbox(at) => {
+            return Err(format!(
+                "`{given}` waits in the inbox ({}); file it with the intake (intake_guide)",
+                at.rel(&cfg.inbox_dir)
+            ));
+        }
+        Place::Outside(at) => at,
+    };
+    let data = std::fs::canonicalize(&cfg.data_dir).map_err(|e| format!("the data folder: {e}"))?;
+    if let Some(p) = spelled_below(&data, &at) {
+        let rel = p.strip_prefix(&data).map(shown).unwrap_or_default();
+        return Err(format!(
+            "`{given}` lies in the data folder; its path is `{rel}`"
+        ));
+    }
+    let at = shown(&at);
+    match entry_location(&at) {
+        Some(_) => Ok(at),
+        None => Err(format!(
+            "`{given}` has a name that no entry can carry; {ASK}"
+        )),
+    }
+}
+
+/// The drive an absolute path (forward slashes) lies on, or the folder where
+/// a Unix system mounts another, and the rest. A pure decision on the text.
+pub(crate) fn drive_of(path: &str) -> (&str, &str) {
+    let below = match path {
+        p if p.starts_with("/run/media/") => 4,
+        p if p.starts_with("/media/") => 3,
+        p if p.starts_with("/Volumes/") || p.starts_with("/mnt/") => 2,
+        _ => 0,
+    };
+    let mut at = path.match_indices('/').map(|(i, _)| i + 1);
+    let end = at.clone().nth(below).or_else(|| at.next()).unwrap_or(0);
+    path.split_at(end)
+}
+
+/// Whether the drive ([`drive_of`]) is there: a folder drives are mounted at
+/// may stay behind, empty.
+pub(crate) fn drive_there(drive: &str) -> bool {
+    match drive.matches('/').count() {
+        0 | 1 => std::fs::metadata(drive).is_ok(),
+        _ => std::fs::read_dir(drive).is_ok_and(|mut d| d.next().is_some()),
+    }
+}
+
+/// [`locate`] for a file taken for `what`.
+pub(crate) fn locate_for(cfg: &IntakeConfig, given: &str, what: TakenFor) -> Result<Place, String> {
     let given = given.trim();
-    let refuse = |why: String| format!("`{given}` cannot be filed from where it is: it {why}");
+    let how = match what {
+        TakenFor::Sheet => "filed from",
+        TakenFor::Entry => "described",
+    };
+    let refuse = |why: String| format!("`{given}` cannot be {how} where it is: it {why}");
     let path = Path::new(given);
     // A network or device path is never touched.
     if is_network_or_device(given) {
@@ -212,7 +335,7 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
         // Where the person keeps the data folder is their choice; the rules
         // count from there on.
         let why = match canon.strip_prefix(&data) {
-            Ok(rel) if !rel.as_os_str().is_empty() => in_data_refusal(&shown(rel)),
+            Ok(rel) if !rel.as_os_str().is_empty() => in_data_refusal(&shown(rel), what),
             _ => Some("is the data folder; ask the person which file they mean".into()),
         };
         if let Some(why) = why {
@@ -221,7 +344,7 @@ pub(crate) fn locate(cfg: &IntakeConfig, given: &str) -> Result<Place, String> {
     } else {
         let canon_s = canon.to_string_lossy().into_owned();
         for (p, canonical) in [(given, false), (canon_s.as_str(), true)] {
-            if let Some(why) = outside_path_refusal(p, canonical, &dirs) {
+            if let Some(why) = path_refusal(p, canonical, &dirs, what) {
                 return Err(refuse(why));
             }
         }
@@ -297,6 +420,31 @@ mod tests {
             hidden_folders: true,
             ..SystemDirs::default()
         }
+    }
+
+    #[test]
+    fn a_path_is_split_at_its_drive() {
+        for (path, drive, rest) in [
+            ("C:/Users/x/a.pdf", "C:/", "Users/x/a.pdf"),
+            ("/home/x/a.pdf", "/", "home/x/a.pdf"),
+            ("/Volumes/Stick/a/b.pdf", "/Volumes/Stick/", "a/b.pdf"),
+            ("/mnt/stick/a.pdf", "/mnt/stick/", "a.pdf"),
+            ("/media/ann/stick/a.pdf", "/media/ann/stick/", "a.pdf"),
+            (
+                "/run/media/ann/stick/a.pdf",
+                "/run/media/ann/stick/",
+                "a.pdf",
+            ),
+            ("/mnt/a.pdf", "/", "mnt/a.pdf"),
+        ] {
+            assert_eq!(drive_of(path), (drive, rest), "{path}");
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let at = format!("{}/", shown(tmp.path()));
+        assert!(!drive_there(&at));
+        std::fs::write(tmp.path().join("a"), "a").unwrap();
+        assert!(drive_there(&at));
+        assert!(!drive_there(&format!("{at}none/")));
     }
 
     /// Strings only: nothing here is opened.

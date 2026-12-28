@@ -648,7 +648,7 @@ mod tests {
         let ctx = e.ctx();
         let g = call_tool(&ctx, "index_guide", None);
         assert!(!g.is_error);
-        assert!(g.text.chars().count() < 3_000);
+        assert!(g.text.chars().count() < 4_000);
         let g = call_tool(
             &ctx,
             "index_guide",

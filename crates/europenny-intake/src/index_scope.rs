@@ -18,7 +18,7 @@ use std::time::{Duration, SystemTime};
 use chrono::{DateTime, SubsecRound, Utc};
 use europenny_facts::{
     Entry, EntryFile, Finding, INDEX_DIR, IndexBase, MAX_FOLDER_DEPTH, entry_location,
-    folder_depth, in_own_folder, one_line, sha256_file, sha256_hex,
+    folder_depth, in_own_folder, is_outside, one_line, sha256_file, sha256_hex,
 };
 use europenny_facts::{FactBase, Unchecked};
 use serde::{Deserialize, Serialize};
@@ -27,6 +27,7 @@ use crate::config::IntakeConfig;
 use crate::drop::CONFIG_FILE;
 use crate::error::{IntakeError, io_err};
 use crate::inbox::human_size;
+use crate::outside::{drive_of, drive_there};
 use crate::safety::check_folder_setting;
 
 pub use europenny_facts::OPEN_ITEMS;
@@ -325,7 +326,7 @@ impl IndexScope {
                 one_line(rel)
             ));
         }
-        if entry_location(rel).is_none() {
+        if is_outside(rel) || entry_location(rel).is_none() {
             return Some(format!(
                 "`{}` is not a path inside the data folder: no drive, no leading /, no `.` or `..`, no empty segment, and not a file named _folder",
                 one_line(rel)
@@ -937,7 +938,12 @@ pub(crate) fn walk_folder(
     w.files
 }
 
+/// Where the file of an entry lies: `rel` in the data folder, or the
+/// absolute path of a file outside it.
 pub(crate) fn abs_of(data_dir: &Path, rel: &str) -> PathBuf {
+    if is_outside(rel) {
+        return PathBuf::from(rel);
+    }
     rel.trim_end_matches('/')
         .split('/')
         .fold(data_dir.to_path_buf(), |p, s| p.join(s))
@@ -1226,7 +1232,7 @@ impl EntryChecker {
             Ok(m) => m,
             Err(state) => return state,
         };
-        if self.scope.refusal(&entry.path).is_some() {
+        if !entry.is_outside() && self.scope.refusal(&entry.path).is_some() {
             return EntryState::OutOfScope;
         }
         if entry.is_folder() {
@@ -1257,9 +1263,18 @@ impl EntryChecker {
 /// when a name is not found (every name before it a plain folder),
 /// `unchecked` for a link or junction on the way (or the file itself), for
 /// a name on the way that is not a folder, and for anything that cannot be
-/// read.
+/// read. Of a file outside the data folder (`rel` absolute) the same from
+/// its drive on; when that is not there, nothing is said of the file.
 pub fn path_meta(root: &Path, rel: &str) -> Result<std::fs::Metadata, EntryState> {
-    let mut p = root.to_path_buf();
+    let (mut p, rel) = if is_outside(rel) {
+        let (drive, rest) = drive_of(rel);
+        if !drive_there(drive) {
+            return Err(EntryState::Unchecked(Unchecked::NoDrive));
+        }
+        (PathBuf::from(drive), rest)
+    } else {
+        (root.to_path_buf(), rel)
+    };
     let mut last: Option<std::fs::Metadata> = None;
     for name in rel.trim_end_matches('/').split('/') {
         if last.as_ref().is_some_and(|m| !m.is_dir()) {
@@ -1399,6 +1414,9 @@ pub struct IndexTodo {
     /// With `report_only`: entries whose file's size or time differs from
     /// the stamps, not read; counted stale.
     pub changed_by_stamp: Vec<String>,
+    /// Files outside the data folder that changed since their entry was
+    /// written; not looked for with `report_only`.
+    pub outside_changed: Vec<String>,
     /// True when the run wrote nothing (`report_only`).
     pub report_only: bool,
     /// Entries that did not load or have errors and warnings.
@@ -1433,7 +1451,10 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
             scope.roots.join(", ")
         )]));
     }
-    let index = IndexBase::load(root_dir, &cfg.facts)?;
+    // Coverage is of the data folder; of the files outside it only those
+    // that changed are named.
+    let index = IndexBase::load(root_dir, &cfg.facts.clone().with_outside(false))?;
+    let outside = IndexBase::load_outside(root_dir, &cfg.facts)?;
     // Report only reads no file unless asked to verify.
     let hashing = match (opts.verify, opts.report_only) {
         (true, _) => Hashing::Always,
@@ -1458,6 +1479,16 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
                 "{} entries with unchanged content keep their old time stamps: the data folder is busy; the next run refreshes them",
                 cov.restamp.len()
             )),
+        }
+    }
+    let mut outside_changed: Vec<String> = Vec::new();
+    if !opts.report_only && !outside.entries().is_empty() {
+        let checker = EntryChecker::new(cfg)?;
+        let of_root = |e: &&Entry| opts.root.is_none_or(|r| e.root() == r);
+        for e in outside.entries().iter().filter(of_root) {
+            if checker.state(&outside, e) == EntryState::Changed {
+                outside_changed.push(e.path.clone());
+            }
         }
     }
     let limit = if opts.limit == 0 {
@@ -1590,7 +1621,8 @@ pub fn index_todo(cfg: &IntakeConfig, opts: &TodoOptions<'_>) -> Result<IndexTod
             .filter(|p| in_root(p))
             .collect(),
         report_only: opts.report_only,
-        problems: index.issues().to_vec(),
+        problems: [index.issues(), outside.issues()].concat(),
+        outside_changed,
         verified: cov.verified,
         warnings,
         root: opts.root.map(str::to_string),
@@ -1870,6 +1902,11 @@ impl IndexTodo {
                 let _ = writeln!(s, "  ... {} more; --json for all", items.len() - LISTED);
             }
         };
+        list(
+            &mut s,
+            "outside the data folder, changed since they were described",
+            self.outside_changed.clone(),
+        );
         if !self.not_recorded.is_empty() {
             let _ = writeln!(
                 s,

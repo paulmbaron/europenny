@@ -5,45 +5,59 @@
 //! entry is written under the data folder's write lock, through a new
 //! hidden temporary file in the same folder and a rename, with a run log
 //! line. Nothing outside `_europenny/` is created, changed or removed, and
-//! no code path deletes an entry: `prune` only reports.
+//! no code path deletes an entry of the data folder: `prune` only reports.
+//! The entry of a file outside it, once that file is gone, gives way to a new
+//! entry with its content, or goes when the person says so. An entry that
+//! goes or is replaced whole is kept in `_europenny/replaced/`.
 
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
-use chrono::{SubsecRound, Utc};
-use europenny_facts::edit::append_header_lines;
-use europenny_facts::edit::{header_has, set_header_value};
+use chrono::{DateTime, SubsecRound, Utc};
+use europenny_facts::edit::{append_header_lines, header_has, set_header_value, yaml_quote};
 use europenny_facts::{
     ChangeKind, ENTRY_REVISION, Entry, EntryChange, EntryFile, EntryUpdate, FOLDER_ENTRY_NAME,
-    FactBase, Finding, INDEX_DIR, IndexBase, KeyReading, NEW_DOCUMENT, Severity, entries_to_remove,
-    entry_location, entry_revision, entry_target, entry_vocab_findings, index_root_problem,
-    one_line, parse_entry, revision_given, sha256_file, sha256_hex, stamp_fields_given,
-    update_entry,
+    FactBase, Finding, INDEX_DIR, IndexBase, KeyReading, NEW_DOCUMENT, OUTSIDE_DIR, ParsedEntry,
+    Severity, entries_to_remove, entry_location, entry_revision, entry_target,
+    entry_vocab_findings, index_root_problem, is_outside, one_line, parse_entry, revision_given,
+    sha256_file, sha256_hex, stamp_fields_given, update_entry,
 };
 use serde::Serialize;
 
 use crate::config::IntakeConfig;
+use crate::correct::{keep, kept_as};
 use crate::draft::{MAX_SECTION, Problem, section};
 use crate::error::{IntakeError, io_err};
 use crate::index_scope::{
-    IndexScope, Presence, Restamp, abs_of, covered_by, filed_originals, find_orphans,
-    find_unobservable, hidden_or_system, observe, stamp_of, stamp_time, time_text, walk_folder,
+    EntryState, IndexScope, Presence, Restamp, abs_of, covered_by, filed_originals, find_orphans,
+    find_unobservable, hidden_or_system, observe, path_meta, stamp_of, stamp_time, time_text,
+    walk_folder,
 };
 use crate::journal::JournalEntry;
 use crate::lock::WriteLock;
+use crate::outside::entry_file;
 use crate::safety::{canonical_inside, is_link, shown};
 
 /// The procedure, the fields and one example, for `index guide` and the
-/// MCP tool `index_guide`. A test keeps it under 3,000 characters.
-pub const INDEX_GUIDE: &str = "europenny index: you read a file of the data folder and draft its entry; europenny checks and writes it, never the file.
+/// MCP tool `index_guide`. A test keeps it under 4,000 characters.
+pub const INDEX_GUIDE: &str = "europenny index: you read a file and draft its entry; europenny checks and writes it, never the file.
+
+What goes in, without asking, also when nothing was decided; tell the person in one line
+- every document they hand over, in the turn you read it. A formal paper: intake_guide. A bank export: statement_guide. Any other: an entry
+- a knowledge file you made or changed, once you are done with it
+Not: screenshots, source code, files of a repository, a file given only as material for the job at hand (to convert, say), what you read of your own choice.
+A health paper: what it is, its date and where it lies; nothing clinical.
 
 Procedure
-1. index_todo: the next files (stale first), with stamps for small ones.
+1. index_todo: what is left (stale first), with stamps for small files.
 2. Take the file's stamp (index_stat or index_todo), then read it. Draft one entry with the stamp as source_sha256 and the facts and deadlines a later question would ask for.
+   Read already, without a stamp: leave source_sha256 out and give index_check and index_write your session id as session. Refused where it may have changed since: then stamp and read again.
 3. index_check it; fix every error.
-4. index_write it: refused if the file or its entry changed since (read it again).
-5. When you change a file of the data folder, refresh its entry before the session ends.
+4. index_write it: refused if the file or its entry changed since.
+
+A file outside the data folder stays where it is: path: \"C:/Users/ann/Downloads/plan.pdf\" (absolute, forward slashes, in quotes), and area: the top folder of the data folder it belongs to.
+Not worth keeping: a draft of only path and skip: <why> (and entry_revision when it has an entry, which goes aside). Input for a job needs no draft.
 
 A path with an entry (stale): files with the path shows it and its entry_revision. Compare, then draft only path, source_sha256, entry_revision, read and what changed:
 - new and changed facts, deadlines: the same key, or the same date and words, replaces the old one
@@ -58,10 +72,10 @@ read: {extent: full, partial or pointer (not read for content), parts: what you 
 kind: ledger, note, draft, letter, contract, invoice, statement, research, export, photo, data or other
 title: short
 summary: at most 500 characters: what the file holds, when to open it
-subjects: subject keys; reuse existing ones
-doc_date: the date the content speaks for (optional)
+subjects: subject keys; reuse existing ones. Every fact needs one: name it here, else the draft is refused
+doc_date: only a date the file itself states, never today's; else leave it out
 skip: a reason instead of facts, for a duplicate or generated output
-facts: {key, value, unit, level, note, subject, where}; subject optional when the entry names one; where: heading, page or line
+facts: {key, value, unit, level, note, subject, where}; subject only when subjects names several; where: heading, page or line
 deadlines: {date, what, action, subject}
 Never write sha256, size, modified or indexed.
 
@@ -79,7 +93,6 @@ kind: ledger
 title: Car ledger
 summary: Lease rate and mileage since 2026. Open it for payments.
 subjects: [lease-4711]
-doc_date: 2026-11-30
 facts:
   - {key: monthly_rate, value: 512.40, unit: EUR, level: user, where: \"Rates\"}
   - {key: odometer, value: 23400, unit: km, level: user, where: \"last line\"}
@@ -97,7 +110,7 @@ fn problem(severity: Severity, code: &'static str, message: String) -> Problem {
 }
 
 /// The result of checking an entry draft. Errors refuse the write.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct EntryCheck {
     /// The described path, when the draft gives a readable one.
     pub path: Option<String>,
@@ -125,6 +138,37 @@ pub struct EntryCheck {
     pub entry: Option<Entry>,
     #[serde(skip)]
     text: String,
+    /// Entries that are kept aside whole: the one replaced by a draft that is
+    /// no change of it, and those of files outside the data folder that are
+    /// gone.
+    #[serde(skip)]
+    aside: Vec<Aside>,
+    /// The sheet the document is an original of: it needs no entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub filed: Option<String>,
+    /// The file is gone, and its entry goes with it.
+    #[serde(skip)]
+    removes: bool,
+}
+
+/// An entry as it is before a write that ends it.
+#[derive(Debug, Clone)]
+struct Aside {
+    /// Its file, relative to the data folder.
+    location: String,
+    text: String,
+    /// Where it is kept, relative to the data folder.
+    kept: String,
+}
+
+impl Aside {
+    fn of(location: String, text: String) -> Aside {
+        Aside {
+            location,
+            kept: kept_as("entry", &sha256_hex(text.as_bytes())),
+            text,
+        }
+    }
 }
 
 fn finding_text(f: &Finding) -> String {
@@ -135,6 +179,25 @@ fn finding_text(f: &Finding) -> String {
 }
 
 impl EntryCheck {
+    /// The check of a draft of `text`, so far.
+    fn of(path: Option<String>, p: ParsedEntry, problems: Vec<Problem>, text: &str) -> Self {
+        EntryCheck {
+            path,
+            location: None,
+            folder: p.entry.as_ref().is_some_and(Entry::is_folder),
+            replaces: false,
+            update: None,
+            structure: p.issues,
+            problems,
+            vocabulary: Vec::new(),
+            entry: p.entry,
+            text: text.to_string(),
+            aside: Vec::new(),
+            filed: None,
+            removes: false,
+        }
+    }
+
     /// Why a write would be refused; empty when it would not.
     pub fn blocking(&self) -> Vec<String> {
         let mut out: Vec<String> = self
@@ -453,19 +516,265 @@ fn canonical_key(base: &FactBase, key: &str, subject: Option<&str>) -> String {
 /// clashes, and the vocabulary notes. A draft for a path that has an entry
 /// is checked as that entry with the draft's changes in it. Writes nothing.
 pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeError> {
+    check_entry_seen(cfg, text, None)
+}
+
+/// [`check_entry`] for the chat `seen` speaks for: a draft without
+/// `source_sha256` is stamped here when the file proves unchanged since that
+/// chat could first read it ([`HadSince`]).
+pub fn check_entry_seen(
+    cfg: &IntakeConfig,
+    text: &str,
+    seen: Option<HadSince<'_>>,
+) -> Result<EntryCheck, IntakeError> {
+    check_draft(cfg, &completed(cfg, text, seen)?)
+}
+
+/// Since when a chat can have read the file at an absolute path: since the
+/// person handed it over there, else since the chat began; or why that is
+/// not told.
+pub type HadSince<'a> = &'a dyn Fn(&Path) -> Result<DateTime<Utc>, String>;
+
+/// A draft as the check reads it.
+struct Draft {
+    text: String,
+    /// It gives only the path and why the file is not worth keeping: it
+    /// replaces an entry that is there and does not change it.
+    short: bool,
+    /// What is said of a stamp taken here.
+    notes: Vec<Problem>,
+}
+
+/// The draft with what the tool adds itself: the fields of a short one, of
+/// which nothing is claimed about the content, and a stamp for the file
+/// `seen` speaks for.
+fn completed(
+    cfg: &IntakeConfig,
+    text: &str,
+    seen: Option<HadSince<'_>>,
+) -> Result<Draft, IntakeError> {
     let root = cfg.require_data()?;
-    let base = cfg.load_base()?;
+    let lacks = |f: &str| matches!(header_has(text, f), Ok(false));
+    let mut d = Draft {
+        text: text.to_string(),
+        short: false,
+        notes: Vec::new(),
+    };
+    let Some(e) = parse_entry(text, None, &cfg.facts).entry else {
+        return Ok(d);
+    };
+    if e.skip.is_some() && ["kind", "title", "summary"].iter().all(|f| lacks(f)) {
+        d.short = true;
+        let name = e.path.trim_end_matches('/').rsplit('/').next();
+        let mut lines = vec![
+            "kind: other".to_string(),
+            format!("title: {}", yaml_quote(name.unwrap_or_default())),
+            "summary: Not worth keeping.".to_string(),
+        ];
+        if lacks("read") {
+            lines.push("read: {extent: pointer, deadlines: not_checked}".to_string());
+        }
+        // Where the file may not be read the check says why.
+        if lacks("source_sha256")
+            && let Ok(s) = index_stat(cfg, &e.path)
+        {
+            lines.push(format!("source_sha256: {}", s.source_sha256));
+        }
+        d.text = append_header_lines(text, &lines)?;
+        return Ok(d);
+    }
+    let Some(seen) = seen.filter(|_| !e.is_folder() && lacks("source_sha256")) else {
+        return Ok(d);
+    };
+    let readable = match e.is_outside() {
+        true => entry_file(cfg, &e.path).is_ok(),
+        false => {
+            IndexScope::load(cfg)?.refusal(&e.path).is_none()
+                && target_problems(root, &e.path, false).is_empty()
+        }
+    };
+    if !readable {
+        return Ok(d);
+    }
+    let (code, why) = match unchanged_stamp(&abs_of(root, &e.path), seen) {
+        Ok((sha256, how)) => {
+            d.text = append_header_lines(text, &[format!("source_sha256: {sha256}")])?;
+            ("stamp_taken", how)
+        }
+        Err(why) => (
+            "stamp_not_taken",
+            format!("no stamp could be taken afterwards: {why}"),
+        ),
+    };
+    d.notes.push(problem(Severity::Info, code, why));
+    Ok(d)
+}
+
+/// When a file was last changed, as far as the file system tells: the newest
+/// of the time its content was written and, on Unix, the time its record was
+/// changed, on Windows the time this file was made. On Windows an older copy
+/// put over the file shows only times from before: that is not seen.
+fn last_change(meta: &std::fs::Metadata) -> Option<DateTime<Utc>> {
+    let written = DateTime::<Utc>::from(meta.modified().ok()?);
+    #[cfg(unix)]
+    let other = {
+        use std::os::unix::fs::MetadataExt;
+        DateTime::from_timestamp(meta.ctime(), u32::try_from(meta.ctime_nsec()).ok()?)?
+    };
+    #[cfg(not(unix))]
+    let other = DateTime::<Utc>::from(meta.created().ok()?);
+    Some(written.max(other))
+}
+
+/// The stamp of `file` when it was last changed before the chat could first
+/// read it: then what the chat read is what lies there now. With how it is
+/// proven, or why it is not.
+fn unchanged_stamp(file: &Path, seen: HadSince<'_>) -> Result<(String, String), String> {
+    let since = seen(file)?;
+    let changed = || {
+        let meta = std::fs::symlink_metadata(file).map_err(|e| e.to_string())?;
+        last_change(&meta).ok_or("when the file was last changed is not told".to_string())
+    };
+    let when = changed()?;
+    let times = (time_text(when), time_text(since));
+    if when >= since {
+        return Err(format!(
+            "the file was changed {}, and this chat can have read it since {}",
+            times.0, times.1
+        ));
+    }
+    let sha256 = sha256_file(file).map_err(|e| e.to_string())?;
+    if changed()? != when {
+        return Err("the file changed just now".into());
+    }
+    let how = format!(
+        "stamp taken now: the file was last changed {}, before this chat can have read it ({})",
+        times.0, times.1
+    );
+    Ok((sha256, how))
+}
+
+/// What of `index` has the content `sha256` at another place than `at`: the
+/// entries of files outside the data folder that are gone, which give way,
+/// and the paths where the file is described.
+fn same_content(
+    root: &Path,
+    index: &IndexBase,
+    at: &str,
+    sha256: &str,
+) -> (Vec<Entry>, Vec<String>) {
+    let same = index
+        .entries()
+        .iter()
+        .filter(|e| !e.is_folder() && e.sha256.as_deref() == Some(sha256) && e.entry_path != at);
+    let (moved, there): (Vec<&Entry>, Vec<&Entry>) = same
+        .partition(|e| e.is_outside() && matches!(path_meta(root, &e.path), Err(EntryState::Gone)));
+    (
+        moved.into_iter().cloned().collect(),
+        there.into_iter().map(|e| e.path.clone()).collect(),
+    )
+}
+
+/// The sheets with an original of the content `sha256`.
+fn filed_as<'a>(base: &'a FactBase, sha256: &str) -> impl Iterator<Item = &'a str> {
+    base.sheets()
+        .iter()
+        .filter(move |s| s.originals.iter().any(|o| o.sha256 == sha256))
+        .map(|s| s.id.as_str())
+}
+
+/// Check a completed draft.
+fn check_draft(cfg: &IntakeConfig, draft: &Draft) -> Result<EntryCheck, IntakeError> {
+    let root = cfg.require_data()?;
+    let text = draft.text.as_str();
+    let mut problems = draft.notes.clone();
     let mut parsed = parse_entry(text, None, &cfg.facts);
     let path = parsed.entry.as_ref().map(|e| e.path.clone());
+    // First whether the file outside may be described at all, and by whom:
+    // else nothing is said of the entry it has.
+    if let Some(p) = path.as_deref().filter(|p| is_outside(p))
+        && let Err(why) = entry_file(cfg, p).and_then(|at| match at == p {
+            true => Ok(()),
+            false => Err(format!("the path is spelled `{at}` on disk; write it so")),
+        })
+    {
+        let mut check = EntryCheck::of(path.clone(), parsed, problems, text);
+        // The person can have the entry of a file that is gone removed.
+        let gone = cfg.person_present
+            && draft.short
+            && matches!(path_meta(root, p), Err(EntryState::Gone));
+        let old = gone.then_some(p);
+        match old.and_then(|p| Some((entry_location(p)?, stored_entry(cfg, root, p)?))) {
+            Some((location, old)) => {
+                let given = revision_given(text);
+                if given.as_deref() == Some(entry_revision(&old).as_str()) {
+                    let old = Aside::of(location, old);
+                    check.structure.clear();
+                    check.problems = vec![set_aside(format!(
+                        "the file is gone: its entry goes and is kept as {}",
+                        old.kept
+                    ))];
+                    check.location = Some(old.location.clone());
+                    check.removes = true;
+                    check.aside.push(old);
+                } else {
+                    check.problems.push(revision_problem(given.is_some()));
+                }
+            }
+            None => {
+                let p = problem(Severity::Error, "outside", why);
+                check.problems.push(p);
+            }
+        }
+        return Ok(check);
+    }
+    let base = cfg.load_base()?;
+    // Then whether it is filed: a paper handed over from its old place.
+    let skipped = parsed.entry.as_ref().is_some_and(|e| e.skip.is_some());
+    if let Some(p) = path.as_deref().filter(|p| is_outside(p) && !skipped)
+        && let Ok(sha) = sha256_file(&abs_of(root, p))
+        && let Some(sheet) = filed_as(&base, &sha).next()
+    {
+        let why = IntakeError::Filed {
+            path: p.to_string(),
+            sheet: sheet.to_string(),
+        };
+        let why = vec![problem(Severity::Error, "filed", why.to_string())];
+        let mut check = EntryCheck::of(path.clone(), parsed, why, text);
+        check.structure.clear();
+        check.filed = Some(sheet.to_string());
+        return Ok(check);
+    }
     let mut whole = text.to_string();
     let mut update = None;
-    let mut problems = Vec::new();
+    let mut aside = Vec::new();
     let new_document = header_has(text, NEW_DOCUMENT).unwrap_or(false);
     let given = revision_given(text);
     if let Some(p) = &path
         && let Some(old) = stored_entry(cfg, root, p)
     {
-        match update_entry(&old, text, &|k, s| canonical_key(&base, k, s)) {
+        let was_skip = parse_entry(&old, None, &cfg.facts).entry;
+        let was_skip = was_skip.is_some_and(|e| e.skip.is_some());
+        // Of a file outside, other content takes the place of what was not
+        // worth keeping.
+        let anew = was_skip && is_outside(p);
+        let replaces = draft.short || anew;
+        // A draft that is no change of the entry, as if there were none.
+        let nothing = format!("---\npath: {}\n---\n", yaml_quote(p));
+        let from = if replaces { &nothing } else { &old };
+        let mut loses = new_document;
+        match update_entry(from, text, &|k, s| canonical_key(&base, k, s)) {
+            Ok(u) if replaces => {
+                whole = u.text;
+                parsed = parse_entry(&whole, None, &cfg.facts);
+                loses = !was_skip;
+                let old = Aside::of(entry_location(p).unwrap_or_default(), old.clone());
+                problems.push(set_aside(format!(
+                    "the entry there is replaced whole and kept as {}",
+                    old.kept
+                )));
+                aside.push(old);
+            }
             Ok(u) => {
                 whole = u.text.clone();
                 parsed = parse_entry(&whole, entry_location(p).as_deref(), &cfg.facts);
@@ -489,16 +798,14 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
             let said = |t: &str| parse_entry(t, None, &cfg.facts).entry.map(said_of);
             said(&old).is_some_and(|e| update.is_some() && Some(e) == said(&whole))
         };
-        if given.as_deref() != Some(now.as_str()) && !same() {
+        if !anew && given.as_deref() != Some(now.as_str()) && !same() {
             problems.push(revision_problem(given.is_some()));
         }
-        if new_document && !cfg.person_present {
+        if loses && !cfg.person_present {
             problems.push(problem(
                 Severity::Error,
                 "person_only",
-                format!(
-                    "`{NEW_DOCUMENT}` replaces the whole entry, which needs the person's own session; leave the entry as it is and report the file"
-                ),
+                "this draft replaces the whole entry, which needs the person's own session; leave the entry as it is and report the file".into(),
             ));
         }
     } else if new_document || given.is_some() || header_has(text, "drop").unwrap_or(false) {
@@ -515,17 +822,11 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
                 .map(|m| problem(Severity::Info, "same_day", m.clone())),
         );
     }
+    let anew = !aside.is_empty();
     let mut check = EntryCheck {
-        path,
-        location: None,
-        folder: parsed.entry.as_ref().is_some_and(Entry::is_folder),
-        replaces: false,
         update,
-        structure: parsed.issues,
-        problems,
-        vocabulary: Vec::new(),
-        entry: parsed.entry,
-        text: whole,
+        aside,
+        ..EntryCheck::of(path, parsed, problems, &whole)
     };
     // Written by a version that let them in; kept, never shown.
     let old = entries_to_remove(root);
@@ -581,7 +882,21 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
         ));
     }
     let scope = IndexScope::load(cfg)?;
-    if let Some(why) = scope.refusal(&entry.path) {
+    if entry.is_outside() {
+        if let Some(a) = &entry.area
+            && !scope.roots.contains(a)
+        {
+            check.problems.push(problem(
+                Severity::Warning,
+                "area",
+                format!(
+                    "the data folder has no area `{}`; it has {}",
+                    one_line(a),
+                    scope.roots.join(", ")
+                ),
+            ));
+        }
+    } else if let Some(why) = scope.refusal(&entry.path) {
         let code = if why.contains("fact layer") {
             "fact_layer"
         } else {
@@ -590,7 +905,10 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
         check.problems.push(problem(Severity::Error, code, why));
         return Ok(check);
     }
-    let target = target_problems(root, &entry.path, entry.is_folder());
+    let target = match entry.is_outside() {
+        true => Vec::new(),
+        false => target_problems(root, &entry.path, entry.is_folder()),
+    };
     let target_ok = target.is_empty();
     check.problems.extend(target);
     // A PDF's pages are counted; a claim of `full` on fewer is refused.
@@ -630,7 +948,12 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
         if target_ok {
             let (problems, replaces) = location_problems(cfg, root, &location, &entry.path);
             // An entry that is there is only ever updated.
-            if replaces && problems.is_empty() && check.can_write() && check.update.is_none() {
+            if replaces
+                && problems.is_empty()
+                && check.can_write()
+                && check.update.is_none()
+                && !anew
+            {
                 check.problems.push(unread_entry(&location));
             }
             check.problems.extend(problems);
@@ -658,6 +981,39 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
             ));
         }
     }
+    // The same content under another path: an entry whose file is gone gives
+    // way, any other is only named.
+    if let (Some(sha), Some(at), false) = (&entry.source_sha256, &check.location, entry.is_folder())
+    {
+        let index = match entry.is_outside() {
+            true => IndexBase::load(root, &cfg.facts)?,
+            false => IndexBase::load_outside(root, &cfg.facts)?,
+        };
+        let (moved, mut there) = same_content(root, &index, at, sha);
+        there.extend(filed_as(&base, sha).map(|id| format!("the sheet {id}")));
+        if !there.is_empty() {
+            check.problems.push(problem(
+                Severity::Info,
+                "same_content",
+                format!(
+                    "the same content is described already: {}",
+                    there.join(", ")
+                ),
+            ));
+        }
+        for old in moved {
+            // One that cannot be read stays.
+            let Ok(text) = std::fs::read_to_string(abs_of(root, &old.entry_path)) else {
+                continue;
+            };
+            let kept = Aside::of(old.entry_path, text);
+            check.problems.push(set_aside(format!(
+                "the file was at {} before and is gone from there: that entry gives way to this one and is kept as {}",
+                old.path, kept.kept
+            )));
+            check.aside.push(kept);
+        }
+    }
     // Of an update only what the draft names: the rest was checked when it
     // was written.
     let mut named = entry;
@@ -668,6 +1024,11 @@ pub fn check_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryCheck, IntakeE
     }
     check.vocabulary = entry_vocab_findings(&named, &base);
     Ok(check)
+}
+
+/// What is said of an entry that is kept aside.
+fn set_aside(message: String) -> Problem {
+    problem(Severity::Info, "set_aside", message)
 }
 
 /// What an entry says, without the stamps and what is told of its file.
@@ -790,20 +1151,28 @@ impl SourceStamp {
 
 /// The current stamp of `path` (a file, or a folder ending with `/`),
 /// taken before the session reads it. Refused for a path that may not have
-/// an entry or does not exist as spelled. Only reads.
+/// an entry or does not exist as spelled. An absolute path is that of a file
+/// outside the data folder; the answer gives it as the disk spells it. Only
+/// reads.
 pub fn index_stat(cfg: &IntakeConfig, path: &str) -> Result<SourceStamp, IntakeError> {
     let root = cfg.require_data()?;
-    let path = path.trim();
+    let mut path = path.trim();
     let scope = IndexScope::load(cfg)?;
-    if let Some(why) = scope.refusal(path) {
-        return Err(IntakeError::Refused(vec![why]));
-    }
+    let outside;
     let folder = path.ends_with('/');
-    let problems = target_problems(root, path, folder);
-    if !problems.is_empty() {
-        return Err(IntakeError::Refused(
-            problems.into_iter().map(|p| p.message).collect(),
-        ));
+    if crate::outside::is_absolute_text(path) {
+        outside = entry_file(cfg, path).map_err(|e| IntakeError::Refused(vec![e]))?;
+        path = &outside;
+    } else {
+        if let Some(why) = scope.refusal(path) {
+            return Err(IntakeError::Refused(vec![why]));
+        }
+        let problems = target_problems(root, path, folder);
+        if !problems.is_empty() {
+            return Err(IntakeError::Refused(
+                problems.into_iter().map(|p| p.message).collect(),
+            ));
+        }
     }
     let originals = filed_originals(cfg)?;
     if !folder && originals.contains(path) {
@@ -826,7 +1195,7 @@ pub fn index_stat(cfg: &IntakeConfig, path: &str) -> Result<SourceStamp, IntakeE
 }
 
 /// What a write did.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct EntryWritten {
     pub path: String,
     /// The entry file, relative to the data folder.
@@ -840,6 +1209,9 @@ pub struct EntryWritten {
     /// The entry's revision now, for a further draft of this path.
     pub entry_revision: String,
     pub replaced: bool,
+    /// The file is gone and its entry was removed; there is no stamp then.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub removed: bool,
     /// Index folders or the entry file renamed to the path's spelling.
     pub renamed: Vec<String>,
     /// For a folder entry: how many files it covers.
@@ -857,6 +1229,13 @@ impl EntryWritten {
 
     pub fn render_text(&self) -> String {
         let mut s = String::new();
+        if self.removed {
+            let path = one_line(&self.path);
+            let _ = writeln!(s, "removed the entry for {path}: {}", self.location);
+            section(&mut s, "notes", &self.check.notes(), "notes");
+            section(&mut s, "after the write", &self.warnings, "lines");
+            return s;
+        }
         let covered = match self.covered_files {
             Some(n) => format!(", covering {n} file{}", if n == 1 { "" } else { "s" }),
             None => String::new(),
@@ -964,20 +1343,22 @@ fn ensure_index_folder(
             Err(_) => std::fs::create_dir(&cur).map_err(|e| format!("{}: {e}", shown(&cur)))?,
         }
     }
-    let canon_index = canonical_index(root)?;
-    canonical_inside(&canon_index, &cur)?;
+    let dir = if is_outside(path) {
+        OUTSIDE_DIR
+    } else {
+        INDEX_DIR
+    };
+    canonical_inside(&canonical_index(root, dir)?, &cur)?;
     Ok((cur, renamed))
 }
 
-/// The canonical index folder, after checking that it is in place (no link
-/// on the way, resolving to `<data>/_europenny/index`).
-fn canonical_index(root: &Path) -> Result<PathBuf, String> {
+/// The canonical folder of entries `dir`, after checking that it is in place
+/// (no link on the way, resolving to where it should lie).
+fn canonical_index(root: &Path, dir: &str) -> Result<PathBuf, String> {
     if let Some(why) = index_root_problem(root) {
         return Err(why);
     }
-    let dir = INDEX_DIR
-        .split('/')
-        .fold(root.to_path_buf(), |p, s| p.join(s));
+    let dir = dir.split('/').fold(root.to_path_buf(), |p, s| p.join(s));
     std::fs::canonicalize(&dir).map_err(|e| format!("{}: {e}", shown(&dir)))
 }
 
@@ -1151,13 +1532,29 @@ fn replace_via_tmp(target: &Path, text: &str) -> Result<(), IntakeError> {
 /// `source_sha256`, and an existing entry's revision its `entry_revision`,
 /// so what another session wrote meanwhile is not undone.
 pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, IntakeError> {
+    write_entry_seen(cfg, text, None)
+}
+
+/// [`write_entry`] for the chat `seen` speaks for, as [`check_entry_seen`].
+pub fn write_entry_seen(
+    cfg: &IntakeConfig,
+    text: &str,
+    seen: Option<HadSince<'_>>,
+) -> Result<EntryWritten, IntakeError> {
     let root = cfg.require_data()?;
-    let blocking = check_entry(cfg, text)?.blocking();
+    // Stamped once: a stamp taken here is compared again under the lock.
+    let draft = completed(cfg, text, seen)?;
+    let check = check_draft(cfg, &draft)?;
+    if let (Some(path), Some(sheet)) = (&check.path, &check.filed) {
+        let (path, sheet) = (path.clone(), sheet.clone());
+        return Err(IntakeError::Filed { path, sheet });
+    }
+    let blocking = check.blocking();
     if !blocking.is_empty() {
         return Err(IntakeError::Refused(blocking));
     }
     let lock = WriteLock::acquire(root, None).map_err(IntakeError::from_lock)?;
-    let check = check_entry(cfg, text)?;
+    let check = check_draft(cfg, &draft)?;
     let blocking = check.blocking();
     if !blocking.is_empty() {
         return Err(IntakeError::Refused(blocking));
@@ -1167,9 +1564,27 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
             "the draft has no usable path".into(),
         ]));
     };
+    if check.removes {
+        lock.verify("index-write")
+            .map_err(|e| IntakeError::Refused(vec![e]))?;
+        let mut warnings = end_entries(root, &check.aside, None)?;
+        let detail = check.problems.iter().map(|p| p.message.as_str());
+        let line = JournalEntry::new("index_write", "ok")
+            .id(entry.path.clone())
+            .detail(detail.collect::<Vec<_>>().join("; "));
+        warnings.extend(crate::journal::note(&lock, root, &line));
+        return Ok(EntryWritten {
+            path: entry.path,
+            location,
+            removed: true,
+            check,
+            warnings,
+            ..EntryWritten::default()
+        });
+    }
     // The loader must read this location as this path, or the entry would
     // be written and then ignored.
-    if entry_target(&location).as_deref() != Some(entry.path.as_str()) {
+    if !entry.is_outside() && entry_target(&location).as_deref() != Some(entry.path.as_str()) {
         return Err(IntakeError::Refused(vec![format!(
             "the entry location {location} would not read back as `{}`; nothing was written",
             one_line(&entry.path)
@@ -1238,7 +1653,7 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
     // is gone from the data folder: give it this spelling first, so the
     // replacement carries it. When the data folder holds both spellings,
     // the other entry stays and this one is written beside it.
-    if !entry.is_folder() {
+    if !entry.is_folder() && !entry.is_outside() {
         let data_parent = abs.parent().map(Path::to_path_buf).unwrap_or_default();
         let refused = |e: String| IntakeError::Refused(vec![e]);
         let index_names = names_in(&folder).map_err(refused)?;
@@ -1263,10 +1678,11 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
         }
     }
     let replaced = std::fs::symlink_metadata(&target).is_ok();
-    if replaced && check.update.is_none() {
+    let anew = check.aside.iter().any(|a| a.location == location);
+    if replaced && check.update.is_none() && !anew {
         return Err(IntakeError::Refused(vec![unread_entry(&location).message]));
     }
-    replace_via_tmp(&target, &stamped)?;
+    let mut warnings = end_entries(root, &check.aside, Some((&location, &target, &stamped)))?;
     let mut detail = format!(
         "{} entry of {} (sha256 {sha256}, {size} bytes)",
         if replaced { "updated" } else { "new" },
@@ -1281,7 +1697,9 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
     if !renamed.is_empty() {
         detail.push_str(&format!("; renamed in the index: {}", renamed.join(", ")));
     }
-    let mut warnings = Vec::new();
+    for p in check.problems.iter().filter(|p| p.code == "set_aside") {
+        detail.push_str(&format!("; {}", p.message));
+    }
     warnings.extend(crate::journal::note(
         &lock,
         root,
@@ -1299,11 +1717,36 @@ pub fn write_entry(cfg: &IntakeConfig, text: &str) -> Result<EntryWritten, Intak
         indexed,
         entry_revision: entry_revision(&stamped),
         replaced,
+        removed: false,
         renamed,
         covered_files,
         check,
         warnings,
     })
+}
+
+/// Keep `aside` whole, write `new` (its location, its file and its text) when
+/// there is one, then remove what does not lie there. Under the lock, and in
+/// folders just checked. The entries still there, if any.
+fn end_entries(
+    root: &Path,
+    aside: &[Aside],
+    new: Option<(&str, &Path, &str)>,
+) -> Result<Vec<String>, IntakeError> {
+    for a in aside {
+        keep(root, &a.kept, a.text.as_bytes()).map_err(|e| IntakeError::Refused(vec![e]))?;
+    }
+    if let Some((_, target, text)) = new {
+        replace_via_tmp(target, text)?;
+    }
+    let gone = |a: &&Aside| {
+        a.location.starts_with(OUTSIDE_DIR) && new.is_none_or(|(at, ..)| at != a.location)
+    };
+    let failed = aside.iter().filter(gone).filter_map(|a| {
+        let e = std::fs::remove_file(abs_of(root, &a.location)).err()?;
+        Some(format!("the entry at {} is still there: {e}", a.location))
+    });
+    Ok(failed.collect())
 }
 
 /// Refresh the `size` and `modified` stamps of entries whose file was
@@ -1326,7 +1769,7 @@ pub(crate) fn restamp_entries(
             // regular file inside it, the file still of the stamped size and
             // time and still of the hash the entry holds.
             lock.verify("index-restamp")?;
-            let canon_index = canonical_index(root)?;
+            let canon_index = canonical_index(root, INDEX_DIR)?;
             if !std::fs::symlink_metadata(&abs).is_ok_and(|m| m.is_file()) {
                 return Err("not a regular entry file".into());
             }
@@ -1470,7 +1913,8 @@ pub fn prune_index(cfg: &IntakeConfig) -> Result<PruneReport, IntakeError> {
     if let Some(why) = index_root_problem(root) {
         return Err(IntakeError::Refused(vec![why]));
     }
-    let index = IndexBase::load(root, &cfg.facts)?;
+    // Of the data folder only: a file outside it often goes once it was read.
+    let index = IndexBase::load(root, &cfg.facts.clone().with_outside(false))?;
     let orphans = find_orphans(root, &index);
     let mut missing: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for o in &orphans {
@@ -1496,7 +1940,7 @@ mod tests {
     #[test]
     fn the_guide_stays_short_and_names_every_field() {
         let n = INDEX_GUIDE.chars().count();
-        assert!(n < 3_000, "the guide has {n} characters");
+        assert!(n < 4_000, "the guide has {n} characters");
         for f in [
             "path:",
             "kind:",
@@ -1514,6 +1958,15 @@ mod tests {
             "index_write",
             "index_todo",
             "entry_revision",
+            "area:",
+            "as session",
+            "without asking",
+            "nothing clinical",
+            "intake_guide",
+            "statement_guide",
+            "Every fact needs one",
+            "Input for a job needs no draft",
+            "only a date the file itself states",
         ] {
             assert!(INDEX_GUIDE.contains(f), "{f}");
         }

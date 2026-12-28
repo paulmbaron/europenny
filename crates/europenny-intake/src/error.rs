@@ -26,6 +26,9 @@ pub enum IntakeError {
     /// The request was refused before anything was changed.
     #[error("refused, nothing was changed: {}", joined(.0))]
     Refused(Vec<String>),
+    /// The document at `path` is an original of `sheet`: no entry is needed.
+    #[error("filed already as {}; nothing to do", one_line(.sheet))]
+    Filed { path: String, sheet: String },
     /// Another europenny write holds the data folder's lock; nothing was
     /// changed. The message says to wait.
     #[error("{}", one_line(.0))]

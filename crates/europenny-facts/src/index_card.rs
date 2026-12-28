@@ -18,7 +18,8 @@
 //! - An entry whose file changed since it was written is stale: its facts
 //!   and deadlines are still given, marked stale. An entry whose file is
 //!   gone gives no facts and no deadlines; it is listed among the files as
-//!   gone, with the number of facts it held.
+//!   gone, with the number of facts it held. A file outside the data folder
+//!   that is gone still gives them, marked gone ([`Entry::withheld`]).
 //!
 //! Whether an entry is current, stale or gone is decided by the caller (the
 //! check reads the file, which this crate does not do for entries); the
@@ -76,6 +77,9 @@ pub enum Unchecked {
     /// The index settings (`europenny.toml`) could not be read, so no file
     /// is checked.
     NoSettings,
+    /// The drive of a file outside the data folder is not there now: the
+    /// file is not known to be gone.
+    NoDrive,
 }
 
 impl EntryMark {
@@ -92,6 +96,7 @@ impl EntryMark {
                 Unchecked::NotAFolder => "unchecked (not a folder)",
                 Unchecked::PathNotFolder => "unchecked (a folder on its path is not a folder)",
                 Unchecked::NoSettings => "unchecked (index settings cannot be read)",
+                Unchecked::NoDrive => "unchecked (its drive is not there now)",
             },
         }
     }
@@ -237,6 +242,8 @@ pub struct IndexDue {
     pub subject: Option<String>,
     /// The described file.
     pub file: String,
+    /// The area of the entry.
+    pub area: String,
     /// The entry's kind, such as `ledger` or `invoice`.
     pub kind: String,
     pub overdue: bool,
@@ -305,7 +312,7 @@ impl IndexBase {
                     facts: mine.len(),
                 });
             }
-            if m == EntryMark::Gone {
+            if e.withheld(m) {
                 continue;
             }
             for f in mine {
@@ -432,6 +439,7 @@ impl IndexBase {
                         action: d.deadline.action.clone(),
                         subject: d.subject.clone(),
                         file: e.path.clone(),
+                        area: e.root().to_string(),
                         kind: e.kind.clone(),
                         overdue: days_until < 0,
                         days_until,
