@@ -166,7 +166,7 @@ For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, p
 
 3. Open a new chat and say **"set up Penny"**.
 
-Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and have her catch up in the background on chats that noted nothing. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
+Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and have her catch up in the background on chats that noted nothing and on new or changed files. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
 
 On other systems, such as Linux on ARM, or to build it yourself, with Rust 1.89 or newer and a C compiler:
 
@@ -269,7 +269,7 @@ The price: if the assistant does not think of the right word, europenny will not
 
 ### It catches up in the background
 
-europenny itself calls no model and has no network access, so it cannot catch up alone. If you switch it on, it starts your own script when a chat starts, at most every two days: an ordinary headless session of your own assistant, on your plan, with a limit per run. A computer that is on at night can use its scheduler instead. The run reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next run.
+europenny itself calls no model and has no network access, so it cannot catch up alone. If you switch it on, it starts your own script when a chat starts and chats or new or changed files wait to be read, at most every two days: an ordinary headless session of your own assistant, on your plan, with a limit per run. A computer that is on at night can use its scheduler instead. The run reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next run.
 
 Approving sheets, answering findings or rejecting your decisions are not forbidden in its prompt; those tools are missing. [How to set it up](docs/UNATTENDED.md), [the prompt](docs/NIGHTLY-PROMPT.md).
 

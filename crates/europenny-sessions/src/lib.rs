@@ -54,9 +54,9 @@ pub use archive::{
 };
 pub use background::{
     BACKGROUND_ITEM, Claim, EVERY_DAYS, LastRun, MAX_EVERY_DAYS, NotDue, RUN_SCRIPT, RunResult,
-    STATE_ENV, SignIn, Switch, chat_started, claim, due, every, failure_to_tell, last_report,
-    read_switch, run_folder, server_command, session_variable, start_failed, started_by_program,
-    state_folder, switch_off, switch_on, waiting_for_run,
+    STATE_ENV, SignIn, Switch, chat_started, claim, due, every, failure_to_tell, files_due,
+    files_waiting, last_report, read_switch, run_folder, server_command, session_variable,
+    start_failed, started_by_program, state_folder, switch_off, switch_on, waiting_for_run,
 };
 pub use client::{
     CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,

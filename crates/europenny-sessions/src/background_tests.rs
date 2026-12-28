@@ -102,10 +102,59 @@ impl World {
         claim(&self.state, &self.data, None, now, &usual()).unwrap()
     }
 
+    /// [`World::claim`] while no chat waits.
+    fn for_files(&self, now: &str) -> Result<Claim, NotDue> {
+        claim(&self.state, &self.data, Some("s-old"), now, &usual()).unwrap()
+    }
+
+    /// A paper of the person, last changed at `modified`.
+    fn paper(&self, name: &str, text: &str, modified: &str) {
+        let p = self.data.join("garten").join(name);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, text).unwrap();
+        set_time(&p, modified);
+    }
+
+    /// The run read that paper: it is in the index.
+    fn read(&self, name: &str) {
+        let (cfg, path) = (
+            europenny_intake::IntakeConfig::new(&self.data),
+            format!("garten/{name}"),
+        );
+        let sha = europenny_intake::index_stat(&cfg, &path)
+            .unwrap()
+            .source_sha256;
+        let entry = format!(
+            "---\npath: {path}\nsource_sha256: {sha}\nread: {{extent: full, deadlines: checked}}\nkind: note\ntitle: T\nsummary: A note.\n---\n"
+        );
+        europenny_intake::write_entry(&cfg, &entry).unwrap();
+    }
+
+    /// The run's report, written half an hour after it started at `start`.
+    fn reported(&self, text: &str, start: &str) {
+        let at = time(start) + TimeDelta::minutes(30);
+        self.report("a.json", text, &at.to_rfc3339());
+    }
+
+    /// The folder's files cannot be listed: its settings name a root that
+    /// can be none.
+    fn no_list(&self, broken: bool) {
+        let p = self.data.join("_europenny/europenny.toml");
+        let text = std::fs::read_to_string(&p).unwrap_or_default();
+        let bad = "\n[index]\nroots = [\"a/b\"]\n";
+        let text = match broken {
+            true => text + bad,
+            false => text.replace(bad, ""),
+        };
+        std::fs::write(&p, text).unwrap();
+    }
+
     fn check(&self, now: &str) -> Check {
         background_check(&self.data, Some(&self.state), now)
     }
 }
+
+const OK: &str = r#"{"is_error":false}"#;
 
 fn vars(all: &[(&str, &str)]) -> SignIn {
     SignIn::from_vars(all.iter().map(|(k, v)| (k.into(), v.into())))
@@ -249,6 +298,258 @@ fn a_running_chat_does_not_wait() {
     );
     w.chat("s-now", NOW);
     assert_eq!(waiting_for_run(&w.data, None, at).unwrap(), 1);
+}
+
+/// New files are read without a chat that waits, once: what the run left is
+/// no reason for the next one, a file added, changed or removed since is.
+#[test]
+fn new_files_alone_start_a_run_once() {
+    let w = world();
+    w.on();
+    assert_eq!(w.for_files(NOW), Err(NotDue::NothingWaits));
+    assert_eq!(files_waiting(&w.data).unwrap(), None);
+    w.paper("hecke.md", "The hedge is 120 long.", "2026-12-01T08:00:00Z");
+    w.paper("zaun.md", "The fence is green.", "2026-12-01T08:00:00Z");
+    assert!(w.for_files(NOW).is_ok());
+    w.reported(OK, NOW);
+    assert!(matches!(w.for_files(&later(1, 0)), Err(NotDue::TooSoon(_))));
+    for d in [3, 4, 30] {
+        assert_eq!(w.for_files(&later(d, 0)), Err(NotDue::NothingWaits));
+    }
+    // One added; one changed at the same length; one gone.
+    w.paper("tor.md", "The gate is red.", "2026-12-02T08:00:00Z");
+    assert!(w.for_files(&later(31, 0)).is_ok());
+    w.reported(OK, &later(31, 0));
+    assert_eq!(w.for_files(&later(34, 0)), Err(NotDue::NothingWaits));
+    w.paper("hecke.md", "The hedge is 130 long.", "2026-12-03T08:00:00Z");
+    assert!(w.for_files(&later(34, 0)).is_ok());
+    w.reported(OK, &later(34, 0));
+    assert_eq!(w.for_files(&later(37, 0)), Err(NotDue::NothingWaits));
+    // A run for a chat starts with the files that wait as well.
+    w.paper("beet.md", "The bed is new.", "2026-12-04T08:00:00Z");
+    assert!(w.claim(&later(37, 0)).is_ok());
+    w.reported(OK, &later(37, 0));
+    assert_eq!(w.for_files(&later(40, 0)), Err(NotDue::NothingWaits));
+    // Nothing is left: nothing waits, and the next file is new.
+    std::fs::remove_dir_all(w.data.join("garten")).unwrap();
+    assert_eq!(w.for_files(&later(40, 0)), Err(NotDue::NothingWaits));
+}
+
+/// A run stops early by its budget, by the entry limit or by itself: what it
+/// left after it read something gets one more run, and when that one reads
+/// nothing more, none until a file is added, changed or removed.
+#[test]
+fn what_a_run_left_after_progress_gets_one_more() {
+    let w = world();
+    w.on();
+    let scan = |text: &str, at: &str| w.paper("scan.md", text, at);
+    scan("Nobody can read this.", "2026-12-01T08:00:00Z");
+    w.paper("zaun.md", "The fence is green.", "2026-12-01T08:00:00Z");
+    assert!(w.for_files(NOW).is_ok());
+    w.read("zaun.md");
+    w.reported(OK, NOW);
+    assert!(matches!(w.for_files(&later(1, 0)), Err(NotDue::TooSoon(_))));
+    // One more for the rest; it reads nothing.
+    assert!(w.for_files(&later(3, 0)).is_ok());
+    w.reported(OK, &later(3, 0));
+    for d in [6, 9, 60] {
+        assert_eq!(w.for_files(&later(d, 0)), Err(NotDue::NothingWaits));
+    }
+    // A new file, read: the unreadable one costs one more run, then none.
+    w.paper("tor.md", "The gate is red.", "2026-12-02T08:00:00Z");
+    assert!(w.for_files(&later(61, 0)).is_ok());
+    w.read("tor.md");
+    w.reported(OK, &later(61, 0));
+    assert!(w.for_files(&later(64, 0)).is_ok());
+    w.reported(OK, &later(64, 0));
+    assert_eq!(w.for_files(&later(67, 0)), Err(NotDue::NothingWaits));
+    scan("Now it can be read.", "2026-12-03T08:00:00Z");
+    w.paper("plan.md", "Nor this.", "2026-12-03T08:00:00Z");
+    assert!(w.for_files(&later(67, 0)).is_ok());
+    w.reported(OK, &later(67, 0));
+    assert_eq!(w.for_files(&later(70, 0)), Err(NotDue::NothingWaits));
+    // One of those left is gone: the rest is tried again, once.
+    std::fs::remove_file(w.data.join("garten/plan.md")).unwrap();
+    assert!(w.for_files(&later(70, 0)).is_ok());
+    w.reported(OK, &later(70, 0));
+    assert_eq!(w.for_files(&later(73, 0)), Err(NotDue::NothingWaits));
+}
+
+/// A run that used nothing or left no report has tried none of the files.
+#[test]
+fn files_a_run_never_tried_wait_on() {
+    let bad =
+        |cost: &str| format!(r#"{{"is_error":true,"result":"stopped","total_cost_usd":{cost}}}"#);
+    for (report, again) in [
+        (Some(OK.to_string()), false),
+        (Some(bad("3.01")), false),
+        // Of another form: it ran.
+        (Some("{}".into()), false),
+        (Some(bad("0")), true),
+        (None, true),
+    ] {
+        let w = world();
+        w.on();
+        w.paper("hecke.md", "The hedge is 120 long.", "2026-12-01T08:00:00Z");
+        assert!(w.for_files(NOW).is_ok());
+        if let Some(text) = &report {
+            w.reported(text, NOW);
+        }
+        assert_eq!(w.for_files(&later(3, 0)).is_ok(), again, "{report:?}");
+    }
+    // A start that could not be made: after a day.
+    let w = world();
+    w.on();
+    w.paper("hecke.md", "The hedge is 120 long.", "2026-12-01T08:00:00Z");
+    assert!(w.for_files(NOW).is_ok());
+    start_failed(&w.state, &w.data, "no shell").unwrap();
+    assert!(w.for_files(&later(1, 0)).is_ok());
+}
+
+#[test]
+fn when_files_alone_are_due() {
+    let ok = run(NOW, RunResult::Ok);
+    let none = run(NOW, RunResult::NoReport);
+    for (now, then, last, want) in [
+        (None, None, None, false),
+        (None, Some("a"), Some(&none), false),
+        (Some("a"), None, None, true),
+        (Some("a"), Some("a"), None, true),
+        (Some("a"), None, Some(&ok), true),
+        (Some("a"), Some("a"), Some(&ok), false),
+        (Some("b"), Some("a"), Some(&ok), true),
+        (Some("a"), Some("a"), Some(&none), true),
+        (Some("a"), Some("a"), Some(&run(NOW, failed(false))), true),
+        (Some("a"), Some("a"), Some(&run(NOW, failed(true))), false),
+    ] {
+        assert_eq!(
+            files_due(now, then, last),
+            want,
+            "{now:?} {then:?} {last:?}"
+        );
+    }
+}
+
+/// The files are looked at only when all else is due. A list that cannot be
+/// made is said, and holds up no run for a chat.
+#[test]
+fn files_that_cannot_be_listed_are_said_and_stop_no_chat() {
+    let w = world();
+    w.no_list(true);
+    let program = w.own().join("mcp.json");
+    let text = std::fs::read_to_string(&program).unwrap();
+    w.on();
+    std::fs::remove_file(&program).unwrap();
+    assert!(matches!(w.for_files(NOW), Err(NotDue::Broken(_))));
+    let problem = || {
+        read_switch(&w.state, &w.data)
+            .unwrap()
+            .unwrap()
+            .look_problem
+    };
+    assert_eq!(problem(), None, "not looked at");
+    std::fs::write(&program, text).unwrap();
+    // Due, and nobody can say whether a file waits.
+    let e = claim(&w.state, &w.data, Some("s-old"), NOW, &usual()).unwrap_err();
+    assert!(e.to_string().contains("could not be listed"), "{e}");
+    let says = |c: &Check| {
+        c.state == Standing::Missing
+            && c.text.contains("could not look at everything")
+            && c.text.contains("the files that wait could not be listed")
+    };
+    assert!(says(&w.check(NOW)), "{:?}", w.check(NOW));
+    // A chat waits: the run starts, and it is said all the same.
+    assert!(w.claim(NOW).is_ok());
+    assert!(says(&w.check(NOW)), "{:?}", w.check(NOW));
+    assert!(matches!(w.for_files(&later(0, 9)), Err(NotDue::TooSoon(_))));
+    assert_eq!(problem(), None, "not looked at");
+    // Without a mark the files count as new once they can be listed.
+    w.reported(OK, NOW);
+    w.no_list(false);
+    w.paper("hecke.md", "The hedge is 120 long.", "2026-12-01T08:00:00Z");
+    assert!(w.for_files(&later(3, 0)).is_ok());
+    assert_eq!(w.check(&later(3, 0)).state, Standing::Done);
+}
+
+/// Versions up to 0.1.4 refuse a switch with a field they do not know, and
+/// they may still run, or be put back: the files of the last run are kept
+/// beside it.
+#[test]
+fn the_switch_stays_one_that_older_versions_read() {
+    let w = world();
+    w.on();
+    w.paper("hecke.md", "The hedge is 120 long.", "2026-12-01T08:00:00Z");
+    assert!(w.for_files(NOW).is_ok());
+    start_failed(&w.state, &w.data, "no shell").unwrap();
+    let (json_file, mark) = (
+        w.own().with_extension("json"),
+        w.own().with_extension("files"),
+    );
+    let text = std::fs::read_to_string(&json_file).unwrap();
+    let kept: serde_json::Map<String, serde_json::Value> = serde_json::from_str(&text).unwrap();
+    let known = [
+        "v",
+        "data",
+        "on",
+        "every_days",
+        "changed",
+        "salt",
+        "sign_in",
+        "last_start",
+        "start_problem",
+        "look_problem",
+        "other_sign_in",
+        "told",
+    ];
+    assert!(kept.keys().all(|k| known.contains(&k.as_str())), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(&mark).unwrap(),
+        files_waiting(&w.data).unwrap().unwrap()
+    );
+    let real = std::fs::canonicalize(&w.data).unwrap();
+    assert!(!std::fs::canonicalize(&mark).unwrap().starts_with(real));
+    // One as 0.1.4 wrote it, every field set, and no mark beside it.
+    std::fs::remove_file(&mark).unwrap();
+    let mut old = kept.clone();
+    for k in ["look_problem", "other_sign_in", "told", "start_problem"] {
+        old.insert(k.into(), json!("2026-12-19T12:00:00.000Z"));
+    }
+    std::fs::write(&json_file, json!(old).to_string()).unwrap();
+    let s = read_switch(&w.state, &w.data).unwrap().unwrap();
+    assert!(s.on && s.told.is_some());
+    assert!(w.for_files(&later(3, 0)).is_ok());
+    // A mark that cannot be read counts as none.
+    w.reported(OK, &later(3, 0));
+    assert_eq!(w.for_files(&later(6, 0)), Err(NotDue::NothingWaits));
+    std::fs::write(&mark, [0xff, 0xfe]).unwrap();
+    assert!(w.for_files(&later(6, 0)).is_ok());
+}
+
+/// Whoever switches it off or on starts afresh: no file counts as tried.
+#[test]
+fn switching_forgets_which_files_were_tried() {
+    for off in [true, false] {
+        let w = world();
+        w.on();
+        w.paper("hecke.md", "The hedge is 120 long.", "2026-12-01T08:00:00Z");
+        assert!(w.for_files(NOW).is_ok());
+        w.reported(OK, NOW);
+        assert_eq!(w.for_files(&later(3, 0)), Err(NotDue::NothingWaits));
+        let mark = w.own().with_extension("files");
+        assert!(mark.is_file());
+        if off {
+            assert!(switch_off(&w.state, &w.data, NOW).unwrap());
+            assert!(!mark.exists());
+        }
+        w.on();
+        assert!(!mark.exists());
+        assert!(matches!(w.for_files(&later(1, 0)), Err(NotDue::TooSoon(_))));
+        assert!(w.for_files(&later(3, 0)).is_ok());
+        // Also when the switch itself cannot be understood.
+        std::fs::write(w.own().with_extension("json"), "{").unwrap();
+        assert!(mark.is_file() && switch_off(&w.state, &w.data, NOW).unwrap());
+        assert!(!mark.exists());
+    }
 }
 
 /// Whoever can write into the data folder cannot have anything started.

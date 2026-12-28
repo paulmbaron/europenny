@@ -29,14 +29,14 @@ const PROMPT: &str = include_str!("../../../docs/NIGHTLY-PROMPT.md");
 #[derive(Parser, Debug)]
 #[command(
     name = "europenny nightly",
-    about = "Write the files of the run that catches up without you. With --at-start it runs in the background when a chat starts, from files in your own settings folder; else the files go into _europenny/nightly/ and the lines for your system's scheduler are printed. Nothing is registered with the system"
+    about = "Write the files of the run that catches up without you. With --at-start it runs in the background when a chat starts and chats, or new or changed files, wait to be read, from files in your own settings folder; else the files go into _europenny/nightly/ and the lines for your system's scheduler are printed. Nothing is registered with the system"
 )]
 struct Cli {
     /// The data folder
     #[arg(long)]
     data: PathBuf,
-    /// Switch it on: a run starts in the background when a chat starts, on
-    /// this computer only
+    /// Switch it on: a run starts in the background when a chat starts and
+    /// chats, or new or changed files, wait to be read; on this computer only
     #[arg(long, conflicts_with_all = ["at_start_off", "hour"])]
     at_start: bool,
     /// With --at-start: at most every so many days, 1 to 14
@@ -640,7 +640,7 @@ fn at_start_text(a: &Answer, days: u8) -> String {
         "Switched on, for this folder on this computer"
     };
     format!(
-        "{}\n{on}: when a chat starts and other chats wait to be read, a run catches up in the background, at most {}. europenny itself calls no model; it starts your own script, a session of your own Claude Code, so it uses your Claude plan or your API key, {}. Its reports go to _europenny/nightly/reports/, and `europenny setup` says how the last one went.\nThe switch and these files are kept in your own settings folder, not in the data folder: a copy of the data folder starts nothing elsewhere, and nothing in it is run. A chat whose Claude is signed in elsewhere or uses another address than this one starts nothing.\nSwitch it off: the same command with --at-start-off.\n",
+        "{}\n{on}: when a chat starts and something waits to be read, chats or files that are new or changed, a run catches up in the background, at most {}. New files alone start one too. europenny itself calls no model; it starts your own script, a session of your own Claude Code, so it uses your Claude plan or your API key, {}. Its reports go to _europenny/nightly/reports/, and `europenny setup` says how the last one went.\nThe switch and these files are kept in your own settings folder, not in the data folder: a copy of the data folder starts nothing elsewhere, and nothing in it is run. A chat whose Claude is signed in elsewhere or uses another address than this one starts nothing.\nSwitch it off: the same command with --at-start-off.\n",
         files_text(a),
         every(days),
         a.limit,
@@ -653,7 +653,7 @@ const KEY_NOTE: &str = "An API key set only in your shell's profile is not seen 
 fn schedule_text(a: &Answer, schedules: &[Schedule], hour: u8) -> String {
     let mut s = files_text(a);
     s.push_str(&format!(
-        "\nNothing is switched on by this. Simplest: run it again with --at-start, and it catches up in the background when a chat starts, at most {}.\n\nFor a computer that is on at night, the lines below start it every day at {hour:02}:00 instead; europenny registers nothing with the system. It is a session of your own Claude Code, so it uses your Claude plan or your API key, {}. Its reports go to _europenny/nightly/reports/. {KEY_NOTE}\n",
+        "\nNothing is switched on by this. Simplest: run it again with --at-start, and it catches up in the background when a chat starts and chats, or new or changed files, wait to be read, at most {}.\n\nFor a computer that is on at night, the lines below start it every day at {hour:02}:00 instead; europenny registers nothing with the system. It is a session of your own Claude Code, so it uses your Claude plan or your API key, {}. Its reports go to _europenny/nightly/reports/. {KEY_NOTE}\n",
         every(EVERY_DAYS), a.limit
     ));
     for c in schedules {
@@ -1018,6 +1018,8 @@ mod tests {
         let on = at_start_text(&answer, 3);
         for want in [
             "at most every 3 days",
+            "chats or files that are new or changed",
+            "New files alone start one too",
             "calls no model",
             "nothing in it is run",
             "--at-start-off",

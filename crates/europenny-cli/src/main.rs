@@ -82,7 +82,7 @@ const COMMANDS: [Command; 12] = [
     ),
     (
         "nightly",
-        "Have chats caught up on without you: when a chat starts (--at-start) or by a scheduler",
+        "Have chats and changed files read without you: when a chat starts (--at-start) or by a scheduler",
         cmd_nightly::run,
     ),
     (
