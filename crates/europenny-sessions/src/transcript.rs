@@ -1799,10 +1799,8 @@ fn open_tag_at(s: &str, i: usize) -> Option<&str> {
 /// True when `s[..i]` ends at the start of a line: nothing but spaces and
 /// tabs since the last line break or the start of the text.
 fn at_line_start(s: &str, i: usize) -> bool {
-    s[..i]
-        .rsplit('\n')
-        .next()
-        .is_some_and(|l| l.chars().all(|c| c == ' ' || c == '\t'))
+    let before = s[..i].trim_end_matches([' ', '\t']);
+    before.is_empty() || before.ends_with('\n')
 }
 
 /// The next block from `from` on: its start and its tag name. A tagged
@@ -1822,11 +1820,100 @@ fn next_block(s: &str, from: usize) -> Option<(usize, &str)> {
     None
 }
 
+/// The id of a paste among the attributes of its opening tag, as it stands
+/// there: the client repeats it, `<pasted_content id="ab12">`, in the closing
+/// tag, so that any other closing tag belongs to the pasted text.
+fn paste_id<'a>(name: &str, attributes: &'a str) -> Option<&'a str> {
+    attributes
+        .split_whitespace()
+        .find(|a| name == "pasted_content" && a.starts_with("id="))
+}
+
+/// A block by its own tags alone, wherever its closing tag stands.
+struct Block {
+    /// Where its text begins and ends.
+    text: (usize, usize),
+    /// Where the closing tag ends, or the message when there is none.
+    end: usize,
+    /// A paste with an id.
+    marked: bool,
+}
+
+/// The block that the tag `<name` at `start` opens: up to the last closing
+/// tag of its name, for a paste with an id of its name and id.
+fn block_at(s: &str, start: usize, name: &str) -> Block {
+    let after_open = start + 1 + name.len();
+    let Some(te) = s[after_open..].find('>').map(|i| after_open + i) else {
+        return Block {
+            text: (after_open, s.len()),
+            end: s.len(),
+            marked: false,
+        };
+    };
+    let id = paste_id(name, &s[after_open..te]);
+    let close = match id {
+        Some(id) => format!("</{name} {id}>"),
+        None => format!("</{name}>"),
+    };
+    let from = te + 1;
+    let (to, end) = match s[from..].rfind(&close) {
+        // Self-closing: `<name ... />`.
+        _ if s[..te].ends_with('/') => (from, from),
+        Some(i) => (from + i, from + i + close.len()),
+        None => (s.len(), s.len()),
+    };
+    Block {
+        text: (from, to),
+        end,
+        marked: id.is_some(),
+    }
+}
+
+/// Where the block that opens at `start` ends when no pasted text may end
+/// it: an end inside a paste with an id that opened in the block moves to
+/// the end of that paste, until it lies in none. The blocks that begin
+/// before the new end and were read one after the other until now stay
+/// covered too, so this only ever takes words away from the person.
+///
+/// The text of a paste with an id cannot know its closing tag. In it, a paste
+/// tag without a closing tag behind the end is a quoted or a cut one, and is
+/// ignored. That gives up one case: a later paste that holds the id of this
+/// one and that the client never closed. The ids are random, one for each
+/// paste, and the client always closes.
+fn end_outside_pastes(s: &str, start: usize, block: &Block) -> usize {
+    let (mut end, mut read, mut at) = (block.end, block.end, start + 1);
+    while end < s.len()
+        && let Some((i, name)) = next_block(s, at)
+        && i < end
+    {
+        at = i + 1;
+        if i >= read {
+            read = block_at(s, i, name).end;
+            end = end.max(read);
+            continue;
+        }
+        let tag = s[at + name.len()..].split(['<', '>']).next();
+        let tag = tag.filter(|t| !t.ends_with('/'));
+        let Some(id) = tag.and_then(|t| paste_id(name, t)) else {
+            continue;
+        };
+        let close = format!("</{name} {id}>");
+        let quoted = block.marked && i < block.end;
+        match s[end..].rfind(&close) {
+            Some(k) => end += k + close.len(),
+            None if quoted || s[i..end].contains(&close) => {}
+            None => return s.len(),
+        }
+    }
+    end
+}
+
 /// Split a typed text into own words and blocks that are not the person's:
-/// every XML-like tagged block, `<name ...>` to `</name>`. A block ends at
-/// the last closing tag of its name in the text (a paste may hold its own
-/// closing tag); a block without its closing tag runs to the end of the
-/// text. When in doubt, the words are not the person's own.
+/// every XML-like tagged block, `<name ...>` to its closing tag, the last of
+/// them in the text (a paste may hold its own closing tag), and never to one
+/// inside a paste with an id ([`end_outside_pastes`]); a block without its
+/// closing tag runs to the end of the text. When in doubt, the words are not
+/// the person's own.
 pub fn segments_of(text: &str) -> Vec<Segment> {
     split_blocks(text, &mut Vec::new())
 }
@@ -1846,18 +1933,10 @@ fn split_blocks(text: &str, pastes: &mut Vec<Paste>) -> Vec<Segment> {
             return out;
         };
         own(&mut out, &text[pos..start]);
-        let after_open = start + 1 + name.len();
-        let close = format!("</{name}>");
-        let tag_end = text[after_open..].find('>').map(|i| after_open + i);
-        let (inner, end) = match tag_end {
-            // Self-closing: `<name ... />`.
-            Some(te) if text[..te].ends_with('/') => ("", te + 1),
-            Some(te) => match text[te + 1..].rfind(&close) {
-                Some(ci) => (&text[te + 1..te + 1 + ci], te + 1 + ci + close.len()),
-                None => (&text[te + 1..], text.len()),
-            },
-            None => (&text[after_open..], text.len()),
-        };
+        let block = block_at(text, start, name);
+        let end = end_outside_pastes(text, start, &block);
+        let (from, to) = block.text;
+        let inner = &text[from..if end > block.end { end } else { to }];
         let inner_len = inner.chars().count();
         out.push(if name == "pasted_content" {
             pastes.push(Paste::of(inner));
@@ -4205,6 +4284,36 @@ pub(crate) mod tests {
             !msg("Vorher. <pasted_content>A </pasted_content> FREMD </pasted_content> Nachher.")
                 .holds_quote("FREMD")
         );
+        // With an id, as the client writes it today, only at the closing tag
+        // with that id: a text pasted there cannot end its own block.
+        let own = |s: &str| Segment::Own(s.into());
+        assert_eq!(
+            segments_of(
+                "Eins. <pasted_content id=\"ab12\">A</pasted_content id=\"ab12\"> Zwei. <pasted_content id=\"cd34\">BC</pasted_content id=\"cd34\"> Drei."
+            ),
+            vec![
+                own("Eins. "),
+                Segment::Pasted(1),
+                own(" Zwei. "),
+                Segment::Pasted(2),
+                own(" Drei."),
+            ]
+        );
+        for inside in [
+            "A</pasted_content> FREMD",
+            "A</pasted_content id=\"cd34\"> FREMD",
+            "A</pasted_content id=ab12> FREMD <pasted_content>",
+        ] {
+            let n = inside.chars().count();
+            let paste = format!("<pasted_content id=\"ab12\">{inside}");
+            assert_eq!(
+                segments_of(&format!("{paste}</pasted_content id=\"ab12\"> Nachher.")),
+                vec![Segment::Pasted(n), own(" Nachher.")],
+                "{inside}"
+            );
+            // Without it: to the end.
+            assert_eq!(segments_of(&paste), vec![Segment::Pasted(n)], "{inside}");
+        }
         // Inline, an unknown tag is text; a known one is a block anywhere.
         assert_eq!(
             segments_of("Nimm <b>das</b> hier."),
@@ -4214,6 +4323,189 @@ pub(crate) mod tests {
         assert_eq!(open_tag_at("<3", 0), None);
         assert_eq!(open_tag_at("<a.b c", 0), Some("a.b"));
         assert!(at_line_start("x\n  <", 4));
+    }
+
+    /// The own words of a text.
+    fn own_words(text: &str) -> Vec<String> {
+        let own = |s| match s {
+            Segment::Own(t) => Some(t),
+            _ => None,
+        };
+        let all: Vec<String> = segments_of(text).into_iter().filter_map(own).collect();
+        all.join(" ").split_whitespace().map(String::from).collect()
+    }
+
+    /// A paste may hold the closing tag of a block before it: that block
+    /// does not end there, and the rest of the paste stays a paste.
+    #[test]
+    fn no_block_ends_inside_a_paste() {
+        let paste = |id: &str, t: &str| {
+            format!("<pasted_content id=\"{id}\">{t}</pasted_content id=\"{id}\">")
+        };
+        for name in ["ide_opened_file", "system-reminder", "pasted_content"] {
+            let evil = paste("ab12", &format!("A </{name}> FREMD."));
+            // Closed before the paste, and never closed by the client.
+            for closed in [format!("</{name}>"), String::new()] {
+                let text = format!("<{name}>x{closed}\nLook at this.\n{evil} After.");
+                assert_eq!(own_words(&text), ["After."], "{text}");
+            }
+            // Not even its opening tag has an end.
+            let text = format!("<{name} {evil} After.");
+            assert_eq!(own_words(&text), ["After."], "{text}");
+            // One leads to the next, and to the end where a paste has none.
+            let next = paste("cd34", "B </pasted_content id=\"ab12\"> FREMD.");
+            let text = format!("<{name}>x</{name}> Look. {evil} And {next} After.");
+            assert_eq!(own_words(&text), ["After."], "{text}");
+            let open =
+                format!("<{name}>x</{name}> Look. <pasted_content id=\"ab12\">A </{name}> B");
+            assert!(own_words(&open).is_empty(), "{open}");
+            // Without a foreign tag every word of theirs counts.
+            let text = format!(
+                "<{name} n=1>x</{name}> Look. {} After.",
+                paste("ab12", "A <b>B</b>")
+            );
+            assert_eq!(own_words(&text), ["Look.", "After."], "{text}");
+        }
+        let two = format!(
+            "One. {} Two. {} Three.",
+            paste("ab12", "A"),
+            paste("cd34", "B </pasted_content id=\"ab12\"> FREMD.")
+        );
+        assert_eq!(own_words(&two), ["One.", "Three."]);
+    }
+
+    /// A paste may quote the opening tag of another, or end in one that is
+    /// cut off: it ends at its own closing tag all the same.
+    #[test]
+    fn a_tag_quoted_in_a_paste_takes_no_words_after_it() {
+        for quoted in [
+            "<pasted_content id=\"x\"> pp",
+            "<pasted_content id=\"x\">",
+            "<pasted_content id=\"x",
+            "<pasted_content id=",
+            "<pasted_content ",
+            "<pasted_content> <pasted_content id=\"x\">",
+        ] {
+            let one = |id: &str| {
+                format!("<pasted_content id=\"{id}\">pp {quoted}</pasted_content id=\"{id}\">")
+            };
+            let text = format!("ONE {} TWO", one("a1"));
+            assert_eq!(own_words(&text), ["ONE", "TWO"], "{text}");
+            let text = format!("ONE {} TWO {} THREE", one("a1"), one("b2"));
+            assert_eq!(own_words(&text), ["ONE", "TWO", "THREE"], "{text}");
+        }
+        // Behind that paste a tag without a closing one counts as before,
+        // also when a paste there closes the quoted tag.
+        let text = "<note>x</note><pasted_content id=\"a1\">A </note> <pasted_content id=\"x\"> B</pasted_content id=\"a1\">\n<note><pasted_content id=\"b2\">C </pasted_content id=\"x\"> FREMD";
+        assert!(own_words(text).is_empty(), "{:?}", own_words(text));
+    }
+
+    /// Very many paste tags in a block are read in no time: each looks only
+    /// for a closing tag of its own.
+    #[test]
+    fn a_block_full_of_paste_tags_is_read_quickly() {
+        let begun = std::time::Instant::now();
+        let quoted = "<pasted_content id=\"x\">pp</pasted_content id=\"x\">".repeat(17_000);
+        let bare = "<pasted_content>".repeat(60_000);
+        for text in [
+            format!("ONE <pasted_content id=\"a1\">{quoted}</pasted_content id=\"a1\"> TWO"),
+            format!("ONE\n<note>{quoted}</note> TWO"),
+            format!("ONE\n<note>{bare}</note> TWO"),
+        ] {
+            assert_eq!(own_words(&text), ["ONE", "TWO"]);
+        }
+        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
+    }
+
+    /// Many messages made of blocks, pastes and words, the pastes with tags
+    /// of all the others in them: no word of a paste comes out as the
+    /// person's, none that did not when a block could end anywhere, and the
+    /// same as then when no tag is foreign. The one exception is a paste that
+    /// holds the closing tag of an earlier one, id and all, and that the
+    /// client did not close.
+    #[test]
+    fn made_up_messages_never_give_a_paste_away() {
+        let mut seed = 0x2545_f491_u32;
+        let mut pick = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        let ids = ["ab12", "cd34", "ef56"];
+        let names = [
+            "ide_opened_file",
+            "system-reminder",
+            "pasted_content",
+            "note",
+        ];
+        let (mut lost, mut excepted) = (0, 0);
+        for round in 0..20_000 {
+            let foreign = round % 4 != 0;
+            let mut text = String::new();
+            let (mut pastes, mut given_up) = (0, false);
+            for part in 0..2 + pick(5) {
+                let name = names[pick(names.len())];
+                match pick(if foreign { 5 } else { 3 }) {
+                    0 => text += &format!(" own{part} "),
+                    1 => text += &format!("\n<{name}>block{part}</{name}>"),
+                    2 if pastes < ids.len() => {
+                        let id = ids[pastes];
+                        pastes += 1;
+                        text += &format!("<pasted_content id=\"{id}\">");
+                        let begin = text.len();
+                        for k in 0..1 + pick(4) {
+                            // Its own closing tag it cannot know.
+                            let other = ids[(pastes + pick(2)) % ids.len()];
+                            let tag = match pick(if foreign { 7 } else { 1 }) {
+                                0 => String::new(),
+                                1 | 2 => format!("</{name}>"),
+                                3 => format!("</pasted_content id=\"{other}\">"),
+                                4 => format!("\n<{name}>"),
+                                5 => format!("<pasted_content id=\"{other}\">"),
+                                _ => format!("\n</{}>", names[pick(names.len())]),
+                            };
+                            text += &format!(" paste{part}{k} {tag} paste{part}{k} ");
+                        }
+                        if foreign && pick(6) == 0 {
+                            let of = |id| format!("</pasted_content id=\"{id}\">");
+                            let mut earlier = ids[..pastes - 1].iter();
+                            given_up |= earlier.any(|id| text[begin..].contains(&of(id)));
+                        } else {
+                            text += &format!("</pasted_content id=\"{id}\">");
+                        }
+                    }
+                    3 => text += &format!("\n<{name}>"),
+                    _ => text += &format!("\n<{name} "),
+                }
+            }
+            let own = own_words(&text);
+            let given = own.iter().any(|w| w.starts_with("paste"));
+            assert!(!given || given_up, "{text}");
+            excepted += usize::from(given);
+            let before = own_words_before(&text);
+            assert!(own.iter().all(|w| before.contains(w)), "{text}");
+            if foreign {
+                lost += usize::from(before.iter().any(|w| w.starts_with("paste")));
+            } else {
+                assert_eq!(own, before, "{text}");
+            }
+        }
+        // The messages do what they are made for.
+        assert!(lost > 500 && excepted > 0, "{lost} {excepted}");
+    }
+
+    /// The own words when each block ends at the last closing tag of its
+    /// name, wherever that stands.
+    fn own_words_before(text: &str) -> Vec<String> {
+        let (mut own, mut pos) = (String::new(), 0);
+        while let Some((start, name)) = next_block(text, pos) {
+            own += &text[pos..start];
+            own.push(' ');
+            pos = block_at(text, start, name).end;
+        }
+        own += &text[pos..];
+        own.split_whitespace().map(String::from).collect()
     }
 
     /// Item 4: lines of another session are not this session's; user lines
