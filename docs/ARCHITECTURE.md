@@ -47,7 +47,8 @@ The tool holds no model provider and no key. A run without a person is still a s
   <vault>/sheets/<id>.md      (older folders: akten/) fact sheets, originals next to them or referenced
   _europenny/OPEN-ITEMS.md       deadlines and open items across vaults
   _europenny/index/<path>.md     index entries, one per file or folder outside the sheets folders
-  _europenny/replaced/<id>-*.md   earlier versions of sheets corrected before their review
+  _europenny/outside/<hash>.md   index entries of files outside the data folder, which stay where they are
+  _europenny/replaced/<id>-*.md   earlier versions of sheets corrected before their review; `entry-*.md`: index entries replaced whole or removed
   _europenny/europenny.toml         configuration
   _europenny/folders.json        the folder names, recorded at set-up
   _europenny/europenny.db           derived store, never committed
@@ -85,6 +86,7 @@ The yardstick while building: would this have helped the first user? Each case b
 9. A session could not find a file or repository that another session had worked on a few hours before, and searched the disk. `recent_work` must name its path, the chat and what was asked there, also while that chat is still running; `search` must do so once the chat is archived, and point to `recent_work` before. Details in `docs/SESSIONS.md`.
 10. The person told one chat that a bill was paid. That chat updated a page, and every other chat went on calling two invoices overdue. The statement, noted once with what it settles, must close exactly those deadlines in every answer of every chat, with the quote on request; a third invoice of the same payee and date must stay open, and a later "no, that one is still open" must open it again.
 11. A nightly run refreshed the index entries of changed files and wrote each one anew: half of the facts that still held were gone, and a plan was reworded into something done. An update must keep word for word what the draft does not name, take nothing out without a reason, and show every old value beside its new one before the write and in the run log.
+12. The person gave a chat the PDF of a current policy by its path. The chat wrote one number from it into a ledger; the PDF stayed in the downloads folder, and no later chat knew of it. The chat must describe it in the same turn, where it lies, without a question and without reading it twice, also when the question is about something else: it is told with that message. When it does not, the answers of that chat, `index_todo` and the overview must say that a document handed over is not described yet.
 
 Status after M1: all six are covered by tests on synthetic data, and cases 1, 2 and 5 were confirmed on a real history outside the repository. Case 2 turned out to have a different shape in reality: a trial billed by card at irregular dates (a token amount several times, then the full price), which no schedule fits. That is why `unusual_charge` exists next to `amount_change`.
 
