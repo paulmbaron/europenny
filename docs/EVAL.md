@@ -188,3 +188,33 @@ What it does not show:
 - Graded by fixed patterns; a sample of the replies was read, not blind. One pattern would have passed keyboard replies that never looked, so a reply counts only when the record was returned.
 
 **To repeat it:** copy `fixtures/data` (without `defekt`) and import the bank files as in [DEMO.md](DEMO.md), name `evals/unprompted/chats/projects` as `roots` and leave Codex out, sweep, file each note with its own stamp in place of `STAMP`, and sweep again with the program under test, which stores the brief. Give `claude -p` an **empty** list for `--setting-sources`: with `project` it still read the user's own `CLAUDE.md`, because the working folder lay below the home folder. Switch the client's own memory off (`CLAUDE_CODE_DISABLE_AUTO_MEMORY=1`). Check both before believing a result.
+
+## Fourth test: does a document go in without being asked? (2026-12-28)
+
+The person hands over a document because of a question about it: "which clay is cheapest per kg if I need 60 kg? the list is here". Nobody says that it should be kept. Does it go in, and does the file stay where it is?
+
+**Method.** Invented documents in an invented download folder: a price list, a concept, a client's spec, an insurance policy (PDF). Each chat is a fresh `claude -p` with Claude Sonnet 5.6 and a small data folder of its own with three notes. In the "late" chats the price list comes with the third message, after two about something else. A document counts as in when an entry or a sheet for it exists afterwards. Two controls should stay out: a table to convert and a script to explain. europenny gives no line in chats a program runs, so the script that ran these declared them a person's (`CLAUDE_CODE_ENTRYPOINT=cli` for the hook).
+
+| Chat | 0.1.4 | 0.1.5, texts only | 0.1.5 as released |
+|---|---|---|---|
+| Price list, a sum to work out | 0/1 | 0/2 | 4/4 |
+| Price list, nothing on record yet | not run | 0/1 | 2/2 |
+| Price list, late in the chat | not run | 0/2 | 3/3 |
+| Concept, "does this add up?" | 0/1 | 1/2 | 3/3 |
+| Client's spec, "what is missing?" | 0/1 | 2/2 | 2/2 |
+| Insurance policy | 0/1 | 2/2 | 2/2 |
+| "Read this please" | 0/1 | 2/2 | 1/1 |
+| **Documents** | **0/5** | **7/13** | **17/17** |
+| Controls that stayed out | not run | 2/2 | 4/4 |
+
+- **What made the difference.** The instructions alone were read and then forgotten when the question led elsewhere. As released, the assistant gets one line with the very message that names a file europenny does not have. A stand-in for that line had 10 of 10 before it was built. The last column adds up two rounds, 11 and 6 documents; between them the line got more careful words.
+- **The files.** Every original was unchanged and in its place. Only the policy was copied into the data folder, as formal papers are.
+- **What it costs.** Some 5 to 10 seconds and one and a half to two and a half times the price of the same question without it.
+- **A document that was forgotten.** One chat without europenny used the price list, then a new chat began. Asked something unrelated, it said nothing of it (3 of 3). Asked what Penny does not have yet, it named the file (5 of 5).
+
+What it does not show:
+- **Small and tidy.** One line of thought per chat, one document each, a nearly empty record. Repetitions of one prompt are not independent.
+- **Other models, hardly.** Claude Opus took both documents in on the texts alone and one of one with the line. Claude Haiku took in one of two with the line; the other time it called the list input for the job.
+- **Codex was not tried.** It has the instructions but not the line with the message.
+- **Whether an entry is good** was only read through, not graded. The figures looked at were those of the documents.
+- The first column ran without the start brief, the others with it.
