@@ -107,6 +107,10 @@ pub struct ResolutionDraft {
     /// [`europenny_facts::named_deadline`] reads them.
     #[serde(default)]
     pub settles: Vec<String>,
+    /// The session is not sure that the person decided it: it waits for
+    /// their word, whatever the checks say.
+    #[serde(default)]
+    pub propose: bool,
 }
 
 /// One log entry of a draft.
@@ -750,6 +754,13 @@ fn note_file(name: &str) -> String {
     format!("_europenny/{SESSIONS_DIR}/{NOTES_DIR}/{name}")
 }
 
+/// The record that `new`, which waits for the person, names in `replaces`
+/// and `old`, the same one before this call, did not.
+fn would_replace<'a>(old: &Record, new: &'a Record) -> Option<&'a str> {
+    let x = new.replaces.as_deref()?;
+    (new.state == RecordState::Proposed && old.replaces.as_deref() != Some(x)).then_some(x)
+}
+
 /// What changed between the records before and after: states, flags and
 /// records this call added (`new_ids`), with the reasons given.
 fn changes(
@@ -779,7 +790,7 @@ fn changes(
                 (RecordState::Superseded, RecordState::Current) => whats.push("current_again"),
                 _ => {}
             }
-            if o.settles() != r.settles() {
+            if o.settles() != r.settles() || would_replace(o, r).is_some() {
                 whats.push("completed");
             }
             if o.confirmed.is_none() && r.confirmed.is_some() && !whats.contains(&"confirmed") {
@@ -843,7 +854,25 @@ fn changes(
                     "completed" => {
                         let was = old.map(list).filter(|w| !w.is_empty());
                         let was = was.map_or(String::new(), |w| format!(", before: {w}"));
-                        Some(format!("settles {}{was}", list(r)))
+                        let closes = format!("{}{was}", list(r));
+                        // A waiting record closes and replaces nothing yet.
+                        let (mut would, mut stays) = (Vec::new(), Vec::new());
+                        if old.is_some_and(|o| o.settles() != r.settles()) {
+                            would.push(format!("would settle {closes}"));
+                            stays.push("the deadline stays open".to_string());
+                        }
+                        if let Some(x) = old.and_then(|o| would_replace(o, r)) {
+                            would.push(format!("would replace {x}"));
+                            stays.push(format!("{x} stays as it is"));
+                        }
+                        Some(match r.state {
+                            RecordState::Proposed => format!(
+                                "{}; it waits for the person's yes, and until then {}",
+                                would.join("; "),
+                                stays.join(" and ")
+                            ),
+                            _ => format!("settles {closes}"),
+                        })
                     }
                     "confirmed" => {
                         let closes = closes.filter(|_| r.state == RecordState::Current);
@@ -907,21 +936,42 @@ impl By {
     }
 }
 
-/// Why a quote waits for the person when a question directly after it asks
-/// for a yes to it or takes it back. Only shown, never compared with a stored
-/// reason: records of versions up to 0.1.3 say "a question follows it", for
-/// any question.
-pub const QUESTION_FOLLOWS: &str = "the question after it asks for a yes or takes it back";
+/// Why a quote waits for the person when a question of a few words follows
+/// it. Like every reason only shown, never compared with a stored one:
+/// versions up to 0.1.4 wrote others, for other questions.
+pub const QUESTION_FOLLOWS: &str = "a short question after it may ask for a yes to it";
+
+/// Why a record waits that the session sent with `propose`.
+pub const NOT_SURE: &str = "the session that noted it was not sure that the person decided it";
+
+/// How long after its last line a chat counts as live. The session's own call
+/// for the digest or the note is such a line, so minutes are plenty; past
+/// them a statement may wait for a yes it did not need, the safe side.
+const LIVE_MINUTES: i64 = 5;
+
+/// Whether the person is there to put a wrong reading right: an attended run
+/// notes a chat that is live. Then the session, which has the whole chat
+/// before it, judges alone what a question after a statement means. A chat
+/// read later, at the first setup for example, and every unattended run get
+/// one check more ([`QUESTION_FOLLOWS`]). One that ended within
+/// [`LIVE_MINUTES`] and is noted from another chat counts as live too. A
+/// pure decision.
+fn person_there(by: By, last: Option<&str>, now: &str) -> bool {
+    by == By::Full
+        && chrono::DateTime::parse_from_rfc3339(now)
+            .is_ok_and(|n| crate::live::written_within(last, n.to_utc(), LIVE_MINUTES))
+}
 
 /// The sentences directly before and after a quote, taken by the tool.
 type Context = (Option<String>, Option<String>);
 
 /// Why a resolution's quote cannot stand (`Err`), or the sentences around
-/// it; the reasons it must wait for the person are added to `reasons`. A
-/// pure decision on the message.
+/// it; the reasons it must wait for the person are added to `reasons`.
+/// `there`: see [`person_there`]. A pure decision on the message.
 fn quote_problem(
     m: &crate::transcript::TypedMessage,
     client: Client,
+    there: bool,
     quote: &str,
     reasons: &mut Vec<String>,
 ) -> Result<Context, String> {
@@ -970,12 +1020,9 @@ fn quote_problem(
         QuoteCheck::Sentences {
             before,
             after,
-            asks,
+            short,
         } => {
-            // A question after it that asks for agreement ("..., so would
-            // have been y. would you agree?") makes it wait for the person's
-            // word, in every profile. Any other question does not.
-            if asks {
+            if short && !there {
                 reasons.push(QUESTION_FOLLOWS.to_string());
             }
             Ok((
@@ -1068,6 +1115,7 @@ pub fn matter_topic(slug: &str, topic: &str) -> String {
 pub(crate) fn statement_holds(
     m: Option<&crate::transcript::TypedMessage>,
     client: Client,
+    there: bool,
     position: usize,
     quote: &str,
 ) -> Result<(), String> {
@@ -1077,7 +1125,7 @@ pub(crate) fn statement_holds(
         ));
     };
     let mut reasons = Vec::new();
-    quote_problem(m, client, quote, &mut reasons)?;
+    quote_problem(m, client, there, quote, &mut reasons)?;
     match reasons.is_empty() {
         true => Ok(()),
         false => Err(reasons.join("; ")),
@@ -1092,6 +1140,7 @@ pub(crate) fn check_statement(
     session: Option<&str>,
     position: usize,
     quote: &str,
+    (now, by): (&str, By),
 ) -> Result<(), String> {
     let Some(session) = session else {
         return Err("a quote needs the session it was typed in".into());
@@ -1105,6 +1154,7 @@ pub(crate) fn check_statement(
     statement_holds(
         t.message(position),
         Client::of(&entry.transcript),
+        person_there(by, t.last_time.as_deref(), now),
         position,
         quote,
     )
@@ -1306,6 +1356,22 @@ fn same_elsewhere(all: &[Record], r: &Record) -> Option<usize> {
             && x.same_statement(r)
             && (x.words.is_none() || r.words.is_none() || x.words == r.words)
     })
+}
+
+/// The answer to a resolution (`at`) sent with `propose` about the record
+/// `id`, which was decided: it stays, or the one that replaced it is named.
+fn doubt_answer(all: &[Record], at: &str, id: &str) -> String {
+    let nothing = "sent with propose, nothing of this resolution is stored, also not what it names in replaces or settles";
+    match current_for(all, id) {
+        Some(c) if c.id == id => format!(
+            "{at}: {id} is on record as decided and stays so; {nothing}. If it does not hold, only the person says so (decision_confirm)"
+        ),
+        Some(c) => format!(
+            "{at}: a later statement replaced {id}, and {} counts now; {nothing}",
+            c.id
+        ),
+        None => format!("{at}: a later statement replaced {id}; {nothing}"),
+    }
 }
 
 /// What is said when the resolution `r` is the record `there` of another
@@ -1794,6 +1860,7 @@ pub fn note_session(
             strands: Vec::new(),
         });
     }
+    let there = person_there(by, t.last_time.as_deref(), now);
     // The range this note covers: after what earlier notes read, up to
     // the last typed message within the stamp.
     let after = if d.reread {
@@ -1847,6 +1914,7 @@ pub fn note_session(
     let completes = |r: &ResolutionDraft| {
         let words = crate::transcript::collapse(&r.quote);
         by == By::Full
+            && !r.propose
             && !r.settles.is_empty()
             && all.iter().any(|x| {
                 x.session == d.session
@@ -1909,11 +1977,13 @@ pub fn note_session(
             let own = format!("{PROJECT_AREA_PREFIX}{slug}");
             let sighted = d.resolutions.iter().any(|r| {
                 r.area.trim() == own
+                    && !r.propose
                     && (r.position > after
                         || (by == By::Full && in_the_way(r.position, None).is_none()))
                     && statement_holds(
                         t.message(r.position).filter(|m| m.end <= bound),
                         client,
+                        there,
                         r.position,
                         &r.quote,
                     )
@@ -1931,6 +2001,7 @@ pub fn note_session(
             set.checked.quote = Some(statement_holds(
                 t.message(pos).filter(|m| m.end <= bound),
                 client,
+                there,
                 pos,
                 q,
             ));
@@ -2057,6 +2128,9 @@ pub fn note_session(
         let at = format!("resolution {} ({})", i + 1, r.topic);
         problems.extend(area_problem(&r.area).map(|e| format!("{at}: {e}")));
         let mut reasons: Vec<String> = Vec::new();
+        if r.propose {
+            reasons.push(NOT_SURE.into());
+        }
         if older {
             reasons.push(
                 "read from a transcript of the older format, where typed messages are guessed"
@@ -2111,7 +2185,7 @@ pub fn note_session(
                 r.position,
                 t.messages.len()
             )),
-            Some(m) => match quote_problem(m, client, &r.quote, &mut reasons) {
+            Some(m) => match quote_problem(m, client, there, &r.quote, &mut reasons) {
                 Ok(c) if later.is_none_or(|x| x.is_some()) => context = c,
                 Ok(_) => {}
                 Err(e) => problems.push(format!("{at}: {e}")),
@@ -2187,6 +2261,10 @@ pub fn note_session(
     // both kept; the same words again keep their id; a confirmed record
     // stays while its message holds its words.
     let mut name_on: Vec<(String, String)> = Vec::new();
+    // Resolutions sent with `propose` about what is on record as decided, by
+    // this chat or one it is a copy of, and that record: they change nothing,
+    // on that record or another.
+    let mut moot: BTreeMap<String, String> = BTreeMap::new();
     // A chat read whole now that was read from a boundary before (the person
     // named its root since): as it was read then.
     let since_then = match (
@@ -2200,7 +2278,7 @@ pub fn note_session(
         }
         _ => None,
     };
-    for r in &mut records {
+    for (r, sent) in records.iter_mut().zip(&resolutions) {
         let at = format!("resolution for message {} ({})", r.position, r.topic);
         let msg = t.message(r.position).filter(|m| m.end <= bound);
         let read = MessageRead {
@@ -2211,7 +2289,14 @@ pub fn note_session(
                 .and_then(|x| x.message(r.position))
                 .map(|m| m.asked.clone()),
         };
-        match version_of(&all, r, &read) {
+        let names = version_of(&all, r, &read);
+        let known = all.iter().position(|x| x.id == r.id);
+        let known = known.or_else(|| same_elsewhere(&all, r)).map(|i| &all[i]);
+        match names {
+            Ok(_) if sent.propose && known.is_some_and(Record::counts) => {
+                r.replaces = None;
+                moot.extend(known.map(|x| (r.id.clone(), x.id.clone())));
+            }
             Ok(Some(x)) => name_on.push((r.id.clone(), x)),
             Ok(None) => {}
             Err(e) => problems.push(format!("{at}: {e}")),
@@ -2242,16 +2327,13 @@ pub fn note_session(
             Err(e) => problems.push(format!("{at}: {e}")),
         }
         if let Some(q) = l.quote.as_ref().filter(|_| m.is_some()) {
-            problems.extend(statement_holds(m, client, pos, q).err().map(|e| {
+            problems.extend(statement_holds(m, client, there, pos, q).err().map(|e| {
                 if l.ended == Some(true) {
                     format!("{at}: only the person's plain statement ends a strand: {e}. If it is in doubt, leave ended out and ask them whether it is done")
                 } else {
                     format!("{at}: a day binds only by the person's plain statement: {e}. Without one it is a target: leave due_is and quote out")
                 }
             }));
-            if let Some(w) = crate::strand::part_word(q).filter(|_| l.ended == Some(true)) {
-                problems.push(format!("{at}: \"{w}\" in the quote may say that it is not over, or not sure: leave ended out and ask them whether it is done"));
-            }
         }
     }
     // A day a filed paper states: found among its deadlines.
@@ -2368,7 +2450,12 @@ pub fn note_session(
     // which notes the second session.
     let mut new_ids = BTreeSet::new();
     let mut not_added = Vec::new();
+    let mut doubted = Vec::new();
     for r in records {
+        if let Some(id) = moot.get(&r.id) {
+            doubted.push((format!("{} (message {})", r.topic, r.position), id));
+            continue;
+        }
         if let Some(old) = all.iter_mut().find(|x| x.id == r.id)
             && by == By::Full
             && !r.settles().is_empty()
@@ -2442,7 +2529,9 @@ pub fn note_session(
     } else {
         Vec::new()
     };
-    for r in all.iter_mut().filter(|r| r.state != RecordState::Rejected) {
+    let open =
+        |r: &&mut Record| r.state != RecordState::Rejected && !moot.values().any(|m| *m == r.id);
+    for r in all.iter_mut().filter(open) {
         let own = r.session == d.session;
         if stated_now.contains(&r.id) {
             r.not_in_latest_note = false;
@@ -2502,6 +2591,9 @@ pub fn note_session(
         let was = was.into_iter().map(|r| (r.id.clone(), r)).collect();
         hold_unattended_replacements(&was, &mut all, &acting);
     }
+    // As it stands after this note, which may have replaced it.
+    let answers = doubted.iter().map(|(at, id)| doubt_answer(&all, at, id));
+    not_added.extend(answers);
     let mut cs = changes(&before, &all, &new_ids, by);
     hide_in_changes(&data, &mut cs, &all);
     let topics = topic_lines(&before, &all, &new_ids, &stated_now);

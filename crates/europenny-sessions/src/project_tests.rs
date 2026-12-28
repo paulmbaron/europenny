@@ -236,8 +236,18 @@ fn a_strand_lives_until_the_person_ends_it() {
         .unwrap();
     assert_eq!(
         out.strands[0],
+        "strand birch / export-spec ended: \"Sent it to Jo this morning.\" (if these words leave something open: the same line without quote, with ended = false)"
+    );
+    // The same note again: said, and not asked again.
+    let again = end(Some("Sent it to Jo this morning."));
+    let mut other = again.clone();
+    other["log"][0]["done"] = json!("Spec is in docs/export.txt.");
+    let out = w.send(other, NOW, By::Full).unwrap();
+    assert_eq!(
+        out.strands[0],
         "strand birch / export-spec ended: \"Sent it to Jo this morning.\""
     );
+    w.send(again, NOW, By::Full).unwrap();
     let t = w.card("birch");
     assert!(t.contains("  export-spec ended 2026-12-14 by \"Sent it to Jo this morning.\": Send the export spec. [due 2027-01-09, for Jo, waits for me]\n"), "{t}");
     let later = europenny_facts::parse_iso_date("2026-12-29");
@@ -430,7 +440,7 @@ fn a_strand_line_is_checked() {
             vec![l(
                 json!({"strand": "go-live", "open": "y", "quote": "Let us begin."}),
             )],
-            "quote goes with ended, or with due_is",
+            "quote goes with ended = true, or with due_is",
         ),
         (
             vec![
@@ -898,8 +908,8 @@ fn a_line_on_words_taken_back_does_not_count() {
 }
 
 /// What does not end a strand: a word with nothing before it, a sentence
-/// the person is not sure of, one out of a long text that may
-/// be a paste; also in an earlier part of the chat.
+/// before a question of three words, one out of a long text that may be a
+/// paste; also in an earlier part of the chat.
 #[test]
 fn a_doubtful_end_is_asked_about() {
     let w = World::new(&["birch"]);
@@ -930,7 +940,7 @@ fn a_doubtful_end_is_asked_about() {
     for (pos, quote, why) in [
         (1, "Done.", "a short answer"),
         (2, "ok", "a short answer"),
-        (3, "It went out I think.", "\"i think\" in the quote"),
+        (3, "It went out I think.", QUESTION_FOLLOWS),
         (
             4,
             "The spec went out last week.",
@@ -1609,57 +1619,103 @@ fn an_end_and_new_work_in_one_message() {
     );
 }
 
-/// Words that say it is not over end nothing; plain ends that hold "today",
-/// "not" or "nicht" do.
+/// Whether words end a piece of work is the session's to judge: no word in
+/// them decides. The answer asks back, and the end is taken back on the
+/// same message, whole.
 #[test]
-fn words_of_a_part_end_nothing() {
+fn the_session_judges_whether_words_end_a_strand() {
     let w = World::new(&["birch"]);
-    let part = [
-        "Done with that for today.",
-        "I still have not received the accounts.",
-        "That is not done yet.",
-        "It is partly done.",
-        "I almost finished the slides.",
-        "F\u{fc}r heute reicht es damit.",
-        "Das ist noch nicht fertig.",
-        "Fast fertig, es fehlt die Unterschrift.",
-        "Das ist teilweise erledigt.",
-        "It went out, I think.",
-        "I guess the report is out.",
-        "I believe it was sent.",
-        "Maybe it is done.",
-        "It is probably done.",
-        "Perhaps it was sent.",
-        "Ich glaube, das ist raus.",
-        "Das ist raus, denke ich.",
-        "Das ist vielleicht erledigt.",
-        "Das ist wahrscheinlich raus.",
-        "Vermutlich ist das erledigt.",
-    ];
-    let whole = [
+    let agreed = "Jo and I agreed on the ninth of January.";
+    for (i, s) in [
+        "We shipped the fast path this morning.",
+        "The still image export is finished.",
         "The report went out today.",
         "We are not doing the webinar any more.",
+        "I believe in short lists, and this one is done.",
+        "Das fast leere Lager ist verkauft.",
+        "Der noch offene Betrag ist bezahlt, die Sache ist erledigt.",
         "Habe ich heute abgeschickt.",
         "Das machen wir nicht mehr.",
-    ];
-    for (i, s) in part.iter().chain(&whole).enumerate() {
-        let id = format!("s-{i}");
-        w.chat(
-            &id,
-            &[
-                ("The matter is open.", "2026-12-01T09:00:00Z"),
-                (s, "2026-12-02T09:00:00Z"),
-            ],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (id, name) = (format!("s-{i}"), format!("matter-{i}"));
+        let said = [
+            (agreed, "2026-12-01T09:00:00Z"),
+            (s, "2026-12-02T09:00:00Z"),
+        ];
+        w.chat(&id, &said);
+        let open = json!({"open": "Do it.", "to": "Jo", "due": "2027-01-09", "due_is": "agreed", "quote": agreed});
+        let end = a_line(&name, 2, json!({"ended": true, "quote": s}));
+        by_night(&w, &id, end.clone()).unwrap_err();
+        let out = w
+            .note(&id, json!({"log": [a_line(&name, 1, open), end]}))
+            .unwrap();
+        assert_eq!(
+            out.strands[0],
+            format!(
+                "strand birch / {name} ended: \"{s}\" (if these words leave something open: the same line without quote, with ended = false)"
+            )
         );
-        let name = format!("matter-{i}");
-        let r = w.note(&id, json!({"log": [a_line(&name, 1, json!({"open": "Do it."})), a_line(&name, 2, json!({"ended": true, "quote": s}))]}));
-        match i < part.len() {
-            true => assert!(
-                r.as_ref()
-                    .is_err_and(|e| e.to_string().contains("ask them")),
-                "{s}: {r:?}"
-            ),
-            false => assert!(r.is_ok(), "{s}: {r:?}"),
+        assert!(!strand_of(&w, &name).is_live());
+        // The words did not mean that.
+        let back = a_line(&name, 2, json!({"ended": false}));
+        by_night(&w, &id, back.clone()).unwrap_err();
+        let out = w.note(&id, json!({"log": [back]})).unwrap();
+        assert!(
+            out.strands[0].contains(&format!("(open again; it had ended: \"{s}\")")),
+            "{out:?}"
+        );
+        let now = strand_of(&w, &name);
+        assert_eq!(
+            (now.open.as_deref(), now.due.as_deref(), now.to.as_deref()),
+            (Some("Do it."), Some("2027-01-09"), Some("Jo"))
+        );
+        assert!(now.is_live() && now.due_is == DueIs::Agreed);
+    }
+    // With the quote it is refused, and the refusal says why.
+    let line = a_line("matter-0", 2, json!({"ended": false, "quote": "x"}));
+    let e = w.note("s-0", json!({"log": [line]})).unwrap_err();
+    assert!(
+        e.to_string().contains("quote goes with ended = true"),
+        "{e}"
+    );
+    // They did after all.
+    let quote = "We shipped the fast path this morning.";
+    let line = a_line("matter-0", 2, json!({"ended": true, "quote": quote}));
+    w.note("s-0", json!({"log": [line]})).unwrap();
+    assert!(!strand_of(&w, "matter-0").is_live());
+}
+
+/// In a live chat a short question after the words holds up no
+/// end and no day; of a chat read later it does.
+#[test]
+fn a_short_question_after_an_end_counts_only_later() {
+    let sent = "The export spec went out to Jo today.";
+    let agreed = "Jo and I agreed on the ninth of January.";
+    for (at, live) in [
+        ("2026-12-20T17:55:00Z", true),
+        ("2026-12-20T17:54:59Z", false),
+    ] {
+        let w = World::new(&["birch"]);
+        let said = [format!("{agreed} oder?"), format!("{sent} right?")];
+        w.chat("s-1", &[(&said[0], "2026-12-20T17:00:00Z"), (&said[1], at)]);
+        let day = a_line(
+            "export-spec",
+            1,
+            json!({"open": "Send it.", "due": "2027-01-09", "due_is": "agreed", "quote": agreed}),
+        );
+        let end = a_line("export-spec", 2, json!({"ended": true, "quote": sent}));
+        for line in [day, end] {
+            let r = w.note("s-1", json!({"log": [line]}));
+            match live {
+                true => drop(r.unwrap()),
+                false => {
+                    let e = r.unwrap_err().to_string();
+                    assert!(e.contains(QUESTION_FOLLOWS), "{e}");
+                }
+            }
         }
     }
 }

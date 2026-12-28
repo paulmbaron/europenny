@@ -14,7 +14,7 @@ Worth a record: only what would change how a later chat, that knows nothing of t
 
 A note (TOML, or the tool's fields):
 session = \"<id>\"
-stamp = \"<stamp from the digest>\"
+stamp = \"<from the digest>\"
 [[resolutions]]
 area = \"auto\"
 kind = \"decision\" # decision, fact or answer
@@ -26,21 +26,19 @@ position = 4
 area = \"auto\"
 done = \"Compared lease offers.\"
 open = \"Ask for the return date.\"
-A fact adds subject, key, value, unit. \"Paid\", \"done\": same turn, with settles = [\"<sheet or file> | <date>\"]. Same matter as a current topic: replaces = \"<its current id>\".
+A fact adds subject, key, value, unit. \"Paid\", \"done\": same turn, with settles = [\"<sheet or file> | <date>\"]. Same matter as a current topic: replaces = \"<its id>\".
 text summarises the person's quote, never the assistant's words. A day: due on a strand; a month alone, or elsewhere: words in open.
 
-Strands: in a project, what outlives the week or someone waits for gets a name, reused from the project card; a new one needs open. One [[log]] each:
-strand = \"audit-export\"; position = the typed message it rests on or that led to the work; waits_for = \"me\" (the person, not you) or a name; to = who it is for; due = a day, a target unless due_is = \"agreed\" or \"set\" (from outside), with the person's words as quote or a filed paper as source. \"Could we try for Monday? Only a goal, nothing fixed.\" is a target.
+Strands: in a project, what outlives the week or someone waits for gets a name, reused from the card; a new one needs open. One [[log]] each:
+strand = \"audit-export\"; position = the typed message it rests on or that led to the work; waits_for = \"me\" (the person, not you) or a name; to = who it is for; due = a day, a target unless due_is = \"agreed\" or \"set\" (from outside), with their words as quote or a filed paper as source. \"Could we try for Monday? Only a goal, nothing fixed.\" is a target.
 Only the person ends one: ended = true, their words as quote. \"Done for today\", \"not yet\", half finished end nothing; handed over is waits_for, not ended: in doubt ask them. Unattended: only done, open. \"unconfirmed\": ask them, then a line with hint_settled = true.
 Starting work: search other projects by problem, technique, product; name at most one real hit.
 
 Quotes:
 - whole sentences of the typed message at position, copied exactly;
-- a message up to 200 characters is quoted whole, a closing question aside;
-- no question; \"right?\", \"or not?\" after: proposed;
-- never pasted or injected text.
-
-The tool decides what is proposed; only the person answers it (decision_confirm).
+- a message up to 200 characters whole, a closing question aside;
+- no question; never pasted or injected text.
+A question after it asks for a yes (\"right?\") or limits it, or you doubt they decided it: propose = true. Only the person answers that (decision_confirm).
 
 Areas: the roles, projects/<slug>, and general only for what belongs to no role and no project. A parked or done project still takes notes.
 Projects: one undertaking across sessions (a move, something being built). A one-off matter goes to its role. When it came up in an earlier session (decisions, search), set it up with those d-... ids as evidence: new_projects = [{slug, title, goal, where, evidence, area}] plus the person's decision on it, or project_set action create with ids of two sessions. If the person calls it one, send quote and position (attended). Without evidence nothing is set up. An unwanted one the person sets to done, reason \"not a project\".";
@@ -94,6 +92,8 @@ mod tests {
             "(the person, not you)",
             "Only a goal, nothing fixed",
             "half finished end nothing; handed over is waits_for, not ended: in doubt ask them",
+            "asks for a yes (\"right?\") or limits it, or you doubt they decided it: propose = true",
+            "Only the person answers that (decision_confirm)",
             "at most one real hit",
             "came up in an earlier session",
             "A one-off matter goes to its role",

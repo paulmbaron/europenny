@@ -544,7 +544,11 @@ pub(crate) fn told(
                 && x.at.as_deref() == Some(now.last.as_str())
         });
         let state = match (&now.ended, was.and_then(|w| w.ended.as_ref())) {
-            (Some(q), _) => format!("{name} ended: \"{q}\""),
+            (Some(q), Some(w)) if q == w => format!("{name} ended: \"{q}\""),
+            // The words are not judged here, so the session is asked to.
+            (Some(q), _) => format!(
+                "{name} ended: \"{q}\" (if these words leave something open: the same line without quote, with ended = false)"
+            ),
             _ if !now.is_live() => format!(
                 "{name} closed: nothing is open in it, it rested on a night run's suggestion alone (if there is something to do: a line with open)"
             ),
@@ -726,7 +730,7 @@ pub(crate) fn line_problems(l: &crate::note::LogDraft) -> Vec<String> {
         p.push("due_is agreed or set needs quote, the person's words at position that say so, or source, the filed paper that states the day; without either it is a target: leave due_is out".into());
     }
     if l.quote.is_some() && !ends && !firm {
-        p.push("quote goes with ended, or with due_is agreed or set".into());
+        p.push("quote goes with ended = true, or with due_is agreed or set".into());
     }
     if l.source.is_some() && !firm {
         p.push("source goes with due_is agreed or set".into());
@@ -812,48 +816,6 @@ pub(crate) fn opened_at<'a>(
 
 /// How to note a message that ends a piece of work and names the next.
 pub(crate) const END_AND_OPEN: &str = "when one message ends a piece of work and names the next, give one line without ended: open = the new work, due = \"\" and to = \"\" (or the new ones), so that the old day and person do not stand";
-
-/// The word in a quote that says that something is not over, or that the
-/// person is not sure of it, as it is written folded. Not "not" or "today": plain ends hold them as often. A
-/// pure decision.
-pub(crate) fn part_word(quote: &str) -> Option<&'static str> {
-    const WORDS: [&str; 13] = [
-        "yet",
-        "still",
-        "partly",
-        "almost",
-        "noch",
-        "fast",
-        "teilweise",
-        "maybe",
-        "probably",
-        "perhaps",
-        "vielleicht",
-        "wahrscheinlich",
-        "vermutlich",
-    ];
-    const PAIRS: [&str; 11] = [
-        "for today",
-        "fuer heute",
-        "i think",
-        "i guess",
-        "i believe",
-        "ich glaube",
-        "glaube ich",
-        "glaub ich",
-        "ich glaub",
-        "ich denke",
-        "denke ich",
-    ];
-    let folded = europenny_facts::matching::fold(quote);
-    let words: Vec<&str> = folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let text = format!(" {} ", words.join(" "));
-    let found = |w: &&str| text.contains(&format!(" {w} "));
-    WORDS.into_iter().chain(PAIRS).find(found)
-}
 
 /// What an unattended run may not give a strand: the fields to leave out. A
 /// pure decision.

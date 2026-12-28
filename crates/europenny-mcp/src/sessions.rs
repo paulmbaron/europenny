@@ -74,7 +74,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "session_note",
-            description: "Store what one read session holds; the Codex chat you are in is session \"current\" (session_digest first, in the same turn). Record only what would change how a later chat that knows nothing of this one advises or acts, not an instruction for the work at hand; a lasting fact about the person (height, allergy, what they own) also when said in passing, as kind fact with the word to search for in topic and text; when in doubt nothing: true, the normal result. Resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files; in a project one per strand of work, with whose turn it is), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added, and settles to a record by the same quote under its topic. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
+            description: "Store what one read session holds; the Codex chat you are in is session \"current\" (session_digest first, in the same turn). Record only what would change how a later chat that knows nothing of this one advises or acts, not an instruction for the work at hand; a lasting fact about the person (height, allergy, what they own) also when said in passing, as kind fact with the word to search for in topic and text; when in doubt nothing: true, the normal result. Resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files; in a project one per strand of work, with whose turn it is), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added, and settles to a record by the same quote under its topic. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals, and so does what you send with propose: whether the person decided it is yours to judge. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "maxLength": 100, "description": "The session read; in Codex \"current\" for this chat."},
@@ -113,7 +113,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "value": {"type": ["string", "integer", "boolean"], "description": "For a fact: the value; a decimal as text, for example \"512.40\"."},
                             "unit": {"type": "string", "maxLength": 20, "description": "For a fact: the unit, for example EUR."},
                             "replaces": {"type": "string", "maxLength": 20, "description": "The id of a record of the same area this one replaces whatever its topic (from current topics in the digest)."},
-                            "settles": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}, "description": "The open deadlines the quote says are paid, cancelled or done, each as \"<sheet id or indexed file> | <YYYY-MM-DD>\", with \" | <its words>\" when the paper has several on that date, and \" | subject: <subject>\" or \" | action: <action>\" where the words are the same; the sheet id or file alone only when it has one open deadline. One quote may settle several. Only what the person's words mean; an unknown or ambiguous one is refused with the open ones."}
+                            "settles": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}, "description": "The open deadlines the quote says are paid, cancelled or done, each as \"<sheet id or indexed file> | <YYYY-MM-DD>\", with \" | <its words>\" when the paper has several on that date, and \" | subject: <subject>\" or \" | action: <action>\" where the words are the same; the sheet id or file alone only when it has one open deadline. One quote may settle several. Only what the person's words mean; an unknown or ambiguous one is refused with the open ones."},
+                            "propose": {"type": "boolean", "description": "true when you are not sure that the person decided it: a question after it asks for a yes or limits it, they only think aloud, or you may misread it. It is kept and waits for their word."}
                         }
                     }},
                     "log": {"type": "array", "maxItems": 20, "items": {
@@ -1295,6 +1296,67 @@ mod tests {
         assert_eq!(size(Some(10)), "1 KB");
         assert_eq!(size(Some(3 * 1024 * 1024)), "3.0 MB");
         assert_eq!(size(None), "size unknown");
+    }
+
+    /// `propose` through the tool, with a person there and without: the
+    /// schema offers it, the record waits, and only the person's yes counts.
+    #[test]
+    fn a_doubted_decision_is_proposed_by_the_tool() {
+        let defs = definitions();
+        let note = defs.iter().find(|d| d.name == "session_note").unwrap();
+        let fields = &note.input_schema["properties"]["resolutions"]["items"];
+        assert_eq!(fields["properties"]["propose"]["type"], "boolean");
+        let required = fields["required"].as_array().unwrap();
+        assert!(!required.iter().any(|r| r == "propose"));
+        for profile in [ToolProfile::Full, ToolProfile::Unattended] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            std::fs::create_dir_all(data.join("wohnen/akten")).unwrap();
+            std::fs::create_dir_all(data.join("_europenny")).unwrap();
+            std::fs::create_dir_all(tmp.path().join("root/p")).unwrap();
+            let root = tmp.path().join("root").to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                data.join("_europenny/europenny.toml"),
+                format!("[sessions]\nroots = [\"{root}\"]\n"),
+            )
+            .unwrap();
+            let said = "We might keep the garden shed.";
+            std::fs::write(
+                tmp.path().join("root/p/s1.jsonl"),
+                typed(said, "2026-12-10T09:00:00Z"),
+            )
+            .unwrap();
+            europenny_sessions::sweep(&data, "2026-12-18T09:00:00.000Z", false).unwrap();
+            let mut s = Settings::new(&data);
+            s.db_path = tmp.path().join("missing.db");
+            s.profile = profile;
+            let digest = json!({"session": "s1", "format": "json"});
+            let d: Value = serde_json::from_str(&call(&s, "session_digest", digest).text).unwrap();
+            let args = |propose: Value| {
+                json!({"session": "s1", "stamp": d["stamp"], "resolutions": [
+                    {"area": "wohnen", "kind": "decision", "topic": "garden-shed",
+                     "text": "The person keeps the shed.", "quote": said, "position": 1,
+                     "propose": propose}]})
+            };
+            assert!(call(&s, "session_note", args(json!("perhaps"))).is_error);
+            let n = call(&s, "session_note", args(json!(true)));
+            assert!(
+                !n.is_error && n.text.contains("0 recorded") && n.text.contains("1 proposed"),
+                "{}",
+                n.text
+            );
+            let list = json!({"area": "wohnen", "format": "json"});
+            let l: Value = serde_json::from_str(&call(&s, "decisions", list.clone()).text).unwrap();
+            let text = l.to_string();
+            assert!(text.contains(europenny_sessions::NOT_SURE), "{text}");
+            let r = &europenny_sessions::read_records(&data).unwrap()[0];
+            s.profile = ToolProfile::Full;
+            let yes = json!({"id": r.id, "answer": "yes"});
+            let c = call(&s, "decision_confirm", yes);
+            assert!(!c.is_error, "{}", c.text);
+            let r = &europenny_sessions::read_records(&data).unwrap()[0];
+            assert_eq!(r.state, europenny_sessions::RecordState::Current);
+        }
     }
 
     /// search end to end: a decision whose chat was rewritten says so, after

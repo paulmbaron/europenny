@@ -280,6 +280,43 @@ fn a_session_is_read_noted_and_listed_from_the_command_line() {
     assert!(String::from_utf8_lossy(&out.stderr).contains("no record has the id"));
 }
 
+/// `propose = true` in the note's file: kept, and it waits for the person,
+/// whose yes makes it count.
+#[test]
+fn a_doubted_decision_waits_on_the_command_line() {
+    for env in [None, Some(("EUROPENNY_SESSION_RUN", "1"))] {
+        let w = world();
+        let d = w.data.to_str().unwrap();
+        run(&["session", "mark", "--data", d], &hook_input(&w), None);
+        let digest = ["session", "digest", "s-cli", "--data", d, "--json"];
+        let out = run(&digest, b"", env);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let stamp = v["stamp"].as_str().unwrap();
+        let draft = format!(
+            "session = \"s-cli\"\nstamp = \"{stamp}\"\n\n[[resolutions]]\narea = \"wohnen\"\nkind = \"decision\"\ntopic = \"parking-space\"\ntext = \"Keeps the space.\"\nquote = \"Wir behalten den Stellplatz.\"\nposition = 1\npropose = true\n"
+        );
+        let note = ["session", "note", "-", "--data", d];
+        let out = run(&note, draft.as_bytes(), env);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(
+            text.contains("0 recorded") && text.contains("1 proposed"),
+            "{text}"
+        );
+        let read = || std::fs::read_to_string(w.data.join("_europenny/decisions.md")).unwrap();
+        let file = read();
+        assert!(
+            file.contains("- state: \"proposed\"")
+                && file.contains("- proposal_reason: \"the session that noted it was not sure"),
+            "{file}"
+        );
+        let id = file.lines().find_map(|l| l.strip_prefix("## ")).unwrap();
+        let yes = ["decisions", "confirm", id, "--data", d, "--yes"];
+        assert_eq!(run(&yes, b"", None).status.code(), Some(0));
+        assert!(read().contains("- state: \"current\""), "{}", read());
+    }
+}
+
 /// Under the reading run's variable the command line is an unattended run:
 /// its notes are stored as such and it cannot answer for the person.
 #[test]

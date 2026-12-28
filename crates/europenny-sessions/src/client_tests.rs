@@ -629,6 +629,68 @@ fn a_decision_typed_in_codex_is_noted_with_its_quote() {
     assert_eq!(m.check_quote("Noted."), QuoteCheck::NotFound);
 }
 
+/// A chat is live while the client writes to it, also when the assistant
+/// has worked for hours without a word: then a short question after a
+/// statement is the session's to judge. Read back from the archive only the
+/// typed messages tell.
+#[test]
+fn a_codex_chat_at_work_is_live() {
+    use crate::transcript::codex_tests::row;
+    let quote = "We sell the boat in May.";
+    let at = "2026-12-20T11:57:00.000Z";
+    let done = |item: serde_json::Value| {
+        let p =
+            json!({"type": "item_completed", "thread_id": THREAD, "turn_id": "t", "item": item});
+        row(at, "event_msg", p)
+    };
+    let call = json!({"type": "function_call", "name": "shell", "arguments": "{}", "call_id": "c"});
+    let work = [
+        row(at, "response_item", call),
+        done(json!({"type": "CommandExecution", "command": ["ls"], "cwd": "/w/boat"})),
+        done(json!({"type": "McpToolCall", "server": "s", "tool": "t"})),
+        row(
+            at,
+            "event_msg",
+            json!({"type": "patch_apply_end", "success": true, "changes": {}}),
+        ),
+        row(
+            at,
+            "event_msg",
+            json!({"type": "mcp_tool_call_end", "invocation": {"server": "s", "tool": "t"}}),
+        ),
+    ];
+    let mut cases: Vec<(Option<&String>, &str, RecordState)> = work
+        .iter()
+        .map(|l| (Some(l), "2026-12-20T10:00:00.000Z", RecordState::Current))
+        .collect();
+    cases.push((None, "2026-12-20T10:00:00.000Z", RecordState::Proposed));
+    cases.push((None, "2026-12-20T11:56:00.000Z", RecordState::Current));
+    for gone in [false, true] {
+        for (line, typed, state) in &cases {
+            let w = World::found();
+            std::fs::create_dir_all(w.data.join("auto")).unwrap();
+            let mut lines = vec![
+                head("2026-12-20T09:30:00.000Z", THREAD, json!({})),
+                user(typed, THREAD, &format!("{quote} right?")),
+            ];
+            lines.extend(line.cloned());
+            let p = w.put(THREAD, &lines);
+            w.sweep(LATER);
+            if gone {
+                std::fs::remove_file(p).unwrap();
+            }
+            let stamp = w.digest(THREAD).unwrap().stamp;
+            w.note(&stamp, 1, quote, false).unwrap();
+            let want = match line {
+                Some(_) if gone => RecordState::Proposed,
+                _ => *state,
+            };
+            let r = &read_records(&w.data).unwrap()[0];
+            assert_eq!(r.state, want, "{gone} {typed} {line:?}");
+        }
+    }
+}
+
 const CAR: &str = "I decided to sell my car.";
 
 /// The client's line that `n` turns were taken back.

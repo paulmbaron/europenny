@@ -449,7 +449,7 @@ impl TypedMessage {
                 return QuoteCheck::Sentences {
                     before: String::new(),
                     after: shown_questions(questions),
-                    asks: hold_back(questions),
+                    short: questions.iter().any(|q| short_question(q)),
                 };
             }
             // Only what the check above takes is named to be quoted.
@@ -550,13 +550,13 @@ pub enum QuoteCheck {
     Whole,
     /// The quote is whole sentences of a longer message; the sentence
     /// directly before and after it in the message (empty when none; of
-    /// questions after it all, or the one that holds it back), and
-    /// whether one of the questions directly after it asks for a yes to it
-    /// or takes it back: then the record waits for the person's word.
+    /// questions after it all, see [`shown_questions`]), and whether one of the
+    /// questions directly after it is at most [`SHORT_QUESTION_WORDS`] words
+    /// long.
     Sentences {
         before: String,
         after: String,
-        asks: bool,
+        short: bool,
     },
     /// Not in the person's own words of the message.
     NotFound,
@@ -586,34 +586,47 @@ fn is_question(q: &str) -> bool {
         .ends_with(['?', '\u{ff1f}'])
 }
 
-/// True when one of the questions directly after a statement asks for a yes
-/// to it or takes it back ([`crate::closing::asks_for_a_nod`]).
-fn hold_back(questions: &[String]) -> bool {
-    questions.iter().any(|q| crate::closing::asks_for_a_nod(q))
+/// A question of at most this many words has no matter of its own: it can
+/// only be about the statement before it ("right?", "oder?", "is that
+/// fine?"). Counted, not understood, so no language is known here; one
+/// written without spaces has one word to a question, so every question of
+/// it counts as short, and the statement before it waits.
+pub const SHORT_QUESTION_WORDS: usize = 3;
+
+/// True when `q` is that short. A pure decision on the text.
+fn short_question(q: &str) -> bool {
+    q.split_whitespace().filter(|w| !symbol_only(w)).count() <= SHORT_QUESTION_WORDS
 }
 
-/// The questions after a statement as they are stored with it: all of them,
-/// or the one that holds it back when that lies past [`CONTEXT_CHARS`]; of
-/// one that is longer itself, its beginning and its end.
-fn shown_questions(questions: &[String]) -> String {
-    let mut end = 0;
-    for q in questions {
-        let n = q.chars().count();
-        end += n + usize::from(end > 0);
-        if !crate::closing::asks_for_a_nod(q) {
-            continue;
-        }
-        if n > CONTEXT_CHARS {
-            let half = CONTEXT_CHARS / 2;
-            let head: String = q.chars().take(half).collect();
-            return format!("{head}{}", tail_chars(q, half));
-        }
-        if end > CONTEXT_CHARS {
-            return q.clone();
-        }
-        break;
+/// What follows a quote as it is stored with it: of a text longer than
+/// [`CONTEXT_CHARS`] the beginning and the end, `...` for the gap. What a
+/// question asks may only show at its end ("..., right?").
+fn both_ends(s: &str) -> String {
+    if s.chars().count() <= CONTEXT_CHARS {
+        return s.to_string();
     }
-    head_chars(&questions.join(" "), CONTEXT_CHARS)
+    let head: String = s.chars().take(CONTEXT_CHARS / 2).collect();
+    format!("{head}{}", tail_chars(s, CONTEXT_CHARS / 2))
+}
+
+/// The questions after a statement as they are stored with it
+/// ([`both_ends`]), or the first short one ([`short_question`]) when it would
+/// fall into the gap.
+fn shown_questions(questions: &[String]) -> String {
+    let all = questions.join(" ");
+    let (n, half) = (all.chars().count(), CONTEXT_CHARS / 2);
+    let mut start = 0;
+    for q in questions {
+        let end = start + q.chars().count();
+        if short_question(q) {
+            if n > CONTEXT_CHARS && end > half && start < n - half {
+                return both_ends(q);
+            }
+            break;
+        }
+        start = end + 1;
+    }
+    both_ends(&all)
 }
 
 /// `q` as whole sentences of the own segments `all`, or as the statement
@@ -649,10 +662,10 @@ fn standing(
             return Some(QuoteCheck::Sentences {
                 before: tail_chars(&before, CONTEXT_CHARS),
                 after: match questions.is_empty() {
-                    true => head_chars(&after, CONTEXT_CHARS),
+                    true => both_ends(&after),
                     false => shown_questions(&questions),
                 },
-                asks: hold_back(&questions),
+                short: questions.iter().any(|q| short_question(q)),
             });
         }
     }
@@ -668,7 +681,7 @@ fn standing(
     Some(QuoteCheck::Sentences {
         before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
         after: shown_questions(questions),
-        asks: hold_back(questions),
+        short: questions.iter().any(|q| short_question(q)),
     })
 }
 
@@ -1229,7 +1242,9 @@ pub struct Transcript {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
-    /// The earliest and latest time of a user or assistant line.
+    /// The earliest and latest time of a user or assistant line, what the
+    /// assistant did without a word included; read back from the archive, of
+    /// a typed message.
     pub first_time: Option<String>,
     pub last_time: Option<String>,
     pub stats: ReadStats,
@@ -1864,15 +1879,6 @@ fn tail_chars(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("...{}", s.chars().skip(n - max).collect::<String>())
-    }
-}
-
-/// The first `max` characters of `s`, with `...` after when cut.
-fn head_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", s.chars().take(max).collect::<String>())
     }
 }
 
@@ -3478,7 +3484,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Das Wetter war heute lang und grau, und wir haben viel ueber alles Moegliche geredet, ueber Arbeit, Familie und den Garten hinter dem Haus.".into(),
                 after: "Das bleibt so!".into(),
-                asks: false
+                short: false
             }
         );
         assert!(matches!(
@@ -3491,7 +3497,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Das bleibt so!".into(),
                 after: "2) Zweitens nichts".into(),
-                asks: false
+                short: false
             }
         );
         assert!(matches!(
@@ -3626,7 +3632,6 @@ pub(crate) mod tests {
             "Wir k\u{fc}ndigen den Mietvertrag zum Mai. :-("
         ));
         assert_eq!(ABBREVIATIONS.len(), 13);
-        assert_eq!(head_chars("abc", 2), "ab...");
         assert_eq!(tail_chars("abc", CONTEXT_CHARS), "abc");
     }
 
@@ -3654,7 +3659,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: String::new(),
                 after: "would you agree on the granularity?".into(),
-                asks: true
+                short: false
             }
         );
         assert_eq!(
@@ -3680,17 +3685,16 @@ pub(crate) mod tests {
                 "wann ist es live?",
             ),
             (
-                "We cancel. no, we keep it - what does it cost? And when?",
+                "We cancel. no, we keep it - what does it cost? And when is it due?",
                 "We cancel. no, we keep it",
-                "what does it cost? And when?",
+                "what does it cost? And when is it due?",
             ),
         ] {
             let after = question.to_string();
-            // Each question is a matter of its own.
             let asked = QuoteCheck::Sentences {
                 before: String::new(),
                 after,
-                asks: false,
+                short: false,
             };
             assert_eq!(msg(text).check_quote(statement), asked);
             assert_eq!(msg(text).check_quote(text), QuoteCheck::Question);
@@ -3716,7 +3720,7 @@ pub(crate) mod tests {
         let real = msg("yes to all - what makes it live from the codex pr?");
         assert!(matches!(
             real.check_quote("yes to all"),
-            QuoteCheck::Sentences { asks: false, .. }
+            QuoteCheck::Sentences { short: false, .. }
         ));
         for text in [
             "yes, but only if the rent stays, ok?",
@@ -3734,8 +3738,8 @@ pub(crate) mod tests {
                 );
             }
         }
-        // A question in a sentence of its own: the statement waits only when
-        // the question limits it.
+        // A question in a sentence of its own: only its length is told, not
+        // whether it limits the statement.
         for (text, q, held) in [
             (
                 "Yes, cancel the contract. Do you know if I need to sign?",
@@ -3747,12 +3751,14 @@ pub(crate) mod tests {
                 "Ja, passt.",
                 false,
             ),
-            ("Ja, passt. Aber was wenn es regnet?", "Ja, passt.", true),
-            ("yes - what does it cost? And if it rains?", "yes", true),
+            ("Ja, passt. Aber was wenn es regnet?", "Ja, passt.", false),
+            ("Ja, passt. Und bei Regen?", "Ja, passt.", true),
+            ("yes - what does it cost? And if it rains?", "yes", false),
+            ("yes - what does it cost? And in May?", "yes", true),
         ] {
             let c = msg(text).check_quote(q);
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                matches!(c, QuoteCheck::Sentences { short, .. } if short == held),
                 "{c:?}"
             );
         }
@@ -3771,7 +3777,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Morgen mehr.".into(),
                 after: "what does the insurance cost?".into(),
-                asks: false
+                short: false
             }
         );
         for part in ["keep the car for a year", "We keep the car for a"] {
@@ -3850,66 +3856,116 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: String::new(),
                 after: "oder doch nicht?".into(),
-                asks: true
+                short: true
             }
         );
         assert!(matches!(
             long.check_quote("den stellplatz behalten wir."),
-            QuoteCheck::Sentences { asks: false, .. }
+            QuoteCheck::Sentences { short: false, .. }
         ));
     }
 
-    /// A statement is held back by a question directly after it that asks
-    /// for a yes or takes it back, in a short message and in a long one, also
-    /// when it is not the first question; never by another question.
+    /// Of what follows a quote the beginning and the end are kept, with `...`
+    /// for the gap: a question of 300 characters that ends in "right?" shows
+    /// it, two that are too long together show the end of the second, and a
+    /// short one between them is kept alone.
     #[test]
-    fn a_question_after_a_statement_holds_it_back_only_when_about_it() {
+    fn what_follows_a_quote_keeps_its_end() {
+        let quote = "We sell the red chair in May.";
+        let after = |next: &str| {
+            let m = msg(&format!(
+                "{}{quote} {next}",
+                "It rained all day. ".repeat(12)
+            ));
+            match m.check_quote(quote) {
+                QuoteCheck::Sentences { after, short, .. } => (after, short),
+                c => panic!("{c:?}"),
+            }
+        };
+        let ends = |s: &str| {
+            let (n, half) = (s.chars().count(), CONTEXT_CHARS / 2);
+            let head: String = s.chars().take(half).collect();
+            let tail: String = s.chars().skip(n - half).collect();
+            format!("{head}...{tail}")
+        };
+        let long = format!(
+            "does the shop{} have a stand for it, right?",
+            " on the corner".repeat(18)
+        );
+        assert_eq!(after(&long), (ends(&long), false));
+        assert!(after(&long).0.ends_with("have a stand for it, right?"));
+        // As long as may be, and one more; characters, not bytes.
+        let fits = format!("kostet {}?", "\u{fc}".repeat(CONTEXT_CHARS - 8));
+        assert_eq!(after(&fits), (fits.clone(), true));
+        let over = format!("was kostet {} denn?", "\u{fc}".repeat(CONTEXT_CHARS - 16));
+        assert_eq!(over.chars().count(), CONTEXT_CHARS + 1);
+        assert_eq!(after(&over), (ends(&over), false));
+        // Several questions, and a sentence that is none.
+        let two = format!(
+            "what does the van{} cost? and who drives it home?",
+            " with a lift".repeat(18)
+        );
+        assert_eq!(after(&two), (ends(&two), false));
+        let none = format!("The blue one{} stays.", " with the arms".repeat(18));
+        assert_eq!(after(&none), (ends(&none), false));
+        // The short one that holds it back is always seen.
+        let much = "what does the van with the lift cost for a day in the second week of May when it rains?";
+        let gap = format!("{much} {much} oder nicht? {much} {much}");
+        assert_eq!(after(&gap), ("oder nicht?".to_string(), true));
+        let first = format!("oder nicht? {much} {much} {much}");
+        assert_eq!(after(&first), (ends(&first), true));
+        let last = format!("{much} {much} {much} oder nicht?");
+        assert_eq!(after(&last), (ends(&last), true));
+    }
+
+    /// Whether one of the questions directly after a statement has at most
+    /// three words, in a short message and in a long one, also when it is not
+    /// the first; what it means is not looked at.
+    #[test]
+    fn a_short_question_after_a_statement_is_told_apart() {
         let filler = "we talked about the balcony and the two old chairs for a long while. ";
         let statement = "sam likes basil, so do i.";
-        for (questions, held) in [
+        for (questions, short) in [
+            ("right?", true),
+            ("oder?", true),
+            ("is that fine?", true),
+            ("ist das ok?", true),
+            ("is that fine now?", false),
+            ("ist das so ok?", false),
+            // A symbol is no word, wherever it stands.
+            ("is that \u{1f33f} fine? \u{1f642}", true),
+            ("is that - fine?", true),
+            ("is that fine now? \u{1f642}", false),
             ("put some more in there?", false),
-            ("does it need sun? is there any dish that needs it?", false),
             ("was kostet ein topf davon?", false),
+            ("would you agree on that?", false),
+            ("does it need sun? is there any dish that needs it?", false),
             ("does it need sun? right?", true),
             ("does it need sun? how much water? or not?", true),
             ("wie viel wasser braucht es? oder doch nicht?", true),
-            ("would you agree?", true),
-            ("unless it rains?", true),
-            // What stands behind a sentence that is no question is not about
-            // it.
+            // What stands behind a sentence that is no question does not
+            // follow the statement.
             ("does it need sun? it is cloudy. right?", false),
         ] {
-            let short = format!("{statement} {questions}");
-            let long = format!("{}{short}", filler.repeat(3));
-            for text in [&short, &long] {
-                if text == &short && questions.contains("cloudy") {
+            let brief = format!("{statement} {questions}");
+            let long = format!("{}{brief}", filler.repeat(3));
+            for text in [&brief, &long] {
+                if text == &brief && questions.contains("cloudy") {
                     continue;
                 }
                 let c = msg(text).check_quote(statement);
                 assert!(
-                    matches!(&c, QuoteCheck::Sentences { asks, after, .. }
-                        if *asks == held && !after.is_empty()),
+                    matches!(&c, QuoteCheck::Sentences { short: s, after, .. }
+                        if *s == short && !after.is_empty()),
                     "{text}: {c:?}"
                 );
             }
         }
-        // The whole question decides, not what is stored of it.
-        let far = format!(
-            "{}{statement} does the shop{} have pots, right?",
-            filler.repeat(3),
-            " on the corner".repeat(20)
-        );
-        let c = msg(&far).check_quote(statement);
-        assert!(
-            matches!(&c, QuoteCheck::Sentences { asks: true, after, .. }
-                if after.starts_with("does the shop") && after.ends_with("have pots, right?")),
-            "{c:?}"
-        );
         // A blank line ends the statement of a short message too.
         for (next, held) in [("put some more in there?", false), ("or not?", true)] {
             let c = msg(&format!("sam likes basil\n\n{next}")).check_quote("sam likes basil");
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                matches!(c, QuoteCheck::Sentences { short, .. } if short == held),
                 "{next}: {c:?}"
             );
         }
@@ -3921,7 +3977,7 @@ pub(crate) mod tests {
             );
             let c = msg(&text).check_quote(statement);
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                matches!(c, QuoteCheck::Sentences { short, .. } if short == held),
                 "{next}: {c:?}"
             );
         }
@@ -3977,7 +4033,7 @@ pub(crate) mod tests {
                             .trim()
                             .into(),
                         after: question.into(),
-                        asks: false
+                        short: false
                     },
                     "{text}"
                 );
@@ -4001,25 +4057,24 @@ pub(crate) mod tests {
         assert!(!boundary("the rent is 950.", "can you add it?", 0));
     }
 
-    /// The question that holds a statement back is among what is stored
-    /// after it, also when it is not the first or lies past the cut.
+    /// The short question is among what is stored after a statement, also
+    /// when it is not the first, or stands at the end of much text or in the
+    /// middle of it.
     #[test]
-    fn the_question_that_holds_a_statement_back_is_shown() {
+    fn the_short_question_after_a_statement_is_shown() {
         let filler = "we talked about the balcony and the two old chairs for a long while. ";
         let far = format!("does it come{}?", " in a big box".repeat(16));
         for before in ["", &filler.repeat(3)] {
-            for (questions, shown) in [
-                (
-                    "how big is it? or not?".to_string(),
-                    "how big is it? or not?",
-                ),
-                (format!("{far} or not?"), "or not?"),
+            for questions in [
+                "how big is it? or not?".to_string(),
+                format!("{far} or not?"),
+                format!("{far} or not? {far}"),
             ] {
                 let quote = "sam takes the wide desk.";
                 let c = msg(&format!("{before}{quote} {questions}")).check_quote(quote);
                 // A short message is no longer short with so long a question.
                 assert!(
-                    matches!(&c, QuoteCheck::Sentences { after, asks: true, .. } if after == shown),
+                    matches!(&c, QuoteCheck::Sentences { after, short: true, .. } if after.contains("or not?")),
                     "{c:?}"
                 );
             }

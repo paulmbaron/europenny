@@ -1420,97 +1420,736 @@ fn a_long_typed_message_yields_a_proposal() {
     );
 }
 
-/// A statement is proposed when a question after it asks for agreement or
-/// takes it back, and recorded when the question is a matter of its own: in
-/// a short message and a long one, English and German, attended or not.
-#[test]
-fn a_statement_waits_only_for_a_question_about_it() {
-    let filler =
-        "Wir haben lange ueber die Aufteilung der Arbeit geredet, ueber Umfang und Reihenfolge. "
-            .repeat(3);
-    // Topic, the statement, what follows it, whether it waits.
-    let cases = [
-        (
-            "basil",
-            "sam likes basil, so do i.",
-            "put some more in there?",
-            false,
-        ),
-        (
-            "dock",
-            "We take the wide dock.",
-            "does it fit the desk? what does it cost?",
-            false,
-        ),
-        (
-            "umzug",
-            "Wir ziehen im Mai um.",
-            "was kostet der Transporter?",
-            false,
-        ),
-        ("nod", "We take the oak table.", "right?", true),
-        (
-            "second",
-            "We take the small lamp.",
-            "what does it cost? or not?",
-            true,
-        ),
-        (
-            "view",
-            "We paint the hall green.",
-            "what do you think about that?",
-            true,
-        ),
-        (
-            "turn",
-            "Wir nehmen den Stellplatz.",
-            "oder doch nicht?",
-            true,
-        ),
-        (
-            "urteil",
-            "Wir streichen die Decke.",
-            "ist das sinnvoll?",
-            true,
-        ),
-    ];
-    for by in [By::Full, By::Unattended] {
-        let w = World::new();
-        let mut lines = Vec::new();
-        let mut resolutions = Vec::new();
-        for (i, (topic, statement, next, _)) in cases.iter().enumerate() {
-            for (k, before) in ["", filler.as_str()].into_iter().enumerate() {
-                let text = format!("{before}{statement} {next}");
-                lines.push(typed(&text, &day(10, 2 * i as u32 + k as u32)));
-                lines.push(reply("Gut.", &day(10, 2 * i as u32 + k as u32), None));
-                resolutions.push(json!({"area": "wohnen", "kind": "decision",
-                    "topic": format!("{topic}-{k}"), "text": "Decided.",
-                    "quote": statement, "position": 2 * i + k + 1}));
-            }
-        }
-        let p = w.transcript("s-next", &lines);
-        w.mark("s-next", &p);
-        let out = w
-            .note_by(
-                json!({"session": "s-next", "stamp": w.stamp("s-next"), "resolutions": resolutions}),
-                by,
-            )
-            .unwrap();
-        for (topic, _, next, held) in cases {
-            for k in 0..2 {
-                let name = format!("{topic}-{k}");
-                let c = out.changes.iter().find(|c| c.topic == name).unwrap();
-                let (what, why) = match held {
-                    true => ("proposed", Some(QUESTION_FOLLOWS)),
-                    false => ("recorded", None),
-                };
-                assert_eq!((c.what.as_str(), c.reason.as_deref()), (what, why), "{c:?}");
-                // The question stays beside the quote.
-                let after = c.after.as_deref().unwrap();
-                assert_eq!(after, next);
-            }
+/// Three minutes before [`NOW`]: a chat with its last line then is live.
+const JUST_NOW: &str = "2026-12-18T09:57:00Z";
+
+/// Notes every statement of `said`, each typed days ago with what is given
+/// after it, out of the chat `id`, whose last line is from `last`: which of
+/// them wait, by their place in `said`, and why.
+fn waiting(
+    w: &World,
+    id: &str,
+    said: &[(&str, &str)],
+    last: &str,
+    by: By,
+    reader: Option<&str>,
+) -> Vec<(usize, String)> {
+    let mut lines = Vec::new();
+    for (i, (statement, next)) in said.iter().enumerate() {
+        let at = day(10, i as u32);
+        lines.push(typed(&format!("{statement} {next}"), &at));
+        lines.push(reply("Noted.", &at, None));
+    }
+    lines.push(reply("Anything else?", last, None));
+    let p = w.transcript(id, &lines);
+    w.mark(id, &p);
+    let resolutions: Vec<_> = (0..said.len())
+        .map(|i| {
+            json!({"area": "wohnen", "kind": "decision", "topic": format!("matter-{i}"),
+                "text": "Decided.", "quote": said[i].0, "position": i + 1})
+        })
+        .collect();
+    let mut d = json!({"session": id, "stamp": w.stamp(id), "resolutions": resolutions});
+    if let Some(r) = reader {
+        d["reader_session"] = json!(r);
+    }
+    let out = w.note_by(d, by).unwrap();
+    assert_eq!(out.changes.len(), said.len(), "{out:?}");
+    let mut held = Vec::new();
+    for (i, (_, next)) in said.iter().enumerate() {
+        let topic = format!("matter-{i}");
+        let c = out.changes.iter().find(|c| c.topic == topic).unwrap();
+        // What follows stays beside the quote either way.
+        assert_eq!(c.after.as_deref(), Some(*next));
+        match (c.what.as_str(), &c.reason) {
+            ("recorded", None) => {}
+            ("proposed", Some(why)) => held.push((i, why.clone())),
+            _ => panic!("{c:?}"),
         }
     }
+    held
+}
+
+/// In a live chat the session judges what a question after a
+/// statement means. Of a chat read later or by an unattended run a statement
+/// waits when a question of at most three words follows it; a longer
+/// question holds nothing back anywhere. Who else is named as the reader
+/// changes nothing.
+#[test]
+fn a_short_question_holds_back_only_what_is_read_later() {
+    let long = "Wir haben lange ueber den Umzug geredet, ueber Umfang und Reihenfolge. ".repeat(3);
+    let long = format!("{long}We paint the hall green.");
+    let said = [
+        ("We take the oak table.", "right?"),
+        ("Wir nehmen den Stellplatz.", "oder?"),
+        ("We take the small lamp.", "is that fine?"),
+        ("Wir streichen die Decke.", "ist das ok? \u{1f642}"),
+        ("We take the grey rug.", "what does it cost? or not?"),
+        // Four words and more.
+        ("We keep the old desk.", "is that fine now?"),
+        ("Wir behalten den Keller.", "ist das so ok?"),
+        ("Wir ziehen im Mai um.", "was kostet der Transporter?"),
+        ("x is one project. so is y.", "would you agree on that?"),
+        (&long, "what do you think about that?"),
+    ];
+    let long_quote = "We paint the hall green.";
+    let ours = |id: &str, last: &str, by: By, reader: Option<&str>| {
+        // The last one is a long message, quoted in part: on its own below.
+        let held = waiting(&World::new(), id, &said[..9], last, by, reader);
+        assert!(held.iter().all(|h| h.1 == QUESTION_FOLLOWS), "{held:?}");
+        held.into_iter().map(|h| h.0).collect::<Vec<_>>()
+    };
+    let none: [usize; 0] = [];
+    let short = [0, 1, 2, 3, 4];
+    assert_eq!(ours("s-live", JUST_NOW, By::Full, None), none);
+    // The last line five minutes ago, longer ago, or well ahead of the clock.
+    assert_eq!(ours("s-five", "2026-12-18T09:55:00Z", By::Full, None), none);
+    assert_eq!(
+        ours("s-more", "2026-12-18T09:54:59Z", By::Full, None),
+        short
+    );
+    assert_eq!(
+        ours("s-half", "2026-12-18T09:31:00Z", By::Full, None),
+        short
+    );
+    assert_eq!(
+        ours("s-ahead", "2026-12-18T12:00:00Z", By::Full, None),
+        short
+    );
+    assert_eq!(ours("s-later", &day(11, 9), By::Full, None), short);
+    // Running, and nobody there who knows it.
+    assert_eq!(ours("s-night", JUST_NOW, By::Unattended, None), short);
+    // `reader_session` only says which chat is never queued.
+    assert_eq!(ours("s-read", JUST_NOW, By::Full, Some("s-other")), none);
+    assert_eq!(
+        ours("s-past", &day(11, 9), By::Full, Some("s-other")),
+        short
+    );
+    // In a long message, where one sentence is quoted, the same.
+    for (next, last, held) in [
+        ("right?", JUST_NOW, false),
+        ("right?", "2026-12-11T09:00:00Z", true),
+        (said[9].1, "2026-12-11T09:00:00Z", false),
+    ] {
+        let w = World::new();
+        let p = w.transcript(
+            "s-long",
+            &[
+                typed(&format!("{long} {next}"), &day(10, 9)),
+                reply("Noted.", last, None),
+            ],
+        );
+        w.mark("s-long", &p);
+        w.decide("s-long", "hall", long_quote, 1).unwrap();
+        let r = &w.records()[0];
+        assert_eq!(r.state == RecordState::Proposed, held, "{next} {last}");
+        assert_eq!(r.after.as_deref(), Some(next));
+    }
+}
+
+/// A dozen statements as chats hold them, each before a question about
+/// something else, and one before a question of three words: that one alone
+/// waits, and only when the chat is read later. All words are invented.
+#[test]
+fn of_many_statements_before_a_question_one_waits() {
+    let said = [
+        (
+            "We go with the blue tiles.",
+            "how many boxes fit into the car?",
+        ),
+        (
+            "Der Zaun bleibt stehen.",
+            "was kostet eine neue Hecke im Fruehjahr?",
+        ),
+        (
+            "I sleep on the left side.",
+            "can you find a lamp for that wall?",
+        ),
+        (
+            "Ich esse keine Pilze.",
+            "welche Suppe passt dann zum Freitag?",
+        ),
+        (
+            "No meetings before ten.",
+            "when does the first train leave?",
+        ),
+        (
+            "Wir fahren mit dem Zug.",
+            "wie lange dauert das mit Umstieg?",
+        ),
+        ("The small shed goes.", "who takes old wood around here?"),
+        (
+            "Das Regal ist fast zwei Meter hoch.",
+            "passt es durch die Tuer?",
+        ),
+        (
+            "I still use the old printer.",
+            "is there any driver for it?",
+        ),
+        (
+            "Die Katze bleibt bei uns.",
+            "brauchen wir einen Transportkorb fuer sie?",
+        ),
+        (
+            "We skip the second coat of paint.",
+            "does the first one need sanding?",
+        ),
+        ("Der Vertrag laeuft auf mich.", "steht da eine Frist drin?"),
+        ("We book the late boat.", "does that work?"),
+    ];
+    let of = |id: &str, last: &str, by: By| {
+        let held = waiting(&World::new(), id, &said, last, by, None);
+        held.into_iter().map(|h| h.0).collect::<Vec<_>>()
+    };
+    let none: [usize; 0] = [];
+    assert_eq!(of("s-live", JUST_NOW, By::Full), none);
+    assert_eq!(of("s-later", &day(11, 9), By::Full), [12]);
+    assert_eq!(of("s-night", JUST_NOW, By::Unattended), [12]);
+}
+
+/// What the session is not sure of waits for the person in every profile,
+/// live or later, whatever follows it. Their yes makes it count, their no
+/// ends it; noting it again, with or without `propose`, answers nothing.
+#[test]
+fn what_the_session_doubts_waits_for_the_person() {
+    for (id, last, by) in [
+        ("s-live", JUST_NOW, By::Full),
+        ("s-later", "2026-12-11T09:00:00Z", By::Full),
+        ("s-night", "2026-12-11T09:00:00Z", By::Unattended),
+    ] {
+        let w = World::new();
+        let said = [
+            "Maybe we take the wide dock.",
+            "Vielleicht streichen wir den Flur.",
+            "We take the oak table.",
+        ];
+        let mut lines: Vec<String> = (8..)
+            .zip(said)
+            .map(|(h, s)| typed(s, &day(10, h)))
+            .collect();
+        lines.push(typed("We take the small round lamp. right?", &day(10, 11)));
+        lines.push(reply("Noted.", last, None));
+        let p = w.transcript(id, &lines);
+        w.mark(id, &p);
+        let note = |propose: bool, reread: bool| {
+            let mut all: Vec<_> = said
+                .iter()
+                .zip(["dock", "flur", "table"])
+                .enumerate()
+                .map(|(i, (s, topic))| {
+                    json!({"area": "wohnen", "kind": "decision", "topic": topic,
+                        "text": "Considers it.", "quote": s, "position": i + 1,
+                        "propose": propose && i < 2})
+                })
+                .collect();
+            all.push(
+                json!({"area": "wohnen", "kind": "decision", "topic": "lamp", "text": "Takes it.",
+                "quote": "We take the small round lamp.", "position": 4, "propose": propose}),
+            );
+            json!({"session": id, "stamp": w.stamp(id), "reread": reread, "resolutions": all})
+        };
+        let out = w.note_by(note(true, false), by).unwrap();
+        let of = |topic: &str| w.records().into_iter().find(|r| r.topic == topic).unwrap();
+        for topic in ["dock", "flur"] {
+            let r = of(topic);
+            assert_eq!(r.state, RecordState::Proposed);
+            assert_eq!(r.proposal_reason.as_deref(), Some(NOT_SURE));
+        }
+        assert_eq!(of("table").state, RecordState::Current);
+        // A short question adds its own reason where that counts.
+        let both = match id {
+            "s-live" => NOT_SURE.to_string(),
+            _ => format!("{NOT_SURE}; {QUESTION_FOLLOWS}"),
+        };
+        assert_eq!(of("lamp").proposal_reason, Some(both));
+        assert!(
+            out.render_text()
+                .contains("1 recorded, 0 superseded, 3 proposed")
+        );
+        // The same note, a re-read and one that is sure: nothing changes.
+        let was = w.records();
+        for (propose, reread) in [(true, false), (true, true), (false, true)] {
+            let d = note(propose, reread);
+            match (by, reread) {
+                // The part is noted already, and a night run never re-reads.
+                (_, false) => drop(w.note_by(d, by).unwrap_err()),
+                _ => {
+                    let out = w.note_by(d, By::Full).unwrap();
+                    assert!(
+                        out.changes.is_empty() && out.not_added.is_empty(),
+                        "{out:?}"
+                    );
+                }
+            }
+            assert_eq!(w.records(), was);
+        }
+        confirm(&w.data, &of("dock").id, true, NOW).unwrap();
+        confirm(&w.data, &of("flur").id, false, NOW).unwrap();
+        assert_eq!(of("dock").state, RecordState::Current);
+        assert_eq!(of("flur").state, RecordState::Rejected);
+        // What is on record does not go back to waiting, and that is said.
+        let mut d = note(true, true);
+        d["resolutions"][2]["propose"] = json!(true);
+        let out = w.note(d).unwrap();
+        assert!(out.changes.is_empty(), "{out:?}");
+        for (topic, n) in [("dock", 1), ("table", 1), ("lamp", 0)] {
+            let says = |l: &&String| {
+                l.starts_with(topic) && l.contains("is on record as decided and stays so")
+            };
+            assert_eq!(out.not_added.iter().filter(says).count(), n, "{out:?}");
+        }
+        assert_eq!(of("dock").state, RecordState::Current);
+        assert_eq!(of("table").state, RecordState::Current);
+    }
+}
+
+/// While it waits a statement closes no deadline, and it cannot add one to
+/// what is on record; the person's yes closes it.
+#[test]
+fn a_doubted_statement_settles_no_deadline() {
+    let w = World::new();
+    let sheet = "auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md";
+    let text = std::fs::read_to_string(w.data.join(sheet)).unwrap();
+    let due = "deadlines:\n  - {date: 2026-12-01, what: First rate due}\n---\nConfirmation.";
+    std::fs::write(w.data.join(sheet), text.replace("---\nConfirmation.", due)).unwrap();
+    let quote = "I think the first lease rate went out.";
+    let p = w.transcript("s-paid", &[typed(quote, JUST_NOW)]);
+    w.mark("s-paid", &p);
+    let note = |w: &World, propose: bool, settles: bool, reread: bool| {
+        let mut r = json!({"area": "auto", "kind": "decision", "topic": "first-rate",
+            "text": "The first rate is paid.", "quote": quote, "position": 1, "propose": propose});
+        if settles {
+            r["settles"] = json!(["2026-03-20-beispiel-leasing-bestaetigung"]);
+        }
+        w.note(json!({"session": "s-paid", "stamp": w.stamp("s-paid"), "reread": reread, "resolutions": [r]}))
+    };
+    let settled = || settled_deadlines(&w.data).unwrap().len();
+    note(&w, true, true, false).unwrap();
+    assert_eq!(settled(), 0);
+    let id = w.records()[0].id.clone();
+    confirm(&w.data, &id, true, NOW).unwrap();
+    assert_eq!(settled(), 1);
+    // On record without the deadline: a doubt does not close it.
+    let w = World::new();
+    std::fs::write(w.data.join(sheet), text.replace("---\nConfirmation.", due)).unwrap();
+    let p = w.transcript("s-paid", &[typed(quote, JUST_NOW)]);
+    w.mark("s-paid", &p);
+    note(&w, false, false, false).unwrap();
+    let e = note(&w, true, true, false).unwrap_err().to_string();
+    assert!(e.contains("was noted before"), "{e}");
+    let out = note(&w, true, true, true).unwrap();
+    assert!(out.not_added[0].contains("stays so"), "{out:?}");
+    assert!(settled_deadlines(&w.data).unwrap().is_empty());
+    note(&w, false, true, false).unwrap();
+    assert_eq!(settled_deadlines(&w.data).unwrap().len(), 1);
+    // A sure note names the deadline on a record that still waits: it closes
+    // nothing before the person's yes, and the answer says so.
+    let w = World::new();
+    std::fs::write(w.data.join(sheet), text.replace("---\nConfirmation.", due)).unwrap();
+    let p = w.transcript("s-paid", &[typed(quote, JUST_NOW)]);
+    w.mark("s-paid", &p);
+    note(&w, true, false, false).unwrap();
+    let out = note(&w, false, true, false).unwrap();
+    assert_eq!(out.changes.len(), 1, "{out:?}");
+    assert_eq!(out.changes[0].what, "completed");
+    let why = out.changes[0].reason.as_deref().unwrap();
+    assert!(
+        why.starts_with("would settle 2026-03-20-beispiel-leasing-bestaetigung | 2026-12-01")
+            && why.ends_with(
+                "; it waits for the person's yes, and until then the deadline stays open"
+            ),
+        "{why}"
+    );
+    assert!(settled_deadlines(&w.data).unwrap().is_empty());
+    confirm(&w.data, &w.records()[0].id, true, NOW).unwrap();
+    assert_eq!(settled_deadlines(&w.data).unwrap().len(), 1);
+}
+
+/// Evidence for a project shows that a matter came up in two sessions, not
+/// that it was decided: a doubted record of an earlier one counts like any
+/// other proposal. The note's own statement has to stand.
+#[test]
+fn a_doubted_statement_shows_that_a_project_came_up_before() {
+    let w = World::new();
+    let said = [
+        "Vielleicht bauen wir ein Gartenhaus.",
+        "The shed is made of wood.",
+    ];
+    for (id, s, at) in [("s-one", said[0], 16), ("s-two", said[1], 17)] {
+        let p = w.transcript(id, &[typed(s, &day(at, 9))]);
+        w.mark(id, &p);
+    }
+    let first = json!({"session": "s-one", "stamp": w.stamp("s-one"), "resolutions": [
+        {"area": "wohnen", "kind": "decision", "topic": "shed", "text": "Thinks of a shed.",
+            "quote": said[0], "position": 1, "propose": true}]});
+    w.note(first).unwrap();
+    let doubted = w.records()[0].id.clone();
+    let second = |propose: bool, reread: bool| {
+        json!({"session": "s-two", "stamp": w.stamp("s-two"), "reread": reread,
+            "new_projects": [{"slug": "shed", "title": "Shed", "goal": "Build it.", "area": "wohnen", "evidence": [doubted]}],
+            "resolutions": [{"area": "projects/shed", "kind": "decision", "topic": "wood", "text": "Wood.",
+                "quote": said[1], "position": 1, "propose": propose}]})
+    };
+    let out = w.note(second(true, false)).unwrap();
+    assert!(
+        out.not_created[0].contains("this session has no decision of the person on it"),
+        "{out:?}"
+    );
+    assert!(read_projects(&w.data).unwrap().is_empty());
+    let out = w.note(second(false, true)).unwrap();
+    assert_eq!(out.created_projects.len(), 1, "{out:?}");
+}
+
+/// A doubt about what is on record as decided changes nothing, on that
+/// record or another: not what it names in `replaces` or `settles`, and no
+/// mark.
+#[test]
+fn a_doubt_about_what_stands_changes_no_record() {
+    let w = World::new();
+    let said = [
+        "We paint the hall green.",
+        "The hall gets blue paint after all.",
+    ];
+    let lines = [typed(said[0], &day(10, 9)), typed(said[1], &day(10, 10))];
+    w.mark("s-hall", &w.transcript("s-hall", &lines));
+    let r = |i: usize, more: serde_json::Value| {
+        let mut r = json!({"area": "auto", "kind": "decision", "topic": (["paint", "colour"][i]),
+            "text": "Decided.", "quote": said[i], "position": i + 1});
+        r.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        r
+    };
+    let note = |resolutions: serde_json::Value, reread: bool| {
+        w.note(
+            json!({"session": "s-hall", "stamp": w.stamp("s-hall"), "reread": reread,
+            "resolutions": resolutions}),
+        )
+        .unwrap()
+    };
+    note(json!([r(0, json!({})), r(1, json!({}))]), false);
+    let id = |topic: &str| {
+        let r = w.records().into_iter().find(|r| r.topic == topic);
+        r.unwrap().id
+    };
+    let sheet = "auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md";
+    let text = std::fs::read_to_string(w.data.join(sheet)).unwrap();
+    let due = "deadlines:\n  - {date: 2026-12-01, what: First rate due}\n---\nConfirmation.";
+    std::fs::write(w.data.join(sheet), text.replace("---\nConfirmation.", due)).unwrap();
+    let doubt = |more: serde_json::Value| {
+        let mut all = json!({"propose": true, "replaces": id("paint")});
+        all.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        json!([r(0, json!({})), r(1, all)])
+    };
+    let settles = json!({"settles": ["2026-03-20-beispiel-leasing-bestaetigung"]});
+    for more in [json!({}), settles] {
+        let was = w.records();
+        assert!(was.iter().all(|r| r.state == RecordState::Current));
+        let out = note(doubt(more), true);
+        assert!(out.changes.is_empty(), "{out:?}");
+        assert!(
+            out.not_added[0].starts_with("colour (message 2): ")
+                && out.not_added[0].contains("nothing of this resolution is stored"),
+            "{out:?}"
+        );
+        assert_eq!(w.records(), was);
+    }
+    // Nor does it take a mark away, or set one.
+    note(json!([r(0, json!({}))]), true);
+    let was = w.records();
+    assert!(was.iter().any(|r| r.not_in_latest_note));
+    note(doubt(json!({})), true);
+    assert_eq!(w.records(), was);
+    // Nor out of a copy of the chat (a forked transcript): the statement is
+    // on record from the first one.
+    w.mark("s-copy", &w.transcript("s-copy", &lines));
+    let copy = json!({"session": "s-copy", "stamp": w.stamp("s-copy"), "resolutions": [doubt(json!({}))[1]]});
+    let out = w.note(copy).unwrap();
+    assert!(out.changes.is_empty(), "{out:?}");
+    assert!(
+        out.not_added[0].contains(&format!("{} is on record as decided", id("colour"))),
+        "{out:?}"
+    );
+    assert_eq!(w.records(), was);
+    // Sure, it replaces what it names. A doubt about the one replaced, in the
+    // same note or a later one, is told which one counts now.
+    let want = format!(
+        "paint (message 1): a later statement replaced {}, and {} counts now; ",
+        id("paint"),
+        id("colour")
+    );
+    let mut sure = doubt(json!({}));
+    sure[0]["propose"] = json!(true);
+    sure[1]["propose"] = json!(false);
+    for first in [true, false] {
+        let was = w.records();
+        let out = note(sure.clone(), true);
+        assert_eq!(out.changes.is_empty(), !first, "{out:?}");
+        assert!(out.not_added[0].starts_with(&want), "{out:?}");
+        assert!(!out.not_added[0].contains("stays so"), "{out:?}");
+        let now = w.records();
+        assert_eq!(now == was, !first);
+        let paint = now.iter().find(|r| r.topic == "paint").unwrap();
+        assert_eq!(paint.state, RecordState::Superseded);
+    }
+}
+
+/// A note that has a waiting record name the one it replaces, or close a
+/// deadline too, says what comes of it after the person's yes.
+#[test]
+fn a_waiting_record_says_what_it_would_replace() {
+    let green = "We paint the hall green.";
+    let blue = "The hall gets blue paint after all.";
+    let sheet = "auto/akten/2026-03-20-beispiel-leasing-bestaetigung.md";
+    let due = "deadlines:\n  - {date: 2026-12-01, what: First rate due}\n---\nConfirmation.";
+    for (propose, settles) in [(false, false), (false, true), (true, false)] {
+        let w = World::new();
+        let text = std::fs::read_to_string(w.data.join(sheet)).unwrap();
+        std::fs::write(w.data.join(sheet), text.replace("---\nConfirmation.", due)).unwrap();
+        w.mark("s-a", &w.transcript("s-a", &[typed(green, &day(9, 9))]));
+        w.mark("s-b", &w.transcript("s-b", &[typed(blue, &day(10, 9))]));
+        let note = |s: &str, topic: &str, quote: &str, more: serde_json::Value| {
+            let mut r = json!({"area": "auto", "kind": "decision", "topic": topic,
+                "text": "Decided.", "quote": quote, "position": 1});
+            r.as_object_mut()
+                .unwrap()
+                .extend(more.as_object().unwrap().clone());
+            let d = json!({"session": s, "stamp": w.stamp(s), "reread": true, "resolutions": [r]});
+            w.note(d).unwrap()
+        };
+        note("s-a", "paint", green, json!({}));
+        let paint = w.records()[0].id.clone();
+        note("s-b", "colour", blue, json!({"propose": true}));
+        let mut more = json!({"propose": propose, "replaces": paint});
+        let mut would = String::new();
+        let mut stays = format!("{paint} stays as it is");
+        if settles {
+            more["settles"] = json!(["2026-03-20-beispiel-leasing-bestaetigung"]);
+            would = "would settle 2026-03-20-beispiel-leasing-bestaetigung | 2026-12-01 | First rate due | subject: lease-4711 | action: none; ".into();
+            stays = format!("the deadline stays open and {stays}");
+        }
+        let out = note("s-b", "colour", blue, more.clone());
+        assert_eq!(out.changes.len(), 1, "{out:?}");
+        assert_eq!(out.changes[0].what, "completed");
+        assert_eq!(
+            out.changes[0].reason.as_deref().unwrap(),
+            format!(
+                "{would}would replace {paint}; it waits for the person's yes, and until then {stays}"
+            )
+        );
+        let of = |t: &str| w.records().into_iter().find(|r| r.topic == t).unwrap();
+        assert_eq!(of("paint").state, RecordState::Current);
+        assert_eq!(of("colour").state, RecordState::Proposed);
+        // Said once.
+        let out = note("s-b", "colour", blue, more);
+        assert!(out.changes.is_empty(), "{out:?}");
+        confirm(&w.data, &of("colour").id, true, NOW).unwrap();
+        assert_eq!(of("paint").state, RecordState::Superseded);
+    }
+}
+
+/// While a doubted record waits, what it names stays current, whichever way
+/// it came to name it; the person's yes puts it in its place.
+#[test]
+fn what_a_doubted_record_names_stays_until_the_yes() {
+    let green = "We paint the hall green.";
+    let blue = "The hall gets blue paint after all.";
+    let blue_too = "The hall gets blue paint, and the door too.";
+    // The way, whether the message changed since, and its topic.
+    for (way, changed, topic) in [
+        ("new", false, "colour"),
+        ("new, by a night run", false, "colour"),
+        ("new, under the topic of another decision", false, "door"),
+        ("named on a second look", false, "colour"),
+        ("a message rewritten since", true, "colour"),
+    ] {
+        let w = World::new();
+        w.mark("s-a", &w.transcript("s-a", &[typed(green, &day(9, 9))]));
+        w.decide("s-a", "paint", green, 1).unwrap();
+        let door = "The door stays white.";
+        w.mark("s-d", &w.transcript("s-d", &[typed(door, &day(9, 10))]));
+        w.decide("s-d", "door", door, 1).unwrap();
+        let of = |t: &str| w.records().into_iter().find(|r| r.topic == t).unwrap();
+        let paint = of("paint").id;
+        let area = of("paint").area;
+        let put = |text: &str| w.mark("s-b", &w.transcript("s-b", &[typed(text, &day(10, 9))]));
+        put(blue);
+        let note = |quote: &str, propose: bool, names: bool, reread: bool, by: By| {
+            let mut r = json!({"area": area, "kind": "decision", "topic": topic, "text": "Blue.",
+                "quote": quote, "position": 1, "propose": propose});
+            if names {
+                r["replaces"] = json!(paint);
+            }
+            let d = json!({"session": "s-b", "stamp": w.stamp("s-b"), "reread": reread, "resolutions": [r]});
+            w.note_by(d, by).unwrap()
+        };
+        let quote = match way {
+            "named on a second look" => {
+                note(blue, true, false, false, By::Full);
+                note(blue, true, true, true, By::Full);
+                blue
+            }
+            "a message rewritten since" => {
+                note(blue, false, false, false, By::Full);
+                put(blue_too);
+                sweep(&w.data, NOW, false).unwrap();
+                note(blue_too, true, true, true, By::Full);
+                blue_too
+            }
+            "new, by a night run" => {
+                note(blue, true, true, false, By::Unattended);
+                blue
+            }
+            _ => {
+                note(blue, true, true, false, By::Full);
+                blue
+            }
+        };
+        let states = || {
+            let mut all: Vec<_> = w
+                .records()
+                .into_iter()
+                .map(|r| (r.quote, r.state))
+                .collect();
+            all.sort_by(|a, b| a.0.cmp(&b.0));
+            all
+        };
+        let of = |q: &str| states().into_iter().find(|x| x.0 == q).unwrap().1;
+        assert_eq!(of(quote), RecordState::Proposed, "{way}");
+        for stays in [green, door] {
+            assert_eq!(of(stays), RecordState::Current, "{way}: {stays}");
+        }
+        if changed {
+            assert_eq!(of(blue), RecordState::Current, "{way}");
+        }
+        let waits = w.records().into_iter().find(|r| r.quote == quote).unwrap();
+        confirm(&w.data, &waits.id, true, NOW).unwrap();
+        assert_eq!(of(quote), RecordState::Current, "{way}");
+        assert_eq!(of(green), RecordState::Superseded, "{way}");
+        if changed {
+            assert_eq!(of(blue), RecordState::Superseded, "{way}");
+        }
+    }
+}
+
+/// What 0.1.3 and 0.1.4 wrote for one invented chat (`fixtures/sessions`),
+/// with long questions and a long sentence after the quotes, which each
+/// version cuts in its own way, and a message rewritten in between: read
+/// again now, not one byte of the records changes.
+#[test]
+fn records_of_earlier_versions_stay_as_they_are_on_a_reread() {
+    const SHOP: &str = "does the shop on the corner still have a stand for it, or do we have to order one from the maker and wait for it until the end of the month, which would be late for the party we planned with all the neighbours from the second floor, right?";
+    const TWO: &str = "what does the delivery of it cost when we order it together with the four grey chairs we saw in the window last week? how long would it take to bring all of it up to the third floor when the lift is still out of order next month?";
+    const OLD_ONE: &str = "The old one goes to the neighbours, who asked for it twice already, once in the hall and once by mail, and who will come for it on a Saturday with the small van of their brother, which has to be booked a week ahead.";
+    let said = [
+        ("dock", "We take the wide dock for the desk.", SHOP),
+        ("table", "We take the oak table for the kitchen.", TWO),
+        ("lamp", "We take the round lamp for the hall.", OLD_ONE),
+        ("sofa", "We take the blue sofa for the living room.", TWO),
+    ];
+    for (version, old) in [
+        (
+            "0.1.3",
+            include_str!("../../../fixtures/sessions/decisions-0.1.3.md"),
+        ),
+        (
+            "0.1.4",
+            include_str!("../../../fixtures/sessions/decisions-0.1.4.md"),
+        ),
+    ] {
+        let old = old.replace("\r\n", "\n");
+        let w = World::new();
+        // The last message as it was before it was rewritten, then as it is.
+        let put = |last: &str| {
+            let mut lines = Vec::new();
+            for (i, (topic, quote, after)) in said.iter().enumerate() {
+                let (at, after) = (
+                    day(10, i as u32 + 1),
+                    if *topic == "sofa" { last } else { after },
+                );
+                lines.push(typed(&format!("{quote} {after}"), &at));
+                lines.push(reply("Noted.", &at, None));
+            }
+            w.mark("s-older", &w.transcript("s-older", &lines));
+            sweep(&w.data, NOW, false).unwrap();
+        };
+        put(SHOP);
+        let note = |reread: bool| {
+            let all: Vec<_> = said
+                .iter()
+                .enumerate()
+                .map(|(i, (topic, quote, _))| {
+                    json!({"area": "wohnen", "kind": "decision", "topic": topic,
+                        "text": "Decided.", "quote": quote, "position": i + 1})
+                })
+                .collect();
+            let d = json!({"session": "s-older", "stamp": w.stamp("s-older"), "reread": reread,
+                "resolutions": all});
+            w.note(d).unwrap()
+        };
+        note(false);
+        put(TWO);
+        // The same message, cut otherwise now, so that the test tells.
+        let path = w.data.join(crate::record::DECISIONS_FILE);
+        let now = w.records().into_iter().find(|r| r.topic == "lamp").unwrap();
+        assert!(!old.contains(now.after.as_deref().unwrap()), "{version}");
+        std::fs::write(&path, &old).unwrap();
+        for _ in 0..2 {
+            let out = note(true);
+            assert!(out.changes.is_empty(), "{version}: {out:?}");
+            assert!(out.not_added.is_empty(), "{version}: {out:?}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), old, "{version}");
+        }
+    }
+}
+
+/// The person's words that something is a project, by the same rule: a
+/// short question after them counts against them only when they are read
+/// later. Over `project_set` and in a note.
+#[test]
+fn a_project_by_the_persons_words_goes_by_the_same_rule() {
+    let quote = "The shed is a project now.";
+    for (next, last, made) in [
+        ("right?", JUST_NOW, true),
+        ("oder?", "2026-12-11T09:00:00Z", false),
+        ("what do we need for it?", "2026-12-11T09:00:00Z", true),
+    ] {
+        let w = World::new();
+        let p = w.transcript(
+            "s-say",
+            &[
+                typed(&format!("{quote} {next}"), &day(10, 9)),
+                reply("Noted.", last, None),
+            ],
+        );
+        w.mark("s-say", &p);
+        let of = |slug: &str| json!({"slug": slug, "title": format!("The {slug}"), "goal": "Build it.", "quote": quote, "position": 1});
+        let mut set = of("shed");
+        (set["action"], set["session"]) = (json!("create"), json!("s-say"));
+        let out = set_raw(&w, set, By::Full).unwrap();
+        assert_eq!(out.what == "created", made, "{next}: {out:?}");
+        let note = json!({"session": "s-say", "stamp": w.stamp("s-say"), "new_projects": [of("garden")],
+            "log": [{"area": "projects/garden", "done": "Talked about it."}]});
+        let out = w.note(note).unwrap();
+        assert_eq!(out.created_projects.len(), usize::from(made), "{out:?}");
+        assert!(
+            made || out.not_created[0].contains(QUESTION_FOLLOWS),
+            "{out:?}"
+        );
+    }
+}
+
+/// A note as the command line takes it says `propose` like one over MCP.
+#[test]
+fn propose_is_read_from_toml() {
+    let text = "session = \"s\"\nstamp = \"1:a\"\n[[resolutions]]\narea = \"auto\"\nkind = \"decision\"\ntopic = \"x\"\ntext = \"X.\"\nquote = \"We take x.\"\nposition = 1\n";
+    let d: NoteDraft = toml::from_str(text).unwrap();
+    assert!(!d.resolutions[0].propose);
+    let d: NoteDraft = toml::from_str(&format!("{text}propose = true\n")).unwrap();
+    assert!(d.resolutions[0].propose);
+    assert!(toml::from_str::<NoteDraft>(&format!("{text}propose = \"yes\"\n")).is_err());
 }
 
 /// A record an older version proposed because any question followed stays a
@@ -1594,10 +2233,11 @@ fn one_question_gives_nothing_to_quote() {
     assert!(!e.contains("quote it whole"), "{e}");
 }
 
-/// A bare answer before a question of its own is recorded, a statement that
-/// asks for agreement is not.
+/// A bare answer before a question of its own is recorded, also by an
+/// unattended run; a statement before a longer question that asks for
+/// agreement waits when the session says so.
 #[test]
-fn a_statement_followed_by_a_question_is_a_proposal() {
+fn an_answer_before_a_question_is_recorded() {
     let w = World::new();
     let long = format!(
         "{}x would have been one large project. so would have been y. would you agree on the granularity?",
@@ -1624,11 +2264,13 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
         json!({"area": "wohnen", "kind": "decision", "topic": topic,
             "text": "Decided.", "quote": quote, "position": position})
     };
+    let mut split = r("split", "so would have been y.", 3);
+    split["propose"] = json!(true);
     let out = w
         .note_by(
             json!({"session": "s-ask", "stamp": w.stamp("s-ask"), "resolutions": [
                 r("answer", "ja", 2),
-                r("split", "so would have been y.", 3),
+                split,
                 r(
                     "keep",
                     "Wir bleiben noch ein Jahr in der Wohnung. Das ist entschieden.",
@@ -1642,9 +2284,9 @@ fn a_statement_followed_by_a_question_is_a_proposal() {
         let c = out.changes.iter().find(|c| c.topic == topic).unwrap();
         (c.what.clone(), c.reason.clone())
     };
-    let asks = ("proposed".to_string(), Some(QUESTION_FOLLOWS.to_string()));
+    let doubted = ("proposed".to_string(), Some(NOT_SURE.to_string()));
     assert_eq!(what("answer").0, "recorded", "{out:?}");
-    assert_eq!(what("split"), asks);
+    assert_eq!(what("split"), doubted);
     // A statement with no question after it is applied.
     assert_eq!(what("keep").0, "recorded");
 }

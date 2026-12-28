@@ -341,4 +341,4 @@ Build and test: `cargo build --release`, `cargo test --workspace`. To update lat
 
 This repository holds no personal data. Licence: MIT.
 
-Penny works best in English and German. Other languages work too, with fewer of the safety checks.
+Penny works best in English and German. Other languages work too; a few checks, such as where an abbreviation does not end a sentence, know only these two.

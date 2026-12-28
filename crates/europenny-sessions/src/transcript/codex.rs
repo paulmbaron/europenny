@@ -364,6 +364,8 @@ pub(super) fn line(b: &mut Builder, bytes: &[u8]) {
         _ => {
             b.stats.skipped += 1;
             if !b.codex.copied {
+                // Long work without a word: the chat goes on.
+                b.time(at);
                 call(b, p);
             }
         }
@@ -489,12 +491,14 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
         "agent_message" => said(b, text(p, "message"), at),
         "patch_apply_end" => {
             b.stats.skipped += 1;
+            b.time(at);
             if p.get("success").and_then(Value::as_bool) != Some(false) {
                 changed(b, p, at);
             }
         }
         "mcp_tool_call_end" => {
             b.stats.skipped += 1;
+            b.time(at);
             let result = p.get("result").and_then(|r| r.get("Ok"));
             if let Some(i) = p.get("invocation") {
                 tool(b, i, result);
@@ -528,6 +532,7 @@ fn finished(b: &mut Builder, item: &Value, at: Option<&str>, copied: bool) {
         return said(b, t.map(|t| t.concat()).as_deref(), at);
     }
     b.stats.skipped += 1;
+    b.time(at);
     match kind {
         "CommandExecution" => {
             let args: Vec<&str> = item
