@@ -771,6 +771,8 @@ pub(crate) fn bank_import(ctx: &Ctx<'_>, a: ImportArgs) -> Result<String, String
             .path(rel.clone(), europenny_facts::sha256_hex(&bytes))
             .detail(import_log_detail(&report)),
     );
+    drop(journal);
+    crate::handed::described(&ctx.settings.data_dir, &rel, true);
     match format {
         Format::Json => to_json(&json!({
             "report": source,
@@ -2108,6 +2110,13 @@ mod tests {
             imp.contains("running balance consistent on all 4 rows"),
             "{imp}"
         );
+        // Handed over in a chat, it waits no longer.
+        let done = |f: &str| {
+            let at = inbox.join(f).to_string_lossy().replace('\\', "/");
+            europenny_sessions::done_since(&env.settings.data_dir, &at)
+        };
+        assert!(done("musterbank-sued-2026-10.tsv").is_some());
+        assert_eq!(done("musterbank-sued-broken.tsv"), None);
     }
 
     /// Path strings only, no file system access.

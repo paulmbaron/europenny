@@ -103,7 +103,7 @@ What you planned, what you promised and what actually happened are three differe
 - **What you said,** in your own words, with the date. Change your mind, and the old version moves to the history.
 - **What you are in the middle of:** the move, the job hunt, five clients at once. Each project keeps what is open, whose turn it is, and a date if you agreed on one with someone.
 - **What matters now:** ask, and you get about seven lines across all projects, never leaving out what is overdue. She never ticks anything off on her own; only your word does.
-- **What your papers say.** Point your assistant to a contract, a bill, a saved photo of a letter. It reads the paper, europenny checks and files it.
+- **What you hand over.** A price list, a client's spec, a contract: give it to your assistant for whatever you need right now, and Penny remembers what it says and where it lies, without being asked. Your file stays where it is. Of contracts, bills and other formal papers she also keeps a copy.
 - **Where she knows it from:** you said it, a paper says it, or it is only an estimate. What she has not read, she says so.
 
 She asks your assistants to keep your taxes out of your holiday plans, and not to reopen what you have decided.
@@ -119,7 +119,7 @@ Most assistants have a memory of their own by now, and none of them knows what y
 | Remembers its chats and your decisions, for all the others | yes; a decision at once, when the chat notes it | yes, the same way | not yet |
 | Starts each chat with a brief | yes | in the server's instructions; how much the model sees is up to Codex | ask for the overview |
 
-What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup (with the full profile; one within ten seconds of another can miss the newest words), in Claude Code when a chat starts or ends, and a later chat, or a run in the background, notes what matters.
+What a chat does not note itself is not lost. What you typed is copied, in Codex at the next lookup (with the full profile; one within a second of another can miss the newest words), in Claude Code when a chat starts or ends, and a later chat, or a run in the background, notes what matters.
 
 Setup: [Claude Code](docs/SETUP.md), [Codex](docs/CODEX.md), [Gemini CLI, opencode, pi, Cursor, Copilot CLI](docs/CLIENTS.md). Tested in use with the first two; the third guide says what was tried for the others. If you stop using europenny, the markdown stays readable without it.
 
@@ -166,7 +166,7 @@ For Codex, follow `docs/CODEX.md` instead of step 2. For Gemini CLI, opencode, p
 
 3. Open a new chat and say **"set up Penny"**.
 
-Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and have her catch up in the background on chats that noted nothing. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
+Your assistant looks at what is there already and takes you through the rest, one question at a time, in about five minutes. It can have your earlier chats read, so that Penny doesn't start from zero, add a short pointer so that every new chat thinks of her, and have her catch up in the background on chats that noted nothing and on new or changed files. It asks before each of these. Or skip it, and just talk as usual or drop a paper in.
 
 On other systems, such as Linux on ARM, or to build it yourself, with Rust 1.89 or newer and a C compiler:
 
@@ -242,7 +242,7 @@ I've tried more second brains than I'd care to admit. I've also built a knowledg
 - **Upkeep is the hard part, not search.** Such systems die when adding something costs more than it gives back. So you add a sentence or a photo, and the assistant does the filing. What stays with you is a bank export now and then, and a yes or no to what was filed.
 - **The model proposes, rules check.** Asked for a confidence score, a model will give you one. Here it has to name the source instead: a paper, your own words, or an estimate. Fixed rules rank the three.
 - **Replace, don't fade.** Facts never expire just because nobody asked about them. The contract you forgot for years may still apply. A fact gives way to a newer one, not to time.
-- **Remind the model to look.** If it has to think of searching, it often won't. So a Claude Code chat starts with a brief that says what is on file. In [a small test](docs/EVAL.md), new chats looked up private matters and agreed details at work by themselves, but not how you like something done.
+- **Remind the model to look.** If it has to think of searching, it often won't. So a Claude Code chat starts with a brief that says what is on file, and when you hand over a document Penny does not have, the assistant is told so with that very message. In [a small test](docs/EVAL.md), new chats looked up private matters and agreed details at work by themselves, but not how you like something done.
 - **Show the contradiction.** Merged into one smooth paragraph, it is gone, and so is your chance to settle it.
 
 </details>
@@ -269,7 +269,7 @@ The price: if the assistant does not think of the right word, europenny will not
 
 ### It catches up in the background
 
-europenny itself calls no model and has no network access, so it cannot catch up alone. If you switch it on, it starts your own script when a chat starts, at most every two days: an ordinary headless session of your own assistant, on your plan, with a limit per run. A computer that is on at night can use its scheduler instead. The run reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next run.
+europenny itself calls no model and has no network access, so it cannot catch up alone. If you switch it on, it starts your own script when a chat starts and chats or new or changed files wait to be read, at most every two days: an ordinary headless session of your own assistant, on your plan, with a limit per run. A computer that is on at night can use its scheduler instead. The run reads the new chats, compares changed files with what the record says about them, and updates those entries. A decision that would replace an earlier one waits for your yes, and a new date or promise it comes across is shown as unconfirmed until you settle it. What it does not reach within its budget waits for the next run.
 
 Approving sheets, answering findings or rejecting your decisions are not forbidden in its prompt; those tools are missing. [How to set it up](docs/UNATTENDED.md), [the prompt](docs/NIGHTLY-PROMPT.md).
 
@@ -304,11 +304,12 @@ All of them, with the alternatives and the price: [docs/DECISIONS.md](docs/DECIS
 
 ### How it was built
 
-I directed coding agents; the code was written by models. Every change went through a coder, an independent reviewer and a supervising session, measured against [one page of principles](docs/VISION.md). There are nearly 1,500 tests, with lints as errors and no `unsafe`. No human has read every line. [docs/BUILD-METHOD.md](docs/BUILD-METHOD.md) says what the method caught, and where it failed, including the test run that deleted real files.
+I directed coding agents; the code was written by models. Every change went through a coder, an independent reviewer and a supervising session, measured against [one page of principles](docs/VISION.md). There are more than 1,600 tests, with lints as errors and no `unsafe`. No human has read every line. [docs/BUILD-METHOD.md](docs/BUILD-METHOD.md) says what the method caught, and where it failed, including the test run that deleted real files.
 
 ### What is not shown yet
 
 - **That a chat asks by itself when it should.** It does for facts and agreements, in a small test. It did not check how the person likes a mail or meeting notes to look.
+- **That every document you hand over goes in.** In [a small trial](docs/EVAL.md#fourth-test-does-a-document-go-in-without-being-asked-2026-12-28) with invented documents in Claude Code, 17 of 17 did, and 0 of 5 with the version before. The chats were short, and Codex, which gets no word with the message, was not tried. A photo is not noticed by itself: say that it should go in.
 - **That the advice gets better.** More context should help, but one small test did not show it: on two advice questions, file search used more of the record. In a test on finding files, europenny did no better than plain file search and missed the bar set beforehand. What was measured, and how: [docs/EVAL.md](docs/EVAL.md).
 - **That open work is complete.** What a chat does not note is missing, and nothing says so. Showing what is open across projects is new: tested on invented projects and briefly on one real record, not over weeks.
 - **That it stays clean over months.** Housekeeping needs a run, in a chat or in the background. Such runs have been tried a few times on one real record, not over weeks.
@@ -341,4 +342,4 @@ Build and test: `cargo build --release`, `cargo test --workspace`. To update lat
 
 This repository holds no personal data. Licence: MIT.
 
-Penny works best in English and German. Other languages work too, with fewer of the safety checks.
+Penny works best in English and German. Other languages work too; a few checks, such as where an abbreviation does not end a sentence, know only these two.

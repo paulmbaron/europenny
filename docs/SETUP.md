@@ -45,7 +45,7 @@ An assistant that sets europenny up shows the block and adds it only on a yes, a
 
 **Your earlier chats.** Until you say so, nothing from before the install is read. Say how many days back you want, up to 365, and europenny reads the chats of that time too and copies what you typed in them, like in any other chat. "Reading the chats from before the install" below has the details.
 
-**Catching up in the background.** A chat that noted nothing waits until somebody reads it. With `europenny nightly --data <folder> --at-start` that happens in the background: when a chat starts and others wait, at most every two days, your own assistant is started once more without a window and brings the record up to date. europenny itself calls no model and has no network access; it starts a script that lies in your own settings folder on this computer, never one from the data folder. The run uses your Claude plan or your API key, at most 3 US dollars each unless you set another limit. It is switched on for you on this computer only, `--at-start-off` ends it, and a computer that is on at night can use its scheduler instead ([UNATTENDED.md](UNATTENDED.md)).
+**Catching up in the background.** A chat that noted nothing waits until somebody reads it, and so does a new or changed file in the data folder. With `europenny nightly --data <folder> --at-start` that happens in the background: when a chat starts and others wait, or files are new or changed, at most every two days, your own assistant is started once more without a window and brings the record up to date. europenny itself calls no model and has no network access; it starts a script that lies in your own settings folder on this computer, never one from the data folder. The run uses your Claude plan or your API key, at most 3 US dollars each unless you set another limit. It is switched on for you on this computer only, `--at-start-off` ends it, and a computer that is on at night can use its scheduler instead ([UNATTENDED.md](UNATTENDED.md)).
 
 **How far it is.** `europenny setup --data <folder>` prints the status the assistant sees, and changes nothing.
 
@@ -101,6 +101,7 @@ archive = false
 
 ## What then happens on its own
 - **Each chat registers itself.** At its start a hook runs `europenny session mark`. The chat learns its session id and a short brief: the areas and the number of subjects europenny holds, the active projects, how many chats are not yet read and where the bank data ends. Counts and names only: deadlines, findings and follow-ups of an area are asked from the tools when the chat is about that area. The very first chat on a new data folder also tells you, once, that europenny is on, which folder it uses, where the inbox is and that what you type is copied there. A chat that cannot be registered says so in that first line, with the reason and the one thing that fixes it.
+- **A document you hand over is noticed with your message.** When you send a message that names a document by its path, a hook looks whether there is an entry for that path, and if not, reminds the assistant to take it in. A paper filed long ago and named at its old place is among these; the check then says that it is filed. The hook reads that message and looks at the file's date and the entry it would have, for half a second at most; it stores nothing. Codex has no such hook: there the skill alone asks for it.
 - **The chat archive fills.** A quiet background sweep at each start and at each end folds the registrations into the queue, finds chats no hook reported and keeps the copy described above; the end sweep leaves the next chat a brief that is up to date.
 - **Before a compaction and at the end** the chat is registered again.
 - **The transcripts folders are learned, not configured.** Each chat tells europenny where Claude Code keeps its transcripts (the folder `projects` two levels above the chat's file). Up to 8 such folders are remembered in `_europenny/sessions/transcript-root.json`, each with the time it was learned; one that no longer exists is dropped, and when it is learned again it gets its first time back where that is known. The moment each chat is read from is fixed on its queue entry when it is registered, so losing or rebuilding this file never shows a chat more or less of itself.
@@ -168,6 +169,9 @@ and add the hooks to `~/.claude/settings.json`, with the absolute path of your d
     "SessionStart": [{ "hooks": [
       { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 },
       { "type": "command", "command": "europenny", "args": ["session", "sweep", "--data", "<folder>", "--quiet"], "async": true, "timeout": 120 }
+    ] }],
+    "UserPromptSubmit": [{ "hooks": [
+      { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 5 }
     ] }],
     "PreCompact": [{ "hooks": [
       { "type": "command", "command": "europenny", "args": ["session", "mark", "--data", "<folder>"], "timeout": 10 }

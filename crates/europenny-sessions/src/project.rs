@@ -1174,8 +1174,9 @@ fn one(t: &Option<String>) -> Option<String> {
 /// sessions, or `None` when they do. Only the session the tool stamped on
 /// each record counts, never one the caller names; a forked transcript
 /// (`also_in`) is the same session as the one it was forked from. Each
-/// record must be current or proposed and lie in a role's area or
-/// `general`, not in a project. A note (`own`, the note's stamped session)
+/// record must be current or proposed (that a matter came up is what counts,
+/// not that it was decided) and lie in a role's area or `general`, not in a
+/// project. A note (`own`, the note's stamped session)
 /// needs one record of another session, its own records being the second
 /// sighting; a direct call (`None`) needs records of two sessions. A pure
 /// decision.
@@ -1779,6 +1780,7 @@ pub fn set_project(
                 set.session.as_deref().map(str::trim),
                 pos,
                 q,
+                (now, by),
             ));
         }
     }

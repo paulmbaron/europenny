@@ -27,6 +27,7 @@ mod digest;
 mod disk;
 mod error;
 mod guide;
+mod handed;
 mod kinds;
 mod live;
 mod names;
@@ -54,9 +55,9 @@ pub use archive::{
 };
 pub use background::{
     BACKGROUND_ITEM, Claim, EVERY_DAYS, LastRun, MAX_EVERY_DAYS, NotDue, RUN_SCRIPT, RunResult,
-    STATE_ENV, SignIn, Switch, chat_started, claim, due, every, failure_to_tell, last_report,
-    read_switch, run_folder, server_command, session_variable, start_failed, started_by_program,
-    state_folder, switch_off, switch_on, waiting_for_run,
+    STATE_ENV, SignIn, Switch, chat_started, claim, due, every, failure_to_tell, files_due,
+    files_waiting, last_report, read_switch, run_folder, server_command, session_variable,
+    start_failed, started_by_program, state_folder, switch_off, switch_on, waiting_for_run,
 };
 pub use client::{
     CLIENTS_FILE, Client, ClientHomes, FoundClient, codex_session, found_clients, next_clients,
@@ -69,6 +70,10 @@ pub use digest::{
 pub use disk::{DISK_TIME, Disk, key_of, parent};
 pub use error::SessionError;
 pub use guide::{SESSION_GUIDE, session_guide};
+pub use handed::{
+    HANDED_FILE, Handed, KEPT_DAYS, Waiting, done_since, had_since, handed_in_prompt,
+    handed_waiting, settle_handed, take_off,
+};
 pub use kinds::{FileKind, kind_of};
 pub use live::{CURRENT, Caller, Watch, current_session};
 pub use names::{
@@ -77,10 +82,10 @@ pub use names::{
 };
 pub use note::{
     AreaSummary, By, Change, ConfirmOutcome, DecisionList, DecisionSummary, GUIDE_HINT, LogDraft,
-    LogLine, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NoteDraft, NoteOutcome, QUESTION_FOLLOWS,
-    ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary, draft_problems,
-    list_decisions, list_decisions_cached, log_lines, matter_topic, note_session, read_records,
-    settled_deadlines,
+    LogLine, MAX_ITEMS, MAX_QUOTE_CHARS, MAX_TEXT_CHARS, NOT_SURE, NoteDraft, NoteOutcome,
+    QUESTION_FOLLOWS, ResolutionDraft, Scalar, UNATTENDED_MARK, agrees, confirm, decision_summary,
+    draft_problems, list_decisions, list_decisions_cached, log_lines, matter_topic, note_session,
+    read_records, settled_deadlines,
 };
 pub use notefile::{
     NoteLog, NoteResolution, SessionNote, current_blocks, parse_note_file, render_area_log,

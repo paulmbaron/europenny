@@ -23,6 +23,7 @@ mod codex;
 mod tree;
 #[cfg(test)]
 pub(crate) use codex::tests as codex_tests;
+pub(crate) use codex::{decoded, plain_path as path_of_uri};
 
 use crate::client::Client;
 use crate::kinds::{FileKind, Page, kind_of, page_of, publishes};
@@ -35,7 +36,9 @@ pub const MAX_MESSAGE_CHARS: usize = 100_000;
 /// The version of the rules by which typed messages are cut into segments.
 /// The tool's archive records it per stretch: a new version starts a new
 /// stretch, so segments cut by an older rule are never mixed with newer ones.
-/// Version 2 counts the messages typed while the assistant was working.
+/// Version 2 counts the messages typed while the assistant was working. Not
+/// raised for where Codex' own text before the words ends: it concerns few
+/// messages, and archives stay as they are.
 pub const PARSER_VERSION: u32 = 2;
 /// The most characters kept of an assistant reply.
 pub const MAX_REPLY_CHARS: usize = 600;
@@ -62,6 +65,8 @@ pub(crate) struct Touched {
     pub unresolved: usize,
     /// Documents its file tool read.
     pub read: Vec<String>,
+    /// Files the person put into the message ([`TypedMessage::handed`]).
+    pub handed: Vec<String>,
     /// Pages it published.
     pub pages: Vec<Page>,
     pub folders: Vec<String>,
@@ -87,6 +92,9 @@ impl Touched {
         self.unresolved += o.unresolved;
         for f in &o.read {
             Self::add(&mut self.read, f);
+        }
+        for f in &o.handed {
+            Self::add(&mut self.handed, f);
         }
         for p in o.pages {
             match self.pages.iter_mut().find(|x| x.url == p.url) {
@@ -203,7 +211,7 @@ pub enum Segment {
 }
 
 /// One message the person typed, with what followed it until the next.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct TypedMessage {
     /// 1 for the first typed message of the transcript.
     pub position: usize,
@@ -250,6 +258,10 @@ pub struct TypedMessage {
     pub read: Vec<String>,
     #[serde(skip_serializing_if = "is_zero")]
     pub read_more: usize,
+    /// Files the person put into the message, as the client lists them
+    /// beside the words (Codex); not what they name in their words.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub handed: Vec<String>,
     /// Pages it published in this turn.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub pages: Vec<Page>,
@@ -312,6 +324,7 @@ impl TypedMessage {
             unresolved: 0,
             read: Vec::new(),
             read_more: 0,
+            handed: Vec::new(),
             pages: Vec::new(),
             folders: Vec::new(),
             until: None,
@@ -327,6 +340,7 @@ impl TypedMessage {
     pub(crate) fn take_back(&mut self) {
         self.taken_back = true;
         self.pastes.clear();
+        self.handed.clear();
         without_words(&mut self.segments);
     }
 
@@ -338,6 +352,7 @@ impl TypedMessage {
             targets: std::mem::take(&mut self.named),
             unresolved: self.unresolved,
             read: std::mem::take(&mut self.read),
+            handed: std::mem::take(&mut self.handed),
             pages: std::mem::take(&mut self.pages),
             folders: std::mem::take(&mut self.folders),
             until: self.until.take(),
@@ -361,6 +376,7 @@ impl TypedMessage {
         self.read_more = self.read_more.max(read.len().saturating_sub(MAX_TURN_READ));
         read.truncate(MAX_TURN_READ);
         self.read = read;
+        self.handed = all.handed;
         self.pages = all.pages;
         self.files = all.files;
         self.folders = all.folders;
@@ -449,7 +465,7 @@ impl TypedMessage {
                 return QuoteCheck::Sentences {
                     before: String::new(),
                     after: shown_questions(questions),
-                    asks: hold_back(questions),
+                    short: questions.iter().any(|q| short_question(q)),
                 };
             }
             // Only what the check above takes is named to be quoted.
@@ -550,13 +566,13 @@ pub enum QuoteCheck {
     Whole,
     /// The quote is whole sentences of a longer message; the sentence
     /// directly before and after it in the message (empty when none; of
-    /// questions after it all, or the one that holds it back), and
-    /// whether one of the questions directly after it asks for a yes to it
-    /// or takes it back: then the record waits for the person's word.
+    /// questions after it all, see [`shown_questions`]), and whether one of the
+    /// questions directly after it is at most [`SHORT_QUESTION_WORDS`] words
+    /// long.
     Sentences {
         before: String,
         after: String,
-        asks: bool,
+        short: bool,
     },
     /// Not in the person's own words of the message.
     NotFound,
@@ -586,34 +602,47 @@ fn is_question(q: &str) -> bool {
         .ends_with(['?', '\u{ff1f}'])
 }
 
-/// True when one of the questions directly after a statement asks for a yes
-/// to it or takes it back ([`crate::closing::asks_for_a_nod`]).
-fn hold_back(questions: &[String]) -> bool {
-    questions.iter().any(|q| crate::closing::asks_for_a_nod(q))
+/// A question of at most this many words has no matter of its own: it can
+/// only be about the statement before it ("right?", "oder?", "is that
+/// fine?"). Counted, not understood, so no language is known here; one
+/// written without spaces has one word to a question, so every question of
+/// it counts as short, and the statement before it waits.
+pub const SHORT_QUESTION_WORDS: usize = 3;
+
+/// True when `q` is that short. A pure decision on the text.
+fn short_question(q: &str) -> bool {
+    q.split_whitespace().filter(|w| !symbol_only(w)).count() <= SHORT_QUESTION_WORDS
 }
 
-/// The questions after a statement as they are stored with it: all of them,
-/// or the one that holds it back when that lies past [`CONTEXT_CHARS`]; of
-/// one that is longer itself, its beginning and its end.
-fn shown_questions(questions: &[String]) -> String {
-    let mut end = 0;
-    for q in questions {
-        let n = q.chars().count();
-        end += n + usize::from(end > 0);
-        if !crate::closing::asks_for_a_nod(q) {
-            continue;
-        }
-        if n > CONTEXT_CHARS {
-            let half = CONTEXT_CHARS / 2;
-            let head: String = q.chars().take(half).collect();
-            return format!("{head}{}", tail_chars(q, half));
-        }
-        if end > CONTEXT_CHARS {
-            return q.clone();
-        }
-        break;
+/// What follows a quote as it is stored with it: of a text longer than
+/// [`CONTEXT_CHARS`] the beginning and the end, `...` for the gap. What a
+/// question asks may only show at its end ("..., right?").
+fn both_ends(s: &str) -> String {
+    if s.chars().count() <= CONTEXT_CHARS {
+        return s.to_string();
     }
-    head_chars(&questions.join(" "), CONTEXT_CHARS)
+    let head: String = s.chars().take(CONTEXT_CHARS / 2).collect();
+    format!("{head}{}", tail_chars(s, CONTEXT_CHARS / 2))
+}
+
+/// The questions after a statement as they are stored with it
+/// ([`both_ends`]), or the first short one ([`short_question`]) when it would
+/// fall into the gap.
+fn shown_questions(questions: &[String]) -> String {
+    let all = questions.join(" ");
+    let (n, half) = (all.chars().count(), CONTEXT_CHARS / 2);
+    let mut start = 0;
+    for q in questions {
+        let end = start + q.chars().count();
+        if short_question(q) {
+            if n > CONTEXT_CHARS && end > half && start < n - half {
+                return both_ends(q);
+            }
+            break;
+        }
+        start = end + 1;
+    }
+    both_ends(&all)
 }
 
 /// `q` as whole sentences of the own segments `all`, or as the statement
@@ -649,10 +678,10 @@ fn standing(
             return Some(QuoteCheck::Sentences {
                 before: tail_chars(&before, CONTEXT_CHARS),
                 after: match questions.is_empty() {
-                    true => head_chars(&after, CONTEXT_CHARS),
+                    true => both_ends(&after),
                     false => shown_questions(&questions),
                 },
-                asks: hold_back(&questions),
+                short: questions.iter().any(|q| short_question(q)),
             });
         }
     }
@@ -668,7 +697,7 @@ fn standing(
     Some(QuoteCheck::Sentences {
         before: tail_chars(&before.unwrap_or_default(), CONTEXT_CHARS),
         after: shown_questions(questions),
-        asks: hold_back(questions),
+        short: questions.iter().any(|q| short_question(q)),
     })
 }
 
@@ -1083,6 +1112,10 @@ pub struct ReadStats {
     /// no proof that the person took them back: kept with their words.
     #[serde(skip_serializing_if = "none")]
     pub branched: u64,
+    /// Codex: messages of which only what the client puts before the words
+    /// was found.
+    #[serde(skip_serializing_if = "none")]
+    pub without_words: u64,
     /// Bytes read.
     pub bytes: u64,
     /// The file ended in a line the client is still writing; it was left
@@ -1136,6 +1169,7 @@ impl ReadStats {
                 all
             },
             taken_back: f(base.taken_back, self.taken_back, before.taken_back),
+            without_words: f(base.without_words, self.without_words, before.without_words),
             branched: f(base.branched, self.branched, before.branched),
             buffer_peak: self.buffer_peak.max(base.buffer_peak),
             bytes: f(base.bytes, self.bytes, before.bytes),
@@ -1215,6 +1249,10 @@ pub struct Transcript {
     /// the file tells ([`read_tail`]).
     #[serde(skip)]
     pub(crate) set_back: bool,
+    /// The chat was copied from another and goes on by itself; not known of
+    /// one read from the archive.
+    #[serde(skip)]
+    pub(crate) forked: bool,
     /// What was touched before the first typed message read: in a read that
     /// starts in the middle ([`read_tail`]) the turn of a message before it.
     #[serde(skip)]
@@ -1229,7 +1267,9 @@ pub struct Transcript {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
     pub version: Option<String>,
-    /// The earliest and latest time of a user or assistant line.
+    /// The earliest and latest time of a user or assistant line, what the
+    /// assistant did without a word included; read back from the archive, of
+    /// a typed message.
     pub first_time: Option<String>,
     pub last_time: Option<String>,
     pub stats: ReadStats,
@@ -1248,6 +1288,7 @@ impl Transcript {
             sources: BTreeMap::new(),
             prior: Vec::new(),
             set_back: false,
+            forked: false,
             before_first: Touched::default(),
             agents_unread: 0,
             agents_read: false,
@@ -1593,6 +1634,9 @@ struct RawLine {
     parent: Option<String>,
     #[serde(rename = "logicalParentUuid")]
     logical_parent: Option<String>,
+    /// On the lines a forked chat took over from the one before.
+    #[serde(rename = "forkedFrom")]
+    forked_from: Option<serde::de::IgnoredAny>,
 }
 
 /// A `last-prompt` line: `explicit` when the person set the chat back.
@@ -1766,7 +1810,7 @@ const ANYWHERE: [&str; 2] = ["pasted_content", "system-reminder"];
 
 /// The tag name at `s[i..]` when it is an opening tag `<name` followed by
 /// `>`, `/` or whitespace; a name starts with a letter and holds letters,
-/// digits, `-`, `_`, `.` and `:`.
+/// digits, `-`, `_`, `.` and, not at its end (`<C:/x y.pdf>`), `:`.
 fn open_tag_at(s: &str, i: usize) -> Option<&str> {
     let rest = s.get(i..)?.strip_prefix('<')?;
     let len = rest
@@ -1777,6 +1821,7 @@ fn open_tag_at(s: &str, i: usize) -> Option<&str> {
     let name = &rest[..len];
     let after = &rest[len..];
     (name.starts_with(|c: char| c.is_ascii_alphabetic())
+        && !name.ends_with(':')
         && (after.starts_with(['>', '/']) || after.starts_with(char::is_whitespace)))
     .then_some(name)
 }
@@ -1784,10 +1829,8 @@ fn open_tag_at(s: &str, i: usize) -> Option<&str> {
 /// True when `s[..i]` ends at the start of a line: nothing but spaces and
 /// tabs since the last line break or the start of the text.
 fn at_line_start(s: &str, i: usize) -> bool {
-    s[..i]
-        .rsplit('\n')
-        .next()
-        .is_some_and(|l| l.chars().all(|c| c == ' ' || c == '\t'))
+    let before = s[..i].trim_end_matches([' ', '\t']);
+    before.is_empty() || before.ends_with('\n')
 }
 
 /// The next block from `from` on: its start and its tag name. A tagged
@@ -1807,11 +1850,100 @@ fn next_block(s: &str, from: usize) -> Option<(usize, &str)> {
     None
 }
 
+/// The id of a paste among the attributes of its opening tag, as it stands
+/// there: the client repeats it, `<pasted_content id="ab12">`, in the closing
+/// tag, so that any other closing tag belongs to the pasted text.
+fn paste_id<'a>(name: &str, attributes: &'a str) -> Option<&'a str> {
+    attributes
+        .split_whitespace()
+        .find(|a| name == "pasted_content" && a.starts_with("id="))
+}
+
+/// A block by its own tags alone, wherever its closing tag stands.
+struct Block {
+    /// Where its text begins and ends.
+    text: (usize, usize),
+    /// Where the closing tag ends, or the message when there is none.
+    end: usize,
+    /// A paste with an id.
+    marked: bool,
+}
+
+/// The block that the tag `<name` at `start` opens: up to the last closing
+/// tag of its name, for a paste with an id of its name and id.
+fn block_at(s: &str, start: usize, name: &str) -> Block {
+    let after_open = start + 1 + name.len();
+    let Some(te) = s[after_open..].find('>').map(|i| after_open + i) else {
+        return Block {
+            text: (after_open, s.len()),
+            end: s.len(),
+            marked: false,
+        };
+    };
+    let id = paste_id(name, &s[after_open..te]);
+    let close = match id {
+        Some(id) => format!("</{name} {id}>"),
+        None => format!("</{name}>"),
+    };
+    let from = te + 1;
+    let (to, end) = match s[from..].rfind(&close) {
+        // Self-closing: `<name ... />`.
+        _ if s[..te].ends_with('/') => (from, from),
+        Some(i) => (from + i, from + i + close.len()),
+        None => (s.len(), s.len()),
+    };
+    Block {
+        text: (from, to),
+        end,
+        marked: id.is_some(),
+    }
+}
+
+/// Where the block that opens at `start` ends when no pasted text may end
+/// it: an end inside a paste with an id that opened in the block moves to
+/// the end of that paste, until it lies in none. The blocks that begin
+/// before the new end and were read one after the other until now stay
+/// covered too, so this only ever takes words away from the person.
+///
+/// The text of a paste with an id cannot know its closing tag. In it, a paste
+/// tag without a closing tag behind the end is a quoted or a cut one, and is
+/// ignored. That gives up one case: a later paste that holds the id of this
+/// one and that the client never closed. The ids are random, one for each
+/// paste, and the client always closes.
+fn end_outside_pastes(s: &str, start: usize, block: &Block) -> usize {
+    let (mut end, mut read, mut at) = (block.end, block.end, start + 1);
+    while end < s.len()
+        && let Some((i, name)) = next_block(s, at)
+        && i < end
+    {
+        at = i + 1;
+        if i >= read {
+            read = block_at(s, i, name).end;
+            end = end.max(read);
+            continue;
+        }
+        let tag = s[at + name.len()..].split(['<', '>']).next();
+        let tag = tag.filter(|t| !t.ends_with('/'));
+        let Some(id) = tag.and_then(|t| paste_id(name, t)) else {
+            continue;
+        };
+        let close = format!("</{name} {id}>");
+        let quoted = block.marked && i < block.end;
+        match s[end..].rfind(&close) {
+            Some(k) => end += k + close.len(),
+            None if quoted || s[i..end].contains(&close) => {}
+            None => return s.len(),
+        }
+    }
+    end
+}
+
 /// Split a typed text into own words and blocks that are not the person's:
-/// every XML-like tagged block, `<name ...>` to `</name>`. A block ends at
-/// the last closing tag of its name in the text (a paste may hold its own
-/// closing tag); a block without its closing tag runs to the end of the
-/// text. When in doubt, the words are not the person's own.
+/// every XML-like tagged block, `<name ...>` to its closing tag, the last of
+/// them in the text (a paste may hold its own closing tag), and never to one
+/// inside a paste with an id ([`end_outside_pastes`]); a block without its
+/// closing tag runs to the end of the text. When in doubt, the words are not
+/// the person's own.
 pub fn segments_of(text: &str) -> Vec<Segment> {
     split_blocks(text, &mut Vec::new())
 }
@@ -1831,18 +1963,10 @@ fn split_blocks(text: &str, pastes: &mut Vec<Paste>) -> Vec<Segment> {
             return out;
         };
         own(&mut out, &text[pos..start]);
-        let after_open = start + 1 + name.len();
-        let close = format!("</{name}>");
-        let tag_end = text[after_open..].find('>').map(|i| after_open + i);
-        let (inner, end) = match tag_end {
-            // Self-closing: `<name ... />`.
-            Some(te) if text[..te].ends_with('/') => ("", te + 1),
-            Some(te) => match text[te + 1..].rfind(&close) {
-                Some(ci) => (&text[te + 1..te + 1 + ci], te + 1 + ci + close.len()),
-                None => (&text[te + 1..], text.len()),
-            },
-            None => (&text[after_open..], text.len()),
-        };
+        let block = block_at(text, start, name);
+        let end = end_outside_pastes(text, start, &block);
+        let (from, to) = block.text;
+        let inner = &text[from..if end > block.end { end } else { to }];
         let inner_len = inner.chars().count();
         out.push(if name == "pasted_content" {
             pastes.push(Paste::of(inner));
@@ -1864,15 +1988,6 @@ fn tail_chars(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("...{}", s.chars().skip(n - max).collect::<String>())
-    }
-}
-
-/// The first `max` characters of `s`, with `...` after when cut.
-fn head_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
-        s.to_string()
-    } else {
-        format!("{}...", s.chars().take(max).collect::<String>())
     }
 }
 
@@ -1913,6 +2028,8 @@ struct Builder {
     /// Whose lines these are: which reader takes them.
     client: Option<Client>,
     codex: codex::State,
+    /// Lines were taken over from another chat.
+    forked: bool,
     candidates: Vec<Candidate>,
     /// The byte offset just after the line being read.
     at: u64,
@@ -2025,6 +2142,7 @@ impl Builder {
             until: raw.timestamp.as_deref().and_then(utc),
             ..Touched::default()
         });
+        self.forked |= raw.forked_from.is_some();
         let mut raw = raw;
         let link = tree::Link {
             uuid: raw.uuid.take(),
@@ -2490,6 +2608,7 @@ impl Builder {
                     unresolved: 0,
                     read: Vec::new(),
                     read_more: 0,
+                    handed: Vec::new(),
                     pages: Vec::new(),
                     folders: Vec::new(),
                     until: None,
@@ -2499,6 +2618,9 @@ impl Builder {
                     end: c.end,
                 };
                 m.touch(c.touched);
+                if m.taken_back {
+                    m.handed.clear();
+                }
                 messages.push(m);
             } else if let Some(prev) = messages.last_mut() {
                 if c.reply.is_some() {
@@ -2529,6 +2651,7 @@ impl Builder {
             sources,
             prior: self.resume.map(|r| r.prior).unwrap_or_default(),
             set_back: self.codex.set_back || said || !back.is_empty(),
+            forked: self.forked || self.codex.forked,
             before_first,
             agents_unread: 0,
             agents_read: false,
@@ -3311,6 +3434,7 @@ pub(crate) mod tests {
             unresolved: 0,
             read: Vec::new(),
             read_more: 0,
+            handed: Vec::new(),
             pages: Vec::new(),
             folders: vec![],
             until: None,
@@ -3447,6 +3571,7 @@ pub(crate) mod tests {
             unresolved: 0,
             read: Vec::new(),
             read_more: 0,
+            handed: Vec::new(),
             pages: Vec::new(),
             folders: vec![],
             until: None,
@@ -3478,7 +3603,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Das Wetter war heute lang und grau, und wir haben viel ueber alles Moegliche geredet, ueber Arbeit, Familie und den Garten hinter dem Haus.".into(),
                 after: "Das bleibt so!".into(),
-                asks: false
+                short: false
             }
         );
         assert!(matches!(
@@ -3491,7 +3616,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Das bleibt so!".into(),
                 after: "2) Zweitens nichts".into(),
-                asks: false
+                short: false
             }
         );
         assert!(matches!(
@@ -3626,7 +3751,6 @@ pub(crate) mod tests {
             "Wir k\u{fc}ndigen den Mietvertrag zum Mai. :-("
         ));
         assert_eq!(ABBREVIATIONS.len(), 13);
-        assert_eq!(head_chars("abc", 2), "ab...");
         assert_eq!(tail_chars("abc", CONTEXT_CHARS), "abc");
     }
 
@@ -3654,7 +3778,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: String::new(),
                 after: "would you agree on the granularity?".into(),
-                asks: true
+                short: false
             }
         );
         assert_eq!(
@@ -3680,17 +3804,16 @@ pub(crate) mod tests {
                 "wann ist es live?",
             ),
             (
-                "We cancel. no, we keep it - what does it cost? And when?",
+                "We cancel. no, we keep it - what does it cost? And when is it due?",
                 "We cancel. no, we keep it",
-                "what does it cost? And when?",
+                "what does it cost? And when is it due?",
             ),
         ] {
             let after = question.to_string();
-            // Each question is a matter of its own.
             let asked = QuoteCheck::Sentences {
                 before: String::new(),
                 after,
-                asks: false,
+                short: false,
             };
             assert_eq!(msg(text).check_quote(statement), asked);
             assert_eq!(msg(text).check_quote(text), QuoteCheck::Question);
@@ -3716,7 +3839,7 @@ pub(crate) mod tests {
         let real = msg("yes to all - what makes it live from the codex pr?");
         assert!(matches!(
             real.check_quote("yes to all"),
-            QuoteCheck::Sentences { asks: false, .. }
+            QuoteCheck::Sentences { short: false, .. }
         ));
         for text in [
             "yes, but only if the rent stays, ok?",
@@ -3734,8 +3857,8 @@ pub(crate) mod tests {
                 );
             }
         }
-        // A question in a sentence of its own: the statement waits only when
-        // the question limits it.
+        // A question in a sentence of its own: only its length is told, not
+        // whether it limits the statement.
         for (text, q, held) in [
             (
                 "Yes, cancel the contract. Do you know if I need to sign?",
@@ -3747,12 +3870,14 @@ pub(crate) mod tests {
                 "Ja, passt.",
                 false,
             ),
-            ("Ja, passt. Aber was wenn es regnet?", "Ja, passt.", true),
-            ("yes - what does it cost? And if it rains?", "yes", true),
+            ("Ja, passt. Aber was wenn es regnet?", "Ja, passt.", false),
+            ("Ja, passt. Und bei Regen?", "Ja, passt.", true),
+            ("yes - what does it cost? And if it rains?", "yes", false),
+            ("yes - what does it cost? And in May?", "yes", true),
         ] {
             let c = msg(text).check_quote(q);
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                matches!(c, QuoteCheck::Sentences { short, .. } if short == held),
                 "{c:?}"
             );
         }
@@ -3771,7 +3896,7 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: "Morgen mehr.".into(),
                 after: "what does the insurance cost?".into(),
-                asks: false
+                short: false
             }
         );
         for part in ["keep the car for a year", "We keep the car for a"] {
@@ -3850,66 +3975,116 @@ pub(crate) mod tests {
             QuoteCheck::Sentences {
                 before: String::new(),
                 after: "oder doch nicht?".into(),
-                asks: true
+                short: true
             }
         );
         assert!(matches!(
             long.check_quote("den stellplatz behalten wir."),
-            QuoteCheck::Sentences { asks: false, .. }
+            QuoteCheck::Sentences { short: false, .. }
         ));
     }
 
-    /// A statement is held back by a question directly after it that asks
-    /// for a yes or takes it back, in a short message and in a long one, also
-    /// when it is not the first question; never by another question.
+    /// Of what follows a quote the beginning and the end are kept, with `...`
+    /// for the gap: a question of 300 characters that ends in "right?" shows
+    /// it, two that are too long together show the end of the second, and a
+    /// short one between them is kept alone.
     #[test]
-    fn a_question_after_a_statement_holds_it_back_only_when_about_it() {
+    fn what_follows_a_quote_keeps_its_end() {
+        let quote = "We sell the red chair in May.";
+        let after = |next: &str| {
+            let m = msg(&format!(
+                "{}{quote} {next}",
+                "It rained all day. ".repeat(12)
+            ));
+            match m.check_quote(quote) {
+                QuoteCheck::Sentences { after, short, .. } => (after, short),
+                c => panic!("{c:?}"),
+            }
+        };
+        let ends = |s: &str| {
+            let (n, half) = (s.chars().count(), CONTEXT_CHARS / 2);
+            let head: String = s.chars().take(half).collect();
+            let tail: String = s.chars().skip(n - half).collect();
+            format!("{head}...{tail}")
+        };
+        let long = format!(
+            "does the shop{} have a stand for it, right?",
+            " on the corner".repeat(18)
+        );
+        assert_eq!(after(&long), (ends(&long), false));
+        assert!(after(&long).0.ends_with("have a stand for it, right?"));
+        // As long as may be, and one more; characters, not bytes.
+        let fits = format!("kostet {}?", "\u{fc}".repeat(CONTEXT_CHARS - 8));
+        assert_eq!(after(&fits), (fits.clone(), true));
+        let over = format!("was kostet {} denn?", "\u{fc}".repeat(CONTEXT_CHARS - 16));
+        assert_eq!(over.chars().count(), CONTEXT_CHARS + 1);
+        assert_eq!(after(&over), (ends(&over), false));
+        // Several questions, and a sentence that is none.
+        let two = format!(
+            "what does the van{} cost? and who drives it home?",
+            " with a lift".repeat(18)
+        );
+        assert_eq!(after(&two), (ends(&two), false));
+        let none = format!("The blue one{} stays.", " with the arms".repeat(18));
+        assert_eq!(after(&none), (ends(&none), false));
+        // The short one that holds it back is always seen.
+        let much = "what does the van with the lift cost for a day in the second week of May when it rains?";
+        let gap = format!("{much} {much} oder nicht? {much} {much}");
+        assert_eq!(after(&gap), ("oder nicht?".to_string(), true));
+        let first = format!("oder nicht? {much} {much} {much}");
+        assert_eq!(after(&first), (ends(&first), true));
+        let last = format!("{much} {much} {much} oder nicht?");
+        assert_eq!(after(&last), (ends(&last), true));
+    }
+
+    /// Whether one of the questions directly after a statement has at most
+    /// three words, in a short message and in a long one, also when it is not
+    /// the first; what it means is not looked at.
+    #[test]
+    fn a_short_question_after_a_statement_is_told_apart() {
         let filler = "we talked about the balcony and the two old chairs for a long while. ";
         let statement = "sam likes basil, so do i.";
-        for (questions, held) in [
+        for (questions, short) in [
+            ("right?", true),
+            ("oder?", true),
+            ("is that fine?", true),
+            ("ist das ok?", true),
+            ("is that fine now?", false),
+            ("ist das so ok?", false),
+            // A symbol is no word, wherever it stands.
+            ("is that \u{1f33f} fine? \u{1f642}", true),
+            ("is that - fine?", true),
+            ("is that fine now? \u{1f642}", false),
             ("put some more in there?", false),
-            ("does it need sun? is there any dish that needs it?", false),
             ("was kostet ein topf davon?", false),
+            ("would you agree on that?", false),
+            ("does it need sun? is there any dish that needs it?", false),
             ("does it need sun? right?", true),
             ("does it need sun? how much water? or not?", true),
             ("wie viel wasser braucht es? oder doch nicht?", true),
-            ("would you agree?", true),
-            ("unless it rains?", true),
-            // What stands behind a sentence that is no question is not about
-            // it.
+            // What stands behind a sentence that is no question does not
+            // follow the statement.
             ("does it need sun? it is cloudy. right?", false),
         ] {
-            let short = format!("{statement} {questions}");
-            let long = format!("{}{short}", filler.repeat(3));
-            for text in [&short, &long] {
-                if text == &short && questions.contains("cloudy") {
+            let brief = format!("{statement} {questions}");
+            let long = format!("{}{brief}", filler.repeat(3));
+            for text in [&brief, &long] {
+                if text == &brief && questions.contains("cloudy") {
                     continue;
                 }
                 let c = msg(text).check_quote(statement);
                 assert!(
-                    matches!(&c, QuoteCheck::Sentences { asks, after, .. }
-                        if *asks == held && !after.is_empty()),
+                    matches!(&c, QuoteCheck::Sentences { short: s, after, .. }
+                        if *s == short && !after.is_empty()),
                     "{text}: {c:?}"
                 );
             }
         }
-        // The whole question decides, not what is stored of it.
-        let far = format!(
-            "{}{statement} does the shop{} have pots, right?",
-            filler.repeat(3),
-            " on the corner".repeat(20)
-        );
-        let c = msg(&far).check_quote(statement);
-        assert!(
-            matches!(&c, QuoteCheck::Sentences { asks: true, after, .. }
-                if after.starts_with("does the shop") && after.ends_with("have pots, right?")),
-            "{c:?}"
-        );
         // A blank line ends the statement of a short message too.
         for (next, held) in [("put some more in there?", false), ("or not?", true)] {
             let c = msg(&format!("sam likes basil\n\n{next}")).check_quote("sam likes basil");
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                matches!(c, QuoteCheck::Sentences { short, .. } if short == held),
                 "{next}: {c:?}"
             );
         }
@@ -3921,7 +4096,7 @@ pub(crate) mod tests {
             );
             let c = msg(&text).check_quote(statement);
             assert!(
-                matches!(c, QuoteCheck::Sentences { asks, .. } if asks == held),
+                matches!(c, QuoteCheck::Sentences { short, .. } if short == held),
                 "{next}: {c:?}"
             );
         }
@@ -3977,7 +4152,7 @@ pub(crate) mod tests {
                             .trim()
                             .into(),
                         after: question.into(),
-                        asks: false
+                        short: false
                     },
                     "{text}"
                 );
@@ -4001,25 +4176,24 @@ pub(crate) mod tests {
         assert!(!boundary("the rent is 950.", "can you add it?", 0));
     }
 
-    /// The question that holds a statement back is among what is stored
-    /// after it, also when it is not the first or lies past the cut.
+    /// The short question is among what is stored after a statement, also
+    /// when it is not the first, or stands at the end of much text or in the
+    /// middle of it.
     #[test]
-    fn the_question_that_holds_a_statement_back_is_shown() {
+    fn the_short_question_after_a_statement_is_shown() {
         let filler = "we talked about the balcony and the two old chairs for a long while. ";
         let far = format!("does it come{}?", " in a big box".repeat(16));
         for before in ["", &filler.repeat(3)] {
-            for (questions, shown) in [
-                (
-                    "how big is it? or not?".to_string(),
-                    "how big is it? or not?",
-                ),
-                (format!("{far} or not?"), "or not?"),
+            for questions in [
+                "how big is it? or not?".to_string(),
+                format!("{far} or not?"),
+                format!("{far} or not? {far}"),
             ] {
                 let quote = "sam takes the wide desk.";
                 let c = msg(&format!("{before}{quote} {questions}")).check_quote(quote);
                 // A short message is no longer short with so long a question.
                 assert!(
-                    matches!(&c, QuoteCheck::Sentences { after, asks: true, .. } if after == shown),
+                    matches!(&c, QuoteCheck::Sentences { after, short: true, .. } if after.contains("or not?")),
                     "{c:?}"
                 );
             }
@@ -4150,15 +4324,231 @@ pub(crate) mod tests {
             !msg("Vorher. <pasted_content>A </pasted_content> FREMD </pasted_content> Nachher.")
                 .holds_quote("FREMD")
         );
+        // With an id, as the client writes it today, only at the closing tag
+        // with that id: a text pasted there cannot end its own block.
+        let own = |s: &str| Segment::Own(s.into());
+        assert_eq!(
+            segments_of(
+                "Eins. <pasted_content id=\"ab12\">A</pasted_content id=\"ab12\"> Zwei. <pasted_content id=\"cd34\">BC</pasted_content id=\"cd34\"> Drei."
+            ),
+            vec![
+                own("Eins. "),
+                Segment::Pasted(1),
+                own(" Zwei. "),
+                Segment::Pasted(2),
+                own(" Drei."),
+            ]
+        );
+        for inside in [
+            "A</pasted_content> FREMD",
+            "A</pasted_content id=\"cd34\"> FREMD",
+            "A</pasted_content id=ab12> FREMD <pasted_content>",
+        ] {
+            let n = inside.chars().count();
+            let paste = format!("<pasted_content id=\"ab12\">{inside}");
+            assert_eq!(
+                segments_of(&format!("{paste}</pasted_content id=\"ab12\"> Nachher.")),
+                vec![Segment::Pasted(n), own(" Nachher.")],
+                "{inside}"
+            );
+            // Without it: to the end.
+            assert_eq!(segments_of(&paste), vec![Segment::Pasted(n)], "{inside}");
+        }
         // Inline, an unknown tag is text; a known one is a block anywhere.
         assert_eq!(
             segments_of("Nimm <b>das</b> hier."),
             vec![Segment::Own("Nimm <b>das</b> hier.".into())]
         );
         assert_eq!(segments_of("  <x-y:z a=1/>"), vec![Segment::Injected(0)]);
+        // A path in angle brackets is no tag.
+        let path = "<C:/papers/my lease.pdf> says what?";
+        assert_eq!(segments_of(path), vec![Segment::Own(path.into())]);
         assert_eq!(open_tag_at("<3", 0), None);
         assert_eq!(open_tag_at("<a.b c", 0), Some("a.b"));
         assert!(at_line_start("x\n  <", 4));
+    }
+
+    /// The own words of a text.
+    fn own_words(text: &str) -> Vec<String> {
+        let own = |s| match s {
+            Segment::Own(t) => Some(t),
+            _ => None,
+        };
+        let all: Vec<String> = segments_of(text).into_iter().filter_map(own).collect();
+        all.join(" ").split_whitespace().map(String::from).collect()
+    }
+
+    /// A paste may hold the closing tag of a block before it: that block
+    /// does not end there, and the rest of the paste stays a paste.
+    #[test]
+    fn no_block_ends_inside_a_paste() {
+        let paste = |id: &str, t: &str| {
+            format!("<pasted_content id=\"{id}\">{t}</pasted_content id=\"{id}\">")
+        };
+        for name in ["ide_opened_file", "system-reminder", "pasted_content"] {
+            let evil = paste("ab12", &format!("A </{name}> FREMD."));
+            // Closed before the paste, and never closed by the client.
+            for closed in [format!("</{name}>"), String::new()] {
+                let text = format!("<{name}>x{closed}\nLook at this.\n{evil} After.");
+                assert_eq!(own_words(&text), ["After."], "{text}");
+            }
+            // Not even its opening tag has an end.
+            let text = format!("<{name} {evil} After.");
+            assert_eq!(own_words(&text), ["After."], "{text}");
+            // One leads to the next, and to the end where a paste has none.
+            let next = paste("cd34", "B </pasted_content id=\"ab12\"> FREMD.");
+            let text = format!("<{name}>x</{name}> Look. {evil} And {next} After.");
+            assert_eq!(own_words(&text), ["After."], "{text}");
+            let open =
+                format!("<{name}>x</{name}> Look. <pasted_content id=\"ab12\">A </{name}> B");
+            assert!(own_words(&open).is_empty(), "{open}");
+            // Without a foreign tag every word of theirs counts.
+            let text = format!(
+                "<{name} n=1>x</{name}> Look. {} After.",
+                paste("ab12", "A <b>B</b>")
+            );
+            assert_eq!(own_words(&text), ["Look.", "After."], "{text}");
+        }
+        let two = format!(
+            "One. {} Two. {} Three.",
+            paste("ab12", "A"),
+            paste("cd34", "B </pasted_content id=\"ab12\"> FREMD.")
+        );
+        assert_eq!(own_words(&two), ["One.", "Three."]);
+    }
+
+    /// A paste may quote the opening tag of another, or end in one that is
+    /// cut off: it ends at its own closing tag all the same.
+    #[test]
+    fn a_tag_quoted_in_a_paste_takes_no_words_after_it() {
+        for quoted in [
+            "<pasted_content id=\"x\"> pp",
+            "<pasted_content id=\"x\">",
+            "<pasted_content id=\"x",
+            "<pasted_content id=",
+            "<pasted_content ",
+            "<pasted_content> <pasted_content id=\"x\">",
+        ] {
+            let one = |id: &str| {
+                format!("<pasted_content id=\"{id}\">pp {quoted}</pasted_content id=\"{id}\">")
+            };
+            let text = format!("ONE {} TWO", one("a1"));
+            assert_eq!(own_words(&text), ["ONE", "TWO"], "{text}");
+            let text = format!("ONE {} TWO {} THREE", one("a1"), one("b2"));
+            assert_eq!(own_words(&text), ["ONE", "TWO", "THREE"], "{text}");
+        }
+        // Behind that paste a tag without a closing one counts as before,
+        // also when a paste there closes the quoted tag.
+        let text = "<note>x</note><pasted_content id=\"a1\">A </note> <pasted_content id=\"x\"> B</pasted_content id=\"a1\">\n<note><pasted_content id=\"b2\">C </pasted_content id=\"x\"> FREMD";
+        assert!(own_words(text).is_empty(), "{:?}", own_words(text));
+    }
+
+    /// Very many paste tags in a block are read in no time: each looks only
+    /// for a closing tag of its own.
+    #[test]
+    fn a_block_full_of_paste_tags_is_read_quickly() {
+        let begun = std::time::Instant::now();
+        let quoted = "<pasted_content id=\"x\">pp</pasted_content id=\"x\">".repeat(17_000);
+        let bare = "<pasted_content>".repeat(60_000);
+        for text in [
+            format!("ONE <pasted_content id=\"a1\">{quoted}</pasted_content id=\"a1\"> TWO"),
+            format!("ONE\n<note>{quoted}</note> TWO"),
+            format!("ONE\n<note>{bare}</note> TWO"),
+        ] {
+            assert_eq!(own_words(&text), ["ONE", "TWO"]);
+        }
+        assert!(begun.elapsed().as_secs() < 10, "{:?}", begun.elapsed());
+    }
+
+    /// Many messages made of blocks, pastes and words, the pastes with tags
+    /// of all the others in them: no word of a paste comes out as the
+    /// person's, none that did not when a block could end anywhere, and the
+    /// same as then when no tag is foreign. The one exception is a paste that
+    /// holds the closing tag of an earlier one, id and all, and that the
+    /// client did not close.
+    #[test]
+    fn made_up_messages_never_give_a_paste_away() {
+        let mut seed = 0x2545_f491_u32;
+        let mut pick = move |n: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize % n
+        };
+        let ids = ["ab12", "cd34", "ef56"];
+        let names = [
+            "ide_opened_file",
+            "system-reminder",
+            "pasted_content",
+            "note",
+        ];
+        let (mut lost, mut excepted) = (0, 0);
+        for round in 0..20_000 {
+            let foreign = round % 4 != 0;
+            let mut text = String::new();
+            let (mut pastes, mut given_up) = (0, false);
+            for part in 0..2 + pick(5) {
+                let name = names[pick(names.len())];
+                match pick(if foreign { 5 } else { 3 }) {
+                    0 => text += &format!(" own{part} "),
+                    1 => text += &format!("\n<{name}>block{part}</{name}>"),
+                    2 if pastes < ids.len() => {
+                        let id = ids[pastes];
+                        pastes += 1;
+                        text += &format!("<pasted_content id=\"{id}\">");
+                        let begin = text.len();
+                        for k in 0..1 + pick(4) {
+                            // Its own closing tag it cannot know.
+                            let other = ids[(pastes + pick(2)) % ids.len()];
+                            let tag = match pick(if foreign { 7 } else { 1 }) {
+                                0 => String::new(),
+                                1 | 2 => format!("</{name}>"),
+                                3 => format!("</pasted_content id=\"{other}\">"),
+                                4 => format!("\n<{name}>"),
+                                5 => format!("<pasted_content id=\"{other}\">"),
+                                _ => format!("\n</{}>", names[pick(names.len())]),
+                            };
+                            text += &format!(" paste{part}{k} {tag} paste{part}{k} ");
+                        }
+                        if foreign && pick(6) == 0 {
+                            let of = |id| format!("</pasted_content id=\"{id}\">");
+                            let mut earlier = ids[..pastes - 1].iter();
+                            given_up |= earlier.any(|id| text[begin..].contains(&of(id)));
+                        } else {
+                            text += &format!("</pasted_content id=\"{id}\">");
+                        }
+                    }
+                    3 => text += &format!("\n<{name}>"),
+                    _ => text += &format!("\n<{name} "),
+                }
+            }
+            let own = own_words(&text);
+            let given = own.iter().any(|w| w.starts_with("paste"));
+            assert!(!given || given_up, "{text}");
+            excepted += usize::from(given);
+            let before = own_words_before(&text);
+            assert!(own.iter().all(|w| before.contains(w)), "{text}");
+            if foreign {
+                lost += usize::from(before.iter().any(|w| w.starts_with("paste")));
+            } else {
+                assert_eq!(own, before, "{text}");
+            }
+        }
+        // The messages do what they are made for.
+        assert!(lost > 500 && excepted > 0, "{lost} {excepted}");
+    }
+
+    /// The own words when each block ends at the last closing tag of its
+    /// name, wherever that stands.
+    fn own_words_before(text: &str) -> Vec<String> {
+        let (mut own, mut pos) = (String::new(), 0);
+        while let Some((start, name)) = next_block(text, pos) {
+            own += &text[pos..start];
+            own.push(' ');
+            pos = block_at(text, start, name).end;
+        }
+        own += &text[pos..];
+        own.split_whitespace().map(String::from).collect()
     }
 
     /// Item 4: lines of another session are not this session's; user lines

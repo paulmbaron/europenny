@@ -552,13 +552,11 @@ pub fn normal_path(p: &str, drives: &str) -> Option<String> {
     Some(format!("{head}{}", parts.join("/")))
 }
 
-/// A path below `~` with the home folder of this machine.
-fn at_home(p: &str) -> std::borrow::Cow<'_, str> {
-    match p.strip_prefix('~').filter(|r| r.starts_with(['/', '\\'])) {
-        Some(r) => match std::env::home_dir() {
-            Some(h) => format!("{}{r}", h.to_string_lossy()).into(),
-            None => p.into(),
-        },
+/// A path below `~` with the person's home folder.
+pub(crate) fn at_home<'a>(p: &'a str, home: Option<&Path>) -> std::borrow::Cow<'a, str> {
+    let below = p.strip_prefix('~').filter(|r| r.starts_with(['/', '\\']));
+    match below.zip(home) {
+        Some((r, h)) => format!("{}{r}", h.to_string_lossy()).into(),
         None => p.into(),
     }
 }
@@ -824,6 +822,7 @@ pub struct Trace {
 /// Everything `turns` touched, in the order it is met.
 pub fn traces(turns: &[&ChatMessage]) -> Vec<Trace> {
     let drives = drives_of(turns);
+    let home = std::env::home_dir();
     // Per spelling the number of what it names.
     let mut spelled: HashMap<&str, Option<usize>> = HashMap::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
@@ -835,7 +834,7 @@ pub fn traces(turns: &[&ChatMessage]) -> Vec<Trace> {
                 let path = if link {
                     raw.to_string()
                 } else {
-                    normal_path(&at_home(raw), &drives)?
+                    normal_path(&at_home(raw, home.as_deref()), &drives)?
                 };
                 let key = key_of(&path);
                 Some(*seen.entry(key.clone()).or_insert_with(|| {
@@ -1303,11 +1302,11 @@ pub fn render_places(places: &[WorkPlace]) -> String {
 
 impl RecentWork {
     /// Say of every document listed whether the index has an entry for it;
-    /// `known` answers for a whole path.
-    pub fn mark_indexed(&mut self, known: impl Fn(&str) -> bool) {
+    /// `known` answers for a whole path and how the chats came by it.
+    pub fn mark_indexed(&mut self, known: impl Fn(&str, Reach) -> bool) {
         for f in self.places.iter_mut().flat_map(|p| &mut p.files) {
             if kind_of(&f.path) == FileKind::Document {
-                f.indexed = Some(known(&f.path));
+                f.indexed = Some(known(&f.path, f.how));
             }
         }
     }

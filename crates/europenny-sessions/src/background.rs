@@ -24,6 +24,7 @@ use europenny_intake::shown;
 use serde::{Deserialize, Serialize};
 
 use crate::error::SessionError;
+use crate::live::written_within;
 use crate::onboarding::{Check, NIGHTLY_DIR, REPORTS_DIR, Standing};
 use crate::queue::{RUN_ENV, State, not_started, queue_view};
 
@@ -40,7 +41,9 @@ pub const BACKGROUND_ITEM: &str = "background";
 /// The switches' folder below the state folder.
 const SWITCHES: &str = "background";
 const SWITCH_VERSION: u32 = 1;
-/// A chat written to within this time counts as running.
+/// The extension of the file beside a switch that holds [`files_then`].
+const FILES: &str = "files";
+/// A chat written to within this time is still at work: no run reads it.
 const RUNNING_MINUTES: i64 = 30;
 /// A run that left no report after this time went wrong.
 const REPORT_MINUTES: i64 = 60;
@@ -158,7 +161,8 @@ pub struct Switch {
     /// Why the script could not be started then.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_problem: Option<String>,
-    /// Why the last chat that started could not look whether a run is due.
+    /// Why the last chat that started could not look at everything that may
+    /// wait for a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_problem: Option<String>,
     /// Since when a run is due and only chats with another sign-in started.
@@ -296,13 +300,18 @@ fn load(at: &Place) -> Result<Option<Switch>, SessionError> {
     Ok(Some(s))
 }
 
-/// Written whole beside the old one and then put in its place, below the
-/// state folder.
+/// What the state folder keeps of a data folder, as its `json` file.
 pub(crate) fn store(at: &Place, s: &impl Serialize) -> Result<(), SessionError> {
     let file = at.base.with_extension("json");
-    let cannot = |e: std::io::Error| refused(format!("{} cannot be written ({e})", shown(&file)));
     let text = serde_json::to_string_pretty(s)
         .map_err(|e| refused(format!("{} cannot be written ({e})", shown(&file))))?;
+    put(&file, &text)
+}
+
+/// Written whole beside the old one and then put in its place, below the
+/// state folder.
+fn put(file: &Path, text: &str) -> Result<(), SessionError> {
+    let cannot = |e: std::io::Error| refused(format!("{} cannot be written ({e})", shown(file)));
     if let Some(folder) = file.parent() {
         std::fs::create_dir_all(folder).map_err(cannot)?;
     }
@@ -311,7 +320,30 @@ pub(crate) fn store(at: &Place, s: &impl Serialize) -> Result<(), SessionError> 
     f.write_all(text.as_bytes()).map_err(cannot)?;
     f.sync_all().map_err(cannot)?;
     drop(f);
-    std::fs::rename(&new, &file).map_err(cannot)
+    std::fs::rename(&new, file).map_err(cannot)
+}
+
+/// The files that waited when the last run started, as [`files_waiting`]
+/// marks them. In a file of its own beside the switch: versions up to 0.1.4
+/// read no switch with a field they do not know. One that is not there or
+/// cannot be read counts as none.
+fn files_then(at: &Place) -> Option<String> {
+    let bytes = small_file(&at.base.with_extension(FILES)).ok().flatten()?;
+    Some(String::from_utf8(bytes).ok()?.trim().to_string())
+}
+
+/// Keep that mark, under the switch's lock; without one nothing stays.
+fn keep_files(at: &Place, mark: Option<&str>) -> Result<(), SessionError> {
+    let file = at.base.with_extension(FILES);
+    match mark {
+        Some(m) => put(&file, m),
+        None => match std::fs::remove_file(&file) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(refused(format!("{} cannot be removed ({e})", shown(&file))))
+            }
+            _ => Ok(()),
+        },
+    }
 }
 
 /// Hold the switch's lock, released when the file closes or the process
@@ -404,7 +436,7 @@ fn run_problem(dir: &Path) -> Option<String> {
 /// Switch the background start on for `data`, on this computer: on the
 /// person's word only. The run's files must lie in [`run_folder`] already.
 /// `sign_in` is that of the chat or terminal it is switched on from. When a
-/// run last started is kept.
+/// run last started is kept, not which files it started with.
 pub fn switch_on(
     state: &Path,
     data: &Path,
@@ -422,6 +454,7 @@ pub fn switch_on(
         return Err(refused(why));
     }
     let _held = hold(&at, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
+    keep_files(&at, None)?;
     // One that cannot be read is replaced: this is the person's word.
     let old = load(&at).ok().flatten();
     let salt = new_salt();
@@ -451,6 +484,8 @@ pub fn switch_off(state: &Path, data: &Path, now: &str) -> Result<bool, SessionE
         return Ok(false);
     }
     let _held = hold(&at, SWITCH_WAIT)?.ok_or_else(|| refused(BUSY))?;
+    // Switching on forgets it as well, so a failure here keeps nothing on.
+    let _ = keep_files(&at, None);
     let Ok(Some(mut s)) = load(&at) else {
         // Not to be understood: gone is as good as off.
         std::fs::remove_file(&file)
@@ -660,7 +695,7 @@ pub enum NotDue {
     Broken(String),
     /// The last one was too short a time ago; the next can start then.
     TooSoon(DateTime<Utc>),
-    /// No chat waits to be read.
+    /// No chat waits to be read, and no file the last run did not see.
     NothingWaits,
     /// This chat's Claude is signed in elsewhere than when it was switched
     /// on, or talks to another endpoint.
@@ -710,10 +745,6 @@ pub fn waiting_for_run(
     starting: Option<&str>,
     now: DateTime<Utc>,
 ) -> Result<usize, SessionError> {
-    let running = |modified: &str| {
-        // A time well ahead of the clock is a mistake, not a chat at work.
-        parse(modified).is_some_and(|t| (now - t).abs() < TimeDelta::minutes(RUNNING_MINUTES))
-    };
     Ok(queue_view(data)?
         .entries
         .iter()
@@ -721,9 +752,51 @@ pub fn waiting_for_run(
             matches!(e.state, State::New | State::Archived)
                 && !not_started(e)
                 && Some(e.session_id.as_str()) != starting
-                && !e.modified.as_deref().is_some_and(running)
+                && !written_within(e.modified.as_deref(), now, RUNNING_MINUTES)
         })
         .count())
+}
+
+/// The files of the index roots that are new or changed since they were read,
+/// as one mark that is another as soon as one of them is: over path, state,
+/// size and time. `None` when none waits. Opens none of them and writes
+/// nothing; a file whose time alone changed counts, as only its content would
+/// tell.
+pub fn files_waiting(data: &Path) -> Result<Option<String>, SessionError> {
+    let todo = europenny_intake::index_todo(
+        &europenny_intake::IntakeConfig::new(data),
+        &europenny_intake::TodoOptions {
+            limit: usize::MAX,
+            report_only: true,
+            ..Default::default()
+        },
+    )
+    .map_err(|e| refused(format!("the files that wait could not be listed: {e}")))?;
+    let mut text = String::new();
+    for f in todo.next.iter().flat_map(|g| &g.files) {
+        let time = std::fs::symlink_metadata(data.join(&f.path)).and_then(|m| m.modified());
+        let time = time.ok().map(|t| DateTime::<Utc>::from(t).to_rfc3339());
+        text.push_str(&format!(
+            "{}\t{:?}\t{}\t{time:?}\n",
+            f.path, f.state, f.size
+        ));
+    }
+    Ok((!text.is_empty()).then(|| sha256_hex(text.as_bytes())))
+}
+
+/// Whether files alone are reason enough for a run: some wait, and they are
+/// not just those the last run started with. What that one left it could not
+/// read, or it left it to the person; a run for the same files every few days
+/// would only use the plan up. One that used nothing or left no report has
+/// not tried them. A pure decision.
+pub fn files_due(now: Option<&str>, then: Option<&str>, last: Option<&LastRun>) -> bool {
+    let tried = last.is_some_and(|l| {
+        !matches!(
+            l.result,
+            RunResult::NoReport | RunResult::Failed { used: false, .. }
+        )
+    });
+    now.is_some() && !(tried && now == then)
 }
 
 /// A run to be started now, already recorded as started.
@@ -747,9 +820,29 @@ pub fn claim(
 ) -> Result<Result<Claim, NotDue>, SessionError> {
     let at = parse(now).ok_or_else(|| refused("the time now cannot be read"))?;
     let place = place(state, data, SWITCHES)?;
-    if !load(&place)?.is_some_and(|s| s.on) {
+    // What the switch `s` says with so much waiting, and the last run.
+    let due_with = |s: &Switch, waiting: usize| {
+        let last = last_run(Some(s), last_report(&place.path).map_err(refused)?, at);
+        let broken = run_problem(&place.base);
+        let due = due(
+            s.on,
+            s.every_days,
+            broken.as_deref(),
+            last.as_ref(),
+            waiting,
+            at,
+        );
+        Ok::<_, SessionError>((due, last))
+    };
+    let Some(s) = load(&place)?.filter(|s| s.on) else {
         return Ok(Err(NotDue::Off));
-    }
+    };
+    // The files are looked at only when all else is due, and before the lock
+    // is taken: that walks their folders, which can take long.
+    let files = match due_with(&s, 1) {
+        Ok((Ok(()), _)) => files_waiting(&place.path),
+        _ => Ok(None),
+    };
     let Some(_held) = hold(&place, Duration::ZERO)? else {
         return Ok(Err(NotDue::Taken));
     };
@@ -763,17 +856,17 @@ pub fn claim(
         s.other_sign_in = None;
     }
     let look = || -> Result<Result<(), NotDue>, SessionError> {
-        let last = last_run(Some(&was), last_report(&place.path).map_err(refused)?, at);
-        let waiting = waiting_for_run(&place.path, starting, at)?;
-        let broken = run_problem(&place.base);
-        let due = due(
-            was.on,
-            was.every_days,
-            broken.as_deref(),
-            last.as_ref(),
-            waiting,
-            at,
-        );
+        let chats = waiting_for_run(&place.path, starting, at)?;
+        let (due, last) = due_with(&was, chats)?;
+        let now = files.as_ref().ok().and_then(|f| f.as_deref());
+        let due = match due {
+            Err(NotDue::NothingWaits)
+                if files_due(now, files_then(&place).as_deref(), last.as_ref()) =>
+            {
+                Ok(())
+            }
+            due => due,
+        };
         Ok(due.and(if same {
             Ok(())
         } else {
@@ -782,7 +875,9 @@ pub fn claim(
     };
     let out = look();
     let stamp = || at.to_rfc3339_opts(SecondsFormat::Millis, true);
-    s.look_problem = out.as_ref().err().map(|e| first_line(&e.to_string()));
+    // Files that cannot be listed hold up no run for chats, and are said.
+    let problem = out.as_ref().err().or(files.as_ref().err());
+    s.look_problem = problem.map(|e| first_line(&e.to_string()));
     match &out {
         Ok(Ok(())) => {
             s.last_start = Some(stamp());
@@ -795,6 +890,17 @@ pub fn claim(
     }
     if s != was {
         store(&place, &s)?;
+    }
+    match (&out, files) {
+        // After the start: a crash between the two leaves a run without a
+        // report, which has tried no file. A mark that cannot be kept costs
+        // one run more.
+        (Ok(Ok(())), files) => {
+            let _ = keep_files(&place, files.ok().flatten().as_deref());
+        }
+        // Then it is not known whether any waits.
+        (Ok(Err(NotDue::NothingWaits)), Err(e)) => return Err(e),
+        _ => {}
     }
     let script = place.base.join(RUN_SCRIPT);
     Ok(out?.map(|()| Claim { script }))
@@ -912,7 +1018,7 @@ pub(crate) fn background_check(data: &Path, state: Option<&Path>, now: &str) -> 
         }
         if let Some(why) = &s.look_problem {
             return broken(&format!(
-                "the last chat that started could not look whether a run is due: {why}; {told}"
+                "the last chat that started could not look at everything that may wait: {why}; {told}"
             ));
         }
         let since = last.as_ref().map(|l| l.at).max(parse(&s.changed));

@@ -21,7 +21,7 @@ Ask them to open a new chat, in this program or another one that is connected, a
 Name in one message what the status shows as missing, each in half a line with what it brings, and ask once for all of it: "All of it, or shall I leave something out?"
 - pointer: a short note in their standing instructions, so that every chat thinks of Penny. Show the block under the status, add it at the end of the file, once; change nothing else there, but name lines that send chats to other notes for the same things.
 - codex: the same memory in Codex (docs/CODEX.md, "Connect once" and "Teach Codex when to look"), with the same folder.
-- background: she catches up in the background when a chat starts, at most every two days, on their plan, with a limit per run. `europenny nightly --data <folder> --at-start`. Only for a computer that is on at night: the scheduler lines it prints without `--at-start` instead. Without either, chats that noted nothing wait until someone asks.
+- background: when a chat starts and chats or new or changed files wait, she reads them in the background, at most every two days, on their plan, with a limit per run. `europenny nightly --data <folder> --at-start`. Only for a computer that is on at night: the scheduler lines it prints without `--at-start` instead. Without either, chats that noted nothing and new files wait until someone asks.
 Do them yourself, check each one, and report one line each. What fails: say so, with the one thing that fixes it.
 That document: https://github.com/paulmbaron/europenny/tree/main/docs
 

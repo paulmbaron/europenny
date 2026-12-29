@@ -15,7 +15,8 @@
 //! from, a turn an automation started, a whole thread that a subagent, a
 //! script or the client itself started. In a message, the context an editor
 //! puts before the request and the quoted question before an answer are not
-//! the person's words. A kind the reader does not know is counted and said.
+//! the person's words; when no request is found after such context, none of it
+//! is taken for their words. A kind the reader does not know is counted and said.
 
 use serde_json::Value;
 
@@ -24,6 +25,12 @@ use crate::kinds::{FileKind, kind_of, page_of, publishes};
 
 /// Editors put open files and the selection before it, then the request.
 const REQUEST: &str = "## My request for Codex:";
+/// How the line begins that ends what the client put before the words.
+const MY_REQUEST: &str = "## My request";
+/// The sections the desktop app and the editors put before the words: what
+/// is open there, and the files the person put into the message.
+const CONTEXT: &str = "# Context from my IDE setup:";
+const MENTIONED: &str = "# Files mentioned by the user:";
 /// Starts the line that quotes the question an answer answers.
 const QUOTED_QUESTION: &str = "> Re: ";
 /// How long after a turn started its first line may be written; a copied
@@ -65,8 +72,8 @@ pub(super) struct State {
     /// The turn was copied from another thread, whoever started it.
     copied: bool,
     shape: Option<Shape>,
-    /// Forked with the older shape, whose copied lines name no thread.
-    forked: bool,
+    /// Forked: in the older shape its copied lines name no thread.
+    pub(super) forked: bool,
     /// The folder of the turn.
     cwd: Option<String>,
     /// The turns so far that count when some are taken back.
@@ -191,14 +198,21 @@ pub(super) fn not_the_persons(meta: &Value) -> Option<String> {
 /// A folder or file as the client writes it, a plain path or a `file:` URI,
 /// as a plain path. `None` for another scheme or another machine. A pure
 /// decision.
-fn plain_path(p: &str) -> Option<String> {
+pub(crate) fn plain_path(p: &str) -> Option<String> {
     let Some(rest) = p.strip_prefix("file://") else {
         return (!p.contains("://")).then(|| p.to_string());
     };
     // `file://server/share` names another machine.
-    let rest = rest.strip_prefix('/')?;
-    let mut bytes = Vec::with_capacity(rest.len());
-    let mut it = rest.bytes();
+    let path = decoded(rest.strip_prefix('/')?)?;
+    let drive = path.as_bytes().get(1) == Some(&b':');
+    Some(if drive { path } else { format!("/{path}") })
+}
+
+/// `s` of a link with each `%20` as the sign it stands for; `None` when a
+/// `%` stands for none.
+pub(crate) fn decoded(s: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(s.len());
+    let mut it = s.bytes();
     while let Some(b) = it.next() {
         if b == b'%' {
             let h = char::from(it.next()?).to_digit(16)?;
@@ -208,9 +222,7 @@ fn plain_path(p: &str) -> Option<String> {
             bytes.push(b);
         }
     }
-    let path = String::from_utf8(bytes).ok()?;
-    let drive = path.as_bytes().get(1) == Some(&b':');
-    Some(if drive { path } else { format!("/{path}") })
+    String::from_utf8(bytes).ok()
 }
 
 /// `p` as a whole path: a relative one in the folder of the turn.
@@ -262,16 +274,50 @@ fn command_line(args: &[&str]) -> (String, bool) {
     (words.join(" "), ps)
 }
 
+/// True for a message that starts with what the client puts before the
+/// words.
+fn wrapped(t: &str) -> bool {
+    let t = t.trim_start();
+    t.starts_with(MENTIONED) || t.starts_with(CONTEXT)
+}
+
+/// Where the last line that begins with [`REQUEST`] starts, and where the
+/// words after it do; without one the last that begins with [`MY_REQUEST`],
+/// which may be a heading of the person's. The last one: a file shown before
+/// it may hold the same words.
+fn request(t: &str) -> Option<(usize, usize)> {
+    let mut at = 0;
+    let (mut known, mut other) = (None, None);
+    for line in t.split_inclusive('\n') {
+        if line.starts_with(REQUEST) {
+            known = Some((at, at + REQUEST.len()));
+        } else if line.starts_with(MY_REQUEST) {
+            other = Some((at, at + line.len()));
+        }
+        at += line.len();
+    }
+    known.or(other)
+}
+
+/// True for a wrapped message without a request: none of it is known to be
+/// the person's.
+fn only_wrapper(t: &str) -> bool {
+    wrapped(t) && request(t).is_none()
+}
+
 /// A message the client marks as user input, cut into the person's own
-/// words and what the client put there: everything before the request an
-/// editor marks, lines quoting the question answered, and tagged blocks.
+/// words and what the client put there: everything before the request,
+/// lines quoting the question answered, and tagged blocks.
 fn message(t: &str) -> Vec<Segment> {
     let mut out = Vec::new();
     let mut t = t;
-    // The last mark: a file shown before it may hold the same words.
-    if let Some(i) = t.rfind(REQUEST) {
-        out.push(Segment::Injected(t[..i].chars().count()));
-        t = &t[i + REQUEST.len()..];
+    let cut = match wrapped(t) {
+        true => Some(request(t).unwrap_or((t.len(), t.len()))),
+        false => t.rfind(REQUEST).map(|i| (i, i + REQUEST.len())),
+    };
+    if let Some((end, words)) = cut {
+        out.push(Segment::Injected(t[..end].chars().count()));
+        t = &t[words..];
     }
     let mut own = String::new();
     for line in t.split_inclusive('\n') {
@@ -284,6 +330,29 @@ fn message(t: &str) -> Vec<Segment> {
     }
     out.extend(segments_of(&own));
     out
+}
+
+/// The files the person put into the message: the client lists each before
+/// the words as a heading `## <name>: <path>` (openai/codex issue 42012). A
+/// pure decision.
+fn mentioned(t: &str) -> Vec<String> {
+    if !wrapped(t) {
+        return Vec::new();
+    }
+    t.lines()
+        .skip_while(|l| l.trim_end() != MENTIONED)
+        .skip(1)
+        .take_while(|l| !l.starts_with("# ") && !l.starts_with(MY_REQUEST))
+        .filter_map(|l| {
+            let l = l.strip_prefix("## ")?.trim_end();
+            // The name in front is that of the path: nothing else is one.
+            l.match_indices(": ").find_map(|(i, sep)| {
+                let (name, path) = (&l[..i], &l[i + sep.len()..]);
+                let last = path.rsplit(['/', '\\']).next();
+                (last == Some(name) && crate::commands::absolute(path)).then(|| path.to_string())
+            })
+        })
+        .collect()
 }
 
 /// The parts of a user item; `None` when one has a shape the reader does
@@ -364,6 +433,8 @@ pub(super) fn line(b: &mut Builder, bytes: &[u8]) {
         _ => {
             b.stats.skipped += 1;
             if !b.codex.copied {
+                // Long work without a word: the chat goes on.
+                b.time(at);
                 call(b, p);
             }
         }
@@ -483,18 +554,21 @@ fn event(b: &mut Builder, p: &Value, at: Option<&str>) {
                 s.extend((0..n("images") + n("local_images")).map(|_| Segment::Image));
                 s
             });
-            typed(b, Shape::Events, words, at, copied);
+            let texts: Vec<&str> = text(p, "message").into_iter().collect();
+            typed(b, Shape::Events, words, &texts, at, copied);
         }
         _ if copied => b.stats.skipped += 1,
         "agent_message" => said(b, text(p, "message"), at),
         "patch_apply_end" => {
             b.stats.skipped += 1;
+            b.time(at);
             if p.get("success").and_then(Value::as_bool) != Some(false) {
                 changed(b, p, at);
             }
         }
         "mcp_tool_call_end" => {
             b.stats.skipped += 1;
+            b.time(at);
             let result = p.get("result").and_then(|r| r.get("Ok"));
             if let Some(i) = p.get("invocation") {
                 tool(b, i, result);
@@ -514,7 +588,13 @@ fn finished(b: &mut Builder, item: &Value, at: Option<&str>, copied: bool) {
         return;
     };
     if kind == "UserMessage" {
-        return typed(b, Shape::Items, item_message(item), at, copied);
+        let parts = item.get("content").and_then(Value::as_array);
+        let texts: Vec<&str> = parts
+            .into_iter()
+            .flatten()
+            .filter_map(|c| text(c, "text"))
+            .collect();
+        return typed(b, Shape::Items, item_message(item), &texts, at, copied);
     }
     if copied {
         b.stats.skipped += 1;
@@ -528,6 +608,7 @@ fn finished(b: &mut Builder, item: &Value, at: Option<&str>, copied: bool) {
         return said(b, t.map(|t| t.concat()).as_deref(), at);
     }
     b.stats.skipped += 1;
+    b.time(at);
     match kind {
         "CommandExecution" => {
             let args: Vec<&str> = item
@@ -613,11 +694,12 @@ fn taken_back(b: &mut Builder, n: usize) {
     }
 }
 
-/// A message the client marks as user input.
+/// A message the client marks as user input, `texts` as it is written.
 fn typed(
     b: &mut Builder,
     shape: Shape,
     words: Option<Vec<Segment>>,
+    texts: &[&str],
     at: Option<&str>,
     copied: bool,
 ) {
@@ -644,6 +726,7 @@ fn typed(
         b.stats.unparsable += 1;
         return;
     };
+    b.stats.without_words += u64::from(texts.iter().any(|t| only_wrapper(t)));
     let time = b.time(at);
     // Codex marks no paste.
     b.candidate(words, Vec::new(), time, true, false, false);
@@ -651,6 +734,10 @@ fn typed(
     if let Some(t) = b.codex.turns.last_mut() {
         t.messages.extend(i);
     }
+    b.turn().merge(Touched {
+        handed: texts.iter().flat_map(|t| mentioned(t)).collect(),
+        ..Touched::default()
+    });
     let cwd = b.codex.cwd.clone();
     here(b, at, cwd);
 }
@@ -938,6 +1025,100 @@ pub(crate) mod tests {
         }
     }
 
+    /// The desktop app lists the files put into a message before the words.
+    #[test]
+    fn files_put_into_a_message_are_handed_over() {
+        let put = |ask: &str| {
+            format!(
+                "# Files mentioned by the user:\n\n## policy 88: new.pdf: C:/Users/w/Downloads/policy 88: new.pdf\n\n## b.md: /w/out/b.md\n\n## other.md: /w/out/c.md\n\n## d.md: out/d.md\n\n{ask}\nWhat does it cost?\n## e.md: /w/e.md"
+            )
+        };
+        let open = "# Context from my IDE setup:\n\n## Active file: a.md\n\n## Open tabs:\n- a.md: /w/a.md\n\n";
+        let old = put(REQUEST);
+        let older_shape = json!({"type": "user_message", "message": old});
+        let t = read(&[
+            head(T1, THREAD, json!({})),
+            user(T1, THREAD, &old),
+            user(T2, THREAD, &put("## My request:")),
+            user(T2, THREAD, &format!("{open}{old}")),
+            user(T3, THREAD, &format!("{open}{REQUEST}\nGo on.")),
+            user(
+                T3,
+                THREAD,
+                "It said:\n# Files mentioned by the user:\n\n## b.md: /w/out/b.md",
+            ),
+        ])
+        .unwrap();
+        let handed: Vec<usize> = t.messages.iter().map(|m| m.handed.len()).collect();
+        assert_eq!(handed, [2, 2, 2, 0, 0]);
+        assert_eq!(
+            t.messages[0].handed,
+            ["C:/Users/w/Downloads/policy 88: new.pdf", "/w/out/b.md"]
+        );
+        assert!(!t.messages[0].holds_quote("policy 88"));
+        let t = read(&[
+            head(T1, THREAD, json!({})),
+            row(T1, "event_msg", older_shape),
+        ])
+        .unwrap();
+        assert_eq!(t.messages[0].handed.len(), 2);
+    }
+
+    /// Another heading than the one known, and none at all.
+    #[test]
+    fn a_message_that_begins_with_what_the_client_puts_there_ends_it_or_is_not_quotable() {
+        let open = "# Context from my IDE setup:\n\n## Open tabs:\n- a.md: /w/a.md\n\n";
+        let files = "# Files mentioned by the user:\n\n## b.md: /w/b.md\n\n";
+        let t = read(&[
+            head(T1, THREAD, json!({})),
+            user(
+                T1,
+                THREAD,
+                &format!("{open}## My request:\nPay the first half."),
+            ),
+            user(
+                T1,
+                THREAD,
+                &format!("{files}## My request for this file (v2)\nKeep it."),
+            ),
+            user(
+                T1,
+                THREAD,
+                &format!("{open}## My request:\nPay it all.\n## My request:\nPay nothing."),
+            ),
+            user(T2, THREAD, &format!("{open}Pay it all.")),
+            user(
+                T2,
+                THREAD,
+                &format!("{files}Text of b.md: ## My request: pay"),
+            ),
+            user(T3, THREAD, "Not wrapped.\n## My request: none."),
+            // The person's own heading below the known one is no cut.
+            user(
+                T3,
+                THREAD,
+                &format!("{open}{REQUEST}\nWrite this:\n## My requests to the landlord\nHeat."),
+            ),
+        ])
+        .unwrap();
+        assert_eq!(
+            words(&t),
+            [
+                "Pay the first half.",
+                "Keep it.",
+                "Pay nothing.",
+                "",
+                "",
+                "Not wrapped. ## My request: none.",
+                "Write this: ## My requests to the landlord Heat."
+            ]
+        );
+        assert!(!t.messages[3].holds_quote("Pay it all"));
+        assert_eq!(t.stats.without_words, 2);
+        // The file is handed over all the same.
+        assert_eq!(t.messages[4].handed, ["/w/b.md"]);
+    }
+
     #[test]
     fn copied_and_automated_turns_are_counted_not_read() {
         // Newer shape: a copied item names the thread it came from.
@@ -952,6 +1133,7 @@ pub(crate) mod tests {
         ])
         .unwrap();
         assert_eq!(words(&t), ["New words."]);
+        assert!(t.forked);
         assert_eq!(t.stats.foreign_session, 1);
         assert_eq!(t.messages[0].asked, None);
         // Older shape: only the start of the turn tells.

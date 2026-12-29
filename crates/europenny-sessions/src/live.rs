@@ -8,6 +8,7 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use chrono::{DateTime, TimeDelta, Utc};
 use europenny_intake::{JournalEntry, JournalLock};
 use serde_json::Value;
 
@@ -21,6 +22,14 @@ use crate::transcript::{Probe, probe};
 
 /// What a session tool takes for the chat that is calling it.
 pub const CURRENT: &str = "current";
+
+/// Whether something was written to a chat, `last`, at most `minutes` ago. A
+/// time well ahead of the clock is a mistake, not a chat at work. A pure
+/// decision.
+pub(crate) fn written_within(last: Option<&str>, now: DateTime<Utc>, minutes: i64) -> bool {
+    last.and_then(|t| DateTime::parse_from_rfc3339(t).ok())
+        .is_some_and(|t| (now - t.to_utc()).abs() <= TimeDelta::minutes(minutes))
+}
 
 /// The chat that sent a call, as its client says beside the call, where the
 /// model has no hand in it. It only finds the transcript: what the person

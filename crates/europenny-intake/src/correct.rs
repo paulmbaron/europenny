@@ -5,7 +5,8 @@
 //! would live on in the old one. Writing the same id again, with no
 //! originals and the same `source` (or none), replaces the sheet file. The
 //! originals and the source are carried over, never touched; the earlier
-//! version is kept in `_europenny/replaced/`. Only with the person present
+//! version is kept in `_europenny/replaced/`, as is an index entry that is
+//! replaced whole ([`keep`]). Only with the person present
 //! ([`IntakeConfig::person_present`]), and never for a reviewed sheet:
 //! that one is replaced by a new sheet with `supersedes`.
 
@@ -250,19 +251,28 @@ pub(crate) fn plan(
     canonical_inside(root_canon, sheet)?;
     let bytes = std::fs::read(sheet).map_err(|e| format!("cannot read `{id}`: {e}"))?;
     let old_sha256 = europenny_facts::sha256_hex(&bytes);
-    // Shorter than an id may be, so that the hash fits.
-    let start: String = id.chars().take(100).collect();
-    let kept = format!(
-        "_europenny/{KEPT_DIR}/{start}-{}.md",
-        old_sha256.get(..12).unwrap_or(&old_sha256)
-    );
     Ok(Correction {
-        kept,
+        kept: kept_as(id, &old_sha256),
         changes,
         sheet: old.path.clone(),
         id: id.clone(),
         old_sha256,
     })
+}
+
+/// Where the earlier version of `name` with this SHA-256 is kept, relative
+/// to the data folder.
+pub(crate) fn kept_as(name: &str, sha256: &str) -> String {
+    // Shorter than an id may be, so that the hash fits.
+    let start: String = name.chars().take(100).collect();
+    let hash = sha256.get(..12).unwrap_or(sha256);
+    format!("_europenny/{KEPT_DIR}/{start}-{hash}.md")
+}
+
+/// Keep `old` as `kept` ([`kept_as`]).
+pub(crate) fn keep(data_dir: &Path, kept: &str, old: &[u8]) -> Result<PathBuf, String> {
+    let dir = tool_subdir(data_dir, &[KEPT_DIR])?;
+    replace_tool_file(&dir, kept.rsplit('/').next().unwrap_or_default(), old)
 }
 
 /// Keep the earlier version, log what follows, then replace the sheet in
@@ -280,9 +290,7 @@ pub(crate) fn replace(
     if europenny_facts::sha256_hex(&old) != c.old_sha256 {
         return Err("the sheet changed meanwhile; read it again and check the draft again".into());
     }
-    let dir = tool_subdir(&cfg.data_dir, &[KEPT_DIR])?;
-    let name = c.kept.rsplit('/').next().unwrap_or_default();
-    let kept = replace_tool_file(&dir, name, &old)?;
+    let kept = keep(&cfg.data_dir, &c.kept, &old)?;
     if let Some(l) = lock {
         l.verify("commit")?;
         let entry = JournalEntry::new("sheet_write", "ok_correcting")

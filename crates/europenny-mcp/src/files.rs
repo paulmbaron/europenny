@@ -42,11 +42,11 @@ pub(crate) fn definition() -> ToolDef {
         description: "What the index holds about the person's files (ledgers, notes, drafts, research folders): without arguments the roots with their entry counts; with folder, subject, kind or query the matching entries, one line each (path, kind, title, date, state: current, stale, gone, unchecked); with path one whole entry with its facts and deadlines. Entries are written by a session, not checked: open the file for the full text.",
         input_schema: schema(
             json!({
-                "folder": {"type": "string", "maxLength": 256, "description": "Only entries in this folder: a top-level folder or any folder below it."},
+                "folder": {"type": "string", "maxLength": 256, "description": "Only entries in this folder: a top-level folder (with the files elsewhere that belong to it) or any folder below it."},
                 "subject": {"type": "string", "maxLength": 256, "description": "Only entries that name this subject."},
                 "kind": {"type": "string", "maxLength": 64, "description": "Only entries of this kind (ledger, note, draft, letter, research, ...)."},
                 "query": {"type": "string", "maxLength": 256, "description": "Only entries whose path, title, summary, subjects or facts hold every word."},
-                "path": {"type": "string", "maxLength": 1024, "description": "One entry in full, by the path of its file (a folder ends with /)."},
+                "path": {"type": "string", "maxLength": 1024, "description": "One entry in full, by the path of its file (a folder ends with /; a file outside the data folder has its whole path)."},
                 "limit": {"type": "integer", "minimum": 1, "maximum": MAX_FILES_LIMIT, "description": "Most entries listed; default 30."},
                 "offset": {"type": "integer", "minimum": 0, "description": "Entries to skip, for the next page."},
             }),
@@ -118,8 +118,12 @@ impl Filter {
     /// Whether `e` passes every filter given. A pure decision on the entry.
     pub(crate) fn admits(&self, e: &Entry) -> bool {
         let path = e.path.to_lowercase();
+        let below = |f: &str| {
+            let path = path.trim_start_matches('/');
+            path.trim_end_matches('/') == f || path.starts_with(&format!("{f}/"))
+        };
         let in_folder = self.folder.as_deref().is_none_or(|f| {
-            f.is_empty() || path.trim_end_matches('/') == f || path.starts_with(&format!("{f}/"))
+            f.is_empty() || below(f) || e.is_outside() && e.root().to_lowercase() == f
         });
         let subject = self
             .subject
@@ -317,6 +321,8 @@ fn roots(
         } else {
             format!(" ({})", extra.join(", "))
         };
+        // A file outside the data folder that is not worth keeping has none.
+        let root = if root.is_empty() { "(no area)" } else { root };
         let _ = writeln!(s, "  {root}: {}{extra}", c.entries);
     }
     if !idx.issues().is_empty() {
@@ -358,6 +364,9 @@ fn one_entry(
     let state = match m {
         EntryMark::Current => "current".to_string(),
         EntryMark::Stale => "stale: the file changed since the entry was written".to_string(),
+        EntryMark::Gone if e.is_outside() => {
+            "gone: the file was deleted or moved; the entry holds what was read".to_string()
+        }
         EntryMark::Gone => "gone: the file is not there".to_string(),
         other => other.as_str().to_string(),
     };

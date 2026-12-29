@@ -6,7 +6,7 @@
           {
             "type": "command",
             "command": "europenny",
-            "args": ["session", "mark", "--data", "${user_config.data_dir}", "--plugin-version", "0.1.4"],
+            "args": ["session", "mark", "--data", "${user_config.data_dir}", "--plugin-version", "0.1.5"],
             "timeout": 10
           },
           {
@@ -15,6 +15,18 @@
             "args": ["session", "sweep", "--data", "${user_config.data_dir}", "--quiet"],
             "async": true,
             "timeout": 120
+          }
+        ]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "europenny",
+            "args": ["session", "mark", "--data", "${user_config.data_dir}"],
+            "timeout": 5
           }
         ]
       }

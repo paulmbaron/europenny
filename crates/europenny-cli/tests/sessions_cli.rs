@@ -125,6 +125,49 @@ fn mark_with_broken_stdin_exits_zero_with_one_line() {
     assert_eq!(spool_count(&w.data), 0);
 }
 
+/// The hook of a message the person sends: it ends with 0 whatever comes in,
+/// says nothing where there is nothing to say, and writes nothing. What it
+/// says is tested where temporary folders count as a person's.
+#[test]
+fn a_message_sent_is_never_held_up_and_leaves_no_trace() {
+    let w = world();
+    let d = w.data.to_str().unwrap();
+    std::fs::create_dir_all(w.data.join("_europenny")).unwrap();
+    let files = || {
+        let mut n = 0;
+        let mut left = vec![w.data.clone()];
+        while let Some(dir) = left.pop() {
+            for e in std::fs::read_dir(dir).unwrap() {
+                let p = e.unwrap().path();
+                n += 1;
+                left.extend(p.is_dir().then_some(p));
+            }
+        }
+        n
+    };
+    let before = files();
+    let mut input: serde_json::Value = serde_json::from_slice(&hook_input(&w)).unwrap();
+    input["hook_event_name"] = serde_json::json!("UserPromptSubmit");
+    let missing = w.data.join("missing");
+    let long = "x/y ".repeat(40_000);
+    for prompt in ["Hello.", "Read \"C:/none/a.pdf\" and /none/b.pdf.", &long] {
+        input["prompt"] = serde_json::json!(prompt);
+        for data in [d, missing.to_str().unwrap()] {
+            for env in [None, Some(("EUROPENNY_SESSION_RUN", "1"))] {
+                let args = ["session", "mark", "--data", data];
+                let out = run(&args, input.to_string().as_bytes(), env);
+                assert_eq!(out.status.code(), Some(0));
+                assert!(out.stdout.is_empty());
+            }
+        }
+    }
+    let odd = b"{\"hook_event_name\": \"UserPromptSubmit\", \"prompt\": [\"/\"]}";
+    let out = run(&["session", "mark", "--data", d], odd, None);
+    assert_eq!((out.status.code(), out.stdout.len()), (Some(0), 0));
+    assert_eq!(files(), before);
+    assert!(!missing.exists());
+}
+
 #[test]
 fn mark_registers_quickly_and_the_reading_run_registers_nothing() {
     let w = world();
@@ -278,6 +321,43 @@ fn a_session_is_read_noted_and_listed_from_the_command_line() {
     );
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("no record has the id"));
+}
+
+/// `propose = true` in the note's file: kept, and it waits for the person,
+/// whose yes makes it count.
+#[test]
+fn a_doubted_decision_waits_on_the_command_line() {
+    for env in [None, Some(("EUROPENNY_SESSION_RUN", "1"))] {
+        let w = world();
+        let d = w.data.to_str().unwrap();
+        run(&["session", "mark", "--data", d], &hook_input(&w), None);
+        let digest = ["session", "digest", "s-cli", "--data", d, "--json"];
+        let out = run(&digest, b"", env);
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        let stamp = v["stamp"].as_str().unwrap();
+        let draft = format!(
+            "session = \"s-cli\"\nstamp = \"{stamp}\"\n\n[[resolutions]]\narea = \"wohnen\"\nkind = \"decision\"\ntopic = \"parking-space\"\ntext = \"Keeps the space.\"\nquote = \"Wir behalten den Stellplatz.\"\nposition = 1\npropose = true\n"
+        );
+        let note = ["session", "note", "-", "--data", d];
+        let out = run(&note, draft.as_bytes(), env);
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        assert_eq!(out.status.code(), Some(0), "{text}");
+        assert!(
+            text.contains("0 recorded") && text.contains("1 proposed"),
+            "{text}"
+        );
+        let read = || std::fs::read_to_string(w.data.join("_europenny/decisions.md")).unwrap();
+        let file = read();
+        assert!(
+            file.contains("- state: \"proposed\"")
+                && file.contains("- proposal_reason: \"the session that noted it was not sure"),
+            "{file}"
+        );
+        let id = file.lines().find_map(|l| l.strip_prefix("## ")).unwrap();
+        let yes = ["decisions", "confirm", id, "--data", d, "--yes"];
+        assert_eq!(run(&yes, b"", None).status.code(), Some(0));
+        assert!(read().contains("- state: \"current\""), "{}", read());
+    }
 }
 
 /// Under the reading run's variable the command line is an unattended run:

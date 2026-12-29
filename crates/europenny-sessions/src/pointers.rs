@@ -202,6 +202,7 @@ fn gained(messages: &[ArchivedMessage], t: &Transcript) -> Vec<TurnPointers> {
                 pages: m.pages.clone(),
                 folders: m.folders.clone(),
                 until: m.until.clone(),
+                ..Touched::default()
             });
             if k.pastes.is_empty() {
                 k.pastes.clone_from(&m.pastes);

@@ -160,9 +160,19 @@ fn sweep_beside(s: &Settings) {
             }
             let sweep = || {
                 let now = europenny_sessions::now_text();
-                europenny_sessions::sweep_with(&s.data_dir, &now, false, &s.outside, &mut || {
-                    let _ = crate::cmd_session::refresh_brief(&s, &now);
-                })
+                let r = europenny_sessions::sweep_with(
+                    &s.data_dir,
+                    &now,
+                    false,
+                    &s.outside,
+                    &mut || {
+                        let _ = crate::cmd_session::refresh_brief(&s, &now);
+                    },
+                );
+                if r.is_ok() {
+                    let _ = crate::cmd_session::settle_handed_over(&s, &now);
+                }
+                r
             };
             if !brief.is_some_and(|b| just_swept(&b.built, &now))
                 && sweep().is_err_and(|e| e.is_busy())

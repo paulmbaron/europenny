@@ -29,6 +29,10 @@ use crate::yaml::{Node, Resolved, parse_yaml};
 
 /// The index folder, relative to the data folder.
 pub const INDEX_DIR: &str = "_europenny/index";
+/// The entries of files outside the data folder, one file each, relative to
+/// the data folder. Apart from the index, so that a version that knows only
+/// paths inside the data folder does not meet them.
+pub const OUTSIDE_DIR: &str = "_europenny/outside";
 /// The file name of a folder entry inside its folder's index folder.
 pub const FOLDER_ENTRY_NAME: &str = "_folder.md";
 /// Most facts one draft gives. A stored entry may hold more: a later draft
@@ -76,6 +80,8 @@ const ENTRY_FIELDS: &[&str] = &[
     "modified",
     "indexed",
 ];
+/// Also of the entry of a file outside the data folder.
+const AREA: &str = "area";
 const ENTRY_FACT_FIELDS: &[&str] = &[
     "key", "value", "unit", "level", "note", "scope", "subject", "where",
 ];
@@ -107,8 +113,12 @@ pub struct EntryDeadline {
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct Entry {
     /// The described file, relative to the data folder with forward slashes;
-    /// a folder ends with `/`.
+    /// a folder ends with `/`. Of a file outside the data folder its absolute
+    /// path ([`is_outside`]).
     pub path: String,
+    /// Of a file outside the data folder: the area (top folder) it belongs to.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub area: Option<String>,
     /// Trimmed and lowercased.
     pub kind: String,
     pub title: String,
@@ -159,9 +169,25 @@ impl Entry {
         self.path.ends_with('/')
     }
 
-    /// The top-level folder of the path.
+    /// The top-level folder of the path; of a file outside the data folder
+    /// the area it belongs to, empty when none is given.
     pub fn root(&self) -> &str {
+        if self.is_outside() {
+            return self.area.as_deref().unwrap_or_default();
+        }
         self.path.split('/').next().unwrap_or_default()
+    }
+
+    /// True for the entry of a file outside the data folder.
+    pub fn is_outside(&self) -> bool {
+        is_outside(&self.path)
+    }
+
+    /// True when what the entry holds is not shown: its file left the data
+    /// folder. A file outside is often cleared away once it was read; what it
+    /// said is shown on, marked as gone.
+    pub fn withheld(&self, mark: crate::EntryMark) -> bool {
+        mark == crate::EntryMark::Gone && !self.is_outside()
     }
 
     /// Every subject the entry names: `subjects`, and those of its facts
@@ -217,11 +243,29 @@ pub fn in_own_folder(path: &str) -> bool {
             .any(|s| s.eq_ignore_ascii_case("_europenny"))
 }
 
+/// True for the path of a file outside the data folder: an absolute one, of
+/// either system. A pure decision on the text.
+pub fn is_outside(path: &str) -> bool {
+    let b = path.as_bytes();
+    path.starts_with('/') || (b.len() > 1 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
 /// The entry file of `path` (relative to the data folder, forward slashes, a
 /// folder ending with `/`), relative to the data folder. `None` for a path
 /// that is not a plain relative path, and for a file named `_folder`, whose
-/// entry would be the folder entry of its folder.
+/// entry would be the folder entry of its folder. A file outside the data
+/// folder has its entry in [`OUTSIDE_DIR`], named by the hash of its path (on
+/// a drive in any case the same).
 pub fn entry_location(path: &str) -> Option<String> {
+    if is_outside(path) {
+        let (key, rest) = match path.split_once(":/") {
+            Some((_, rest)) => (path.to_lowercase(), rest),
+            None => (path.to_string(), path.strip_prefix('/')?),
+        };
+        let plain = is_relative_inside(rest) && !path.chars().any(char::is_control);
+        let hash = crate::hash::sha256_hex(key.as_bytes());
+        return plain.then(|| format!("{OUTSIDE_DIR}/{}.md", &hash[..24]));
+    }
     let folder = path.ends_with('/');
     let p = path.strip_suffix('/').unwrap_or(path);
     if !is_relative_inside(p) || p != p.trim() {
@@ -391,6 +435,13 @@ fn parse_inner(
             if let Some(p) = path_problem(w) {
                 cx.err(None, p);
             }
+            let own = entry_location(w);
+            if location.is_some_and(|l| own.as_deref() != Some(l)) {
+                cx.err(
+                    None,
+                    format!("path `{w}` does not belong to this entry file; write the entry again and remove this file by hand"),
+                );
+            }
             w.clone()
         }
         (None, None) => {
@@ -404,12 +455,26 @@ fn parse_inner(
     cx.sheet = path.clone();
 
     cx.duplicates(&map, "the header");
-    cx.unknown_fields(&map, ENTRY_FIELDS, "the header", true);
+    let outside = is_outside(&path);
+    let mut fields = ENTRY_FIELDS.to_vec();
+    fields.extend(outside.then_some(AREA));
+    cx.unknown_fields(&map, &fields, "the header", true);
     cx.comment_warnings(front);
+    let area = opt_string(&map, AREA).filter(|_| outside);
 
+    let skip = opt_string(&map, "skip");
     let kind = req_text(cx, &map, "kind").trim().to_lowercase();
     let title = req_text(cx, &map, "title");
     let summary = req_text(cx, &map, "summary");
+    let plain =
+        |a: &String| !a.is_empty() && !a.starts_with(['.', '_']) && !a.contains(['/', '\\', ':']);
+    // What is not worth keeping belongs nowhere.
+    if outside && skip.is_none() && !area.as_ref().is_some_and(plain) {
+        cx.err(
+            None,
+            "a file outside the data folder needs `area`: the top folder of the data folder it belongs to, such as `auto`",
+        );
+    }
     if summary.chars().any(|c| c.is_control() && c != '\n') {
         cx.err(
             None,
@@ -442,7 +507,6 @@ fn parse_inner(
             d
         }
     };
-    let skip = opt_string(&map, "skip");
     let read = crate::coverage::parse_read(cx, &map);
     let generated_by = opt_string(&map, "generated_by");
 
@@ -540,6 +604,7 @@ fn parse_inner(
         filed_as: None,
         entry_revision: location.map(|_| crate::entry_revision(text)),
         path,
+        area,
         kind,
         title,
         summary,
@@ -570,7 +635,7 @@ fn path_problem(path: &str) -> Option<String> {
     }
     if entry_location(path).is_none() {
         return Some(format!(
-            "path `{path}` must be relative to the data folder: no drive, no leading /, no `.` or `..`, no empty segment, and not a file named _folder"
+            "path `{path}` must be relative to the data folder, or the absolute path of a file outside it: no `.` or `..`, no empty segment, and not a file named _folder"
         ));
     }
     None
@@ -911,14 +976,24 @@ impl IndexBase {
     /// of an interrupted write) are skipped, links are not followed, and a
     /// file that is not an entry (not `.md`, or not at an entry location)
     /// is a warning.
+    ///
+    /// With them, when `cfg` asks for it ([`Config::with_outside`]), the
+    /// entries of files outside the data folder.
     pub fn load(data_dir: &Path, cfg: &Config) -> Result<Self, FactsError> {
+        Self::load_from(data_dir, cfg, &[INDEX_DIR, OUTSIDE_DIR])
+    }
+
+    /// Only the entries of files outside the data folder, when `cfg` asks
+    /// for them.
+    pub fn load_outside(data_dir: &Path, cfg: &Config) -> Result<Self, FactsError> {
+        Self::load_from(data_dir, cfg, &[OUTSIDE_DIR])
+    }
+
+    fn load_from(data_dir: &Path, cfg: &Config, dirs: &[&str]) -> Result<Self, FactsError> {
         if !data_dir.is_dir() {
             return Err(FactsError::NotFound(data_dir.to_path_buf()));
         }
         let mut base = IndexBase::default();
-        let root = INDEX_DIR
-            .split('/')
-            .fold(data_dir.to_path_buf(), |p, s| p.join(s));
         if let Some(why) = index_root_problem(data_dir) {
             base.issues
                 .push(finding_at(INDEX_DIR, "", Severity::Error, why));
@@ -926,17 +1001,21 @@ impl IndexBase {
         }
         let mut files: Vec<(String, PathBuf)> = Vec::new();
         let mut notes: Vec<Finding> = Vec::new();
-        walk_index(
-            &root,
-            INDEX_DIR,
-            0,
-            &mut files,
-            &mut notes,
-            &mut base.leftovers,
-        );
+        for dir in dirs.iter().filter(|d| **d != OUTSIDE_DIR || cfg.outside()) {
+            let root = dir
+                .split('/')
+                .fold(data_dir.to_path_buf(), |p, s| p.join(s));
+            walk_index(&root, dir, 0, &mut files, &mut notes, &mut base.leftovers);
+        }
         base.issues.extend(notes);
         for (location, abs) in files {
-            let Some(target) = entry_target(&location) else {
+            // Only its text says which file outside an entry describes.
+            let outside = location.starts_with(OUTSIDE_DIR);
+            let Some(target) = (if outside {
+                Some(location.clone())
+            } else {
+                entry_target(&location)
+            }) else {
                 base.issues.push(finding_at(
                     &location,
                     "",
@@ -945,7 +1024,7 @@ impl IndexBase {
                 ));
                 continue;
             };
-            if in_own_folder(&target) {
+            if !outside && in_own_folder(&target) {
                 base.issues.push(finding_at(
                     &location,
                     &target,
@@ -988,6 +1067,7 @@ impl IndexBase {
                 }
             };
             let parsed = parse_entry(&text, Some(&location), cfg);
+            let target = parsed.entry.as_ref().map_or(target, |e| e.path.clone());
             base.insert(parsed, &location, &target);
         }
         Ok(base)
@@ -1309,6 +1389,10 @@ fn rank(s: Severity) -> u8 {
 /// without regard to case): the index folder, with links resolved, lies
 /// where it should inside the data folder. A pure decision on two paths.
 pub fn index_dir_in_place(canon_data: &Path, canon_index: &Path) -> bool {
+    in_place(canon_data, canon_index, INDEX_DIR)
+}
+
+fn in_place(canon_data: &Path, canon_index: &Path, dir: &str) -> bool {
     let Ok(rest) = canon_index.strip_prefix(canon_data) else {
         return false;
     };
@@ -1316,16 +1400,22 @@ pub fn index_dir_in_place(canon_data: &Path, canon_index: &Path) -> bool {
         .components()
         .map(|c| c.as_os_str().to_string_lossy().to_lowercase())
         .collect();
-    names == INDEX_DIR.split('/').collect::<Vec<_>>()
+    names == dir.split('/').collect::<Vec<_>>()
 }
 
 /// Why the index folder of `data_dir` may not be read or written, if it may
 /// not: `_europenny` or `_europenny/index` is a link (or junction) or not
 /// a folder, or the index resolves to a place outside
 /// `<data>/_europenny/index`. A missing index is no problem.
+///
+/// So for the folder of the entries of files outside ([`OUTSIDE_DIR`]).
 pub fn index_root_problem(data_dir: &Path) -> Option<String> {
+    root_problem(data_dir, INDEX_DIR).or_else(|| root_problem(data_dir, OUTSIDE_DIR))
+}
+
+fn root_problem(data_dir: &Path, dir: &str) -> Option<String> {
     let mut cur = data_dir.to_path_buf();
-    for seg in INDEX_DIR.split('/') {
+    for seg in dir.split('/') {
         cur.push(seg);
         match std::fs::symlink_metadata(&cur) {
             Ok(m) if m.file_type().is_symlink() => {
@@ -1344,11 +1434,11 @@ pub fn index_root_problem(data_dir: &Path) -> Option<String> {
     }
     let canon = (std::fs::canonicalize(data_dir), std::fs::canonicalize(&cur));
     match canon {
-        (Ok(d), Ok(i)) if index_dir_in_place(&d, &i) => None,
+        (Ok(d), Ok(i)) if in_place(&d, &i, dir) => None,
         (Ok(_), Ok(i)) => Some(format!(
             "the index folder resolves to {}, outside {}/; it is not read or written",
             i.display(),
-            INDEX_DIR
+            dir
         )),
         (Err(e), _) | (_, Err(e)) => Some(format!("{}: {e}", cur.display())),
     }
@@ -1383,10 +1473,12 @@ pub fn index_fingerprint(data_dir: &Path) -> String {
         }
     }
     let mut s = format!("{:?}\n", index_root_problem(data_dir));
-    let root = INDEX_DIR
-        .split('/')
-        .fold(data_dir.to_path_buf(), |p, s| p.join(s));
-    walk(&root, INDEX_DIR, 0, &mut s);
+    for dir in [INDEX_DIR, OUTSIDE_DIR] {
+        let root = dir
+            .split('/')
+            .fold(data_dir.to_path_buf(), |p, s| p.join(s));
+        walk(&root, dir, 0, &mut s);
+    }
     crate::hash::sha256_hex(s.as_bytes())
 }
 
@@ -1440,8 +1532,6 @@ mod tests {
         for bad in [
             "",
             "/",
-            "/abs.md",
-            "C:/x.md",
             "a/../b",
             "./a",
             "a//b",
@@ -1462,6 +1552,122 @@ mod tests {
         ] {
             assert_eq!(entry_target(bad), None, "{bad:?}");
         }
+    }
+
+    #[test]
+    fn a_file_outside_has_its_entry_in_a_folder_of_its_own() {
+        let loc = |p: &str| entry_location(p);
+        let c = loc("C:/Users/x/Downloads/Police 2026.pdf").unwrap();
+        assert!(
+            c.starts_with("_europenny/outside/") && c.ends_with(".md"),
+            "{c}"
+        );
+        assert_eq!(c.len(), "_europenny/outside/.md".len() + 24);
+        // On a drive the case does not tell two files apart; elsewhere it does.
+        assert_eq!(loc("c:/users/X/downloads/police 2026.PDF"), Some(c.clone()));
+        assert_ne!(loc("/home/x/a.pdf"), loc("/home/x/A.pdf"));
+        assert!(is_outside("C:/a.pdf") && is_outside("/a.pdf"));
+        assert!(!is_outside("auto/a.pdf") && !is_outside("a b:c/x.pdf"));
+        for bad in [
+            "C:/",
+            "/",
+            "C:x.pdf",
+            "C:/a/../b.pdf",
+            "C:/a//b.pdf",
+            "C:/a/",
+            "/a/./b",
+            "//host/a.pdf",
+            "C:/a:b.pdf",
+            "C:\\a.pdf",
+            "/a\nb.pdf",
+        ] {
+            assert_eq!(loc(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn entries_of_files_outside_are_read_only_when_asked_for() {
+        let path = "C:/Users/x/Downloads/Police.pdf";
+        let text = GOOD.replace(
+            "path: auto/CAR-LEDGER.md\n",
+            &format!("path: {path}\narea: auto\n"),
+        );
+        let p = parse(&text, None);
+        assert!(p.issues.is_empty(), "{:?}", p.issues);
+        let e = p.entry.unwrap();
+        assert_eq!((e.root(), e.is_outside()), ("auto", true));
+        assert!(!e.withheld(crate::EntryMark::Gone));
+        let tmp = tempfile::tempdir().unwrap();
+        let loc = entry_location(path).unwrap();
+        for (l, t) in [
+            (loc.as_str(), text.as_str()),
+            ("_europenny/index/auto/CAR-LEDGER.md.md", GOOD),
+        ] {
+            let abs = tmp.path().join(l);
+            std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
+            std::fs::write(abs, t).unwrap();
+        }
+        let paths = |b: IndexBase| {
+            b.entries()
+                .iter()
+                .map(|e| e.path.clone())
+                .collect::<Vec<_>>()
+        };
+        let on = Config::default().with_outside(true);
+        assert!(on.outside() && !Config::default().outside());
+        let all = IndexBase::load(tmp.path(), &on).unwrap();
+        assert!(all.issues().is_empty(), "{:?}", all.issues());
+        assert!(all.get(path).is_some());
+        assert_eq!(paths(all), ["auto/CAR-LEDGER.md", path]);
+        assert_eq!(
+            paths(IndexBase::load_outside(tmp.path(), &on).unwrap()),
+            [path]
+        );
+        let off = Config::default();
+        assert_eq!(
+            paths(IndexBase::load(tmp.path(), &off).unwrap()),
+            ["auto/CAR-LEDGER.md"]
+        );
+        assert!(paths(IndexBase::load_outside(tmp.path(), &off).unwrap()).is_empty());
+        // Under a name that is not its own, an entry says so.
+        let before = index_fingerprint(tmp.path());
+        let moved = tmp.path().join("_europenny/outside/0123.md");
+        std::fs::rename(tmp.path().join(&loc), moved).unwrap();
+        assert_ne!(index_fingerprint(tmp.path()), before);
+        let b = IndexBase::load(tmp.path(), &on).unwrap();
+        assert!(
+            b.issues()[0].message.contains("does not belong"),
+            "{:?}",
+            b.issues()
+        );
+    }
+
+    #[test]
+    fn a_file_outside_names_its_area_or_why_it_is_not_worth_keeping() {
+        let errors = |text: &str| {
+            parse(text, None)
+                .issues
+                .into_iter()
+                .map(|f| f.message)
+                .collect::<Vec<_>>()
+        };
+        let kept = "---\npath: C:/x/a.pdf\nkind: note\ntitle: T\nsummary: S\n---\n";
+        let no = kept.replace("kind:", "skip: an advertisement\nkind:");
+        assert!(errors(&no).is_empty(), "{:?}", errors(&no));
+        assert!(
+            errors(kept)[0].contains("needs `area`"),
+            "{:?}",
+            errors(kept)
+        );
+        for bad in ["a/b", ".x", "_europenny"] {
+            let t = kept.replace("kind:", &format!("area: {bad}\nkind:"));
+            assert!(errors(&t)[0].contains("needs `area`"), "{bad}");
+        }
+        assert!(errors(&kept.replace("kind:", "area: auto\nkind:")).is_empty());
+        // Of a file inside the path says it.
+        let inside = "---\npath: auto/a.pdf\narea: auto\nkind: note\ntitle: T\nsummary: S\n---\n";
+        assert!(errors(inside)[0].contains("area"), "{:?}", errors(inside));
+        assert!(!errors("---\npath: auto/a.pdf\nskip: x\n---\n").is_empty());
     }
 
     #[test]

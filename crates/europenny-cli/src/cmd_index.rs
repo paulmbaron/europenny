@@ -15,7 +15,9 @@ use europenny_intake::{
     DEFAULT_TODO_LIMIT, INDEX_GUIDE, IntakeConfig, IntakeError, TodoOptions, check_entry,
     index_stat, index_todo, prune_index, write_entry,
 };
-use europenny_mcp::{BankCache, Ctx, ServerRun, Settings, call_tool};
+use europenny_mcp::{
+    BankCache, Ctx, ServerRun, Settings, call_tool, described, handed_beside, waiting_text,
+};
 use serde_json::{Map, Value, json};
 
 #[derive(Parser)]
@@ -147,11 +149,12 @@ fn intake_cfg(c: &Common) -> Result<IntakeConfig> {
         Config::default().with_sheets_dir(&names.sheets),
         |cfg, a| cfg.with_user_alias(a),
     );
-    let facts = facts.with_aliases_of(&c.data);
+    let person = !europenny_sessions::in_reading_run();
+    let facts = facts.with_aliases_of(&c.data).with_outside(person);
     Ok(IntakeConfig::new(&c.data)
         .with_inbox_dir(&names.inbox)
         .with_facts(facts)
-        .with_person_present(!europenny_sessions::in_reading_run()))
+        .with_person_present(person))
 }
 
 /// Run the MCP `files` tool, so the CLI and the server give the same text
@@ -219,7 +222,7 @@ fn exec(cli: Cli) -> Result<i32> {
             verify,
             report_only,
         } => {
-            let todo = index_todo(
+            let mut todo = index_todo(
                 &intake_cfg(&common)?,
                 &TodoOptions {
                     root: root.as_deref(),
@@ -228,10 +231,15 @@ fn exec(cli: Cli) -> Result<i32> {
                     report_only,
                 },
             )?;
+            let handed = handed_beside(&mut todo, &Settings::new(&common.data));
             if common.json {
-                print_json(&todo)?;
+                let mut v = json!(todo);
+                if !handed.is_empty() {
+                    v["handed_over"] = json!(handed);
+                }
+                print_json(&v)?;
             } else {
-                print!("{}", todo.render_text());
+                print!("{}{}", todo.render_text(), waiting_text(&handed, limit));
             }
             Ok(0)
         }
@@ -284,6 +292,7 @@ fn exec(cli: Cli) -> Result<i32> {
             crate::set_up(&common.data)?;
             match write_entry(&intake_cfg(&common)?, &text) {
                 Ok(out) => {
+                    described(&common.data, &out.path, false);
                     if common.json {
                         print_json(&out)?;
                     } else {

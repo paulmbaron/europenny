@@ -32,6 +32,9 @@ mod files;
 mod fresh;
 #[cfg(test)]
 mod fresh_tests;
+mod handed;
+#[cfg(test)]
+mod handed_tests;
 mod index;
 #[cfg(test)]
 mod index_reading_tests;
@@ -70,6 +73,9 @@ pub use context::{
     ToolProfile,
 };
 pub use error::McpError;
+pub use handed::{
+    beside as handed_beside, described, settle_handed_over, waiting_text, with_message,
+};
 pub use server::{EuropennyServer, serve_stdio};
 pub use setup::SETUP_GUIDE;
 pub use tools::{

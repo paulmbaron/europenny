@@ -15,6 +15,7 @@ mod digest;
 mod draft;
 mod drop;
 mod error;
+mod held;
 mod inbox;
 mod index_scope;
 #[cfg(test)]
@@ -23,6 +24,8 @@ mod index_write;
 mod journal;
 mod lock;
 mod outside;
+#[cfg(test)]
+mod outside_tests;
 mod pdf;
 mod pull;
 mod read_check;
@@ -47,6 +50,7 @@ pub use drop::{
     DropInit, DropInitOptions, SystemDirs, drop_init, drop_path_refusal, load_drop_config,
 };
 pub use error::IntakeError;
+pub use held::{HELD_BYTES, HeldCheck, Standing};
 pub use inbox::{
     FileKind, FileState, InboxFile, InboxListing, MAX_LISTED, PageGroup, human_size, list_inbox,
 };
@@ -56,14 +60,14 @@ pub use index_scope::{
     coverage, coverage_fingerprint, index_todo, is_area_name, not_local, path_meta,
 };
 pub use index_write::{
-    EntryCheck, EntryWritten, INDEX_GUIDE, PruneReport, SourceStamp, check_entry, index_stat,
-    prune_index, write_entry,
+    EntryCheck, EntryWritten, HadSince, INDEX_GUIDE, PruneReport, SourceStamp, check_entry,
+    check_entry_seen, index_stat, prune_index, write_entry, write_entry_seen,
 };
 pub use journal::{
     JOURNAL_FILE, Journal, JournalEntry, JournalLock, data_dir_of_store, journal_warning,
     note_inbox_file, read_journal, read_journal_since,
 };
-pub use outside::outside_path_refusal;
+pub use outside::{is_document, is_picture, outside_path_refusal};
 pub use pdf::{MAX_PDF_BYTES, PageCount, count_pages, is_pdf_name, pdf_page_count};
 pub use pull::{
     DUPLICATES_DIR, PullOptions, PullReport, PullRun, PullSkip, PulledDuplicate, PulledFile,

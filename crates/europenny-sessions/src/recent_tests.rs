@@ -761,7 +761,7 @@ fn what_came_in_is_before_what_was_made_and_read() {
         assert!(!raw.contains("OUTPUT"), "{raw}");
     }
     let mut r = w.find("lease");
-    r.mark_indexed(|p| p == given);
+    r.mark_indexed(|p, _| p == given);
     assert_eq!(r.places[0].files[0].indexed, Some(true));
     assert_eq!(r.places[1].files.len(), 0);
 }

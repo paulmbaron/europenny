@@ -445,6 +445,9 @@ impl Settings {
                 |c, a| c.with_user_alias(a),
             )
             .with_aliases_of(&self.data_dir)
+            // What lies outside the data folder is for a chat with the
+            // person only.
+            .with_outside(self.profile != ToolProfile::Unattended && !self.reading_run)
     }
 }
 

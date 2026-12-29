@@ -6,10 +6,10 @@ use std::fmt::Write as _;
 
 use europenny_sessions::{
     By, CURRENT, Caller, ChatWork, Client, DISK_TIME, DigestRequest, Disk, LogDraft, NewProject,
-    NoteDraft, ProjectSet, RecentRequest, ResolutionDraft, SetAction, Skip, archived_work, confirm,
-    coverage, current_session, decision_summary, list_decisions_cached, list_projects, normal_path,
-    note_session, project_card_cached, projects_view, queue_view, recent_work, session_digest,
-    session_guide, sessions_config, set_project,
+    NoteDraft, ProjectSet, Reach, RecentRequest, ResolutionDraft, SetAction, Skip, archived_work,
+    confirm, coverage, current_session, decision_summary, list_decisions_cached, list_projects,
+    normal_path, note_session, project_card_cached, projects_view, queue_view, recent_work,
+    session_digest, session_guide, sessions_config, set_project,
 };
 use serde::Deserialize;
 use serde_json::json;
@@ -74,7 +74,7 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "session_note",
-            description: "Store what one read session holds; the Codex chat you are in is session \"current\" (session_digest first, in the same turn). Record only what would change how a later chat that knows nothing of this one advises or acts, not an instruction for the work at hand; a lasting fact about the person (height, allergy, what they own) also when said in passing, as kind fact with the word to search for in topic and text; when in doubt nothing: true, the normal result. Resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files; in a project one per strand of work, with whose turn it is), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added, and settles to a record by the same quote under its topic. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
+            description: "Store what one read session holds; the Codex chat you are in is session \"current\" (session_digest first, in the same turn). Record only what would change how a later chat that knows nothing of this one advises or acts, not an instruction for the work at hand; a lasting fact about the person (height, allergy, what they own) also when said in passing, as kind fact with the word to search for in topic and text; when in doubt nothing: true, the normal result. Resolutions (decisions, facts, answers the person stated, each with the position of the typed message and a quote of whole sentences of it; a short message is quoted whole), log lines per area (done, open, files; in a project one per strand of work, with whose turn it is), or nothing: true. Only the person's own typed words count: the assistant's text, pasted or tagged blocks and notifications are refused, and any error refuses the whole note, showing the sentence to send instead. The text is your summary of the quote; the quote is what counts. A later statement supersedes an earlier one on the same area and topic. When the person says that something is paid, cancelled or done, note it in the same turn and name in settles the deadlines it settles: they are closed in every chat, until a later statement supersedes it. A note covers the messages after those noted before, up to its stamp; earlier records stay as they are, and (full profile) a decision in an earlier message that has no record may be added, and settles to a record by the same quote under its topic. new_projects sets up projects in the same call, each only with evidence: ids of decision records of another session plus a resolution of this note for it, or (full profile) the person's quote saying it is one; without it nothing is set up and its lines go to its area. A note never removes a record. A fact against a document-level sheet value, a short answer with nothing asked before it, a message without time, a very long message and everything from an older-format transcript become proposals, and so does what you send with propose: whether the person decided it is yours to judge. Changes files: _europenny/decisions.md, _europenny/projects.md and _europenny/sessions/ (note, area logs, queue).",
             input_schema: schema(
                 json!({
                     "session": {"type": "string", "maxLength": 100, "description": "The session read; in Codex \"current\" for this chat."},
@@ -113,7 +113,8 @@ pub(crate) fn definitions() -> Vec<ToolDef> {
                             "value": {"type": ["string", "integer", "boolean"], "description": "For a fact: the value; a decimal as text, for example \"512.40\"."},
                             "unit": {"type": "string", "maxLength": 20, "description": "For a fact: the unit, for example EUR."},
                             "replaces": {"type": "string", "maxLength": 20, "description": "The id of a record of the same area this one replaces whatever its topic (from current topics in the digest)."},
-                            "settles": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}, "description": "The open deadlines the quote says are paid, cancelled or done, each as \"<sheet id or indexed file> | <YYYY-MM-DD>\", with \" | <its words>\" when the paper has several on that date, and \" | subject: <subject>\" or \" | action: <action>\" where the words are the same; the sheet id or file alone only when it has one open deadline. One quote may settle several. Only what the person's words mean; an unknown or ambiguous one is refused with the open ones."}
+                            "settles": {"type": "array", "maxItems": 20, "items": {"type": "string", "maxLength": 1000}, "description": "The open deadlines the quote says are paid, cancelled or done, each as \"<sheet id or indexed file> | <YYYY-MM-DD>\", with \" | <its words>\" when the paper has several on that date, and \" | subject: <subject>\" or \" | action: <action>\" where the words are the same; the sheet id or file alone only when it has one open deadline. One quote may settle several. Only what the person's words mean; an unknown or ambiguous one is refused with the open ones."},
+                            "propose": {"type": "boolean", "description": "true when you are not sure that the person decided it: a question after it asks for a yes or limits it, they only think aloud, or you may misread it. It is kept and waits for their word."}
                         }
                     }},
                     "log": {"type": "array", "maxItems": 20, "items": {
@@ -299,19 +300,23 @@ pub(crate) fn recent_work_tool(ctx: &Ctx<'_>, a: RecentArgs) -> Result<String, S
             .iter()
             .map(|e| e.path.to_lowercase())
             .collect();
-        r.mark_indexed(|p| {
-            data.as_deref()
+        r.mark_indexed(|p, how| {
+            let rel = data
+                .as_deref()
                 .and_then(|d| {
                     let head = p.get(..d.len())?;
-                    let rel = p[d.len()..].strip_prefix('/')?.to_lowercase();
+                    let rel = p[d.len()..].strip_prefix('/')?;
                     head.eq_ignore_ascii_case(d).then_some(rel)
                 })
-                .is_some_and(|rel| {
-                    entries.contains(&rel)
-                        || rel
-                            .match_indices('/')
-                            .any(|(i, _)| entries.contains(&rel[..=i]))
-                })
+                .unwrap_or(p)
+                .to_lowercase();
+            // An entry of its folder does not describe what the person
+            // handed over.
+            entries.contains(&rel)
+                || how != Reach::Given
+                    && rel
+                        .match_indices('/')
+                        .any(|(i, _)| entries.contains(&rel[..=i]))
         });
     }
     match format {
@@ -518,7 +523,10 @@ pub(crate) fn name_current(
         a.get(k).and_then(|s| s.as_str()).map(str::trim) == Some(CURRENT)
     };
     let keys = ["session", "reader_session"];
-    let takes = matches!(tool, "session_digest" | "session_note" | "project_set");
+    let takes = matches!(
+        tool,
+        "session_digest" | "session_note" | "project_set" | "index_check" | "index_write"
+    );
     let named = args.filter(|a| takes && keys.iter().any(|k| is(a, k)));
     let Some(args) = named.filter(|_| data.is_dir()) else {
         return Ok(None);
@@ -571,10 +579,15 @@ pub(crate) fn session_digest_tool(ctx: &Ctx<'_>, a: DigestArgs) -> Result<String
         },
     )
     .map_err(|e| e.to_string())?;
-    match format {
-        Format::Json => to_json(&d),
-        Format::Text => Ok(d.render_text()),
-    }
+    // Once, not on every page.
+    let first = d.position.is_none() && d.page <= 1;
+    with_handed(
+        ctx,
+        format,
+        &d,
+        d.render_text(),
+        first.then_some(&d.session),
+    )
 }
 
 pub(crate) fn session_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String> {
@@ -595,10 +608,32 @@ pub(crate) fn session_note(ctx: &Ctx<'_>, a: NoteArgs) -> Result<String, String>
     };
     let out =
         note_session(&ctx.settings.intake(), &draft, &ctx.now, by).map_err(|e| e.to_string())?;
-    match format {
-        Format::Json => to_json(&out),
-        Format::Text => Ok(out.render_text()),
+    // What stands is said also when it could not be compared again.
+    let _ = crate::handed::settle_handed_over(ctx);
+    with_handed(ctx, format, &out, out.render_text(), Some(&out.session))
+}
+
+/// An answer about the chat `session` with what the person handed over in it
+/// and is not described yet: a last line, or `handed_over` in JSON.
+fn with_handed(
+    ctx: &Ctx<'_>,
+    format: Format,
+    v: &impl serde::Serialize,
+    mut text: String,
+    session: Option<&String>,
+) -> Result<String, String> {
+    let found = session.and_then(|s| crate::handed::of_chat(ctx, s));
+    if format == Format::Json {
+        let mut v = json!(v);
+        if let Some((_, n)) = found {
+            v["handed_over"] = json!(n);
+        }
+        return to_json(&v);
     }
+    if let Some((line, _)) = found {
+        let _ = writeln!(text, "{line}");
+    }
+    Ok(text)
 }
 
 pub(crate) fn decisions(ctx: &Ctx<'_>, a: DecisionsArgs) -> Result<String, String> {
@@ -778,17 +813,20 @@ pub(crate) fn fit_names(names: &[&str], max: usize) -> String {
 }
 
 /// The overview's lines about chat sessions: not collected, not yet read,
-/// gone before read, refused, waiting for a sweep. Cheap: the queue file,
-/// the number of spool entries and the settings; no spool file is read.
+/// gone before read, refused, waiting for a sweep (the queue file, the
+/// number of spool entries and the settings; no spool file is read), and
+/// what was handed over in them and is not described yet.
 pub(crate) fn overview_lines(ctx: &Ctx<'_>) -> Vec<String> {
-    match coverage(&ctx.settings.data_dir) {
+    let mut lines = match coverage(&ctx.settings.data_dir) {
         Ok(c) => c.lines(),
         Err(e) => vec![format!("sessions: the queue cannot be read: {e}")],
-    }
+    };
+    lines.extend(crate::handed::overview_line(ctx));
+    lines
 }
 
 /// The folders whose files are nobody's work.
-fn skipped(client: &[String]) -> Skip {
+pub(crate) fn skipped(client: &[String]) -> Skip {
     // Tests put their folders in the temporary folder.
     if cfg!(test) {
         Skip::default().with_client(client)
@@ -1295,6 +1333,67 @@ mod tests {
         assert_eq!(size(Some(10)), "1 KB");
         assert_eq!(size(Some(3 * 1024 * 1024)), "3.0 MB");
         assert_eq!(size(None), "size unknown");
+    }
+
+    /// `propose` through the tool, with a person there and without: the
+    /// schema offers it, the record waits, and only the person's yes counts.
+    #[test]
+    fn a_doubted_decision_is_proposed_by_the_tool() {
+        let defs = definitions();
+        let note = defs.iter().find(|d| d.name == "session_note").unwrap();
+        let fields = &note.input_schema["properties"]["resolutions"]["items"];
+        assert_eq!(fields["properties"]["propose"]["type"], "boolean");
+        let required = fields["required"].as_array().unwrap();
+        assert!(!required.iter().any(|r| r == "propose"));
+        for profile in [ToolProfile::Full, ToolProfile::Unattended] {
+            let tmp = tempfile::tempdir().unwrap();
+            let data = tmp.path().join("data");
+            std::fs::create_dir_all(data.join("wohnen/akten")).unwrap();
+            std::fs::create_dir_all(data.join("_europenny")).unwrap();
+            std::fs::create_dir_all(tmp.path().join("root/p")).unwrap();
+            let root = tmp.path().join("root").to_string_lossy().replace('\\', "/");
+            std::fs::write(
+                data.join("_europenny/europenny.toml"),
+                format!("[sessions]\nroots = [\"{root}\"]\n"),
+            )
+            .unwrap();
+            let said = "We might keep the garden shed.";
+            std::fs::write(
+                tmp.path().join("root/p/s1.jsonl"),
+                typed(said, "2026-12-10T09:00:00Z"),
+            )
+            .unwrap();
+            europenny_sessions::sweep(&data, "2026-12-18T09:00:00.000Z", false).unwrap();
+            let mut s = Settings::new(&data);
+            s.db_path = tmp.path().join("missing.db");
+            s.profile = profile;
+            let digest = json!({"session": "s1", "format": "json"});
+            let d: Value = serde_json::from_str(&call(&s, "session_digest", digest).text).unwrap();
+            let args = |propose: Value| {
+                json!({"session": "s1", "stamp": d["stamp"], "resolutions": [
+                    {"area": "wohnen", "kind": "decision", "topic": "garden-shed",
+                     "text": "The person keeps the shed.", "quote": said, "position": 1,
+                     "propose": propose}]})
+            };
+            assert!(call(&s, "session_note", args(json!("perhaps"))).is_error);
+            let n = call(&s, "session_note", args(json!(true)));
+            assert!(
+                !n.is_error && n.text.contains("0 recorded") && n.text.contains("1 proposed"),
+                "{}",
+                n.text
+            );
+            let list = json!({"area": "wohnen", "format": "json"});
+            let l: Value = serde_json::from_str(&call(&s, "decisions", list.clone()).text).unwrap();
+            let text = l.to_string();
+            assert!(text.contains(europenny_sessions::NOT_SURE), "{text}");
+            let r = &europenny_sessions::read_records(&data).unwrap()[0];
+            s.profile = ToolProfile::Full;
+            let yes = json!({"id": r.id, "answer": "yes"});
+            let c = call(&s, "decision_confirm", yes);
+            assert!(!c.is_error, "{}", c.text);
+            let r = &europenny_sessions::read_records(&data).unwrap()[0];
+            assert_eq!(r.state, europenny_sessions::RecordState::Current);
+        }
     }
 
     /// search end to end: a decision whose chat was rewritten says so, after

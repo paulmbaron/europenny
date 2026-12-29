@@ -262,6 +262,7 @@ impl Sheet {
 pub struct Config {
     sheets_dir: String,
     user_aliases: Vec<String>,
+    outside: bool,
 }
 
 impl Default for Config {
@@ -269,6 +270,7 @@ impl Default for Config {
         Config {
             sheets_dir: "akten".to_string(),
             user_aliases: Vec::new(),
+            outside: false,
         }
     }
 }
@@ -282,6 +284,17 @@ impl Config {
     pub fn with_user_alias(mut self, alias: &str) -> Self {
         self.user_aliases.push(alias.to_string());
         self
+    }
+
+    /// Whether the index entries of files outside the data folder are read:
+    /// not unless asked for, as a run without the person never does.
+    pub fn with_outside(mut self, on: bool) -> Self {
+        self.outside = on;
+        self
+    }
+
+    pub fn outside(&self) -> bool {
+        self.outside
     }
 
     pub fn sheets_dir(&self) -> &str {

@@ -34,11 +34,11 @@ pub const WORK_RULE: &str =
     "A file or repo from another chat: ask recent_work before searching the disk.";
 
 /// The line for a data folder that holds nothing yet.
-pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. Answer the first message, then offer once, in one line in their language, to set Penny up; on \"set up Penny\" or a like wish call setup and follow it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
+pub const NOTHING_RECORDED: &str = "europenny: nothing is recorded yet. Answer the message, then offer once, in one line in their language, to set Penny up; on that wish call setup, follow it. A decision, lasting fact, preference or new project, at work or home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide; other document handed over: index_guide. Otherwise do not mention europenny.";
 
 /// The same without the offer: for a chat that goes on, and once it was
 /// offered. The wish itself still works.
-pub const NOTHING_RECORDED_QUIET: &str = "europenny: nothing is recorded yet. On \"set up Penny\" or a like wish call setup and follow it; do not offer it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide. Otherwise do not mention europenny.";
+pub const NOTHING_RECORDED_QUIET: &str = "europenny: nothing is recorded yet. On \"set up Penny\" or a like wish call setup and follow it; do not offer it. A decision, lasting fact or preference or new project, at work or at home: note it (session_guide), say so in one line. Paper, contract, bank: intake_guide; other document handed over: index_guide. Otherwise do not mention europenny.";
 
 /// `brief` as the chat gets it: the offer to set Penny up stays in it once
 /// per data folder, and only when the chat is a new one (`new_chat`).
@@ -225,7 +225,7 @@ pub fn fit_list(names: &[String], max: usize) -> String {
 pub fn created_line(folder: &str) -> String {
     let shown: String = brief_clean(folder).chars().take(100).collect();
     format!(
-        "europenny: the data folder {shown} was created just now; if that is not the folder meant, correct it in the plugin settings."
+        "europenny: the data folder {shown} was created just now; if it is not the one meant, correct it in the plugin settings."
     )
 }
 
@@ -777,6 +777,7 @@ mod tests {
             "call setup",
             "session_guide",
             "intake_guide",
+            "handed over: index_guide",
         ] {
             assert!(NOTHING_RECORDED.contains(want), "{want}");
         }

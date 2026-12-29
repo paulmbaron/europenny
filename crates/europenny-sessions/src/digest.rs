@@ -433,6 +433,12 @@ pub fn session_digest(
             t.stats.too_long
         ));
     }
+    if t.stats.without_words > 0 {
+        notes.push(format!(
+            "{} messages hold only what the client puts before the person's words (open files, a list of files), and no request europenny can tell from it: none of it counts as their words",
+            t.stats.without_words
+        ));
+    }
     if t.stats.unknown_kind > 0 {
         notes.push(format!(
             "{} lines are of a kind this europenny does not know: the format of {} may have changed, and something may be missing here",

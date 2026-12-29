@@ -3036,7 +3036,7 @@ impl CardView {
         for f in p.files.iter().take(sh.files) {
             let date = f.doc_date.map(|d| format!(", {d}")).unwrap_or_default();
             let mark = match (f.mark, &f.skip) {
-                (EntryMark::Gone, _) => {
+                (EntryMark::Gone, _) if !europenny_facts::is_outside(&f.path) => {
                     let n = f.facts;
                     let what = if n == 1 { "fact" } else { "facts" };
                     format!(" [gone; {n} {what} not shown]")

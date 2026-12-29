@@ -98,6 +98,11 @@ impl Disk {
         answer
     }
 
+    /// Whether a question took too long, so that no more are asked.
+    pub fn gave_up(&self) -> bool {
+        self.worker.is_none() || Instant::now() >= self.until
+    }
+
     /// Asks for the `.git` of all `folders` and of those above them in one
     /// go, for [`Disk::repo_of`]: waiting for each answer by itself takes
     /// longer than the disk does.
@@ -206,6 +211,7 @@ mod tests {
             let p = own(p);
             assert_eq!((d.exists(&p), d.repo_of(&p)), (None, None), "{p}");
             assert_eq!(d.standing(&p), p);
+            assert!(d.gave_up());
         }
         assert!(ASKED.load(Ordering::SeqCst) <= 1);
         d.look_for_repos([own("/off/x"), own("/off/y")].iter().map(String::as_str));

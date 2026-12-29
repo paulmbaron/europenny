@@ -23,11 +23,13 @@ pub(crate) fn is_lookup(tool: &str) -> bool {
     LOOKUPS.contains(&tool)
 }
 
-/// The least time between the starts of two looks of one server.
+/// The least time between the starts of two looks of one server: for the
+/// calls an assistant makes in one go. Nobody types in one chat and asks in
+/// another within it.
 const LOOK_EVERY: Duration = if cfg!(test) {
     Duration::ZERO
 } else {
-    Duration::from_secs(10)
+    Duration::from_secs(1)
 };
 /// The most a look may add to an answer.
 const LOOK_TIME: Duration = if cfg!(test) {
@@ -160,6 +162,10 @@ mod tests {
             Ok(0)
         });
         assert_eq!(note.as_deref(), Some(STILL_LOOKING));
+        // On a busy machine its thread may not have begun yet.
+        while !f.runs() {
+            std::thread::sleep(MS);
+        }
         // No second one beside it, and no waiting for it.
         let again = f.look_with(Duration::ZERO, 60_000 * MS, |_, _| Ok(0));
         assert_eq!(again.as_deref(), Some(STILL_LOOKING));

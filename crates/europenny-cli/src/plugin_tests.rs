@@ -182,11 +182,30 @@ fn every_hook_runs_a_command_this_binary_has_in_exec_form() {
         "PreCompact mark",
         "SessionEnd mark",
         "SessionEnd sweep",
+        "UserPromptSubmit mark",
     ]
     .into_iter()
     .map(String::from)
     .collect();
     assert_eq!(seen, want);
+}
+
+/// A hook of this event that ends with 2 blocks the person's message, and an
+/// unknown command ends with 2: only `session mark`, which every version has
+/// and which never fails, may run for it.
+#[test]
+fn nothing_but_session_mark_runs_when_the_person_sends_a_message() {
+    let h = json("plugin/hooks/hooks.json");
+    let hook = serde_json::json!({
+        "type": "command",
+        "command": "europenny",
+        "args": ["session", "mark", "--data", "${user_config.data_dir}"],
+        "timeout": 5
+    });
+    assert_eq!(
+        h["hooks"]["UserPromptSubmit"],
+        serde_json::json!([{"hooks": [hook]}])
+    );
 }
 
 /// The hooks print only what the chat should read: the sweep is quiet,
