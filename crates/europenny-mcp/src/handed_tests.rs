@@ -23,15 +23,12 @@ struct Env {
 
 /// A data folder with a folder `papers`, a folder `out` beside it, and the
 /// folder of the transcripts. No folder on the way is hidden: nothing is
-/// taken from one.
+/// taken from one. The path is the one on disk, as an entry has to give it:
+/// Windows may name the temporary folder in the short form (`RUNNER~1`).
 fn env() -> Env {
     let mut b = tempfile::Builder::new();
     let base = std::fs::canonicalize(std::env::temp_dir()).unwrap();
-    let base = if cfg!(windows) {
-        std::env::temp_dir()
-    } else {
-        base
-    };
+    let base = europenny_intake::shown(&base);
     let tmp = b.prefix("given").tempdir_in(base).unwrap();
     europenny_sessions::ensure_data_dir(&tmp.path().join("data")).unwrap();
     for d in ["data/papers", "root/p", "out"] {
