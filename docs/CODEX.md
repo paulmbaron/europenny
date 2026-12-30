@@ -47,7 +47,7 @@ Codex runs no europenny hook, so a pointer in your own instructions matters more
 
 ```markdown
 <!-- europenny -->
-My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. Before you write to your own memory: what matters only once its subject comes up belongs in europenny, a wish about how it is done too. Your own memory takes only what must hold in every chat before any lookup, and technical facts about the machine or a repo. Never both. If its tools are missing in a chat, say so.
 <!-- /europenny -->
 ```
 

@@ -31,8 +31,15 @@ pub const POINTER_END: &str = "<!-- /europenny -->";
 /// The pointer as it goes into a client's instructions; docs/SETUP.md and
 /// docs/CODEX.md show the same.
 pub const POINTER_BLOCK: &str = "<!-- europenny -->
-My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. Before you write to your own memory: what matters only once its subject comes up belongs in europenny, a wish about how it is done too. Your own memory takes only what must hold in every chat before any lookup, and technical facts about the machine or a repo. Never both. If its tools are missing in a chat, say so.
 <!-- /europenny -->";
+/// What earlier releases put between the two marks (0.1.1, then 0.1.3 to
+/// 0.1.5): a block that still says just this is offered the present one, one
+/// the person wrote or changed is theirs.
+pub(crate) const EARLIER_POINTERS: [&str; 2] = [
+    "My papers, decisions, projects and the work of earlier chats are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them or advise me on them. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.",
+    "My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.",
+];
 /// How the status names the pointer of each client: this, then its name.
 pub const POINTER_ITEM: &str = "pointer, ";
 /// The nightly run's folder below `_europenny`, and its reports' folder.
@@ -138,7 +145,8 @@ fn look_at(p: &Path) -> Result<Option<String>, String> {
 }
 
 /// Whether the instructions file at `path` holds the pointer: only its two
-/// marks are looked for, and nothing of the file is shown or kept.
+/// marks are looked for, and whether an earlier release's words stand between
+/// them; nothing of the file is shown or kept.
 fn pointer(item: &str, path: &Path) -> Check {
     let at = shown(path);
     match look_at(path) {
@@ -146,9 +154,22 @@ fn pointer(item: &str, path: &Path) -> Check {
         Ok(None) => Check::new(item, Standing::Missing, format!("there is no {at}")),
         Ok(Some(text)) => {
             let start = text.find(POINTER_START);
-            let whole = start.is_some_and(|s| text[s..].contains(POINTER_END));
-            if whole {
-                Check::new(item, Standing::Done, format!("the block is in {at}"))
+            let inner = start.and_then(|s| {
+                let rest = &text[s + POINTER_START.len()..];
+                rest.find(POINTER_END).map(|e| rest[..e].trim())
+            });
+            if let Some(inner) = inner {
+                if EARLIER_POINTERS.contains(&inner) {
+                    Check::new(
+                        item,
+                        Standing::Missing,
+                        format!(
+                            "the block in {at} is an earlier version's: replace it, marks included"
+                        ),
+                    )
+                } else {
+                    Check::new(item, Standing::Done, format!("the block is in {at}"))
+                }
             } else if start.is_some() || text.contains(POINTER_END) {
                 Check::new(
                     item,

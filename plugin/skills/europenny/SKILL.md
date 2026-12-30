@@ -11,6 +11,7 @@ Use the europenny MCP tools; their guides hold details.
 - `overview`, `projects` (what is next), `subject` for one contract; before the disk, `recent_work`.
 - A document the person hands over goes in once read, in the same turn, unasked, also with nothing decided: a formal paper by `intake_guide`, a bank export by `statement_guide`, others by `index_guide` (the file stays where it is). So does a knowledge file you made, when done. Say so in one line. Not screenshots, source code, repository files, input for a job. Of a health paper only what and where it is, nothing clinical.
 - In the same turn, record with `session_note` what would change a later chat's advice, a lasting fact or preference too; no orders for the work at hand.
+- Before you write to your own memory: what matters only once its subject comes up belongs in europenny, a wish about how it is done too. Your own memory takes only what must hold in every chat before any lookup, and technical facts about the machine or a repo. Never both.
 - An area's `deadlines`, `findings` and `decisions` come up only in a chat about it, never as an unasked list; no private matters in a work chat.
 
 ## Hard rules
