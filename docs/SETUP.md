@@ -37,11 +37,11 @@ claude plugin install europenny --marketplace paulmbaron/europenny --config data
 
 ```markdown
 <!-- europenny -->
-My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. If its tools are missing in a chat, say so.
+My decisions, preferences, projects, papers and the work of earlier chats, at work and at home, are kept in europenny (MCP server `europenny`). Look there before you ask me for them, search the disk for them, or advise, draft or plan for me. What I decide or tell you about myself belongs there, in the way its tools describe. Before you write to your own memory: what matters only once its subject comes up belongs in europenny, a wish about how it is done too. Your own memory takes only what must hold in every chat before any lookup, and technical facts about the machine or a repo. Never both. If its tools are missing in a chat, say so.
 <!-- /europenny -->
 ```
 
-An assistant that sets europenny up shows the block and adds it only on a yes, at the end of the file, once: a block between these two marks is replaced, not repeated. It also names the lines already there that send chats to older notes for the same things, and changes none of them unasked. europenny itself never touches this file. It only looks whether the two marks are in it, when you ask how far the set-up is.
+An assistant that sets europenny up shows the block and adds it only on a yes, at the end of the file, once: the block of an earlier version between these two marks is replaced, not repeated. It also names the lines already there that send chats to older notes for the same things, and changes none of them unasked. europenny itself never touches this file. When you ask how far the set-up is, it only looks whether the two marks are in it and whether the block between them is still the one of an earlier version. Then the assistant offers you the present one; a block you wrote or changed yourself is left alone.
 
 **Your earlier chats.** Until you say so, nothing from before the install is read. Say how many days back you want, up to 365, and europenny reads the chats of that time too and copies what you typed in them, like in any other chat. "Reading the chats from before the install" below has the details.
 
@@ -74,7 +74,7 @@ claude plugin install europenny@europenny
 
 **The folder.** A new folder is fine as long as the folder it sits in exists; europenny sets it up on first use, with an `inbox` folder in it, and the first chat says that it was created just now, so a mistyped path shows at once. A folder that already holds your papers is fine too: europenny leaves them where they are and adds its own folders beside them. If it has an `inbox` folder with something in it, that one stays yours and europenny uses `europenny-inbox` (or `europenny-inbox-2`, and so on, when that one is in use too); the first chat names it. An `Eingang` of yours stays yours as well.
 
-**A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat has no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
+**A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder, or be one you sent from your phone into a Claude Code chat. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat may have no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
 
 ## Updating
 Say "update europenny" in a chat. The assistant installs the new program and the new plugin and shows you the result. Or do it yourself: run the install line from step 1 again (after a build with cargo, the cargo line), then

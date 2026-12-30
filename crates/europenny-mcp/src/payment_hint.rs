@@ -15,10 +15,10 @@ fn total(fb: &FactBase, s: &Sheet) -> Option<(i64, String)> {
     let mut totals = s.facts.iter().filter(named);
     let f = totals.next()?;
     match (&f.value, totals.next()) {
-        (Value::Number(d), None) if f.level == Level::Document => Some((
-            to_minor(d).filter(|m| *m > 0)?,
-            unit_currency(f.unit.as_deref()?)?.0,
-        )),
+        (Value::Number(d), None) if f.level == Level::Document => {
+            let currency = unit_currency(f.unit.as_deref()?)?.0;
+            Some((to_minor(d, &currency).filter(|m| *m > 0)?, currency))
+        }
         _ => None,
     }
 }
@@ -70,7 +70,7 @@ pub(crate) fn payment_hints(ctx: &Ctx<'_>, fb: &FactBase) -> Vec<(DeadlineRef, S
             let at = DeadlineRef::of(&s.id, d, Some(&s.subject));
             let line = format!(
                 "possible payment of {} {} on {}; ask the person",
-                money(-t.amount_minor),
+                money(-t.amount_minor, &t.currency),
                 t.currency,
                 t.booking_date
             );

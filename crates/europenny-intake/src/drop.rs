@@ -65,6 +65,9 @@ pub struct SystemDirs {
     /// folders are refused wherever it lies, and the folder holding it when
     /// it is not in a standard `Users` (or `home`) folder.
     pub profile: Option<PathBuf>,
+    /// The client's folder where `CLAUDE_CONFIG_DIR` names it; also one of
+    /// `trees`.
+    pub client: Option<PathBuf>,
     /// Refuse an original below a folder with the hidden or system attribute
     /// (Windows); the names starting with a dot are refused always.
     pub hidden_folders: bool,
@@ -155,7 +158,8 @@ impl SystemDirs {
         };
         // The client's own configuration (keys, transcripts) when it does not
         // lie in the usual hidden folder.
-        s.trees.extend(path("CLAUDE_CONFIG_DIR"));
+        s.client = path("CLAUDE_CONFIG_DIR");
+        s.trees.extend(s.client.clone());
         if cfg!(windows) {
             for k in [
                 "SystemRoot",
@@ -1141,6 +1145,7 @@ pub(crate) mod tests {
             hidden_folders: true,
             profile: Some(PathBuf::from(r"E:\Home\anna")),
             cloud: vec![],
+            client: None,
             unset: Vec::new(),
         }
     }
@@ -1346,6 +1351,7 @@ pub(crate) mod tests {
             hidden_folders: true,
             profile: Some(PathBuf::from("/var/lib/anna")),
             cloud: vec![],
+            client: None,
             unset: Vec::new(),
         };
         for p in [

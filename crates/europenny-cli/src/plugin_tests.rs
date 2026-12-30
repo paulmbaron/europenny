@@ -290,7 +290,7 @@ fn the_skill_names_only_tools_of_the_full_profile() {
         assert!(s.contains("call `setup`"));
         assert!(!s.contains(['\u{2013}', '\u{2014}']));
     }
-    assert!(skill.chars().count() < 5_000, "{}", skill.chars().count());
+    assert!(skill.chars().count() < 5_300, "{}", skill.chars().count());
     assert!(!skill.contains(['\u{2013}', '\u{2014}']));
     for placeholder in ["DATA_FOLDER", "SYSTEM_REPO", "docs\\", "docs/"] {
         assert!(!skill.contains(placeholder), "{placeholder}");

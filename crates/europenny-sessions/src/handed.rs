@@ -557,26 +557,31 @@ mod tests {
     #[test]
     fn what_was_found_stands_until_it_is_handed_over_again() {
         let w = World::new();
-        w.sweep(START);
-        let first = (Some(T1), "Read \"/w/in/a.pdf\" and \"/w/in/b.md\".");
+        // `settle_handed` and `take_off` read the clock and drop what is older
+        // than the list keeps: times just past, not fixed ones.
+        let ago = |hours| (Utc::now() - TimeDelta::hours(hours)).to_rfc3339();
+        let (start, t1, t2) = (ago(3), ago(2), ago(1));
+        let (start, t1, t2) = (start.as_str(), t1.as_str(), t2.as_str());
+        w.sweep(start);
+        let first = (Some(t1), "Read \"/w/in/a.pdf\" and \"/w/in/b.md\".");
         w.put("s1", &[first], &none());
-        w.sweep(T1);
+        w.sweep(t1);
         let stands = |h: &Handed, standing| Handed {
             standing,
             ..h.clone()
         };
-        let new = w.waiting(T1).files;
+        let new = w.waiting(t1).files;
         let open = stands(&new[0], Standing::Open);
         settle_handed(&w.data, std::slice::from_ref(&open)).unwrap();
         // Only what is on the list, and as it was handed over then.
         let other = Handed {
-            at: at(T2),
+            at: at(t2),
             ..stands(&new[1], Standing::Done)
         };
         settle_handed(&w.data, &[other]).unwrap();
-        let now = w.waiting(T1);
+        let now = w.waiting(t1);
         assert_eq!(now.files, [open, new[1].clone()]);
-        let of = |s: &str| handed_waiting(&w.data, Some(s), at(T1)).unwrap();
+        let of = |s: &str| handed_waiting(&w.data, Some(s), at(t1)).unwrap();
         assert_eq!(of("s1"), now);
         assert_eq!(of("s2"), Waiting::default());
         // Described: off the list, also after the chat went on.
@@ -584,16 +589,16 @@ mod tests {
         take_off(&w.data, "/w/in/./a.pdf", false).unwrap();
         take_off(&w.data, "/w/in/none.pdf", false).unwrap();
         take_off(&w.data, "in/a.pdf", true).unwrap();
-        w.put("s1", &[first, (Some(T2), "Go on.")], &none());
-        w.sweep(T2);
-        assert_eq!(w.new_ones(T2).len(), 1);
+        w.put("s1", &[first, (Some(t2), "Go on.")], &none());
+        w.sweep(t2);
+        assert_eq!(w.new_ones(t2).len(), 1);
         assert!(done_since(&w.data, "/w/in/a.pdf").is_some());
         assert_eq!(done_since(&w.data, "/w/in/none.pdf"), None);
         // Imported before its chat comes into the archive.
         take_off(&w.data, "/w/in/c.csv", true).unwrap();
-        w.put("s1", &[first, (Some(T2), "Take \"/w/in/c.csv\".")], &none());
-        w.sweep(T2);
-        assert_eq!(w.new_ones(T2).len(), 1);
+        w.put("s1", &[first, (Some(t2), "Take \"/w/in/c.csv\".")], &none());
+        w.sweep(t2);
+        assert_eq!(w.new_ones(t2).len(), 1);
         let later = &(Utc::now() + TimeDelta::minutes(1)).to_rfc3339();
         let again = [first, (Some(later), "Now \"/w/in/a.pdf\" again.")];
         w.put("s1", &again, &none());

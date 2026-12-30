@@ -29,4 +29,5 @@ Use the europenny MCP tools. If unavailable, say the record was not checked. Nev
 - When the person settles something durable, record it in the same turn: `session_digest` with session `current`, then `session_note` with session `current`, its stamp, and their exact words at that position. Read `session_guide` before the first note.
 - If `current` is refused, do what the refusal says and never send another chat's id for this one. What the person types is copied anyway, and a later session notes it: say that it is not recorded yet.
 - Read `decisions` before advising and say when the new decision replaces one on record.
+- Before you write to your own memory: what matters only once its subject comes up belongs in europenny, a wish about how it is done too. Your own memory takes only what must hold in every chat before any lookup, and technical facts about the machine or a repo. Never both.
 - When asked to catch up, follow `session_guide`: `session_queue`, then `session_digest` and `session_note` per chat, each with its own stamp and words.

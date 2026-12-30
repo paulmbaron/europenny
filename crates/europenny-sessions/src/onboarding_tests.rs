@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::json;
 
+use crate::onboarding::EARLIER_POINTERS;
 use crate::transcript::codex_tests::{THREAD, head, user};
 use crate::*;
 
@@ -393,6 +394,20 @@ fn the_pointer_is_told_by_its_two_marks_alone() {
         assert_eq!(state(), want, "{text}");
         assert!(!w.check("pointer, Claude Code").text.contains("secret"));
     }
+    // A block as an earlier release gave it is offered the present one, also
+    // with Windows line ends; one the person changed is theirs.
+    let old = |inner: &str| format!("a\r\n{POINTER_START}\r\n{inner}\r\n{POINTER_END}\r\nb");
+    for inner in EARLIER_POINTERS {
+        std::fs::write(&file, old(inner)).unwrap();
+        let c = w.check("pointer, Claude Code");
+        assert_eq!(c.state, Standing::Missing, "{inner}");
+        assert!(c.text.contains("replace it"), "{}", c.text);
+        assert!(!POINTER_BLOCK.contains(inner));
+        std::fs::write(&file, old(&format!("{inner} And my cat."))).unwrap();
+        assert_eq!(state(), Standing::Done, "{inner}");
+    }
+    std::fs::write(&file, POINTER_BLOCK).unwrap();
+    assert_eq!(state(), Standing::Done);
     // A folder in its place cannot be read.
     std::fs::remove_file(&file).unwrap();
     std::fs::create_dir(&file).unwrap();

@@ -9,12 +9,14 @@
 //! as a session names the file, everything below a hidden folder or one whose
 //! name starts with a dot (keys, credentials, the client's own
 //! configuration), other people's homes, another europenny data folder, links
-//! and junctions on the way, and cloud files that are not on this machine. In
+//! and junctions on the way, and cloud files that are not on this machine. The
+//! one exception: a sheet takes an original from the client's uploads folder
+//! ([`upload_in`]); an index entry describes a copy of it instead. In
 //! the data folder itself, europenny's own folder is refused, and by the
 //! write what is filed already or belongs to a sheet.
 //!
-//! Every refusal ends with a next step for the session that asks the
-//! person and never says how to get round the rule.
+//! Every refusal ends with a next step for the session, which mostly asks the
+//! person, and never says how to get round the rule.
 
 use std::path::{Path, PathBuf};
 
@@ -31,6 +33,9 @@ use crate::safety::{InboxPath, file_name_rules, is_link, same_place, shown, spel
 
 /// The next step for a place that is off limits.
 const ASK: &str = "ask the person to save it to Downloads or the Desktop and say where";
+
+/// The next step for an entry of a file in the client's uploads folder.
+const COPY_UPLOAD: &str = "lies in the client's uploads folder, which the client may clear. Copy it (do not move it) into the folder of the data folder it belongs to, under a name that says what it is, and describe the copy; a formal paper goes in by intake_guide";
 
 /// Extensions of documents: what holds knowledge by itself. The one list,
 /// also for what the chats worked on.
@@ -94,15 +99,48 @@ fn dot_refusal(names: &[String]) -> Option<String> {
     ))
 }
 
+/// The client's folder in which the path of these segments names a file that
+/// the client stored when the person sent it into a chat (a photo from the
+/// phone): exactly `<client>/uploads/<session uuid>/<name>`, the client's
+/// folder being `<home>/.claude` or what `CLAUDE_CONFIG_DIR` names. That is
+/// the person's own paper in a hidden folder, so it alone is let past the
+/// dot rule; everything else there (settings, keys, transcripts) stays
+/// refused. A pure decision.
+fn upload_in(seg: &[String], dirs: &SystemDirs) -> Option<Vec<String>> {
+    let [client @ .., uploads, session, name] = seg else {
+        return None;
+    };
+    let uuid = session.len() == 36
+        && session.bytes().enumerate().all(|(i, b)| match i {
+            8 | 13 | 18 | 23 => b == b'-',
+            _ => b.is_ascii_hexdigit(),
+        });
+    if uploads != "uploads" || !uuid || name.starts_with('.') {
+        return None;
+    }
+    let own = |p: &Option<PathBuf>| p.as_ref().and_then(|p| segments(&shown(p)));
+    let usual = own(&dirs.profile).map(|mut h| {
+        h.push(".claude".into());
+        h
+    });
+    [own(&dirs.client), usual]
+        .into_iter()
+        .flatten()
+        .find(|c| c == client)
+}
+
 /// `dirs` for a path of these segments: below a cloud drive the trees
-/// that hold the drive itself (`~/Library`) do not count.
+/// that hold the drive itself (`~/Library`) do not count, nor, for an
+/// upload, those that hold the folder `CLAUDE_CONFIG_DIR` names.
 fn for_path(seg: &[String], dirs: &SystemDirs) -> SystemDirs {
     let mut d = dirs.clone();
+    let named = dirs.client.as_ref().and_then(|p| segments(&shown(p)));
     if let Some(c) = dirs
         .cloud
         .iter()
         .filter_map(|c| segments(&shown(c)))
         .find(|c| within(seg, c))
+        .or_else(|| upload_in(seg, dirs).filter(|c| named.as_ref() == Some(c)))
     {
         d.trees
             .retain(|t| !segments(&shown(t)).is_some_and(|t| within(&c, &t)));
@@ -167,7 +205,11 @@ pub(crate) fn path_refusal(
     if let Some(why) = system_refusal(&seg, &for_path(&seg, dirs)) {
         return Some(format!("{why}; {ASK}"));
     }
-    dot_refusal(rest).or_else(|| kind_refusal(name, what))
+    // An upload is let past the dot rule; an entry of it is refused by
+    // [`locate_for`], once every other check has passed.
+    dot_refusal(rest)
+        .filter(|_| upload_in(&seg, dirs).is_none())
+        .or_else(|| kind_refusal(name, what))
 }
 
 /// Why the canonical `path` lies in another person's home: a folder beside
@@ -406,6 +448,11 @@ pub(crate) fn locate_for(cfg: &IntakeConfig, given: &str, what: TakenFor) -> Res
             "is a cloud file that is not on this machine yet; ask the person to open it once, then try again".into(),
         ));
     }
+    if what == TakenFor::Entry
+        && segments(&shown(&canon)).is_some_and(|s| upload_in(&s, &cfg.system_dirs).is_some())
+    {
+        return Err(refuse(COPY_UPLOAD.into()));
+    }
     Ok(Place::Outside(canon))
 }
 
@@ -420,6 +467,126 @@ mod tests {
             hidden_folders: true,
             ..SystemDirs::default()
         }
+    }
+
+    const SESSION: &str = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+
+    /// Strings only: nothing here is opened.
+    #[test]
+    fn uploads_of_the_client_are_the_one_exception() {
+        // `{u}` stands for `uploads/<session uuid>` in the paths below.
+        let at = |p: &str| {
+            let sep = if p.contains('\\') { '\\' } else { '/' };
+            p.replace("{u}", &format!("uploads{sep}{SESSION}"))
+        };
+        for (home, client, ok) in [
+            (
+                r"C:\Users\anna",
+                r"D:\client",
+                vec![
+                    r"C:\Users\anna\.claude\{u}\1f2e3d4c-IMG 1.jpg",
+                    "C:/Users/anna/.claude/{u}/scan.pdf",
+                    r"D:\client\{u}\scan.pdf",
+                ],
+            ),
+            (
+                "/home/anna",
+                "/home/anna/.config/client",
+                vec![
+                    "/home/anna/.claude/{u}/scan.pdf",
+                    "/home/anna/.config/client/{u}/scan.pdf",
+                ],
+            ),
+        ] {
+            let d = SystemDirs {
+                profile: Some(PathBuf::from(home)),
+                client: Some(PathBuf::from(client)),
+                trees: vec![PathBuf::from(client), PathBuf::from("/home/anna/.config")],
+                ..dirs()
+            };
+            for p in ok {
+                let p = at(p);
+                for what in [TakenFor::Sheet, TakenFor::Entry] {
+                    assert_eq!(path_refusal(&p, false, &d, what), None, "{p}");
+                }
+            }
+        }
+        let d = SystemDirs {
+            profile: Some(PathBuf::from(r"C:\Users\anna")),
+            client: Some(PathBuf::from(r"D:\client")),
+            ..dirs()
+        };
+        let canonical = at(r"\\?\C:\Users\anna\.claude\{u}\scan.pdf");
+        assert_eq!(outside_path_refusal(&canonical, true, &d), None);
+        if cfg!(windows) {
+            let mixed = at(r"c:\USERS\Anna\.Claude\{u}\SCAN.PDF")
+                .replace("uploads", "Uploads")
+                .replace("abcd", "ABCD");
+            assert_eq!(outside_path_refusal(&mixed, false, &d), None, "{mixed}");
+        }
+        let unix = SystemDirs {
+            profile: Some(PathBuf::from("/home/anna")),
+            ..dirs()
+        };
+        for (dirs, bad) in [
+            (&d, r"C:\Users\anna\.claude\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\uploads\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\uploads\notes\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\projects\p\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\projects\{u}\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\{u}\deeper\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\{u}\.x.pdf"),
+            (&d, r"C:\Users\anna\.claude\{u}\..\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\{u}\x.pdf:s.pdf"),
+            (&d, r"C:\Users\ben\.claude\{u}\x.pdf"),
+            (&d, r"C:\Users\anna\.secret\.claude\{u}\x.pdf"),
+            (&d, r"C:\Users\anna\sub\.claude\{u}\x.pdf"),
+            (&d, r"C:\Users\anna\.codex\{u}\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\projects\{s}\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\uploads-old\{s}\x.pdf"),
+            (&d, r"D:\client\x.pdf"),
+            (&d, r"D:\client\projects\{u}\x.pdf"),
+            (&d, r"\\server\share\.claude\{u}\x.pdf"),
+            (&d, r"\\?\UNC\server\share\.claude\{u}\x.pdf"),
+            (&unix, "/home/anna/.claude/x.pdf"),
+            (&unix, "/home/anna/.claude/uploads/x.pdf"),
+            (&unix, "/home/anna/.claude/{u}/a/x.pdf"),
+            (&unix, "/home/ben/.claude/{u}/x.pdf"),
+            (&unix, "/home/anna/.secret/.claude/{u}/x.pdf"),
+            (&unix, "//server/.claude/{u}/x.pdf"),
+            (&dirs(), "/home/anna/.claude/{u}/x.pdf"),
+        ] {
+            let bad = at(bad).replace("{s}", SESSION);
+            for what in [TakenFor::Sheet, TakenFor::Entry] {
+                for canonical in [false, true] {
+                    let said = path_refusal(&bad, canonical, dirs, what);
+                    assert!(said.is_some(), "{bad}");
+                }
+            }
+        }
+        // A session folder is a uuid, not something like one.
+        for session in [
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678",
+            "0a1b2c3d-4e5f-6789-abcd-ef01234567890",
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678g",
+            "0a1b2c3d4-e5f-6789-abcd-ef0123456789",
+        ] {
+            let p = format!("/home/anna/.claude/uploads/{session}/x.pdf");
+            assert!(outside_path_refusal(&p, false, &unix).is_some(), "{p}");
+        }
+        // The kinds of a sheet stay what they were.
+        let text = at("/home/anna/.claude/{u}/x.txt");
+        let said = outside_path_refusal(&text, false, &unix).unwrap_or_default();
+        assert!(said.contains("not an image"), "{said}");
+        // The client's folder is known from the environment, as a tree too.
+        let set = if cfg!(windows) {
+            r"D:\client"
+        } else {
+            "/srv/client"
+        };
+        let d = SystemDirs::from_vars(|k| (k == "CLAUDE_CONFIG_DIR").then(|| set.into()));
+        assert_eq!(d.client, Some(PathBuf::from(set)));
+        assert!(d.trees.contains(&PathBuf::from(set)));
     }
 
     #[test]

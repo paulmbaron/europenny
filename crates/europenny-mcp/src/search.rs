@@ -346,7 +346,7 @@ pub(crate) fn payee_hit(payee: &str, list: &[&Transaction], words: &[String]) ->
                 "{} bookings, last {} {} {}",
                 list.len(),
                 last.booking_date,
-                money(last.amount_minor),
+                money(last.amount_minor, &last.currency),
                 last.currency
             ),
             current: true,
@@ -459,9 +459,13 @@ fn purpose_hit(
         .iter()
         .map(|(cur, (d, c))| {
             if both {
-                format!("debits {} {cur}, credits {} {cur}", money(*d), money(*c))
+                format!(
+                    "debits {} {cur}, credits {} {cur}",
+                    money(*d, cur),
+                    money(*c, cur)
+                )
             } else {
-                format!("{} {cur}", money(d + c))
+                format!("{} {cur}", money(d + c, cur))
             }
         })
         .collect::<Vec<_>>()
