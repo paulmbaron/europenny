@@ -2941,13 +2941,16 @@ mod outside_tests {
 
     /// A photo sent from the phone lies where the client stored it, below a
     /// hidden folder: filed from there, and only read. The home and the
-    /// client's folder are temporary folders of the test.
+    /// client's folder are temporary folders of the test, below `target`: the
+    /// system's temporary folder lies below the hidden AppData on Windows.
     #[test]
     fn a_paper_the_client_stored_is_filed() {
         let session = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
         for client in [".claude", "client"] {
             let data = data_copy();
-            let tmp = downloads();
+            let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
+            std::fs::create_dir_all(&target).unwrap();
+            let tmp = tempfile::tempdir_in(target).unwrap();
             // Spelled as on disk, as the environment names a home.
             let home = std::fs::canonicalize(tmp.path()).unwrap();
             let home = std::path::PathBuf::from(crate::safety::shown(&home));
@@ -2959,6 +2962,7 @@ mod outside_tests {
                 trees: named.iter().cloned().collect(),
                 profile: Some(home.clone()),
                 client: named,
+                hidden_folders: true,
                 ..SystemDirs::none()
             });
             let o = vec![paper(&dir)];

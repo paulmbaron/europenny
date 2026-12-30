@@ -205,10 +205,11 @@ pub(crate) fn path_refusal(
     if let Some(why) = system_refusal(&seg, &for_path(&seg, dirs)) {
         return Some(format!("{why}; {ASK}"));
     }
-    if upload_in(&seg, dirs).is_none() {
-        return dot_refusal(rest).or_else(|| kind_refusal(name, what));
-    }
-    kind_refusal(name, what).or_else(|| (what == TakenFor::Entry).then(|| COPY_UPLOAD.to_string()))
+    // An upload is let past the dot rule; an entry of it is refused by
+    // [`locate_for`], once every other check has passed.
+    dot_refusal(rest)
+        .filter(|_| upload_in(&seg, dirs).is_none())
+        .or_else(|| kind_refusal(name, what))
 }
 
 /// Why the canonical `path` lies in another person's home: a folder beside
@@ -447,6 +448,11 @@ pub(crate) fn locate_for(cfg: &IntakeConfig, given: &str, what: TakenFor) -> Res
             "is a cloud file that is not on this machine yet; ask the person to open it once, then try again".into(),
         ));
     }
+    if what == TakenFor::Entry
+        && segments(&shown(&canon)).is_some_and(|s| upload_in(&s, &cfg.system_dirs).is_some())
+    {
+        return Err(refuse(COPY_UPLOAD.into()));
+    }
     Ok(Place::Outside(canon))
 }
 
@@ -500,9 +506,9 @@ mod tests {
             };
             for p in ok {
                 let p = at(p);
-                assert_eq!(path_refusal(&p, false, &d, TakenFor::Sheet), None, "{p}");
-                let said = path_refusal(&p, false, &d, TakenFor::Entry);
-                assert_eq!(said.as_deref(), Some(COPY_UPLOAD), "{p}");
+                for what in [TakenFor::Sheet, TakenFor::Entry] {
+                    assert_eq!(path_refusal(&p, false, &d, what), None, "{p}");
+                }
             }
         }
         let d = SystemDirs {
@@ -536,6 +542,8 @@ mod tests {
             (&d, r"C:\Users\anna\.secret\.claude\{u}\x.pdf"),
             (&d, r"C:\Users\anna\sub\.claude\{u}\x.pdf"),
             (&d, r"C:\Users\anna\.codex\{u}\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\projects\{s}\x.pdf"),
+            (&d, r"C:\Users\anna\.claude\uploads-old\{s}\x.pdf"),
             (&d, r"D:\client\x.pdf"),
             (&d, r"D:\client\projects\{u}\x.pdf"),
             (&d, r"\\server\share\.claude\{u}\x.pdf"),
@@ -548,16 +556,23 @@ mod tests {
             (&unix, "//server/.claude/{u}/x.pdf"),
             (&dirs(), "/home/anna/.claude/{u}/x.pdf"),
         ] {
-            let bad = at(bad);
+            let bad = at(bad).replace("{s}", SESSION);
             for what in [TakenFor::Sheet, TakenFor::Entry] {
                 for canonical in [false, true] {
                     let said = path_refusal(&bad, canonical, dirs, what);
-                    assert!(
-                        said.as_deref().is_some_and(|s| s != COPY_UPLOAD),
-                        "{bad}: {said:?}"
-                    );
+                    assert!(said.is_some(), "{bad}");
                 }
             }
+        }
+        // A session folder is a uuid, not something like one.
+        for session in [
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678",
+            "0a1b2c3d-4e5f-6789-abcd-ef01234567890",
+            "0a1b2c3d-4e5f-6789-abcd-ef012345678g",
+            "0a1b2c3d4-e5f-6789-abcd-ef0123456789",
+        ] {
+            let p = format!("/home/anna/.claude/uploads/{session}/x.pdf");
+            assert!(outside_path_refusal(&p, false, &unix).is_some(), "{p}");
         }
         // The kinds of a sheet stay what they were.
         let text = at("/home/anna/.claude/{u}/x.txt");
