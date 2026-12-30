@@ -2635,7 +2635,7 @@ fn recurring(ctx: &Ctx<'_>, a: RecurringArgs) -> Result<String, String> {
                 "  {}: {} {} {}, last {}, next {}",
                 c.counterparty,
                 c.cadence.as_str(),
-                money(c.amount_minor),
+                money(c.amount_minor, &c.currency),
                 c.currency,
                 c.dates.last().map_or(String::new(), ToString::to_string),
                 c.expected_next
@@ -2723,7 +2723,14 @@ fn counterparty(ctx: &Ctx<'_>, a: CounterpartyArgs) -> Result<String, String> {
             .totals
             .iter()
             .filter(|t| t.direction == dir)
-            .map(|t| format!("{}, sum {} {}", t.count, money(t.sum_minor), t.currency))
+            .map(|t| {
+                format!(
+                    "{}, sum {} {}",
+                    t.count,
+                    money(t.sum_minor, &t.currency),
+                    t.currency
+                )
+            })
             .collect();
         let label = match dir {
             Direction::Debit => "debits",
@@ -2768,7 +2775,7 @@ fn counterparty(ctx: &Ctx<'_>, a: CounterpartyArgs) -> Result<String, String> {
             s,
             "{} {} {}{payee}{purpose}",
             t.booking_date,
-            money(t.amount_minor),
+            money(t.amount_minor, &t.currency),
             t.currency
         );
     }
@@ -3209,6 +3216,60 @@ mod tests {
         let mut settings = Settings::new(tmp.path().join("data"));
         settings.db_path = tmp.path().join("missing.db");
         (tmp, settings)
+    }
+
+    /// Amounts in a currency without cents, or with three digits: the card
+    /// agrees with the bank, and every sum is the currency's.
+    #[test]
+    fn amounts_keep_the_digits_of_their_currency() {
+        for (cur, amount) in [("JPY", "5000"), ("KWD", "5.125")] {
+            let env = env_without_bank();
+            let profile = europenny_bank::Profile::from_toml_str(&format!(
+                "name = \"yb\"\ndate_format = \"yyyy-mm-dd\"\ncurrency = \"{cur}\"\n\
+                 default_account = \"1234567890\"\n\
+                 [amount]\ndecimal_separator = \".\"\nsign = \"negative_is_debit\"\n\
+                 [columns]\nbooking_date = \"date\"\namount = \"amount\"\npayee = \"payee\"\n"
+            ))
+            .unwrap();
+            let mut csv = "date,amount,payee\n".to_string();
+            for m in 3..=11 {
+                csv += &format!("2026-{m:02}-16,-{amount},Wolkenabo Test GmbH\n");
+            }
+            let rows = europenny_bank::parse_csv(csv.as_bytes(), &profile).unwrap();
+            let mut store = europenny_bank::Store::open(&env.settings.db_path).unwrap();
+            store
+                .import(&rows, "x.csv", "2026-12-01T07:00:00Z")
+                .unwrap();
+            drop(store);
+            let dir = env.settings.data_dir.join("vertraege/akten");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("2026-03-01-wolkenabo.md"),
+                format!(
+                    "---\nid: 2026-03-01-wolkenabo\ntitle: Wolkenabo\nvault: vertraege\n\
+                     type: contract\nsubject: wolkenabo\ncounterparty: Wolkenabo Test GmbH\n\
+                     doc_date: 2026-03-01\nsource: eingang/x.pdf\npages_seen: all 1 pages\n\
+                     status: open\nreviewed: 2026-03-02\ngenerated_by: synthetic\ntax: none\n\
+                     facts:\n  - {{key: monthly_rate, value: {amount}, unit: {cur}, level: document}}\n\
+                     deadlines: []\n---\nSynthetic.\n"
+                ),
+            )
+            .unwrap();
+            let ctx = env.ctx();
+            let card = ok(&ctx, "subject", json!({"subject": "wolkenabo"}));
+            assert!(
+                card.contains(&format!("agrees: monthly_rate = booked {amount} {cur}")),
+                "{card}"
+            );
+            let series = ok(&ctx, "recurring", json!({}));
+            assert!(
+                series.contains(&format!("monthly -{amount} {cur}")),
+                "{series}"
+            );
+            let sum = if cur == "JPY" { "-45000" } else { "-46.125" };
+            let paid = ok(&ctx, "counterparty", json!({"text": "Wolkenabo"}));
+            assert!(paid.contains(&format!("sum {sum} {cur}")), "{paid}");
+        }
     }
 
     #[test]

@@ -601,10 +601,10 @@ pub fn render_profile_check(c: &ProfileCheck, file: &str) -> String {
         s,
         "debits: {}, sum {} {}; credits: {}, sum {} {}",
         c.debits,
-        money(c.debits_minor),
+        money(c.debits_minor, &c.currency),
         c.currency,
         c.credits,
-        money(c.credits_minor),
+        money(c.credits_minor, &c.currency),
         c.currency
     );
     if !c.unmapped_labels.is_empty() {
@@ -625,7 +625,7 @@ pub fn render_profile_check(c: &ProfileCheck, file: &str) -> String {
             "  line {}: {} {} ({}) {} {} | {}",
             r.line,
             r.date,
-            money(r.amount_minor),
+            money(r.amount_minor, &c.currency),
             if r.amount_minor < 0 {
                 "debit"
             } else {
@@ -789,8 +789,8 @@ pub(crate) fn bank_import(ctx: &Ctx<'_>, a: ImportArgs) -> Result<String, String
     }
 }
 
-/// The running balance check of an export as text lines.
-pub fn render_running(r: &RunningBalance) -> String {
+/// The running balance check of an export in `currency` as text lines.
+pub fn render_running(r: &RunningBalance, currency: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "{}", one_line(&r.note));
     for b in &r.breaks {
@@ -799,9 +799,9 @@ pub fn render_running(r: &RunningBalance) -> String {
             "  line {} ({}): expected {}, printed {}, difference {}",
             b.line,
             b.date,
-            money(b.expected_minor),
-            money(b.found_minor),
-            money(b.difference_minor)
+            money(b.expected_minor, currency),
+            money(b.found_minor, currency),
+            money(b.difference_minor, currency)
         );
     }
     if r.break_count > r.breaks.len() {
@@ -887,12 +887,12 @@ pub fn render_statement_dry_run(report: &SourceReport, c: &StatementCheck) -> St
     s
 }
 
-fn balance_line(b: &Balance) -> String {
+fn balance_line(b: &Balance, currency: &str) -> String {
     match b {
         Balance::Checked => "balance: the bookings add up to the printed balances".to_string(),
         Balance::Off { difference_minor } => format!(
             "balance: DOES NOT ADD UP, difference {difference_minor} minor units ({})",
-            money(*difference_minor)
+            money(*difference_minor, currency)
         ),
         Balance::NotChecked { reason } => format!("balance: not checked: {}", one_line(reason)),
     }
@@ -900,12 +900,12 @@ fn balance_line(b: &Balance) -> String {
 
 /// A stored booking offered as the match of a line, or not on the
 /// statement: id, date, amount, texts (masked), source.
-fn candidate_line(k: &BookingCandidate) -> String {
+fn candidate_line(k: &BookingCandidate, currency: &str) -> String {
     format!(
         "{} {} {} {} | {} (from {})",
         mark(&k.id),
         k.date,
-        money(k.amount_minor),
+        money(k.amount_minor, currency),
         short(&k.counterparty, 40),
         short(k.purpose.as_deref().unwrap_or(""), 60),
         one_line(&k.source_file)
@@ -920,14 +920,14 @@ pub fn render_statement_check(c: &StatementCheck) -> String {
         c.from,
         c.to,
         c.bookings,
-        money(c.debits_minor),
-        money(c.credits_minor),
+        money(c.debits_minor, &c.currency),
+        money(c.credits_minor, &c.currency),
         cur = c.currency
     );
     if !c.account_note.is_empty() {
         let _ = writeln!(s, "account: {}", one_line(&c.account_note));
     }
-    let _ = writeln!(s, "{}", balance_line(&c.balance));
+    let _ = writeln!(s, "{}", balance_line(&c.balance, &c.currency));
     let _ = writeln!(
         s,
         "balances by {}; printed at: {}",
@@ -960,11 +960,15 @@ pub fn render_statement_check(c: &StatementCheck) -> String {
     for u in &c.undecided {
         let _ = writeln!(s, "  undecided: booking {} is probably one of:", u.n);
         for k in &u.candidates {
-            let _ = writeln!(s, "    {}", candidate_line(k));
+            let _ = writeln!(s, "    {}", candidate_line(k, &c.currency));
         }
     }
     for k in &c.not_on_statement {
-        let _ = writeln!(s, "  not on the statement: {}", candidate_line(k));
+        let _ = writeln!(
+            s,
+            "  not on the statement: {}",
+            candidate_line(k, &c.currency)
+        );
     }
     if c.not_on_statement_count > c.not_on_statement.len() {
         let _ = writeln!(
@@ -1115,7 +1119,7 @@ fn retired_line(r: &RetiredBooking) -> String {
         mark(&r.id),
         one_line(&r.account_shown),
         r.date,
-        money(r.amount_minor),
+        money(r.amount_minor, &r.currency),
         short(&r.counterparty, 40),
         one_line(&r.reason),
         r.retired_at
@@ -1139,7 +1143,7 @@ pub(crate) fn booking_retire(ctx: &Ctx<'_>, a: RetireArgs) -> Result<String, Str
                 .detail(format!(
                     "{} {} - reason: {}",
                     r.date,
-                    money(r.amount_minor),
+                    money(r.amount_minor, &r.currency),
                     r.reason
                 ))
         },
@@ -1167,7 +1171,7 @@ pub(crate) fn booking_restore(ctx: &Ctx<'_>, a: RestoreArgs) -> Result<String, S
         |r| {
             JournalEntry::new("bank_restore", "ok")
                 .id(r.id.clone())
-                .detail(format!("{} {}", r.date, money(r.amount_minor)))
+                .detail(format!("{} {}", r.date, money(r.amount_minor, &r.currency)))
         },
     )?;
     match format {
@@ -1177,7 +1181,7 @@ pub(crate) fn booking_restore(ctx: &Ctx<'_>, a: RestoreArgs) -> Result<String, S
                 "restored {} {} {}; it counts again\n",
                 mark(&r.id),
                 r.date,
-                money(r.amount_minor)
+                money(r.amount_minor, &r.currency)
             );
             for w in warnings {
                 let _ = writeln!(s, "warning: {}", one_line(&w));
@@ -1368,7 +1372,7 @@ pub fn render_status(st: &BankStatus) -> String {
             h.line,
             one_line(&h.account_shown),
             h.date,
-            money(h.amount_minor),
+            money(h.amount_minor, &h.currency),
             short(&h.counterparty, 40),
             one_line(&h.reason)
         );
@@ -1397,7 +1401,7 @@ pub fn render_booking(d: &BookingDetail) -> String {
         d.value_date
             .map(|v| format!(" (value {v})"))
             .unwrap_or_default(),
-        money(d.amount_minor),
+        money(d.amount_minor, &d.currency),
         d.currency,
         short(&d.counterparty, 40),
         short(d.purpose.as_deref().unwrap_or(""), 60),
