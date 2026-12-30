@@ -3183,6 +3183,21 @@ mod tests {
         out.text
     }
 
+    /// Fewer than four characters are no part of an IBAN: "de" is not every
+    /// German account, "24" not every IBAN that holds 24.
+    #[test]
+    fn a_short_counterparty_text_is_no_part_of_an_iban() {
+        let env = env();
+        let ctx = env.ctx();
+        let count = |text: &str| -> u64 {
+            let args = json!({"text": text, "format": "json"});
+            let v: Value = serde_json::from_str(&ok(&ctx, "counterparty", args)).unwrap();
+            v["count"].as_u64().unwrap()
+        };
+        assert_eq!((count("de0"), count("00")), (0, 0));
+        assert!(count("DE00 3333") > 0);
+    }
+
     /// A data folder in a temp dir with `sheets` (file stem, text) in vault `v`.
     fn data_with(sheets: &[(String, String)]) -> (tempfile::TempDir, Settings) {
         let tmp = tempfile::tempdir().unwrap();
