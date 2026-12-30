@@ -14,7 +14,7 @@ use crate::index_scope::{EntryChecker, EntryState, TodoOptions, index_todo};
 use crate::index_write::{
     HadSince, check_entry, check_entry_seen, index_stat, prune_index, write_entry, write_entry_seen,
 };
-use crate::outside::{TakenFor, path_refusal};
+use crate::outside::{TakenFor, locate_for, path_refusal};
 use crate::testutil::{copy_tree, dir_link, fixtures, tree_digest_all};
 
 /// A temporary folder with a data folder `data` and a folder `out` beside it.
@@ -451,6 +451,70 @@ fn a_file_that_may_not_be_described_is_refused() {
     assert!(write_entry(&e.cfg, &skip(&path, "an advertisement")).is_err());
     assert!(index_stat(&e.cfg, &path).is_err());
     assert!(tree_digest_all(e.tmp.path()) == before);
+}
+
+/// The client may clear its uploads folder: the entry is for a copy.
+#[test]
+fn an_upload_of_the_client_is_described_as_a_copy() {
+    let mut e = env();
+    let home = e.tmp.path().join("home");
+    let dir = home.join(".claude/uploads/0a1b2c3d-4e5f-6789-abcd-ef0123456789");
+    std::fs::create_dir_all(&dir).unwrap();
+    e.cfg.system_dirs.profile = Some(home);
+    let path = text_of(&dir.join("1f2e3d4c-policy.txt"));
+    std::fs::write(&path, POLICY).unwrap();
+    let text = draft(&path, Some(&"0".repeat(64)));
+    let before = tree_digest_all(e.tmp.path());
+    let said = errors(&e, &text);
+    assert!(said.contains("Copy it (do not move it)"), "{said}");
+    assert!(!said.contains("ask the person"), "{said}");
+    assert!(write_entry(&e.cfg, &text).is_err());
+    assert!(index_stat(&e.cfg, &path).is_err());
+    assert!(tree_digest_all(e.tmp.path()) == before);
+}
+
+/// A link among the uploads gets the refusal of a sheet, never the advice to
+/// copy what it leads to.
+#[test]
+fn a_link_among_the_uploads_is_refused() {
+    let mut e = env();
+    let home = e.tmp.path().join("home");
+    let uploads = home.join(".claude/uploads");
+    let real = uploads.join("0a1b2c3d-4e5f-6789-abcd-ef0123456789");
+    let other = home.join(".claude/projects");
+    for dir in [&real, &other] {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("x.pdf"), "x").unwrap();
+    }
+    e.cfg.system_dirs.profile = Some(home);
+    e.cfg.system_dirs.hidden_folders = true;
+    let refused = |path: PathBuf| {
+        for what in [TakenFor::Sheet, TakenFor::Entry] {
+            let said = locate_for(&e.cfg, &text_of(&path), what).unwrap_err();
+            assert!(!said.contains("uploads folder"), "{said}");
+        }
+    };
+    // A session folder that leads out of the uploads, or to another session.
+    for (name, to) in [("1", &other), ("2", &real)] {
+        let linked = uploads.join(format!("{name}a1b2c3d-4e5f-6789-abcd-ef0123456789"));
+        if dir_link(&linked, to) {
+            refused(linked.join("x.pdf"));
+        }
+    }
+    // A link in place of the uploaded file.
+    for (name, to) in [
+        ("out.pdf", other.join("x.pdf")),
+        ("in.pdf", real.join("x.pdf")),
+    ] {
+        let link = real.join(name);
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_file(to, &link).is_ok();
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(to, &link).is_ok();
+        if made {
+            refused(link);
+        }
+    }
 }
 
 /// A stamp taken afterwards counts only when the file was last changed
