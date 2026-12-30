@@ -453,6 +453,26 @@ fn a_file_that_may_not_be_described_is_refused() {
     assert!(tree_digest_all(e.tmp.path()) == before);
 }
 
+/// The client may clear its uploads folder: the entry is for a copy.
+#[test]
+fn an_upload_of_the_client_is_described_as_a_copy() {
+    let mut e = env();
+    let home = e.tmp.path().join("home");
+    let dir = home.join(".claude/uploads/0a1b2c3d-4e5f-6789-abcd-ef0123456789");
+    std::fs::create_dir_all(&dir).unwrap();
+    e.cfg.system_dirs.profile = Some(home);
+    let path = text_of(&dir.join("1f2e3d4c-policy.txt"));
+    std::fs::write(&path, POLICY).unwrap();
+    let text = draft(&path, Some(&"0".repeat(64)));
+    let before = tree_digest_all(e.tmp.path());
+    let said = errors(&e, &text);
+    assert!(said.contains("Copy it (do not move it)"), "{said}");
+    assert!(!said.contains("ask the person"), "{said}");
+    assert!(write_entry(&e.cfg, &text).is_err());
+    assert!(index_stat(&e.cfg, &path).is_err());
+    assert!(tree_digest_all(e.tmp.path()) == before);
+}
+
 /// A stamp taken afterwards counts only when the file was last changed
 /// before the chat can have read it.
 #[test]

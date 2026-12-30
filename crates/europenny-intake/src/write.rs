@@ -2939,6 +2939,43 @@ mod outside_tests {
         );
     }
 
+    /// A photo sent from the phone lies where the client stored it, below a
+    /// hidden folder: filed from there, and only read. The home and the
+    /// client's folder are temporary folders of the test.
+    #[test]
+    fn a_paper_the_client_stored_is_filed() {
+        let session = "0a1b2c3d-4e5f-6789-abcd-ef0123456789";
+        for client in [".claude", "client"] {
+            let data = data_copy();
+            let tmp = downloads();
+            // Spelled as on disk, as the environment names a home.
+            let home = std::fs::canonicalize(tmp.path()).unwrap();
+            let home = std::path::PathBuf::from(crate::safety::shown(&home));
+            let folder = home.join(client);
+            let dir = folder.join("uploads").join(session);
+            std::fs::create_dir_all(&dir).unwrap();
+            let named = (client != ".claude").then(|| folder.clone());
+            let c = cfg(data.path()).with_system_dirs(SystemDirs {
+                trees: named.iter().cloned().collect(),
+                profile: Some(home.clone()),
+                client: named,
+                ..SystemDirs::none()
+            });
+            let o = vec![paper(&dir)];
+            let before = tree_digest_all(&home);
+            let t = text();
+            let r = plan_write(&c, &c.load_base().unwrap(), &req(&t, &o), today())
+                .unwrap()
+                .receipt(&t);
+            write_sheet_checked(&c, &req(&t, &o), today(), Some(&r)).unwrap();
+            assert_eq!(
+                std::fs::read(data.path().join(COPY)).unwrap(),
+                b"%PDF-1.4 synthetic letter"
+            );
+            assert_eq!(tree_digest_all(&home), before);
+        }
+    }
+
     #[test]
     fn the_receipt_binds_the_file_outside() {
         let data = data_copy();

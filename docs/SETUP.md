@@ -74,7 +74,7 @@ claude plugin install europenny@europenny
 
 **The folder.** A new folder is fine as long as the folder it sits in exists; europenny sets it up on first use, with an `inbox` folder in it, and the first chat says that it was created just now, so a mistyped path shows at once. A folder that already holds your papers is fine too: europenny leaves them where they are and adds its own folders beside them. If it has an `inbox` folder with something in it, that one stays yours and europenny uses `europenny-inbox` (or `europenny-inbox-2`, and so on, when that one is in use too); the first chat names it. An `Eingang` of yours stays yours as well.
 
-**A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat has no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
+**A paper** (PDF, photo or saved mail) can lie in Downloads, on the Desktop, in a cloud drive or in the data folder, or be one you sent from your phone into a Claude Code chat. Tell the chat which file it is. europenny copies it and leaves the original where it is. A photo pasted into the chat may have no file: save it first. What you put into the inbox folder waits there until a chat files it, and is then moved.
 
 ## Updating
 Say "update europenny" in a chat. The assistant installs the new program and the new plugin and shows you the result. Or do it yourself: run the install line from step 1 again (after a build with cargo, the cargo line), then
