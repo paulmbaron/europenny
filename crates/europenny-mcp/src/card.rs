@@ -1820,6 +1820,7 @@ fn cross_check(
                         && f.minor.is_ok_and(|m| {
                             candidates
                                 .iter()
+                                .filter(|c| c.currency == f.currency)
                                 .any(|c| SeriesView::of(c, None).amount_minor.saturating_abs() == m)
                         })
                         && let Ok(m) = f.minor
@@ -3941,6 +3942,21 @@ mod tests {
         ), "{text}");
         assert!(
             !text.contains("agrees") && !text.contains("MISMATCH"),
+            "{text}"
+        );
+    }
+
+    /// Yen and euros may share their minor units: the hint names no
+    /// booking of another currency.
+    #[test]
+    fn a2_the_booking_named_is_of_the_facts_currency() {
+        let mut case = card_cases::two_policies_no_ref();
+        case.card
+            .facts
+            .push(fact("monthly_fee", "1250", Some("JPY")));
+        let text = case_text(case);
+        assert!(
+            text.contains("one of them books 12.50 EUR") && !text.contains("books 1250"),
             "{text}"
         );
     }

@@ -419,7 +419,7 @@ enum Command {
     },
     /// Bookings to or from a counterparty, with count and sum per direction.
     Counterparty {
-        /// Text matched against payee name and IBAN.
+        /// Text matched against payee name and, from four characters, IBAN.
         text: String,
         #[command(flatten)]
         at: StoreAt,

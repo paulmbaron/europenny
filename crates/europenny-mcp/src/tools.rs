@@ -280,7 +280,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
             description: "Bookings to or from a counterparty: count and sum per direction, then the most recent bookings.",
             input_schema: schema(
                 json!({
-                    "text": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Matched against payee name and IBAN."},
+                    "text": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Matched against payee name and, from four characters, IBAN."},
                     "from": {"type": "string", "format": "date", "description": "Earliest booking date (YYYY-MM-DD), inclusive."},
                     "to": {"type": "string", "format": "date", "description": "Latest booking date (YYYY-MM-DD), inclusive."},
                     "limit": {"type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "Most recent bookings listed; default 12."},
