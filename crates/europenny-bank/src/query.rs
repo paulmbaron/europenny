@@ -11,10 +11,10 @@ use crate::normalize::{has_digit_token, normalize_iban, normalize_payee, tokens_
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CounterpartyQuery {
     /// Search text, matched case-insensitively against the payee name, the
-    /// normalized payee name and the IBAN (spaces ignored). When the text
-    /// holds a digit, it must match whole words of the raw payee name in
-    /// order ("Parkhaus 1" finds "PARKHAUS 1", not "Parkhaus 2" or
-    /// "Parkhaus 10"), or the IBAN.
+    /// normalized payee name and, from four characters on, the IBAN (spaces
+    /// ignored). When the text holds a digit, it must match whole words of
+    /// the raw payee name in order ("Parkhaus 1" finds "PARKHAUS 1", not
+    /// "Parkhaus 2" or "Parkhaus 10"), or the IBAN.
     pub text: String,
     /// Earliest booking date, inclusive.
     pub from: Option<Date>,
@@ -91,7 +91,10 @@ fn matches(t: &Transaction, q: &CounterpartyQuery, lower: &str, norm: &str, iban
 pub fn counterparty_report(txns: &[Transaction], q: &CounterpartyQuery) -> CounterpartyReport {
     let lower = q.text.trim().to_lowercase();
     let norm = normalize_payee(&q.text);
-    let iban = normalize_iban(&q.text).unwrap_or_default();
+    // A shorter text is not a part of an IBAN: "de" is in every German one.
+    let iban = normalize_iban(&q.text)
+        .filter(|i| i.len() >= 4)
+        .unwrap_or_default();
     let mut bookings: Vec<Transaction> = if lower.is_empty() {
         Vec::new()
     } else {

@@ -134,7 +134,7 @@
 //! `balance`, `total`, `sum`, `claims`, `credit`, `refund`, `interest`,
 //! ...) or a date (`charge_2026-09-12_to_2026-11-30`) never counts; such
 //! facts are not mentioned in the bank section. A value of zero or with
-//! more than two decimals is named as not compared.
+//! more decimals than its currency has is named as not compared.
 //!
 //! ## Like for like
 //! A fact is not compared with a series, and the reason is given, when
@@ -182,7 +182,7 @@ use std::sync::Arc;
 use chrono::NaiveDate;
 use europenny_bank::{
     AmountKind, Answer, Cadence, Date, FindingsConfig, Initiator, PaymentState, Series,
-    SeriesAssessment, Shortfall, Transaction, normalize_iban,
+    SeriesAssessment, Shortfall, Transaction, currency_minor_digits, normalize_iban,
 };
 use europenny_facts::matching::ref_tokens;
 use europenny_facts::{
@@ -506,7 +506,7 @@ impl SeriesView {
             let _ = write!(
                 s,
                 " (changed from {} to {} on {})",
-                money(c.from_minor),
+                money(c.from_minor, &self.currency),
                 amount_text(c.to_minor, &self.currency),
                 c.on
             );
@@ -1379,9 +1379,15 @@ fn currency_of(unit: &str) -> Option<String> {
     (u.len() == 3 && u.chars().all(|c| c.is_ascii_alphabetic())).then(|| u.to_ascii_uppercase())
 }
 
-/// Absolute minor units of an exact decimal with at most two non-zero decimals.
-pub(crate) fn to_minor(d: &Decimal) -> Option<i64> {
-    let m = d.checked_mul(Decimal::from(100))?;
+/// The digits of one unit of `currency`; two when it is not in the table.
+fn digits(currency: &str) -> u32 {
+    u32::from(currency_minor_digits(currency).unwrap_or(2))
+}
+
+/// Absolute minor units of an exact decimal with no more non-zero decimals
+/// than `currency` has.
+pub(crate) fn to_minor(d: &Decimal, currency: &str) -> Option<i64> {
+    let m = d.checked_mul(Decimal::from(10_i64.pow(digits(currency))))?;
     if !m.fract().is_zero() {
         return None;
     }
@@ -1485,12 +1491,13 @@ pub(crate) fn payment_facts(facts: &[CardFact], vocab: &Vocabulary) -> Vec<Payme
                     (c, says_net(&key_words))
                 }
             };
-            let minor = match to_minor(d) {
+            let minor = match to_minor(d, &currency) {
                 // `monthly_x` in `EUR/year`: which of them holds is not ours to say.
                 _ if key_cadence.zip(unit_cadence).is_some_and(|(k, u)| k != u) => {
                     Err("names one period in the key and another in the unit")
                 }
-                None => Err("has more than two decimals"),
+                None if digits(&currency) == 2 => Err("has more than two decimals"),
+                None => Err("has more decimals than its currency"),
                 Some(0) => Err("is zero"),
                 Some(m) => Ok(m),
             };
@@ -1498,7 +1505,7 @@ pub(crate) fn payment_facts(facts: &[CardFact], vocab: &Vocabulary) -> Vec<Payme
                 .competing
                 .iter()
                 .filter_map(|c| match &c.value {
-                    Value::Number(cd) => to_minor(cd).map(|m| (m, c.sheet.clone())),
+                    Value::Number(cd) => to_minor(cd, &currency).map(|m| (m, c.sheet.clone())),
                     _ => None,
                 })
                 .collect();
@@ -1813,6 +1820,7 @@ fn cross_check(
                         && f.minor.is_ok_and(|m| {
                             candidates
                                 .iter()
+                                .filter(|c| c.currency == f.currency)
                                 .any(|c| SeriesView::of(c, None).amount_minor.saturating_abs() == m)
                         })
                         && let Ok(m) = f.minor
@@ -2022,7 +2030,8 @@ fn compare(
         .fold(0i64, i64::saturating_add);
     // The same rounding as between two papers: a rate of 271.31 on the
     // letter and 271.30 at the bank is one rate.
-    let near = |m: i64| within_rounding(&Decimal::new(m, 2), &Decimal::new(booked, 2));
+    let decimal = |m: i64| Decimal::new(m, digits(&s.currency));
+    let near = |m: i64| within_rounding(&decimal(m), &decimal(booked));
     let single = facts.iter().find(|(_, m)| sum != booked && near(*m));
     if let Some((f, m)) = single {
         return Check::Agrees {
@@ -2205,7 +2214,7 @@ fn status_flag(status: Option<Status>) -> String {
 }
 
 fn amount_text(minor: i64, currency: &str) -> String {
-    format!("{} {currency}", money(minor))
+    format!("{} {currency}", money(minor, currency))
 }
 
 /// `a, b (DISPUTED), c and 4 more`: the first `max` names.
@@ -3212,7 +3221,7 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
         } => {
             let mut flags = flags_text(fact_flags);
             if let Some(m) = rounded_minor {
-                let _ = write!(flags, " (rounding: {} on the card)", money(*m));
+                let _ = write!(flags, " (rounding: {} on the card)", money(*m, cur));
             }
             if let Some(b) = basis {
                 let _ = write!(flags, " ({b})");
@@ -3240,7 +3249,7 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
         } => {
             let f: Vec<String> = facts
                 .iter()
-                .map(|f| format!("{} {}", f.key, money(f.value_minor)))
+                .map(|f| format!("{} {}", f.key, money(f.value_minor, cur)))
                 .collect();
             let mut s = format!(
                 "differs: {} on the card, booked {}",
@@ -3262,8 +3271,8 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
             let mut s = format!(
                 "booked {} matches the competing {key} {} from {sheet}, not {}",
                 amount_text(*booked_minor, cur),
-                money(*competing_value_minor),
-                money(*card_value_minor)
+                money(*competing_value_minor, cur),
+                money(*card_value_minor, cur)
             );
             since(&mut s);
             s
@@ -3277,7 +3286,7 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
         } => {
             let mut s = format!(
                 "{key} {} matches the amount before the change on {changed_on}; booked now {}",
-                money(*value_minor),
+                money(*value_minor, cur),
                 amount_text(*booked_minor, cur)
             );
             since(&mut s);
@@ -3293,7 +3302,7 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
         } => {
             let mut s = format!(
                 "{key} {} matches an amount last booked on {last_booked_on}; booked now {}",
-                money(*value_minor),
+                money(*value_minor, cur),
                 amount_text(*booked_minor, cur)
             );
             since(&mut s);
@@ -3307,7 +3316,7 @@ pub(crate) fn check_text(c: &Check, view: &SeriesView) -> String {
         } => {
             let f: Vec<String> = facts
                 .iter()
-                .map(|f| format!("{} {}", f.key, money(f.value_minor)))
+                .map(|f| format!("{} {}", f.key, money(f.value_minor, cur)))
                 .collect();
             let booked = amount_text(*booked_minor, cur);
             let mut s = if view.lapsed {
@@ -3933,6 +3942,21 @@ mod tests {
         ), "{text}");
         assert!(
             !text.contains("agrees") && !text.contains("MISMATCH"),
+            "{text}"
+        );
+    }
+
+    /// Yen and euros may share their minor units: the hint names no
+    /// booking of another currency.
+    #[test]
+    fn a2_the_booking_named_is_of_the_facts_currency() {
+        let mut case = card_cases::two_policies_no_ref();
+        case.card
+            .facts
+            .push(fact("monthly_fee", "1250", Some("JPY")));
+        let text = case_text(case);
+        assert!(
+            text.contains("one of them books 12.50 EUR") && !text.contains("books 1250"),
             "{text}"
         );
     }
@@ -5162,9 +5186,9 @@ mod tests {
         );
         assert_eq!(status_flag(None), " [status?]");
         assert_eq!(status_flag(Some(Status::Closed)), " [closed]");
-        assert_eq!(to_minor(&"12.5".parse().unwrap()), Some(1250));
-        assert_eq!(to_minor(&"-3".parse().unwrap()), Some(300));
-        assert_eq!(to_minor(&"0.001".parse().unwrap()), None);
+        assert_eq!(to_minor(&"12.5".parse().unwrap(), "EUR"), Some(1250));
+        assert_eq!(to_minor(&"-3".parse().unwrap(), "EUR"), Some(300));
+        assert_eq!(to_minor(&"0.001".parse().unwrap(), "EUR"), None);
         assert_eq!(currency_of("eur").as_deref(), Some("EUR"));
         assert_eq!(currency_of("km"), None);
         assert_eq!(flags_text(&[]), "");

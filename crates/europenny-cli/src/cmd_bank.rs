@@ -14,9 +14,9 @@ use europenny_bank::{
     Assessment, BankError, CounterpartyQuery, Date, Detection, Direction, Finding, FindingKind,
     FindingState, FindingsConfig, Profile, ProfileOutcome, ReadCounts, ReadImport, SCHEMA_VERSION,
     Severity, StatementDraft, Store, Transaction, assess, check_profile_text, counterparty_report,
-    csv_dry_run, csv_report, detect_series, format_minor, import_log_detail, linked_folder_file,
-    mask_numbers, named_profile, parse_csv_lenient, parse_statement_draft, probe,
-    profile_folder_files, profile_name_problem, profile_write_plan, render_report,
+    csv_dry_run, csv_report, detect_series, format_amount as money, import_log_detail,
+    linked_folder_file, mask_numbers, named_profile, parse_csv_lenient, parse_statement_draft,
+    probe, profile_folder_files, profile_name_problem, profile_write_plan, render_report,
     statement_dry_run, statement_report, stored_profile_path, stored_profiles, write_profile,
 };
 use europenny_mcp::{
@@ -419,7 +419,7 @@ enum Command {
     },
     /// Bookings to or from a counterparty, with count and sum per direction.
     Counterparty {
-        /// Text matched against payee name and IBAN.
+        /// Text matched against payee name and, from four characters, IBAN.
         text: String,
         #[command(flatten)]
         at: StoreAt,
@@ -800,10 +800,6 @@ fn file_label(path: &Path) -> String {
         || path.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     )
-}
-
-fn money(minor: i64) -> String {
-    format_minor(minor, 2)
 }
 
 /// The assessment as of a date: every expected payment judged against the
@@ -1556,7 +1552,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                         .detail(format!(
                             "{} {} - reason: {}",
                             r.date,
-                            money(r.amount_minor),
+                            money(r.amount_minor, &r.currency),
                             r.reason
                         )),
                 )
@@ -1569,7 +1565,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                     "retired {} {} {} {}: {}\nkept in the store, no longer counted; `europenny bank restore {}` undoes it",
                     mark(&r.id),
                     r.date,
-                    money(r.amount_minor),
+                    money(r.amount_minor, &r.currency),
                     r.counterparty,
                     r.reason,
                     mark(&r.id)
@@ -1631,7 +1627,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                     j,
                     europenny_intake::JournalEntry::new("bank_restore", "ok")
                         .id(r.id.clone())
-                        .detail(format!("{} {}", r.date, money(r.amount_minor))),
+                        .detail(format!("{} {}", r.date, money(r.amount_minor, &r.currency))),
                 )
             });
             if json {
@@ -1642,7 +1638,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                     "restored {} {} {}; it counts again",
                     mark(&r.id),
                     r.date,
-                    money(r.amount_minor)
+                    money(r.amount_minor, &r.currency)
                 )?;
             }
             for w in warnings {
@@ -1761,7 +1757,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                         out,
                         "{}  {:>10}  {:<30}  {}",
                         t.booking_date,
-                        money(t.amount_minor),
+                        money(t.amount_minor, &t.currency),
                         t.payee,
                         t.purpose.as_deref().unwrap_or("")
                     )?;
@@ -1789,7 +1785,7 @@ fn execute_raw(cmd: Command, today: Date, now: &str, out: &mut dyn Write) -> Res
                         out,
                         "{label} {}, sum {} {}",
                         t.count,
-                        money(t.sum_minor),
+                        money(t.sum_minor, &t.currency),
                         t.currency
                     )?;
                 }
@@ -1830,7 +1826,7 @@ fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()>
                 s.class.as_str(),
                 s.cadence.as_str(),
                 day,
-                money(s.typical_amount_minor),
+                money(s.typical_amount_minor, &s.currency),
                 s.amount_kind.as_str(),
                 s.first_date,
                 s.last_date,
@@ -1854,7 +1850,7 @@ fn print_recurring(d: &Detection, json: bool, out: &mut dyn Write) -> Result<()>
                 "{:<6}  {:<11}  {:>10}  {}  next {}  {}",
                 c.direction.as_str(),
                 c.cadence.as_str(),
-                money(c.amount_minor),
+                money(c.amount_minor, &c.currency),
                 dates.join(", "),
                 c.expected_next,
                 c.counterparty
@@ -2112,6 +2108,48 @@ mod tests {
         std::fs::hard_link(&db, &other).unwrap();
         let e = exec_err(&["retire", &id, "--reason", "x", "--db", d]);
         assert!(e.contains("2 names"), "{e}");
+    }
+
+    #[test]
+    fn a_currency_without_cents_is_printed_in_its_own_digits() {
+        let (dir, db) = temp_db("yen");
+        let profile = dir.path().join("yen.toml");
+        std::fs::write(
+            &profile,
+            "name = \"yen\"\ndate_format = \"yyyy-mm-dd\"\ncurrency = \"JPY\"\n\
+             default_account = \"1234567890\"\n\
+             [amount]\ndecimal_separator = \".\"\nsign = \"negative_is_debit\"\n\
+             [columns]\nbooking_date = \"date\"\namount = \"amount\"\npayee = \"payee\"\n",
+        )
+        .unwrap();
+        let csv = dir.path().join("yen.csv");
+        let mut text = "date,amount,payee\n".to_string();
+        for m in 3..=11 {
+            text += &format!("2026-{m:02}-16,-5000,Wolkenabo Test GmbH\n");
+        }
+        std::fs::write(&csv, text).unwrap();
+        let d = db.to_str().unwrap();
+        exec(&[
+            "import",
+            csv.to_str().unwrap(),
+            "--profile",
+            profile.to_str().unwrap(),
+            "--db",
+            d,
+        ]);
+        let paid = exec(&["counterparty", "Wolkenabo", "--db", d]);
+        assert!(paid.contains("sum -45000 JPY"), "{paid}");
+        let series = exec(&["recurring", "--db", d]);
+        assert!(series.contains(" -5000  fixed"), "{series}");
+        let id = Store::open_read_only(&db)
+            .unwrap()
+            .unwrap()
+            .transactions(None, None)
+            .unwrap()[0]
+            .id
+            .clone();
+        let gone = exec(&["retire", &id[..12], "--reason", "test", "--db", d]);
+        assert!(gone.contains(" -5000 "), "{gone}");
     }
 
     #[test]

@@ -3,8 +3,6 @@
 //! The name and reference matching lives in `europenny_facts::matching`, so the
 //! intake uses the same rules; it is re-exported here unchanged.
 
-use europenny_bank::format_minor;
-
 pub(crate) use europenny_facts::matching::{
     edit_distance, fold, ref_in_text, same_party, shared_name_token, similar_party,
 };
@@ -12,10 +10,9 @@ pub(crate) use europenny_facts::matching::{
 #[cfg(test)]
 pub(crate) use europenny_facts::matching::{name_parts, tokens};
 
-/// Minor units as a decimal amount with two digits, for example `-49.90`.
-pub(crate) fn money(minor: i64) -> String {
-    format_minor(minor, 2)
-}
+/// Minor units as a decimal amount in the digits of the currency, for
+/// example `-49.90`.
+pub(crate) use europenny_bank::format_amount as money;
 
 /// One line: line breaks (CR, LF, U+0085, U+2028, U+2029) become ` / `,
 /// tabs and other control characters a space, runs of whitespace one space.
@@ -60,8 +57,8 @@ mod tests {
 
     #[test]
     fn money_and_lines() {
-        assert_eq!(money(-4990), "-49.90");
-        assert_eq!(money(5), "0.05");
+        assert_eq!(money(-4990, "EUR"), "-49.90");
+        assert_eq!(money(5, "EUR"), "0.05");
         assert_eq!(one_line("a\r\n b\n\nc  d"), "a / b / c d");
         assert_eq!(
             one_line("a\u{2028}b\u{2029}c\u{85}d\te\u{1b}[2Jf\u{7}g"),

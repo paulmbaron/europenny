@@ -3871,6 +3871,8 @@ pub struct RetiredBooking {
     pub date: Date,
     /// Signed amount in minor units.
     pub amount_minor: i64,
+    /// ISO currency code.
+    pub currency: String,
     /// Counterparty, long numbers masked.
     pub counterparty: String,
     /// The person's reason.
@@ -4049,6 +4051,7 @@ impl Store {
             account_shown: account_shown(b.account_name.as_deref().unwrap_or(""), &b.key.account),
             date: b.key.date,
             amount_minor: b.key.amount_minor,
+            currency: b.key.currency,
             counterparty: mask_numbers(&b.key.payee),
             reason,
             retired_at: at.to_string(),
@@ -4812,7 +4815,7 @@ fn proven_by_of(conn: &Connection, id: &str) -> Result<Option<ProvenBy>> {
 fn retired_of(conn: &Connection) -> Result<Vec<RetiredBooking>> {
     let mut stmt = conn.prepare(
         "SELECT id, account, account_name, booking_date, amount_minor, payee, retired_reason,
-                retired_at
+                retired_at, currency
          FROM transactions WHERE retired_at IS NOT NULL ORDER BY retired_at, id",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -4825,17 +4828,19 @@ fn retired_of(conn: &Connection) -> Result<Vec<RetiredBooking>> {
             r.get::<_, String>(5)?,
             r.get::<_, Option<String>>(6)?,
             r.get::<_, String>(7)?,
+            r.get::<_, String>(8)?,
         ))
     })?;
     let mut out = Vec::new();
     for row in rows {
-        let (id, account, name, date, amount, payee, reason, at) = row?;
+        let (id, account, name, date, amount, payee, reason, at, currency) = row?;
         out.push(RetiredBooking {
             id,
             account_shown: account_shown(name.as_deref().unwrap_or(""), &account),
             date: Date::parse_iso(&date)
                 .map_err(|_| BankError::Corrupt(format!("booking date {date:?}")))?,
             amount_minor: amount,
+            currency,
             counterparty: mask_numbers(&payee),
             reason: reason.unwrap_or_default(),
             retired_at: at,
