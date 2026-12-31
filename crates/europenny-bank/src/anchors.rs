@@ -913,7 +913,8 @@ impl Coverage {
             weakest = weakest.min(basis);
             day = until.add_days(1);
         }
-        // Last: what is said above is true of every currency.
+        // Last: an end of data or a gap is true of every currency, and
+        // balances that do not close name theirs.
         match a.several_currencies(&a.account_shown) {
             Some(several) => Err(several),
             None => Ok(weakest),

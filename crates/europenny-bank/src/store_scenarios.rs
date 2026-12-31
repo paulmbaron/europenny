@@ -3158,7 +3158,7 @@ fn a_file_read_in_the_other_currency_of_the_account_is_refused() {
     store.import(&october, "okt.csv", "t1").unwrap();
     dollar_row(&mut store, "12.10.2026", "-80,00", "Example Hotel", "t2");
     let wrong = export(&dollar, &refs(&five_october()));
-    let said = "5 rows of the file equal stored bookings in EUR, the file is read as USD: either the profile or the stored bookings have the wrong currency";
+    let said = "5 rows of the file equal stored bookings in EUR, the file is read as USD: either the profile or the stored bookings have the wrong currency, or both are real (a monthly fee, for example)";
     let e = store.import(&wrong, "usd.csv", "t3").unwrap_err();
     assert!(e.to_string().contains(said), "{e}");
     assert_eq!((live(&store), store.imports().unwrap().len()), (6, 2));

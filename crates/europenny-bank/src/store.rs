@@ -2886,7 +2886,7 @@ impl Overlap {
             }
             (OverlapState::WrongCurrency, _, _) => {
                 return format!(
-                    "account {}: {} rows of the file equal stored bookings in {held}, the file is read as {file}: either the profile or the stored bookings have the wrong currency",
+                    "account {}: {} rows of the file equal stored bookings in {held}, the file is read as {file}: either the profile or the stored bookings have the wrong currency, or both are real (a monthly fee, for example)",
                     self.account,
                     self.missing_ids.len()
                 );
