@@ -191,6 +191,9 @@ pub struct SeriesAssessment {
     pub amount_minor: i64,
     /// The accounts it was ever paid from, as shown, the latest first.
     pub accounts: Vec<String>,
+    /// Those an absence can be checked on: not one with several currencies.
+    #[serde(skip)]
+    pub(crate) checkable: Vec<String>,
     /// Expected payments, oldest first: those in the history window up to
     /// the latest booking, then every one after it up to the first that is
     /// not due yet.
@@ -454,6 +457,13 @@ impl Judge<'_> {
                 )
             })
             .collect();
+        let coverage = refs.iter().map(|a| self.coverage.account(a));
+        let checkable = shown
+            .iter()
+            .zip(coverage)
+            .filter(|(_, c)| c.is_none_or(|c| c.currencies.is_empty()))
+            .map(|(name, _)| name.clone())
+            .collect();
         let stopped = expected
             .iter()
             .filter(|p| p.after_last && p.state == PaymentState::Missing)
@@ -468,6 +478,7 @@ impl Judge<'_> {
             currency: s.currency.clone(),
             amount_minor: s.typical_amount_minor,
             accounts: shown,
+            checkable,
             expected,
             allocation: allocation.into_iter().map(|(_, a)| a).collect(),
             stopped,
@@ -662,6 +673,7 @@ fn answer_note(what: &str, a: &Answer) -> String {
 fn shortfall_end(s: &Shortfall) -> Option<Date> {
     match s {
         Shortfall::DataEnds { data_ends, .. } => *data_ends,
+        Shortfall::SeveralCurrencies { .. } => None,
         Shortfall::NotCovered { from, .. } | Shortfall::NotClosing { from, .. } => {
             Some(from.add_days(-1))
         }
@@ -680,6 +692,8 @@ fn horizon_of(
 ) -> DataHorizon {
     let history_start = as_of.add_days(-cfg.history_days);
     let mut unchecked: Vec<UncheckedPayment> = Vec::new();
+    // On an account with several currencies: no day its data ends.
+    let mut mixed = 0;
     for j in series {
         for p in j.expected.iter().filter(|p| {
             p.state == PaymentState::CannotBeChecked
@@ -689,6 +703,10 @@ fn horizon_of(
             let Some(sf) = &p.shortfall else {
                 continue;
             };
+            if matches!(sf, Shortfall::SeveralCurrencies { .. }) {
+                mixed += 1;
+                continue;
+            }
             unchecked.push(UncheckedPayment {
                 series_id: j.series_id.clone(),
                 counterparty: j.counterparty.clone(),
@@ -710,11 +728,12 @@ fn horizon_of(
         ))
     });
     let unchecked_since = unchecked.iter().map(|u| u.data_ends).min();
-    let unchecked_count = unchecked.len();
+    let unchecked_count = unchecked.len() + mixed;
     unchecked.truncate(UNCHECKED_LISTED);
     let not_supported = coverage
         .accounts
         .iter()
+        .filter(|a| a.currencies.is_empty())
         .flat_map(|a| {
             a.stretches
                 .iter()
@@ -739,5 +758,11 @@ fn horizon_of(
         unchecked_count,
         unchecked,
         not_supported,
+        several_currencies: coverage
+            .accounts
+            .iter()
+            .filter_map(|a| a.several_currencies(&a.account_shown))
+            .map(|s| s.phrase())
+            .collect(),
     }
 }

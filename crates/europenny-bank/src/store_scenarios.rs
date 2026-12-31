@@ -1035,7 +1035,7 @@ fn a_bank_id_with_another_amount_is_not_the_same_booking() {
         .unwrap_err()
         .to_string();
     assert!(
-        e.contains("TX-1") && e.contains("-4990") && e.contains("-1200"),
+        e.contains("TX-1") && e.contains("a stored booking of -49.90 EUR, but -12.00 EUR;"),
         "{e}"
     );
     let after: Vec<String> = store
@@ -2531,6 +2531,10 @@ fn october(lines: &[(&str, Option<&str>, i64, &str)]) -> String {
 
 const HOTEL: (&str, Option<&str>, i64, &str) = ("2026-10-12", None, -8000, "Example Hotel");
 
+/// Said of the account wherever its days are shown.
+const EUR_AND_USD: &str =
+    "account Girokonto holds EUR and USD, and its covered days do not tell them apart";
+
 #[test]
 fn a_dollar_statement_goes_in_beside_the_euro_bookings_of_the_account() {
     let mut store = Store::open_in_memory().unwrap();
@@ -2566,6 +2570,8 @@ fn a_dollar_statement_goes_in_beside_the_euro_bookings_of_the_account() {
     assert!(status.statements.iter().all(|s| s.balance_checked));
     let account = &status.accounts[0];
     assert!(account.broken.is_empty(), "{:?}", account.broken);
+    // The stretch below is of both together, and says so.
+    assert_eq!(account.currency_note.as_deref(), Some(EUR_AND_USD));
     let stretches: Vec<(String, String, &str)> = account
         .stretches
         .iter()
@@ -2748,4 +2754,238 @@ fn accepting_a_held_dollar_row_leaves_the_euro_proof() {
     assert_eq!(stored_statement(&store, "auszug-2026-10-01.pdf"), before);
     assert!(!stored_statement(&store, "usd-2026-10-01.pdf").balance_checked);
     assert_eq!(live(&store), 4);
+}
+
+/// A euro export with the rent of `months` and a fee on `last`, imported.
+fn euro_rents(store: &mut Store, months: std::ops::RangeInclusive<u8>, last: &str) {
+    let p = profile(false, "Lastschrift");
+    let mut lines: Vec<String> = months
+        .map(|m| {
+            let day = format!("02.{m:02}.2026");
+            let name = "Vermietung Seeblick GbR";
+            line(&day, &day, "-1.120,00", name, "Lastschrift", None)
+        })
+        .collect();
+    lines.push(line(last, last, "-3,00", "Beispielbank", "Karte", None));
+    store
+        .import_with_profile(&export(&p, &refs(&lines)), last, Some(&p), "t")
+        .unwrap();
+}
+
+/// A euro export from the fee of 31 October to one on 30 November, without
+/// a rent.
+fn euro_november(store: &mut Store) {
+    let p = profile(false, "Lastschrift");
+    let fee = |on: &str| line(on, on, "-3,00", "Beispielbank", "Karte", None);
+    let rows = export(&p, &refs(&[fee("31.10.2026"), fee("30.11.2026")]));
+    store
+        .import_with_profile(&rows, "nov.csv", Some(&p), "t")
+        .unwrap();
+}
+
+/// A balance-checked dollar statement.
+fn dollar_statement(
+    store: &mut Store,
+    from: &str,
+    to: &str,
+    open: i64,
+    lines: &[(&str, Option<&str>, i64, &str)],
+) -> StatementWritten {
+    let text = statement(from, to, true, "booking_date", lines);
+    store
+        .write_statement(&draft(&in_dollars(&reopened(&text, open))), None, "t")
+        .unwrap()
+}
+
+/// The store assessed as of 1 December 2026.
+fn assessed(store: &Store) -> crate::Assessment {
+    let txns = store.transactions(None, None).unwrap();
+    crate::assess(
+        &txns,
+        &crate::detect_series(&txns),
+        Date::parse_iso("2026-12-01").unwrap(),
+        &crate::FindingsConfig::default(),
+        Some(&store.coverage_view().unwrap()),
+        &[],
+    )
+}
+
+/// What the assessment says about the rent of 2 November.
+fn november_rent(a: &crate::Assessment) -> String {
+    a.series
+        .iter()
+        .find(|s| s.counterparty.contains("Vermietung"))
+        .and_then(|s| s.payment(Date::parse_iso("2026-11-02").unwrap()))
+        .unwrap()
+        .reads()
+}
+
+const HOTEL_NOVEMBER: (&str, Option<&str>, i64, &str) =
+    ("2026-11-10", None, -8000, "Example Hotel");
+
+#[test]
+fn a_dollar_statement_never_makes_a_euro_payment_missing() {
+    let mut store = Store::open_in_memory().unwrap();
+    euro_rents(&mut store, 3..=10, "31.10.2026");
+    assert_eq!(
+        november_rent(&assessed(&store)),
+        "cannot be checked: account ending 7890 has data only up to 2026-10-31"
+    );
+    // The dollar November alone, then with the dollar October too, so that
+    // every day around the rent is proven, in dollars.
+    let w = dollar_statement(
+        &mut store,
+        "2026-11-01",
+        "2026-11-30",
+        50_000,
+        &[HOTEL_NOVEMBER],
+    );
+    assert_eq!(
+        w.firmness,
+        [
+            "proven, account ending 7890, 2026-11-01 to 2026-11-30",
+            "account ending 7890 holds EUR and USD, and its covered days do not tell them apart"
+        ]
+    );
+    for october in [false, true] {
+        if october {
+            dollar_statement(&mut store, "2026-10-01", "2026-10-31", 50_000, &[]);
+        }
+        let a = assessed(&store);
+        assert_eq!(
+            november_rent(&a),
+            format!("cannot be checked: {EUR_AND_USD}")
+        );
+        assert!(a.findings.is_empty(), "{:#?}", a.findings);
+        // No day the data ends is claimed, and no import advised.
+        let h = &a.horizon;
+        assert_eq!((h.data_ends, h.unchecked_since), (None, None));
+        assert_eq!((h.unchecked_count, h.unchecked.len()), (1, 0));
+        assert!(h.not_supported.is_empty(), "{:?}", h.not_supported);
+        assert_eq!(h.several_currencies, [EUR_AND_USD]);
+        assert_eq!(
+            h.line().unwrap(),
+            format!(
+                "1 expected payment cannot be checked. {EUR_AND_USD}: no payment on it is reported missing."
+            )
+        );
+        assert_eq!(a.accounts[0].checked_until, None);
+    }
+    // A euro export of November does not change it either.
+    euro_november(&mut store);
+    assert_eq!(
+        november_rent(&assessed(&store)),
+        format!("cannot be checked: {EUR_AND_USD}")
+    );
+}
+
+#[test]
+fn an_account_in_euros_only_reports_the_rent_missing() {
+    let mut store = Store::open_in_memory().unwrap();
+    euro_rents(&mut store, 3..=10, "31.10.2026");
+    euro_november(&mut store);
+    let a = assessed(&store);
+    assert_eq!(november_rent(&a), "missing (exported, not balance-proven)");
+    assert_eq!(a.findings.len(), 1, "{:#?}", a.findings);
+    assert_eq!(a.findings[0].kind, crate::FindingKind::MissingPayment);
+    // Nothing about currencies anywhere, the JSON included.
+    assert_eq!(a.horizon.line(), None);
+    let status = store.status().unwrap();
+    for json in [
+        serde_json::to_string(&a).unwrap(),
+        serde_json::to_string(&status).unwrap(),
+        serde_json::to_string(&store.coverage_view().unwrap()).unwrap(),
+    ] {
+        assert!(
+            !json.contains("currencies") && !json.contains("currency_note"),
+            "{json}"
+        );
+    }
+}
+
+#[test]
+fn a_dollar_statement_without_bookings_is_a_second_currency() {
+    let mut store = Store::open_in_memory().unwrap();
+    euro_rents(&mut store, 3..=10, "31.10.2026");
+    euro_november(&mut store);
+    assert!(november_rent(&assessed(&store)).starts_with("missing"));
+    dollar_statement(&mut store, "2026-10-01", "2026-10-31", 50_000, &[]);
+    assert!(live_in(&store, "USD").is_empty());
+    // The euro export gave the account no name.
+    let note = "account ending 7890 holds EUR and USD, and its covered days do not tell them apart";
+    let a = assessed(&store);
+    assert_eq!(november_rent(&a), format!("cannot be checked: {note}"));
+    assert!(a.findings.is_empty(), "{:#?}", a.findings);
+    let status = store.status().unwrap();
+    assert_eq!(status.accounts[0].currency_note.as_deref(), Some(note));
+}
+
+#[test]
+fn retiring_the_last_dollar_booking_makes_it_an_account_in_euros_again() {
+    let mut store = Store::open_in_memory().unwrap();
+    euro_rents(&mut store, 3..=10, "31.10.2026");
+    euro_november(&mut store);
+    let before = assessed(&store);
+    let r = dollar_row(&mut store, "12.10.2026", "-80,00", "Example Hotel", "t");
+    let note = "account ending 7890 holds EUR and USD, and its covered days do not tell them apart";
+    assert_eq!(r.firmness.last().map(String::as_str), Some(note));
+    assert!(assessed(&store).findings.is_empty());
+    let hotel = id_of(&store, "2026-10-12", -8000);
+    store.retire(&hotel, "falsches Konto", "t").unwrap();
+    assert_eq!(assessed(&store), before);
+    assert_eq!(store.status().unwrap().accounts[0].currency_note, None);
+    // Restored, the account holds dollars again.
+    store.restore(&hotel).unwrap();
+    assert!(november_rent(&assessed(&store)).ends_with(note));
+}
+
+/// The rent moved to another account and the old one, which holds dollars
+/// too, is closed: the finding rests on the other account only.
+#[test]
+fn a_missing_payment_is_not_checked_on_the_closed_account_with_dollars() {
+    let mut store = Store::open_in_memory().unwrap();
+    let other = "DE00200000000011112222";
+    euro_rents(&mut store, 3..=7, "31.07.2026");
+    dollar_statement(&mut store, "2026-06-01", "2026-06-30", 50_000, &[]);
+    let p = profile(false, "Lastschrift");
+    let mut lines: Vec<String> = ["02.08.2026", "02.09.2026", "02.10.2026"]
+        .iter()
+        .map(|d| {
+            line(
+                d,
+                d,
+                "-1.120,00",
+                "Vermietung Seeblick GbR",
+                "Lastschrift",
+                None,
+            )
+        })
+        .collect();
+    lines.push(line(
+        "30.11.2026",
+        "30.11.2026",
+        "-3,00",
+        "Beispielbank",
+        "Karte",
+        None,
+    ));
+    let lines: Vec<String> = lines.iter().map(|l| l.replace(ACCOUNT, other)).collect();
+    store
+        .import_with_profile(&export(&p, &refs(&lines)), "neu.csv", Some(&p), "t")
+        .unwrap();
+    // While it is open the rent may have been paid from it.
+    let a = assessed(&store);
+    assert!(november_rent(&a).contains("holds EUR and USD"));
+    assert!(a.findings.is_empty(), "{:#?}", a.findings);
+    let closed = Date::parse_iso("2026-08-01").unwrap();
+    store
+        .close_account(ACCOUNT, closed, "gekündigt", "t")
+        .unwrap();
+    let a = assessed(&store);
+    assert_eq!(a.findings.len(), 1, "{:#?}", a.findings);
+    let said = &a.findings[0].message;
+    assert!(
+        said.ends_with("Checked on account ending 2222: exported, not balance-proven."),
+        "{said}"
+    );
 }

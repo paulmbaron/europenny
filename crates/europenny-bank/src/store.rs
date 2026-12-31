@@ -1641,7 +1641,15 @@ fn coverage_view_of(conn: &Connection, version: i64) -> Result<Coverage> {
     } else {
         Vec::new()
     };
-    Ok(coverage_from(&rows, &anchors, &bookings, &names, &closures))
+    let mut coverage = coverage_from(&rows, &anchors, &bookings, &names, &closures);
+    // A statement holds its currency also when it has no booking.
+    if version >= 3 {
+        let statements = statements_of(conn)?;
+        let booked = bookings.iter().map(|b| (&*b.account, &*b.currency));
+        let stated = statements.iter().map(|s| (&*s.account, &*s.currency));
+        coverage.note_currencies(booked.chain(stated));
+    }
+    Ok(coverage)
 }
 
 /// Every account of a live booking with the first display name it carries.
@@ -2651,10 +2659,11 @@ fn bank_id_agrees(
         )));
     }
     Err(BankError::Refused(format!(
-        "nothing was imported: line {} has the bank id {:?} of a stored booking of {amount} {currency}, but {} {}; a bank id names one booking, so the profile's bank_id column is not the bank's own id: map no bank_id, or a column that names each booking once",
+        "nothing was imported: line {} has the bank id {:?} of a stored booking of {} {currency}, but {} {}; a bank id names one booking, so the profile's bank_id column is not the bank's own id: map no bank_id, or a column that names each booking once",
         row.line,
         crate::probe::mask_numbers(bank_id),
-        row.amount_minor,
+        crate::amount::format_amount(amount, currency),
+        crate::amount::format_amount(row.amount_minor, &row.currency),
         row.currency
     )))
 }
@@ -3655,6 +3664,7 @@ fn firmness_lines(coverage: &Coverage, spans: &[(String, Date, Date)]) -> Vec<St
                 shown
             ));
         }
+        out.extend(a.several_currencies(&shown).map(|s| s.phrase()));
     }
     out
 }
@@ -3929,6 +3939,9 @@ pub struct AccountStatus {
     /// The person said the account is closed from this day.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_from: Option<Date>,
+    /// Said when it holds several currencies its stretches do not tell apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency_note: Option<String>,
 }
 
 /// Bookings of an account that no coverage row covers, from the first to
@@ -4283,6 +4296,9 @@ impl Store {
                 stretches: seen.map(|a| a.stretches.clone()).unwrap_or_default(),
                 broken: seen.map(|a| a.broken.clone()).unwrap_or_default(),
                 closed_from: seen.and_then(|a| a.closed_from),
+                currency_note: seen
+                    .and_then(|a| a.several_currencies(&a.account_shown))
+                    .map(|s| s.phrase()),
                 anchors: anchors
                     .iter()
                     .filter(|a| same_account(&a.account, &account))

@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::path::{Component, Path, PathBuf};
 
 use europenny_bank::ids::mark;
+use europenny_bank::matching::same_account;
 use europenny_bank::{
     Balance, BankError, BankStatus, BookingCandidate, BookingDetail, CsvDryRun, Date,
     EUROPENNY_DIR, HeldAccepted, Probe, Profile, ProfileCheck, ProfileOutcome, ReadCounts,
@@ -1334,6 +1335,9 @@ pub fn render_status(st: &BankStatus) -> String {
         for b in &a.broken {
             let _ = writeln!(s, "  {}", one_line(&b.sentence()));
         }
+        if let Some(note) = &a.currency_note {
+            let _ = writeln!(s, "  {}", one_line(note));
+        }
         if a.anchors > 0 {
             let _ = writeln!(s, "  {} balance anchor(s) stated by the bank", a.anchors);
         }
@@ -1344,11 +1348,15 @@ pub fn render_status(st: &BankStatus) -> String {
             let _ = writeln!(s, "  {}", one_line(&t.sentence()));
         }
     }
+    let mixed = st.accounts.iter().filter(|a| a.currency_note.is_some());
     for st in &st.statements {
+        let several = mixed.clone().any(|a| same_account(&a.account, &st.account));
+        let currency = several.then(|| format!(" in {}", st.currency));
         let _ = writeln!(
             s,
-            "statement {} {} to {}: {}, {} bookings, {}",
+            "statement {}{} {} to {}: {}, {} bookings, {}",
             one_line(&st.account_shown),
+            currency.unwrap_or_default(),
             st.from,
             st.to,
             if st.balance_checked {
@@ -1863,6 +1871,64 @@ mod tests {
         );
     }
 
+    /// A dollar statement of the euro account: every tool that shows its
+    /// days says that they do not tell the currencies apart.
+    #[test]
+    fn an_account_with_two_currencies_says_so_beside_its_days() {
+        let env = Env::new();
+        env.ok(
+            "profile_write",
+            json!({"name": "musterbank-nord", "profile_toml": profile_toml("musterbank-nord"), "file": "musterbank-nord-giro-2026-10.csv"}),
+        );
+        env.ok(
+            "bank_import",
+            json!({"file": "musterbank-nord-giro-2026-10.csv", "profile": "musterbank-nord"}),
+        );
+        env.ok(
+            "bookings_write",
+            json!({"draft": statement("musterbank-nord-2026-10.toml")}),
+        );
+        let apart = "holds EUR and USD, and its covered days do not tell them apart";
+        let status = env.ok("bank_status", json!({}));
+        assert!(status.contains("(ending 7766) 2026-10-01 to 2026-10-31: balance-checked"));
+        assert!(!status.contains(" apart"), "{status}");
+        let search = env.ok("search", json!({"query": "rent"}));
+        assert!(search.contains("bank data ends 2026-10-31"), "{search}");
+
+        let dollars = statement("musterbank-nord-2026-11.toml")
+            .replace("from = \"2026", "currency = \"USD\"\nfrom = \"2026");
+        let w = env.ok("bookings_write", json!({"draft": dollars}));
+        assert!(w.contains(&format!("account ending 7766 {apart}")), "{w}");
+        let status = env.ok("bank_status", json!({}));
+        assert!(
+            status.contains("  2026-10-01 to 2026-11-30: proven ("),
+            "{status}"
+        );
+        assert!(status.contains(apart), "{status}");
+        for (month, last, currency) in [("10", "31", "EUR"), ("11", "30", "USD")] {
+            let line = format!(
+                "(ending 7766) in {currency} 2026-{month}-01 to 2026-{month}-{last}: balance-checked"
+            );
+            assert!(status.contains(&line), "{line}: {status}");
+        }
+        let json = env.ok("bank_status", json!({"format": "json"}));
+        let v: Value = serde_json::from_str(&json).unwrap();
+        let note = v["accounts"][0]["currency_note"].as_str().unwrap();
+        assert!(note.ends_with(apart), "{note}");
+        for (tool, args, said) in [
+            (
+                "search",
+                json!({"query": "rent"}),
+                "not complete: how far an account with several currencies is covered",
+            ),
+            ("findings", json!({}), apart),
+        ] {
+            let text = env.ok(tool, args);
+            assert!(text.contains(said), "{tool}: {text}");
+            assert!(!text.contains("bank data ends"), "{tool}: {text}");
+        }
+    }
+
     #[test]
     fn only_the_person_retires_restores_or_accepts_and_status_shows_it() {
         let mut env = Env::new();
@@ -2241,6 +2307,7 @@ mod tests {
                 broken: Vec::new(),
                 anchors: 0,
                 closed_from: None,
+                currency_note: None,
             }],
             held: Vec::new(),
             retired: Vec::new(),

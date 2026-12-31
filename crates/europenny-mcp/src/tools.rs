@@ -2822,10 +2822,11 @@ fn search_tool(ctx: &Ctx<'_>, a: SearchArgs) -> Result<String, String> {
     let mut extra = String::new();
     if let Some(b) = &bank {
         extra.push_str(" and the bookings");
-        if let Ok(h) = bank_date(ctx.as_of(None)?).and_then(|d| b.horizon(d))
-            && let Some(end) = h.data_ends
-        {
-            not_looked_at.push(format!("bank data ends {end}"));
+        if let Ok(h) = bank_date(ctx.as_of(None)?).and_then(|d| b.horizon(d)) {
+            not_looked_at.extend(h.data_ends.map(|end| format!("bank data ends {end}")));
+            if !h.several_currencies.is_empty() {
+                not_looked_at.push("how far an account with several currencies is covered".into());
+            }
         }
     }
     let behind = answer::behind(
