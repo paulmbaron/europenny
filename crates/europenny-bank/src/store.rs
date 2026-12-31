@@ -35,11 +35,12 @@
 //! A booking list read from a statement ([`Store::write_statement`]) is
 //! checked against everything stored ([`crate::check_statement`]) and its
 //! new bookings are stored with the statement as their source, all or
-//! nothing. A balance-checked statement is complete for its period: after
-//! the write, the bookings it states add up to the printed balances and no
-//! other live booking of the account lies in the period, or nothing is
-//! written. A statement never retires a booking; only the person does
-//! ([`Store::retire`], undone by [`Store::restore`]).
+//! nothing. A balance-checked statement is complete for its period, account
+//! and currency: after the write, the bookings it states add up to the
+//! printed balances and no other live booking of the account in its
+//! currency lies in the period, or nothing is written. A statement never
+//! retires a booking; only the person does ([`Store::retire`], undone by
+//! [`Store::restore`]).
 //!
 //! # Held rows
 //! An export row that falls into a balance-checked period and is none of
@@ -1895,10 +1896,10 @@ impl Store {
     /// record and the coverage, all or nothing. For a balance-checked
     /// statement the store itself is checked before committing: the
     /// bookings the statement states add up to the printed balances and no
-    /// other live booking of the account lies in the period (one that a
-    /// balance-checked statement of another period has as its line is
-    /// proven there); otherwise nothing is written. The caller holds the
-    /// data folder's write lock.
+    /// other live booking of the account in the statement's currency lies in
+    /// the period (one that a balance-checked statement of another period
+    /// has as its line is proven there); otherwise nothing is written. The
+    /// caller holds the data folder's write lock.
     pub fn write_statement(
         &mut self,
         draft: &StatementDraft,
@@ -1921,7 +1922,7 @@ impl Store {
         // one proves as much as this one.
         if rows.is_empty()
             && let Some(same) = statements.iter().find(|s| {
-                same_account(&s.account, &check.account)
+                s.speaks_for(&check.account, &draft.currency)
                     && s.from == draft.from
                     && s.to == draft.to
                     && (s.balance_checked || !balance_checked)
@@ -2101,7 +2102,7 @@ impl Store {
 
     /// The periods of statements stored without printed balances, per
     /// account, oldest first. A period that a balance-checked statement of
-    /// the same account covers is left out.
+    /// the same account and currency covers is left out.
     pub fn unchecked_periods(&self) -> Result<Vec<UncheckedPeriod>> {
         let all = self.statements()?;
         Ok(all
@@ -2110,7 +2111,7 @@ impl Store {
             .filter(|s| {
                 !all.iter().any(|c| {
                     c.balance_checked
-                        && same_account(&c.account, &s.account)
+                        && c.speaks_for(&s.account, &s.currency)
                         && c.from <= s.from
                         && c.to >= s.to
                 })
@@ -2422,12 +2423,13 @@ fn plan_rows(
             fates[i] = RowFate::Exists(retired[k].0.clone());
         }
     }
-    // Inside a balance-checked period: date (as the statement balances)
-    // and amount decide; a row left over is held.
+    // Inside a balance-checked period, for rows in the statement's
+    // currency: date (as the statement balances) and amount decide; a row
+    // left over is held.
     for st in statements_of(conn)?.iter().filter(|s| s.balance_checked) {
         let date_of = |k: &BookingKey| st.balance_by.date_of(k.date, k.value_date);
         let inside = |k: &BookingKey| {
-            same_account(&st.account, &k.account) && st.from <= date_of(k) && date_of(k) <= st.to
+            st.speaks_for(&k.account, &k.currency) && st.from <= date_of(k) && date_of(k) <= st.to
         };
         let lines: Vec<usize> = (0..rows.len())
             .filter(|i| fates[*i].is_new() && inside(&row_key(&rows[*i])))
@@ -3254,9 +3256,10 @@ fn apply_kinds(conn: &Connection, profile: &Profile) -> Result<usize> {
 
 /// The store after writing a balance-checked statement, before commit: the
 /// live bookings linked to the statement add up to closing minus opening,
-/// and every other live booking of the account in the period (by the date
-/// the statement balances by) is one of them, unless a balance-checked
-/// statement of a period that does not overlap this one has it as a line.
+/// and every other live booking of the account in the statement's currency
+/// in the period (by the date the statement balances by) is one of them,
+/// unless a balance-checked statement of a period that does not overlap
+/// this one has it as a line.
 fn reconcile_store(
     conn: &Connection,
     draft: &StatementDraft,
@@ -3287,11 +3290,13 @@ fn reconcile_store(
     // Each linked booking is this statement's alone, unless it lies in the
     // period of every balance-checked statement that has it as a line; one
     // dated outside this period (a `same_as` across the edge) may not lie
-    // in the period of another balance-checked statement.
+    // in the period of another balance-checked statement of its currency.
     let others: Vec<StatementRecord> = statements_of(conn)?
         .into_iter()
         .filter(|s| {
-            s.balance_checked && s.id != statement_id && same_account(&s.account, &check.account)
+            s.balance_checked
+                && s.id != statement_id
+                && s.speaks_for(&check.account, &draft.currency)
         })
         .collect();
     for (id, _) in &linked {
@@ -3321,6 +3326,7 @@ fn reconcile_store(
     let stray: Vec<String> = stored_bookings(conn, false, true)?
         .into_iter()
         .filter(|b| same_account(&b.key.account, &check.account))
+        .filter(|b| b.key.currency == draft.currency)
         .filter(|b| {
             let at = check.balance_by.date_of(b.key.date, b.key.value_date);
             at >= draft.from && at <= draft.to
@@ -3886,8 +3892,8 @@ pub struct RetiredBooking {
 pub struct HeldAccepted {
     /// The booking now stored.
     pub transaction_id: String,
-    /// Balance-checked statements whose period it falls in: they are no
-    /// longer balance-checked.
+    /// Balance-checked statements in its currency whose period it falls
+    /// in: they are no longer balance-checked.
     pub proof_broken: Vec<StatementRecord>,
 }
 
@@ -4059,8 +4065,8 @@ impl Store {
     }
 
     /// Undo [`Store::retire`]. Refused when the booking would fall into the
-    /// period of a balance-checked statement of its account without being
-    /// one of its lines: that statement adds up without it.
+    /// period of a balance-checked statement of its account and currency
+    /// without being one of its lines: that statement adds up without it.
     pub fn restore(&mut self, id: &str) -> Result<RetiredBooking> {
         let resolved = self.resolve_booking(id)?;
         let id = resolved.as_str();
@@ -4077,7 +4083,7 @@ impl Store {
         let linked = linked_statements(&tx, id)?;
         for s in statements_of(&tx)?.iter().filter(|s| s.balance_checked) {
             let at = s.balance_by.date_of(r.date, value_date);
-            if same_account(&s.account, &account)
+            if s.speaks_for(&account, &r.currency)
                 && s.from <= at
                 && at <= s.to
                 && !linked.contains(&s.id)
@@ -4113,10 +4119,10 @@ impl Store {
     }
 
     /// Store a held row on the person's word: the booking is stored with
-    /// its source, and every balance-checked statement whose period it
-    /// falls in loses that mark ("the proven sum no longer holds"): its
-    /// period becomes not balance-checked. The caller holds the write lock
-    /// and logs the change.
+    /// its source, and every balance-checked statement in its currency whose
+    /// period it falls in loses that mark ("the proven sum no longer
+    /// holds"): its period becomes not balance-checked. The caller holds the
+    /// write lock and logs the change.
     pub fn accept_held(&mut self, held_id: i64, at: &str) -> Result<HeldAccepted> {
         let tx = self.conn.transaction()?;
         let Some(row) = held_row_as_parsed(&tx, held_id)? else {
@@ -4160,7 +4166,7 @@ impl Store {
             .filter(|s| s.balance_checked)
         {
             let date = s.balance_by.date_of(row.booking_date, row.value_date);
-            if same_account(&s.account, &row.account) && s.from <= date && date <= s.to {
+            if s.speaks_for(&row.account, &row.currency) && s.from <= date && date <= s.to {
                 let why = format!(
                     "the proven sum no longer holds: a held row ({source_file} line {}, {} {}) was accepted into its period on {at}",
                     row.line,
