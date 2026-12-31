@@ -213,7 +213,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "subjects",
-            description: "One line per subject (contract or relationship): key, counterparty, sheet count, open deadlines, unresolved conflicts, load issues.",
+            description: "One line per subject (contract or relationship): key, counterparty, sheet count, open deadlines, unresolved conflicts, load issues. Use it to find the key that subject takes. It shows no facts; for those of one contract: subject.",
             input_schema: schema(
                 json!({"filter": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Case-insensitive text matched against subject key and counterparty."}}),
                 &[],
@@ -251,7 +251,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "findings",
-            description: "Current bank findings (missed payments, stopped series, amount and schedule changes, unusual charges, duplicates, returned debits) with their short ids.",
+            description: "Current bank findings (missed payments, stopped series, amount and schedule changes, unusual charges, duplicates, returned debits) with their short ids. Use it when the question is whether something is wrong with the payments. For regular payments: recurring. For the bookings of one name: counterparty.",
             input_schema: schema(
                 json!({
                     "include_history": {"type": "boolean", "description": "Also show findings past their reporting window."},
@@ -264,7 +264,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "recurring",
-            description: "Recurring bank series, one line each: counterparty, cadence, amount, class (obligation or habit), who initiates, last and next date.",
+            description: "Recurring bank series, one line each: counterparty, cadence, amount, class (obligation or habit), who initiates, last and next date. Use it for what is paid or comes in regularly and when it is next expected. For the single bookings of one name: counterparty.",
             input_schema: schema(
                 json!({
                     "class": {"type": "string", "enum": ["obligation", "habit"], "description": "obligation: what is owed (debits, transfers, standing orders, fixed card payments monthly or rarer); habit: variable or weekly card spending. Default both."},
@@ -277,7 +277,7 @@ pub(crate) fn every_definition() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "counterparty",
-            description: "Bookings to or from a counterparty: count and sum per direction, then the most recent bookings.",
+            description: "Bookings to or from a counterparty: count and sum per direction, then the most recent bookings. Use it for what was paid to or received from one name in a period. For the regular amount and rhythm: recurring.",
             input_schema: schema(
                 json!({
                     "text": {"type": "string", "maxLength": MAX_ARG_CHARS, "description": "Matched against payee name and, from four characters, IBAN."},
