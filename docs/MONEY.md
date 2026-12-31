@@ -39,7 +39,7 @@ One struct (`SourceReport`), one renderer (`render_report`), for every source. A
 1. **source**: kind (`csv`, `statement`), file, SHA-256, `profile <name>` or `statement <from> to <to>`.
 2. **per account**: read, refused, pending not stored, already stored, stored under another form, stored from a statement, new, held (with the count per reason class: `redate`, `statement`, `statement_booking`), late bookings (new rows inside a range already imported).
 3. **date range**: first to last booking (a statement: its period).
-4. **overlap**: per account, "nothing stored yet", "none", "too short to compare (D days)", or the compared range with its counts.
+4. **overlap**: per account, "nothing stored yet", "none", "too short to compare (D days)", the rows that equal stored bookings in another currency (`docs/STATEMENTS.md`), or the compared range with its counts.
 5. **file lacks**: stored bookings of the source's own range it does not have, counted and up to five named (id, date, amount, payee masked).
 6. **possible twins**: a booking the file lacks beside one it confirms, same amount, currency and payee within 7 days. A lead, not a claim: it may be an earlier pending form or a second real payment; the person checks, then `bank keep-both` or `bank retire`.
 7. **firmness**: what the store proves over the source's period after the import (in a dry run: would prove), one line per stretch as in (c) (`proven`, `exported`, `unproven`, `legacy`, `gap`), each broken interval with its difference, and "not counted" for a file's last day that may be partial. Both sources read it from the same coverage view.

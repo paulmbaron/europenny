@@ -3030,12 +3030,16 @@ fn a_first_export_in_a_new_currency_is_refused_by_its_currency() {
         .unwrap();
     let mut dollars = profile(false, "Lastschrift");
     dollars.currency = "USD".into();
-    let rows = export(&dollars, &refs(&five_october()));
+    let own: Vec<String> = five_october()
+        .iter()
+        .map(|l| l.replace("Laden", "Shop"))
+        .collect();
+    let rows = export(&dollars, &refs(&own));
     let e = store.import(&rows, "usd.csv", "t2").unwrap_err();
     let e = e.to_string();
     assert!(
         e.contains(
-            "read this range differently: the file is in USD, the stored bookings of this account are in EUR (check the currency, the sign, the date format and the payee column of the profile); stored against file: 2026-10-05 -10.00 EUR Laden Alpha | line 3 2026-10-05 -10.00 USD Laden Alpha;"
+            "read this range differently: the file is in USD, the stored bookings of this account are in EUR (check the currency, the sign, the date format and the payee column of the profile); stored against file: 2026-10-05 -10.00 EUR Laden Alpha | line 3 2026-10-05 -10.00 USD Shop Alpha;"
         ),
         "{e}"
     );
@@ -3132,4 +3136,81 @@ fn the_currencies_are_said_only_when_a_payment_cannot_be_checked() {
     assert_eq!(a.horizon.line(), None);
     assert!(a.horizon.several_currencies.is_empty());
     assert!(store.status().unwrap().accounts[0].currency_note.is_some());
+}
+
+/// [`profile`] reading amounts in `currency` of as many digits.
+fn profile_in(currency: &str, digits: u8) -> Profile {
+    let mut p = profile(false, "Lastschrift");
+    p.currency = currency.into();
+    p.amount.minor_digits = digits;
+    p
+}
+
+/// A bank's euro and dollar files look alike: the euro file read with the
+/// dollar profile is refused on an account that holds both, however little
+/// the dollar bookings leave to compare.
+#[test]
+fn a_file_read_in_the_other_currency_of_the_account_is_refused() {
+    let (euro, dollar) = (profile_in("EUR", 2), profile_in("USD", 2));
+    let mut store = Store::open_in_memory().unwrap();
+    let october = export(&euro, &refs(&five_october()));
+    store.import(&october, "okt.csv", "t1").unwrap();
+    dollar_row(&mut store, "12.10.2026", "-80,00", "Example Hotel", "t2");
+    let wrong = export(&dollar, &refs(&five_october()));
+    let said = "5 rows of the file equal stored bookings in EUR, the file is read as USD: check the profile's currency";
+    let e = store.import(&wrong, "usd.csv", "t3").unwrap_err();
+    assert!(e.to_string().contains(said), "{e}");
+    assert_eq!((live(&store), store.imports().unwrap().len()), (6, 2));
+    assert!(dry(&store, &wrong).refusals[0].ends_with(said));
+    // Only the person overrides it, and is shown the euro bookings. What is
+    // stored in the file's currency then counts as its own.
+    let laden = id_of(&store, "2026-10-05", -1000);
+    let r = store
+        .import_file_accepting_mismatch(&wrong, "usd.csv", "0", None, "t4", None)
+        .unwrap();
+    assert_eq!((r.imported, r.mismatch_accepted), (5, true));
+    let notes = r.notes().join("\n");
+    assert!(notes.contains("accepted by the person"), "{notes}");
+    assert!(notes.contains("check for twins") && notes.contains(&laden));
+    for rows in [&wrong, &october] {
+        assert_eq!(store.import(rows, "again.csv", "t5").unwrap().imported, 0);
+    }
+}
+
+/// What may stand in both currencies: one fee of a day, the fees of an
+/// export that continues its own currency, and minor units that are not the
+/// same money.
+#[test]
+fn equal_rows_in_two_currencies_are_no_wrong_profile_by_themselves() {
+    let (euro, dollar) = (profile_in("EUR", 2), profile_in("USD", 2));
+    let row = |on: &str, amount: &str, name: &str| line(on, on, amount, name, "Karte", None);
+    let fee = |on: &str| row(on, "-1,00", "Beispielbank");
+    let mut euros = vec![fee("30.09.2026"), row("05.10.2026", "-10,00", "Laden")];
+    let mut dollars = vec![fee("30.09.2026"), row("06.10.2026", "-80,00", "Hotel")];
+    let mut store = Store::open_in_memory().unwrap();
+    let next = [("31.10.2026", 2), ("30.11.2026", 1), ("31.12.2026", 1)];
+    for (month, new) in next {
+        if month != "31.10.2026" {
+            euros.push(fee(month));
+            dollars.push(fee(month));
+        }
+        for (p, rows) in [(&euro, &euros), (&dollar, &dollars)] {
+            let r = store.import(&export(p, &refs(rows)), month, month).unwrap();
+            assert_eq!(r.imported, new, "{month} {}", p.currency);
+            assert!(!r.overlaps[0].disagrees());
+        }
+    }
+    // Two rows of the euro account, read as dollars and as yen.
+    let two = |a: &str, b: &str| [row("05.10.2026", a, "Laden"), row("10.10.2026", b, "Bar")];
+    let mut store = Store::open_in_memory().unwrap();
+    let rows = export(&euro, &refs(&two("-10,00", "-20,00")));
+    store.import(&rows, "eur.csv", "t1").unwrap();
+    assert_eq!(store.import(&rows, "eur.csv", "t2").unwrap().imported, 0);
+    let json = serde_json::to_string(&dry(&store, &rows).overlaps).unwrap();
+    assert!(!json.contains("currenc"), "{json}");
+    let rows = export(&dollar, &refs(&two("-10,00", "-20,00")));
+    assert!(store.import(&rows, "usd.csv", "t3").is_err());
+    let rows = export(&profile_in("JPY", 0), &refs(&two("-1.000", "-2.000")));
+    assert_eq!(rows[0].amount_minor, -1000);
+    assert_eq!(store.import(&rows, "jpy.csv", "t4").unwrap().imported, 2);
 }

@@ -2796,7 +2796,8 @@ pub struct Overlap {
     /// Rows of the file in the range that are no stored booking.
     pub unmatched_rows: usize,
     /// Which currencies the two are in, when no stored booking of the
-    /// account is in the file's: the likely reason that nothing matches.
+    /// account is in the file's: the likely reason that nothing matches; or
+    /// what [`OverlapState::WrongCurrency`] rests on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub currencies: Option<String>,
     /// Up to five stored bookings beside the closest row of the file
@@ -2824,6 +2825,9 @@ pub enum OverlapState {
     NoOverlap,
     /// They meet on `days` days, all inside the tails left out.
     TooShort { days: i64 },
+    /// More rows equal stored bookings in another currency than are stored
+    /// in the file's: probably read with the wrong profile.
+    WrongCurrency,
     /// Compared over `from` to `to`.
     Compared,
 }
@@ -2831,9 +2835,10 @@ pub enum OverlapState {
 impl Overlap {
     /// The two readings disagree: the file has rows the store lacks and
     /// lacks bookings the store has, inside the same range (never on an
-    /// older store's dry run).
+    /// older store's dry run), or it was read in the wrong currency.
     pub fn disagrees(&self) -> bool {
-        self.state == OverlapState::Compared && self.unmatched_rows > 0 && self.missing > 0
+        self.state == OverlapState::WrongCurrency
+            || self.state == OverlapState::Compared && self.unmatched_rows > 0 && self.missing > 0
     }
 
     /// What the comparison found, in one sentence (with the closest pairs
@@ -2867,6 +2872,10 @@ impl Overlap {
                     "account {}: overlap with stored bookings too short to compare ({days} days)",
                     self.account
                 );
+            }
+            (OverlapState::WrongCurrency, _, _) => {
+                let seen = self.currencies.as_deref().unwrap_or_default();
+                return format!("account {}: {seen}", self.account);
             }
             (OverlapState::Compared, Some(f), Some(t)) => (f, t),
             (OverlapState::Compared, _, _) => return format!("account {}", self.account),
@@ -2956,6 +2965,39 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             missing_shown: Vec::new(),
             missing_ids: Vec::new(),
         };
+        // A bank's files look alike in every currency: rows that equal bookings
+        // in another were read with its profile. One may be a fee in both.
+        let own = mine.iter().filter(|s| referenced.contains(&s.id.as_str()));
+        let own = own.count();
+        let digits = crate::amount::currency_minor_digits;
+        let others = held
+            .iter()
+            .filter(|c| **c != of_file && digits(c).is_some() && digits(c) == digits(of_file));
+        let equal = others.map(|c| {
+            let mut left: Vec<&StoredBooking> = stored.iter().collect();
+            left.retain(|s| s.key.currency == *c && same_account(&s.key.account, &account));
+            let ours = rows.iter().filter(|r| r.account == account);
+            let ids = ours.filter_map(|r| {
+                let at = left.iter().position(|s| {
+                    s.key.date == r.booking_date
+                        && s.key.amount_minor == r.amount_minor
+                        && normalize_payee(&s.key.payee) == normalize_payee(&r.payee)
+                })?;
+                Some(left.swap_remove(at).id.clone())
+            });
+            (ids.collect::<Vec<_>>(), c)
+        });
+        let most = equal.max_by_key(|(ids, _)| ids.len());
+        if let Some((ids, c)) = most.filter(|(ids, _)| ids.len() > own.max(1)) {
+            let mut o = empty(OverlapState::WrongCurrency);
+            o.currencies = Some(format!(
+                "{} rows of the file equal stored bookings in {c}, the file is read as {of_file}: check the profile's currency",
+                ids.len()
+            ));
+            o.missing_ids = ids;
+            out.push(o);
+            continue;
+        }
         let (Some(s_from), Some(s_to)) = (
             mine.iter().map(|s| s.key.date).min(),
             mine.iter().map(|s| s.key.date).max(),
