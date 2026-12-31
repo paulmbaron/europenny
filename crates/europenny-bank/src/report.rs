@@ -360,14 +360,7 @@ pub fn csv_report(
     if r.mismatch_accepted {
         for o in r.overlaps.iter().filter(|o| o.disagrees()) {
             notes.push(format!("accepted by the person: {}", o.sentence()));
-            notes.push(format!(
-                "check for twins: retire the one that is wrong; stored bookings without a matching row: {}",
-                o.missing_ids
-                    .iter()
-                    .map(|id| crate::ids::mark(id))
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ));
+            notes.push(o.to_check());
         }
     }
     SourceReport {

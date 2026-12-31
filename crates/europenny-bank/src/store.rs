@@ -35,11 +35,12 @@
 //! A booking list read from a statement ([`Store::write_statement`]) is
 //! checked against everything stored ([`crate::check_statement`]) and its
 //! new bookings are stored with the statement as their source, all or
-//! nothing. A balance-checked statement is complete for its period: after
-//! the write, the bookings it states add up to the printed balances and no
-//! other live booking of the account lies in the period, or nothing is
-//! written. A statement never retires a booking; only the person does
-//! ([`Store::retire`], undone by [`Store::restore`]).
+//! nothing. A balance-checked statement is complete for its period, account
+//! and currency: after the write, the bookings it states add up to the
+//! printed balances and no other live booking of the account in its
+//! currency lies in the period, or nothing is written. A statement never
+//! retires a booking; only the person does ([`Store::retire`], undone by
+//! [`Store::restore`]).
 //!
 //! # Held rows
 //! An export row that falls into a balance-checked period and is none of
@@ -48,7 +49,7 @@
 //! person accepts it ([`Store::accept_held`]), which takes the
 //! balance-checked mark off the period.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -341,14 +342,7 @@ impl ImportReport {
         if self.mismatch_accepted {
             for o in self.overlaps.iter().filter(|o| o.disagrees()) {
                 out.push(format!("accepted by the person: {}", o.sentence()));
-                out.push(format!(
-                    "check for twins: retire the one that is wrong; stored bookings without a matching row: {}",
-                    o.missing_ids
-                        .iter()
-                        .map(|id| crate::ids::mark(id))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                out.push(o.to_check());
             }
         }
         for o in &self.overlaps {
@@ -1640,7 +1634,17 @@ fn coverage_view_of(conn: &Connection, version: i64) -> Result<Coverage> {
     } else {
         Vec::new()
     };
-    Ok(coverage_from(&rows, &anchors, &bookings, &names, &closures))
+    let mut coverage = coverage_from(&rows, &anchors, &bookings, &names, &closures);
+    // A statement holds its currency also when it has no booking.
+    let statements = if version >= 3 {
+        statements_of(conn)?
+    } else {
+        Vec::new()
+    };
+    let booked = bookings.iter().map(|b| (&*b.account, &*b.currency));
+    let stated = statements.iter().map(|s| (&*s.account, &*s.currency));
+    coverage.note_currencies(booked.chain(stated));
+    Ok(coverage)
 }
 
 /// Every account of a live booking with the first display name it carries.
@@ -1895,10 +1899,10 @@ impl Store {
     /// record and the coverage, all or nothing. For a balance-checked
     /// statement the store itself is checked before committing: the
     /// bookings the statement states add up to the printed balances and no
-    /// other live booking of the account lies in the period (one that a
-    /// balance-checked statement of another period has as its line is
-    /// proven there); otherwise nothing is written. The caller holds the
-    /// data folder's write lock.
+    /// other live booking of the account in the statement's currency lies in
+    /// the period (one that a balance-checked statement of another period
+    /// has as its line is proven there); otherwise nothing is written. The
+    /// caller holds the data folder's write lock.
     pub fn write_statement(
         &mut self,
         draft: &StatementDraft,
@@ -1921,7 +1925,7 @@ impl Store {
         // one proves as much as this one.
         if rows.is_empty()
             && let Some(same) = statements.iter().find(|s| {
-                same_account(&s.account, &check.account)
+                s.speaks_for(&check.account, &draft.currency)
                     && s.from == draft.from
                     && s.to == draft.to
                     && (s.balance_checked || !balance_checked)
@@ -2101,7 +2105,7 @@ impl Store {
 
     /// The periods of statements stored without printed balances, per
     /// account, oldest first. A period that a balance-checked statement of
-    /// the same account covers is left out.
+    /// the same account and currency covers is left out.
     pub fn unchecked_periods(&self) -> Result<Vec<UncheckedPeriod>> {
         let all = self.statements()?;
         Ok(all
@@ -2110,7 +2114,7 @@ impl Store {
             .filter(|s| {
                 !all.iter().any(|c| {
                     c.balance_checked
-                        && same_account(&c.account, &s.account)
+                        && c.speaks_for(&s.account, &s.currency)
                         && c.from <= s.from
                         && c.to >= s.to
                 })
@@ -2422,12 +2426,13 @@ fn plan_rows(
             fates[i] = RowFate::Exists(retired[k].0.clone());
         }
     }
-    // Inside a balance-checked period: date (as the statement balances)
-    // and amount decide; a row left over is held.
+    // Inside a balance-checked period, for rows in the statement's
+    // currency: date (as the statement balances) and amount decide; a row
+    // left over is held.
     for st in statements_of(conn)?.iter().filter(|s| s.balance_checked) {
         let date_of = |k: &BookingKey| st.balance_by.date_of(k.date, k.value_date);
         let inside = |k: &BookingKey| {
-            same_account(&st.account, &k.account) && st.from <= date_of(k) && date_of(k) <= st.to
+            st.speaks_for(&k.account, &k.currency) && st.from <= date_of(k) && date_of(k) <= st.to
         };
         let lines: Vec<usize> = (0..rows.len())
             .filter(|i| fates[*i].is_new() && inside(&row_key(&rows[*i])))
@@ -2649,10 +2654,11 @@ fn bank_id_agrees(
         )));
     }
     Err(BankError::Refused(format!(
-        "nothing was imported: line {} has the bank id {:?} of a stored booking of {amount} {currency}, but {} {}; a bank id names one booking, so the profile's bank_id column is not the bank's own id: map no bank_id, or a column that names each booking once",
+        "nothing was imported: line {} has the bank id {:?} of a stored booking of {} {currency}, but {} {}; a bank id names one booking, so the profile's bank_id column is not the bank's own id: map no bank_id, or a column that names each booking once",
         row.line,
         crate::probe::mask_numbers(bank_id),
-        row.amount_minor,
+        crate::amount::format_amount(amount, currency),
+        crate::amount::format_amount(row.amount_minor, &row.currency),
         row.currency
     )))
 }
@@ -2782,6 +2788,11 @@ pub struct Overlap {
     pub missing: usize,
     /// Rows of the file in the range that are no stored booking.
     pub unmatched_rows: usize,
+    /// The file's currency and that of the stored bookings, when they differ:
+    /// none is in the file's, the likely reason that nothing matches, or
+    /// [`OverlapState::WrongCurrency`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currencies: Option<[String; 2]>,
     /// Up to five stored bookings beside the closest row of the file
     /// (same amount or its opposite within two days, or same date and
     /// payee with another amount).
@@ -2792,7 +2803,8 @@ pub struct Overlap {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_shown: Vec<String>,
     /// The ids of the stored bookings no row pairs with (for "check for
-    /// twins" after the person accepted a mismatch).
+    /// twins" after the person accepted a mismatch); in the wrong currency
+    /// those that rows of the file equal.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_ids: Vec<String>,
 }
@@ -2807,6 +2819,9 @@ pub enum OverlapState {
     NoOverlap,
     /// They meet on `days` days, all inside the tails left out.
     TooShort { days: i64 },
+    /// Most rows equal stored bookings in another currency: the file or
+    /// those bookings were probably read with the wrong profile.
+    WrongCurrency,
     /// Compared over `from` to `to`.
     Compared,
 }
@@ -2814,9 +2829,26 @@ pub enum OverlapState {
 impl Overlap {
     /// The two readings disagree: the file has rows the store lacks and
     /// lacks bookings the store has, inside the same range (never on an
-    /// older store's dry run).
+    /// older store's dry run), or it was read in the wrong currency.
     pub fn disagrees(&self) -> bool {
-        self.state == OverlapState::Compared && self.unmatched_rows > 0 && self.missing > 0
+        self.state == OverlapState::WrongCurrency
+            || self.state == OverlapState::Compared && self.unmatched_rows > 0 && self.missing > 0
+    }
+
+    /// What the person checks after accepting a mismatch, with the ids.
+    pub(crate) fn to_check(&self) -> String {
+        let ids: Vec<String> = self
+            .missing_ids
+            .iter()
+            .map(|id| crate::ids::mark(id))
+            .collect();
+        let what = match (&self.currencies, self.state) {
+            (Some([file, stored]), OverlapState::WrongCurrency) => format!(
+                "check the currency: these stored bookings in {stored} equal rows of the file now stored in {file}; the person checks which currency is right"
+            ),
+            _ => "check for twins: retire the one that is wrong; stored bookings without a matching row".to_string(),
+        };
+        format!("{what}: {}", ids.join(", "))
     }
 
     /// What the comparison found, in one sentence (with the closest pairs
@@ -2832,6 +2864,7 @@ impl Overlap {
     }
 
     fn sentence_with(&self, tails: bool) -> String {
+        let [file, held] = self.currencies.clone().unwrap_or_default();
         let (from, to) = match (self.state, self.from, self.to) {
             (OverlapState::NothingStored, _, _) => {
                 return format!(
@@ -2851,6 +2884,13 @@ impl Overlap {
                     self.account
                 );
             }
+            (OverlapState::WrongCurrency, _, _) => {
+                return format!(
+                    "account {}: {} rows of the file equal stored bookings in {held}, the file is read as {file}: either the profile or the stored bookings have the wrong currency, or both are real (a monthly fee, for example)",
+                    self.account,
+                    self.missing_ids.len()
+                );
+            }
             (OverlapState::Compared, Some(f), Some(t)) => (f, t),
             (OverlapState::Compared, _, _) => return format!("account {}", self.account),
         };
@@ -2859,8 +2899,19 @@ impl Overlap {
             self.account, self.stored, self.matched, self.unmatched_rows
         );
         if self.disagrees() {
-            s.push_str(
-                "; the file and the store read this range differently (check the sign, the date format and the payee column of the profile)",
+            s.push_str("; the file and the store read this range differently");
+            let currency = if self.currencies.is_some() {
+                let _ = write!(
+                    s,
+                    ": the file is in {file}, the stored bookings of this account are in {held}"
+                );
+                "currency, the "
+            } else {
+                ""
+            };
+            let _ = write!(
+                s,
+                " (check the {currency}sign, the date format and the payee column of the profile)"
             );
             if !self.closest.is_empty() {
                 let _ = write!(s, "; stored against file: {}", self.closest.join("; "));
@@ -2902,10 +2953,20 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
         .collect();
     let mut out = Vec::new();
     for (account, file_from, file_to) in account_spans(rows) {
-        let mine: Vec<&StoredBooking> = stored
+        let mut mine: Vec<&StoredBooking> = stored
             .iter()
             .filter(|s| same_account(&s.key.account, &account))
             .collect();
+        // A file has one currency and is compared with the bookings in it.
+        // When the account has none, it is compared with all of them: that
+        // refuses a profile with the wrong currency.
+        let of_file = rows.iter().find(|r| r.account == account);
+        let of_file = of_file.map_or("", |r| r.currency.as_str());
+        let held: BTreeSet<&str> = mine.iter().map(|s| s.key.currency.as_str()).collect();
+        let foreign = !held.contains(of_file);
+        if !foreign {
+            mine.retain(|s| s.key.currency == of_file);
+        }
         let empty = |state| Overlap {
             account: crate::findings::masked_account(&account),
             state,
@@ -2915,10 +2976,46 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             matched: 0,
             missing: 0,
             unmatched_rows: 0,
+            currencies: None,
             closest: Vec::new(),
             missing_shown: Vec::new(),
             missing_ids: Vec::new(),
         };
+        // A bank's files look alike in every currency: rows that equal bookings
+        // in another were read with its profile, or these were. A few may be a
+        // monthly fee in both: it takes most of those dated in their range.
+        let own = mine.iter().filter(|s| referenced.contains(&s.id.as_str()));
+        let own = own.count();
+        let digits = crate::amount::currency_minor_digits;
+        let others = held
+            .iter()
+            .filter(|c| **c != of_file && digits(c).is_some() && digits(c) == digits(of_file));
+        let equal = others.filter_map(|c| {
+            let mut left: Vec<&StoredBooking> = stored.iter().collect();
+            left.retain(|s| s.key.currency == *c && same_account(&s.key.account, &account));
+            let ours = rows.iter().filter(|r| r.account == account);
+            let from = left.iter().map(|s| s.key.date).min()?;
+            let to = left.iter().map(|s| s.key.date).max()?;
+            let dated = |r: &&ParsedRow| from <= r.booking_date && r.booking_date <= to;
+            let inside = ours.clone().filter(dated).count();
+            let ids = ours.filter_map(|r| {
+                let at = left.iter().position(|s| {
+                    s.key.date == r.booking_date
+                        && s.key.amount_minor == r.amount_minor
+                        && normalize_payee(&s.key.payee) == normalize_payee(&r.payee)
+                })?;
+                Some(left.swap_remove(at).id.clone())
+            });
+            let ids: Vec<String> = ids.collect();
+            (ids.len() > own.max(1) && 2 * ids.len() > inside).then_some((ids, c))
+        });
+        if let Some((ids, c)) = equal.max_by_key(|(ids, _)| ids.len()) {
+            let mut o = empty(OverlapState::WrongCurrency);
+            o.currencies = Some([of_file.to_string(), c.to_string()]);
+            o.missing_ids = ids;
+            out.push(o);
+            continue;
+        }
         let (Some(s_from), Some(s_to)) = (
             mine.iter().map(|s| s.key.date).min(),
             mine.iter().map(|s| s.key.date).max(),
@@ -2966,11 +3063,11 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
                     closest.push(format!(
                         "{} {} {} | line {} {} {} {}",
                         k.date,
-                        crate::amount::format_amount(k.amount_minor, &k.currency),
+                        amount_shown(k.amount_minor, &k.currency, foreign),
                         crate::probe::mask_numbers(&k.payee),
                         r.line,
                         r.booking_date,
-                        crate::amount::format_amount(r.amount_minor, &r.currency),
+                        amount_shown(r.amount_minor, &r.currency, foreign),
                         crate::probe::mask_numbers(&r.payee)
                     ));
                 }
@@ -2985,8 +3082,16 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             matched: in_range.len() - missing.len(),
             missing: missing.len(),
             unmatched_rows: new_rows.len(),
+            currencies: foreign.then(|| {
+                let held: Vec<&str> = held.into_iter().collect();
+                [of_file.to_string(), held.join(" and ")]
+            }),
             closest,
-            missing_shown: missing.iter().take(5).map(|s| booking_shown(s)).collect(),
+            missing_shown: missing
+                .iter()
+                .take(5)
+                .map(|s| booking_shown(s, foreign))
+                .collect(),
             missing_ids: missing.iter().map(|s| s.id.clone()).collect(),
         });
     }
@@ -3125,11 +3230,14 @@ fn possible_twins_of(conn: &Connection) -> Result<Vec<Twin>> {
                 })
                 .max();
             if let Some(import_id) = confirming {
+                let several = live.iter().any(|o| {
+                    o.key.currency != ka.currency && same_account(&o.key.account, &ka.account)
+                });
                 out.push(Twin {
                     phantom: a.id.clone(),
-                    phantom_shown: booking_shown(a),
+                    phantom_shown: booking_shown(a, several),
                     confirmed: b.id.clone(),
-                    confirmed_shown: booking_shown(b),
+                    confirmed_shown: booking_shown(b, several),
                     import_id: *import_id,
                 });
             }
@@ -3147,13 +3255,25 @@ fn stored_bookings_count(n: usize) -> String {
     }
 }
 
-/// A stored booking in one phrase: id (date, amount, payee masked).
-fn booking_shown(s: &StoredBooking) -> String {
+/// An amount, with its currency when `named`: where more than one may be
+/// meant.
+fn amount_shown(minor: i64, currency: &str, named: bool) -> String {
+    let amount = crate::amount::format_amount(minor, currency);
+    if named {
+        format!("{amount} {currency}")
+    } else {
+        amount
+    }
+}
+
+/// A stored booking in one phrase: id (date, amount, payee masked), the
+/// amount with its currency when `named`.
+fn booking_shown(s: &StoredBooking, named: bool) -> String {
     format!(
         "{} ({}, {}, {})",
         crate::ids::mark(&s.id),
         s.key.date,
-        crate::amount::format_amount(s.key.amount_minor, &s.key.currency),
+        amount_shown(s.key.amount_minor, &s.key.currency, named),
         crate::probe::mask_numbers(&s.key.payee)
     )
 }
@@ -3254,9 +3374,10 @@ fn apply_kinds(conn: &Connection, profile: &Profile) -> Result<usize> {
 
 /// The store after writing a balance-checked statement, before commit: the
 /// live bookings linked to the statement add up to closing minus opening,
-/// and every other live booking of the account in the period (by the date
-/// the statement balances by) is one of them, unless a balance-checked
-/// statement of a period that does not overlap this one has it as a line.
+/// and every other live booking of the account in the statement's currency
+/// in the period (by the date the statement balances by) is one of them,
+/// unless a balance-checked statement of a period that does not overlap
+/// this one has it as a line.
 fn reconcile_store(
     conn: &Connection,
     draft: &StatementDraft,
@@ -3287,11 +3408,13 @@ fn reconcile_store(
     // Each linked booking is this statement's alone, unless it lies in the
     // period of every balance-checked statement that has it as a line; one
     // dated outside this period (a `same_as` across the edge) may not lie
-    // in the period of another balance-checked statement.
+    // in the period of another balance-checked statement of its currency.
     let others: Vec<StatementRecord> = statements_of(conn)?
         .into_iter()
         .filter(|s| {
-            s.balance_checked && s.id != statement_id && same_account(&s.account, &check.account)
+            s.balance_checked
+                && s.id != statement_id
+                && s.speaks_for(&check.account, &draft.currency)
         })
         .collect();
     for (id, _) in &linked {
@@ -3321,6 +3444,7 @@ fn reconcile_store(
     let stray: Vec<String> = stored_bookings(conn, false, true)?
         .into_iter()
         .filter(|b| same_account(&b.key.account, &check.account))
+        .filter(|b| b.key.currency == draft.currency)
         .filter(|b| {
             let at = check.balance_by.date_of(b.key.date, b.key.value_date);
             at >= draft.from && at <= draft.to
@@ -3649,6 +3773,7 @@ fn firmness_lines(coverage: &Coverage, spans: &[(String, Date, Date)]) -> Vec<St
                 shown
             ));
         }
+        out.extend(a.several_currencies(&shown).map(|s| s.phrase()));
     }
     out
 }
@@ -3886,8 +4011,8 @@ pub struct RetiredBooking {
 pub struct HeldAccepted {
     /// The booking now stored.
     pub transaction_id: String,
-    /// Balance-checked statements whose period it falls in: they are no
-    /// longer balance-checked.
+    /// Balance-checked statements in its currency whose period it falls
+    /// in: they are no longer balance-checked.
     pub proof_broken: Vec<StatementRecord>,
 }
 
@@ -3923,6 +4048,9 @@ pub struct AccountStatus {
     /// The person said the account is closed from this day.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_from: Option<Date>,
+    /// Said when it holds several currencies its stretches do not tell apart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency_note: Option<String>,
 }
 
 /// Bookings of an account that no coverage row covers, from the first to
@@ -4059,8 +4187,8 @@ impl Store {
     }
 
     /// Undo [`Store::retire`]. Refused when the booking would fall into the
-    /// period of a balance-checked statement of its account without being
-    /// one of its lines: that statement adds up without it.
+    /// period of a balance-checked statement of its account and currency
+    /// without being one of its lines: that statement adds up without it.
     pub fn restore(&mut self, id: &str) -> Result<RetiredBooking> {
         let resolved = self.resolve_booking(id)?;
         let id = resolved.as_str();
@@ -4077,7 +4205,7 @@ impl Store {
         let linked = linked_statements(&tx, id)?;
         for s in statements_of(&tx)?.iter().filter(|s| s.balance_checked) {
             let at = s.balance_by.date_of(r.date, value_date);
-            if same_account(&s.account, &account)
+            if s.speaks_for(&account, &r.currency)
                 && s.from <= at
                 && at <= s.to
                 && !linked.contains(&s.id)
@@ -4113,10 +4241,10 @@ impl Store {
     }
 
     /// Store a held row on the person's word: the booking is stored with
-    /// its source, and every balance-checked statement whose period it
-    /// falls in loses that mark ("the proven sum no longer holds"): its
-    /// period becomes not balance-checked. The caller holds the write lock
-    /// and logs the change.
+    /// its source, and every balance-checked statement in its currency whose
+    /// period it falls in loses that mark ("the proven sum no longer
+    /// holds"): its period becomes not balance-checked. The caller holds the
+    /// write lock and logs the change.
     pub fn accept_held(&mut self, held_id: i64, at: &str) -> Result<HeldAccepted> {
         let tx = self.conn.transaction()?;
         let Some(row) = held_row_as_parsed(&tx, held_id)? else {
@@ -4160,7 +4288,7 @@ impl Store {
             .filter(|s| s.balance_checked)
         {
             let date = s.balance_by.date_of(row.booking_date, row.value_date);
-            if same_account(&s.account, &row.account) && s.from <= date && date <= s.to {
+            if s.speaks_for(&row.account, &row.currency) && s.from <= date && date <= s.to {
                 let why = format!(
                     "the proven sum no longer holds: a held row ({source_file} line {}, {} {}) was accepted into its period on {at}",
                     row.line,
@@ -4277,6 +4405,9 @@ impl Store {
                 stretches: seen.map(|a| a.stretches.clone()).unwrap_or_default(),
                 broken: seen.map(|a| a.broken.clone()).unwrap_or_default(),
                 closed_from: seen.and_then(|a| a.closed_from),
+                currency_note: seen
+                    .and_then(|a| a.several_currencies(&a.account_shown))
+                    .map(|s| s.phrase()),
                 anchors: anchors
                     .iter()
                     .filter(|a| same_account(&a.account, &account))

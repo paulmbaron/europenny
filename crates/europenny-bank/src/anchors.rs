@@ -20,6 +20,8 @@
 //! interval whose balances do not close), `legacy` (bookings imported before coverage was
 //! recorded) or `gap` (no source covers the days). Only `proven` and
 //! `exported` support the absence of a payment ([`Coverage::support`]).
+//! Stretches do not tell an account's currencies apart: one that holds
+//! several supports no absence at all.
 //!
 //! A CSV export gives anchors from its running balance. Rows of one day
 //! carry no time, so the balance chain says their order: oldest first or
@@ -37,7 +39,7 @@
 //! Days inside an interval that does not close are `unproven` whatever the
 //! source, an export too: an absence there cannot be checked.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 use serde::Serialize;
 
@@ -574,9 +576,22 @@ pub struct AccountCoverage {
     /// that no stretch counts: an export's last day, possibly partial.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub partial_day: Option<Date>,
+    /// The currencies it holds, when several: the stretches do not say which
+    /// of them a source covers, so no day supports an absence.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub currencies: Vec<String>,
 }
 
 impl AccountCoverage {
+    /// Why no day of it supports an absence, whatever its stretches say:
+    /// it holds several currencies. Names the account as `shown`.
+    pub fn several_currencies(&self, shown: &str) -> Option<Shortfall> {
+        (!self.currencies.is_empty()).then(|| Shortfall::SeveralCurrencies {
+            account: shown.to_string(),
+            currencies: self.currencies.clone(),
+        })
+    }
+
     /// The last day of data: the end of the last stretch.
     pub fn data_ends(&self) -> Option<Date> {
         self.stretches.last().map(|s| s.to)
@@ -598,7 +613,7 @@ impl AccountCoverage {
         match (self.supported_until(), self.partial_day) {
             (Some(u), Some(p)) if self.data_ends() == Some(u) && p == u.add_days(1) => Some(p),
             (Some(u), _) => Some(u),
-            (None, p) if self.stretches.is_empty() => p,
+            (None, p) if self.stretches.is_empty() && self.currencies.is_empty() => p,
             (None, _) => None,
         }
     }
@@ -613,12 +628,22 @@ impl AccountCoverage {
         }
     }
 
+    /// Where its data ends, for the reader: [`Self::checked_until`], or with
+    /// several currencies the last day any data reaches, true for each.
+    pub fn ends_for_reader(&self) -> Option<Date> {
+        if self.currencies.is_empty() {
+            self.checked_until()
+        } else {
+            self.reaches()
+        }
+    }
+
     /// The last day that supports an absence.
     pub fn supported_until(&self) -> Option<Date> {
         self.stretches
             .iter()
             .rev()
-            .find(|s| s.basis.supports_absence())
+            .find(|s| s.basis.supports_absence() && self.currencies.is_empty())
             .map(|s| s.to)
     }
 }
@@ -661,6 +686,13 @@ pub enum Shortfall {
         /// ISO currency code.
         currency: String,
     },
+    /// The account holds several currencies: no import tells them apart.
+    SeveralCurrencies {
+        /// The account as shown.
+        account: String,
+        /// The currencies, in alphabetical order.
+        currencies: Vec<String>,
+    },
 }
 
 impl Shortfall {
@@ -669,7 +701,8 @@ impl Shortfall {
         match self {
             Shortfall::DataEnds { account, .. }
             | Shortfall::NotCovered { account, .. }
-            | Shortfall::NotClosing { account, .. } => account,
+            | Shortfall::NotClosing { account, .. }
+            | Shortfall::SeveralCurrencies { account, .. } => account,
         }
     }
 
@@ -719,6 +752,13 @@ impl Shortfall {
                 crate::amount::format_amount(*difference_minor, currency),
                 import_again(*from, *to)
             ),
+            Shortfall::SeveralCurrencies {
+                account,
+                currencies,
+            } => format!(
+                "account {account} holds {}, and its covered days do not tell them apart",
+                currencies.join(" and ")
+            ),
         }
     }
 }
@@ -761,7 +801,7 @@ impl Coverage {
                 )),
             }
         }
-        Coverage {
+        let mut coverage = Coverage {
             accounts: spans
                 .into_iter()
                 .map(|(account, name, from, to)| {
@@ -782,9 +822,26 @@ impl Coverage {
                         closed_from: None,
                         closed_words: None,
                         partial_day: Some(to),
+                        currencies: Vec::new(),
                     }
                 })
                 .collect(),
+        };
+        coverage.note_currencies(txns.iter().map(|t| (&*t.account, &*t.currency)));
+        coverage
+    }
+
+    /// Note which accounts hold several currencies, from the account and
+    /// currency of everything held (live bookings, stored statements).
+    pub fn note_currencies<'a>(&mut self, held: impl Iterator<Item = (&'a str, &'a str)>) {
+        let held: BTreeSet<(&str, &str)> = held.collect();
+        for a in &mut self.accounts {
+            let mine = held
+                .iter()
+                .filter(|h| h.0 == a.account || same_account(h.0, &a.account));
+            let named: BTreeSet<&str> = mine.map(|h| h.1).collect();
+            let several = named.iter().filter(|_| named.len() > 1);
+            a.currencies = several.map(|c| (*c).to_string()).collect();
         }
     }
 
@@ -802,7 +859,8 @@ impl Coverage {
 
     /// Whether every day of `from..=to` on `account` supports an absence;
     /// otherwise why not. The weakest basis among the days decides
-    /// (`proven` only when every day is proven).
+    /// (`proven` only when every day is proven). An account that holds
+    /// several currencies supports none.
     pub fn support(&self, account: &str, from: Date, to: Date) -> Result<Basis, Shortfall> {
         let Some(a) = self.account(account) else {
             return Err(Shortfall::DataEnds {
@@ -855,7 +913,12 @@ impl Coverage {
             weakest = weakest.min(basis);
             day = until.add_days(1);
         }
-        Ok(weakest)
+        // Last: an end of data or a gap is true of every currency, and
+        // balances that do not close name theirs.
+        match a.several_currencies(&a.account_shown) {
+            Some(several) => Err(several),
+            None => Ok(weakest),
+        }
     }
 
     /// The coverage as known on the day after `last`: every stretch ends on
@@ -1006,7 +1069,8 @@ pub fn account_stretches(
 /// anchors, live bookings (with value dates for the proof), each account
 /// with its display name (accounts of `rows` without bookings are added)
 /// and the accounts the person closed (account, closed from, words; the
-/// latest per account holds).
+/// latest per account holds). It does not say which accounts hold several
+/// currencies: [`Coverage::note_currencies`] does.
 pub fn coverage_from(
     rows: &[CoverageRow],
     anchors: &[Anchor],
@@ -1056,6 +1120,7 @@ pub fn coverage_from(
                     closed_from: closing.map(|(_, d, _)| *d),
                     account_shown: shown(&account, name.as_deref()),
                     account,
+                    currencies: Vec::new(),
                 }
             })
             .collect(),
@@ -1478,6 +1543,7 @@ mod tests {
                 closed_from: None,
                 closed_words: None,
                 partial_day: None,
+                currencies: Vec::new(),
             }],
         };
         let s = |a: &str, b: &str| cov.support("1234567890", d(a), d(b));
@@ -1515,6 +1581,66 @@ mod tests {
         assert_eq!(a.supported_until(), Some(d("2026-04-30")));
         assert_eq!(a.basis_on(d("2026-03-15")), None);
         assert_eq!(a.basis_on(d("2026-01-15")), Some(Basis::Proven));
+    }
+
+    #[test]
+    fn an_account_with_several_currencies_supports_no_absence() {
+        let t = |on: &str, account: &str, currency: &str| {
+            let mut t = crate::testutil::tx(on, -100, "A", None, "x");
+            (t.account, t.currency) = (account.into(), currency.into());
+            t
+        };
+        // One account by its IBAN and its number, and another in EUR.
+        let txns = [
+            t("2026-01-01", "1234567890", "EUR"),
+            t("2026-03-01", "1234567890", "EUR"),
+            t("2026-02-01", "DE00100000001234567890", "USD"),
+            t("2026-01-01", "7777888899", "EUR"),
+            t("2026-02-10", "7777888899", "EUR"),
+        ];
+        let books: Vec<ProofBooking> = txns.iter().map(ProofBooking::of).collect();
+        let rows = [cov_row("2026-01-01", "2026-03-01", Firmness::Export, false)];
+        let day = d("2026-01-15");
+        let mut stored = coverage_from(&rows, &[], &books, &[], &[]);
+        stored.note_currencies(books.iter().map(|b| (&*b.account, &*b.currency)));
+        for c in [Coverage::assumed(&txns), stored] {
+            let sf = c.support("1234567890", day, day).unwrap_err();
+            assert_eq!(
+                sf.phrase(),
+                "account ending 7890 holds EUR and USD, and its covered days do not tell them apart"
+            );
+            assert_eq!(sf.account(), "ending 7890");
+            let json = serde_json::to_value(&sf).unwrap();
+            assert_eq!(json["reason"], "several_currencies");
+            assert_eq!(json["currencies"], serde_json::json!(["EUR", "USD"]));
+            // The days stay as they are; none of them supports an absence.
+            let a = c.account("1234567890").unwrap();
+            assert_eq!(a.basis_on(day), Some(Basis::Exported));
+            assert_eq!((a.supported_until(), a.checked_until()), (None, None));
+            assert_eq!(a.ends_for_reader(), Some(d("2026-03-01")));
+            assert_eq!(a.several_currencies("ending 7890").as_ref(), Some(&sf));
+            // After its last day there is no data in any currency.
+            assert_eq!(
+                c.support("1234567890", day, d("2027-01-02")),
+                Err(Shortfall::DataEnds {
+                    account: "ending 7890".into(),
+                    data_ends: Some(d("2026-03-01")),
+                })
+            );
+            assert!(
+                c.account("7777888899")
+                    .unwrap()
+                    .several_currencies("x")
+                    .is_none()
+            );
+        }
+        // What is held decides, each time anew.
+        let mut c = Coverage::assumed(&txns);
+        c.note_currencies([("1234567890", "EUR")].into_iter());
+        assert_eq!(c.support("1234567890", day, day), Ok(Basis::Exported));
+        assert_eq!(c.support("7777888899", day, day), Ok(Basis::Exported));
+        let one = c.account("7777888899").unwrap();
+        assert_eq!(one.ends_for_reader(), one.checked_until());
     }
 
     #[test]

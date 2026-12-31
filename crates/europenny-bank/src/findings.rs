@@ -469,7 +469,7 @@ pub(crate) fn stale_accounts(
     let mut lagging: Vec<&str> = hits
         .iter()
         .filter(|(account, s, _, _)| {
-            let until = coverage.account(account).and_then(|a| a.checked_until());
+            let until = coverage.account(account).and_then(|a| a.ends_for_reader());
             until.map_or(i64::MAX, |u| as_of.days_since(u))
                 > s.cadence.nominal_days() + s.grace_days
         })
@@ -488,7 +488,7 @@ pub(crate) fn stale_accounts(
         let cov = coverage.account(account);
         let label = cov.map_or_else(|| account_label(account), |c| c.account_shown.clone());
         let since = cov
-            .and_then(|c| c.checked_until())
+            .and_then(|c| c.ends_for_reader())
             .unwrap_or(first.3.expected_date);
         let n = on.len();
         let mut names: Vec<&str> = Vec::new();
@@ -633,21 +633,28 @@ pub struct DataHorizon {
     /// The date asked about.
     pub as_of: Date,
     /// The newest day whose data supports an absence (proven or exported,
-    /// or an export's last day right after), never after `as_of`; none when
-    /// no account has such data.
+    /// or an export's last day right after), never after `as_of`; on an
+    /// account with several currencies the last day any data reaches. None
+    /// when no account has such data.
     pub data_ends: Option<Date>,
     /// Earliest day the data behind an unchecked payment ends.
     pub unchecked_since: Option<Date>,
     /// How many expected payments of obligation series cannot be checked,
     /// in the history window. A stopped series expects nothing further.
     pub unchecked_count: usize,
-    /// The first [`UNCHECKED_LISTED`] of them, oldest first.
+    /// The first [`UNCHECKED_LISTED`] of them, oldest first, without those
+    /// `several_currencies` leaves open: no day the data ends is the reason.
     pub unchecked: Vec<UncheckedPayment>,
     /// Stretches up to `as_of` that are a gap, legacy or unproven: no
     /// payment is reported missing there. Left out of the JSON when there
     /// are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_supported: Vec<PeriodNote>,
+    /// One phrase per account with a payment that cannot be checked because
+    /// the account holds several currencies: none on it is reported missing.
+    /// Left out of the JSON when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub several_currencies: Vec<String>,
 }
 
 impl DataHorizon {
@@ -656,27 +663,26 @@ impl DataHorizon {
     /// cannot be checked."; with stretches that support no absence, a
     /// sentence naming them; `None` when there is nothing to say.
     pub fn line(&self) -> Option<String> {
-        let base = self.unchecked_line();
-        let periods = self.periods_line();
-        match (base, periods) {
-            (Some(b), Some(p)) => Some(format!("{b} {p}")),
-            (b, None) => b,
-            (None, p) => p,
-        }
+        let mut parts: Vec<String> = self.unchecked_line().into_iter().collect();
+        parts.extend(self.periods_line());
+        let mixed = self.several_currencies.iter();
+        parts.extend(mixed.map(|s| format!("{s}: no payment on it is reported missing.")));
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     fn unchecked_line(&self) -> Option<String> {
-        let n = self.unchecked_count;
-        let since = self.unchecked_since.filter(|_| n > 0)?;
-        let ends = match self.data_ends {
-            Some(d) if since < d => format!("bank data ends {d} (on some accounts {since})"),
-            Some(d) => format!("bank data ends {d}"),
-            None => format!("bank data ends {since}"),
+        let n = Some(self.unchecked_count).filter(|n| *n > 0)?;
+        let ends = match (self.data_ends, self.unchecked_since) {
+            (Some(d), Some(s)) if s < d => format!("bank data ends {d} (on some accounts {s}); "),
+            (Some(d), _) | (None, Some(d)) => format!("bank data ends {d}; "),
+            (None, None) => String::new(),
         };
         let payments = if n == 1 { "payment" } else { "payments" };
-        Some(format!(
-            "{ends}; {n} {payments} expected since then cannot be checked."
-        ))
+        Some(if self.several_currencies.is_empty() {
+            format!("{ends}{n} {payments} expected since then cannot be checked.")
+        } else {
+            format!("{ends}{n} expected {payments} cannot be checked.")
+        })
     }
 
     fn periods_line(&self) -> Option<String> {
@@ -2166,6 +2172,36 @@ mod tests {
                 .line()
                 .is_none()
         );
+    }
+
+    /// Payments on an account with several currencies are counted, but not
+    /// as expected since a day its data ends: there is none.
+    #[test]
+    fn the_horizon_line_of_an_account_with_several_currencies() {
+        let mut h = DataHorizon {
+            as_of: date("2026-12-18"),
+            data_ends: Some(date("2026-12-17")),
+            unchecked_since: Some(date("2026-12-02")),
+            unchecked_count: 3,
+            unchecked: Vec::new(),
+            not_supported: Vec::new(),
+            several_currencies: vec!["account C holds EUR and USD".into()],
+        };
+        let c = "account C holds EUR and USD: no payment on it is reported missing.";
+        assert_eq!(
+            h.line().unwrap(),
+            format!(
+                "bank data ends 2026-12-17 (on some accounts 2026-12-02); 3 expected payments cannot be checked. {c}"
+            )
+        );
+        // No other account has a payment that cannot be checked.
+        (h.unchecked_since, h.unchecked_count) = (None, 1);
+        assert_eq!(
+            h.line().unwrap(),
+            format!("bank data ends 2026-12-17; 1 expected payment cannot be checked. {c}")
+        );
+        h.unchecked_count = 0;
+        assert_eq!(h.line().unwrap(), c);
     }
 
     #[test]

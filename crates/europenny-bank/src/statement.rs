@@ -6,9 +6,13 @@
 //! every booking lies in the period, nothing is in the list twice by
 //! mistake, what is already stored (from a CSV export or an earlier
 //! statement) is paired with the line it is, every stored booking of the
-//! account in the period is on the list, and the statement continues the
-//! previous one of the account. A list that does not add up is refused with
-//! the difference.
+//! account and currency in the period is on the list, and the statement
+//! continues the previous one of the account and currency. A list that does
+//! not add up is refused with the difference.
+//!
+//! A statement speaks only for the bookings of its account in its own
+//! currency, and two statements meet only when account and currency agree:
+//! some banks keep several currencies under one account number.
 //!
 //! What it cannot catch: errors that cancel out (a booking left out and
 //! another one read too high by the same amount), a booking given a wrong
@@ -24,7 +28,7 @@
 //! ```toml
 //! account = "Girokonto Beispielbank"        # a name the person recognises
 //! account_id = "DE00 1000 0000 1234 5678 90" # the IBAN or account number as printed
-//! currency = "EUR"                           # default EUR
+//! currency = "EUR"                           # as printed; EUR when left out
 //! from = "2026-10-01"                        # statement period
 //! to = "2026-10-31"
 //! opening_balance = 125000                   # minor units, as printed; optional
@@ -47,9 +51,10 @@
 //!
 //! A statement never retires a stored booking. A balance-checked statement
 //! (both balances printed, `balances_at` given, the bookings add up) is
-//! complete for its period: a stored booking of the account in the period
-//! that no line is blocks the write, until the draft is corrected, a line
-//! says `same_as`, or the person retires the booking with its own command.
+//! complete for its period: a stored booking of the account and currency in
+//! the period that no line is blocks the write, until the draft is
+//! corrected, a line says `same_as`, or the person retires the booking with
+//! its own command.
 //! A list without proven balances proves nothing about completeness: stored
 //! bookings it does not show are counted in a warning and stay.
 //!
@@ -66,8 +71,11 @@
 //! placed in the period by value date where one is known. Without
 //! `balance_by` the check goes by booking date and says so.
 
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 
+use crate::amount::format_amount;
 use crate::date::Date;
 use crate::error::{BankError, Result};
 use crate::findings::masked_account;
@@ -218,6 +226,8 @@ pub struct StatementDraft {
     pub account_id: Option<String>,
     /// ISO currency code.
     pub currency: String,
+    /// Whether the draft names it; one that does not is read as EUR.
+    pub currency_named: bool,
     /// First day of the statement period.
     pub from: Date,
     /// Last day of the statement period.
@@ -317,6 +327,7 @@ pub fn parse_statement_draft(text: &str) -> Result<StatementDraft> {
             .account_id
             .map(|a| normalize_account(&a))
             .filter(|a| !a.is_empty()),
+        currency_named: d.currency.is_some(),
         currency: d
             .currency
             .map(|c| c.trim().to_string())
@@ -400,6 +411,15 @@ pub struct StatementRecord {
     pub imported: i64,
 }
 
+impl StatementRecord {
+    /// True when the statement speaks for bookings of `account` in
+    /// `currency`, or meets another statement of them: it says nothing
+    /// about the account's bookings in another currency.
+    pub(crate) fn speaks_for(&self, account: &str, currency: &str) -> bool {
+        self.currency == currency && same_account(&self.account, account)
+    }
+}
+
 /// The balance check of a draft.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
@@ -433,7 +453,9 @@ pub struct KnownBooking {
     pub by_draft: bool,
 }
 
-/// A stored booking as a check lists it (purpose with numbers masked).
+/// A stored booking as a check lists it (purpose with numbers masked). It
+/// has no currency of its own: a check lists only bookings in the
+/// statement's currency ([`StatementCheck::currency`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct BookingCandidate {
     /// The stored booking's id, for `same_as`.
@@ -512,9 +534,10 @@ pub struct StatementCheck {
     /// [`CHECK_LISTED`]); each blocks writing until the draft says
     /// `same_as` or `new`.
     pub undecided: Vec<UndecidedLine>,
-    /// Stored bookings of the account in the period that no line is (the
-    /// first [`CHECK_LISTED`]); they block writing a balance-checked
-    /// statement and are only counted for one without proven balances.
+    /// Stored bookings of the account in the statement's currency in the
+    /// period that no line is (the first [`CHECK_LISTED`]); they block
+    /// writing a balance-checked statement and are only counted for one
+    /// without proven balances.
     pub not_on_statement: Vec<BookingCandidate>,
     /// How many stored bookings are not on the statement.
     pub not_on_statement_count: usize,
@@ -537,10 +560,6 @@ impl StatementCheck {
     pub fn balance_checked(&self) -> bool {
         self.balance == Balance::Checked
     }
-}
-
-fn money(minor: i64) -> String {
-    crate::amount::format_minor(minor, 2)
 }
 
 /// How an account is shown: its name and the end of its number.
@@ -711,15 +730,35 @@ pub fn check_statement(
         .iter()
         .filter(|s| !account.is_empty() && same_account(&s.key.account, &account))
         .collect();
+    // Read as EUR, a list in another currency pairs with nothing stored, and
+    // every line would be stored a second time.
+    if !d.currency_named {
+        let own = statements
+            .iter()
+            .filter(|s| same_account(&s.account, &account));
+        let held: BTreeSet<&str> = own
+            .map(|s| s.currency.as_str())
+            .chain(mine.iter().map(|s| s.key.currency.as_str()))
+            .collect();
+        if held.iter().any(|c| *c != d.currency) {
+            let held: Vec<&str> = held.into_iter().collect();
+            errors.push(format!(
+                "the draft names no currency, but the account holds {}: give the one printed on the statement (currency = \"EUR\" if that is it)",
+                held.join(" and ")
+            ));
+        }
+    }
     // The draft claims proven balances when it gives both; whether they
     // add up is checked above, and an error blocks writing.
     let proven = d.opening_minor.is_some() && d.closing_minor.is_some();
     let pairing = pair_lines(d, &account, &mine, proven, by, &mut errors);
-    // Every stored booking of the account in the period (by the date the
-    // statement balances by) is a line; one that a balance-checked
-    // statement of another period has as its line is proven there.
+    // Every stored booking of the account in the statement's currency in
+    // the period (by the date the statement balances by) is a line; one
+    // that a balance-checked statement of another period has as its line is
+    // proven there.
     let mut not_on_statement: Vec<BookingCandidate> = mine
         .iter()
+        .filter(|s| s.key.currency == d.currency)
         .filter(|s| inside(s.key.date, s.key.value_date))
         .filter(|s| !pairing.matched.iter().flatten().any(|m| *m == s.id))
         .filter(|s| !pairing.blocked.contains(&s.id))
@@ -729,11 +768,13 @@ pub fn check_statement(
     let not_on_statement_count = not_on_statement.len();
     if not_on_statement_count > 0 && proven {
         errors.push(format!(
-            "{not_on_statement_count} stored booking(s) of this account in the period are in the store but not on the statement (listed under not_on_statement). The statement adds up to its printed balances, so it is complete for the period: if a line was missed or misread, correct the draft; if a line is one of them, add same_as = \"<id>\" to that line; if the person says a stored booking is wrong, they retire it (booking_retire) and you check again"
+            "{not_on_statement_count} stored {} booking(s) of this account in the period are in the store but not on the statement (listed under not_on_statement). The statement adds up to its printed balances, so it is complete for the period: if a line was missed or misread, correct the draft; if a line is one of them, add same_as = \"<id>\" to that line; if the person says a stored booking is wrong, they retire it (booking_retire) and you check again",
+            d.currency
         ));
     } else if not_on_statement_count > 0 {
         warnings.push(format!(
-            "{not_on_statement_count} stored booking(s) of this account in the period are not on this list; a list without proven balances proves nothing about completeness, so they stay as they are"
+            "{not_on_statement_count} stored {} booking(s) of this account in the period are not on this list; a list without proven balances proves nothing about completeness, so they stay as they are",
+            d.currency
         ));
     }
     not_on_statement.truncate(CHECK_LISTED);
@@ -793,6 +834,7 @@ fn balance_of(
             if diff == 0 {
                 Balance::Checked
             } else {
+                let money = |minor| format_amount(minor, &d.currency);
                 errors.push(format!(
                     "the bookings do not add up to the printed balance: opening {} plus bookings {} is {}, the statement says {}; difference {diff} minor units ({}). A booking is missing, doubled, or has the wrong amount or sign",
                     money(o),
@@ -887,9 +929,9 @@ fn pair_lines(
             } else if s.key.amount_minor != b.amount_minor || s.key.currency != d.currency {
                 Some(format!(
                     "same_as {id:?} has the amount {} {}, the line {} {}; a line can only be a booking of the same amount",
-                    money(s.key.amount_minor),
+                    format_amount(s.key.amount_minor, &s.key.currency),
                     s.key.currency,
-                    money(b.amount_minor),
+                    format_amount(b.amount_minor, &d.currency),
                     d.currency
                 ))
             } else if days_apart(&line, &s.key) > NEAR_DAYS {
@@ -1023,8 +1065,9 @@ fn pair_lines(
     }
 }
 
-/// The statements before and after this one on the account: periods that
-/// meet must carry the balance over; a gap or an overlap is a warning.
+/// The statements before and after this one on the account in the same
+/// currency: periods that meet must carry the balance over; a gap or an
+/// overlap is a warning.
 fn continuity(
     d: &StatementDraft,
     account: &str,
@@ -1035,9 +1078,10 @@ fn continuity(
     if account.is_empty() {
         return;
     }
+    let money = |minor| format_amount(minor, &d.currency);
     let mine: Vec<&StatementRecord> = statements
         .iter()
-        .filter(|s| same_account(&s.account, account))
+        .filter(|s| s.speaks_for(account, &d.currency))
         .collect();
     for s in &mine {
         if s.from == d.from && s.to == d.to {
@@ -1056,9 +1100,10 @@ fn continuity(
     if let Some(p) = previous {
         if p.to.add_days(1) != d.from {
             warnings.push(format!(
-                "no statement covers {} to {}: the previous one ends {}",
+                "no statement covers {} to {} in {}: the previous one ends {}",
                 p.to.add_days(1),
                 d.from.add_days(-1),
+                d.currency,
                 p.to
             ));
         } else if let (Some(prev), Some(open)) = (p.closing_minor, d.opening_minor)
@@ -1100,7 +1145,7 @@ impl StatementDraft {
             self.source,
             b.n,
             b.date,
-            money(b.amount_minor),
+            format_amount(b.amount_minor, &self.currency),
             b.counterparty,
             b.purpose.as_deref().unwrap_or("")
         )
@@ -1674,6 +1719,147 @@ bookings = [
         )];
         let c = check_statement(&d, &[], &same);
         assert!(c.warnings[0].contains("already stored"), "{:?}", c.warnings);
+    }
+
+    /// [`OCTOBER`] as a statement in `currency`.
+    fn october_in(currency: &str) -> String {
+        OCTOBER.replacen("from = ", &format!("currency = \"{currency}\"\nfrom = "), 1)
+    }
+
+    fn in_currency(mut b: StoredBooking, currency: &str) -> StoredBooking {
+        b.key.currency = currency.into();
+        b.id = format!("{}-{currency}", b.id);
+        b
+    }
+
+    #[test]
+    fn a_statement_speaks_only_for_bookings_in_its_currency() {
+        let euro = stored("1234567890", "2026-10-20", -1_200, "Kiosk", "e.csv");
+        let dollar = in_currency(euro.clone(), "USD");
+        let d = parse_statement_draft(&october_in("USD")).unwrap();
+        // The euro booking of the period is not this statement's business.
+        let c = check_statement(&d, std::slice::from_ref(&euro), &[]);
+        assert!(c.can_write(), "{:?}", c.errors);
+        assert_eq!((c.not_on_statement_count, c.new_count), (0, 2));
+        // A dollar booking of the period that no line is still blocks it,
+        // and only that one is listed.
+        let c = check_statement(&d, &[euro.clone(), dollar.clone()], &[]);
+        assert!(!c.can_write());
+        assert_eq!(c.not_on_statement_count, 1);
+        assert_eq!(c.not_on_statement[0].id, dollar.id);
+        assert!(
+            c.errors[0].starts_with("1 stored USD booking(s) of this account"),
+            "{:?}",
+            c.errors
+        );
+        // The same without proven balances: only the dollar booking counts.
+        let loose = october_in("USD")
+            .replace("opening_balance = 125000\n", "")
+            .replace("closing_balance = 116510\n", "");
+        let d = parse_statement_draft(&loose).unwrap();
+        let c = check_statement(&d, &[euro, dollar], &[]);
+        assert!(c.can_write(), "{:?}", c.errors);
+        assert_eq!(c.not_on_statement_count, 1);
+    }
+
+    #[test]
+    fn statements_meet_only_in_the_same_currency() {
+        let in_dollars = |mut r: StatementRecord| {
+            r.currency = "USD".into();
+            r
+        };
+        let september = record("2026-09-01", "2026-09-30", Some(1), Some(2));
+        let october = record("2026-10-01", "2026-10-31", Some(3), Some(4));
+        let overlap = record("2026-10-15", "2026-11-14", Some(5), Some(6));
+        let november = record("2026-11-01", "2026-11-30", Some(7), Some(8));
+        let d = parse_statement_draft(&october_in("USD")).unwrap();
+        // Previous, same period, overlapping and next, all in euro.
+        let euro = [
+            september.clone(),
+            october.clone(),
+            overlap.clone(),
+            november.clone(),
+        ];
+        let c = check_statement(&d, &[], &euro);
+        assert!(
+            c.errors.is_empty() && c.warnings.is_empty(),
+            "{:?} {:?}",
+            c.errors,
+            c.warnings
+        );
+        // In dollars each of them is named.
+        for (r, error, said) in [
+            (september, true, "previous statement"),
+            (october, false, "already stored"),
+            (overlap, false, "overlaps the stored statement"),
+            (november, true, "next statement"),
+        ] {
+            let c = check_statement(&d, &[], &[in_dollars(r)]);
+            let list = if error { &c.errors } else { &c.warnings };
+            assert!(list.iter().any(|m| m.contains(said)), "{said}: {c:?}");
+        }
+        // The gap is counted from the last dollar statement, whatever euro
+        // statement lies in between, and names the currency.
+        let august = in_dollars(record("2026-08-01", "2026-08-31", Some(1), Some(2)));
+        let between = record("2026-09-01", "2026-09-30", Some(1), Some(2));
+        let c = check_statement(&d, &[], &[august, between]);
+        assert!(c.can_write(), "{:?}", c.errors);
+        assert_eq!(
+            c.warnings,
+            [
+                "no statement covers 2026-09-01 to 2026-09-30 in USD: the previous one ends 2026-08-31"
+            ]
+        );
+    }
+
+    #[test]
+    fn messages_print_each_amount_in_the_digits_of_its_currency() {
+        for (currency, difference, opening, previous) in [
+            ("JPY", "(-3500)", "125000", "124000"),
+            ("KWD", "(-3.500)", "125.000", "124.000"),
+            ("EUR", "(-35.00)", "1250.00", "1240.00"),
+        ] {
+            let short = october_in(currency).replace(
+                "  { date = \"2026-10-02\", value_date = \"2026-10-01\", amount = -3500, counterparty = \"Beispielmarkt\", kind = \"card\" },\n",
+                "",
+            );
+            let mut before = record("2026-09-01", "2026-09-30", Some(1), Some(124_000));
+            before.currency = currency.into();
+            let d = parse_statement_draft(&short).unwrap();
+            let c = check_statement(&d, &[], &[before]);
+            assert!(
+                c.errors[0].contains(&format!("opening {opening} plus"))
+                    && c.errors[0].contains(difference),
+                "{:?}",
+                c.errors
+            );
+            assert!(
+                c.errors[1].contains(&format!(
+                    "opening balance {opening} differs from the closing balance {previous} "
+                )),
+                "{:?}",
+                c.errors
+            );
+        }
+        // same_as across currencies: each amount in its own digits.
+        let euro = stored("1234567890", "2026-10-02", -3_500, "Beispielmarkt", "e.csv");
+        let named = october_in("JPY").replace(
+            "kind = \"card\" }",
+            &format!("kind = \"card\", same_as = \"{}\" }}", euro.id),
+        );
+        let d = parse_statement_draft(&named).unwrap();
+        let c = check_statement(&d, &[euro], &[]);
+        assert!(
+            c.errors[0].contains("has the amount -35.00 EUR, the line -3500 JPY;"),
+            "{:?}",
+            c.errors
+        );
+        // The text a line is kept under.
+        let text = d.line_text(&d.bookings[0]);
+        assert!(
+            text.contains("2026-10-01;-4990;Beispiel Fitness GmbH"),
+            "{text}"
+        );
     }
 
     #[test]

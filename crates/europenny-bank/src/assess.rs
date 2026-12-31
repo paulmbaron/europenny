@@ -662,6 +662,7 @@ fn answer_note(what: &str, a: &Answer) -> String {
 fn shortfall_end(s: &Shortfall) -> Option<Date> {
     match s {
         Shortfall::DataEnds { data_ends, .. } => *data_ends,
+        Shortfall::SeveralCurrencies { .. } => None,
         Shortfall::NotCovered { from, .. } | Shortfall::NotClosing { from, .. } => {
             Some(from.add_days(-1))
         }
@@ -680,6 +681,8 @@ fn horizon_of(
 ) -> DataHorizon {
     let history_start = as_of.add_days(-cfg.history_days);
     let mut unchecked: Vec<UncheckedPayment> = Vec::new();
+    // Those the currencies of an account leave open: no day its data ends.
+    let mut mixed: Vec<String> = Vec::new();
     for j in series {
         for p in j.expected.iter().filter(|p| {
             p.state == PaymentState::CannotBeChecked
@@ -689,6 +692,10 @@ fn horizon_of(
             let Some(sf) = &p.shortfall else {
                 continue;
             };
+            if matches!(sf, Shortfall::SeveralCurrencies { .. }) {
+                mixed.push(sf.phrase());
+                continue;
+            }
             unchecked.push(UncheckedPayment {
                 series_id: j.series_id.clone(),
                 counterparty: j.counterparty.clone(),
@@ -710,7 +717,9 @@ fn horizon_of(
         ))
     });
     let unchecked_since = unchecked.iter().map(|u| u.data_ends).min();
-    let unchecked_count = unchecked.len();
+    let unchecked_count = unchecked.len() + mixed.len();
+    mixed.sort_unstable();
+    mixed.dedup();
     unchecked.truncate(UNCHECKED_LISTED);
     let not_supported = coverage
         .accounts
@@ -732,12 +741,13 @@ fn horizon_of(
         data_ends: coverage
             .accounts
             .iter()
-            .filter_map(|a| a.checked_until())
+            .filter_map(|a| a.ends_for_reader())
             .max()
             .map(|d| d.min(as_of)),
         unchecked_since,
         unchecked_count,
         unchecked,
         not_supported,
+        several_currencies: mixed,
     }
 }
