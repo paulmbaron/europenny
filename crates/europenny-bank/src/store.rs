@@ -49,7 +49,7 @@
 //! person accepts it ([`Store::accept_held`]), which takes the
 //! balance-checked mark off the period.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
@@ -1643,12 +1643,14 @@ fn coverage_view_of(conn: &Connection, version: i64) -> Result<Coverage> {
     };
     let mut coverage = coverage_from(&rows, &anchors, &bookings, &names, &closures);
     // A statement holds its currency also when it has no booking.
-    if version >= 3 {
-        let statements = statements_of(conn)?;
-        let booked = bookings.iter().map(|b| (&*b.account, &*b.currency));
-        let stated = statements.iter().map(|s| (&*s.account, &*s.currency));
-        coverage.note_currencies(booked.chain(stated));
-    }
+    let statements = if version >= 3 {
+        statements_of(conn)?
+    } else {
+        Vec::new()
+    };
+    let booked = bookings.iter().map(|b| (&*b.account, &*b.currency));
+    let stated = statements.iter().map(|s| (&*s.account, &*s.currency));
+    coverage.note_currencies(booked.chain(stated));
     Ok(coverage)
 }
 
@@ -2793,6 +2795,10 @@ pub struct Overlap {
     pub missing: usize,
     /// Rows of the file in the range that are no stored booking.
     pub unmatched_rows: usize,
+    /// Which currencies the two are in, when no stored booking of the
+    /// account is in the file's: the likely reason that nothing matches.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currencies: Option<String>,
     /// Up to five stored bookings beside the closest row of the file
     /// (same amount or its opposite within two days, or same date and
     /// payee with another amount).
@@ -2870,8 +2876,17 @@ impl Overlap {
             self.account, self.stored, self.matched, self.unmatched_rows
         );
         if self.disagrees() {
-            s.push_str(
-                "; the file and the store read this range differently (check the sign, the date format and the payee column of the profile)",
+            s.push_str("; the file and the store read this range differently");
+            let currency = match &self.currencies {
+                Some(c) => {
+                    let _ = write!(s, ": {c}");
+                    "currency, the "
+                }
+                None => "",
+            };
+            let _ = write!(
+                s,
+                " (check the {currency}sign, the date format and the payee column of the profile)"
             );
             if !self.closest.is_empty() {
                 let _ = write!(s, "; stored against file: {}", self.closest.join("; "));
@@ -2913,10 +2928,20 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
         .collect();
     let mut out = Vec::new();
     for (account, file_from, file_to) in account_spans(rows) {
-        let mine: Vec<&StoredBooking> = stored
+        let mut mine: Vec<&StoredBooking> = stored
             .iter()
             .filter(|s| same_account(&s.key.account, &account))
             .collect();
+        // A file has one currency and is compared with the bookings in it.
+        // When the account has none, it is compared with all of them: that
+        // refuses a profile with the wrong currency.
+        let of_file = rows.iter().find(|r| r.account == account);
+        let of_file = of_file.map_or("", |r| r.currency.as_str());
+        let held: BTreeSet<&str> = mine.iter().map(|s| s.key.currency.as_str()).collect();
+        let foreign = !held.contains(of_file);
+        if !foreign {
+            mine.retain(|s| s.key.currency == of_file);
+        }
         let empty = |state| Overlap {
             account: crate::findings::masked_account(&account),
             state,
@@ -2926,6 +2951,7 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             matched: 0,
             missing: 0,
             unmatched_rows: 0,
+            currencies: None,
             closest: Vec::new(),
             missing_shown: Vec::new(),
             missing_ids: Vec::new(),
@@ -2977,11 +3003,11 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
                     closest.push(format!(
                         "{} {} {} | line {} {} {} {}",
                         k.date,
-                        crate::amount::format_amount(k.amount_minor, &k.currency),
+                        amount_shown(k.amount_minor, &k.currency, foreign),
                         crate::probe::mask_numbers(&k.payee),
                         r.line,
                         r.booking_date,
-                        crate::amount::format_amount(r.amount_minor, &r.currency),
+                        amount_shown(r.amount_minor, &r.currency, foreign),
                         crate::probe::mask_numbers(&r.payee)
                     ));
                 }
@@ -2996,8 +3022,19 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             matched: in_range.len() - missing.len(),
             missing: missing.len(),
             unmatched_rows: new_rows.len(),
+            currencies: foreign.then(|| {
+                let held: Vec<&str> = held.into_iter().collect();
+                format!(
+                    "the file is in {of_file}, the stored bookings of this account are in {}",
+                    held.join(" and ")
+                )
+            }),
             closest,
-            missing_shown: missing.iter().take(5).map(|s| booking_shown(s)).collect(),
+            missing_shown: missing
+                .iter()
+                .take(5)
+                .map(|s| booking_shown(s, foreign))
+                .collect(),
             missing_ids: missing.iter().map(|s| s.id.clone()).collect(),
         });
     }
@@ -3136,11 +3173,14 @@ fn possible_twins_of(conn: &Connection) -> Result<Vec<Twin>> {
                 })
                 .max();
             if let Some(import_id) = confirming {
+                let several = live.iter().any(|o| {
+                    o.key.currency != ka.currency && same_account(&o.key.account, &ka.account)
+                });
                 out.push(Twin {
                     phantom: a.id.clone(),
-                    phantom_shown: booking_shown(a),
+                    phantom_shown: booking_shown(a, several),
                     confirmed: b.id.clone(),
-                    confirmed_shown: booking_shown(b),
+                    confirmed_shown: booking_shown(b, several),
                     import_id: *import_id,
                 });
             }
@@ -3158,13 +3198,25 @@ fn stored_bookings_count(n: usize) -> String {
     }
 }
 
-/// A stored booking in one phrase: id (date, amount, payee masked).
-fn booking_shown(s: &StoredBooking) -> String {
+/// An amount, with its currency when `named`: where more than one may be
+/// meant.
+fn amount_shown(minor: i64, currency: &str, named: bool) -> String {
+    let amount = crate::amount::format_amount(minor, currency);
+    if named {
+        format!("{amount} {currency}")
+    } else {
+        amount
+    }
+}
+
+/// A stored booking in one phrase: id (date, amount, payee masked), the
+/// amount with its currency when `named`.
+fn booking_shown(s: &StoredBooking, named: bool) -> String {
     format!(
         "{} ({}, {}, {})",
         crate::ids::mark(&s.id),
         s.key.date,
-        crate::amount::format_amount(s.key.amount_minor, &s.key.currency),
+        amount_shown(s.key.amount_minor, &s.key.currency, named),
         crate::probe::mask_numbers(&s.key.payee)
     )
 }

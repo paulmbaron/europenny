@@ -28,7 +28,7 @@
 //! ```toml
 //! account = "Girokonto Beispielbank"        # a name the person recognises
 //! account_id = "DE00 1000 0000 1234 5678 90" # the IBAN or account number as printed
-//! currency = "EUR"                           # default EUR
+//! currency = "EUR"                           # as printed; EUR when left out
 //! from = "2026-10-01"                        # statement period
 //! to = "2026-10-31"
 //! opening_balance = 125000                   # minor units, as printed; optional
@@ -70,6 +70,8 @@
 //! `balance_by = "value_date"`; its lines and the stored bookings are then
 //! placed in the period by value date where one is known. Without
 //! `balance_by` the check goes by booking date and says so.
+
+use std::collections::BTreeSet;
 
 use serde::{Deserialize, Serialize};
 
@@ -224,6 +226,8 @@ pub struct StatementDraft {
     pub account_id: Option<String>,
     /// ISO currency code.
     pub currency: String,
+    /// Whether the draft names it; one that does not is read as EUR.
+    pub currency_named: bool,
     /// First day of the statement period.
     pub from: Date,
     /// Last day of the statement period.
@@ -323,6 +327,7 @@ pub fn parse_statement_draft(text: &str) -> Result<StatementDraft> {
             .account_id
             .map(|a| normalize_account(&a))
             .filter(|a| !a.is_empty()),
+        currency_named: d.currency.is_some(),
         currency: d
             .currency
             .map(|c| c.trim().to_string())
@@ -725,11 +730,28 @@ pub fn check_statement(
         .iter()
         .filter(|s| !account.is_empty() && same_account(&s.key.account, &account))
         .collect();
+    // Read as EUR, a list in another currency pairs with nothing stored, and
+    // every line would be stored a second time.
+    if !d.currency_named {
+        let own = statements
+            .iter()
+            .filter(|s| same_account(&s.account, &account));
+        let held: BTreeSet<&str> = own
+            .map(|s| s.currency.as_str())
+            .chain(mine.iter().map(|s| s.key.currency.as_str()))
+            .collect();
+        if held.iter().any(|c| *c != d.currency) {
+            let held: Vec<&str> = held.into_iter().collect();
+            errors.push(format!(
+                "the draft names no currency, but the account holds {}: give the one printed on the statement (currency = \"EUR\" if that is it)",
+                held.join(" and ")
+            ));
+        }
+    }
     // The draft claims proven balances when it gives both; whether they
     // add up is checked above, and an error blocks writing.
     let proven = d.opening_minor.is_some() && d.closing_minor.is_some();
     let pairing = pair_lines(d, &account, &mine, proven, by, &mut errors);
-    warnings.extend(new_currency(d, &account, &mine, statements));
     // Every stored booking of the account in the statement's currency in
     // the period (by the date the statement balances by) is a line; one
     // that a balance-checked statement of another period has as its line is
@@ -791,38 +813,6 @@ pub fn check_statement(
         warnings,
         matched: pairing.matched,
     }
-}
-
-/// The question to ask when the account has live stored bookings but none,
-/// and no statement, in the draft's currency: a draft without `currency` is
-/// read as EUR, and a list in the wrong currency pairs with nothing stored,
-/// so every line would be stored a second time.
-fn new_currency(
-    d: &StatementDraft,
-    account: &str,
-    mine: &[&StoredBooking],
-    statements: &[StatementRecord],
-) -> Option<String> {
-    let mut stored: Vec<&str> = mine
-        .iter()
-        .map(|s| s.key.currency.as_str())
-        .chain(
-            statements
-                .iter()
-                .filter(|s| same_account(&s.account, account))
-                .map(|s| s.currency.as_str()),
-        )
-        .collect();
-    if mine.is_empty() || stored.contains(&d.currency.as_str()) {
-        return None;
-    }
-    stored.sort_unstable();
-    stored.dedup();
-    Some(format!(
-        "this list is in {}, but the account is stored in {} only: check the currency printed on the statement (a list that names no currency is read as EUR)",
-        d.currency,
-        stored.join(", ")
-    ))
 }
 
 /// The balance check: opening plus the bookings against closing.
@@ -1870,38 +1860,6 @@ bookings = [
             text.contains("2026-10-01;-4990;Beispiel Fitness GmbH"),
             "{text}"
         );
-    }
-
-    #[test]
-    fn a_currency_new_to_the_account_is_asked_about() {
-        let asked = |text: &str, stored: &[StoredBooking], statements: &[StatementRecord]| {
-            let d = parse_statement_draft(text).unwrap();
-            let c = check_statement(&d, stored, statements);
-            assert!(c.can_write(), "{:?}", c.errors);
-            c.warnings
-                .into_iter()
-                .find(|w| w.contains("check the currency printed on the statement"))
-        };
-        let earlier = stored("1234567890", "2026-09-20", -1_200, "Kiosk", "e.csv");
-        let franc = in_currency(earlier.clone(), "CHF");
-        let dollar = in_currency(earlier.clone(), "USD");
-        // A draft without a currency on an account of other currencies.
-        let several = [dollar.clone(), franc.clone(), dollar];
-        let w = asked(OCTOBER, &several, &[]).unwrap();
-        assert!(
-            w.starts_with("this list is in EUR, but the account is stored in CHF, USD only"),
-            "{w}"
-        );
-        // Known from a booking or from a statement, nothing stored yet, or
-        // stored on another account only: not asked.
-        assert_eq!(asked(OCTOBER, &[franc.clone(), earlier], &[]), None);
-        let mut known = record("2026-08-01", "2026-08-31", None, None);
-        known.account = "1234567890".into();
-        assert_eq!(asked(OCTOBER, std::slice::from_ref(&franc), &[known]), None);
-        assert_eq!(asked(OCTOBER, &[], &[]), None);
-        let mut other = franc;
-        other.key.account = "5555666677".into();
-        assert_eq!(asked(OCTOBER, &[other], &[]), None);
     }
 
     #[test]

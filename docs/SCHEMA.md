@@ -243,7 +243,7 @@ What a session read from a statement, as TOML:
 |---|---|---|---|
 | `account` | yes | string | A name for the account the person recognises |
 | `account_id` | yes | string | The account's IBAN or number as printed; spaces are ignored. Missing, or fitting several stored accounts, is an error |
-| `currency` | no | string | Default `EUR` |
+| `currency` | no | string | As printed. Default `EUR`; leaving it out is an error when the account holds another currency |
 | `from`, `to` | yes | date | The statement period |
 | `opening_balance`, `closing_balance` | no | integer | As printed, in minor units; without both the statement is not balance-checked |
 | `balances_at` | with balances | string | Where the balances are printed, for example `page 1 top; page 2 bottom` |

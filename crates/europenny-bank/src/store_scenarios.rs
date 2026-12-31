@@ -2098,6 +2098,7 @@ fn status_columns_and_older_store_figures() {
         matched: 0,
         missing: 3,
         unmatched_rows: 3,
+        currencies: None,
         closest: Vec::new(),
         missing_shown: Vec::new(),
         missing_ids: Vec::new(),
@@ -2497,6 +2498,12 @@ fn in_dollars(text: &str) -> String {
         .replace("/auszug-", "/usd-")
 }
 
+/// A booking list of [`statement`] that names the euro, as one must on an
+/// account that holds dollars too.
+fn in_euros(text: &str) -> String {
+    text.replacen("from = ", "currency = \"EUR\"\nfrom = ", 1)
+}
+
 /// An export of one card payment in dollars, imported.
 fn dollar_row(store: &mut Store, date: &str, amount: &str, name: &str, at: &str) -> ImportReport {
     let mut p = profile(false, "Lastschrift");
@@ -2582,7 +2589,7 @@ fn a_dollar_statement_goes_in_beside_the_euro_bookings_of_the_account() {
         [("2026-09-01".into(), "2026-10-31".into(), "proven")]
     );
     // The euro statement of October follows the euro one before it.
-    let euro = reopened(&october(&[GYM, RENT, SHOP]), -12_000);
+    let euro = in_euros(&reopened(&october(&[GYM, RENT, SHOP]), -12_000));
     let w = store.write_statement(&draft(&euro), None, "t4").unwrap();
     assert_eq!((w.imported, w.already_stored), (0, 3));
     assert!(w.check.warnings.is_empty(), "{:?}", w.check.warnings);
@@ -2634,7 +2641,7 @@ fn a_checked_dollar_statement_does_not_cover_an_unchecked_euro_one() {
     let dollars = in_dollars(&october(&[HOTEL]));
     store.write_statement(&draft(&dollars), None, "t2").unwrap();
     assert_eq!(store.unchecked_periods().unwrap().len(), 1);
-    let euro = october(&[GYM, RENT]);
+    let euro = in_euros(&october(&[GYM, RENT]));
     store.write_statement(&draft(&euro), None, "t3").unwrap();
     assert!(store.unchecked_periods().unwrap().is_empty());
 }
@@ -2857,16 +2864,17 @@ fn a_dollar_statement_never_makes_a_euro_payment_missing() {
             format!("cannot be checked: {EUR_AND_USD}")
         );
         assert!(a.findings.is_empty(), "{:#?}", a.findings);
-        // No day the data ends is claimed, and no import advised.
+        // The data ends where the dollars do; no import is advised.
         let h = &a.horizon;
-        assert_eq!((h.data_ends, h.unchecked_since), (None, None));
+        assert_eq!(h.data_ends.unwrap().to_string(), "2026-11-30");
+        assert_eq!(h.unchecked_since, None);
         assert_eq!((h.unchecked_count, h.unchecked.len()), (1, 0));
         assert!(h.not_supported.is_empty(), "{:?}", h.not_supported);
         assert_eq!(h.several_currencies, [EUR_AND_USD]);
         assert_eq!(
             h.line().unwrap(),
             format!(
-                "1 expected payment cannot be checked. {EUR_AND_USD}: no payment on it is reported missing."
+                "bank data ends 2026-11-30; 1 expected payment cannot be checked. {EUR_AND_USD}: no payment on it is reported missing."
             )
         );
         assert_eq!(a.accounts[0].checked_until, None);
@@ -2939,53 +2947,189 @@ fn retiring_the_last_dollar_booking_makes_it_an_account_in_euros_again() {
     assert!(november_rent(&assessed(&store)).ends_with(note));
 }
 
-/// The rent moved to another account and the old one, which holds dollars
-/// too, is closed: the finding rests on the other account only.
+/// A list whose draft names no currency is read as EUR: on an account that
+/// holds another one its lines would be stored a second time as euros.
 #[test]
-fn a_missing_payment_is_not_checked_on_the_closed_account_with_dollars() {
+fn a_list_without_a_currency_is_refused_on_an_account_of_others() {
+    let dollars = in_dollars(&october(&[HOTEL]));
+    let unnamed = dollars.replace("currency = \"USD\"\n", "");
+    let named_euro = dollars.replace("\"USD\"", "\"EUR\"");
+    // Dollars alone, beside euros, and from a statement without bookings.
+    for (held, euros, empty) in [
+        ("USD", false, false),
+        ("EUR and USD", true, false),
+        ("EUR and USD", true, true),
+    ] {
+        let mut store = Store::open_in_memory().unwrap();
+        if euros {
+            euro_rents(&mut store, 9..=9, "30.09.2026");
+        }
+        let lines: &[_] = if empty { &[] } else { &[HOTEL] };
+        let w = in_dollars(&october(lines));
+        store.write_statement(&draft(&w), None, "t1").unwrap();
+        let before = live(&store);
+        let e = store
+            .write_statement(&draft(&unnamed), None, "t2")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            e.contains(&format!(
+                "the draft names no currency, but the account holds {held}: give the one printed on the statement"
+            )),
+            "{e}"
+        );
+        assert_eq!(live(&store), before);
+        // Named, it is taken at its word.
+        let w = store.check_statement(&draft(&named_euro)).unwrap();
+        assert!(w.can_write(), "{:?}", w.errors);
+    }
+    // Only euros, or nothing stored yet: as ever.
     let mut store = Store::open_in_memory().unwrap();
-    let other = "DE00200000000011112222";
-    euro_rents(&mut store, 3..=7, "31.07.2026");
-    dollar_statement(&mut store, "2026-06-01", "2026-06-30", 50_000, &[]);
+    for at in ["t1", "t2"] {
+        let w = store.write_statement(&draft(&unnamed), None, at).unwrap();
+        assert!(w.check.warnings.iter().all(|w| !w.contains("currency")));
+    }
+    assert_eq!(live(&store), 1);
+}
+
+/// A euro export after a dollar statement: a file has one currency and is
+/// compared with the stored bookings in it.
+#[test]
+fn a_euro_export_is_compared_with_the_euro_bookings_only() {
     let p = profile(false, "Lastschrift");
-    let mut lines: Vec<String> = ["02.08.2026", "02.09.2026", "02.10.2026"]
-        .iter()
-        .map(|d| {
-            line(
-                d,
-                d,
-                "-1.120,00",
-                "Vermietung Seeblick GbR",
-                "Lastschrift",
-                None,
-            )
-        })
-        .collect();
-    lines.push(line(
-        "30.11.2026",
-        "30.11.2026",
-        "-3,00",
-        "Beispielbank",
-        "Karte",
-        None,
-    ));
-    let lines: Vec<String> = lines.iter().map(|l| l.replace(ACCOUNT, other)).collect();
+    let whole = five_october();
+    for late in [true, false] {
+        let mut store = Store::open_in_memory().unwrap();
+        store
+            .import(&export(&p, &refs(&whole)), "okt-1.csv", "t1")
+            .unwrap();
+        let w = in_dollars(&october(&[HOTEL]));
+        store.write_statement(&draft(&w), None, "t2").unwrap();
+        let mut again = whole.clone();
+        if late {
+            let on = "20.10.2026";
+            again.push(line(on, on, "-6,00", "Laden Epsilon", "Karte", None));
+        }
+        let r = store
+            .import(&export(&p, &refs(&again)), "okt-2.csv", "t3")
+            .unwrap();
+        assert_eq!((r.imported, r.late_rows), (late.into(), late.into()));
+        assert_eq!((r.missing_in_file, r.overlaps[0].stored), (0, 3));
+        assert!(!r.notes().join(" ").contains("lacks"), "{:?}", r.notes());
+    }
+}
+
+/// The first export in a new currency is compared with all bookings, as a
+/// profile with the wrong currency would be; the refusal names both.
+#[test]
+fn a_first_export_in_a_new_currency_is_refused_by_its_currency() {
+    let p = profile(false, "Lastschrift");
+    let mut store = Store::open_in_memory().unwrap();
     store
-        .import_with_profile(&export(&p, &refs(&lines)), "neu.csv", Some(&p), "t")
+        .import(&export(&p, &refs(&five_october())), "okt.csv", "t1")
         .unwrap();
-    // While it is open the rent may have been paid from it.
-    let a = assessed(&store);
-    assert!(november_rent(&a).contains("holds EUR and USD"));
-    assert!(a.findings.is_empty(), "{:#?}", a.findings);
-    let closed = Date::parse_iso("2026-08-01").unwrap();
-    store
-        .close_account(ACCOUNT, closed, "gekündigt", "t")
-        .unwrap();
-    let a = assessed(&store);
-    assert_eq!(a.findings.len(), 1, "{:#?}", a.findings);
-    let said = &a.findings[0].message;
+    let mut dollars = profile(false, "Lastschrift");
+    dollars.currency = "USD".into();
+    let rows = export(&dollars, &refs(&five_october()));
+    let e = store.import(&rows, "usd.csv", "t2").unwrap_err();
+    let e = e.to_string();
     assert!(
-        said.ends_with("Checked on account ending 2222: exported, not balance-proven."),
-        "{said}"
+        e.contains(
+            "read this range differently: the file is in USD, the stored bookings of this account are in EUR (check the currency, the sign, the date format and the payee column of the profile); stored against file: 2026-10-05 -10.00 EUR Laden Alpha | line 3 2026-10-05 -10.00 USD Laden Alpha;"
+        ),
+        "{e}"
     );
+    let o = &dry(&store, &rows).overlaps[0];
+    assert!(
+        o.missing_shown[0].ends_with("(2026-10-05, -10.00 EUR, Laden Alpha)"),
+        "{:?}",
+        o.missing_shown
+    );
+    assert_eq!(live(&store), 5);
+    // In euros nothing of this is said, in the text or the JSON.
+    let mut flipped = profile(false, "Lastschrift");
+    flipped.amount.sign = SignConvention::PositiveIsDebit;
+    let o = &dry(&store, &export(&flipped, &refs(&five_october()))).overlaps[0];
+    assert!(
+        o.sentence().contains(
+            "3 rows of the file match nothing; the file and the store read this range differently (check the sign, the date format and the payee column of the profile); stored against file: 2026-10-05 -10.00 Laden Alpha | line 3 2026-10-05 10.00 Laden Alpha;"
+        ),
+        "{}",
+        o.sentence()
+    );
+    assert!(o.missing_shown[0].ends_with("(2026-10-05, -10.00, Laden Alpha)"));
+    let json = serde_json::to_string(o).unwrap();
+    assert!(!json.contains("currenc") && !json.contains("EUR"), "{json}");
+}
+
+/// Two forms of one dollar payment, named with their currency once the
+/// account holds euros too.
+#[test]
+fn a_twin_names_its_currency_on_an_account_with_several() {
+    let mut store = Store::open_in_memory().unwrap();
+    let mut p = profile(false, "Lastschrift");
+    p.currency = "USD".into();
+    let row = |on: &str, amount: &str, name: &str| line(on, on, amount, name, "Karte", None);
+    let first = [
+        row("01.11.2026", "-5,00", "Kiosk"),
+        row("05.11.2026", "-12,34", "Shop"),
+    ];
+    store
+        .import(&export(&p, &refs(&first)), "1.csv", "t1")
+        .unwrap();
+    let second = [
+        first[0].clone(),
+        row("08.11.2026", "-12,34", "Shop"),
+        row("10.11.2026", "-7,00", "Laden"),
+    ];
+    let rows = export(&p, &refs(&second));
+    store.import(&rows, "2.csv", "t2").unwrap();
+    let held = store.held().unwrap()[0].id;
+    store.accept_held(held, "t3").unwrap();
+    store.import(&rows, "2.csv", "t4").unwrap();
+    let said = |store: &Store| store.status().unwrap().twins[0].sentence();
+    assert!(said(&store).contains("(2026-11-05, -12.34, Shop)"));
+    euro_rents(&mut store, 9..=9, "30.09.2026");
+    let s = said(&store);
+    assert!(
+        s.contains("(2026-11-05, -12.34 USD, Shop)")
+            && s.contains("(2026-11-08, -12.34 USD, Shop)"),
+        "{s}"
+    );
+}
+
+/// The data of an account ended in July, with one dollar booking in June:
+/// nothing in any currency exists after July, and that comes first.
+#[test]
+fn an_account_with_dollars_whose_data_ended_is_stale() {
+    let mut euro = Store::open_in_memory().unwrap();
+    euro_rents(&mut euro, 1..=7, "31.07.2026");
+    let mut store = Store::open_in_memory().unwrap();
+    euro_rents(&mut store, 1..=7, "31.07.2026");
+    dollar_row(&mut store, "12.06.2026", "-80,00", "Example Hotel", "t");
+    let (a, plain) = (assessed(&store), assessed(&euro));
+    assert_eq!(
+        november_rent(&a),
+        "cannot be checked: account ending 7890 has data only up to 2026-07-31"
+    );
+    assert_eq!(a.findings.len(), 1, "{:#?}", a.findings);
+    assert_eq!(a.findings[0].kind, crate::FindingKind::StaleAccount);
+    // As for an account in euros only, and no word of the currencies.
+    assert_eq!(a.findings, plain.findings);
+    assert_eq!(a.horizon, plain.horizon);
+}
+
+/// The line under the findings speaks of the currencies only when a payment
+/// cannot be checked because of them; the status always does.
+#[test]
+fn the_currencies_are_said_only_when_a_payment_cannot_be_checked() {
+    let mut store = Store::open_in_memory().unwrap();
+    euro_rents(&mut store, 3..=11, "30.11.2026");
+    dollar_row(&mut store, "12.10.2026", "-80,00", "Example Hotel", "t");
+    let a = assessed(&store);
+    assert_eq!(november_rent(&a), "paid");
+    assert!(a.findings.is_empty(), "{:#?}", a.findings);
+    assert_eq!(a.horizon.line(), None);
+    assert!(a.horizon.several_currencies.is_empty());
+    assert!(store.status().unwrap().accounts[0].currency_note.is_some());
 }

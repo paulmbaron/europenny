@@ -628,6 +628,16 @@ impl AccountCoverage {
         }
     }
 
+    /// Where its data ends, for the reader: [`Self::checked_until`], or with
+    /// several currencies the last day any data reaches, true for each.
+    pub fn ends_for_reader(&self) -> Option<Date> {
+        if self.currencies.is_empty() {
+            self.checked_until()
+        } else {
+            self.reaches()
+        }
+    }
+
     /// The last day that supports an absence.
     pub fn supported_until(&self) -> Option<Date> {
         self.stretches
@@ -858,14 +868,15 @@ impl Coverage {
                 data_ends: None,
             });
         };
-        if let Some(several) = a.several_currencies(&a.account_shown) {
-            return Err(several);
-        }
+        // No source of any currency reaches further.
         if a.data_ends().is_none_or(|end| end < to) {
             return Err(Shortfall::DataEnds {
                 account: a.account_shown.clone(),
                 data_ends: a.reaches(),
             });
+        }
+        if let Some(several) = a.several_currencies(&a.account_shown) {
+            return Err(several);
         }
         let mut weakest = Basis::Proven;
         let mut day = from;
@@ -1057,7 +1068,8 @@ pub fn account_stretches(
 /// anchors, live bookings (with value dates for the proof), each account
 /// with its display name (accounts of `rows` without bookings are added)
 /// and the accounts the person closed (account, closed from, words; the
-/// latest per account holds).
+/// latest per account holds). It does not say which accounts hold several
+/// currencies: [`Coverage::note_currencies`] does.
 pub fn coverage_from(
     rows: &[CoverageRow],
     anchors: &[Anchor],
@@ -1081,7 +1093,7 @@ pub fn coverage_from(
     for b in bookings {
         dates.entry(&b.account).or_default().push(b.date);
     }
-    let mut coverage = Coverage {
+    Coverage {
         accounts: accounts
             .into_iter()
             .map(|(account, name)| {
@@ -1111,9 +1123,7 @@ pub fn coverage_from(
                 }
             })
             .collect(),
-    };
-    coverage.note_currencies(bookings.iter().map(|b| (&*b.account, &*b.currency)));
-    coverage
+    }
 }
 
 #[cfg(test)]
@@ -1590,10 +1600,9 @@ mod tests {
         let books: Vec<ProofBooking> = txns.iter().map(ProofBooking::of).collect();
         let rows = [cov_row("2026-01-01", "2026-03-01", Firmness::Export, false)];
         let day = d("2026-01-15");
-        for c in [
-            Coverage::assumed(&txns),
-            coverage_from(&rows, &[], &books, &[], &[]),
-        ] {
+        let mut stored = coverage_from(&rows, &[], &books, &[], &[]);
+        stored.note_currencies(books.iter().map(|b| (&*b.account, &*b.currency)));
+        for c in [Coverage::assumed(&txns), stored] {
             let sf = c.support("1234567890", day, day).unwrap_err();
             assert_eq!(
                 sf.phrase(),
@@ -1607,11 +1616,15 @@ mod tests {
             let a = c.account("1234567890").unwrap();
             assert_eq!(a.basis_on(day), Some(Basis::Exported));
             assert_eq!((a.supported_until(), a.checked_until()), (None, None));
+            assert_eq!(a.ends_for_reader(), Some(d("2026-03-01")));
             assert_eq!(a.several_currencies("ending 7890").as_ref(), Some(&sf));
-            // Before its first and after its last day the reason is the same.
+            // After its last day there is no data in any currency.
             assert_eq!(
-                c.support("1234567890", d("2027-01-01"), d("2027-01-02")),
-                Err(sf)
+                c.support("1234567890", day, d("2027-01-02")),
+                Err(Shortfall::DataEnds {
+                    account: "ending 7890".into(),
+                    data_ends: Some(d("2026-03-01")),
+                })
             );
             assert!(
                 c.account("7777888899")
@@ -1625,6 +1638,8 @@ mod tests {
         c.note_currencies([("1234567890", "EUR")].into_iter());
         assert_eq!(c.support("1234567890", day, day), Ok(Basis::Exported));
         assert_eq!(c.support("7777888899", day, day), Ok(Basis::Exported));
+        let one = c.account("7777888899").unwrap();
+        assert_eq!(one.ends_for_reader(), one.checked_until());
     }
 
     #[test]

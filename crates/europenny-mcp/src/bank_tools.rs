@@ -1915,18 +1915,13 @@ mod tests {
         let v: Value = serde_json::from_str(&json).unwrap();
         let note = v["accounts"][0]["currency_note"].as_str().unwrap();
         assert!(note.ends_with(apart), "{note}");
-        for (tool, args, said) in [
-            (
-                "search",
-                json!({"query": "rent"}),
-                "not complete: how far an account with several currencies is covered",
-            ),
-            ("findings", json!({}), apart),
-        ] {
-            let text = env.ok(tool, args);
-            assert!(text.contains(said), "{tool}: {text}");
-            assert!(!text.contains("bank data ends"), "{tool}: {text}");
-        }
+        // The end of the data is the last day any of it reaches, here and in
+        // the brief at the start of a session.
+        let search = env.ok("search", json!({"query": "rent"}));
+        assert!(search.contains("bank data ends 2026-11-30"), "{search}");
+        assert!(!search.contains("several currencies"), "{search}");
+        let brief = crate::brief::start_brief(&env.ctx(), false).unwrap();
+        assert!(brief.contains("bank data ends 2026-11-30"), "{brief}");
     }
 
     #[test]

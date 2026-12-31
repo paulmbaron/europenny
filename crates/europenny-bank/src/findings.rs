@@ -469,7 +469,7 @@ pub(crate) fn stale_accounts(
     let mut lagging: Vec<&str> = hits
         .iter()
         .filter(|(account, s, _, _)| {
-            let until = coverage.account(account).and_then(|a| a.checked_until());
+            let until = coverage.account(account).and_then(|a| a.ends_for_reader());
             until.map_or(i64::MAX, |u| as_of.days_since(u))
                 > s.cadence.nominal_days() + s.grace_days
         })
@@ -488,7 +488,7 @@ pub(crate) fn stale_accounts(
         let cov = coverage.account(account);
         let label = cov.map_or_else(|| account_label(account), |c| c.account_shown.clone());
         let since = cov
-            .and_then(|c| c.checked_until())
+            .and_then(|c| c.ends_for_reader())
             .unwrap_or(first.3.expected_date);
         let n = on.len();
         let mut names: Vec<&str> = Vec::new();
@@ -633,8 +633,9 @@ pub struct DataHorizon {
     /// The date asked about.
     pub as_of: Date,
     /// The newest day whose data supports an absence (proven or exported,
-    /// or an export's last day right after), never after `as_of`; none when
-    /// no account has such data.
+    /// or an export's last day right after), never after `as_of`; on an
+    /// account with several currencies the last day any data reaches. None
+    /// when no account has such data.
     pub data_ends: Option<Date>,
     /// Earliest day the data behind an unchecked payment ends.
     pub unchecked_since: Option<Date>,
@@ -642,15 +643,16 @@ pub struct DataHorizon {
     /// in the history window. A stopped series expects nothing further.
     pub unchecked_count: usize,
     /// The first [`UNCHECKED_LISTED`] of them, oldest first, without those
-    /// on an account of `several_currencies`: its data ends on no one day.
+    /// `several_currencies` leaves open: no day the data ends is the reason.
     pub unchecked: Vec<UncheckedPayment>,
     /// Stretches up to `as_of` that are a gap, legacy or unproven: no
     /// payment is reported missing there. Left out of the JSON when there
     /// are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub not_supported: Vec<PeriodNote>,
-    /// One phrase per account that holds several currencies: no payment on
-    /// it is reported missing. Left out of the JSON when there are none.
+    /// One phrase per account with a payment that cannot be checked because
+    /// the account holds several currencies: none on it is reported missing.
+    /// Left out of the JSON when there are none.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub several_currencies: Vec<String>,
 }
@@ -1020,7 +1022,7 @@ fn in_slot(s: &Series, k: i64) -> Vec<&Occurrence> {
 fn checked_on(j: &SeriesAssessment, ps: &[&ExpectedPayment]) -> Option<(String, String)> {
     let basis = ps.iter().filter_map(|p| p.basis).min()?;
     let phrase = basis_phrase(basis).to_string();
-    let on = match j.checkable.as_slice() {
+    let on = match j.accounts.as_slice() {
         [] => String::new(),
         [one] => format!(" on account {one}"),
         many => format!(" on accounts {}", many.join(", ")),
