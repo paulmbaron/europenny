@@ -4,6 +4,14 @@ The rules of this repository are in `CLAUDE.md`, and what the tool is for is in 
 
 ## Code Review Rules
 
+### The principles, in every review
+
+- Hold every change against `docs/VISION.md`, whatever its size: read it first, then ask the question at the end of each of its twelve principles, and for money code also the one in `docs/MONEY.md` (f). Working code that fails a principle is still a finding.
+- Report each principle the change fails as P1, so that it is posted: its number, the situation in which a person or a session would notice, and what would satisfy it. Do not list principles that hold.
+- Flag a change that contradicts the vision without the maintainer having changed `docs/VISION.md` in a commit of its own.
+
+The sections below name where a failed principle does the most harm; they do not replace the twelve questions.
+
 ### The person's files
 
 - Flag any path on which the code can delete, move, overwrite or modify a file the person owns outside the tool's own folder, also through a link, a network alias, a short Windows name or a relative path. Flag a command that removes something and has no dry run.
