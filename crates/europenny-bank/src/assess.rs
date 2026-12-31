@@ -724,7 +724,6 @@ fn horizon_of(
     let not_supported = coverage
         .accounts
         .iter()
-        .filter(|a| a.currencies.is_empty())
         .flat_map(|a| {
             a.stretches
                 .iter()

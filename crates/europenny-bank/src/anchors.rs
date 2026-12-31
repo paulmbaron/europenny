@@ -868,15 +868,11 @@ impl Coverage {
                 data_ends: None,
             });
         };
-        // No source of any currency reaches further.
         if a.data_ends().is_none_or(|end| end < to) {
             return Err(Shortfall::DataEnds {
                 account: a.account_shown.clone(),
                 data_ends: a.reaches(),
             });
-        }
-        if let Some(several) = a.several_currencies(&a.account_shown) {
-            return Err(several);
         }
         let mut weakest = Basis::Proven;
         let mut day = from;
@@ -917,7 +913,11 @@ impl Coverage {
             weakest = weakest.min(basis);
             day = until.add_days(1);
         }
-        Ok(weakest)
+        // Last: what is said above is true of every currency.
+        match a.several_currencies(&a.account_shown) {
+            Some(several) => Err(several),
+            None => Ok(weakest),
+        }
     }
 
     /// The coverage as known on the day after `last`: every stretch ends on

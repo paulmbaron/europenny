@@ -342,14 +342,7 @@ impl ImportReport {
         if self.mismatch_accepted {
             for o in self.overlaps.iter().filter(|o| o.disagrees()) {
                 out.push(format!("accepted by the person: {}", o.sentence()));
-                out.push(format!(
-                    "check for twins: retire the one that is wrong; stored bookings without a matching row: {}",
-                    o.missing_ids
-                        .iter()
-                        .map(|id| crate::ids::mark(id))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ));
+                out.push(o.to_check());
             }
         }
         for o in &self.overlaps {
@@ -2795,11 +2788,11 @@ pub struct Overlap {
     pub missing: usize,
     /// Rows of the file in the range that are no stored booking.
     pub unmatched_rows: usize,
-    /// Which currencies the two are in, when no stored booking of the
-    /// account is in the file's: the likely reason that nothing matches; or
-    /// what [`OverlapState::WrongCurrency`] rests on.
+    /// The file's currency and that of the stored bookings, when they differ:
+    /// none is in the file's, the likely reason that nothing matches, or
+    /// [`OverlapState::WrongCurrency`].
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub currencies: Option<String>,
+    pub currencies: Option<[String; 2]>,
     /// Up to five stored bookings beside the closest row of the file
     /// (same amount or its opposite within two days, or same date and
     /// payee with another amount).
@@ -2810,7 +2803,8 @@ pub struct Overlap {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_shown: Vec<String>,
     /// The ids of the stored bookings no row pairs with (for "check for
-    /// twins" after the person accepted a mismatch).
+    /// twins" after the person accepted a mismatch); in the wrong currency
+    /// those that rows of the file equal.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub missing_ids: Vec<String>,
 }
@@ -2825,8 +2819,8 @@ pub enum OverlapState {
     NoOverlap,
     /// They meet on `days` days, all inside the tails left out.
     TooShort { days: i64 },
-    /// More rows equal stored bookings in another currency than are stored
-    /// in the file's: probably read with the wrong profile.
+    /// Most rows equal stored bookings in another currency: the file or
+    /// those bookings were probably read with the wrong profile.
     WrongCurrency,
     /// Compared over `from` to `to`.
     Compared,
@@ -2839,6 +2833,22 @@ impl Overlap {
     pub fn disagrees(&self) -> bool {
         self.state == OverlapState::WrongCurrency
             || self.state == OverlapState::Compared && self.unmatched_rows > 0 && self.missing > 0
+    }
+
+    /// What the person checks after accepting a mismatch, with the ids.
+    pub(crate) fn to_check(&self) -> String {
+        let ids: Vec<String> = self
+            .missing_ids
+            .iter()
+            .map(|id| crate::ids::mark(id))
+            .collect();
+        let what = match (&self.currencies, self.state) {
+            (Some([file, stored]), OverlapState::WrongCurrency) => format!(
+                "check the currency: these stored bookings in {stored} equal rows of the file now stored in {file}; the person checks which currency is right"
+            ),
+            _ => "check for twins: retire the one that is wrong; stored bookings without a matching row".to_string(),
+        };
+        format!("{what}: {}", ids.join(", "))
     }
 
     /// What the comparison found, in one sentence (with the closest pairs
@@ -2854,6 +2864,7 @@ impl Overlap {
     }
 
     fn sentence_with(&self, tails: bool) -> String {
+        let [file, held] = self.currencies.clone().unwrap_or_default();
         let (from, to) = match (self.state, self.from, self.to) {
             (OverlapState::NothingStored, _, _) => {
                 return format!(
@@ -2874,8 +2885,11 @@ impl Overlap {
                 );
             }
             (OverlapState::WrongCurrency, _, _) => {
-                let seen = self.currencies.as_deref().unwrap_or_default();
-                return format!("account {}: {seen}", self.account);
+                return format!(
+                    "account {}: {} rows of the file equal stored bookings in {held}, the file is read as {file}: either the profile or the stored bookings have the wrong currency",
+                    self.account,
+                    self.missing_ids.len()
+                );
             }
             (OverlapState::Compared, Some(f), Some(t)) => (f, t),
             (OverlapState::Compared, _, _) => return format!("account {}", self.account),
@@ -2886,12 +2900,14 @@ impl Overlap {
         );
         if self.disagrees() {
             s.push_str("; the file and the store read this range differently");
-            let currency = match &self.currencies {
-                Some(c) => {
-                    let _ = write!(s, ": {c}");
-                    "currency, the "
-                }
-                None => "",
+            let currency = if self.currencies.is_some() {
+                let _ = write!(
+                    s,
+                    ": the file is in {file}, the stored bookings of this account are in {held}"
+                );
+                "currency, the "
+            } else {
+                ""
             };
             let _ = write!(
                 s,
@@ -2966,17 +2982,22 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             missing_ids: Vec::new(),
         };
         // A bank's files look alike in every currency: rows that equal bookings
-        // in another were read with its profile. One may be a fee in both.
+        // in another were read with its profile, or these were. A few may be a
+        // monthly fee in both: it takes most of those dated in their range.
         let own = mine.iter().filter(|s| referenced.contains(&s.id.as_str()));
         let own = own.count();
         let digits = crate::amount::currency_minor_digits;
         let others = held
             .iter()
             .filter(|c| **c != of_file && digits(c).is_some() && digits(c) == digits(of_file));
-        let equal = others.map(|c| {
+        let equal = others.filter_map(|c| {
             let mut left: Vec<&StoredBooking> = stored.iter().collect();
             left.retain(|s| s.key.currency == *c && same_account(&s.key.account, &account));
             let ours = rows.iter().filter(|r| r.account == account);
+            let from = left.iter().map(|s| s.key.date).min()?;
+            let to = left.iter().map(|s| s.key.date).max()?;
+            let dated = |r: &&ParsedRow| from <= r.booking_date && r.booking_date <= to;
+            let inside = ours.clone().filter(dated).count();
             let ids = ours.filter_map(|r| {
                 let at = left.iter().position(|s| {
                     s.key.date == r.booking_date
@@ -2985,15 +3006,12 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
                 })?;
                 Some(left.swap_remove(at).id.clone())
             });
-            (ids.collect::<Vec<_>>(), c)
+            let ids: Vec<String> = ids.collect();
+            (ids.len() > own.max(1) && 2 * ids.len() > inside).then_some((ids, c))
         });
-        let most = equal.max_by_key(|(ids, _)| ids.len());
-        if let Some((ids, c)) = most.filter(|(ids, _)| ids.len() > own.max(1)) {
+        if let Some((ids, c)) = equal.max_by_key(|(ids, _)| ids.len()) {
             let mut o = empty(OverlapState::WrongCurrency);
-            o.currencies = Some(format!(
-                "{} rows of the file equal stored bookings in {c}, the file is read as {of_file}: check the profile's currency",
-                ids.len()
-            ));
+            o.currencies = Some([of_file.to_string(), c.to_string()]);
             o.missing_ids = ids;
             out.push(o);
             continue;
@@ -3066,10 +3084,7 @@ fn overlaps_of(conn: &Connection, rows: &[ParsedRow], fates: &[RowFate]) -> Resu
             unmatched_rows: new_rows.len(),
             currencies: foreign.then(|| {
                 let held: Vec<&str> = held.into_iter().collect();
-                format!(
-                    "the file is in {of_file}, the stored bookings of this account are in {}",
-                    held.join(" and ")
-                )
+                [of_file.to_string(), held.join(" and ")]
             }),
             closest,
             missing_shown: missing

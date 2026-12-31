@@ -1924,6 +1924,28 @@ mod tests {
         assert!(brief.contains("bank data ends 2026-11-30"), "{brief}");
     }
 
+    /// Two statements whose balances do not close over the months between
+    /// them, and a second currency: the digest and the findings say so.
+    #[test]
+    fn a_gap_on_an_account_with_two_currencies_reaches_the_digest() {
+        let env = Env::new();
+        let august = statement("musterbank-nord-2026-10.toml").replace("\"2026-10-", "\"2026-08-");
+        let november = statement("musterbank-nord-2026-11.toml")
+            .replace("opening_balance = 250000", "opening_balance = 240000")
+            .replace("closing_balance = 438180", "closing_balance = 428180");
+        let dollars = august.replace("from = \"2026", "currency = \"USD\"\nfrom = \"2026");
+        for draft in [august, november, dollars] {
+            env.ok("bookings_write", json!({"draft": draft}));
+        }
+        for tool in ["digest", "findings"] {
+            let text = env.ok(tool, json!({}));
+            assert!(
+                text.contains("2026-09-01 to 2026-10-31 (gap)"),
+                "{tool}: {text}"
+            );
+        }
+    }
+
     #[test]
     fn only_the_person_retires_restores_or_accepts_and_status_shows_it() {
         let mut env = Env::new();
